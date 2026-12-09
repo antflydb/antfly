@@ -383,40 +383,6 @@ class RuntimeCacheTest(unittest.TestCase):
         self.assert_archives(self.build("cache-probe"))
         self.assertIn("FileNotFound", self.build("cache-vopr-tests", succeeds=False))
 
-    def test_lmdb_cache_contracts(self):
-        source = self.own("zig/lib/lmdb/src/root.zig")
-        source.write_bytes(
-            source.read_bytes()
-            + b"\npub const cache_test_revision: u8 = 1;\npub const cache_test_evented = build_options.lmdb_evented_async_io;\n"
-        )
-        targets = ("cache-probe", "cache-lmdb-tests")
-        self.assertIn("LMDB_PROBE zig false 1", self.build(*targets))
-        self.assert_archives(self.build(*targets))
-        for settings, expected in (
-            (("-Dlmdb_backend=c",), "LMDB_PROBE c false 1"),
-            (("-Dlmdb_evented_async_io=true",), "LMDB_PROBE zig true 1"),
-        ):
-            with self.subTest(settings=settings):
-                changed = self.build(*targets, settings=settings)
-                self.assert_archives(changed)
-                self.assertRegex(changed, r"compile test debug \S+ success")
-                self.assertIn(expected, changed)
-        self.assert_archives(self.build(*targets))
-        source.write_bytes(
-            source.read_bytes().replace(
-                b"pub const cache_test_revision: u8 = 1;",
-                b"pub const cache_test_revision: u8 = 2;",
-            )
-        )
-        changed = self.build(*targets)
-        self.assert_archives(changed)
-        self.assertRegex(changed, r"compile test debug \S+ success")
-        self.assertIn("LMDB_PROBE zig false 2", changed)
-        self.assertRegex(self.build(*targets), r"compile test debug \S+ cached")
-        source.unlink()
-        self.assert_archives(self.build("cache-probe"))
-        self.assertIn("FileNotFound", self.build("cache-lmdb-tests", succeeds=False))
-
     def test_pjrt_cache_contracts(self):
         source = self.own("zig/lib/pjrt/src/root.zig")
         initial = source.read_bytes() + b"\npub const cache_test_revision: u8 = 1;\n"
@@ -1342,34 +1308,32 @@ class RuntimeCacheTest(unittest.TestCase):
             'check.root_module.addImport(b.fmt("command_{d}", .{index}), module);'
         )
         self.assertIn(attachment, contents)
-        common.write_text(
-            contents.replace(
-                attachment,
-                'module.addImport("undeclared-test-import", ctx.jinja_mod);\n'
-                + attachment,
-            )
-        )
-        failure = self.build("cache-finetune-registry", succeeds=False)
-        self.assertIn("received undeclared import undeclared-test-import", failure)
-        document_import = '            module.addImport("antfly_document_runs", ctx.document_runs_mod);'
-        self.assertIn(document_import, contents)
-        for replacement in (
-            "",
-            document_import.replace("ctx.document_runs_mod", "ctx.jinja_mod"),
+        # Corrupt only the command module at the registration boundary. The
+        # group root must keep its real imports as the identity reference.
+        for mutation, diagnostic in (
+            (
+                'module.addImport("undeclared-test-import", ctx.jinja_mod);',
+                "received undeclared import undeclared-test-import",
+            ),
+            (
+                '_ = module.import_table.swapRemove("antfly_document_runs");',
+                "command lost its shared document-run identity",
+            ),
+            (
+                'module.addImport("antfly_document_runs", ctx.jinja_mod);',
+                "command lost its shared document-run identity",
+            ),
+            (
+                '_ = module.import_table.swapRemove("antfly_runtime_abi");',
+                "command lost its shared runtime ABI identity",
+            ),
         ):
-            with self.subTest(document_run_import=replacement):
-                common.write_text(contents.replace(document_import, replacement, 1))
+            with self.subTest(mutation=mutation):
+                common.write_text(
+                    contents.replace(attachment, mutation + "\n" + attachment)
+                )
                 failure = self.build("cache-finetune-registry", succeeds=False)
-                self.assertIn("command lost its shared document-run identity", failure)
-        common.write_text(
-            contents.replace(
-                '            module.addImport("antfly_runtime_abi", ctx.runtime_abi_mod);',
-                "",
-                1,
-            )
-        )
-        failure = self.build("cache-finetune-registry", succeeds=False)
-        self.assertIn("command lost its shared runtime ABI identity", failure)
+                self.assertIn(diagnostic, failure)
 
     def test_finetune_shared_test_ownership(self):
         shutil.copyfile(
@@ -1569,7 +1533,6 @@ class RuntimeCacheTest(unittest.TestCase):
             (
                 "-Dtarget=x86_64-linux-musl",
                 "-Doptimize=fast",
-                "-Dlmdb_evented_async_io=true",
             ),
         ):
             with self.subTest(settings=settings):
@@ -1812,9 +1775,14 @@ class RuntimeCacheTest(unittest.TestCase):
 
     def test_host_generator_cache_contracts(self):
         names = ("openapi-zig", "antfly-quant-kernel-codegen", "protoc-zig", "yacc-zig")
-        # A private cold compiler cache also builds the configurer and four
-        # LLVM host executables. Keep warm cache checks at the normal deadline.
-        self.build("cache-host-tools", timeout=600)
+        # Establish the fixture paths before warming the cache so the two
+        # edits below change only file contents, never symlink identities.
+        httpx = self.own("zig/lib/httpx/src/httpx.zig")
+        source = self.own("zig/pkg/inference/src/quant_kernel_codegen_main.zig")
+        # Both the cold baseline and the intentional generator rebuild run LLVM.
+        # The intervening cache hits use the ordinary warm deadline.
+        compile_timeout = 600
+        self.build("cache-host-tools", timeout=compile_timeout)
         for settings in (
             ("-Doptimize=fast",),
             ("-Doptimize=safe", "-Dcuda-artifacts=portable", "-Dwebgpu=true"),
@@ -1826,7 +1794,6 @@ class RuntimeCacheTest(unittest.TestCase):
                     self.assertRegex(output, rf"compile exe {name} safe \S+ cached")
 
         # HTTPX is a dependency of generated consumers, not of the host compiler.
-        httpx = self.own("zig/lib/httpx/src/httpx.zig")
         httpx.write_bytes(httpx.read_bytes() + b"\n// unrelated HTTP runtime edit\n")
         output = self.build("cache-host-tools")
         for name in names:
@@ -1834,9 +1801,8 @@ class RuntimeCacheTest(unittest.TestCase):
 
         # Real generator source remains an input despite independence from the
         # product profile, target, and inactive backend settings.
-        source = self.own("zig/pkg/inference/src/quant_kernel_codegen_main.zig")
         source.write_bytes(source.read_bytes() + b"\n// generator cache regression\n")
-        output = self.build("cache-host-tools")
+        output = self.build("cache-host-tools", timeout=compile_timeout)
         self.assertRegex(
             output, r"compile exe antfly-quant-kernel-codegen safe \S+ success"
         )
@@ -2033,23 +1999,31 @@ class RuntimeCacheTest(unittest.TestCase):
                         self.bundle_digest(
                             [
                                 "src/ops/cuda/cuda_compute.zig",
+                                "src/ops/cuda/families/deberta/compute.zig",
+                                "src/ops/cuda/families/embedding_gemma2/compute.zig",
+                                "src/ops/cuda/families/florence/compute.zig",
+                                "src/ops/cuda/gated_delta_core.zig",
+                                "src/ops/cuda/families/gemma4/compute.zig",
+                                "src/ops/cuda/families/qwen35/glide/compute.zig",
+                                "src/ops/cuda/families/gliner/compute.zig",
+                                "src/ops/cuda/families/qwen35/lightonocr/compute.zig",
                                 "src/ops/cuda/cublaslt.zig",
                                 "src/architectures/deberta.zig",
                                 "src/architectures/gliner/boundary_engine_device.zig",
                                 "src/models/gliner25_fast_f32_policy.zig",
                                 "src/models/gliner25_bf16_policy.zig",
-                                "src/ops/cuda/gliner25_fast_f32.zig",
+                                "src/ops/cuda/families/gliner/gliner25_fast_f32.zig",
                                 "src/ops/cuda/kernels/gliner25_fast_f32.cu",
                                 "src/ops/cuda/kernels/gliner25_fast_f32_mma.cuh",
                                 "src/ops/cuda/artifacts/gliner25_fast_f32.json",
-                                "src/ops/cuda/gliner25_fp32_attention.zig",
-                                "src/ops/cuda/gliner25_bf16_attention.zig",
-                                "src/ops/cuda/gliner25_bf16_ffn.zig",
-                                "src/ops/cuda/gliner25_bf16_full.zig",
+                                "src/ops/cuda/families/gliner/gliner25_fp32_attention.zig",
+                                "src/ops/cuda/families/gliner/gliner25_bf16_attention.zig",
+                                "src/ops/cuda/families/gliner/gliner25_bf16_ffn.zig",
+                                "src/ops/cuda/families/gliner/gliner25_bf16_full.zig",
                                 "src/ops/cuda/kernels/gliner25_bf16_full.cu",
                                 "src/ops/cuda/artifacts/gliner25_bf16_full.json",
-                                "src/ops/cuda/gliner25_bf16_projections.zig",
-                                "src/ops/cuda/gliner25_relative_cache.zig",
+                                "src/ops/cuda/families/gliner/gliner25_bf16_projections.zig",
+                                "src/ops/cuda/families/gliner/gliner25_relative_cache.zig",
                                 "src/architectures/gliner/boundary_device.zig",
                                 "src/architectures/gliner/boundary_ops.zig",
                                 "src/architectures/gliner/boundary_device_math.zig",

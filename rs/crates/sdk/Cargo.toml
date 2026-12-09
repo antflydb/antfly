@@ -19,13 +19,19 @@ sha2 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 regress = "0.10"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+http = "1"
+http-body = "1"
+bytes = "1"
+tokio = { version = "1", features = ["sync", "time"] }
+
 [build-dependencies]
 progenitor = "0.13"
 prettyplease = "0.2"
-syn = "2.0"
+syn = { version = "2.0", features = ["full", "visit-mut"] }
+quote = "1"
 serde_yaml = "0.9"
 openapiv3 = "2.2"
 
 [dev-dependencies]
-http = "1"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "test-util"] }

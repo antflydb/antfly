@@ -33,7 +33,7 @@ remove this compatibility copy when upgrading to a release with a working backen
 pkg/
   antfly/            AntflyDB server, API, metadata, storage, search, raft
   antfly-client/     Zig client package
-  antfly-grep/       Native local regex and decision-based source search CLI
+  grepaf/       Native local regex and decision-based source search CLI
   antfly-embedded/   Embedded Antfly package and WASM smoke surface
   inference/         Inference runtime, OpenAPI server, tools, web UI
   inference-client/  Zig inference client package
@@ -51,7 +51,7 @@ lib/
 bench/
   full_text/         Full-text indexing/query/codec benchmarks
   graph/             Graph-pattern latency and demand-working-set benchmarks
-  storage/           LMDB, LSM, WAL, replay, open, and storage-path benches
+  storage/           LSM, WAL, replay, open, and storage-path benches
   vectors/           Dense, HBC, RaBitQ, recall, and sparse vector benches
   baselines/         Checked benchmark baseline JSONL outputs
 

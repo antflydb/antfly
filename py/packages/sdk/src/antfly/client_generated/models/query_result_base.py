@@ -13,7 +13,6 @@ if TYPE_CHECKING:
     from ..models.query_hits import QueryHits
     from ..models.query_profile import QueryProfile
     from ..models.query_result_base_aggregations import QueryResultBaseAggregations
-    from ..models.query_result_base_analyses import QueryResultBaseAnalyses
     from ..models.query_result_base_evaluation import QueryResultBaseEvaluation
     from ..models.query_result_base_graph_metric_results import QueryResultBaseGraphMetricResults
 
@@ -23,7 +22,7 @@ T = TypeVar("T", bound="QueryResultBase")
 
 @_attrs_define
 class QueryResultBase:
-    """Fields shared by canonical and stateful query result envelopes.
+    """Fields returned by a query operation.
 
     Attributes:
         took (int): Duration of the query in milliseconds.
@@ -47,7 +46,6 @@ class QueryResultBase:
         aggregations (QueryResultBaseAggregations | Unset): Aggregation results keyed by the user-defined aggregation
             names from the request.
             Contains computed metrics or buckets depending on the aggregation type.
-        analyses (QueryResultBaseAnalyses | Unset): Analysis results like PCA and t-SNE per index embeddings.
         graph_metric_results (QueryResultBaseGraphMetricResults | Unset): Results from direct graph metric reads.
         profile (QueryProfile | Unset): Detailed execution profiling for a query. Present in the response
             when the request sets `profile: true`.
@@ -65,7 +63,6 @@ class QueryResultBase:
     evaluation: QueryResultBaseEvaluation | Unset = UNSET
     hits: QueryHits | Unset = UNSET
     aggregations: QueryResultBaseAggregations | Unset = UNSET
-    analyses: QueryResultBaseAnalyses | Unset = UNSET
     graph_metric_results: QueryResultBaseGraphMetricResults | Unset = UNSET
     profile: QueryProfile | Unset = UNSET
     error: str | Unset = UNSET
@@ -103,10 +100,6 @@ class QueryResultBase:
         if not isinstance(self.aggregations, Unset):
             aggregations = self.aggregations.to_dict()
 
-        analyses: dict[str, Any] | Unset = UNSET
-        if not isinstance(self.analyses, Unset):
-            analyses = self.analyses.to_dict()
-
         graph_metric_results: dict[str, Any] | Unset = UNSET
         if not isinstance(self.graph_metric_results, Unset):
             graph_metric_results = self.graph_metric_results.to_dict()
@@ -143,8 +136,6 @@ class QueryResultBase:
             field_dict["hits"] = hits
         if aggregations is not UNSET:
             field_dict["aggregations"] = aggregations
-        if analyses is not UNSET:
-            field_dict["analyses"] = analyses
         if graph_metric_results is not UNSET:
             field_dict["graph_metric_results"] = graph_metric_results
         if profile is not UNSET:
@@ -161,7 +152,6 @@ class QueryResultBase:
         from ..models.query_hits import QueryHits
         from ..models.query_profile import QueryProfile
         from ..models.query_result_base_aggregations import QueryResultBaseAggregations
-        from ..models.query_result_base_analyses import QueryResultBaseAnalyses
         from ..models.query_result_base_evaluation import QueryResultBaseEvaluation
         from ..models.query_result_base_graph_metric_results import QueryResultBaseGraphMetricResults
 
@@ -206,13 +196,6 @@ class QueryResultBase:
         else:
             aggregations = QueryResultBaseAggregations.from_dict(_aggregations)
 
-        _analyses = d.pop("analyses", UNSET)
-        analyses: QueryResultBaseAnalyses | Unset
-        if isinstance(_analyses, Unset):
-            analyses = UNSET
-        else:
-            analyses = QueryResultBaseAnalyses.from_dict(_analyses)
-
         _graph_metric_results = d.pop("graph_metric_results", UNSET)
         graph_metric_results: QueryResultBaseGraphMetricResults | Unset
         if isinstance(_graph_metric_results, Unset):
@@ -242,7 +225,6 @@ class QueryResultBase:
             evaluation=evaluation,
             hits=hits,
             aggregations=aggregations,
-            analyses=analyses,
             graph_metric_results=graph_metric_results,
             profile=profile,
             error=error,

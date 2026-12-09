@@ -42,7 +42,7 @@ from .models import (
     DEFAULT_TOOL_GENERATOR_MODEL,
     _env_model_specs,
     _looks_like_model_dir,
-    _model_path,
+    _model_paths,
     prefetch_test_models,
     find_local_model_path,
 )
@@ -178,7 +178,93 @@ def test_explicit_variant_uses_registry_install_path(monkeypatch, tmp_path):
     )
     variant_hash = hashlib.sha256(spec.variant.encode()).hexdigest()[:16]
 
-    assert _model_path(spec) == tmp_path / "owner" / f"model--antfly-{variant_hash}"
+    # Installations live in the repository container with readable names.
+    assert _model_paths(spec)[0] == tmp_path / "owner" / "model" / "gguf%3AQ4_K_M"
+
+    # A pre-container install keeps resolving until the next pull migrates it.
+    legacy = tmp_path / "owner" / f"model--antfly-{variant_hash}"
+    legacy.mkdir(parents=True)
+    (legacy / "model.gguf").write_bytes(b"weights")
+    assert models.ensure_model(spec) == legacy
+
+
+def test_model_spec_checks_receipt_before_reusing_a_case_collision(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("ANTFLY_INFERENCE_MODELS_DIR", str(tmp_path))
+    spec = models.ModelSpec("model", "acme/model", "generators", variant="gguf:Q4")
+    primary, alternate, *_ = _model_paths(spec)
+    for path, variant in ((primary, "gguf:q4"), (alternate, spec.variant)):
+        path.mkdir(parents=True)
+        (path / "model.gguf").write_bytes(b"gguf")
+        (path / models.MANAGED_DOWNLOAD_COMPLETE).write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "source": {"owner": "acme", "name": "model", "variant": variant},
+                    "artifacts": [{"path": "model.gguf", "size": 4}],
+                }
+            )
+        )
+        if path == primary:
+            assert not models.model_available(spec)
+    assert models.ensure_model(spec) == alternate
+
+
+def test_install_names_match_the_registry_encoding():
+    assert models.install_name("auto") == "default"
+    assert models.install_name("onnx@release/v2") == "onnx@release%2Fv2"
+    assert models.install_name("default") == "%64efault"
+    assert models.install_name("a%b") == "a%25b"
+
+
+def test_bare_model_name_prefers_the_default_installation(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANTFLY_INFERENCE_MODELS_DIR", str(tmp_path))
+    for install in ("gguf", "default"):
+        model_dir = tmp_path / "owner" / "model" / install
+        model_dir.mkdir(parents=True)
+        (model_dir / "model.gguf").write_bytes(b"complete")
+        (model_dir / models.MANAGED_DOWNLOAD_COMPLETE).write_text(
+            json.dumps({"version": 1, "artifacts": [{"path": "model.gguf", "size": 8}]})
+        )
+
+    assert (
+        find_local_model_path("owner/model") == tmp_path / "owner" / "model" / "default"
+    )
+
+
+def test_feature_discovery_returns_the_variant_that_supplied_the_config(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("ANTFLY_INFERENCE_MODELS_DIR", str(tmp_path))
+    monkeypatch.delenv("ANTFLY_INFERENCE_TOOL_MODEL", raising=False)
+    assert models._request_name_for_model_path(tmp_path, tmp_path) is None
+    model = tmp_path / "acme" / "model" / "gguf%3AQ4"
+    model.mkdir(parents=True)
+    (model / "genai_config.json").write_text(
+        json.dumps({"tool_call_format": "functiongemma"})
+    )
+    (model / models.MANAGED_DOWNLOAD_COMPLETE).write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "source": {"owner": "acme", "name": "model", "variant": "gguf:Q4"},
+            }
+        )
+    )
+    assert (
+        models.find_tool_model_name({"acme/model", "acme/model:gguf:Q4"})
+        == "acme/model:gguf:Q4"
+    )
+    assert models.find_tool_model_name() == "acme/model:gguf:Q4"
+
+
+def test_flat_nested_payload_keeps_model_root(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANTFLY_INFERENCE_MODELS_DIR", str(tmp_path))
+    repo = tmp_path / "owner" / "manual"
+    (repo / "onnx").mkdir(parents=True)
+    (repo / "onnx" / "model.onnx").write_bytes(b"payload")
+    assert find_local_model_path("owner/manual") == repo
 
 
 def test_bare_model_name_finds_completed_explicit_variant(monkeypatch, tmp_path):
@@ -496,7 +582,7 @@ def test_model_selection_returns_advertised_managed_variant(monkeypatch, tmp_pat
 
     spec = models.spec_for_name(DEFAULT_GENERATOR_MODEL, "generators")
     assert spec is not None
-    model_dir = models._model_path(spec)
+    model_dir = models._model_paths(spec)[0]
     model_dir.mkdir(parents=True)
     (model_dir / "config.json").write_text(
         json.dumps(
@@ -656,10 +742,10 @@ def test_managed_model_probe_validates_receipt_once(monkeypatch, tmp_path):
     validations = 0
     validate = models._validated_managed_artifacts
 
-    def count_validations(path):
+    def count_validations(path, spec=None):
         nonlocal validations
         validations += 1
-        return validate(path)
+        return validate(path, spec)
 
     monkeypatch.setattr(models, "_validated_managed_artifacts", count_validations)
 

@@ -164,16 +164,17 @@ curl -X POST http://127.0.0.1:8080/db/v1/agents/retrieval \
     "query": "Can I get my money back if I cancel?",
     "queries": [{
       "table": "help_center",
-      "semantic_search": "Can I get my money back if I cancel?",
-      "indexes": ["title_content"],
+      "retrievers": {
+        "meaning": {"semantic": {"index": "title_content", "text": "Can I get my money back if I cancel?"}}
+      },
       "fields": ["title", "content"],
       "limit": 20,
-      "reranker": {
+      "rerank": [{"model": {
         "provider": "antfly",
         "model": "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF:gguf:Q8_0",
         "field": "content",
         "candidate_count": 50
-      },
+      }}],
       "pruner": {"min_absolute_score": 0.1, "min_score_ratio": 0.5, "max_score_gap_percent": 50}
     }],
     "generator": {

@@ -811,7 +811,40 @@ def test_distributed_secret_follower_failover_revocation_and_outage(tmp_path, pr
 
         original = eventually(leader)
         deployment.admin = next(node for node in metadata if node is not original)
-        committed = deployment.put("follower-committed-secret")
+        # Even an authenticated data node cannot submit a publication using
+        # only the internal service identity and a fabricated keyring grant.
+        forged = requests.post(
+            original["url"] + "/internal/v1/secrets:publish",
+            data=b"\x01\x00\x00\x00x" + bytes(8),
+            headers=internal_service_headers(),
+            timeout=5,
+        )
+        assert forged.status_code == 403, forged.text
+        before = deployment.metadata(original)[KEY]
+        assert not before["managed"]
+        expected_revision = (before.get("revision") or 0) + 1
+        response = deployment.request(
+            deployment.admin,
+            "PUT",
+            f"/secrets/{KEY}",
+            json={"value": "follower-committed-secret"},
+        )
+        if response.status_code == 503:
+            assert response.text == (
+                "secret write outcome unknown; inspect the committed revision before retrying"
+            )
+
+            # This deployment has one writer. Confirm its first publication on
+            # the leader, then verify the actual value through the provider.
+            def read_committed():
+                entry = deployment.metadata(original)[KEY]
+                return entry if entry.get("revision") == expected_revision else None
+
+            committed = eventually(read_committed)
+        else:
+            assert response.status_code == 200, response.text
+            committed = response.json()
+        assert committed["revision"] == expected_revision
         create_consumer(deployment, provider)
         use_secret(deployment, provider, "follower-committed-secret")
         original["proc"].kill()
@@ -820,13 +853,16 @@ def test_distributed_secret_follower_failover_revocation_and_outage(tmp_path, pr
         assert replacement is not original
         deployment.admin = replacement
         assert deployment.metadata()[KEY]["revision"] == committed["revision"]
-        deployment.put("post-election-secret")
+        updated = deployment.put("post-election-secret")
         use_secret(deployment, provider, "post-election-secret")
         deployment.restart(original)
-        assert (
-            deployment.metadata(original)[KEY]["revision"]
-            == deployment.metadata()[KEY]["revision"]
+        # HTTP readiness can precede replay of the commit made during downtime.
+        eventually(
+            lambda: (
+                deployment.metadata(original)[KEY]["revision"] == updated["revision"]
+            )
         )
+        assert deployment.metadata()[KEY]["revision"] == updated["revision"]
         # Internal service identity alone cannot read ungranted names.
         deployment.put("not-granted", key="private.api_key")
         assert "private.api_key" not in deployment.metadata()

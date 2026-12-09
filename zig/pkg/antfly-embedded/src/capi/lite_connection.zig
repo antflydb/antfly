@@ -1012,7 +1012,7 @@ const PathGate = struct {
     /// in-process state is the only way to know it is not one.
     ///
     /// A pin, not just a point-in-time check, matters: see
-    /// `WriterLane.local_reader_activity`'s own doc comment for why
+    /// `WriterLane.local_lease_activity`'s own doc comment for why
     /// nothing would otherwise stop the lease moving to a foreign writer
     /// (or this lane being freed outright) while the synthetic read is
     /// still in flight.
@@ -1408,7 +1408,10 @@ pub const WriterLane = struct {
     /// forced release; and `Owner.deinit` waits for it to drain (under
     /// `self.mutex`, with `closing` already set so no new pin can start)
     /// before closing the parked/held lease and freeing this lane.
-    local_reader_activity: @import("maintenance_activity.zig").Activity = .{},
+    /// Inline index installations also pin this lease from staging through
+    /// snapshot installation. Local callers can share the commit group while
+    /// foreign writers wait for a fully published cut.
+    local_lease_activity: @import("maintenance_activity.zig").Activity = .{},
     /// Seals a release runs after checking the lane in
     /// (`sealAfterHandoff`): the store they seal must outlive them, so
     /// neither `Owner.deinit` nor `Owner.collectRetired` frees one while
@@ -1434,7 +1437,7 @@ pub const WriterLane = struct {
     }
 
     /// How long `maintainParkedLease` waits before checking again while
-    /// `local_reader_activity` is nonzero -- short because a synthetic
+    /// `local_lease_activity` is nonzero -- short because a synthetic
     /// read is expected to be brief (a snapshot copy, not a long scan),
     /// and this only ever delays a release that was going to happen
     /// anyway, never blocks a reader's own progress.
@@ -1549,12 +1552,12 @@ pub const WriterLane = struct {
         while (true) {
             // A same-process synthetic reader (`pinForLocalRead`) is
             // relying on this exact parked lease staying held -- see
-            // `local_reader_activity`'s own doc comment. Defer the
+            // `local_lease_activity`'s own doc comment. Defer the
             // foreign release until it drains; fall through to the
             // ordinary "take the parked lease" branch below instead,
             // which keeps the kernel lease open (just reused by this
             // local writer) rather than closing it.
-            if (!self.reading and self.parked != null and self.foreign_release_due and self.local_reader_activity.count == 0) {
+            if (!self.reading and self.parked != null and self.foreign_release_due and self.local_lease_activity.count == 0) {
                 var overdue = self.parked.?;
                 const overdue_store = self.takeParkedStore();
                 self.parked = null;
@@ -1764,13 +1767,13 @@ pub const WriterLane = struct {
         self.parked = null;
         unpinStore(self.takeParkedStore());
         // A same-process synthetic reader is relying on this exact
-        // parked lease staying held -- see `local_reader_activity`'s own
+        // parked lease staying held -- see `local_lease_activity`'s own
         // doc comment. Defer the foreign release until it drains: hand
         // this same lease to the local maintenance borrower instead
         // (`.parked`, never `.overdue`), which keeps it open rather than
         // closing it. `foreign_release_due` is left set so a later
         // checkout can still act on it once the pin drains.
-        if (self.foreign_release_due and self.local_reader_activity.count == 0) {
+        if (self.foreign_release_due and self.local_lease_activity.count == 0) {
             self.foreign_release_due = false;
             return .{ .overdue = lease };
         }
@@ -1848,7 +1851,7 @@ pub const WriterLane = struct {
 
     /// Pins this lane's kernel lease against release for the lifetime of
     /// one synthetic (kernel-lock-free) reader lease -- see
-    /// `local_reader_activity`'s own doc comment. Returns `false` (no pin
+    /// `local_lease_activity`'s own doc comment. Returns `false` (no pin
     /// taken) unless the lease is actually held right now (checked out or
     /// parked) and this lane is not already closing: a lane with neither
     /// has no lease to protect, and `Owner.deinit` setting `closing`
@@ -1860,16 +1863,16 @@ pub const WriterLane = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.closing or self.peer_handoff or (!self.checked_out and self.parked == null)) return false;
-        self.local_reader_activity.begin();
+        self.local_lease_activity.begin();
         return true;
     }
 
-    /// Ends one `pinForLocalRead` pin.
-    fn unpinLocalRead(self: *WriterLane) void {
+    /// Releases one local reader or indexed publication pin.
+    pub fn unpinLocalLease(self: *WriterLane) void {
         const io = h.handleLockIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        self.local_reader_activity.finish(io);
+        self.local_lease_activity.finish(io);
     }
 
     /// `PathWriterLock.ReturnTo.give_back` for a synthetic reader lease
@@ -1879,7 +1882,7 @@ pub const WriterLane = struct {
     fn giveBackLocalReadPin(ptr: *anyopaque, lease: native.PathWriterLock) void {
         _ = lease;
         const self: *WriterLane = @ptrCast(@alignCast(ptr));
-        self.unpinLocalRead();
+        self.unpinLocalLease();
     }
 
     /// Marks a synthetic reader lease so its `close` ends the pin that
@@ -1999,14 +2002,14 @@ pub const WriterLane = struct {
     /// other processes out, such as the detached allocator proof walk.
     /// A lease this lane did not lend is just closed.
     pub fn releaseBorrowed(self: *WriterLane, owner: *Owner, lease: *native.PathWriterLock) void {
-        const lent = if (lease.return_to) |to| to.ptr == @as(*anyopaque, self) else false;
+        const lent = if (lease.return_to) |to| to.ptr == @as(*anyopaque, self) and to.give_back == returnLease else false;
         if (!lent) return lease.close();
         // A same-process synthetic reader needs this lease held: return it
         // to the lane (parked) instead of giving it up.
         {
             const io = h.handleLockIo();
             self.mutex.lockUncancelable(io);
-            const pinned = self.local_reader_activity.count != 0;
+            const pinned = self.local_lease_activity.count != 0;
             self.mutex.unlock(io);
             if (pinned) return lease.close();
         }
@@ -2127,6 +2130,17 @@ pub const WriterLane = struct {
         self.checkinImpl(connection, store, false);
     }
 
+    pub fn pinForIndexedWait(self: *WriterLane) bool {
+        const io = h.handleLockIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const lease = &self.held_lease.?;
+        if (self.closing or self.foreign_release_due) return false;
+        if (lease.region != null and lease.othersWaitingAcrossProcesses(antfly_platform.process.currentId() orelse 0)) return false;
+        self.local_lease_activity.begin();
+        return true;
+    }
+
     /// Like `checkin`, but for a suspend of unbounded duration (an inline
     /// provider call during a lane-managed write -- `HandleGuard.
     /// suspendQuery`), not the bounded durability wait `checkin` itself
@@ -2158,31 +2172,19 @@ pub const WriterLane = struct {
         if (lease.reader_registration_batch) |batch| batch.end();
         lease.reader_registration_batch = null;
         const now = std.Io.Clock.awake.now(io).nanoseconds;
-        if (self.waiting != 0) {
-            self.parked = lease;
-            self.parked_since_ns = now;
-            self.parkStore(store);
-            self.checked_out = false;
-            self.noteReleased();
-            self.mutex.unlock(io);
-            self.signalReleased(io);
-            // A local waiter takes this immediately (its own poll, not
-            // `maintainParkedLease`), so no wake is needed for its sake --
-            // but see the doc comment below for why one still happens.
-            self.wakeOwnerForParkedLease(io);
-            return;
-        }
         const own_pid = antfly_platform.process.currentId() orelse 0;
         const foreign_overdue = lease.othersWaitingAcrossProcesses(own_pid) and now - lease.acquired_ns >= foreign_fairness_quantum_ns;
         // Only an explicit release (a suspend, which never has a staged
         // commit of its own) closes the lease here. A writer checking in
         // before its durability wait still has to drive its own group under
         // this lease, and draining for it from here waits on itself.
-        // A nonzero `local_reader_activity` overrides even an explicit
+        // A nonzero `local_lease_activity` overrides even an explicit
         // release: a same-process synthetic reader is relying on this
         // exact lease staying held (see its own doc comment), so park
         // instead of closing regardless of why this call asked to.
-        if (!force_release or self.local_reader_activity.count != 0) {
+        // Local handoffs also carry the foreign ticket forward. Otherwise a
+        // queue of local writers can indefinitely renew the same kernel lease.
+        if (self.waiting != 0 or !force_release or self.local_lease_activity.count != 0) {
             if (foreign_overdue) self.foreign_release_due = true;
             self.parked = lease;
             self.parked_since_ns = now;
@@ -2267,14 +2269,14 @@ pub const WriterLane = struct {
     /// That owner's waits share this process's pid, so the foreign-waiter
     /// release never sees them. The lane stays checked out, and pinned
     /// against its owner's teardown (`Owner.deinit` waits for
-    /// `local_reader_activity`), until `finishLocalPeerRelease`: the release
+    /// `local_lease_activity`), until `finishLocalPeerRelease`: the release
     /// runs without the path gate, so the peer's last handle can close
     /// meanwhile.
     fn takeParkedForLocalPeer(self: *WriterLane) ?PeerRelease {
         const io = h.handleLockIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.closing or self.checked_out or self.reading or self.local_reader_activity.count != 0) return null;
+        if (self.closing or self.checked_out or self.reading or self.local_lease_activity.count != 0) return null;
         const lease = self.parked orelse return null;
         self.parked = null;
         self.foreign_release_due = false;
@@ -2282,7 +2284,7 @@ pub const WriterLane = struct {
         self.peer_handoff = true;
         self.noteTaken(.lane_hold_peer);
         self.holder = std.Thread.getCurrentId();
-        self.local_reader_activity.begin();
+        self.local_lease_activity.begin();
         const store = self.takeParkedStore();
         return .{ .lane = self, .lease = lease, .store = store };
     }
@@ -2315,7 +2317,7 @@ pub const WriterLane = struct {
         unpinStore(release.store);
         // Last use of the lane: its owner may be freed once this unpins.
         self.mutex.lockUncancelable(io);
-        self.local_reader_activity.finish(io);
+        self.local_lease_activity.finish(io);
         self.mutex.unlock(io);
     }
 
@@ -2329,7 +2331,7 @@ pub const WriterLane = struct {
         // Releasing drains the store, which a W6 read may be using; a
         // same-process synthetic reader (`pinForLocalRead`) needs the lease
         // held. Retry shortly in either case.
-        if (self.reading or self.local_reader_activity.count != 0) {
+        if (self.reading or self.local_lease_activity.count != 0) {
             self.mutex.unlock(io);
             return local_reader_pin_retry_ns;
         }
@@ -2777,7 +2779,19 @@ pub const Owner = struct {
     /// serve it. A writer-mode open can run recovery writes, so that case
     /// goes back through the writer path.
     pub fn refreshForRead(self: *Owner) !?*h.Handle {
-        return self.refreshImpl(true);
+        return self.refreshImpl(true) catch |err| switch (err) {
+            // The lease-free probe can race a peer folding or replacing the
+            // redo log. Join the normal fair writer queue for one stable cut.
+            error.FileBusy, error.WouldBlock => null,
+            error.NativeRedoLogCorrupt => blk: {
+                // Verify from disk under the lease before serving any rows.
+                // A corrupt stable log still fails the guarded refresh.
+                self.foreground_runtime_stale = true;
+                self.redo_recovery_cursor = null;
+                break :blk null;
+            },
+            else => err,
+        };
     }
 
     fn promotePeerReadRuntime(self: *Owner, root: *h.Handle) !bool {
@@ -5374,10 +5388,10 @@ pub const Owner = struct {
         // `WriterLane.pinForLocalRead` from starting any new pin from
         // here on; wait out whichever pins already exist -- same-process
         // synthetic reads relying on the lease this call is about to
-        // close staying held until they finish (`local_reader_activity`'s
+        // close staying held until they finish (`local_lease_activity`'s
         // own doc comment) -- before closing it and freeing this lane
         // out from under them.
-        self.writer_lane.local_reader_activity.wait(h.handleLockIo(), &self.writer_lane.mutex);
+        self.writer_lane.local_lease_activity.wait(h.handleLockIo(), &self.writer_lane.mutex);
         self.writer_lane.seal_activity.wait(h.handleLockIo(), &self.writer_lane.mutex);
         self.writer_lane.mutex.unlock(h.handleLockIo());
         if (self.writer_lane.parked) |*lease| lease.close();
@@ -5775,7 +5789,7 @@ pub const Connection = struct {
             // unbounded owners skip this lane entirely.
             const waited = !self.owner.allocator_proof_mutex.tryLock();
             if (waited) {
-                lease.*.?.close();
+                self.owner.writer_lane.releaseBorrowed(self.owner, &lease.*.?);
                 lease.* = null;
                 self.gate.mutex.unlock(io);
                 if (comptime h.builtin.is_test) if (self.owner.test_allocator_wait) |hook| hook.notify(hook.ptr);
@@ -5833,7 +5847,7 @@ pub const Connection = struct {
     /// A lane checkout cannot wait here (see `refreshAfterMaintenanceTurn`):
     /// it gets `error.MaintenanceTurnBusy` and retries with the turn held.
     fn waitProofMaintenanceTurn(self: *Connection, lease: *?native.PathWriterLock, skip_lane_wait: bool) !bool {
-        if (lease.*) |*held| held.close();
+        if (lease.*) |*held| self.owner.writer_lane.releaseBorrowed(self.owner, held);
         lease.* = null;
         if (skip_lane_wait) return error.MaintenanceTurnBusy;
         const io = h.handleLockIo();
@@ -5861,7 +5875,7 @@ pub const Connection = struct {
         // the lane this checkout holds. `WriterLane.checkout` checks the
         // lane back in and retries instead.
         if (skip_lane_wait) {
-            if (lease.*) |*held| held.close();
+            if (lease.*) |*held| self.owner.writer_lane.releaseBorrowed(self.owner, held);
             lease.* = null;
             return error.MaintenanceTurnBusy;
         }
@@ -5870,7 +5884,7 @@ pub const Connection = struct {
         const unconditional = self.admission_deadline_ns == null and self.options.busy_timeout_ms == 0;
         var backoff_ns: i96 = 100 * std.time.ns_per_us;
         while (true) {
-            if (lease.*) |*held| held.close();
+            if (lease.*) |*held| self.owner.writer_lane.releaseBorrowed(self.owner, held);
             lease.* = null;
             self.gate.mutex.unlock(io);
             const retained = self.owner.waitRetainMaintenanceTurn(deadline, unconditional) catch |err| {
@@ -9846,16 +9860,61 @@ test "capi native separate writer processes supersede a peer's unfolded tail wit
     try Check.expectSuperseded(reopened_id);
 }
 
+test "capi indexed wait keeps a late foreign handoff pending through installation" {
+    var lane: WriterLane = .{};
+    // An uncontended lease on a platform without a shared ticket region.
+    const lease: native.PathWriterLock = .{ .io_impl = undefined, .borrowed_io = std.testing.io, .file = null };
+    lane.held_lease = lease;
+    lane.checked_out = true;
+    try std.testing.expect(lane.pinForIndexedWait());
+    // Checkin parked this lease, then a foreign writer became due.
+    lane.held_lease = null;
+    lane.parked = lease;
+    lane.checked_out = false;
+    lane.foreign_release_due = true;
+    try std.testing.expect(lane.beginMaintenanceCheckout() == .parked);
+    lane.parked = lease;
+    lane.checked_out = false;
+    lane.unpinLocalLease();
+    try std.testing.expect(lane.beginMaintenanceCheckout() == .overdue);
+}
+
 test "capi native separate writer processes keep full-text deletes at full_index" {
     if (h.builtin.single_threaded or h.builtin.os.tag == .windows) return error.SkipZigTest;
+    const workers = 8;
+    const slots = 16;
+    const writes_per_worker = 10 * slots;
+    const peer_path = "ANTFLY_TEST_FULL_TEXT_OVERWRITE_PATH";
+    const peer_number = "ANTFLY_TEST_FULL_TEXT_OVERWRITE_WORKER";
+    const Child = struct {
+        fn writeAll(child_path: []const u8, worker: usize) !void {
+            const wrapper = try open(child_path, .{ .profile = .native, .busy_timeout_ms = 10_000 }, false);
+            const id = try api.publishHandle(wrapper);
+            defer api.antfly_db_close(id);
+            var request_buffer: [256]u8 = undefined;
+            for (0..writes_per_worker) |sequence| {
+                const request = try std.fmt.bufPrint(&request_buffer, "{{\"inserts\":{{\"worker-{d}-{d}\":{{\"text\":\"matchedworker{d}sequence{d}\"}}}},\"sync_level\":\"full_index\"}}", .{ worker, sequence % slots, worker, sequence });
+                var out: h.capi.Buffer = .{};
+                const code = api.antfly_db_batch_json(id, .fromSlice(request), &out);
+                api.antfly_buffer_free_zero(&out);
+                if (code != .ok) {
+                    std.debug.print("full-text writer {d} at write {d}: {t}: {s}\n", .{ worker, sequence, code, std.mem.span(h.capi.lastErrorDetail()) });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    };
+
+    if (std.c.getenv(peer_path)) |child_path| {
+        const worker = std.c.getenv(peer_number) orelse return error.TestUnexpectedResult;
+        return Child.writeAll(std.mem.span(child_path), try std.fmt.parseInt(usize, std.mem.span(worker), 10));
+    }
     const a = std.testing.allocator;
     var tmp = try api.TestDirectory.init("xproc-fts-overwrites");
     defer tmp.cleanup();
     try std.Io.Dir.cwd().createDirPath(h.handleLockIo(), tmp.path());
     const path = try std.fmt.allocPrint(a, "{s}/database.aflite", .{tmp.path()});
     defer a.free(path);
-    const workers = 8;
-    const slots = 16;
     {
         const wrapper = try open(path, .{ .profile = .native, .busy_timeout_ms = 10_000 }, true);
         const id = try api.publishHandle(wrapper);
@@ -9887,65 +9946,30 @@ test "capi native separate writer processes keep full-text deletes at full_index
         try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_run_until_idle(id));
     }
 
-    const writes_per_worker = 10 * slots;
-    const Child = struct {
-        fn run(child_path: []const u8, worker: usize, result_fd: std.c.fd_t) noreturn {
-            const report: [1]u8 = .{writeAll(child_path, worker) catch |err| failed: {
-                std.debug.print("full-text writer {d} failed: {t}\n", .{ worker, err });
-                break :failed 255;
-            }};
-            _ = std.c.write(result_fd, &report, report.len);
-            std.c._exit(0);
-        }
-
-        fn writeAll(child_path: []const u8, worker: usize) !u8 {
-            const wrapper = try open(child_path, .{ .profile = .native, .busy_timeout_ms = 10_000 }, false);
-            const id = try api.publishHandle(wrapper);
-            var request_buffer: [256]u8 = undefined;
-            for (0..writes_per_worker) |sequence| {
-                const request = try std.fmt.bufPrint(&request_buffer, "{{\"inserts\":{{\"worker-{d}-{d}\":{{\"text\":\"matchedworker{d}sequence{d}\"}}}},\"sync_level\":\"full_index\"}}", .{ worker, sequence % slots, worker, sequence });
-                var out: h.capi.Buffer = .{};
-                const code = api.antfly_db_batch_json(id, .fromSlice(request), &out);
-                api.antfly_buffer_free_zero(&out);
-                if (code != .ok) {
-                    std.debug.print("full-text writer {d} at write {d}: {t}: {s}\n", .{ worker, sequence, code, std.mem.span(h.capi.lastErrorDetail()) });
-                    return @intCast(@min(@as(c_int, @backingInt(code)) + 1, 255));
-                }
-            }
-            api.antfly_db_close(id);
-            return 0;
-        }
+    // Start independent runtimes. Forking after the threaded I/O runtime
+    // has run inherits process-local locks and allocator state from the parent.
+    const io = std.testing.io;
+    const executable = try std.process.executablePathAlloc(io, a);
+    defer a.free(executable);
+    var environment = std.process.Environ.Map.init(a);
+    defer environment.deinit();
+    try environment.put(peer_path, path);
+    var children: [workers]?std.process.Child = @splat(null);
+    defer for (&children) |*slot| {
+        if (slot.*) |*child| child.kill(io);
     };
-
-    var result_fds: [workers][2]std.c.fd_t = undefined;
-    for (&result_fds) |*fds| try std.testing.expectEqual(0, std.c.pipe(fds));
-    var child_pids: [workers]std.c.pid_t = undefined;
-    for (0..workers) |worker| {
-        const pid = std.c.fork();
-        if (pid == 0) {
-            for (0..workers) |other| {
-                if (other != worker) _ = std.posix.system.close(result_fds[other][1]);
-            }
-            _ = std.posix.system.close(result_fds[worker][0]);
-            Child.run(path, worker, result_fds[worker][1]);
-        }
-        try std.testing.expect(pid > 0);
-        child_pids[worker] = pid;
+    for (&children, 0..) |*slot, worker| {
+        var number: [16]u8 = undefined;
+        try environment.put(peer_number, try std.fmt.bufPrint(&number, "{d}", .{worker}));
+        slot.* = try std.process.spawn(io, .{
+            .argv = &.{ executable, "--timeout-ms=600000", "capi native separate writer processes keep full-text deletes at full_index" },
+            .environ_map = &environment,
+        });
     }
-    for (&result_fds) |*fds| _ = std.posix.system.close(fds[1]);
-    defer for (child_pids) |pid| {
-        _ = std.c.kill(pid, std.c.SIG.KILL);
-        _ = std.c.waitpid(pid, null, 0);
-    };
-    defer for (&result_fds) |*fds| {
-        _ = std.posix.system.close(fds[0]);
-    };
-    // Every write commits at full_index and merges land concurrently: a
-    // Debug build on a loaded host needs minutes, not seconds.
-    for (&result_fds) |*fds| {
-        var report: [1]u8 = undefined;
-        try xprocReadBounded(fds[0], &report, 600_000);
-        try std.testing.expectEqual(@as(u8, 0), report[0]);
+    for (&children) |*slot| {
+        const term = try slot.*.?.wait(io);
+        slot.* = null;
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
     }
 
     const wrapper = try open(path, .{ .profile = .native, .busy_timeout_ms = 10_000 }, false);
@@ -9962,6 +9986,15 @@ test "capi native separate writer processes keep full-text deletes at full_index
             return error.TestUnexpectedResult;
         }
     }
+    // All seed batches and overwrites changed indexed text. Each needs its
+    // own replay sequence, including versions superseded before the reopen.
+    var stats: h.capi.Buffer = .{};
+    defer api.antfly_buffer_free_zero(&stats);
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_pending_work_stats_json(id, &stats));
+    const Progress = struct { derived_target_sequence: u64 };
+    const progress = try std.json.parseFromSlice(Progress, a, stats.ptr.?[0..stats.len], .{ .ignore_unknown_fields = true });
+    defer progress.deinit();
+    try std.testing.expectEqual(@as(u64, workers * (slots / 8 + writes_per_worker)), progress.value.derived_target_sequence);
     var query_buffer: [256]u8 = undefined;
     var expected_buffer: [64]u8 = undefined;
     for (0..workers) |worker| {
@@ -10814,7 +10847,7 @@ test "capi path replacement acquires the kernel lease from a parked local writer
     lane.checkin(connection, first.owned_lite_backend.?.native_docstore.?);
     var outgoing = lane.takeParkedForLocalPeer() orelse return error.TestUnexpectedResult;
     const pinned = lane.pinForLocalRead();
-    if (pinned) lane.unpinLocalRead();
+    if (pinned) lane.unpinLocalLease();
     WriterLane.finishLocalPeerRelease(&outgoing);
     try std.testing.expect(!pinned);
 
@@ -10850,7 +10883,7 @@ test "capi path replacement acquires the kernel lease from a parked local writer
 // writer lane holds (checked out or merely parked between writes)
 // resolves at once instead of ever treating that self-collision as
 // busy -- and pins the lease so it cannot move while the read is still
-// in flight (`WriterLane.local_reader_activity`'s own doc comment) --
+// in flight (`WriterLane.local_lease_activity`'s own doc comment) --
 // see `acquirePathLeaseAssumeLocked`'s reader branch where it is
 // consulted.
 test "capi native readonly snapshot copy with zero timeout ignores a same-process open transaction" {
@@ -10899,7 +10932,7 @@ test "capi native readonly snapshot copy with zero timeout ignores a same-proces
 // writer while the synthetic read is still in flight, letting that
 // writer reuse pages the read is still looking at. This holds a pin
 // exactly as that reader branch does, then asks the lane to release for
-// both reasons `local_reader_activity`'s own doc comment names (idle,
+// both reasons `local_lease_activity`'s own doc comment names (idle,
 // and a foreign waiter overdue -- simulated here via `foreign_release_due`
 // directly, since provoking a genuinely foreign process's own overdue
 // wait is not practical from a single-process unit test) and asserts
@@ -10963,7 +10996,7 @@ test "capi native local reader pin keeps the writer lane's parked lease held thr
 
     // Releasing the pin lets the still-pending idle release through on
     // the very next call: the defer was never a permanent swallow.
-    owner.writer_lane.unpinLocalRead();
+    owner.writer_lane.unpinLocalLease();
     owner.writer_lane.parked_since_ns = std.Io.Clock.awake.now(io).nanoseconds - WriterLane.parked_idle_release_ns - std.time.ns_per_s;
     try std.testing.expect(owner.writer_lane.maintainParkedLease() == null);
     try std.testing.expect(owner.writer_lane.parked == null);

@@ -29,7 +29,7 @@ test "server parsers use the same schema types as embedded code" {
     try std.testing.expect(!@hasDecl(usermgr, "server"));
     const metadata_result = @TypeOf(metadata_server.server.parseQueryTableBody(undefined, undefined));
     const usermgr_result = @TypeOf(usermgr_server.server.parseCreateUserBody(undefined, undefined));
-    try std.testing.expect(@typeInfo(metadata_result).error_union.payload == std.json.Parsed(metadata.StatefulQueryRequest));
+    try std.testing.expect(@typeInfo(metadata_result).error_union.payload == std.json.Parsed(metadata.QueryRequest));
     try std.testing.expect(@typeInfo(usermgr_result).error_union.payload == std.json.Parsed(usermgr.CreateUserRequest));
 }
 

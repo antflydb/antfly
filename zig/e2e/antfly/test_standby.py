@@ -142,8 +142,15 @@ class HAStandaloneNode:
     def catalog_path(self) -> Path:
         return self.node_root / "metadata" / "local-metadata.json"
 
-    def capture_catalog(self) -> dict[str, Any]:
+    def capture_seed(self):
         generation = f"catalog-{time.time_ns()}"
+        binding = {
+            "topology_id": "e2e",
+            "topology_generation": 1,
+            "node_id": "standby-a",
+            "target_pvc_name": "e2e-data",
+            "target_pvc_uid": "e2e-data-uid",
+        }
         # The server allows 30 seconds just for seed snapshot preflight.
         # Capture can commit before its reply, so a short transport timeout
         # cannot be recovered by issuing the POST again.
@@ -152,17 +159,10 @@ class HAStandaloneNode:
             {
                 "slot_name": "catalog-inspection",
                 "generation": generation,
-                "topology_id": "e2e",
-                "topology_generation": 1,
-                "node_id": "standby-a",
-                "target_pvc_name": "e2e-data",
-                "target_pvc_uid": "e2e-data-uid",
+                **binding,
             },
             timeout_s=60.0,
             request_timeout_s=60.0,
-        )
-        topology = json.loads(
-            (Path(captured["content_root"]) / "TOPOLOGY.json").read_text()
         )
         # Inspection does not create a standby. Release its retention slot so
         # later lag/reseed assertions observe only the test's actual replicas.
@@ -173,6 +173,13 @@ class HAStandaloneNode:
                 headers=self.admin_headers(),
                 timeout=10,
             )
+        )
+        return captured, generation, binding
+
+    def capture_catalog(self) -> dict[str, Any]:
+        captured, _, _ = self.capture_seed()
+        topology = json.loads(
+            (Path(captured["content_root"]) / "TOPOLOGY.json").read_text()
         )
         return topology["catalog"]
 
@@ -185,7 +192,9 @@ class HAStandaloneNode:
         )
         command.extend(["--health", "true", "--health-port", str(self.health_port)])
         command.extend(["--extension-package-store", str(extension_root)])
-        command.extend(["--ha-seed-capture-root", str(self.ha_root / "captures")])
+        command.extend(
+            ["--hot-standby-seed-capture-root", str(self.ha_root / "captures")]
+        )
         if self.role == "primary":
             command.extend(
                 [
@@ -217,10 +226,7 @@ class HAStandaloneNode:
 
         command.extend(
             [
-                # Intentionally kept as the deprecated --ha-* spelling so the
-                # e2e suite exercises the alias flagMatches() keeps working;
-                # see zig/HOT_STANDBY.md "Naming" (Server flags row).
-                "--ha-fence-wal",
+                "--hot-standby-fence-wal",
                 str(self.ha_root / "fence.wal"),
                 "--hot-standby-cluster-id",
                 str(self.cluster_id),
@@ -656,19 +662,108 @@ class HACluster:
             node.shard_id = shard_id
             node.table_id = table_id
 
+    @staticmethod
+    def cli_flags(values):
+        return [
+            part
+            for key, value in values.items()
+            for part in ("--" + key.replace("_", "-"), str(value))
+        ]
+
+    def seed_artifact(self, action, capture, generation, slot, binding, **values):
+        arguments = {
+            "generation": generation,
+            "slot": slot,
+            "capture_receipt_sha256": capture["capture_receipt_sha256"],
+            **binding,
+            **values,
+        }
+        result = subprocess.run(
+            [
+                self.primary.binary,
+                "standby",
+                "artifact",
+                action,
+                *self.cli_flags(arguments),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return json.loads(result.stdout)
+
+    def seed_identity(self):
+        return {
+            "ha_cluster_id": self.primary.cluster_id,
+            "ha_shard_id": self.primary.shard_id or 0,
+            "ha_table_id": self.primary.table_id or 0,
+            "ha_timeline_id": self.primary.timeline_id,
+            "ha_epoch": self.primary.epoch,
+        }
+
+    def activate_captured_seed(self, capture, generation, slot, binding, target):
+        return self.seed_artifact(
+            "activate",
+            capture,
+            generation,
+            slot,
+            binding,
+            staging_root=self.root / "standby-staging",
+            target_root=target,
+            target_local_node_id=1,
+            target_replica_id=1,
+            **self.seed_identity(),
+        )
+
+    def materialize_captured_seed(self, capture, generation, slot, binding):
+        location = (self.root / "object-store").as_uri()
+        self.seed_artifact(
+            "publish",
+            capture,
+            generation,
+            slot,
+            binding,
+            location=location,
+            manifest=capture["manifest_path"],
+            content_root=capture["content_root"],
+            capture_receipt=Path(capture["generation_root"]) / "COMPLETE.json",
+        )
+        self.seed_artifact(
+            "restore",
+            capture,
+            generation,
+            slot,
+            binding,
+            location=location,
+            staging_root=self.root / "standby-staging",
+            **self.seed_identity(),
+        )
+        target = self.standby.node_root / "standby-generations"
+        return self.activate_captured_seed(
+            capture, generation, slot, binding, target
+        ), target
+
     def seed_standby_catalog_from_primary(self) -> dict[str, Any]:
         backup_root = self.root / "base-backup"
         if backup_root.exists():
             shutil.rmtree(backup_root)
-        catalog_rel = Path("metadata") / "local-metadata.json"
-        catalog_backup_path = backup_root / catalog_rel
-        catalog_backup_path.parent.mkdir(parents=True, exist_ok=True)
-        catalog_bytes = json.dumps(self.primary.capture_catalog()).encode()
-        catalog_backup_path.write_bytes(catalog_bytes)
-
-        self.standby.node_root.mkdir(parents=True, exist_ok=True)
-        self.standby.catalog_path.parent.mkdir(parents=True, exist_ok=True)
-        self.standby.catalog_path.write_bytes(catalog_bytes)
+        capture, generation, binding = self.primary.capture_seed()
+        activated, target = self.materialize_captured_seed(
+            capture, generation, "catalog-inspection", binding
+        )
+        metadata = target / activated["generation_path"] / "metadata"
+        shutil.copytree(metadata, backup_root / "metadata")
+        shutil.copytree(metadata, self.standby.node_root / "metadata")
+        files = [
+            {
+                "path": path.relative_to(backup_root).as_posix(),
+                "kind": HA_BACKUP_FILE_KIND_METADATA,
+                "data": path.read_bytes(),
+            }
+            for path in sorted((backup_root / "metadata").rglob("*"))
+            if path.is_file()
+        ]
 
         manifest_id = "base-standby-a"
         begun = self.primary.admin_post(
@@ -693,13 +788,7 @@ class HACluster:
                 manifest_id=manifest_id,
                 backup_lsn=backup_lsn,
                 checkpoint_lsn=backup_lsn,
-                files=[
-                    {
-                        "path": catalog_rel.as_posix(),
-                        "kind": HA_BACKUP_FILE_KIND_METADATA,
-                        "data": catalog_bytes,
-                    }
-                ],
+                files=files,
             )
         )
         finished = self.primary.admin_post(
@@ -1156,29 +1245,24 @@ def _binary_supports_ha_standalone(binary: str) -> bool:
 
 
 def _assert_admin_requires_bearer(node: HAStandaloneNode, path: str) -> None:
-    for root in (HA_ADMIN_ROOT, HA_LEGACY_ADMIN_ROOT):
-        missing = requests.get(f"{node.url}{root}{path}", timeout=10)
-        assert missing.status_code == 401, root
-        wrong = requests.get(
-            f"{node.url}{root}{path}",
-            headers={"Authorization": "Bearer wrong-token"},
-            timeout=10,
-        )
-        assert wrong.status_code == 401, root
+    url = f"{node.url}{HA_ADMIN_ROOT}{path}"
+    missing = requests.get(url, timeout=10)
+    assert missing.status_code == 401, url
+    wrong = requests.get(
+        url,
+        headers={"Authorization": "Bearer wrong-token"},
+        timeout=10,
+    )
+    assert wrong.status_code == 401, url
 
 
-def _assert_legacy_admin_alias(node: HAStandaloneNode, path: str) -> None:
-    """The deprecated /admin/v1/ha prefix must answer exactly like the canonical one."""
-    canonical = node.admin_get(path)
+def _assert_removed_admin_route(node: HAStandaloneNode, path: str) -> None:
     legacy = requests.get(
         f"{node.url}{HA_LEGACY_ADMIN_ROOT}{path}",
         headers=node.admin_headers(),
         timeout=10,
     )
-    assert legacy.status_code == 200, legacy.text
-    body = legacy.json()
-    assert body["schema_version"] == canonical["schema_version"]
-    assert body["snapshot"]["identity"] == canonical["snapshot"]["identity"]
+    assert legacy.status_code == 404, legacy.text
 
 
 def _assert_internal_replication_requires_bearer(node: HAStandaloneNode) -> None:
@@ -1301,7 +1385,7 @@ def test_standby_streams_public_writes_restarts_and_rejects_writes(
     ha_cluster.configure_table_identity(shard_id=shard_id, table_id=table_id)
     ha_cluster.primary.start()
     _assert_admin_requires_bearer(ha_cluster.primary, "/primary/status")
-    _assert_legacy_admin_alias(ha_cluster.primary, "/primary/status")
+    _assert_removed_admin_route(ha_cluster.primary, "/primary/status")
     _assert_internal_replication_requires_bearer(ha_cluster.primary)
 
     seed = ha_cluster.seed_standby_catalog_from_primary()

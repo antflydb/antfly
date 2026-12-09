@@ -337,6 +337,7 @@ pub const WriteProfile = struct {
     save_node_calls: u64 = 0,
     update_parent_calls: u64 = 0,
     split_leaf_calls: u64 = 0,
+    nonroot_split_leaf_calls: u64 = 0,
     split_internal_calls: u64 = 0,
     deferred_leaf_split_publish_windows: u64 = 0,
     deferred_leaf_split_steps: u64 = 0,

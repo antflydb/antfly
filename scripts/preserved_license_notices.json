@@ -8,21 +8,6 @@
   "zig/lib/httpx/src/tls/client_compat.zig": {
     "file": "LICENSES/third-party/Zig-TLS-MIT.txt"
   },
-  "zig/deps/lmdb/LICENSE": {
-    "file": "LICENSES/third-party/OpenLDAP-2.8.txt"
-  },
-  "zig/deps/lmdb/lmdb.h": {
-    "file": "LICENSES/third-party/LMDB-lmdb-h-notice.txt"
-  },
-  "zig/deps/lmdb/mdb.c": {
-    "file": "LICENSES/third-party/LMDB-mdb-c-notice.txt"
-  },
-  "zig/deps/lmdb/midl.c": {
-    "file": "LICENSES/third-party/LMDB-midl-c-notice.txt"
-  },
-  "zig/deps/lmdb/midl.h": {
-    "file": "LICENSES/third-party/LMDB-midl-h-notice.txt"
-  },
   "zig/lib/pdf/fonts/roboto/COPYRIGHT.txt": {
     "file": "LICENSES/third-party/Roboto-COPYRIGHT.txt"
   },

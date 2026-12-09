@@ -66,7 +66,7 @@ func (r *Runner) microsoftDeltaRuntime(ctx context.Context, source Source, conne
 }
 func (r *Runner) microsoftGraphPublicationReference(source Source, connection Connection) (*MicrosoftGraphReference, error) {
 	var state runState
-	if loadJSON(filepath.Join(r.StateDir, source.ID+".json"), &state, 256<<20) != nil {
+	if loadRootJSON(r.StateDir, source.ID+".json", &state, 256<<20) != nil {
 		return nil, errMicrosoftGraphState
 	}
 	hash, err := sourceConfigurationHash(source, connection)
@@ -96,7 +96,7 @@ func (r *Runner) verifyMicrosoftGraphPublication(source Source, connection Conne
 			return err
 		}
 		var receipt completedPublication
-		if loadJSON(filepath.Join(r.StateDir, source.ID+".publication.json"), &receipt, 1<<20) != nil || receipt.Identity != identity || receipt.Endpoint != r.Profile.Endpoint || receipt.Table != source.Table || receipt.SourceID != source.ID || receipt.Revision != publication || receipt.MicrosoftGraph == nil || receipt.MicrosoftGraph.Generation != generation {
+		if loadRootJSON(r.StateDir, source.ID+".publication.json", &receipt, 1<<20) != nil || receipt.Identity != identity || receipt.Endpoint != r.Profile.Endpoint || receipt.Table != source.Table || receipt.SourceID != source.ID || receipt.Revision != publication || receipt.MicrosoftGraph == nil || receipt.MicrosoftGraph.Generation != generation {
 			return errMicrosoftGraphState
 		}
 		ref, err := r.microsoftGraphPublicationReference(source, connection)
@@ -126,7 +126,7 @@ func (r *Runner) prepareMicrosoftDelta(ctx context.Context, source Source, conne
 	}
 	publication := ""
 	var expected *MicrosoftGraphReference
-	if loadJSON(filepath.Join(r.StateDir, source.ID+".publication.json"), &receipt, 1<<20) == nil && receipt.Identity == identity && receipt.Endpoint == r.Profile.Endpoint && receipt.Table == source.Table && receipt.SourceID == source.ID && receipt.MicrosoftGraph != nil {
+	if loadRootJSON(r.StateDir, source.ID+".publication.json", &receipt, 1<<20) == nil && receipt.Identity == identity && receipt.Endpoint == r.Profile.Endpoint && receipt.Table == source.Table && receipt.SourceID == source.ID && receipt.MicrosoftGraph != nil {
 		publication = receipt.Revision
 		expected = receipt.MicrosoftGraph
 	}

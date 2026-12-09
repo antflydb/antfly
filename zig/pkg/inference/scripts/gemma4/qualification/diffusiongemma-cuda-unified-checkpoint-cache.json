@@ -1,0 +1,62 @@
+{
+  "before": {
+    "driver_free": 65464393728,
+    "driver_total": 130660974592,
+    "host": {
+      "MemFree": 65464393728,
+      "MemAvailable": 124903489536,
+      "Cached": 59319566336
+    }
+  },
+  "warm": {
+    "driver_free": 62941700096,
+    "driver_total": 130660974592,
+    "host": {
+      "MemFree": 62941700096,
+      "MemAvailable": 124880343040,
+      "Cached": 61819113472
+    }
+  },
+  "after_clean_checkpoint_eviction": {
+    "driver_free": 113488887808,
+    "driver_total": 130660974592,
+    "host": {
+      "MemFree": 113488887808,
+      "MemAvailable": 124877512704,
+      "Cached": 11279556608
+    }
+  },
+  "checkpoint_bytes": 50540836096,
+  "host": "glowworm",
+  "cuda_gpu": "GB10",
+  "executable_sha256": "c897ada8fee6c0cdd23b70744a03449229d6b88e4c88e1f97bc9cfc6f19280bc",
+  "cold_public_paris_exact_grouped": {
+    "mode": "grouped",
+    "prompt": "paris",
+    "rep": 0,
+    "wall_s": 143.02198533690535,
+    "ids_match": true,
+    "text_matches": true,
+    "timing": {
+      "peak_cuda_owned_device_buffer_bytes": 60184731760,
+      "peak_metal_owned_tensor_bytes": null,
+      "peak_process_rss_bytes": 5969035264,
+      "model_dir": "/home/ajroetker/antfly/.benchmark-results/diffusiongemma/text-bf16.gguf",
+      "architecture": "diffusion-gemma",
+      "prompt_tokens": 22,
+      "output_tokens": 5,
+      "committed_blocks": 1,
+      "decoder_passes": 2,
+      "finish_reason": "eos",
+      "load_and_prompt_ns": 117340509205,
+      "media_projection_ns": 0,
+      "prompt_prefill_ns": 5404569863,
+      "refinement_ns": 19274811969,
+      "committed_block_encode_ns": 0,
+      "request_ns": 24681065640,
+      "total_ns": 142021574845,
+      "first_commit_ns": 142019910477,
+      "first_visible_ns": 142021417616
+    }
+  }
+}

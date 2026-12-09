@@ -1264,6 +1264,7 @@ pub fn encodeStoredCreateTableRequestAlloc(alloc: std.mem.Allocator, req: Create
 
 pub fn validateCreateSchemaVersion(value: std.json.Value, comptime allow_normalized_version_zero: bool) !void {
     if (value != .object) return error.InvalidCreateTableRequest;
+    if (!allow_normalized_version_zero and @import("antfly_local_sources").schema_table_schema_impl.hasFlatTtlFields(value)) return error.InvalidCreateTableSchemaRequest;
     const version = value.object.get("version") orelse return;
     switch (version) {
         .null => return,
@@ -1737,6 +1738,9 @@ pub fn mergeSchemaPatchDocumentAlloc(
     const patch = std.json.parseFromSliceLeaky(std.json.Value, arena, patch_json, .{ .parse_numbers = false }) catch
         return error.InvalidSchemaUpdateRequest;
     if (current != .object or patch != .object) return error.InvalidSchemaUpdateRequest;
+    const schema_impl = @import("antfly_local_sources").schema_table_schema_impl;
+    if (schema_impl.hasFlatTtlFields(patch)) return error.InvalidSchemaUpdateRequest;
+    try schema_impl.normalizeStoredTtl(arena, &current);
     try schema_mod.table_triggers.rejectPublic(patch);
     _ = current.object.orderedRemove("sql_triggers");
     if (patch.object.get("version")) |version| {
@@ -2214,6 +2218,7 @@ pub fn routeQueryRequestToActiveReadIndex(
     table: *const metadata_table_manager.TableRecord,
     req: *db_mod.types.SearchRequest,
 ) !void {
+    try fillDefaultNamedTextIndexes(alloc, table, req);
     try validateNamedFullTextQueryIndexes(alloc, table.indexes_json, req.full_text_queries);
     if (!queryNeedsPrimaryTextIndex(req.*)) return;
 
@@ -2308,6 +2313,27 @@ test "schema validation publication routes exact retained text generation with n
     const named = (try selectActiveFullTextIndexName(a, &missing)).?;
     defer a.free(named);
     try std.testing.expectEqualStrings("title", named);
+}
+
+/// Text lists from `retrievers` without their own index use the table's
+/// active full-text index, as a lone `full_text_search` does.
+fn fillDefaultNamedTextIndexes(
+    alloc: std.mem.Allocator,
+    table: *const metadata_table_manager.TableRecord,
+    req: *db_mod.types.SearchRequest,
+) !void {
+    const needs_default = for (req.full_text_queries) |query| {
+        if (query.index_name.len == 0) break true;
+    } else false;
+    if (!needs_default) return;
+    const active_name = (try selectActiveFullTextIndexName(alloc, table)) orelse return error.InvalidQueryRequest;
+    defer alloc.free(active_name);
+    for (@constCast(req.full_text_queries)) |*query| {
+        if (query.index_name.len != 0) continue;
+        const owned = try alloc.dupe(u8, active_name);
+        alloc.free(query.index_name);
+        query.index_name = owned;
+    }
 }
 
 fn validateNamedFullTextQueryIndexes(
@@ -3052,7 +3078,16 @@ fn parseOptionalTableSchema(alloc: std.mem.Allocator, schema_json: []const u8) !
 }
 
 fn parseTableSchema(alloc: std.mem.Allocator, schema_json: []const u8) !schema_openapi.TableSchema {
-    var schema = try std.json.parseFromSliceLeaky(schema_openapi.TableSchema, alloc, schema_json, .{
+    var scratch: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch.deinit();
+    const temporary = scratch.allocator();
+    var value = try std.json.parseFromSliceLeaky(std.json.Value, temporary, schema_json, .{ .parse_numbers = false });
+    const schema_impl = @import("antfly_local_sources").schema_table_schema_impl;
+    const canonical = if (schema_impl.hasFlatTtlFields(value)) blk: {
+        try schema_impl.normalizeStoredTtl(temporary, &value);
+        break :blk try std.json.Stringify.valueAlloc(temporary, value, .{});
+    } else schema_json;
+    var schema = try std.json.parseFromSliceLeaky(schema_openapi.TableSchema, alloc, canonical, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
         .parse_numbers = false,
@@ -4447,29 +4482,9 @@ pub fn normalizeSchemaVersion(alloc: std.mem.Allocator, schema_json: []const u8,
 
 // Birth versions are metadata-owned. Legacy writers can copy unknown schema
 // fields, so accept the map only at the exact version at which it was stamped.
-const IndexLifetimes = struct {
-    version: u32,
-    births: std.json.ArrayHashMap(u32),
-};
-const index_lifetimes_field = "x-antfly-index-lifetimes";
-
-/// These fields describe catalog object history and never change row semantics.
-pub fn removeBindingHistory(root: *std.json.ObjectMap) void {
-    _ = root.orderedRemove(index_lifetimes_field);
-    _ = root.orderedRemove("x-antfly-column-lineage");
-}
-const IndexLifetimesProjection = struct {
-    version: u32 = 0,
-    @"x-antfly-index-lifetimes": ?IndexLifetimes = null,
-    fn birth(self: @This(), name: []const u8) u32 {
-        if (self.@"x-antfly-index-lifetimes") |stamp| {
-            if (stamp.version == self.version) if (stamp.births.map.get(name)) |v| {
-                if (v <= self.version) return v;
-            };
-        }
-        return self.version;
-    }
-};
+const IndexLifetimesProjection = schema_mod.binding_history.IndexLifetimesProjection;
+pub const removeBindingHistory = schema_mod.binding_history.removeBindingHistory;
+const stampSchemaLifetimes = schema_mod.binding_history.stampSchemaLifetimes;
 
 pub fn indexBirthVersion(alloc: std.mem.Allocator, schema: []const u8, name: []const u8) !u32 {
     var projection = std.json.parseFromSlice(IndexLifetimesProjection, alloc, schema, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -4478,91 +4493,6 @@ pub fn indexBirthVersion(alloc: std.mem.Allocator, schema: []const u8, name: []c
     };
     defer projection.deinit();
     return projection.value.birth(name);
-}
-
-// Only a surviving relational row shape carries continuity across versions.
-fn rowProperties(root: std.json.ObjectMap) ?std.json.ObjectMap {
-    const mode = root.get("storage_mode") orelse return null;
-    if (mode != .string or !std.mem.eql(u8, mode.string, "relational")) return null;
-    const name = root.get("default_type") orelse return null;
-    const definitions = root.get("document_schemas") orelse return null;
-    if (name != .string or definitions != .object) return null;
-    const row = definitions.object.get(name.string) orelse return null;
-    if (row != .object) return null;
-    const schema = row.object.get("schema") orelse return null;
-    if (schema != .object) return null;
-    const properties = schema.object.get("properties") orelse return null;
-    return if (properties == .object) properties.object else null;
-}
-
-fn stampColumnLineage(a: std.mem.Allocator, root: *std.json.ObjectMap, old: std.json.ObjectMap, version: u32) !void {
-    const prior = old.get("version") orelse std.json.Value{ .integer = 0 };
-    const prior_version = switch (prior) {
-        .integer => |v| std.math.cast(u32, v) orelse return,
-        .number_string => |v| std.fmt.parseInt(u32, v, 10) catch return,
-        else => return,
-    };
-    if (prior_version > version) return;
-    // Equal versions already passed whole-schema semantic equality in
-    // applySchemaRecord. Optional defaults can have different JSON spellings.
-    if (prior_version < version) {
-        const before = rowProperties(old) orelse return;
-        const after = rowProperties(root.*) orelse return;
-        if (!json_helpers.jsonValuesEqual(old.get("default_type").?, root.get("default_type").?)) return;
-        var it = before.iterator();
-        while (it.next()) |entry| {
-            const current = after.get(entry.key_ptr.*) orelse return;
-            if (!json_helpers.jsonValuesEqual(entry.value_ptr.*, current)) return;
-        }
-    }
-    const start = schema_mod.columnLineage(old, prior_version);
-    // A no-op carries forward only a lineage the predecessor actually had.
-    if (start == version) return;
-    var stamp: std.json.ObjectMap = .empty;
-    try stamp.put(a, "version", .{ .integer = version });
-    try stamp.put(a, "start", .{ .integer = start });
-    try root.put(a, "x-antfly-column-lineage", .{ .object = stamp });
-}
-
-fn stampSchemaLifetimes(a: std.mem.Allocator, root: *std.json.ObjectMap, previous: []const u8, version: u32) !void {
-    if (rowProperties(root.*) == null and root.get("relational_indexes") == null) return;
-    const source = if (previous.len == 0) "{}" else previous;
-    const old = std.json.parseFromSliceLeaky(std.json.Value, a, source, .{ .parse_numbers = false }) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return,
-    };
-    if (old != .object) return;
-    try stampColumnLineage(a, root, old.object, version);
-    const indexes = root.get("relational_indexes") orelse return;
-    if (indexes != .array or indexes.array.items.len == 0) return;
-    const projection = std.json.parseFromSliceLeaky(IndexLifetimesProjection, a, source, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return,
-    };
-    var definitions: std.StringHashMapUnmanaged(std.json.Value) = .empty;
-    if (old.object.get("relational_indexes")) |prior| if (prior == .array) {
-        for (prior.array.items) |item| {
-            if (item != .object) continue;
-            const name = item.object.get("name") orelse continue;
-            if (name == .string) try definitions.put(a, name.string, item);
-        }
-    };
-    var births: std.json.ObjectMap = .empty;
-    for (indexes.array.items) |item| {
-        if (item != .object) return error.InvalidSchemaUpdateRequest;
-        const key = item.object.get("name") orelse return error.InvalidSchemaUpdateRequest;
-        if (key != .string) return error.InvalidSchemaUpdateRequest;
-        const name = key.string;
-        const prior = definitions.get(name) orelse continue;
-        if (json_helpers.jsonValuesEqual(prior, item)) {
-            try births.put(a, name, .{ .integer = projection.birth(name) });
-        }
-    }
-    if (births.count() == 0) return;
-    var stamp: std.json.ObjectMap = .empty;
-    try stamp.put(a, "version", .{ .integer = version });
-    try stamp.put(a, "births", .{ .object = births });
-    try root.put(a, index_lifetimes_field, .{ .object = stamp });
 }
 
 test "SQL index DDL birth survives compatible updates and resets after removal or replacement" {
@@ -4586,7 +4516,7 @@ test "SQL index DDL birth survives compatible updates and resets after removal o
     try std.testing.expectEqual(@as(u32, 7), try indexBirthVersion(a, recreated, "ix"));
 }
 
-fn normalizeSchemaWithPredecessor(alloc: std.mem.Allocator, schema_json: []const u8, version: u32, predecessor: ?[]const u8) ![]u8 {
+pub fn normalizeSchemaWithPredecessor(alloc: std.mem.Allocator, schema_json: []const u8, version: u32, predecessor: ?[]const u8) ![]u8 {
     return normalizeSchemaRecord(alloc, schema_json, version, predecessor, .lineage_v1);
 }
 
@@ -7506,4 +7436,23 @@ test "system catalog cached capabilities retain shorthand scalar source names" {
         }
         try std.testing.expect(found);
     }
+}
+
+test "schema patch preserves and clears stored v0.3 TTL" {
+    const alloc = std.testing.allocator;
+    const old = "{\"ttl_duration_ns\":2000000000,\"ttl_field\":\"expires\"}";
+    const merged = try mergeSchemaPatchRequest(alloc, old, "{}");
+    defer alloc.free(merged);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, merged, .{});
+    defer parsed.deinit();
+    const ttl = parsed.value.object.get("ttl").?.object;
+    try std.testing.expectEqualStrings("expires", ttl.get("field").?.string);
+    try std.testing.expectEqualStrings("2000000000ns", ttl.get("duration").?.string);
+    const cleared = try mergeSchemaPatchRequest(alloc, old, "{\"ttl\":null}");
+    defer alloc.free(cleared);
+    var result = try std.json.parseFromSlice(std.json.Value, alloc, cleared, .{});
+    defer result.deinit();
+    try std.testing.expect(!result.value.object.contains("ttl_duration_ns"));
+    try std.testing.expect((result.value.object.get("ttl") orelse .null) == .null);
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, mergeSchemaPatchRequest(alloc, old, "{\"ttl_field\":\"other\"}"));
 }

@@ -13,6 +13,7 @@ export interface User {
 
 export interface AuthContextType {
   user: User | null;
+  credentials?: { username: string; password: string } | null;
   isAuthenticated: boolean;
   isLoading: boolean;
   error: string | null;

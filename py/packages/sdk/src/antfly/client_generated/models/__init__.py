@@ -39,11 +39,6 @@ from .algebraic_index_stats_promotion import AlgebraicIndexStatsPromotion
 from .algebraic_index_stats_resolution import AlgebraicIndexStatsResolution
 from .algebraic_index_stats_resolver_replay import AlgebraicIndexStatsResolverReplay
 from .algebraic_index_stats_source_artifact import AlgebraicIndexStatsSourceArtifact
-from .analyses import Analyses
-from .analyses_result import AnalysesResult
-from .answer_agent_request import AnswerAgentRequest
-from .answer_agent_result import AnswerAgentResult
-from .answer_agent_steps import AnswerAgentSteps
 from .antfly_chunker_config import AntflyChunkerConfig
 from .antfly_embedder_config import AntflyEmbedderConfig
 from .antfly_embedder_config_provider import AntflyEmbedderConfigProvider
@@ -234,7 +229,6 @@ from .cluster_status_deployment_mode import ClusterStatusDeploymentMode
 from .cluster_topology import ClusterTopology
 from .cluster_topology_deployment_mode import ClusterTopologyDeploymentMode
 from .cohere_embedder_config import CohereEmbedderConfig
-from .cohere_embedder_config_input_type import CohereEmbedderConfigInputType
 from .cohere_embedder_config_provider import CohereEmbedderConfigProvider
 from .cohere_embedder_config_truncate import CohereEmbedderConfigTruncate
 from .cohere_reranker_config import CohereRerankerConfig
@@ -246,7 +240,6 @@ from .composed_query_source import ComposedQuerySource
 from .composed_source_overlay import ComposedSourceOverlay
 from .composed_table_source import ComposedTableSource
 from .confidence_step_config import ConfidenceStepConfig
-from .config import Config
 from .configure_extension_request import ConfigureExtensionRequest
 from .conjunction_query import ConjunctionQuery
 from .connected_model import ConnectedModel
@@ -686,6 +679,8 @@ from .extraction_long_document_metadata_window_policy import ExtractionLongDocum
 from .extraction_long_document_options import ExtractionLongDocumentOptions
 from .extraction_long_document_options_mode import ExtractionLongDocumentOptionsMode
 from .extraction_long_document_options_record_identity import ExtractionLongDocumentOptionsRecordIdentity
+from .extraction_model_attribution import ExtractionModelAttribution
+from .extraction_model_attribution_revision_source import ExtractionModelAttributionRevisionSource
 from .extraction_object import ExtractionObject
 from .extraction_object_probability_source import ExtractionObjectProbabilitySource
 from .extraction_object_structure_metadata import ExtractionObjectStructureMetadata
@@ -694,6 +689,8 @@ from .extraction_offset_unit import ExtractionOffsetUnit
 from .extraction_options import ExtractionOptions
 from .extraction_options_overlap import ExtractionOptionsOverlap
 from .extraction_options_word_splitter import ExtractionOptionsWordSplitter
+from .extraction_provenance import ExtractionProvenance
+from .extraction_provenance_version import ExtractionProvenanceVersion
 from .extraction_provider import ExtractionProvider
 from .extraction_reader_options import ExtractionReaderOptions
 from .extraction_record_metadata import ExtractionRecordMetadata
@@ -857,7 +854,6 @@ from .graph_artifact_node_mapping_config import GraphArtifactNodeMappingConfig
 from .graph_artifact_node_mapping_config_model import GraphArtifactNodeMappingConfigModel
 from .graph_artifact_producer_config import GraphArtifactProducerConfig
 from .graph_artifact_producer_config_kind import GraphArtifactProducerConfigKind
-from .graph_artifact_producer_config_producer_json import GraphArtifactProducerConfigProducerJson
 from .graph_artifact_producer_source_config import GraphArtifactProducerSourceConfig
 from .graph_artifact_producer_source_config_type import GraphArtifactProducerSourceConfigType
 from .graph_artifact_source_config import GraphArtifactSourceConfig
@@ -982,8 +978,6 @@ from .graph_paths_result import GraphPathsResult
 from .graph_paths_result_kind import GraphPathsResultKind
 from .graph_queries import GraphQueries
 from .graph_query_limits import GraphQueryLimits
-from .graph_query_params import GraphQueryParams
-from .graph_query_params_algorithm_params import GraphQueryParamsAlgorithmParams
 from .graph_query_request import GraphQueryRequest
 from .graph_query_request_parameters import GraphQueryRequestParameters
 from .graph_query_result import GraphQueryResult
@@ -991,7 +985,6 @@ from .graph_query_result_plan_item import GraphQueryResultPlanItem
 from .graph_query_result_wire_version import GraphQueryResultWireVersion
 from .graph_query_results import GraphQueryResults
 from .graph_query_stats import GraphQueryStats
-from .graph_query_type import GraphQueryType
 from .graph_query_unsupported_error import GraphQueryUnsupportedError
 from .graph_query_unsupported_error_error import GraphQueryUnsupportedErrorError
 from .graph_query_unsupported_error_reason import GraphQueryUnsupportedErrorReason
@@ -1069,6 +1062,7 @@ from .hierarchy_evidence import HierarchyEvidence
 from .hierarchy_evidence_canonical import HierarchyEvidenceCanonical
 from .hierarchy_evidence_mention import HierarchyEvidenceMention
 from .hierarchy_group_by import HierarchyGroupBy
+from .hierarchy_group_by_field import HierarchyGroupByField
 from .hierarchy_group_by_level import HierarchyGroupByLevel
 from .hierarchy_match_context import HierarchyMatchContext
 from .hierarchy_match_hit import HierarchyMatchHit
@@ -1187,7 +1181,6 @@ from .inference_document_table_origin import InferenceDocumentTableOrigin
 from .inference_embed_request import InferenceEmbedRequest
 from .inference_embed_request_encoding_format import InferenceEmbedRequestEncodingFormat
 from .inference_embed_request_error_policy import InferenceEmbedRequestErrorPolicy
-from .inference_embed_request_input_type import InferenceEmbedRequestInputType
 from .inference_embed_request_task_type import InferenceEmbedRequestTaskType
 from .inference_embed_response import InferenceEmbedResponse
 from .inference_embed_response_object import InferenceEmbedResponseObject
@@ -1300,6 +1293,10 @@ from .inference_read_result_origin import InferenceReadResultOrigin
 from .inference_read_result_raster_to_source_type_0 import InferenceReadResultRasterToSourceType0
 from .inference_read_result_status import InferenceReadResultStatus
 from .inference_read_result_transform import InferenceReadResultTransform
+from .inference_reader_attribution import InferenceReaderAttribution
+from .inference_reader_attribution_revision_source import InferenceReaderAttributionRevisionSource
+from .inference_reader_evidence import InferenceReaderEvidence
+from .inference_reader_evidence_kind import InferenceReaderEvidenceKind
 from .inference_request_limits_config import InferenceRequestLimitsConfig
 from .inference_rerank_object import InferenceRerankObject
 from .inference_rerank_object_object import InferenceRerankObjectObject
@@ -1321,6 +1318,7 @@ from .inference_text_content_part import InferenceTextContentPart
 from .inference_text_content_part_type import InferenceTextContentPartType
 from .inference_text_region import InferenceTextRegion
 from .inference_text_region_children_item import InferenceTextRegionChildrenItem
+from .inference_text_region_coordinate_space import InferenceTextRegionCoordinateSpace
 from .inference_text_region_fields_type_0 import InferenceTextRegionFieldsType0
 from .inference_text_region_origin import InferenceTextRegionOrigin
 from .inference_tool import InferenceTool
@@ -1389,17 +1387,6 @@ from .leann_index_config import LeannIndexConfig
 from .leann_index_config_media_vectors import LeannIndexConfigMediaVectors
 from .leann_index_config_quantizer import LeannIndexConfigQuantizer
 from .leann_index_config_vector_storage import LeannIndexConfigVectorStorage
-from .legacy_graph_document_query import LegacyGraphDocumentQuery
-from .legacy_graph_node_selector import LegacyGraphNodeSelector
-from .legacy_graph_query import LegacyGraphQuery
-from .legacy_graph_query_metric_freshness import LegacyGraphQueryMetricFreshness
-from .legacy_graph_result_node import LegacyGraphResultNode
-from .legacy_graph_result_node_document import LegacyGraphResultNodeDocument
-from .legacy_graph_result_node_evidence import LegacyGraphResultNodeEvidence
-from .legacy_graph_search_result import LegacyGraphSearchResult
-from .legacy_graph_search_result_kind import LegacyGraphSearchResultKind
-from .legacy_graph_search_result_metric_status import LegacyGraphSearchResultMetricStatus
-from .level import Level
 from .linear_merge_page_status import LinearMergePageStatus
 from .linear_merge_request import LinearMergeRequest
 from .linear_merge_request_records import LinearMergeRequestRecords
@@ -2149,7 +2136,6 @@ from .multi_match_body_type import MultiMatchBodyType
 from .multi_match_query import MultiMatchQuery
 from .multi_phrase_query import MultiPhraseQuery
 from .namespace_catalog_record import NamespaceCatalogRecord
-from .node_filter import NodeFilter
 from .numeric_range_query import NumericRangeQuery
 from .ollama_embedder_config import OllamaEmbedderConfig
 from .ollama_embedder_config_provider import OllamaEmbedderConfigProvider
@@ -2171,18 +2157,8 @@ from .package_dependency import PackageDependency
 from .package_kind import PackageKind
 from .package_manifest import PackageManifest
 from .package_manifest_manifest_api_version import PackageManifestManifestApiVersion
-from .path import Path
-from .path_edge import PathEdge
-from .path_edge_metadata import PathEdgeMetadata
-from .path_find_request import PathFindRequest
-from .path_find_result import PathFindResult
-from .path_find_weight_mode import PathFindWeightMode
-from .path_weight_mode import PathWeightMode
-from .pattern_edge_step import PatternEdgeStep
-from .pattern_match import PatternMatch
-from .pattern_match_bindings import PatternMatchBindings
-from .pattern_match_computed import PatternMatchComputed
-from .pattern_step import PatternStep
+from .pdf_page_fragment_review import PdfPageFragmentReview
+from .pdf_page_review_fragment import PdfPageReviewFragment
 from .permission import Permission
 from .permission_type import PermissionType
 from .phrase_query import PhraseQuery
@@ -2309,12 +2285,16 @@ from .query_candidate_budget_exceeded_error_status import QueryCandidateBudgetEx
 from .query_dependency_error import QueryDependencyError
 from .query_dependency_error_code import QueryDependencyErrorCode
 from .query_evaluation import QueryEvaluation
+from .query_evaluation_aggregation_scope import QueryEvaluationAggregationScope
 from .query_evaluation_aggregations import QueryEvaluationAggregations
 from .query_evaluation_aggregations_additional_property import QueryEvaluationAggregationsAdditionalProperty
 from .query_evaluation_aggregations_additional_property_type import QueryEvaluationAggregationsAdditionalPropertyType
 from .query_evaluation_compute import QueryEvaluationCompute
 from .query_evaluation_order_by_item import QueryEvaluationOrderByItem
+from .query_evaluation_projection import QueryEvaluationProjection
 from .query_evaluation_scope import QueryEvaluationScope
+from .query_evaluation_stage import QueryEvaluationStage
+from .query_evaluation_stage_scope import QueryEvaluationStageScope
 from .query_evaluation_where import QueryEvaluationWhere
 from .query_execution import QueryExecution
 from .query_expression import QueryExpression
@@ -2325,6 +2305,8 @@ from .query_filter_error import QueryFilterError
 from .query_filter_error_error import QueryFilterErrorError
 from .query_filter_error_field import QueryFilterErrorField
 from .query_filter_error_status import QueryFilterErrorStatus
+from .query_fusion import QueryFusion
+from .query_fusion_weights import QueryFusionWeights
 from .query_hierarchy import QueryHierarchy
 from .query_highlight import QueryHighlight
 from .query_hit import QueryHit
@@ -2349,19 +2331,26 @@ from .query_profile_value_verification_plans_item_operation import QueryProfileV
 from .query_profile_value_verification_plans_item_verification import QueryProfileValueVerificationPlansItemVerification
 from .query_request import QueryRequest
 from .query_request_aggregations import QueryRequestAggregations
+from .query_request_computed import QueryRequestComputed
+from .query_request_computed_additional_property import QueryRequestComputedAdditionalProperty
 from .query_request_embeddings import QueryRequestEmbeddings
 from .query_request_foreign_sources import QueryRequestForeignSources
 from .query_request_params import QueryRequestParams
+from .query_request_post_filter import QueryRequestPostFilter
 from .query_request_query import QueryRequestQuery
+from .query_request_retrievers import QueryRequestRetrievers
 from .query_request_select import QueryRequestSelect
+from .query_rerank_stage import QueryRerankStage
 from .query_responses import QueryResponses
 from .query_result import QueryResult
 from .query_result_base import QueryResultBase
 from .query_result_base_aggregations import QueryResultBaseAggregations
-from .query_result_base_analyses import QueryResultBaseAnalyses
 from .query_result_base_evaluation import QueryResultBaseEvaluation
 from .query_result_base_graph_metric_results import QueryResultBaseGraphMetricResults
 from .query_result_base_source_ranking import QueryResultBaseSourceRanking
+from .query_retriever import QueryRetriever
+from .query_retriever_filter import QueryRetrieverFilter
+from .query_retriever_traverse import QueryRetrieverTraverse
 from .query_score_details import QueryScoreDetails
 from .query_strategy import QueryStrategy
 from .query_string_query import QueryStringQuery
@@ -2372,6 +2361,10 @@ from .query_table_privacy_findings_response_428 import QueryTablePrivacyFindings
 from .query_temporarily_unavailable_error import QueryTemporarilyUnavailableError
 from .query_temporarily_unavailable_error_code import QueryTemporarilyUnavailableErrorCode
 from .rate_limit_config import RateLimitConfig
+from .reachable_query import ReachableQuery
+from .reachable_query_reachable import ReachableQueryReachable
+from .reachable_query_reachable_direction import ReachableQueryReachableDirection
+from .reachable_start import ReachableStart
 from .read_receipt import ReadReceipt
 from .read_requirements import ReadRequirements
 from .read_requirements_visibility import ReadRequirementsVisibility
@@ -2587,6 +2580,7 @@ from .seed_outcome_outcome import SeedOutcomeOutcome
 from .seed_outcome_via import SeedOutcomeVia
 from .seed_plan_response import SeedPlanResponse
 from .semantic_query_mode import SemanticQueryMode
+from .semantic_retriever import SemanticRetriever
 from .serper_search_config import SerperSearchConfig
 from .serper_search_config_provider import SerperSearchConfigProvider
 from .serper_search_config_search_type import SerperSearchConfigSearchType
@@ -2596,6 +2590,8 @@ from .set_subject_row_filter_body import SetSubjectRowFilterBody
 from .shard_config import ShardConfig
 from .shards_profile import ShardsProfile
 from .significance_algorithm import SignificanceAlgorithm
+from .similar_query import SimilarQuery
+from .similar_query_similar import SimilarQuerySimilar
 from .sort_field import SortField
 from .sort_profile import SortProfile
 from .sort_profile_candidate_source import SortProfileCandidateSource
@@ -2687,12 +2683,6 @@ from .start_table_privacy_scan_response_409 import StartTablePrivacyScanResponse
 from .start_table_privacy_scan_response_412 import StartTablePrivacyScanResponse412
 from .start_table_privacy_scan_response_422 import StartTablePrivacyScanResponse422
 from .start_table_privacy_scan_response_428 import StartTablePrivacyScanResponse428
-from .stateful_graph_query_results import StatefulGraphQueryResults
-from .stateful_query_request import StatefulQueryRequest
-from .stateful_query_request_expand_strategy import StatefulQueryRequestExpandStrategy
-from .stateful_query_request_graph_searches import StatefulQueryRequestGraphSearches
-from .stateful_query_responses import StatefulQueryResponses
-from .stateful_query_result import StatefulQueryResult
 from .storage_maintenance_capabilities import StorageMaintenanceCapabilities
 from .storage_resource_exhausted_error import StorageResourceExhaustedError
 from .storage_resource_exhausted_error_code import StorageResourceExhaustedErrorCode
@@ -2705,7 +2695,6 @@ from .store_root_enrollment_request import StoreRootEnrollmentRequest
 from .stream_transcription_audio_format import StreamTranscriptionAudioFormat
 from .stt_config import STTConfig
 from .stt_provider import STTProvider
-from .style import Style
 from .success_message import SuccessMessage
 from .sync_level import SyncLevel
 from .table import Table
@@ -2769,6 +2758,8 @@ from .text_box_seed import TextBoxSeed
 from .text_chunk_options import TextChunkOptions
 from .text_content_part import TextContentPart
 from .text_content_part_type import TextContentPartType
+from .text_retriever import TextRetriever
+from .text_retriever_query import TextRetrieverQuery
 from .tool_call import ToolCall
 from .tool_call_extra_content import ToolCallExtraContent
 from .tool_call_function import ToolCallFunction
@@ -2834,7 +2825,6 @@ from .transform_op_type import TransformOpType
 from .traversal_result import TraversalResult
 from .traversal_result_document import TraversalResultDocument
 from .traversal_rules import TraversalRules
-from .traverse_response import TraverseResponse
 from .ttl_config import TtlConfig
 from .unsupported_hierarchy_grouping_error import UnsupportedHierarchyGroupingError
 from .unsupported_hierarchy_grouping_error_action import UnsupportedHierarchyGroupingErrorAction
@@ -2921,11 +2911,6 @@ __all__ = (
     "AlgebraicIndexStatsResolution",
     "AlgebraicIndexStatsResolverReplay",
     "AlgebraicIndexStatsSourceArtifact",
-    "Analyses",
-    "AnalysesResult",
-    "AnswerAgentRequest",
-    "AnswerAgentResult",
-    "AnswerAgentSteps",
     "AntflyChunkerConfig",
     "AntflyEmbedderConfig",
     "AntflyEmbedderConfigProvider",
@@ -3116,7 +3101,6 @@ __all__ = (
     "ClusterTopology",
     "ClusterTopologyDeploymentMode",
     "CohereEmbedderConfig",
-    "CohereEmbedderConfigInputType",
     "CohereEmbedderConfigProvider",
     "CohereEmbedderConfigTruncate",
     "CohereRerankerConfig",
@@ -3128,7 +3112,6 @@ __all__ = (
     "ComposedSourceOverlay",
     "ComposedTableSource",
     "ConfidenceStepConfig",
-    "Config",
     "ConfigureExtensionRequest",
     "ConjunctionQuery",
     "ConnectedModel",
@@ -3560,6 +3543,8 @@ __all__ = (
     "ExtractionLongDocumentOptions",
     "ExtractionLongDocumentOptionsMode",
     "ExtractionLongDocumentOptionsRecordIdentity",
+    "ExtractionModelAttribution",
+    "ExtractionModelAttributionRevisionSource",
     "ExtractionObject",
     "ExtractionObjectProbabilitySource",
     "ExtractionObjectStructureMetadata",
@@ -3568,6 +3553,8 @@ __all__ = (
     "ExtractionOptions",
     "ExtractionOptionsOverlap",
     "ExtractionOptionsWordSplitter",
+    "ExtractionProvenance",
+    "ExtractionProvenanceVersion",
     "ExtractionProvider",
     "ExtractionReaderOptions",
     "ExtractionRecordMetadata",
@@ -3731,7 +3718,6 @@ __all__ = (
     "GraphArtifactNodeMappingConfigModel",
     "GraphArtifactProducerConfig",
     "GraphArtifactProducerConfigKind",
-    "GraphArtifactProducerConfigProducerJson",
     "GraphArtifactProducerSourceConfig",
     "GraphArtifactProducerSourceConfigType",
     "GraphArtifactSourceConfig",
@@ -3856,8 +3842,6 @@ __all__ = (
     "GraphPathWeightDomainErrorViolation",
     "GraphQueries",
     "GraphQueryLimits",
-    "GraphQueryParams",
-    "GraphQueryParamsAlgorithmParams",
     "GraphQueryRequest",
     "GraphQueryRequestParameters",
     "GraphQueryResult",
@@ -3865,7 +3849,6 @@ __all__ = (
     "GraphQueryResults",
     "GraphQueryResultWireVersion",
     "GraphQueryStats",
-    "GraphQueryType",
     "GraphQueryUnsupportedError",
     "GraphQueryUnsupportedErrorError",
     "GraphQueryUnsupportedErrorReason",
@@ -3943,6 +3926,7 @@ __all__ = (
     "HierarchyEvidenceCanonical",
     "HierarchyEvidenceMention",
     "HierarchyGroupBy",
+    "HierarchyGroupByField",
     "HierarchyGroupByLevel",
     "HierarchyMatchContext",
     "HierarchyMatches",
@@ -4069,7 +4053,6 @@ __all__ = (
     "InferenceEmbedRequest",
     "InferenceEmbedRequestEncodingFormat",
     "InferenceEmbedRequestErrorPolicy",
-    "InferenceEmbedRequestInputType",
     "InferenceEmbedRequestTaskType",
     "InferenceEmbedResponse",
     "InferenceEmbedResponseObject",
@@ -4158,6 +4141,10 @@ __all__ = (
     "InferencePredictRequest",
     "InferencePredictResponse",
     "InferenceProviderType",
+    "InferenceReaderAttribution",
+    "InferenceReaderAttributionRevisionSource",
+    "InferenceReaderEvidence",
+    "InferenceReaderEvidenceKind",
     "InferenceReadObject",
     "InferenceReadObjectObject",
     "InferenceReadRequest",
@@ -4195,6 +4182,7 @@ __all__ = (
     "InferenceTextContentPartType",
     "InferenceTextRegion",
     "InferenceTextRegionChildrenItem",
+    "InferenceTextRegionCoordinateSpace",
     "InferenceTextRegionFieldsType0",
     "InferenceTextRegionOrigin",
     "InferenceTool",
@@ -4263,17 +4251,6 @@ __all__ = (
     "LeannIndexConfigMediaVectors",
     "LeannIndexConfigQuantizer",
     "LeannIndexConfigVectorStorage",
-    "LegacyGraphDocumentQuery",
-    "LegacyGraphNodeSelector",
-    "LegacyGraphQuery",
-    "LegacyGraphQueryMetricFreshness",
-    "LegacyGraphResultNode",
-    "LegacyGraphResultNodeDocument",
-    "LegacyGraphResultNodeEvidence",
-    "LegacyGraphSearchResult",
-    "LegacyGraphSearchResultKind",
-    "LegacyGraphSearchResultMetricStatus",
-    "Level",
     "LinearMergePageStatus",
     "LinearMergeRequest",
     "LinearMergeRequestRecords",
@@ -4809,7 +4786,6 @@ __all__ = (
     "MultiMatchQuery",
     "MultiPhraseQuery",
     "NamespaceCatalogRecord",
-    "NodeFilter",
     "NumericRangeQuery",
     "OllamaEmbedderConfig",
     "OllamaEmbedderConfigProvider",
@@ -4831,18 +4807,8 @@ __all__ = (
     "PackageKind",
     "PackageManifest",
     "PackageManifestManifestApiVersion",
-    "Path",
-    "PathEdge",
-    "PathEdgeMetadata",
-    "PathFindRequest",
-    "PathFindResult",
-    "PathFindWeightMode",
-    "PathWeightMode",
-    "PatternEdgeStep",
-    "PatternMatch",
-    "PatternMatchBindings",
-    "PatternMatchComputed",
-    "PatternStep",
+    "PdfPageFragmentReview",
+    "PdfPageReviewFragment",
     "Permission",
     "PermissionType",
     "PhraseQuery",
@@ -4964,9 +4930,13 @@ __all__ = (
     "QueryEvaluationAggregations",
     "QueryEvaluationAggregationsAdditionalProperty",
     "QueryEvaluationAggregationsAdditionalPropertyType",
+    "QueryEvaluationAggregationScope",
     "QueryEvaluationCompute",
     "QueryEvaluationOrderByItem",
+    "QueryEvaluationProjection",
     "QueryEvaluationScope",
+    "QueryEvaluationStage",
+    "QueryEvaluationStageScope",
     "QueryEvaluationWhere",
     "QueryExecution",
     "QueryExpression",
@@ -4977,6 +4947,8 @@ __all__ = (
     "QueryFilterErrorError",
     "QueryFilterErrorField",
     "QueryFilterErrorStatus",
+    "QueryFusion",
+    "QueryFusionWeights",
     "QueryHierarchy",
     "QueryHighlight",
     "QueryHit",
@@ -5001,19 +4973,26 @@ __all__ = (
     "QueryProfileValueVerificationPlansItemVerification",
     "QueryRequest",
     "QueryRequestAggregations",
+    "QueryRequestComputed",
+    "QueryRequestComputedAdditionalProperty",
     "QueryRequestEmbeddings",
     "QueryRequestForeignSources",
     "QueryRequestParams",
+    "QueryRequestPostFilter",
     "QueryRequestQuery",
+    "QueryRequestRetrievers",
     "QueryRequestSelect",
+    "QueryRerankStage",
     "QueryResponses",
     "QueryResult",
     "QueryResultBase",
     "QueryResultBaseAggregations",
-    "QueryResultBaseAnalyses",
     "QueryResultBaseEvaluation",
     "QueryResultBaseGraphMetricResults",
     "QueryResultBaseSourceRanking",
+    "QueryRetriever",
+    "QueryRetrieverFilter",
+    "QueryRetrieverTraverse",
     "QueryScoreDetails",
     "QueryStrategy",
     "QueryStringQuery",
@@ -5024,6 +5003,10 @@ __all__ = (
     "QueryTemporarilyUnavailableError",
     "QueryTemporarilyUnavailableErrorCode",
     "RateLimitConfig",
+    "ReachableQuery",
+    "ReachableQueryReachable",
+    "ReachableQueryReachableDirection",
+    "ReachableStart",
     "ReadReceipt",
     "ReadRequirements",
     "ReadRequirementsVisibility",
@@ -5239,6 +5222,7 @@ __all__ = (
     "SeedOutcomeVia",
     "SeedPlanResponse",
     "SemanticQueryMode",
+    "SemanticRetriever",
     "SerperSearchConfig",
     "SerperSearchConfigProvider",
     "SerperSearchConfigSearchType",
@@ -5248,6 +5232,8 @@ __all__ = (
     "ShardConfig",
     "ShardsProfile",
     "SignificanceAlgorithm",
+    "SimilarQuery",
+    "SimilarQuerySimilar",
     "SortField",
     "SortProfile",
     "SortProfileCandidateSource",
@@ -5339,12 +5325,6 @@ __all__ = (
     "StartTablePrivacyScanResponse412",
     "StartTablePrivacyScanResponse422",
     "StartTablePrivacyScanResponse428",
-    "StatefulGraphQueryResults",
-    "StatefulQueryRequest",
-    "StatefulQueryRequestExpandStrategy",
-    "StatefulQueryRequestGraphSearches",
-    "StatefulQueryResponses",
-    "StatefulQueryResult",
     "StorageMaintenanceCapabilities",
     "StorageResourceExhaustedError",
     "StorageResourceExhaustedErrorCode",
@@ -5357,7 +5337,6 @@ __all__ = (
     "StreamTranscriptionAudioFormat",
     "STTConfig",
     "STTProvider",
-    "Style",
     "SuccessMessage",
     "SyncLevel",
     "Table",
@@ -5421,6 +5400,8 @@ __all__ = (
     "TextChunkOptions",
     "TextContentPart",
     "TextContentPartType",
+    "TextRetriever",
+    "TextRetrieverQuery",
     "ToolCall",
     "ToolCallExtraContent",
     "ToolCallFunction",
@@ -5486,7 +5467,6 @@ __all__ = (
     "TraversalResult",
     "TraversalResultDocument",
     "TraversalRules",
-    "TraverseResponse",
     "TtlConfig",
     "UnsupportedHierarchyGroupingError",
     "UnsupportedHierarchyGroupingErrorAction",

@@ -998,14 +998,16 @@ test "privacy table definition stamp distinguishes rejection from all post-admis
     try std.testing.expectEqual(@as(usize, 1), committed.wait_calls);
     try std.testing.expectEqual(@as(usize, 1), committed.store.reads);
 
-    // Storage, allocation and control failures at every post-apply stage
-    // remain ambiguous even when the installed replacement is already visible.
+    // Storage, allocation and control errors during outcome observation
+    // cannot establish whether the admitted change committed.
     for ([_]anyerror{ error.StorageBusy, error.NotLeader, error.DeadlineExceeded, error.OutOfMemory }) |err| {
         inline for (.{ .projection, .rejection, .comparison }) |stage| {
-            var observed: FakeService = .{ .alloc = std.testing.allocator, .store = .{ .current = replacement, .observation_error = err, .failure_stage = stage } };
+            // A distinct projection reaches the resolver comparison after the exact-match fast path.
+            const current = if (stage == .comparison) expected else replacement;
+            var observed: FakeService = .{ .alloc = std.testing.allocator, .store = .{ .current = current, .observation_error = err, .failure_stage = stage } };
             try std.testing.expectError(error.MetadataMutationOutcomeUnknown, replaceTableDefinitionStampedWithReceipt(&observed, expected, replacement));
             try std.testing.expectEqual(@as(usize, 1), observed.wait_calls);
-            try std.testing.expect(metadata_table_manager.tableDefinitionsEqual(observed.store.current, replacement));
+            try std.testing.expect(metadata_table_manager.tableDefinitionsEqual(observed.store.current, current));
         }
     }
     // The privacy-specific semantic comparison shares the same boundary.
@@ -3861,6 +3863,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command
             const Parent = struct { support_after: ?struct { schema_json: []const u8 } = null };
             const Header = struct { plan: ?struct {
                 expected_incarnation: ?[32]u8 = null,
+                command_fence: ?@import("../system_catalog/command_fence.zig").Fence = null,
                 support_schema_format: ?@import("../api/tables.zig").SchemaRecordFormat = null,
                 parents: []const Parent = &.{},
             } = null };
@@ -3871,6 +3874,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command
             defer parsed.deinit();
             if (parsed.value.plan) |plan| {
                 if (plan.expected_incarnation != null) required = @max(required, metadata_topology_protocol.guarded_generation_admission_version);
+                if (plan.command_fence != null) required = @max(required, metadata_topology_protocol.fenced_initial_create_version);
                 if (plan.support_schema_format != null or fk_generation_publication.hasStampedSupport(plan.parents))
                     required = @max(required, metadata_topology_protocol.guarded_publication_version);
             }
@@ -3968,8 +3972,15 @@ test "relation mutation admission requires guarded plan decoders only for incarn
         .{ .apply_restore_staging = nested },
         .{ .create_restore_job_with_staging = .{ .key = "job", .value = "{}", .plan_json = plan } },
     };
-    for (commands) |command| try std.testing.expectEqual(metadata_topology_protocol.guarded_generation_admission_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, command));
-    try std.testing.expect((try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_fk_generation_publication = "{\"plan\":{}}" })) < metadata_topology_protocol.guarded_generation_admission_version);
+    for (commands) |command| {
+        const base: u16 = switch (command) {
+            .apply_sql_policies => metadata_topology_protocol.sql_row_policy_intent_version,
+            .apply_fk_generation_publication => metadata_topology_protocol.fk_generation_column_addition_version,
+            else => 0,
+        };
+        try std.testing.expectEqual(@max(base, metadata_topology_protocol.guarded_generation_admission_version), try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, command));
+    }
+    try std.testing.expect((try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_fk_initial_create = "{\"plan\":{}}" })) < metadata_topology_protocol.guarded_generation_admission_version);
 }
 
 test "index alias decoder floor composes with table features and preserves CAS history" {
@@ -4012,8 +4023,8 @@ test "index alias decoder floor composes with table features and preserves CAS h
         }
     };
     const escaped: metadata_table_manager.TableRecord = .{ .table_id = 2, .name = "plain", .indexes_json = "{\"text\":{\"type\":\"full_text\",\"description\":\"line\\nnext\"}}" };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ metadata_storage.TransitionCommand{ .upsert_table = escaped }, @as(u16, 0) });
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ metadata_storage.TransitionCommand{ .apply_system_catalog = envelope }, floor });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ metadata_storage.TransitionCommand{ .upsert_table = escaped }, @as(u16, 0) });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ metadata_storage.TransitionCommand{ .apply_system_catalog = envelope }, floor });
 }
 
 test "relation mutation admission gates bound transaction sessions independently of ordinary sessions" {
@@ -4634,12 +4645,12 @@ test "system catalog schema reader publication requires the definition decoder a
         .{ .compare_and_replace_table = .{ .expected = marked, .replacement = plain } },
         .{ .compare_and_replace_table = .{ .expected = plain, .replacement = marked } },
         .{ .apply_extension_lifecycle_v2 = .{ .upsert_tables = &.{marked} } },
-        .{ .apply_system_catalog = "{\"topology\":{\"create\":{\"table\":{\"schema_reader_requirements\":{}}}}}" },
-        .{ .apply_fk_initial_create = "{\"plan\":{\"child\":{\"schema_reader_requirements\":{}}}}" },
-        .{ .apply_fk_generation_publication = "{\"plan\":{\"table\":{\"schema_reader_requirements\":{}}}}" },
-        .{ .apply_restore_staging = "{\"plan\":{\"targets\":[{\"table\":{\"schema_reader_requirements\":{}}}]}}" },
-        .{ .create_restore_job_with_staging = .{ .key = "job", .value = "{}", .plan_json = "{\"table\":{\"schema_reader_requirements\":{}}}" } },
-        .{ .begin_relational_index_publication = "{\"plan\":{\"table\":{\"schema_reader_requirements\":{}}}}" },
+        .{ .apply_system_catalog = "{\"topology\":{\"create\":{\"table\":{\"schema_reader_requirements\":{\"semantic_version\":30,\"encoding_version\":31}}}}}" },
+        .{ .apply_fk_initial_create = "{\"plan\":{\"child\":{\"schema_reader_requirements\":{\"semantic_version\":30,\"encoding_version\":31}}}}" },
+        .{ .apply_fk_generation_publication = "{\"plan\":{\"table\":{\"schema_reader_requirements\":{\"semantic_version\":30,\"encoding_version\":31}}}}" },
+        .{ .apply_restore_staging = "{\"plan\":{\"targets\":[{\"table\":{\"schema_reader_requirements\":{\"semantic_version\":30,\"encoding_version\":31}}}]}}" },
+        .{ .create_restore_job_with_staging = .{ .key = "job", .value = "{}", .plan_json = "{\"table\":{\"schema_reader_requirements\":{\"semantic_version\":30,\"encoding_version\":31}}}" } },
+        .{ .begin_relational_index_publication = "{\"plan\":{\"table\":{\"schema_reader_requirements\":{\"semantic_version\":30,\"encoding_version\":31}}}}" },
     };
     for (commands) |command| {
         const required = switch (command) {
@@ -4692,7 +4703,7 @@ test "relational index publication admission requires its own coordinated decode
     try std.testing.expectEqual(metadata_topology_protocol.index_delivery_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, delivery)));
     const completion: metadata_storage.TransitionCommand = .{ .complete_relational_index_source = "{}" };
     try std.testing.expectEqual(metadata_topology_protocol.index_delivery_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, completion)));
-    try std.testing.expectEqual(metadata_topology_protocol.transaction_sessions_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_transaction_sessions = "" })));
+    try std.testing.expectEqual(metadata_topology_protocol.transaction_sessions_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_transaction_sessions = &.{1} })));
     try std.testing.expectEqual(metadata_topology_protocol.graph_definition_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_system_catalog = "{\"mutation\":{\"kind\":\"graph\"}}" })));
 }
 
@@ -7375,7 +7386,11 @@ fn reconcileLeaseCacheNextRefreshAtMs(
         now_ms;
 }
 
-fn lockReadinessTransitions(mutex: *std.Io.Mutex, budget: @import("../api/table_catalog.zig").RoutingBudget) !void {
+fn lockProjectionForBudget(mutex: *std.Io.Mutex, budget: @import("../api/table_catalog.zig").RoutingBudget) !void {
+    if (budget.deadline_ns == null and budget.cancellation.ptr == null) {
+        mutex.lockUncancelable(std.Options.debug_io);
+        return;
+    }
     try budget.checkpoint();
     while (!mutex.tryLock()) {
         try budget.checkpoint();
@@ -8004,11 +8019,15 @@ pub const MetadataService = struct {
     }
 
     fn proposeTransitionCommandWithReceiptInExpectedTerm(self: *MetadataService, command: metadata_storage.TransitionCommand, expected_term: ?u64, activation_admission: ?CoordinatedDecoderAdmission, submitted: ?*bool) !MetadataProposalReceipt {
-        const decoder = activation_admission orelse try prepareCoordinatedDecoderAdmission(self, &.{command});
+        return self.proposeTransitionCommandWithReceiptInContext(command, expected_term, activation_admission, submitted, .{});
+    }
+
+    fn proposeTransitionCommandWithReceiptInContext(self: *MetadataService, command: metadata_storage.TransitionCommand, expected_term: ?u64, activation_admission: ?CoordinatedDecoderAdmission, submitted: ?*bool, request: api_operation.RequestContext) !MetadataProposalReceipt {
+        const decoder = activation_admission orelse try prepareCoordinatedDecoderAdmissionWithContext(self, &.{command}, request);
         var owned_legacy_store: ?metadata_table_manager.StoreRecord = null;
         defer if (owned_legacy_store) |record| metadata_table_manager.freeStore(self.alloc, record);
         const safe_command = try runtimeStatusProtocolSafeCommand(self, command, &owned_legacy_store);
-        self.lockRuntime();
+        try lockProposalRuntime(self, request);
         defer self.unlockRuntime();
         try validateCoordinatedDecoderAdmissionLocked(self, decoder);
         try metadata_storage.validateTransitionCommandDataGroupIds(safe_command);
@@ -8027,6 +8046,7 @@ pub const MetadataService = struct {
         try self.raft.host.host.prepareProposalReceiptTracking(self.metadata_group_id);
         var accepted_index: ?u64 = null;
         var dispatch_error: ?anyerror = null;
+        try request.ensureDeadlineActive();
         self.raft.host.host.proposeWithReceipt(self.metadata_group_id, encoded, &accepted_index) catch |err| {
             dispatch_error = err;
         };
@@ -9230,7 +9250,7 @@ pub const MetadataService = struct {
     }
 
     pub fn observeMergeTransitionWithBudget(self: *MetadataService, transition_id: u64, budget: @import("../api/table_catalog.zig").RoutingBudget) !?transition_state.MergeObservation {
-        try lockReadinessTransitions(&self.transition_mutex, budget);
+        try lockProjectionForBudget(&self.transition_mutex, budget);
         defer self.transition_mutex.unlock(std.Options.debug_io);
         try budget.checkpoint();
         const observation = try self.raft.observeMergeTransition(transition_id);
@@ -9399,12 +9419,16 @@ pub const MetadataService = struct {
     }
 
     pub fn catalogTableRoutingSnapshot(self: *MetadataService, table_name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
-        return try self.catalog_projection_reader.tableRoutingSnapshot(
+        return self.catalogTableRoutingWithBudget(table_name, .{ .deadline_ns = deadline_ns });
+    }
+
+    pub fn catalogTableRoutingWithBudget(self: *MetadataService, table_name: []const u8, budget: @import("../api/table_catalog.zig").RoutingBudget) !metadata_api.CatalogRoutingSnapshot {
+        return try self.catalog_projection_reader.tableRoutingSnapshotWithBudget(
             self.alloc,
             self.metadata_group_id,
             self.catalogProjectionSource(),
             table_name,
-            deadline_ns,
+            budget,
         );
     }
 
@@ -14293,7 +14317,7 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn observeMergeTransitionWithBudget(self: *MetadataHttpService, transition_id: u64, budget: @import("../api/table_catalog.zig").RoutingBudget) !?transition_state.MergeObservation {
-        try lockReadinessTransitions(&self.transition_mutex, budget);
+        try lockProjectionForBudget(&self.transition_mutex, budget);
         defer self.transition_mutex.unlock(std.Options.debug_io);
         try budget.checkpoint();
         const observation = try self.raft.observeMergeTransition(transition_id);
@@ -14746,7 +14770,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn adminSnapshot(self: *MetadataHttpService) !metadata_api.AdminSnapshot {
-        return try self.buildAdminSnapshot(true);
+        return self.adminSnapshotWithBudget(.{});
+    }
+
+    pub fn adminSnapshotWithBudget(self: *MetadataHttpService, budget: @import("../api/table_catalog.zig").RoutingBudget) !metadata_api.AdminSnapshot {
+        return self.buildAdminSnapshot(true, budget);
     }
 
     /// Capture only the atomically paired table/range projection used for
@@ -14798,12 +14826,16 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn catalogTableRoutingSnapshot(self: *MetadataHttpService, table_name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
-        return try self.catalog_projection_reader.tableRoutingSnapshot(
+        return self.catalogTableRoutingWithBudget(table_name, .{ .deadline_ns = deadline_ns });
+    }
+
+    pub fn catalogTableRoutingWithBudget(self: *MetadataHttpService, table_name: []const u8, budget: @import("../api/table_catalog.zig").RoutingBudget) !metadata_api.CatalogRoutingSnapshot {
+        return try self.catalog_projection_reader.tableRoutingSnapshotWithBudget(
             self.alloc,
             self.metadata_group_id,
             self.catalogProjectionSource(),
             table_name,
-            deadline_ns,
+            budget,
         );
     }
 
@@ -14896,10 +14928,11 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn controlSnapshot(self: *MetadataHttpService) !metadata_api.AdminSnapshot {
-        return self.buildAdminSnapshot(false);
+        return self.buildAdminSnapshot(false, .{});
     }
 
-    fn buildAdminSnapshot(self: *MetadataHttpService, include_detailed_status: bool) !metadata_api.AdminSnapshot {
+    fn buildAdminSnapshot(self: *MetadataHttpService, include_detailed_status: bool, budget: @import("../api/table_catalog.zig").RoutingBudget) !metadata_api.AdminSnapshot {
+        try budget.checkpoint();
         var snapshot: metadata_api.AdminSnapshot = .{
             .status = try self.metadataStatus(),
             .tables = &.{},
@@ -14927,13 +14960,13 @@ pub const MetadataHttpService = struct {
         var store_view: StoreReadView = .{ .stores = &.{}, .leases = &.{} };
         defer store_view.deinit(self.alloc);
         if (include_detailed_status) {
-            self.lockProjection();
+            try lockProjectionForBudget(&self.projection_mutex, budget);
             defer self.unlockProjection();
             const reports = try self.projectedCoreComponentsLocked(.initMany(&.{.store}));
             store_view = try StoreReadView.captureMode(self.alloc, reports, false);
         }
         {
-            self.lockComponents();
+            try lockProjectionForBudget(&self.component_projection_mutex, budget);
             defer self.unlockComponents();
             self.catalog_projection_reader.lock();
             defer self.catalog_projection_reader.unlock();
@@ -14958,6 +14991,7 @@ pub const MetadataHttpService = struct {
         }
 
         defer catalog_lease.deinit();
+        try budget.checkpoint();
         snapshot.tables = try cloneProjectedTablesOwned(self.alloc, catalog_lease.snapshot().tables);
         snapshot.ranges = try cloneProjectedRangesOwned(self.alloc, catalog_lease.snapshot().ranges);
         if (include_detailed_status) {
@@ -14983,6 +15017,7 @@ pub const MetadataHttpService = struct {
             const store = self.projectedStore() orelse return error.MissingMetadataStore;
             snapshot.stores = try store.readControlStores(self.alloc, self.metadata_group_id, ids);
         }
+        try budget.checkpoint();
         snapshot.local_bootstrap_statuses = try self.listLocalBootstrapStatuses(self.alloc);
         snapshot.replication_source_action_hints = try metadata_api.deriveReplicationSourceActionHints(
             self.alloc,
@@ -15001,6 +15036,7 @@ pub const MetadataHttpService = struct {
             &.{},
             &.{},
         );
+        try budget.checkpoint();
         return snapshot;
     }
 
@@ -15815,19 +15851,7 @@ pub const MetadataHttpService = struct {
     }
 
     fn lockRuntimeForRequest(self: *MetadataHttpService, request: api_operation.RequestContext) !void {
-        if (!hasRequestControl(request)) {
-            self.lockRuntime();
-            return;
-        }
-        try request.ensureActive();
-        while (!self.runtime_mutex.tryLock()) {
-            try request.ensureActive();
-            platform_time.yieldBriefly();
-        }
-        errdefer self.unlockRuntime();
-        // Cancellation callbacks can consult metadata leadership and take
-        // this same lock. Only the clock is sampled after acquisition.
-        try request.ensureDeadlineActive();
+        try lockProposalRuntime(self, request);
     }
 
     fn lockRuntime(self: *MetadataHttpService) void {
@@ -25870,7 +25894,9 @@ test "metadata http service catalog cache is independent from volatile projectio
     try std.testing.expect(try svc.metadataIncarnation() != null);
     try svc.requestReallocation(77_000);
     try svc.runRound();
-    var admin_snapshot = try svc.adminSnapshot();
+    const catalog = @import("../api/table_catalog.zig").CatalogSource.fromMetadataHttpService(&svc);
+    var stopped = std.atomic.Value(bool).init(false);
+    var admin_snapshot = try catalog.adminSnapshotWithBudget(.{ .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&stopped) });
     defer svc.freeAdminSnapshot(&admin_snapshot);
     try std.testing.expect(admin_snapshot.reallocation_request != null);
     try std.testing.expectEqual(@as(u64, 77_000), admin_snapshot.reallocation_request.?.requested_at_ms);
@@ -26925,6 +26951,22 @@ test "SQL command fence decoder admission dominates legacy catalog and counter f
     try std.testing.expectEqual(metadata_topology_protocol.sql_lock_authority_version, (try baseRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_sql_lock_scope = "{\"admission\":{\"command_fence\":null}}" })));
 }
 
+fn lockProposalRuntime(self: anytype, request: api_operation.RequestContext) !void {
+    if (!MetadataHttpService.hasRequestControl(request)) {
+        self.lockRuntime();
+        return;
+    }
+    try request.ensureActive();
+    while (!self.runtime_mutex.tryLock()) {
+        try request.ensureActive();
+        platform_time.yieldBriefly();
+    }
+    errdefer self.unlockRuntime();
+    // Cancellation callbacks can consult metadata leadership and take
+    // this same lock. Only the clock is sampled after acquisition.
+    try request.ensureDeadlineActive();
+}
+
 fn proposalWithContextResult(comptime ProposalResult: type) type {
     const proposal = @typeInfo(ProposalResult).error_union;
     const admission = @typeInfo(@TypeOf(@as(api_operation.RequestContext, .{}).ensureActive())).error_union;
@@ -26933,6 +26975,10 @@ fn proposalWithContextResult(comptime ProposalResult: type) type {
 
 pub fn proposeCatalogWithContext(service: anytype, context: api_operation.RequestContext, command: metadata_storage.TransitionCommand) proposalWithContextResult(@TypeOf(service.proposeTransitionCommandWithReceipt(command))) {
     try context.ensureActive();
+    if (comptime @TypeOf(service.*) == MetadataHttpService)
+        return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context, true);
+    if (comptime @TypeOf(service.*) == MetadataService)
+        return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context);
     if (comptime @hasDecl(@TypeOf(service.*), "proposeTransitionCommandWithReceiptObserved"))
         return service.proposeTransitionCommandWithReceiptObserved(command, context.sql_completion_submission);
     // Foreign/test services without an admission witness remain conservative.
@@ -27192,9 +27238,9 @@ test "selected owner readiness transition index cancels while observations are l
         }
     };
     var cancellation: Cancel = .{};
-    try std.testing.expectError(error.Canceled, lockReadinessTransitions(&mutex, .{ .cancellation = .{ .ptr = &cancellation, .is_cancelled_fn = Cancel.canceled } }));
+    try std.testing.expectError(error.Canceled, lockProjectionForBudget(&mutex, .{ .cancellation = .{ .ptr = &cancellation, .is_cancelled_fn = Cancel.canceled } }));
     try std.testing.expectEqual(@as(usize, 3), cancellation.calls);
-    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, lockReadinessTransitions(&mutex, .{ .deadline_ns = 0 }));
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, lockProjectionForBudget(&mutex, .{ .deadline_ns = 0 }));
 }
 
 test "source control requires its coordinated decoder floor before metadata proposal" {

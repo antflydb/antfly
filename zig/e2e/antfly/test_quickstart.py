@@ -364,7 +364,7 @@ def test_public_quickstart_rag_stream_requires_evidence(
                 "api_url": inference_generator,
                 "api_key": "test-key",
             },
-            "steps": {"generation": {"enabled": True}},
+            "steps": {"generation": {}},
             "queries": [
                 {
                     "table": table,
@@ -532,10 +532,9 @@ def test_public_hybrid_quickstart_pipeline(backup_api, inference_reranker):
                         "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
                         "url": inference_reranker,
                         "field": "body",
-                        "top_n": 2,
                     },
                     "profile": True,
-                    "limit": 3,
+                    "limit": 2,
                 },
             )
         except requests.HTTPError:
@@ -591,10 +590,9 @@ def test_public_hybrid_quickstart_pipeline(backup_api, inference_reranker):
                         "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
                         "url": inference_reranker,
                         "field": "body",
-                        "top_n": 2,
                     },
                     "profile": True,
-                    "limit": 3,
+                    "limit": 2,
                 },
             )
         except requests.HTTPError:
@@ -714,10 +712,9 @@ def test_public_hybrid_quickstart_supports_weighted_merge_and_template_reranking
                         "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
                         "url": inference_reranker,
                         "template": "title={{title}}\nbody={{body}}",
-                        "top_n": 2,
                     },
                     "profile": True,
-                    "limit": 3,
+                    "limit": 2,
                 },
             )
         except requests.HTTPError:
@@ -833,10 +830,9 @@ def test_public_managed_semantic_hybrid_quickstart_pipeline(
                         "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
                         "url": inference_reranker,
                         "field": "body",
-                        "top_n": 2,
                     },
                     "profile": True,
-                    "limit": 3,
+                    "limit": 2,
                 },
             )
         except requests.HTTPError:
@@ -1196,14 +1192,13 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
     observed_states = {}
     while __import__("time").monotonic() < deadline:
         status = backup_api.get_index(table_name, index_name)["status"]
-        readiness = status.get("readiness") or {}
-        observed_states[readiness.get("state", "missing")] = status
+        observed_states[status.get("readiness_state", "missing")] = status
         # `queryable` is the safety/admission milestone and an empty published
         # generation is valid. The quickstart's time-to-first-result outcome
         # additionally requires a published searchable artifact from the same
         # status observation.
         if (
-            readiness.get("state") == "queryable_partial"
+            status.get("readiness_state") == "queryable_partial"
             and int(status.get("searchable_vectors", 0)) >= 1
             and int((status.get("source_coverage") or {}).get("covered", 0)) >= 1
         ):
@@ -1221,16 +1216,15 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
     time_to_first_artifact_s = __import__("time").monotonic() - started
     assert time_to_first_artifact_s < 30.0
 
-    readiness = partial_status["readiness"]
     coverage = partial_status["coverage"]
     source_coverage = partial_status["source_coverage"]
     milestones = partial_status["milestones"]
-    assert readiness["queryable"] is True
-    assert readiness["complete"] is False
-    assert readiness["state"] != "failed"
-    assert "coverage" in readiness["pending_reasons"]
-    assert readiness["incarnation"].startswith("g-")
-    assert readiness["published_revision"] <= readiness["target_revision"]
+    assert partial_status["milestones"]["queryable"]["reached"] is True
+    assert partial_status["milestones"]["complete"]["reached"] is False
+    assert partial_status["readiness_state"] != "failed"
+    assert "coverage" in partial_status["pending_reasons"]
+    assert partial_status["incarnation"].startswith("g-")
+    assert partial_status["published_revision"] <= partial_status["target_revision"]
     assert 0 < coverage["covered"] < coverage["source_total"] == 100
     assert coverage["complete"] is False
     assert source_coverage["total"] == 100
@@ -1283,8 +1277,7 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
     # incarnation while durable readiness remains independently queryable.
     def current_activity_status() -> dict | None:
         status = backup_api.get_index(table_name, index_name)["status"]
-        readiness = status.get("readiness") or {}
-        if readiness.get("incarnation") != partial_status["readiness"]["incarnation"]:
+        if status.get("incarnation") != partial_status["incarnation"]:
             return None
         if status.get("activity") is None:
             return None
@@ -1308,8 +1301,8 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
         "waiting_retry",
     }
     assert activity["embeddings_computed"] > 0
-    assert activity_status["readiness"]["queryable"] is True
-    assert activity_status["readiness"]["complete"] is False
+    assert activity_status["milestones"]["queryable"]["reached"] is True
+    assert activity_status["milestones"]["complete"]["reached"] is False
 
     result = backup_api.query_table(
         table_name,
@@ -1332,7 +1325,7 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
     # without waiting behind generic structural/repair work, and the second
     # index must make progress on its independent title inputs.
     second_index_name = "semantic_title_live"
-    first_incarnation = partial_status["readiness"]["incarnation"]
+    first_incarnation = partial_status["incarnation"]
     first_floor = int(partial_status["searchable_vectors"])
     first_coverage_floor = int(partial_status["source_coverage"]["covered"])
     first_settled_floor = sum(
@@ -1351,16 +1344,17 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
     status_request_bound_s = 5.0
 
     def serving_status_summary(status: dict) -> dict:
-        readiness = status.get("readiness") or {}
         coverage = status.get("source_coverage") or {}
         publication = status.get("publication") or {}
         activity = status.get("activity") or {}
         return {
-            "incarnation": readiness.get("incarnation"),
-            "state": readiness.get("state"),
-            "queryable": readiness.get("queryable"),
-            "published_revision": readiness.get("published_revision"),
-            "target_revision": readiness.get("target_revision"),
+            "incarnation": status.get("incarnation"),
+            "state": status.get("readiness_state"),
+            "queryable": status.get("milestones", {})
+            .get("queryable", {})
+            .get("reached"),
+            "published_revision": status.get("published_revision"),
+            "target_revision": status.get("target_revision"),
             "searchable_vectors": status.get("searchable_vectors"),
             "total_indexed": status.get("total_indexed"),
             "publication": publication,
@@ -1383,10 +1377,11 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
         assert request_elapsed < status_request_bound_s, (
             f"status request for {index_name} took {request_elapsed:.3f}s"
         )
-        readiness = status.get("readiness") or {}
-        assert readiness.get("state") != "runtime_unavailable", status
-        assert readiness.get("incarnation") == first_incarnation, status
-        assert readiness.get("queryable") is True, status
+        assert status.get("readiness_state") != "runtime_unavailable", status
+        assert status.get("incarnation") == first_incarnation, status
+        assert (
+            status.get("milestones", {}).get("queryable", {}).get("reached") is True
+        ), status
         searchable = int(status.get("searchable_vectors", 0))
         regression_query = None
         if searchable < first_last_artifacts:
@@ -1473,11 +1468,10 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
         status = backup_api.get_index(table_name, second_index_name)["status"]
         activation_samples.append(status)
         assert status.get("repair") is None, status
-        readiness = status.get("readiness") or {}
-        pending_reasons = readiness.get("pending_reasons") or []
+        pending_reasons = status.get("pending_reasons") or []
         if "runtime_unavailable" in pending_reasons:
             return None
-        if not str(readiness.get("incarnation", "")).startswith("g-"):
+        if not str(status.get("incarnation", "")).startswith("g-"):
             return None
         return status
 
@@ -1494,22 +1488,21 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
         activation_samples[-3:], indent=2, sort_keys=True
     )
     assert activation_elapsed < 5.0
-    second_incarnation = activated["readiness"]["incarnation"]
+    second_incarnation = activated["incarnation"]
     second_publication_samples = deque(maxlen=3)
 
     def second_index_has_published_artifact() -> dict | None:
         assert_first_serving_continuity()
         status = backup_api.get_index(table_name, second_index_name)["status"]
         second_publication_samples.append(status)
-        readiness = status.get("readiness") or {}
-        pending_reasons = readiness.get("pending_reasons") or []
+        pending_reasons = status.get("pending_reasons") or []
         assert "runtime_unavailable" not in pending_reasons, json.dumps(
             {"activated": activated, "current": status}, indent=2, sort_keys=True
         )
         assert status.get("repair") is None, status
-        assert readiness.get("incarnation") == second_incarnation, status
+        assert status.get("incarnation") == second_incarnation, status
         if (
-            readiness.get("queryable") is True
+            status.get("milestones", {}).get("queryable", {}).get("reached") is True
             and int(status.get("searchable_vectors", 0)) >= 1
             and int((status.get("source_coverage") or {}).get("covered", 0)) >= 1
         ):
@@ -1531,7 +1524,9 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
         sort_keys=True,
     )
     assert (
-        backup_api.get_index(table_name, index_name)["status"]["readiness"]["complete"]
+        backup_api.get_index(table_name, index_name)["status"]["milestones"][
+            "complete"
+        ]["reached"]
         is False
     )
 
@@ -1562,10 +1557,12 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
             assert request_elapsed < status_request_bound_s, (
                 f"status request for {sampled_index} took {request_elapsed:.3f}s"
             )
-            sampled_readiness = sampled.get("readiness") or {}
-            assert sampled_readiness.get("state") != "runtime_unavailable", sampled
-            assert sampled_readiness.get("incarnation") == incarnation, sampled
-            assert sampled_readiness.get("queryable") is True, sampled
+            assert sampled.get("readiness_state") != "runtime_unavailable", sampled
+            assert sampled.get("incarnation") == incarnation, sampled
+            assert (
+                sampled.get("milestones", {}).get("queryable", {}).get("reached")
+                is True
+            ), sampled
             sampled_artifacts = int(sampled.get("searchable_vectors", 0))
             sampled_covered = int(
                 (sampled.get("source_coverage") or {}).get("covered", 0)
@@ -1628,9 +1625,9 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
         except Exception as exc:  # noqa: BLE001 - preserve the original test failure
             print(f"progressive_completion_query_error: {exc}")
         raise
-    assert complete["readiness"]["state"] == "ready"
-    assert complete["readiness"]["queryable"] is True
-    assert complete["readiness"]["complete"] is True
+    assert complete["readiness_state"] == "ready"
+    assert complete["milestones"]["queryable"]["reached"] is True
+    assert complete["milestones"]["complete"]["reached"] is True
     assert complete["coverage"]["covered"] == 100
     assert complete["source_coverage"]["covered"] == 100
     assert complete["source_coverage"]["complete"] is True
@@ -1647,7 +1644,7 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
         until="complete",
         require_query_fresh=True,
     )
-    assert second_complete["readiness"]["complete"] is True
+    assert second_complete["milestones"]["complete"]["reached"] is True
     assert second_complete["searchable_vectors"] == 100
 
     # A newly accepted source revision must fence convergence synchronously.
@@ -1669,10 +1666,10 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
     )
 
     after_write = backup_api.get_index(table_name, index_name)["status"]
-    assert after_write["readiness"]["incarnation"] == first_incarnation
-    assert after_write["readiness"]["queryable"] is True
-    assert after_write["readiness"]["complete"] is False
-    assert after_write["readiness"]["state"] == "queryable_partial"
+    assert after_write["incarnation"] == first_incarnation
+    assert after_write["milestones"]["queryable"]["reached"] is True
+    assert after_write["milestones"]["complete"]["reached"] is False
+    assert after_write["readiness_state"] == "queryable_partial"
     assert after_write["searchable_vectors"] == first_complete_artifacts
     assert set(after_write["milestones"]["complete"]["blockers"]) & {
         "target_observation",
@@ -1689,7 +1686,7 @@ def test_progressive_index_is_semantically_queryable_before_full_coverage(
         until="complete",
         require_query_fresh=True,
     )
-    assert reconverged["readiness"]["complete"] is True
+    assert reconverged["milestones"]["complete"]["reached"] is True
     assert reconverged["source_coverage"]["covered"] == 101
     assert reconverged["searchable_vectors"] > first_complete_artifacts
 
@@ -1810,10 +1807,9 @@ def test_live_index_activation_preempts_an_active_enrichment_quantum(
 
         def activated_status() -> dict | None:
             status = backup_api.get_index(table_name, second_index)["status"]
-            readiness = status.get("readiness") or {}
-            if "runtime_unavailable" in (readiness.get("pending_reasons") or []):
+            if "runtime_unavailable" in (status.get("pending_reasons") or []):
                 return None
-            if not str(readiness.get("incarnation", "")).startswith("g-"):
+            if not str(status.get("incarnation", "")).startswith("g-"):
                 return None
             return status
 
@@ -1829,7 +1825,7 @@ def test_live_index_activation_preempts_an_active_enrichment_quantum(
         # generation or identity of the first index.
         first_after = backup_api.get_index(table_name, first_index)["status"]
         assert first_after["incarnation"] == first_incarnation
-        assert first_after["readiness"]["queryable"] is True, json.dumps(
+        assert first_after["milestones"]["queryable"]["reached"] is True, json.dumps(
             {"before": first_active, "after": first_after}, sort_keys=True
         )
         assert first_after.get("repair") is None, (
@@ -2692,3 +2688,102 @@ def test_embeddinggemma2_quickstart_foreground_and_repull_during_backfill(
     )
     assert image_query["responses"][0]["hits"]["hits"], image_query
     cli("table", "list", "--output", "json")
+
+
+@pytest.mark.parametrize("shards", [1, 3])
+def test_grouped_reranker_uses_matched_passage_and_preserves_missing_inputs(
+    backup_api, openai_embedder, inference_reranker, shards
+):
+    table = f"group_rerank_{time.time_ns()}"
+    backup_api.create_table(table, num_shards=shards)
+    backup_api.create_index(
+        table,
+        "body_vectors",
+        {
+            "name": "body_vectors",
+            "type": "embeddings",
+            "field": "body",
+            "dimension": 3,
+            "embedder": {
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "url": openai_embedder,
+            },
+            "chunker": {
+                "provider": "antfly",
+                "model": "fixed",
+                "store_chunks": True,
+                "text": {"target_tokens": 4, "overlap_tokens": 0},
+            },
+        },
+    )
+    backup_api.batch_write(
+        table,
+        inserts={
+            "0/a": {"title": "receipt", "body": "common alpha " * 8, "text": "beta"},
+            "8/b": {"body": "common passage " * 8, "summary": "alpha"},
+            "z/c": {"body": "common beta " * 8, "summary": "beta", "text": "alpha"},
+        },
+        sync_level="full_index",
+    )
+    base = {
+        "full_text_search": {"match": {"field": "title", "text": "receipt"}},
+        "semantic_search": "common",
+        "indexes": ["body_vectors"],
+        "merge_config": {"strategy": "rrf"},
+        "fields": ["title"],
+        "hierarchy": {
+            "group_by": {"level": "source", "matches": {"fields": ["text"], "limit": 1}}
+        },
+        "profile": True,
+        "limit": 3,
+    }
+
+    def query(field=None, **controls):
+        body = {**base, **controls}
+        if field:
+            body["reranker"] = {
+                "provider": "antfly",
+                "model": "test-reranker",
+                "url": inference_reranker,
+                "field": field,
+                "candidate_count": 3,
+            }
+        return backup_api.query_table(table, body)["responses"][0]
+
+    def ready():
+        hits = query()["hits"]["hits"]
+        return (
+            hits
+            if len(hits) == 3
+            and all(h.get("hierarchy", {}).get("matches") for h in hits)
+            else None
+        )
+
+    fused = wait_until(ready, timeout_s=30, interval_s=0.25)
+    assert fused is not None, query()
+    passages = query("text")
+    assert passages["profile"]["reranker"]["documents_reranked"] == 3
+    hits = passages["hits"]["hits"]
+    assert [h["_id"] for h in hits] == ["z/c", "0/a", "8/b"]
+    assert [h["_score"] for h in hits] == pytest.approx([0.95, 0.6, 0.1])
+    for hit, word in zip(hits, ["beta", "alpha", "passage"], strict=True):
+        assert word in hit["hierarchy"]["matches"][0]["_source"]["text"]
+        assert hit["_source"] == ({"title": "receipt"} if hit["_id"] == "0/a" else {})
+
+    summaries = query("summary")
+    assert summaries["profile"]["reranker"]["documents_reranked"] == 2
+    hits = summaries["hits"]["hits"]
+    missing = next(i for i, hit in enumerate(fused) if hit["_id"] == "0/a")
+    assert hits[missing]["_id"] == "0/a"
+    assert hits[missing]["_score"] == fused[missing]["_score"]
+    assert [h["_id"] for h in hits if h["_id"] != "0/a"] == ["z/c", "8/b"]
+    assert query("summary", offset=1, limit=1)["hits"]["hits"] == hits[1:2]
+    pruned = query("summary", pruner={"min_score_ratio": 0.9})
+    assert [h["_id"] for h in pruned["hits"]["hits"]] == ["z/c"]
+
+    empty = query("absent")
+    assert empty["profile"]["reranker"]["documents_reranked"] == 0
+    assert [(h["_id"], h["_score"]) for h in empty["hits"]["hits"]] == [
+        (h["_id"], h["_score"]) for h in fused
+    ]

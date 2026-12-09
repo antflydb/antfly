@@ -160,15 +160,6 @@ func TestNewCreateIndexRequestOmitsPathIdentity(t *testing.T) {
 	}
 }
 
-func TestNewCreateIndexRequestRejectsOrphanedEmbeddingSourceArtifact(t *testing.T) {
-	_, err := NewCreateIndexRequest(EmbeddingsIndexConfig{
-		SourceArtifactName: "document_chunks_v1",
-	})
-	if err == nil || !strings.Contains(err.Error(), "source_artifact_name requires a non-empty embedding_name") {
-		t.Fatalf("NewCreateIndexRequest error = %v, want embedding_name dependency", err)
-	}
-}
-
 func TestValidateIndexRequestRelationshipsEnforcesOpenAPIContract(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -176,11 +167,11 @@ func TestValidateIndexRequestRelationshipsEnforcesOpenAPIContract(t *testing.T) 
 		body      string
 		want      string
 	}{
-		{"embedding dependency", IndexTypeEmbeddings, `{"source_artifact_name":"chunks_v1"}`, "embedding_name"},
+		{"embedding dependency", IndexTypeEmbeddings, `{"source_artifact_name":"chunks_v1"}`, "use sources"},
 		{"embedding source conflict", IndexTypeEmbeddings, `{"sources":[{"artifact":"dense_v1"}],"external":true}`, "external"},
 		{"full text source conflict", IndexTypeFullText, `{"sources":[{"artifact":"chunks_v1"}],"artifact_name":"chunks_v2"}`, "artifact_name"},
 		{"graph source conflict", IndexTypeGraph, `{"sources":[{"artifact":"relations_v1"}],"source":{"artifact":"relations_v2"}}`, "source"},
-		{"embedding source mismatch", IndexTypeEmbeddings, `{"embedding_name":"dense_v1","source_artifact_name":"wrong_chunks_v1","enrichments":[{"name":"dense_v1","kind":"embedding","source_artifact_name":"chunks_v1"}]}`, "authoritative embedding enrichment"},
+		{"embedding source mismatch", IndexTypeEmbeddings, `{"embedding_name":"dense_v1","source_artifact_name":"wrong_chunks_v1","enrichments":[{"name":"dense_v1","kind":"embedding","source_artifact_name":"chunks_v1"}]}`, "use sources"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -217,7 +208,7 @@ func TestCreateTableRejectsInvalidInlineIndexBeforeTransport(t *testing.T) {
 	err = client.CreateTable(context.Background(), "documents", CreateTableRequest{
 		Indexes: map[string]CreateIndexRequest{"semantic": index},
 	})
-	if err == nil || !strings.Contains(err.Error(), `validating index "semantic"`) || !strings.Contains(err.Error(), "embedding_name") {
+	if err == nil || !strings.Contains(err.Error(), `validating index "semantic"`) || !strings.Contains(err.Error(), "use sources") {
 		t.Fatalf("CreateTable error = %v, want index-scoped relationship error", err)
 	}
 	if got := requests.Load(); got != 0 {

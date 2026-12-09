@@ -230,7 +230,7 @@ describe("artifact embedding index configuration", () => {
         type: "embeddings",
         source_artifact_name: "chunks_v1",
       })
-    ).toThrow(/requires a non-empty embedding_name/);
+    ).toThrow(/Use sources on the index and source_artifact_name on its enrichment/);
     expect(() =>
       validateCreateIndexRequestRelationships({
         type: "embeddings",
@@ -251,7 +251,7 @@ describe("artifact embedding index configuration", () => {
           },
         ],
       })
-    ).toThrow(/authoritative embedding enrichment/);
+    ).toThrow(/Use sources on the index and source_artifact_name on its enrichment/);
     expect(() =>
       validateCreateIndexRequestRelationships({
         type: "full_text",

@@ -14,14 +14,12 @@ policy between queries, cursor streams, and generated types.
 import pg from "pg";
 import Cursor from "pg-cursor";
 import { writeFile } from "node:fs/promises";
-import { AntflyClient } from "@antfly/sdk";
 import { createAntflyPostgres } from "@antfly/sdk/kysely";
 
 const antfly = createAntflyPostgres<Database>({
   pg,
   cursor: Cursor,
   pool: { connectionString: process.env.ANTFLY_PGWIRE_URL! },
-  client: new AntflyClient({ baseUrl: process.env.ANTFLY_HTTP_URL! }),
   values: "exact",
   onPoolError(error) {
     console.error("Antfly background pool error", error);
@@ -40,11 +38,9 @@ try {
 }
 ```
 
-Install `pg`, `kysely`, and optionally `pg-cursor` alongside the SDK. Supply the
-same credentials to HTTP and pgwire. The factory derives the database from the
+Install `pg`, `kysely`, and optionally `pg-cursor` alongside the SDK. The factory derives the database from the
 connection URL path (for example `/tenant_ops`); an omitted database means
-`default`. Introspection uses explicit HTTP catalog and SQL scopes for that same
-database. `exact` (the default) preserves BIGINT and NUMERIC
+`default`. Introspection queries PostgreSQL catalogs on the same connection and with the same database permissions. `exact` (the default) preserves BIGINT and NUMERIC
 values, including nested arrays, as strings. `pg-default` keeps numeric arrays
 as numbers. Neither preset changes global pg parsers. Managed text codecs for
 booleans,
@@ -78,7 +74,6 @@ reserved connection retains its own session settings until released.
 ```ts
 const antfly = createAntflyPostgres<Database>({
   pg,
-  client,
   pool: { connectionString: process.env.ANTFLY_PGWIRE_URL! }, // URL path: /tenant_ops
   searchPath: ["app", "analytics", "public"],
   migrationLockNamespace: "public",
@@ -100,9 +95,7 @@ SDK's typed `client.api` catalog endpoints to provision them. The native pgwire
 search path accepts up to eight existing namespaces, each at most 128 bytes.
 Pass it through `searchPath` rather than unchecked startup `options`.
 
-HTTP introspection discovers every visible namespace in the selected database,
-including tables outside the lookup path, and follows catalog pagination even
-when an authorization-filtered page is empty. Generated types contain qualified
+The pgwire introspector reads columns for visible tables across namespaces in a single catalog query. Generated types contain qualified
 keys such as `"app.orders"` plus unqualified aliases for the first matching table
 on the lookup path. A shadowed table remains available through its qualified key. Use qualified keys
 for queries against a namespace outside the lookup path or one shadowed by an
@@ -242,30 +235,18 @@ configuration. Remote pgwire requires an externally protected transport; see
 the [pgwire contract](https://github.com/antflydb/antfly/blob/main/zig/pkg/antfly/src/pgwire/README.md).
 
 ```ts
-import { AntflyClient } from "@antfly/sdk";
 import {
-  AntflyPostgresDialect, createAntflyIntrospector,
-  createAntflyPostgresTypes, createAntflyPostgresCursor,
+  AntflyPostgresDialect, createAntflyPostgresTypes, createAntflyPostgresCursor,
 } from "@antfly/sdk/kysely";
 import { Kysely } from "kysely";
 import { Pool, types } from "pg";
 import Cursor from "pg-cursor";
-
-const credentials = new URL(process.env.ANTFLY_PGWIRE_URL!);
-const client = new AntflyClient({
-  baseUrl: process.env.ANTFLY_HTTP_URL!,
-  auth: {
-    username: decodeURIComponent(credentials.username),
-    password: decodeURIComponent(credentials.password),
-  },
-});
 
 const numericTypes = createAntflyPostgresTypes(types);
 const db = new Kysely<Tables>({
   dialect: new AntflyPostgresDialect({
     pool: new Pool({ connectionString: process.env.ANTFLY_PGWIRE_URL, types: numericTypes }),
     cursor: createAntflyPostgresCursor(Cursor, numericTypes),
-    introspector: createAntflyIntrospector(client),
   }),
 });
 
@@ -279,15 +260,10 @@ try {
 
 `Tables` is the interface from the embedded example. Both transports compile
 PostgreSQL-style SQL. The server dialect reuses Kysely's standard pg driver and
-compiler. Its overrides disable transactional DDL, replace PostgreSQL catalog
-introspection, and require explicit migration locking. Standard `PostgresDialect`
-also works for ordinary SQL queries, but its PostgreSQL introspection and advisory
-locks are not supported by Antfly.
-
-For a low-level pool, use `createAntflyIntrospector(client, { database })` with
-the same database, principal, and deployment. Its catalog calls enumerate visible
-namespaces in that database, and every SQL description carries an explicit
-database/namespace scope. The managed factory wires this automatically.
+compiler. Its adapter disables transactional DDL and requires an explicit migration lock.
+Both dialects read schema metadata through pgwire. The Antfly dialect also
+preserves generated-column and array metadata for TypeScript generation.
+HTTP-only consumers can use `createAntflyIntrospector(client, { database })`.
 
 ## Search as a SQL relation
 

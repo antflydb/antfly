@@ -1253,6 +1253,14 @@ pub const View = struct {
     }
 
     pub fn read(self: View, request: domain.Read) !domain.State {
+        if (request.type_page) |page| {
+            try domain.validateName(page.namespace);
+            if (page.after) |name| try domain.validateName(name);
+            if (request.kind != .named_type or request.name != null) return error.InvalidCatalogMutation;
+            const database = (try self.lookup(.database, 0, request.database)) orelse return error.DatabaseNotFound;
+            const namespace = (try self.lookup(.namespace, database.id, page.namespace)) orelse return error.NamespaceNotFound;
+            return .{ .revision = self.meta.revision, .resources = try self.childrenPage(.named_type, namespace.id, domain.Read.type_page_size, "", page.after) };
+        }
         if (domain.namespaceRelation(request.kind) or domain.logicalReplicationResource(request.kind)) return error.InvalidCatalogMutation;
         const parent = if (request.kind == .namespace) ((try self.lookup(.database, 0, request.database)) orelse return error.DatabaseNotFound).id else 0;
         var out: std.ArrayListUnmanaged(domain.Resource) = .empty;

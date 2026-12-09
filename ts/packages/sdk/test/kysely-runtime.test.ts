@@ -20,8 +20,9 @@ it("accepts pg and pg-cursor without an adapter", () => {
 it.each([
   "exact",
   "pg-default",
-] as const)("binds %s generation and parsers and closes an unused owned pool once", async (values) => {
+] as const)("binds %s generation and parsers using one SQL catalog request and closes its pool once", async (values) => {
   const end = vi.fn(async () => {});
+  const queries: string[] = [];
   let parsers: AntflyPostgresOptions["pg"]["types"] | undefined;
   class Pool extends EventEmitter {
     options = {};
@@ -30,22 +31,36 @@ it.each([
       super();
       parsers = config.types;
     }
-    async connect(): Promise<never> {
-      throw new Error("No SQL needed for metadata");
+    async connect() {
+      return {
+        query: async (query: string) => {
+          queries.push(query);
+          return {
+            rows: query.startsWith("SET ")
+              ? []
+              : [
+                  {
+                    namespace: "public",
+                    relation: "prices",
+                    kind: "r",
+                    attribute: "amounts",
+                    typename: "_numeric",
+                    is_array: true,
+                    required: false,
+                    defaulted: false,
+                    generated: "",
+                    type_schema: "pg_catalog",
+                    auto_incrementing: false,
+                  },
+                ],
+          };
+        },
+        release() {},
+      };
     }
   }
-  const client = {
-    tables: {
-      list: async () => [{ name: "prices" }],
-      get: async () => ({ schema: { document_schemas: {} } }),
-    },
-    executeSQL: async () => ({
-      columns: [{ name: "amounts", type: "array", element_type: "numeric" }],
-    }),
-  } as unknown as AntflyClient;
   const runtime = createAntflyPostgres({
     pg: { Pool, types: pg.types },
-    client,
     pool: { connectionString: "postgres://localhost/default" },
     values,
   });
@@ -58,6 +73,9 @@ it.each([
   expect(await runtime.generateTypes()).toContain(
     `SQLArray<${values === "exact" ? "string" : "number"}>`
   );
+  expect(queries.filter((query) => !query.startsWith("SET "))).toEqual([
+    expect.stringContaining("pg_catalog.pg_attribute"),
+  ]);
   await Promise.all([runtime.close(), runtime.close()]);
   expect(end).toHaveBeenCalledTimes(1);
   expect(() => runtime.generateTypes()).toThrow("closing");
@@ -72,14 +90,15 @@ it("waits for active metadata work before closing its pool", async () => {
   class Pool extends EventEmitter {
     options = {};
     end = end;
-    async connect(): Promise<never> {
-      throw new Error("unused");
+    async connect() {
+      return {
+        query: async (query: string) => ({ rows: query.startsWith("SET ") ? [] : await metadata }),
+        release() {},
+      };
     }
   }
-  const client = { tables: { list: () => metadata } } as unknown as AntflyClient;
   const runtime = createAntflyPostgres({
     pg: { Pool, types: pg.types },
-    client,
     pool: { connectionString: "postgres://localhost/default" },
   });
   const generating = runtime.generateTypes();
@@ -260,23 +279,32 @@ it.each([
       super();
       types = config.types;
     }
-    async connect(): Promise<never> {
-      throw new Error("No SQL needed for metadata");
+    async connect() {
+      return {
+        query: vi.fn().mockResolvedValue({
+          rows: [
+            {
+              namespace: "public",
+              relation: "events",
+              kind: "r",
+              attribute: "payloads",
+              typename: "_jsonb",
+              is_array: true,
+              required: true,
+              defaulted: false,
+              generated: "",
+              type_schema: "pg_catalog",
+              auto_incrementing: false,
+            },
+          ],
+        }),
+        release() {},
+      };
     }
     async end() {}
   }
-  const client = {
-    tables: {
-      list: async () => [{ name: "events" }],
-      get: async () => ({ schema: { document_schemas: {} } }),
-    },
-    executeSQL: async () => ({
-      columns: [{ name: "payloads", type: "array", element_type: "jsonb" }],
-    }),
-  } as unknown as AntflyClient;
   const runtime = createAntflyPostgres({
     pg: { Pool, types: registry },
-    client,
     pool: { connectionString: "postgres://localhost/default" },
     values,
   });

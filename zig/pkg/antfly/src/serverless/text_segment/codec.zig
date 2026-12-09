@@ -119,8 +119,10 @@ fn checkedAdd(a: usize, b: usize) !usize {
 }
 
 test "lake text segment codec rejects forged counts before allocation" {
-    var payload = @as([8]u8, @splat(0));
-    std.mem.writeInt(u32, payload[0..4], std.math.maxInt(u32), .little);
+    var payload = @as([28]u8, @splat(0));
+    std.mem.writeInt(u32, payload[0..4], v2_magic, .little);
+    std.mem.writeInt(u32, payload[4..8], 2, .little);
+    std.mem.writeInt(u32, payload[20..24], std.math.maxInt(u32), .little);
     try std.testing.expectError(error.DecodedArtifactTooLarge, decodeAlloc(std.testing.allocator, &payload));
 }
 
@@ -138,118 +140,9 @@ pub fn decodeAllocWithLimits(alloc: Allocator, payload: []const u8, limits: Deco
 }
 
 fn decodeBoundedAlloc(alloc: Allocator, payload: []const u8, budget: *bounded_decode.Budget) !text_types.Segment {
-    if (payload.len >= 8 and std.mem.readInt(u32, payload[0..4], .little) == v2_magic) {
-        return try decodeV2Alloc(alloc, payload, budget);
-    }
-    return try decodeV1Alloc(alloc, payload, budget);
-}
-
-fn decodeV1Alloc(alloc: Allocator, payload: []const u8, budget: *bounded_decode.Budget) !text_types.Segment {
-    if (payload.len < 8) return error.InvalidTextSegmentPayload;
-    var pos: usize = 0;
-    const raw_doc_count = std.mem.readInt(u32, payload[pos..][0..4], .little);
-    pos += 4;
-    const raw_term_count = std.mem.readInt(u32, payload[pos..][0..4], .little);
-    pos += 4;
-    const doc_count = try budget.admitCount(text_types.DocumentEntry, raw_doc_count, payload.len - pos, 12);
-    const term_count = try budget.admitCount(text_types.TermEntry, raw_term_count, payload.len - pos, 8);
-
-    const docs = try alloc.alloc(text_types.DocumentEntry, doc_count);
-    errdefer alloc.free(docs);
-    var docs_initialized: usize = 0;
-    errdefer {
-        for (docs[0..docs_initialized]) |*doc| doc.deinit(alloc);
-    }
-
-    for (0..doc_count) |idx| {
-        if (pos + 4 > payload.len) return error.InvalidTextSegmentPayload;
-        const doc_id_len = std.mem.readInt(u32, payload[pos..][0..4], .little);
-        pos += 4;
-        if (pos + doc_id_len + 4 + 4 > payload.len) return error.InvalidTextSegmentPayload;
-        try budget.admitBytes(doc_id_len);
-        const doc_id = try alloc.dupe(u8, payload[pos .. pos + doc_id_len]);
-        pos += doc_id_len;
-        errdefer alloc.free(doc_id);
-
-        const text_len = std.mem.readInt(u32, payload[pos..][0..4], .little);
-        pos += 4;
-        if (pos + text_len + 4 > payload.len) return error.InvalidTextSegmentPayload;
-        try budget.admitBytes(text_len);
-        const normalized_text = try alloc.dupe(u8, payload[pos .. pos + text_len]);
-        pos += text_len;
-        errdefer alloc.free(normalized_text);
-
-        const token_count = std.mem.readInt(u32, payload[pos..][0..4], .little);
-        pos += 4;
-
-        docs[idx] = .{
-            .doc_id = doc_id,
-            .normalized_text = normalized_text,
-            .token_count = token_count,
-        };
-        docs_initialized += 1;
-    }
-
-    const terms = try alloc.alloc(text_types.TermEntry, term_count);
-    errdefer alloc.free(terms);
-    var terms_initialized: usize = 0;
-    errdefer {
-        for (terms[0..terms_initialized]) |*term| term.deinit(alloc);
-    }
-
-    for (0..term_count) |idx| {
-        if (pos + 4 > payload.len) return error.InvalidTextSegmentPayload;
-        const term_len = std.mem.readInt(u32, payload[pos..][0..4], .little);
-        pos += 4;
-        if (pos + term_len + 4 > payload.len) return error.InvalidTextSegmentPayload;
-        try budget.admitBytes(term_len);
-        const term = try alloc.dupe(u8, payload[pos .. pos + term_len]);
-        pos += term_len;
-        errdefer alloc.free(term);
-
-        const posting_count = std.mem.readInt(u32, payload[pos..][0..4], .little);
-        pos += 4;
-        const postings_len = std.math.mul(usize, posting_count, 8) catch return error.InvalidTextSegmentPayload;
-        if (postings_len > payload.len - pos) return error.InvalidTextSegmentPayload;
-        const admitted_posting_count = try budget.admitCount(text_types.Posting, posting_count, payload.len - pos, 8);
-        const postings = try alloc.alloc(text_types.Posting, admitted_posting_count);
-        errdefer alloc.free(postings);
-        for (0..admitted_posting_count) |posting_idx| {
-            const doc_index = std.mem.readInt(u32, payload[pos..][0..4], .little);
-            if (doc_index >= docs.len) return error.InvalidTextSegmentPayload;
-            postings[posting_idx] = .{
-                .doc_index = doc_index,
-                .term_freq = std.mem.readInt(u32, payload[pos + 4 ..][0..4], .little),
-            };
-            pos += 8;
-        }
-
-        terms[idx] = .{
-            .term = term,
-            .postings = postings,
-        };
-        terms_initialized += 1;
-    }
-
-    if (pos != payload.len) return error.InvalidTextSegmentPayload;
-    return .{
-        .index_name = &.{},
-        .source_name = &.{},
-        .config_json = &.{},
-        .docs = docs,
-        .terms = terms,
-    };
-}
-
-fn decodeV2Alloc(alloc: Allocator, payload: []const u8, budget: *bounded_decode.Budget) !text_types.Segment {
-    if (payload.len < 20) return error.InvalidTextSegmentPayload;
-    var pos: usize = 0;
-    _ = std.mem.readInt(u32, payload[pos..][0..4], .little);
-    pos += 4;
-    const version = std.mem.readInt(u32, payload[pos..][0..4], .little);
-    pos += 4;
-    if (version != 2) return error.InvalidTextSegmentPayload;
-
+    if (payload.len < 28 or std.mem.readInt(u32, payload[0..4], .little) != v2_magic or
+        std.mem.readInt(u32, payload[4..8], .little) != 2) return error.InvalidTextSegmentPayload;
+    var pos: usize = 8;
     const index_name = try decodeOwnedBytesAlloc(alloc, payload, &pos, budget);
     errdefer if (index_name.len > 0) alloc.free(index_name);
     const source_name = try decodeOwnedBytesAlloc(alloc, payload, &pos, budget);
@@ -324,9 +217,7 @@ fn decodeV2Alloc(alloc: Allocator, payload: []const u8, budget: *bounded_decode.
         terms_initialized += 1;
     }
 
-    // The original v2 encoder reserved four unused trailing bytes. Accept that
-    // exact legacy padding while emitting canonical, tightly sized payloads.
-    if (pos != payload.len and payload.len - pos != 4) return error.InvalidTextSegmentPayload;
+    if (pos != payload.len) return error.InvalidTextSegmentPayload;
     return .{
         .index_name = index_name,
         .source_name = source_name,
@@ -383,6 +274,12 @@ test "text segment codec round-trips indexed segment" {
 
     const encoded = try encodeAlloc(alloc, segment);
     defer alloc.free(encoded);
+
+    const empty_v1: [8]u8 = @splat(0);
+    try std.testing.expectError(error.InvalidTextSegmentPayload, decodeAlloc(alloc, &empty_v1));
+    const padded = try std.mem.concat(alloc, u8, &.{ encoded, &.{ 0, 0, 0, 0 } });
+    defer alloc.free(padded);
+    try std.testing.expectError(error.InvalidTextSegmentPayload, decodeAlloc(alloc, padded));
 
     var decoded = try decodeAlloc(alloc, encoded);
     defer text_types.freeSegment(alloc, &decoded);

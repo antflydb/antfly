@@ -22,6 +22,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const vopr = @import("vopr");
 const wal_mod = @import("antfly_local_sources").storage_wal;
+const backend_types = @import("antfly_local_sources").storage_backend_types;
 const storage_sim = @import("antfly_local_sources").storage_sim_runtime;
 
 const Allocator = std.mem.Allocator;
@@ -57,7 +58,7 @@ pub fn Scenario(comptime action_budget: u64) type {
         const Self = @This();
 
         pub const name: []const u8 = "modeled-wal";
-        pub const version: u32 = 4;
+        pub const version: u32 = 5;
         pub const properties = &[_]vopr.property.Declaration{
             .{ .id = model_property_id, .name = "storage.wal.visible_state_matches_acknowledged_model", .kind = .always },
             .{ .id = durable_property_id, .name = "storage.wal.acknowledged_entries_survive_crash", .kind = .always },
@@ -75,6 +76,7 @@ pub fn Scenario(comptime action_budget: u64) type {
             wal_open: bool = true,
             model: std.ArrayListUnmanaged(Entry) = .empty,
             next_lsn: u64 = 1,
+            unacknowledged_tail: ?Entry = null,
             decisions: u64 = 0,
             reopens: u64 = 0,
             recovered: bool = false,
@@ -92,6 +94,7 @@ pub fn Scenario(comptime action_budget: u64) type {
                 if (self.wal_open) self.wal.close();
                 for (self.model.items) |entry| self.allocator.free(entry.data);
                 self.model.deinit(self.allocator);
+                if (self.unacknowledged_tail) |tail| self.allocator.free(tail.data);
                 self.device.deinit();
                 self.runtime.deinit();
             }
@@ -122,6 +125,7 @@ pub fn Scenario(comptime action_budget: u64) type {
             state.wal_open = true;
             state.model = .empty;
             state.next_lsn = 1;
+            state.unacknowledged_tail = null;
             state.decisions = 0;
             state.reopens = 0;
             state.recovered = false;
@@ -260,6 +264,15 @@ pub fn Scenario(comptime action_budget: u64) type {
                 return vopr.outcome.TransitionOutcome.targetReached("storage.wal.recovered", state.next_lsn);
             }
 
+            // A backend refusal past publication fences this handle. A terminal
+            // crash above observes the unsynced device; continuing workloads
+            // first recover the cursor and verify the uncertain payload.
+            if (state.unacknowledged_tail != null) {
+                try reopen(state);
+                try reconcileRecoveredModel(state);
+                state.reopens += 1;
+                try events.emitNamed(allocator, .state_change, "storage.wal.reopened_after_uncertain_append", state.next_lsn);
+            }
             state.decisions += 1;
             if (selected.id == inject_write_failure_id) {
                 state.device.injectWriteFailure();
@@ -387,7 +400,12 @@ pub fn replay(allocator: Allocator, artifact: *const vopr.trace.Trace) !vopr.tra
 
 fn appendOne(state: anytype, events: *vopr.event.Sink, allocator: Allocator, slot: usize) !void {
     const payload = try payloadAlloc(state.allocator, state.decisions, slot);
-    errdefer state.allocator.free(payload);
+    var caller_owns_payload = true;
+    errdefer if (caller_owns_payload) state.allocator.free(payload);
+    var progress: backend_types.CommitProgress = .{};
+    const previous = backend_types.commit_progress;
+    backend_types.commit_progress = &progress;
+    defer backend_types.commit_progress = previous;
     const lsn = state.wal.append(payload) catch |err| {
         const pending = state.pending_io_fault orelse return err;
         const expected = switch (pending) {
@@ -412,7 +430,12 @@ fn appendOne(state: anytype, events: *vopr.event.Sink, allocator: Allocator, slo
         state.pending_io_fault = null;
         state.rejected_operations += 1;
         try events.emitNamed(allocator, .client_response, "storage.wal.append_rejected", vopr.id.digest(@errorName(err)));
-        state.allocator.free(payload);
+        if (progress.maybe_applied) {
+            if (state.wal.append("fence probe")) |_| return error.WalWriteFenceBypassed else |fenced| {
+                if (fenced != error.CorruptWal) return fenced;
+            }
+            state.unacknowledged_tail = .{ .lsn = state.next_lsn, .data = payload, .durability = .uncertain };
+        } else state.allocator.free(payload);
         return;
     };
     const durability: Entry.Durability = if (state.pending_io_fault) |pending| switch (pending) {
@@ -433,6 +456,7 @@ fn appendOne(state: anytype, events: *vopr.event.Sink, allocator: Allocator, slo
         for (state.model.items) |*entry| entry.durability = .required;
     }
     try state.model.append(state.allocator, .{ .lsn = lsn, .data = payload, .durability = durability });
+    caller_owns_payload = false;
     state.next_lsn += 1;
     try events.emitNamed(
         allocator,
@@ -458,6 +482,7 @@ fn appendBatch(state: anytype, events: *vopr.event.Sink, allocator: Allocator, c
     for (owned[0..count], 0..) |payload, index| {
         state.model.appendAssumeCapacity(.{ .lsn = result.lsnAt(index), .data = payload });
     }
+    made = 0; // The model owns each payload.
     state.next_lsn += count;
     try events.emitNamed(allocator, .client_response, "storage.wal.batch_acknowledged", result.first_lsn);
 }
@@ -492,18 +517,24 @@ fn reconcileRecoveredModel(state: anytype) !void {
         for (actual) |entry| state.allocator.free(@constCast(entry.data));
         state.allocator.free(actual);
     }
+    const next_if_all_retained = state.next_lsn + @intFromBool(state.unacknowledged_tail != null);
+    if (state.unacknowledged_tail) |tail| {
+        try state.model.append(state.allocator, tail);
+        state.unacknowledged_tail = null;
+    }
     if (actual.len > state.model.items.len) return error.WalRecoveryProducedUnacknowledgedEntry;
     for (actual, state.model.items[0..actual.len]) |recovered, expected| {
         if (recovered.lsn != expected.lsn or !std.mem.eql(u8, recovered.data, expected.data))
             return error.WalRecoveryOutcomeOutsideModeledSet;
     }
-    for (state.model.items[actual.len..]) |missing| {
-        if (missing.durability == .required) return error.WalRecoveryLostRequiredEntry;
-        state.allocator.free(missing.data);
-    }
+    const missing = state.model.items[actual.len..];
+    if (hasRequiredEntries(missing)) return error.WalRecoveryLostRequiredEntry;
+    const recovered_next = next_if_all_retained - missing.len;
+    if (state.wal.nextLsn() != recovered_next) return error.WalLsnDiverged;
+    for (missing) |entry| state.allocator.free(entry.data);
     state.model.items.len = actual.len;
     for (state.model.items) |*entry| entry.durability = .required;
-    state.next_lsn = state.wal.lastLsn() + 1;
+    state.next_lsn = recovered_next;
 }
 
 fn allowedUnavailableRecovery(state: anytype, err: anyerror) bool {
@@ -539,7 +570,12 @@ fn stateMatches(state: anytype, from_lsn: u64) !bool {
     for (state.model.items) |entry| if (entry.lsn >= from_lsn) {
         expected_count += 1;
     };
-    if (actual.len != expected_count) return false;
+    if (actual.len != expected_count) {
+        const tail = state.unacknowledged_tail orelse return false;
+        if (actual.len != expected_count + 1 or tail.lsn < from_lsn) return false;
+        const last = actual[expected_count];
+        if (last.lsn != tail.lsn or !std.mem.eql(u8, last.data, tail.data)) return false;
+    }
     var actual_index: usize = 0;
     for (state.model.items) |entry| {
         if (entry.lsn < from_lsn) continue;

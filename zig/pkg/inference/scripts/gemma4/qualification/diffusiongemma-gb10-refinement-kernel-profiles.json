@@ -1,0 +1,58 @@
+[
+  {
+    "mix": false,
+    "kv": false,
+    "kernel_counts_device_ms": [
+      297835,
+      13048.784663
+    ],
+    "broadcast": [
+      "termite_primitive_broadcast_f32",
+      13080,
+      2089.1632
+    ],
+    "correct": true
+  },
+  {
+    "mix": false,
+    "kv": true,
+    "kernel_counts_device_ms": [
+      295975,
+      12129.967937
+    ],
+    "broadcast": [
+      "termite_primitive_broadcast_f32",
+      11220,
+      1406.168032
+    ],
+    "correct": true
+  },
+  {
+    "mix": true,
+    "kv": false,
+    "kernel_counts_device_ms": [
+      261565,
+      11785.214145
+    ],
+    "broadcast": [
+      "termite_primitive_broadcast_f32",
+      5640,
+      1177.414208
+    ],
+    "correct": true
+  },
+  {
+    "mix": true,
+    "kv": true,
+    "kernel_counts_device_ms": [
+      259705,
+      10980.591485
+    ],
+    "broadcast": [
+      "termite_primitive_broadcast_f32",
+      3780,
+      586.839648
+    ],
+    "correct": true
+  }
+]

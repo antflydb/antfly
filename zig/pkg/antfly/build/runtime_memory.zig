@@ -78,6 +78,8 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
     const target = profile.target;
     const baseline_cpu = std.Target.Cpu.baseline(target.cpu.arch, target.os);
+    // Native Linux shared-owner CI peaked at 10,896,760,832 bytes.
+    if (unit == .serverless and profile.host.os.tag == .linux and !profile.strip and baselineLinuxDebug(profile)) return 12 * 1024 * 1024 * 1024;
     if (profile.linux_cpu_debug_archives and baselineLinuxDebug(profile)) {
         // The stripped adapter peaked at 10.80 GiB across both CI graphs.
         if (unit == .storage_kernel) {
@@ -287,6 +289,18 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
         // main as with media changes. 18 GiB retains about 20% headroom.
         return 18 * 1024 * 1024 * 1024;
     }
+    if (profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
+        target.os.tag == .macos and target.cpu.arch == .aarch64 and target.cpu.model != baseline_cpu.model and
+        target.cpu.model == profile.host.cpu.model and target.cpu.features.eql(profile.host.cpu.features) and
+        profile.optimize == .fast and !profile.cpu_inference and !profile.sanitize_thread)
+    {
+        // Wolfspider native ReleaseFast peaks: CLI 5,142,413,312 bytes, serverless
+        // 13,228,752,896, distributed 26,296,090,624. The distributed claim
+        // fits the 36 GiB host while reserving more than 10% over its peak.
+        if (unit == .distributed) return 28 * 1024 * 1024 * 1024;
+        if (unit == .cli) return 6 * 1024 * 1024 * 1024;
+        if (unit == .serverless) return 16 * 1024 * 1024 * 1024;
+    }
     return switch (unit) {
         // Claims conservatively cover clean production ReleaseFast
         // peaks measured for both aarch64-linux-musl and explicit
@@ -350,11 +364,13 @@ pub fn linkedTestCompileMaxRss(name: []const u8, host: std.Target, target: std.T
         return testCompileMaxRss(name, host, target, optimize, authored);
     const gib = 1024 * 1024 * 1024;
     const baseline = std.Target.Cpu.baseline(target.cpu.arch, target.os);
+    var baseline_cx16 = baseline.features;
+    if (target.cpu.arch == .x86_64) baseline_cx16.addFeature(@backingInt(std.Target.x86.Feature.cx16));
     if (stripped_default_selection and optimize == .debug and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
         host.os.tag == .linux and host.cpu.arch == .x86_64 and host.abi == .gnu and
         target.os.tag == .linux and target.cpu.arch == .x86_64 and target.abi == .gnu and
-        target.cpu.model == baseline.model and target.cpu.features.eql(baseline.features))
+        target.cpu.model == baseline.model and (target.cpu.features.eql(baseline.features) or target.cpu.features.eql(baseline_cx16)))
     {
         // Native Nix glibc Zig, run 43621672224: 11,473,981,440 and
         // 11,961,499,648 bytes. Peak + 10%, rounded up to whole GiB.
@@ -444,6 +460,8 @@ pub fn testCompileMaxRss(name: []const u8, host: std.Target, target: std.Target,
         // rounded to whole GiB, fits the 20 GiB scheduler with room for
         // small compilers instead of forcing a failed-claim recompilation.
         .{ .name = test_owner_names.capi_contract, .gib = 18 },
+        // The physical C API partition peaked at 12.92 GB in Linux Debug CI.
+        .{ .name = test_owner_names.capi_contract ++ "-local", .gib = 14 },
         // Unstripped native Debug, run 43624778060. These peaks must not
         // be replaced by the stripped CI profile above.
         .{ .name = "public-api-parity", .gib = 23 },
@@ -492,6 +510,21 @@ pub fn testPartitionCompileMaxRss(name: []const u8, host: std.Target, target: st
         }
     }
     return testCompileMaxRss(name, host, target, optimize, inherited);
+}
+
+test "native M4 ReleaseFast claims cover the public Metal compiler peaks" {
+    const m4 = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos, .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.apple_m4 } });
+    const profile: CompileMemoryProfile = .{ .host = m4, .target = m4, .optimize = .fast, .strip = false, .cpu_inference = false };
+    var cpu_only = profile;
+    cpu_only.cpu_inference = true;
+    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024 * 1024), runtimeCompileMaxRss(.cli, cpu_only));
+    const units = [_]RuntimeLibraryUnit{ .cli, .serverless, .distributed };
+    const peaks = [_]usize{ 5_142_413_312, 13_228_752_896, 26_296_090_624 };
+    for (units, peaks) |unit, peak| {
+        const claim = runtimeCompileMaxRss(unit, profile);
+        try std.testing.expect(claim >= peak + peak / 10);
+        try std.testing.expect(claim <= 28 * 1024 * 1024 * 1024);
+    }
 }
 
 test "macOS reservations cover reported storage peak and prevent unsafe overlap" {
@@ -1074,10 +1107,12 @@ test "public API test claims distinguish measured symbol profiles and retain sma
     const macos = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos });
     const gib = 1024 * 1024 * 1024;
     const names = [_][]const u8{ "public-api-parity", "public-api-integration" };
+    const production = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu, .cpu_features_add = std.Target.x86.featureSet(&.{.cx16}) });
     const stripped_peaks = [_]usize{ 11_473_981_440, 11_961_499_648 };
     const unstripped_peaks = [_]usize{ 21_511_946_240, 21_357_522_944 };
     for (names, stripped_peaks, unstripped_peaks) |name, stripped_peak, unstripped_peak| {
         const stripped = linkedTestCompileMaxRss(name, linux, linux, .debug, true, 0);
+        try std.testing.expectEqual(stripped, linkedTestCompileMaxRss(name, linux, production, .debug, true, 0));
         const unstripped = linkedTestCompileMaxRss(name, linux, linux, .debug, false, 0);
         const required = stripped_peak + (stripped_peak + 9) / 10;
         try std.testing.expect(stripped >= required and stripped < required + gib);

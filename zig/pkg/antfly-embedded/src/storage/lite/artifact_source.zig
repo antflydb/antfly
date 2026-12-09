@@ -97,6 +97,9 @@ pub const Registry = struct {
     callbacks_done: std.Io.Event = .is_set,
     callbacks: usize = 0,
     references: std.atomic.Value(usize) = .init(1),
+    // One cache reference for the active store generation. Each NativeFile
+    // takes a separate reference that may outlive retirement or store close.
+    generation_reader: ?*native.SharedReadHandle = null,
     first: ?*State = null,
     retired_bytes: std.atomic.Value(u64) = .init(0),
     owned_resources: ?struct { manager: *@import("../resource_manager.zig").ResourceManager, allocator: Allocator } = null,
@@ -154,6 +157,7 @@ pub const Registry = struct {
         // Explicit readers and active uses retain their independent lifetime.
         self.mutex.lockUncancelable(runtime);
         defer self.mutex.unlock(runtime);
+        self.dropGenerationReader();
         var it = self.first;
         while (it) |state| : (it = state.next) state.retire();
         it = self.first;
@@ -231,6 +235,7 @@ pub const Registry = struct {
         const runtime = self.io();
         self.mutex.lockUncancelable(runtime);
         defer self.mutex.unlock(runtime);
+        self.dropGenerationReader();
         var it = self.first;
         var claimant: ?*State = null;
         while (it) |state| : (it = state.next) {
@@ -276,6 +281,31 @@ pub const Registry = struct {
         }
         _ = self.retired_bytes.fetchSub(state.retired_claim, .acq_rel);
         state.retired_claim = 0;
+    }
+
+    fn dropGenerationReader(self: *Registry) void {
+        if (self.generation_reader) |reader| reader.release(self.io());
+        self.generation_reader = null;
+    }
+
+    fn acquireGenerationReader(self: *Registry) !*native.SharedReadHandle {
+        // The caller pins the current generation across open and publication.
+        const runtime = self.io();
+        self.mutex.lockUncancelable(runtime);
+        if (self.generation_reader) |reader| {
+            reader.retain();
+            self.mutex.unlock(runtime);
+            return reader;
+        }
+        self.mutex.unlock(runtime);
+        const candidate = try native.SharedReadHandle.create(self.allocator, runtime, self.path);
+        self.mutex.lockUncancelable(runtime);
+        const reader = self.generation_reader orelse candidate;
+        self.generation_reader = reader;
+        reader.retain();
+        self.mutex.unlock(runtime);
+        if (candidate != reader) candidate.release(runtime);
+        return reader;
     }
 
     fn createMarker(self: *Registry, path: []const u8) !std.Io.File {
@@ -353,9 +383,14 @@ pub const Registry = struct {
         // Writable roots are protected by the catalog reference. Read-only
         // sources use the established external-reader lock, since they cannot
         // publish a lease and external writers must not reuse their pages.
-        var reader = try native.NativeFile.openWithIo(a, runtime, self.path, .{ .read_only = true, .internal_reader = !reader_fenced, .reader_coordinator = owner.file.reader_coordinator, .no_sync = true });
+        var reader = if (reader_fenced)
+            try native.NativeFile.openWithIo(a, runtime, self.path, .{ .read_only = true, .reader_coordinator = owner.file.reader_coordinator, .no_sync = true })
+        else reader: {
+            const shared = try self.acquireGenerationReader();
+            defer shared.release(runtime);
+            break :reader try native.NativeFile.openArtifactReader(a, runtime, shared);
+        };
         errdefer reader.close();
-        if (!reader_fenced) reader.reader_coordinator = null;
         reader.page_cache_enabled.store(false, .monotonic);
         var capture = Capture{ .allocator = a, .key = key, .lease_key = lease_key };
         errdefer capture.value.deinit(a);

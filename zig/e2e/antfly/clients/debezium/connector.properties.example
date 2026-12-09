@@ -7,7 +7,6 @@ database.hostname=host.docker.internal
 database.port=5432
 database.dbname=antfly
 database.user=antfly
-database.password=local-test-only
 database.sslmode=disable
 topic.prefix=qualification
 slot.name=qualification_slot

@@ -605,7 +605,7 @@ fn readTextsForExtraction(
     image_datas: []const []const u8,
     read_options: readers_mod.ReadOptions,
 ) ![][]const u8 {
-    const fallback_enabled = platform.env.getenv("TERMITE_EXTRACT_DEFAULT_READER_MODEL") == null and ctx.reader_resolver != null;
+    const fallback_enabled = platform.env.getenv("ANTFLY_EXTRACT_DEFAULT_READER_MODEL") == null and ctx.reader_resolver != null;
     var last_candidate_error: ?anyerror = null;
     var attempts: usize = 0;
     while (attempts <= max_reader_fallback_attempts) : (attempts += 1) {
@@ -615,7 +615,7 @@ fn readTextsForExtraction(
         };
         defer ctx.allocator.free(model_path);
 
-        const selected = if (platform.env.getenv("TERMITE_EXTRACT_DEFAULT_READER_MODEL")) |override|
+        const selected = if (platform.env.getenv("ANTFLY_EXTRACT_DEFAULT_READER_MODEL")) |override|
             try resolveNamedModelSelection(ctx, override, "readers")
         else selected: {
             const owned_path = try ctx.allocator.dupe(u8, model_path);
@@ -697,7 +697,7 @@ fn readTextsWithReader(
 }
 
 fn resolveReaderModelPathForExtraction(ctx: Context, extractor_model_name: []const u8) ![]const u8 {
-    if (platform.env.getenv("TERMITE_EXTRACT_DEFAULT_READER_MODEL")) |override| {
+    if (platform.env.getenv("ANTFLY_EXTRACT_DEFAULT_READER_MODEL")) |override| {
         return resolveSupportedNamedReaderPath(ctx, override);
     }
 
@@ -819,8 +819,7 @@ fn discoverReaderModelPathFromRegistry(
         var manifest = (try manifest_mod.loadListingCandidateFromDir(ctx.allocator, entry.path)) orelse continue;
         defer manifest.deinit();
         if (manifest.model_type != .reader and entry.kind != .reader) continue;
-        if (!model_manager_mod.isManifestPotentiallyLoadableInCurrentBuild(manifest)) continue;
-        if (!(try readers_mod.probeManifest(ctx.allocator, entry.path, manifest)).isSupported()) continue;
+        if (!(try readers_mod.probeManifest(ctx.allocator, entry.path, manifest)).isLoadable(manifest)) continue;
 
         const rank = extractionReaderPreference(entry.name, extractor_model_name);
         if (best_name == null or rank < best_rank or (rank == best_rank and std.mem.lessThan(u8, entry.name, best_name.?))) {
@@ -876,14 +875,23 @@ fn resolveNamedModelDirectory(ctx: Context, requested_name: []const u8, task_typ
         return try ctx.allocator.dupe(u8, name_without_variant);
     }
 
-    const root_path = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}", .{ ctx.models_dir, name_without_variant });
-    if (dirExists(root_path)) {
-        return root_path;
+    {
+        const root_path = try std.fs.path.join(ctx.allocator, &.{ ctx.models_dir, name_without_variant });
+        errdefer ctx.allocator.free(root_path);
+        if (try registry_mod.defaultModelDirAlloc(ctx.allocator, ctx.io, ctx.models_dir, name_without_variant)) |default_path| {
+            // A pre-container model may itself have a subdirectory named default.
+            if (!registry_mod.isModelDir(ctx.io, root_path)) {
+                ctx.allocator.free(root_path);
+                return default_path;
+            }
+            ctx.allocator.free(default_path);
+        }
+        if (dirExists(root_path) and !registry_mod.install_layout.isInstallContainer(ctx.io, root_path)) return root_path;
+        ctx.allocator.free(root_path);
     }
-    ctx.allocator.free(root_path);
 
     const task_path = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}/{s}", .{ ctx.models_dir, task_type, name_without_variant });
-    if (dirExists(task_path)) {
+    if (dirExists(task_path) and !registry_mod.install_layout.isInstallContainer(ctx.io, task_path)) {
         return task_path;
     }
     ctx.allocator.free(task_path);
@@ -930,8 +938,7 @@ fn resolveSupportedNamedReaderPath(ctx: Context, requested_name: []const u8) ![]
     errdefer ctx.allocator.free(path);
     var manifest = try manifest_mod.loadListingFromDir(ctx.allocator, path);
     defer manifest.deinit();
-    if (!model_manager_mod.isManifestPotentiallyLoadableInCurrentBuild(manifest)) return error.ModelNotFound;
-    if (!(try readers_mod.probeManifest(ctx.allocator, path, manifest)).isSupported()) return error.ModelNotFound;
+    if (!(try readers_mod.probeManifest(ctx.allocator, path, manifest)).isLoadable(manifest)) return error.ModelNotFound;
     return path;
 }
 
@@ -1051,6 +1058,32 @@ test "resolveNamedReaderPath supports flat default model layout" {
     defer allocator.free(path);
 
     try std.testing.expect(std.mem.endsWith(u8, path, "Xenova/trocr-base-printed"));
+}
+
+test "multistage reader inventory and extractor agree on nested stage files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = "readers/acme/ocr";
+    try writeTestManifest(tmp.dir, root, "{\"type\":\"reader\",\"inputs\":[\"image\"]}");
+    try tmp.dir.createDirPath(io, root ++ "/stages");
+    try tmp.dir.writeFile(io, .{ .sub_path = root ++ "/antfly_metadata.json", .data =
+        \\{"pipeline_type":"multistage_ocr","stages":{"detection":{"model_file":"stages/det.onnx","post_processor":"db"},"recognition":{"type":"ctc","model_file":"stages/rec.onnx","char_dict_file":"stages/dict.txt"}}}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = root ++ "/stages/det.onnx", .data = "det" });
+    try tmp.dir.writeFile(io, .{ .sub_path = root ++ "/stages/rec.onnx", .data = "rec" });
+    const models_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(models_dir);
+    const ctx = Context{ .allocator = a, .io = io, .models_dir = models_dir, .session_manager = undefined, .model_manager = undefined };
+    try std.testing.expectError(error.NoReaderModelAvailable, resolveReaderModelPathForExtraction(ctx, "acme/extractor"));
+    try std.testing.expectError(error.ModelNotFound, resolveSupportedNamedReaderPath(ctx, "acme/ocr"));
+    try tmp.dir.writeFile(io, .{ .sub_path = root ++ "/stages/dict.txt", .data = "a\n" });
+    const discovered = try resolveReaderModelPathForExtraction(ctx, "acme/extractor");
+    defer a.free(discovered);
+    const named = try resolveSupportedNamedReaderPath(ctx, "acme/ocr");
+    defer a.free(named);
+    try std.testing.expectEqualStrings(discovered, named);
 }
 
 test "image extraction fallback ignores manifest-only unsupported readers" {

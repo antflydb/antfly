@@ -649,7 +649,10 @@ def test_authenticated_cypher_property_plans_and_sql_overlays(monkeypatch):
         patterns += [
             f"(n{i})-[:R]->(n{j})" for i in range(18) for j in range(i + 1, 18)
         ]
-        call(f"/graphs/{hops}/query", {"query": "CREATE " + ",".join(patterns)})
+        seeded = call(
+            f"/graphs/{hops}/query", {"query": "CREATE " + ",".join(patterns)}
+        )
+        assert seeded["commit"]["status"] == "committed", seeded["commit"]
         path = (
             "(a IS H)"
             + "".join(f"-[r{i} IS R]->(m{i} IS H)" for i in range(5))

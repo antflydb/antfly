@@ -161,8 +161,6 @@ pub const RerankerConfig = struct {
     model: ?[]const u8 = null,
     /// Maximum number of globally highest-ranked retrieval candidates to send to the reranker. In distributed deployments each shard retrieves at most this many candidates, the coordinator retains the global window, and the provider is called once. Defaults to offset plus the effective final result limit and, when supplied explicitly, must be at least that page boundary. Candidates outside this window are not returned, but hits.total continues to describe the underlying retrieval match count. The ceiling bounds retrieval fan-out, memory, provider latency, and external API cost. The effective window must be at most 1000, and providers may impose a lower ceiling; Vertex currently accepts at most 200. Antfly rejects invalid or provider-specific windows before retrieval fan-out.
     candidate_count: ?i64 = null,
-    /// Deprecated compatibility override for QueryRequest.limit. When present, this is the final page size after reranking and offset is applied after scoring. Prefer QueryRequest.limit. Cannot exceed candidate_count when both are present or the selected provider's candidate ceiling; Vertex currently accepts at most 200.
-    top_n: ?i64 = null,
     api_key: ?[]const u8 = null,
     /// Optional deployment-owned endpoint override.
     url: ?[]const u8 = null,
@@ -181,7 +179,6 @@ pub const RerankerConfig = struct {
         .{ "template", "template", true },
         .{ "model", "model", true },
         .{ "candidate_count", "candidate_count", true },
-        .{ "top_n", "top_n", true },
         .{ "api_key", "api_key", true },
         .{ "url", "url", true },
         .{ "project_id", "project_id", true },
@@ -229,10 +226,6 @@ pub const RerankerConfig = struct {
         }
         if (self.candidate_count) |value| {
             try jw.objectField("candidate_count");
-            try jw.write(value);
-        }
-        if (self.top_n) |value| {
-            try jw.objectField("top_n");
             try jw.write(value);
         }
         if (self.api_key) |value| {

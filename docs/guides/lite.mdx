@@ -20,7 +20,8 @@ order: 5
 
 Antfly Lite is Antfly in one file. Documents, schemas, indexes, enrichments, and query-visible artifacts live in a local `.aflite` database that an application opens directly, with no server process. Choose Lite for development, desktop apps, edge workers, tests, and managed databases in Antfly Cloud. Choose a normal instance when you need replication, shard placement, multi-node scaling, or cluster metadata. Everything else, from the index model to the query API, is the same code.
 
-Embedded storage query execution rejects non-null `evaluate`; use the
+Embedded storage query execution rejects `model` and `evaluate` rerank stages
+(and the older `reranker` and `evaluate` fields) and `pruner`, which run only after a coordinator merge; use the
 [supported embedded API surface](https://github.com/antflydb/antfly/blob/main/zig/pkg/antfly-embedded/WASM.md#hosted-entry-points)
 for local queries. The file-format revision below is independent of the Antfly
 release version.
@@ -124,11 +125,8 @@ docs:
 
 ```json
 {
-  "full_text_search": {
-    "match": {
-      "field": "body",
-      "text": "local antfly"
-    }
+  "retrievers": {
+    "text": {"text": {"query": {"match": {"field": "body", "text": "local antfly"}}}}
   },
   "limit": 5
 }
@@ -514,7 +512,7 @@ func main() {
 	}
 	log.Printf("lookup: %s", doc)
 
-	hits, err := db.SearchJSON([]byte(`{"full_text_search":{"match":{"field":"body","text":"local file"}},"limit":3}`))
+	hits, err := db.SearchJSON([]byte(`{"retrievers":{"text":{"text":{"query":{"match":{"field":"body","text":"local file"}}}}},"limit":3}`))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -587,6 +585,14 @@ Lite builds embed the local inference runtime, and status advertises it by defau
 Keep a dynamically loaded `libantfly` loaded until the host process exits. Closing the last database handle or timing out can leave a descriptor recovery worker finishing a filesystem call.
 
 ## Upgrading Lite
+
+To move a v0.3.x native database to v0.4, stop writes and use the v0.3.x CLI to export a portable backup. Restore it to a new file with the v0.4 CLI, check the result, and point clients at the restored file. Keep the original database and its sidecars until verification is complete.
+
+```bash
+/path/to/v0.3/antfly lite backup app.aflite --out upgrade.afb
+/path/to/v0.4/antfly lite restore upgrade.afb --out upgraded.aflite
+/path/to/v0.4/antfly lite check upgraded.aflite
+```
 
 When upgrading to a build that uses lock-region format v6, stop every Lite process that has the database open before starting the upgraded processes. This includes read-only clients. A rolling restart can leave new readers waiting on an older writer's live lock region. The first upgraded opener rebuilds the coordination sidecar once the old processes have closed it. Keep the database and its sidecars in place during the restart.
 

@@ -67,7 +67,7 @@ export function unsupportedRpc(error,method){return error?.status==null&&String(
 
 // Labels contain only protocol record types, never tenant names or document IDs.
 export function countMetadataRpc(counters,request){
- const match=/\/(HEAD_FENCE|MANIFEST_GC_FLOOR|GC_WATERMARK|REINDEX|HEAD|READ_PINS\/[0-9]+|DOC_OFFSETS\/[0-9]+)$/.exec(request?.key??"");
+ const match=/\/(HEAD_FENCE|MANIFEST_GC_FLOOR|GC_WATERMARK|REINDEX|HEAD|READ_PINS\/[0-9]+)$/.exec(request?.key??"");
  const kind=/\/wal-v1\//.test(request?.key??"")?"WAL_HEAD":match?.[1].split("/")[0]??"OTHER";
  counters.metadata_by_op??={};const label=`${request?.op??"unknown"}:${kind}`;counters.metadata_by_op[label]=(counters.metadata_by_op[label]??0)+1;
 }

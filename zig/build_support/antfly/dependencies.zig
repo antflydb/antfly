@@ -33,10 +33,7 @@ const pkg_antfly_build_snowball = @import("../embedded/snowball.zig");
 const antfly_storage_build = @import("../embedded/storage.zig");
 const inference_runtime_build = @import("../../pkg/inference/build/runtime.zig");
 const antfly_tests_build = @import("test_support.zig");
-const LmdbBackend = antfly_storage_build.LmdbBackend;
 const RuntimeArtifactRole = @import("runtime_roles.zig").RuntimeArtifactRole;
-const makeLmdbBuildOptions = antfly_storage_build.makeLmdbBuildOptions;
-const makeLmdbEngineModule = antfly_storage_build.makeLmdbEngineModule;
 const makeRootBuildOptions = antfly_storage_build.makeRootBuildOptions;
 const selectTestFilters = antfly_tests_build.selectTestFilters;
 const addFilteredTestRunArtifact = antfly_tests_build.addFilteredTestRunArtifact;
@@ -64,8 +61,6 @@ pub const Shared = struct {
     vopr_mod: *std.Build.Module,
     strip: bool,
     apple_bridge: ?*std.Build.Step.InstallFile,
-    lmdb_backend: LmdbBackend,
-    lmdb_evented_async_io: bool,
     with_tla: bool,
     link_libc: bool,
     sanitize_thread: bool,
@@ -80,7 +75,6 @@ pub const Shared = struct {
     build_options: *std.Build.Step.Options,
     standalone_runtime_build_options: *std.Build.Step.Options,
     production_build_options: *std.Build.Step.Options,
-    lmdb_engine_mod: *std.Build.Module,
     raft_engine_mod: *std.Build.Module,
     json_mod: *std.Build.Module,
     httpx_mod: *std.Build.Module,
@@ -158,8 +152,6 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const vopr_dep = b.dependency("vopr", .{ .target = target, .optimize = optimize });
     const vopr_mod = vopr_dep.module("vopr");
     const strip = b.option(bool, "strip", "Omit debug information from release artifacts") orelse false;
-    const lmdb_backend = b.option(LmdbBackend, "lmdb_backend", "Select the LMDB implementation for test and benchmark fixtures (c or zig)") orelse .zig;
-    const lmdb_evented_async_io = b.option(bool, "lmdb_evented_async_io", "Use std.Io.Evented for standalone Zig LMDB test and benchmark fixtures") orelse false;
     const with_tla = b.option(bool, "with_tla", "Enable TLA+ trace instrumentation (ndjson event logging)") orelse false;
     const link_libc = b.option(bool, "link-libc", "Link Antfly runtime modules against libc") orelse true;
     const sanitize_thread = b.option(bool, "sanitize-thread", "Enable ThreadSanitizer for the Antfly runtime") orelse false;
@@ -167,9 +159,6 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const antfly_bin_name = b.option([]const u8, "antfly-bin-name", "Installed filename for the top-level Antfly CLI") orelse "antfly";
     if (antfly_bin_name.len == 0 or std.mem.indexOfAny(u8, antfly_bin_name, "/\\") != null) {
         @panic("-Dantfly-bin-name must be a non-empty filename, not a path");
-    }
-    if (!link_libc and lmdb_backend == .c) {
-        @panic("-Dlink-libc=false requires -Dlmdb_backend=zig");
     }
     const inference_enable_metal = if (link_libc)
         b.option(bool, "metal", "Enable Apple Metal kernels for embedded inference") orelse (target.result.os.tag == .macos)
@@ -231,7 +220,6 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .optimize = optimize,
         .link_libc = link_libc,
     });
-    const lmdb_build_options = makeLmdbBuildOptions(b, lmdb_backend, lmdb_evented_async_io, false);
     const build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, false);
     const standalone_runtime_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, true, false);
     const production_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, true);
@@ -252,7 +240,6 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const shared_image_operations = (b.option(bool, "shared-image-operations", "Route complete encoded-image and retained VP8 operations through the media owner") orelse false) and (target.result.os.tag == .linux or target.result.os.tag == .macos) and (target.result.cpu.arch == .aarch64 or target.result.cpu.arch == .x86_64);
     const shared_pdf_sessions_requested = b.option(bool, "shared-pdf-sessions", "Route retained PDF readers, forks and batches through the media owner") orelse false;
     const shared_pdf_sessions = (shared_pdf_sessions_requested or shared_image_operations) and (target.result.os.tag == .linux or target.result.os.tag == .macos) and (target.result.cpu.arch == .aarch64 or target.result.cpu.arch == .x86_64);
-    const lmdb_engine_mod = makeLmdbEngineModule(b, target, optimize, link_libc, lmdb_build_options, platform_mod);
     const raft_engine_mod = b.createModule(.{
         .root_source_file = b.path("lib/raft/src/root.zig"),
         .target = target,
@@ -1106,6 +1093,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     cancellation_mod.addImport("antfly_runtime_abi", runtime_abi_mod);
     credentials_mod.addImport("httpx", httpx_mod);
     credentials_mod.addImport("antfly_cancellation", cancellation_mod);
+    pgwire_test_mod.addImport("antfly_cancellation", cancellation_mod);
     credentials_mod.addImport("antfly_platform", platform_mod);
     credentials_mod.link_libc = link_libc;
     const aws_tests_mod = b.createModule(.{
@@ -1396,7 +1384,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     // native Apple Silicon's SDK 27 profile.
     const darwin_cross_release_memory = optimize == .fast and inference_optimize == .fast and
         strip and !sanitize_thread and link_libc and
-        lmdb_backend == .zig and !lmdb_evented_async_io and !with_tla and
+        !with_tla and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
         b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .x86_64 and
         b.graph.host.result.abi == .gnu and
@@ -1406,7 +1394,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         !inference_enable_cuda and !inference_enable_pjrt and
         @import("antfly_platform").macosSdkMatchesVersion(b, target, "26.1");
     const native_cpu_debug_test_profile = optimize == .debug and !strip and !sanitize_thread and link_libc and
-        lmdb_backend == .zig and !lmdb_evented_async_io and !with_tla and
+        !with_tla and
         inference_optimize == .fast and inference_enable_system_blas and
         !inference_enable_metal and !inference_enable_cuda and !inference_enable_pjrt and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
@@ -1419,7 +1407,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const shared_debug = shared_image_operations and shared_lake_execution and inference_optimize == .debug;
     const stripped_e2e = strip and !shared_image_operations and !shared_lake_execution and inference_optimize == .fast;
     const linux_cpu_debug_archives = (shared_debug or stripped_e2e) and optimize == .debug and !sanitize_thread and link_libc and
-        lmdb_backend == .zig and !lmdb_evented_async_io and !with_tla and
+        !with_tla and
         !inference_enable_metal and !inference_enable_cuda and !inference_enable_system_blas and
         inference_blas.runtime and !inference_enable_pjrt and shared_pdf_templates and !shared_pdf_sessions_requested and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
@@ -1568,6 +1556,8 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .inference_hf_tokenizer = inference_hf_tokenizer_mod,
         .inference_fixed_tokenizer_data = inference_fixed_tokenizer_data_mod,
         .inference_chunker = inference_chunker_mod,
+        .inference_audio = inference_graph.inference_audio_mod,
+        .media = inference_graph.inference_audio_mod.import_table.get("antfly_media").?,
         .image = image_mod,
         .font = font_mod,
         .pdf = pdf_mod,
@@ -1616,6 +1606,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
 
     pgwire_test_mod.addImport("antfly_schema_openapi", schema_openapi_mod);
     pgwire_test_mod.addImport("antfly-json", json_mod);
+    pgwire_test_mod.addImport("antfly_cancellation", cancellation_mod);
     pgwire_test_mod.addImport("antfly_regex", regex_mod);
     pgwire_test_mod.addImport("antfly_generating", generating_mod);
     pgwire_test_mod.addImport("antfly_structured", structured_mod);
@@ -1662,10 +1653,15 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         production_antfly_imports.pdf_implementation = pdf_mod;
         production_antfly_imports.pdf_native_contract = pdf_native_contract;
     }
-    if (shared_image_operations and antfly_imports.storage_boundary.shared_core) {
+    if ((shared_pdf_sessions or shared_image_operations) and antfly_imports.storage_boundary.shared_core) {
         const implementation = b.allocator.create(AntflyRootImports) catch @panic("OOM");
         implementation.* = antfly_imports;
+        // The public document module renders through the compiled PDF client.
+        // The archive providing that client must use the source renderer.
+        if (shared_pdf_sessions) implementation.documents = inference_runtime_build.sourceDocumentsModule(b, antfly_imports.documents, pdf_mod);
         production_antfly_imports.media_implementation_imports = implementation;
+    }
+    if (shared_image_operations and antfly_imports.storage_boundary.shared_core) {
         production_antfly_imports.image_implementation = image_mod;
         production_antfly_imports.image_native_contract = image_native_contract;
         production_antfly_imports.image_facade = image_facade;
@@ -1681,8 +1677,6 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .vopr_mod = vopr_mod,
         .strip = strip,
         .apple_bridge = apple_bridge,
-        .lmdb_backend = lmdb_backend,
-        .lmdb_evented_async_io = lmdb_evented_async_io,
         .with_tla = with_tla,
         .link_libc = link_libc,
         .sanitize_thread = sanitize_thread,
@@ -1697,7 +1691,6 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .build_options = build_options,
         .standalone_runtime_build_options = standalone_runtime_build_options,
         .production_build_options = production_build_options,
-        .lmdb_engine_mod = lmdb_engine_mod,
         .raft_engine_mod = raft_engine_mod,
         .json_mod = json_mod,
         .httpx_mod = httpx_mod,

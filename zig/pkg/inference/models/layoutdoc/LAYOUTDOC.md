@@ -81,14 +81,14 @@ bash ./scripts/prepare_layoutdoc_parity.sh
 That script:
 - Trains tiny real `gopeft-zig` LayoutDoc sequence and token heads when needed
 - Extracts one real sequence example and one real token example
-- Writes termite-compatible request fixtures under `/tmp/layoutdoc_termite_parity`
+- Writes termite-compatible request fixtures under `/tmp/layoutdoc_antfly_parity`
 - Attempts to run `probe-layoutdoc-sequence` and `probe-layoutdoc-token` if the `antfly-inference-zig` build is healthy
 
 Generated files:
-- `/tmp/layoutdoc_termite_parity/sequence_request.json`
-- `/tmp/layoutdoc_termite_parity/token_request.json`
-- `/tmp/layoutdoc_termite_parity/token_probe_tokens.json`
-- `/tmp/layoutdoc_termite_parity/parity_summary.json`
+- `/tmp/layoutdoc_antfly_parity/sequence_request.json`
+- `/tmp/layoutdoc_antfly_parity/token_request.json`
+- `/tmp/layoutdoc_antfly_parity/token_probe_tokens.json`
+- `/tmp/layoutdoc_antfly_parity/parity_summary.json`
 - Optional probe outputs when the local `antfly-inference-zig` build succeeds
 
 ### Remaining Work

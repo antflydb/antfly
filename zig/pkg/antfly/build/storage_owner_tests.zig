@@ -36,7 +36,6 @@ pub fn add(
     optimize: std.lang.Optimize,
     imports: AntflyRootImports,
     vopr: *std.Build.Module,
-    lmdb_engine: *std.Build.Module,
     artifacts: [@typeInfo(runtime.RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile,
 ) Result {
     const owner_filter = b.option([]const u8, "storage-owner-test-filter", "Compile and run one matching storage owner test subset");
@@ -231,7 +230,6 @@ pub fn add(
     var physical_imports = imports;
     physical_imports.boundary_profile = .owner;
     physical_imports.configureStorage(b, physical_module, true);
-    @import("../../../build_support/embedded/storage.zig").configureLmdb(b, physical_module, lmdb_engine, true);
     physical_imports.storage_boundary.configureProfile(physical_module, false, true, .all);
     const handoff_tests = @import("linked_tests.zig").add(b, .{
         .name = "storage-owner-handoff-reopen-tests",

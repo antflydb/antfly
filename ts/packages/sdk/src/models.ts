@@ -1,3 +1,4 @@
+import { trimTrailingSlashes } from "./trim-trailing-slashes.js";
 export const MODEL_FORMAT_GGUF = "gguf";
 
 export const DEFAULT_TEXT_EMBEDDING_MODEL = "antflydb/clipclap:gguf:Q4_K";
@@ -104,7 +105,7 @@ export function defaultModelsDir(): string {
 export function modelDir(modelsDir: string | undefined, model: string): string {
   const ref = parseModelRef(model);
   const root = modelsDir || defaultModelsDir();
-  return `${root.replace(/\/+$/, "")}/${ref.owner}/${ref.repo}`;
+  return `${trimTrailingSlashes(root)}/${ref.owner}/${ref.repo}`;
 }
 
 export async function pullHuggingFaceModel(
@@ -123,7 +124,7 @@ export async function pullHuggingFaceModel(
 
   const format = ref.format || meta.defaultFormat || "";
   const variant = options.variant?.trim() || ref.variant || meta.defaultVariant || "";
-  const baseUrl = (options.huggingFaceBaseUrl || "https://huggingface.co").replace(/\/+$/, "");
+  const baseUrl = trimTrailingSlashes(options.huggingFaceBaseUrl || "https://huggingface.co");
   const fetchImpl = options.fetch || fetch;
   const entries = await listHuggingFaceFiles(fetchImpl, baseUrl, repoId, options.huggingFaceToken);
   const selected = selectModelFiles(entries, format, variant);

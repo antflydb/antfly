@@ -139,18 +139,24 @@ export async function checkAuthSchema(
   return issues;
 }
 async function executeSchema(db: AuthDatabase, sql: string) {
+  const result = db.executeStatement
+    ? await db.executeStatement(sql)
+    : await executeSessionStatement(db, sql);
+  if (
+    result.mutationOutcome === "committed_pending" &&
+    result.ddlReceipt?.state === "pending" &&
+    db.waitForSchema
+  ) {
+    await db.waitForSchema(result.ddlReceipt);
+    return;
+  }
+  assertReady(result);
+}
+
+async function executeSessionStatement(db: AuthDatabase, sql: string) {
   const session = await db.connect();
   try {
-    const result = await session.execute(sql);
-    if (
-      result.mutationOutcome === "committed_pending" &&
-      result.ddlReceipt?.state === "pending" &&
-      db.waitForSchema
-    ) {
-      await db.waitForSchema(result.ddlReceipt);
-      return;
-    }
-    assertReady(result);
+    return await session.execute(sql);
   } finally {
     await session.close();
   }

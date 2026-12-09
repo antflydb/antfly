@@ -22,6 +22,10 @@ const inference_process_supervisor = @import("antfly_platform").inference_proces
 
 const antfly_cloud_binary = "antfly-cloud";
 
+comptime {
+    build_info.embedMacosBundleIdentity("com.antflydb.antfly");
+}
+
 pub const std_options: std.Options = .{
     .logFn = structlog.logFn,
 };
@@ -172,9 +176,9 @@ fn isStandaloneSubcommand(subcommand: []const u8) bool {
     return command.route == .standalone;
 }
 
-test "legacy swarm subcommand selects the standalone runtime" {
+test "standalone selects the single-node runtime" {
     try std.testing.expect(isStandaloneSubcommand("standalone"));
-    try std.testing.expect(isStandaloneSubcommand("swarm"));
+    try std.testing.expect(!isStandaloneSubcommand("swarm"));
     try std.testing.expect(!isStandaloneSubcommand("data"));
 }
 

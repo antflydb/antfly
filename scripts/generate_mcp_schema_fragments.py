@@ -61,6 +61,12 @@ FRAGMENTS = (
 
 QUERY_REQUEST_PROPERTIES = (
     "query",
+    "retrievers",
+    "fusion",
+    "rerank",
+    "computed",
+    "post_filter",
+    "graph",
     "full_text_search",
     "full_text_index",
     "filter_query",
@@ -92,7 +98,6 @@ QUERY_REQUEST_PROPERTIES = (
     "reranker",
     "aggregations",
     "graph_queries",
-    "document_renderer",
     "pruner",
     "join",
     "foreign_sources",
@@ -103,6 +108,11 @@ QUERY_REQUEST_PROPERTIES = (
 # OpenAPI contract and describe_query_request; inlining them makes tools/list
 # too large for the clients this projection is designed to support.
 QUERY_REQUEST_OPEN_OBJECT_PROPERTIES = {
+    "retrievers",
+    "fusion",
+    "computed",
+    "post_filter",
+    "graph",
     "select",
     "params",
     "query",
@@ -334,8 +344,7 @@ def compact_query_request_schema(schemas: dict[str, Any]) -> dict[str, Any]:
 
     Property validation and cross-field constraints come from OpenAPI. Large
     recursive query subtrees stay open so this view remains safe for MCP
-    clients with small tools/list budgets. MCP is canonical-only; deprecated
-    stateful graph_searches compatibility must not enter its generated shape.
+    clients with small tools/list budgets.
     """
     component = schemas["QueryRequest"]
     source_properties = component["properties"]
@@ -347,7 +356,7 @@ def compact_query_request_schema(schemas: dict[str, Any]) -> dict[str, Any]:
         if name in QUERY_REQUEST_OPEN_OBJECT_PROPERTIES:
             properties[name] = {"type": "object", "additionalProperties": True}
             continue
-        if name == "order_by":
+        if name in ("order_by", "rerank"):
             properties[name] = {"type": "array"}
             continue
         value = strip_vendor_extensions(

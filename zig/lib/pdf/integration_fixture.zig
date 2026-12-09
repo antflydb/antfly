@@ -16,3 +16,4 @@
 pub const two_page_pdf = @embedFile("testdata/two_page_text_fixture.pdf");
 pub const reader_two_lines_scanned_pdf = @embedFile("testdata/reader_two_lines_scanned_fixture.pdf");
 pub const empty_ruled_grid_pdf = @embedFile("testdata/empty_ruled_grid_fixture.pdf");
+pub const incremental_xref_pdf = @embedFile("testdata/xref-incremental.pdf");

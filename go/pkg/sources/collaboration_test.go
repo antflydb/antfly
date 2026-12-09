@@ -353,14 +353,14 @@ func TestCollaborationRunnerPublishesAttachmentsAndProtectsRevokedInventory(t *t
 	require.NotContains(t, string(b), "temporary=secret")
 	require.NotContains(t, string(b), "provider-only-token")
 	backend.mu.Unlock()
-	if binary := os.Getenv("ANTFLY_GREP_TEST_BINARY"); binary != "" {
+	if binary := os.Getenv("GREPAF_TEST_BINARY"); binary != "" {
 		command := exec.CommandContext(t.Context(), binary, "--source-endpoint", runner.Profile.Endpoint, "--source-principal", "user:self", "--source", "manuals", "--json", "retry")
 		for _, entry := range os.Environ() {
-			if !strings.HasPrefix(entry, "ANTFLY_GREP_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
+			if !strings.HasPrefix(entry, "GREPAF_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
 				command.Env = append(command.Env, entry)
 			}
 		}
-		command.Env = append(command.Env, "ANTFLY_GREP_CONFIG_PATH=", "RIPGREP_CONFIG_PATH=", "ANTFLY_GREP_TABLE_TOKEN=database-test-token")
+		command.Env = append(command.Env, "GREPAF_CONFIG_PATH=", "RIPGREP_CONFIG_PATH=", "GREPAF_TABLE_TOKEN=database-test-token")
 		output, err := command.CombinedOutput()
 		require.NoError(t, err, string(output))
 		require.Contains(t, string(output), "attachment retry")

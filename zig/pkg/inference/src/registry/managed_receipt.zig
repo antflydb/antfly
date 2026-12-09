@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const ExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
+const Uncontrolled = @import("../util/c_file.zig").Uncontrolled;
 
 pub const in_progress_filename = ".antfly-download-in-progress";
 pub const plan_filename = ".antfly-download-plan.json";
@@ -114,10 +114,10 @@ pub const ArtifactStamp = struct {
 };
 
 pub fn verifyValidatedArtifactSha256AndStamp(io: std.Io, artifact: *const ValidatedArtifact, expected_hex: []const u8) !ArtifactStamp {
-    return verifyValidatedArtifactSha256AndStampWithControl(io, artifact, expected_hex, .{});
+    return verifyValidatedArtifactSha256AndStampWithControl(io, artifact, expected_hex, Uncontrolled{});
 }
 
-pub fn verifyValidatedArtifactSha256AndStampWithControl(io: std.Io, artifact: *const ValidatedArtifact, expected_hex: []const u8, control: ExecutionControl) !ArtifactStamp {
+pub fn verifyValidatedArtifactSha256AndStampWithControl(io: std.Io, artifact: *const ValidatedArtifact, expected_hex: []const u8, control: anytype) !ArtifactStamp {
     try control.check();
     // Keep malformed-contract errors independent of filesystem availability.
     if (expected_hex.len != 64) return error.ChecksumMismatch;
@@ -131,10 +131,10 @@ pub fn verifyValidatedArtifactSha256AndStampWithControl(io: std.Io, artifact: *c
 /// Hash the same retained file construction will read, without seeking or
 /// reopening its pathname. Positional reads permit shared tensor regions.
 pub fn verifyOpenedArtifactSha256AndStamp(io: std.Io, file: std.Io.File, artifact: *const ValidatedArtifact, expected_hex: []const u8) !ArtifactStamp {
-    return verifyOpenedArtifactSha256AndStampWithControl(io, file, artifact, expected_hex, .{});
+    return verifyOpenedArtifactSha256AndStampWithControl(io, file, artifact, expected_hex, Uncontrolled{});
 }
 
-pub fn verifyOpenedArtifactSha256AndStampWithControl(io: std.Io, file: std.Io.File, artifact: *const ValidatedArtifact, expected_hex: []const u8, control: ExecutionControl) !ArtifactStamp {
+pub fn verifyOpenedArtifactSha256AndStampWithControl(io: std.Io, file: std.Io.File, artifact: *const ValidatedArtifact, expected_hex: []const u8, control: anytype) !ArtifactStamp {
     try control.check();
     if (expected_hex.len != 64) return error.ChecksumMismatch;
     var expected: [32]u8 = undefined;
@@ -656,6 +656,30 @@ pub fn publicationRootAlloc(a: std.mem.Allocator, io: std.Io, model: []const u8)
 /// validation still owns artifact integrity; this token binds its source and
 /// artifact manifest to the generation actually loaded, without hashing weights.
 pub fn publicationGeneration(allocator: std.mem.Allocator, io: std.Io, model: []const u8) !?[32]u8 {
+    const bytes = (try publicationReceiptBytes(allocator, io, model)) orelse return null;
+    defer allocator.free(bytes);
+    return receiptGeneration(bytes);
+}
+
+pub const SourceReceipt = struct { source: ?DownloadSource = null };
+
+/// Recover display metadata from the exact receipt selected for execution.
+/// Model loading owns artifact validation. The already-bound generation is
+/// sufficient here and avoids touching artifact files on the response path.
+pub fn sourceForGeneration(allocator: std.mem.Allocator, io: std.Io, model: []const u8, expected: [32]u8) !std.json.Parsed(SourceReceipt) {
+    const bytes = (try publicationReceiptBytes(allocator, io, model)) orelse return error.ModelArtifactsChanging;
+    defer allocator.free(bytes);
+    if (!std.mem.eql(u8, &expected, &receiptGeneration(bytes))) return error.ModelArtifactsChanging;
+    return std.json.parseFromSlice(SourceReceipt, allocator, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+}
+
+fn receiptGeneration(bytes: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
+fn publicationReceiptBytes(allocator: std.mem.Allocator, io: std.Io, model: []const u8) !?[]u8 {
     const owned_root = if (isDirectModelPath(model)) try publicationRootAlloc(allocator, io, model) else null;
     defer if (owned_root) |path| allocator.free(path);
     const root = owned_root orelse model;
@@ -670,9 +694,7 @@ pub fn publicationGeneration(allocator: std.mem.Allocator, io: std.Io, model: []
         error.FileNotFound, error.NotDir => return null,
         else => return err,
     };
-    defer allocator.free(bytes);
+    errdefer allocator.free(bytes);
     if (try publicationBlockedPaths(std.Io.Dir.cwd(), io, progress, plan)) return error.IncompleteManagedDownload;
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    return digest;
+    return bytes;
 }

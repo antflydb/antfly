@@ -1,0 +1,163 @@
+{
+  "device": "Glowworm GB10",
+  "model": "DiffusionGemma BF16",
+  "input_tokens": 45,
+  "output_tokens": 512,
+  "reference": "v7 uploaded-weight public output replayed with upstream Transformers",
+  "reference_first_pass": {
+    "block": "0",
+    "pass": "0",
+    "canvas": "a45512e364f1940a",
+    "argmax": "76065a6541d999bb",
+    "sampled": "c5144b2a9d197da6",
+    "entropy": "cc42a3438e9cd4f9",
+    "noise": "c9a25cd9bbbb6ad7"
+  },
+  "runs": {
+    "mapped": [
+      {
+        "rep": 0,
+        "first_pass": {
+          "block": "0",
+          "pass": "0",
+          "canvas": "a45512e364f1940a",
+          "argmax": "53d2c5ec3cc435f5",
+          "sampled": "000bd534ea134e92",
+          "entropy": "6108171ae0f45914",
+          "noise": "c9a25cd9bbbb6ad7"
+        },
+        "passes": 29,
+        "blocks": 2,
+        "matching_id_prefix": 10,
+        "matching_id_positions": 28,
+        "all_pass_argmax_sampled_and_canvas_match": false,
+        "loaded_s": 13.912252633,
+        "first_commit_s": 23.56109943,
+        "fresh_s": 30.494300136109814,
+        "peak_cuda_owned_bytes": 52223584496,
+        "flags": {
+          "ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_LINEAR_WORKSPACE": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_PROJECTIONS": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_MAPPED_EXPERT_SOURCE": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_TOUCH_MAPPED_EXPERT_PAGES": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_WIDE_EXPERT_GROUPS": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_POPULATE_EXPERT_UPLOAD": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_FULL_CONDITIONING": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_RESIDENT_EXPERT_SOURCE": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_TRANSFERS": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_EXPERT_MIX": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_ACTIVATION": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_PACK_EXPERT_ROWS": "1"
+        }
+      },
+      {
+        "rep": 1,
+        "first_pass": {
+          "block": "0",
+          "pass": "0",
+          "canvas": "a45512e364f1940a",
+          "argmax": "35c547a3fc16ffbd",
+          "sampled": "e5dbbd9400795200",
+          "entropy": "6e5fa1e21548e725",
+          "noise": "c9a25cd9bbbb6ad7"
+        },
+        "passes": 28,
+        "blocks": 2,
+        "matching_id_prefix": 10,
+        "matching_id_positions": 53,
+        "all_pass_argmax_sampled_and_canvas_match": false,
+        "loaded_s": 13.562513386,
+        "first_commit_s": 20.744663977,
+        "fresh_s": 27.648477252107114,
+        "peak_cuda_owned_bytes": 52223728112,
+        "flags": null
+      },
+      {
+        "rep": 2,
+        "first_pass": {
+          "block": "0",
+          "pass": "0",
+          "canvas": "a45512e364f1940a",
+          "argmax": "a4ce4c456a4faf26",
+          "sampled": "dc120f3500685ac7",
+          "entropy": "458a54e2622e0f41",
+          "noise": "c9a25cd9bbbb6ad7"
+        },
+        "passes": 31,
+        "blocks": 2,
+        "matching_id_prefix": 10,
+        "matching_id_positions": 51,
+        "all_pass_argmax_sampled_and_canvas_match": false,
+        "loaded_s": 14.709578115,
+        "first_commit_s": 19.934230332,
+        "fresh_s": 29.095881026936695,
+        "peak_cuda_owned_bytes": 52223609840,
+        "flags": null
+      }
+    ],
+    "uploaded": [
+      {
+        "rep": 0,
+        "first_pass": {
+          "block": "0",
+          "pass": "0",
+          "canvas": "a45512e364f1940a",
+          "argmax": "76065a6541d999bb",
+          "sampled": "c5144b2a9d197da6",
+          "entropy": "cc42a3438e9cd4f9",
+          "noise": "c9a25cd9bbbb6ad7"
+        },
+        "passes": 29,
+        "blocks": 2,
+        "matching_id_prefix": 512,
+        "matching_id_positions": 512,
+        "all_pass_argmax_sampled_and_canvas_match": true,
+        "loaded_s": 12.867260392,
+        "first_commit_s": 36.382225933,
+        "fresh_s": 44.36784971691668,
+        "peak_cuda_owned_bytes": 52223516144,
+        "flags": {
+          "ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_LINEAR_WORKSPACE": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_PROJECTIONS": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_MAPPED_EXPERT_SOURCE": "0",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_WIDE_EXPERT_GROUPS": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_POPULATE_EXPERT_UPLOAD": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_FULL_CONDITIONING": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_RESIDENT_EXPERT_SOURCE": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_TRANSFERS": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_EXPERT_MIX": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_ACTIVATION": "1",
+          "ANTFLY_DIFFUSIONGEMMA_CUDA_PACK_EXPERT_ROWS": "1"
+        }
+      },
+      {
+        "rep": 1,
+        "first_pass": {
+          "block": "0",
+          "pass": "0",
+          "canvas": "a45512e364f1940a",
+          "argmax": "76065a6541d999bb",
+          "sampled": "c5144b2a9d197da6",
+          "entropy": "cc42a3438e9cd4f9",
+          "noise": "c9a25cd9bbbb6ad7"
+        },
+        "passes": 29,
+        "blocks": 2,
+        "matching_id_prefix": 512,
+        "matching_id_positions": 512,
+        "all_pass_argmax_sampled_and_canvas_match": true,
+        "loaded_s": 12.893628741,
+        "first_commit_s": 40.029920698,
+        "fresh_s": 48.04814653005451,
+        "peak_cuda_owned_bytes": 52223516144,
+        "flags": null
+      }
+    ]
+  }
+}

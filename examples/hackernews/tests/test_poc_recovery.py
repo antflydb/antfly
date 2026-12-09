@@ -237,9 +237,9 @@ class ConstructionRecoveryTests(unittest.TestCase):
                 poc.prepare_filesystem_source(source, state)
 
     def test_timeout_recovers_under_original_deadline(self):
-        failed = {"status": {"readiness": {"state": "failed"}, "error": "Timeout"}}
-        pending = {"status": {"readiness": {"state": "pending"}}}
-        ready = {"status": {"readiness": {"queryable": True}}}
+        failed = {"status": {"readiness_state": "failed", "error": "Timeout"}}
+        pending = {"status": {"readiness_state": "pending"}}
+        ready = {"status": {"milestones": {"queryable": {"reached": True}}}}
         result, observed, polls = self.run_sequence([failed, failed, pending, ready])
         self.assertEqual(result, ready)
         self.assertEqual(polls, [0, 1, 2, 3])
@@ -265,9 +265,9 @@ class ConstructionRecoveryTests(unittest.TestCase):
             "SendFailed",
             "StorageReadTemporarilyUnavailable",
         ):
-            failed = {"status": {"readiness": {"state": "failed"}, "error": reason}}
-            pending = {"status": {"readiness": {"state": "pending"}, "error": reason}}
-            ready = {"status": {"readiness": {"queryable": True}}}
+            failed = {"status": {"readiness_state": "failed", "error": reason}}
+            pending = {"status": {"readiness_state": "pending", "error": reason}}
+            ready = {"status": {"milestones": {"queryable": {"reached": True}}}}
             result, observed, _ = self.run_sequence([failed, pending, ready])
             self.assertEqual(result, ready)
             self.assertEqual(observed["transient_failures"][reason]["observations"], 2)
@@ -275,9 +275,7 @@ class ConstructionRecoveryTests(unittest.TestCase):
                 self.run_sequence([failed], deadline=3)
 
     def test_repeated_timeout_does_not_extend_deadline(self):
-        failed = {
-            "status": {"readiness": {"state": "failed"}, "error": "DeadlineExceeded"}
-        }
+        failed = {"status": {"readiness_state": "failed", "error": "DeadlineExceeded"}}
         with self.assertRaisesRegex(RuntimeError, "build deadline"):
             self.run_sequence([failed], deadline=3)
 
@@ -286,7 +284,7 @@ class ConstructionRecoveryTests(unittest.TestCase):
 
         def read():
             clock[0] = 4
-            return {"status": {"readiness": {"queryable": True}}}
+            return {"status": {"milestones": {"queryable": {"reached": True}}}}
 
         with self.assertRaisesRegex(RuntimeError, "build deadline"):
             poc.wait_for_index(
@@ -305,7 +303,7 @@ class ConstructionRecoveryTests(unittest.TestCase):
         ):
             failed = {
                 "status": {
-                    "readiness": {"state": "failed"},
+                    "readiness_state": "failed",
                     "error": reason,
                 }
             }

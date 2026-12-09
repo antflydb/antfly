@@ -28,6 +28,25 @@ spec.loader.exec_module(regen)
 
 
 class TrainingMathArtifactsTest(unittest.TestCase):
+    def test_checked_in_images_export_every_loader_entry(self):
+        entries = regen.loader_entries()
+        for stem in entries:
+            regen.validate_entries(
+                stem, (regen.ARTIFACTS / f"{stem}.ptx").read_bytes(), entries
+            )
+        renamed = (
+            (regen.ARTIFACTS / "gliner25_training_math.ptx")
+            .read_bytes()
+            .replace(
+                b"termite_gliner25_log_softmax_block_f32",
+                b"antfly_gliner25_log_softmax_block_f32",
+            )
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "termite_gliner25_log_softmax_block_f32"
+        ):
+            regen.validate_entries("gliner25_training_math", renamed, entries)
+
     def test_checked_in_manifest_binds_source_and_ptx(self):
         source = regen.source_bytes()
         ptx = (regen.ARTIFACTS / "gliner25_training_math.ptx").read_bytes()
@@ -41,6 +60,23 @@ class TrainingMathArtifactsTest(unittest.TestCase):
             self.assertIn(
                 f".visible .entry termite_gliner25_reduce_{name}_v1(".encode(), ptx
             )
+        row_ptx = (regen.ARTIFACTS / "reduce_contiguous_rows_f32.ptx").read_bytes()
+        row_source = b"#define ANTFLY_DESCENDING_ROW_ONLY\n" + source
+        regen.publish(
+            regen.ARTIFACTS,
+            regen.artifacts(
+                row_source,
+                row_ptx,
+                "reduce_contiguous_rows_f32",
+                "vec4_descending_cuda128_v1",
+            ),
+            False,
+        )
+        self.assertIn(
+            b".visible .entry antfly_reduce_contiguous_rows_vec4_descending_f32(",
+            row_ptx,
+        )
+        self.assertNotIn(b"antfly_reduce_contiguous_rows_vec4_descending_f32", ptx)
         self.assertIn(b".visible .entry termite_gliner25_gelu_f32_cuda128(", ptx)
         self.assertIn(b".visible .entry termite_gliner25_silu_f32_cuda128(", ptx)
         self.assertIn(b".visible .entry termite_gliner25_sigmoid_f32_cuda128(", ptx)

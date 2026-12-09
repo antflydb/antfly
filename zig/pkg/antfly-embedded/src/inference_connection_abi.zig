@@ -23,7 +23,8 @@ const error_abi = @import("antfly_runtime_abi").error_abi;
 const http_abi = @import("antfly_runtime_abi").http_abi;
 const memory_abi = @import("runtime_memory_abi");
 
-pub const abi_version: u32 = 6;
+// Version 7 carries request body buffer allocation failures through HTTP callbacks.
+pub const abi_version: u32 = 7;
 pub const Status = error_abi.Status;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;

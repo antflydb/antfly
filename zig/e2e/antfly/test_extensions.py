@@ -21,6 +21,7 @@ import signal
 import subprocess
 import tempfile
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,7 @@ from conftest import (
     maybe_preserve_tempdir,
     wait_for_server,
 )
-from helpers import wait_until
+from helpers import start_http_server, wait_until
 from port_reservations import LoopbackPortReservations
 
 pytestmark = pytest.mark.slow
@@ -53,12 +54,17 @@ RECORDS_GRANTS = [
 
 
 class _ExtensionProcess:
-    def __init__(self, binary: str, mode: str):
+    def __init__(
+        self, binary: str, mode: str, package_store: Path = RECORDS_PACKAGE_STORE
+    ):
         self.binary = binary
         self.mode = mode
         self.host = "127.0.0.1"
-        self.package_store = RECORDS_PACKAGE_STORE
-        if not (self.package_store / "records" / "extension.json").exists():
+        self.package_store = package_store
+        if (
+            package_store == RECORDS_PACKAGE_STORE
+            and not (package_store / "records" / "extension.json").exists()
+        ):
             raise RuntimeError(
                 f"records extension package not found under {self.package_store}"
             )
@@ -242,8 +248,7 @@ class _ExtensionProcess:
             self.tempdir.cleanup()
 
 
-@pytest.fixture(params=["standalone", "distributed"])
-def extension_server(request) -> _ExtensionProcess:
+def _extension_binary() -> str:
     binary = (
         Path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
         .expanduser()
@@ -254,7 +259,12 @@ def extension_server(request) -> _ExtensionProcess:
     if not binary.exists():
         pytest.skip(f"antfly binary not built: {binary}")
 
-    server = _ExtensionProcess(str(binary), request.param)
+    return str(binary)
+
+
+@pytest.fixture(params=["standalone", "distributed"])
+def extension_server(request) -> _ExtensionProcess:
+    server = _ExtensionProcess(_extension_binary(), request.param)
     try:
         yield server
     finally:
@@ -280,23 +290,214 @@ def test_extension_package_routes_match_standalone_and_distributed(
     _assert_extension_package_routes(extension_server)
 
 
+@pytest.fixture
+def cohere_endpoint(monkeypatch):
+    class Cohere(BaseHTTPRequestHandler):
+        def do_POST(self):
+            batch = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            vectors = [[1, 0, 0] for _ in batch["texts"]]
+            body = json.dumps({"embeddings": {"float": vectors}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Cohere) as provider:
+        thread = start_http_server(provider)
+        try:
+            monkeypatch.setenv("COHERE_API_KEY", "test")
+            monkeypatch.setenv(
+                "COHERE_BASE_URL", f"http://127.0.0.1:{provider.server_port}"
+            )
+            yield f"http://127.0.0.1:{provider.server_port}/v2"
+        finally:
+            provider.shutdown()
+            thread.join()
+
+
+def _write_table_package(store: Path, name: str, objects: list[dict]) -> None:
+    directory = store / name
+    directory.mkdir()
+    (directory / "extension.json").write_text(
+        json.dumps(
+            {
+                "name": name,
+                "version": "1.0.0",
+                "digest": f"sha256:{name}",
+                "install": {"scopes_supported": ["table"], "objects": objects},
+            }
+        )
+    )
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("legacy", [True, False], ids=["fixed", "nested"])
+def test_cohere_index_admission(tmp_path: Path, cohere_endpoint, legacy: bool) -> None:
+    roles = {
+        "query_input_type": "classification",
+        "document_input_type": "search_document",
+    }
+    config = {
+        "type": "embeddings",
+        "field": "body",
+        "dimension": 3,
+        "embedder": {
+            "provider": "cohere",
+            "model": "embed-v4.0",
+            **({"input_type": "classification"} if legacy else {"retrieval": roles}),
+        },
+    }
+    _write_table_package(
+        tmp_path,
+        "rolecheck",
+        [{"kind": "index", "name": "packaged", "config_json": json.dumps(config)}],
+    )
+    server = _ExtensionProcess(
+        _extension_binary(), "standalone", package_store=tmp_path
+    )
+    try:
+        table_url = f"{server.api_url}/tables/docs"
+        _check_response(requests.post(table_url, json={"num_shards": 1}, timeout=30))
+        direct = requests.post(f"{table_url}/indexes/direct", json=config, timeout=30)
+        endpoint = f"{server.url}/extensions/v1/installed/rolecheck"
+        install = requests.post(
+            endpoint,
+            json={
+                "version": "1.0.0",
+                "scope": {"kind": "table", "table_name": "docs"},
+                "grants": [],
+            },
+            timeout=30,
+        )
+        if legacy:
+            assert direct.status_code == 400, direct.text
+            assert install.status_code == 400, install.text
+            assert requests.get(endpoint, timeout=10).status_code == 404
+        else:
+            _check_response(direct)
+            _check_response(install)
+            members = _check_response(requests.get(f"{endpoint}/objects", timeout=10))
+            assert [member["object_name"] for member in members] == ["packaged"]
+            assert (
+                json.loads(members[0]["owner_metadata_json"])["embedder"]["retrieval"]
+                == roles
+            )
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("mode", ["standalone", "distributed"])
+def test_packaged_embedding_producer_identity(
+    tmp_path: Path, cohere_endpoint: str, mode: str
+) -> None:
+    roles = {
+        "query_input_type": "search_query",
+        "document_input_type": "search_document",
+    }
+    identity = {
+        "version": 2,
+        "provider": "cohere",
+        "model": "embed-v4.0",
+        "endpoint": cohere_endpoint,
+        "region": "",
+        "request_format": "",
+        "sparse": False,
+        "input_type": "",
+        "truncate": "",
+        **roles,
+    }
+    owner = {
+        "type": "embeddings",
+        "dimension": 3,
+        "field": "body",
+        "embedding_name": "dense",
+        "embedder": {"provider": "cohere", "model": "embed-v4.0", "retrieval": roles},
+        "semantic_producer": json.dumps(identity),
+    }
+    producers = {
+        "pinned": json.dumps(identity),
+        "malformed": json.dumps({**identity, "sparse": "false"}),
+        "executable": json.dumps(
+            {
+                "provider": "cohere",
+                "model": "embed-v4.0",
+                "input_type": "classification",
+            }
+        ),
+    }
+    if mode == "distributed":
+        # The distributed lifecycle also validates the pin against the table's executable owner.
+        producers["mismatch"] = json.dumps(
+            {**identity, "query_input_type": "clustering"}
+        )
+    for name, producer in producers.items():
+        enrichment = {
+            "name": "dense",
+            "kind": "embedding",
+            "field": "body",
+            "expected_dims": 3,
+            "producer_json": producer,
+        }
+        _write_table_package(
+            tmp_path,
+            name,
+            [
+                {"kind": "index", "name": "vectors", "config_json": json.dumps(owner)},
+                {
+                    "kind": "enrichment",
+                    "name": "dense",
+                    "config_json": json.dumps(enrichment),
+                },
+            ],
+        )
+    server = _ExtensionProcess(_extension_binary(), mode, package_store=tmp_path)
+    try:
+        for name in producers:
+            _check_response(
+                requests.post(
+                    f"{server.api_url}/tables/{name}",
+                    json={"num_shards": 1},
+                    timeout=30,
+                )
+            )
+            endpoint = f"{server.url}/extensions/v1/installed/{name}"
+            installed = requests.post(
+                endpoint,
+                json={
+                    "version": "1.0.0",
+                    "scope": {"kind": "table", "table_name": name},
+                    "grants": [],
+                },
+                timeout=30,
+            )
+            if name == "pinned":
+                _check_response(installed)
+                members = _check_response(
+                    requests.get(f"{endpoint}/objects", timeout=10)
+                )
+                dense = next(m for m in members if m["object_name"] == "dense")
+                assert (
+                    json.loads(
+                        json.loads(dense["owner_metadata_json"])["producer_json"]
+                    )
+                    == identity
+                )
+            else:
+                assert installed.status_code == 400, (name, installed.text)
+                assert requests.get(endpoint, timeout=10).status_code == 404
+    finally:
+        server.stop()
+
+
 @pytest.mark.e2e_resource("antfly_process")
 def test_extension_records_wasm_runtime_required() -> None:
     if not os.environ.get("ANTFLY_WASMTIME_LIB"):
         pytest.skip(
             "set ANTFLY_WASMTIME_LIB to run the required Wasmtime extension runtime e2e"
         )
-    binary = (
-        Path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-        .expanduser()
-        .resolve()
-    )
-    if binary.name != "antfly":
-        pytest.skip("extension e2e requires the unified antfly binary")
-    if not binary.exists():
-        pytest.skip(f"antfly binary not built: {binary}")
-
-    server = _ExtensionProcess(str(binary), "standalone")
+    server = _ExtensionProcess(_extension_binary(), "standalone")
     try:
         _assert_extension_package_routes(server)
     finally:

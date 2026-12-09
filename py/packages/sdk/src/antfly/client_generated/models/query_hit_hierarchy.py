@@ -33,8 +33,6 @@ class QueryHitHierarchy:
             request.
         position (str | Unset): Opaque format-neutral position used for sequential hierarchy traversal.
         revision (str | Unset): Composite source hierarchy revision to which the position and cursor are bound.
-        chunks (list[HierarchyMatchHit] | Unset): Deprecated child chunk hits included by the v0.2-compatible implicit
-            source rollup.
     """
 
     level: QueryHitHierarchyLevel | Unset = UNSET
@@ -47,7 +45,6 @@ class QueryHitHierarchy:
     matches: list[HierarchyMatchHit] | Unset = UNSET
     position: str | Unset = UNSET
     revision: str | Unset = UNSET
-    chunks: list[HierarchyMatchHit] | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         level: str | Unset = UNSET
@@ -85,13 +82,6 @@ class QueryHitHierarchy:
 
         revision = self.revision
 
-        chunks: list[dict[str, Any]] | Unset = UNSET
-        if not isinstance(self.chunks, Unset):
-            chunks = []
-            for chunks_item_data in self.chunks:
-                chunks_item = chunks_item_data.to_dict()
-                chunks.append(chunks_item)
-
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
@@ -115,8 +105,6 @@ class QueryHitHierarchy:
             field_dict["position"] = position
         if revision is not UNSET:
             field_dict["revision"] = revision
-        if chunks is not UNSET:
-            field_dict["chunks"] = chunks
 
         return field_dict
 
@@ -180,15 +168,6 @@ class QueryHitHierarchy:
 
         revision = d.pop("revision", UNSET)
 
-        _chunks = d.pop("chunks", UNSET)
-        chunks: list[HierarchyMatchHit] | Unset = UNSET
-        if _chunks is not UNSET:
-            chunks = []
-            for chunks_item_data in _chunks:
-                chunks_item = HierarchyMatchHit.from_dict(chunks_item_data)
-
-                chunks.append(chunks_item)
-
         query_hit_hierarchy = cls(
             level=level,
             parent_doc_key=parent_doc_key,
@@ -200,7 +179,6 @@ class QueryHitHierarchy:
             matches=matches,
             position=position,
             revision=revision,
-            chunks=chunks,
         )
 
         return query_hit_hierarchy

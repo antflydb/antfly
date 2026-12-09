@@ -37,6 +37,14 @@ test "graph endpoint cleanup defers bounded read pressure without hiding corrupt
 pub const Sweep = struct {
     generation: ?*catalog.RoutingGeneration = null,
     cursor: usize = 0,
+    retry_at_ns: u64 = 0,
+
+    /// A timed-out capture exhausted this worker's catalog budget. Let
+    /// foreground work acquire the catalog before another maintenance round.
+    pub fn roundDeadline(self: *const Sweep, now_ns: u64) ?u64 {
+        if (now_ns < self.retry_at_ns) return null;
+        return now_ns +| 100 * std.time.ns_per_ms;
+    }
 
     pub const Visit = struct {
         range: topology.RangeRecord,
@@ -48,17 +56,21 @@ pub const Sweep = struct {
         self.* = .{};
     }
 
+    fn capture(alloc: std.mem.Allocator, source: catalog.CatalogSource, deadline: ?u64) !*catalog.RoutingGeneration {
+        if (source.vtable.acquire_routing_generation) |acquire| return acquire(source.ptr, source.budget(deadline), false);
+        const routing = try source.routingSource();
+        var snapshot = try routing.eventualSnapshot(deadline);
+        defer snapshot.deinit();
+        return catalog.RoutingGeneration.create(alloc, snapshot.value, source.budget(deadline));
+    }
+
     /// Returned strings are borrowed until the next call that ends the sweep.
     /// Null marks its end; the following call captures the current topology.
     pub fn next(self: *Sweep, alloc: std.mem.Allocator, source: catalog.CatalogSource, deadline: ?u64) !?Visit {
         if (self.generation == null) {
-            self.generation = if (source.vtable.acquire_routing_generation) |acquire|
-                try acquire(source.ptr, source.budget(deadline), false)
-            else blk: {
-                const routing = try source.routingSource();
-                var snapshot = try routing.eventualSnapshot(deadline);
-                defer snapshot.deinit();
-                break :blk try catalog.RoutingGeneration.create(alloc, snapshot.value, source.budget(deadline));
+            self.generation = capture(alloc, source, deadline) catch |err| {
+                if (err == error.CatalogRoutingSnapshotTimeout) self.retry_at_ns = source.budget(null).nowNs() +| std.time.ns_per_s;
+                return err;
             };
         }
         const indexed = &self.generation.?.indexed;
@@ -94,9 +106,11 @@ test "graph endpoint cleanup routing retains one capture for ten thousand groups
     const Provider = struct {
         current: *catalog.RoutingGeneration,
         captures: usize = 0,
+        fail_capture: bool = false,
         fn acquire(ptr: *anyopaque, _: catalog.RoutingBudget, authoritative: bool) !*catalog.RoutingGeneration {
             try std.testing.expect(!authoritative);
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.fail_capture) return error.CatalogRoutingSnapshotTimeout;
             self.captures += 1;
             self.current.retain();
             return self.current;
@@ -135,4 +149,8 @@ test "graph endpoint cleanup routing retains one capture for ten thousand groups
     // Shutdown while a sweep is retained must release its final reference.
     sweep.deinit();
     try std.testing.expectEqual(@as(usize, 1), replacement.refs.load(.acquire));
+    provider.fail_capture = true;
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, sweep.next(alloc, source, null));
+    try std.testing.expect(sweep.roundDeadline(sweep.retry_at_ns - 1) == null);
+    try std.testing.expect(sweep.roundDeadline(sweep.retry_at_ns) != null);
 }

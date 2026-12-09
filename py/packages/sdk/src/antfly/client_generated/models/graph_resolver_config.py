@@ -50,7 +50,6 @@ class GraphResolverConfig:
             adjudication and promotion. Suppressed mentions remain explainable in resolution artifacts and contribute no
             canonical graph edges. Changes use the normal resolver generation and bounded backfill lifecycle. Redirects to
             suppressed keys are rejected. Runtime suppressions are additive and outlive index versions.
-        scorer_json (str | Unset):
         candidate_search (GraphResolverConfigCandidateSearch | Unset):
         candidate_key_prefix (str | Unset): Optional canonical key namespace ending in /. Prefix and ANN blocking apply
             it before candidate limits. Redirects and final decisions must remain in this prefix and the configured target
@@ -84,7 +83,6 @@ class GraphResolverConfig:
     scorer: GraphResolverScorerConfig | Unset = UNSET
     adjudicate: GraphResolverAdjudicationConfig | Unset = UNSET
     suppress: GraphResolverSuppressionConfig | Unset = UNSET
-    scorer_json: str | Unset = UNSET
     candidate_search: GraphResolverConfigCandidateSearch | Unset = UNSET
     candidate_key_prefix: str | Unset = UNSET
     candidate_ann_index: str | Unset = UNSET
@@ -139,8 +137,6 @@ class GraphResolverConfig:
         suppress: dict[str, Any] | Unset = UNSET
         if not isinstance(self.suppress, Unset):
             suppress = self.suppress.to_dict()
-
-        scorer_json = self.scorer_json
 
         candidate_search: str | Unset = UNSET
         if not isinstance(self.candidate_search, Unset):
@@ -197,8 +193,6 @@ class GraphResolverConfig:
             field_dict["adjudicate"] = adjudicate
         if suppress is not UNSET:
             field_dict["suppress"] = suppress
-        if scorer_json is not UNSET:
-            field_dict["scorer_json"] = scorer_json
         if candidate_search is not UNSET:
             field_dict["candidate_search"] = candidate_search
         if candidate_key_prefix is not UNSET:
@@ -287,8 +281,6 @@ class GraphResolverConfig:
         else:
             suppress = GraphResolverSuppressionConfig.from_dict(_suppress)
 
-        scorer_json = d.pop("scorer_json", UNSET)
-
         _candidate_search = d.pop("candidate_search", UNSET)
         candidate_search: GraphResolverConfigCandidateSearch | Unset
         if isinstance(_candidate_search, Unset):
@@ -337,7 +329,6 @@ class GraphResolverConfig:
             scorer=scorer,
             adjudicate=adjudicate,
             suppress=suppress,
-            scorer_json=scorer_json,
             candidate_search=candidate_search,
             candidate_key_prefix=candidate_key_prefix,
             candidate_ann_index=candidate_ann_index,

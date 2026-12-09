@@ -168,12 +168,12 @@ func testNativePartialCoverageGrep(t *testing.T, ctx context.Context, client *ht
 	}
 	var status struct {
 		Status struct {
-			Readiness struct{ Queryable, Complete bool }
+			Milestones struct{ Queryable, Complete struct{ Reached bool } }
 		}
 	}
 	for start := time.Now(); ; {
 		raw, err := corpusRequestWithContext(ctx, client, "GET", tableURL+"/indexes/"+corpusUnitsIndex, nil)
-		if err == nil && json.Unmarshal(raw, &status) == nil && status.Status.Readiness.Queryable && !status.Status.Readiness.Complete {
+		if err == nil && json.Unmarshal(raw, &status) == nil && status.Status.Milestones.Queryable.Reached && !status.Status.Milestones.Complete.Reached {
 			break
 		}
 		if time.Since(start) > 30*time.Second {

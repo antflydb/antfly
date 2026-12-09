@@ -649,6 +649,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const managedIndexRecordApplicability = materialization.managedIndexRecordApplicability;
         pub const managedIndexRecordServingSetEffect = materialization.managedIndexRecordServingSetEffect;
         pub const materializeGraphArtifactValuePaged = materialization.materializeGraphArtifactValuePaged;
+        pub const graphSourceHasLiveGroupUnit = materialization.graphSourceHasLiveGroupUnit;
         pub const materializeGraphSourceArtifactsForIndex = materialization.materializeGraphSourceArtifactsForIndex;
         pub const materializeMentionEdgesForResolutionKey = materialization.materializeMentionEdgesForResolutionKey;
         pub const mentionArtifactStateNameAlloc = materialization.mentionArtifactStateNameAlloc;

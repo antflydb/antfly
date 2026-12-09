@@ -988,6 +988,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             total.hbc_split_leaf_input_overflow_members_total += profileDelta(after.split_leaf_input_overflow_members_total, before.split_leaf_input_overflow_members_total);
             total.hbc_save_node_calls += profileDelta(after.save_node_calls, before.save_node_calls);
             total.hbc_split_leaf_calls += profileDelta(after.split_leaf_calls, before.split_leaf_calls);
+            total.hbc_nonroot_split_leaf_calls += profileDelta(after.nonroot_split_leaf_calls, before.nonroot_split_leaf_calls);
             total.hbc_split_internal_calls += profileDelta(after.split_internal_calls, before.split_internal_calls);
             total.hbc_range_put_calls += profileDelta(after.range_put_calls, before.range_put_calls);
             total.hbc_range_delete_calls += profileDelta(after.range_delete_calls, before.range_delete_calls);
@@ -5916,25 +5917,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .trimmed_len = quality.trimmed_len,
                     .non_whitespace_chars = quality.non_whitespace_chars,
                 } else null,
-                .native_text_diagnostics = if (unit.native_text_diagnostics) |diagnostics| .{
-                    .policy = @tagName(diagnostics.policy),
-                    .extraction_complete = diagnostics.extraction_complete,
-                    .semantic_coverage = @tagName(diagnostics.semantic_coverage),
-                    .actual_text_replacements = diagnostics.actual_text_replacements,
-                    .outside_page_runs = diagnostics.outside_page_runs,
-                    .invisible_runs = diagnostics.invisible_runs,
-                    .unaligned_runs = diagnostics.unaligned_runs,
-                    .unsupported_ordering_runs = diagnostics.unsupported_ordering_runs,
-                    .source_run_count = diagnostics.source_run_count,
-                    .emitted_run_count = diagnostics.emitted_run_count,
-                    .outside_page_spans = diagnostics.outside_page_spans,
-                    .invisible_spans = diagnostics.invisible_spans,
-                    .unpositioned_spans = diagnostics.unpositioned_spans,
-                    .actual_text_incomplete = diagnostics.actual_text_incomplete,
-                    .outline_fallback = diagnostics.outline_fallback,
-                    .has_nontext_visual = diagnostics.has_nontext_visual,
-                    .has_unrendered_annotations = diagnostics.has_unrendered_annotations,
-                } else null,
+                .native_text_diagnostics = chunk_artifact_mod.NativeTextDiagnosticsProvenance.from(unit.native_text_diagnostics),
                 .ocr_used = unit.ocr_used,
                 .ocr_attempted = unit.ocr_attempted,
                 .ocr_render_dpi = unit.ocr_render_dpi,
@@ -8530,7 +8513,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer alloc.free(state_value);
 
             const json_content = @import("document_collectors.zig").assetContentTypeIsJson(request.content_type);
-            const bytes = try artifact_seeds.assetBytesAlloc(alloc, seed_value, json_content);
+            const bytes = if (json_content and producer_cfg.type == .extractor)
+                try artifact_seeds.extractorAssetBytesAlloc(alloc, seed_value)
+            else
+                try artifact_seeds.assetBytesAlloc(alloc, seed_value, json_content);
             defer alloc.free(bytes);
             // Output accepted for this same input is recorded by its state.
             const existing: ?artifact_seeds.Result = existing: {
@@ -8901,16 +8887,33 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (seed.units) |page| {
                     const number = page.page_number.?;
                     if (number > page_count) return error.ArtifactSeedNotAccepted;
-                    if (page.page_bbox) |expected| {
+                    if (page.page_bbox != null or page.review != null) {
                         const id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{number});
                         defer alloc.free(id);
                         const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, id);
                         defer alloc.free(unit_key);
                         const bytes = (try S.ownerField(db, "core").*.getStoreValue(alloc, unit_key)) orelse return error.ArtifactSeedNotAccepted;
                         defer alloc.free(bytes);
-                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
+                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
                         defer page_header.deinit();
-                        if (!std.mem.eql(f64, &expected, &(page_header.value.provenance.page_bbox orelse return error.ArtifactSeedNotAccepted))) return error.ArtifactSeedNotAccepted;
+                        const header = page_header.value.provenance;
+                        const bounds = header.page_bbox orelse return error.ArtifactSeedNotAccepted;
+                        if (page.review) |review| {
+                            if (!std.mem.eql(u8, header.extraction_status orelse "", "failed_ocr")) return error.ArtifactSeedNotAccepted;
+                            for (review.fragments) |fragment| {
+                                _ = @import("enrichment/pdf_page_review.zig").pageBox(fragment.bbox, bounds, header.page_rotation orelse 0) orelse return error.ArtifactSeedNotAccepted;
+                            }
+                            if (header.source_sha256) |digest| {
+                                if (!std.mem.eql(u8, digest, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                            } else if (config.checksum_algorithm != null and config.checksum.len != 0) {
+                                if (!std.ascii.eqlIgnoreCase(config.checksum, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                            } else if (metadata_fingerprint != null and !std.mem.startsWith(u8, source_url, "data:")) {
+                                // A legacy metadata-only fingerprint cannot bind retained page
+                                // geometry to the bytes currently served at a mutable URL.
+                                return error.ArtifactSeedNotAccepted;
+                            }
+                        }
+                        if (page.page_bbox) |expected| if (!std.mem.eql(f64, &expected, &bounds)) return error.ArtifactSeedNotAccepted;
                     }
                 }
                 const key = try artifact_seed_chunks.repairKeyAlloc(alloc, request.doc_key, artifact_name);
@@ -12704,7 +12707,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (sources.len == 0) return try alloc.alloc([]u8, 0);
 
             var changed = std.ArrayListUnmanaged([]u8).empty;
-            errdefer freeOwnedKeySlice(alloc, changed.items);
+            errdefer {
+                for (changed.items) |key| alloc.free(key);
+                changed.deinit(alloc);
+            }
             var changed_set = std.StringHashMapUnmanaged(void).empty;
             defer changed_set.deinit(alloc);
 
@@ -12751,10 +12757,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     continue;
                 };
 
-                const raw = store.get(alloc, artifact_key) catch |err| switch (err) {
+                const raw = if (try graphSourceHasLiveGroupUnit(alloc, store, artifact_ref.document_id)) store.get(alloc, artifact_key) catch |err| switch (err) {
                     error.NotFound => null,
                     else => return err,
-                };
+                } else null;
                 defer if (raw) |value| alloc.free(value);
 
                 var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
@@ -12937,10 +12943,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer alloc.free(parsed_key.doc_key);
             defer alloc.free(parsed_key.artifact_name);
 
-            const raw_resolution = store.get(alloc, resolution_key) catch |err| switch (err) {
+            const raw_resolution = if (try graphSourceHasLiveGroupUnit(alloc, store, parsed_key.doc_key)) store.get(alloc, resolution_key) catch |err| switch (err) {
                 error.NotFound => null,
                 else => return err,
-            };
+            } else null;
             defer if (raw_resolution) |raw| alloc.free(raw);
             if (raw_resolution) |raw| {
                 if (raw.len > options.max_input_bytes) {
@@ -14983,6 +14989,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
             alloc.free(existing);
             return true;
+        }
+
+        /// Older local owners can leave artifacts behind after retiring a
+        /// virtual source. Use the source row to decide whether to project
+        /// those artifacts, even if the retirement cursor already advanced.
+        pub fn graphSourceHasLiveGroupUnit(alloc: Allocator, store: *docstore_mod.DocStore, doc_key: []const u8) !bool {
+            if (!@import("group_source_identity.zig").isAnchor(doc_key)) return true;
+            const key = try internal_keys.documentKeyAlloc(alloc, doc_key);
+            defer alloc.free(key);
+            var read = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
+            defer read.abort();
+            return try read.contains(key);
         }
 
         pub fn storeDocumentValueForGraphSource(

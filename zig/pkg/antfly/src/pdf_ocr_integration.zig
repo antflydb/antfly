@@ -81,6 +81,31 @@ fn verifyEmptyRuledTables(alloc: std.mem.Allocator) !void {
     }
 }
 
+fn verifyIncrementalXref(alloc: std.mem.Allocator) !void {
+    const source = .{ .data = fixture.incremental_xref_pdf, .content_type = "application/pdf" };
+    const Collector = struct {
+        seen: usize = 0,
+        fn begin(_: *anyopaque, _: document_extraction.StreamInfo) !void {}
+        fn end(_: *anyopaque) !void {}
+        fn unit(ptr: *anyopaque, u: *document_extraction.Unit) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!std.mem.eql(u8, std.mem.trim(u8, u.text, &std.ascii.whitespace), "CURRENT")) return error.UnexpectedRevisionText;
+            const diagnostics = u.native_text_diagnostics orelse return error.MissingDiagnostics;
+            const glyphs = diagnostics.glyph_mappings orelse return error.MissingGlyphMappings;
+            if (glyphs.fallback != 7 or glyphs.direct != 0 or glyphs.unresolved != 0) return error.UnexpectedGlyphMappings;
+            self.seen += 1;
+        }
+    };
+    var observer = Collector{};
+    var result = try document_extraction.extractDownloadedAlloc(alloc, source, "incremental.pdf", .{});
+    defer result.deinit(alloc);
+    for (result.units) |*u| try Collector.unit(&observer, u);
+    if (observer.seen != 1) return error.UnexpectedPageCount;
+    observer.seen = 0;
+    try document_extraction.extractDownloadedStreaming(alloc, source, "incremental.pdf", .{}, .{ .ptr = &observer, .on_begin = Collector.begin, .on_end = Collector.end, .on_unit = Collector.unit });
+    if (observer.seen != 1) return error.UnexpectedPageCount;
+}
+
 pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer std.debug.assert(gpa.deinit() == 0);
@@ -104,6 +129,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try verifyEmptyRuledTables(alloc);
+    try verifyIncrementalXref(alloc);
     const LocalReaderBoundary = struct {
         read_calls: std.atomic.Value(usize) = .init(0),
         generator_calls: usize = 0,

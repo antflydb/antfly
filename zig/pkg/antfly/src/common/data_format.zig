@@ -25,7 +25,7 @@ const marker_contents =
     \\  "engine": "zig",
     \\  "storage_format": 2,
     \\  "min_reader_storage_format": 2,
-    \\  "migration": "v0.2.1+ server data is upgraded automatically. This directory now requires v0.3; rollback requires a pre-upgrade backup. Go runtime directories require portable backup and restore."
+    \\  "migration": "The v0.4 server accepts existing v0.3.x data directories. To roll back, restore a backup taken before upgrading."
     \\}
     \\
 ;
@@ -50,11 +50,7 @@ pub fn ensureCompatible(alloc: std.mem.Allocator, io: std.Io, data_dir: []const 
     defer alloc.free(marker_path);
 
     if (pathExists(io, marker_path)) {
-        const format = try validateMarker(alloc, io, marker_path);
-        if (format < current_storage_format) {
-            std.log.warn("upgrading Antfly data directory to storage format {d}: {s}; v0.2 rollback requires a pre-upgrade backup", .{ current_storage_format, data_dir });
-            try writeMarkerAtomically(alloc, io, marker_path);
-        }
+        _ = try validateMarker(alloc, io, marker_path);
         return;
     }
 
@@ -102,6 +98,10 @@ fn validateMarker(alloc: std.mem.Allocator, io: std.Io, marker_path: []const u8)
 
     if (marker.storage_format == 0 or marker.min_reader_storage_format == 0) return Error.InvalidAntflyFormatMarker;
 
+    if (marker.storage_format < current_storage_format) {
+        std.debug.print("unsupported Antfly data directory format {d} at {s}. Upgrade this directory with a v0.3.x server before starting v0.4.\n", .{ marker.storage_format, marker_path });
+        return Error.UnsupportedAntflyDataFormat;
+    }
     if (marker.storage_format > current_storage_format or marker.min_reader_storage_format > current_storage_format) {
         std.debug.print(
             \\unsupported Antfly data directory format: {s}
@@ -306,7 +306,7 @@ test "ensureCompatible rejects newer storage format" {
     try std.testing.expectError(Error.UnsupportedAntflyDataFormat, ensureCompatible(alloc, io_impl.io(), data_dir));
 }
 
-test "ensureCompatible upgrades released v02 marker and preserves future marker" {
+test "ensureCompatible preserves v03 markers and rejects v02 and future markers before writing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const alloc = std.testing.allocator;
@@ -318,15 +318,16 @@ test "ensureCompatible upgrades released v02 marker and preserves future marker"
     try fs_paths.createDirPathPortable(io, data_dir);
     const released = "{\"product\":\"antfly\",\"engine\":\"zig\",\"storage_format\":1,\"min_reader_storage_format\":1}";
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker_path, .data = released });
-    try ensureCompatible(alloc, io, data_dir);
-    try std.testing.expectEqual(current_storage_format, try validateMarker(alloc, io, marker_path));
-    const upgraded = try std.Io.Dir.cwd().readFileAlloc(io, marker_path, alloc, .limited(16384));
-    defer alloc.free(upgraded);
-    try std.testing.expectEqualStrings(marker_contents, upgraded);
+    try std.testing.expectError(Error.UnsupportedAntflyDataFormat, ensureCompatible(alloc, io, data_dir));
+    const unchanged = try std.Io.Dir.cwd().readFileAlloc(io, marker_path, alloc, .limited(16384));
+    defer alloc.free(unchanged);
+    try std.testing.expectEqualStrings(released, unchanged);
+    const v03 = "{\"product\":\"antfly\",\"engine\":\"zig\",\"storage_format\":2,\"min_reader_storage_format\":2}";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker_path, .data = v03 });
     try ensureCompatible(alloc, io, data_dir);
     const after = try std.Io.Dir.cwd().readFileAlloc(io, marker_path, alloc, .limited(16384));
     defer alloc.free(after);
-    try std.testing.expectEqualSlices(u8, upgraded, after);
+    try std.testing.expectEqualStrings(v03, after);
     const future = "{\"product\":\"antfly\",\"engine\":\"zig\",\"storage_format\":99,\"min_reader_storage_format\":99}";
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = marker_path, .data = future });
     try std.testing.expectError(Error.UnsupportedAntflyDataFormat, ensureCompatible(alloc, io, data_dir));

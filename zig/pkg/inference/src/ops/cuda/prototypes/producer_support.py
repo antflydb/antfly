@@ -33,7 +33,9 @@ def profiles(family):
     return rows
 
 
-def compile_program(fn, signature, constants, aligned, spec, options=None, *, divisible=None):
+def compile_program(
+    fn, signature, constants, aligned, spec, options=None, *, divisible=None
+):
     import triton
     from triton.compiler import ASTSource
     from triton.backends.compiler import GPUTarget

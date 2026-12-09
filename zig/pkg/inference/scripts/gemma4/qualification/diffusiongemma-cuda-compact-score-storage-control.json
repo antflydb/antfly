@@ -1,0 +1,72 @@
+{
+  "host": "Glowworm",
+  "scope": "For each upstream layer, consume actual contiguous BF16 QK scores. Expanded arm widens, masks and normalizes with native FP32 CUDA kernels then packs BF16. Compact arm writes only trailing key columns to negative infinity in BF16 and calls either torch.Tensor.softmax or cuDNN accurate channel softmax. Compare all valid BF16 probabilities and value products to upstream. Three measured device events per arm and layer; sum of separate layer medians excludes GEMMs and package overhead.",
+  "cases": {
+    "invoice": {
+      "compact": {
+        "layers": 27,
+        "different_published_bf16": 0,
+        "different_mixed": 0,
+        "different_published_vs_native_control": 0,
+        "summed_median_event_ms": {
+          "expanded": 265.18195056915283,
+          "compact": 63.01635146141052
+        }
+      },
+      "cudnn": {
+        "layers": 27,
+        "different_published_bf16": 634511042,
+        "different_mixed": 11717104,
+        "different_published_vs_native_control": 634511042,
+        "summed_median_event_ms": {
+          "expanded": 263.90163230895996,
+          "compact": 54.36569607257843
+        }
+      }
+    },
+    "forward": {
+      "compact": {
+        "layers": 27,
+        "different_published_bf16": 0,
+        "different_mixed": 0,
+        "different_published_vs_native_control": 0,
+        "summed_median_event_ms": {
+          "expanded": 67.0560314655304,
+          "compact": 15.31331217288971
+        }
+      },
+      "cudnn": {
+        "layers": 27,
+        "different_published_bf16": 141862802,
+        "different_mixed": 9665637,
+        "different_published_vs_native_control": 141862802,
+        "summed_median_event_ms": {
+          "expanded": 67.18483233451843,
+          "compact": 15.852831959724426
+        }
+      }
+    },
+    "reverse": {
+      "compact": {
+        "layers": 27,
+        "different_published_bf16": 0,
+        "different_mixed": 0,
+        "different_published_vs_native_control": 0,
+        "summed_median_event_ms": {
+          "expanded": 66.7326717376709,
+          "compact": 15.302336156368256
+        }
+      },
+      "cudnn": {
+        "layers": 27,
+        "different_published_bf16": 141862802,
+        "different_mixed": 9665637,
+        "different_published_vs_native_control": 141862802,
+        "summed_median_event_ms": {
+          "expanded": 67.37884831428528,
+          "compact": 15.863679945468903
+        }
+      }
+    }
+  }
+}

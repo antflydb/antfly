@@ -3697,41 +3697,51 @@ pub const Backend = struct {
     }
 
     fn retainImmutableMemtable(self: *Backend, state: *const State) void {
-        for (self.immutable_memtable_pins.items) |*pin| {
-            if (pin.state != state) continue;
+        if (state.immutable_pin_index) |index| {
+            const pin = &self.immutable_memtable_pins.items[index];
+            std.debug.assert(pin.state == state and pin.readers > 0);
             pin.readers += 1;
             return;
         }
+        @constCast(state).immutable_pin_index = self.immutable_memtable_pins.items.len;
         self.immutable_memtable_pins.appendAssumeCapacity(.{ .state = state, .readers = 1 });
     }
 
     fn releaseImmutableMemtable(self: *Backend, state: *const State) void {
-        for (self.immutable_memtable_pins.items, 0..) |*pin, i| {
-            if (pin.state != state) continue;
-            std.debug.assert(pin.readers > 0);
-            pin.readers -= 1;
-            if (pin.readers != 0) return;
-            _ = self.immutable_memtable_pins.swapRemove(i);
-            self.reclaimRetiredImmutableMemtable(state);
-            return;
+        const index = state.immutable_pin_index orelse unreachable;
+        const pin = &self.immutable_memtable_pins.items[index];
+        std.debug.assert(pin.state == state and pin.readers > 0);
+        pin.readers -= 1;
+        if (pin.readers != 0) return;
+        _ = self.immutable_memtable_pins.swapRemove(index);
+        @constCast(state).immutable_pin_index = null;
+        if (index < self.immutable_memtable_pins.items.len) {
+            @constCast(self.immutable_memtable_pins.items[index].state).immutable_pin_index = index;
         }
-        std.debug.assert(false);
+        self.reclaimRetiredImmutableMemtable(state);
     }
 
     fn immutableMemtableIsPinned(self: *const Backend, state: *const State) bool {
-        for (self.immutable_memtable_pins.items) |pin| {
-            if (pin.state == state) return pin.readers > 0;
+        const index = state.immutable_pin_index orelse return false;
+        const pin = self.immutable_memtable_pins.items[index];
+        std.debug.assert(pin.state == state and pin.readers > 0);
+        return true;
+    }
+
+    fn removeRetiredImmutableMemtable(self: *Backend, index: usize) *State {
+        const removed = self.retired_immutable_memtables.swapRemove(index);
+        std.debug.assert(removed.immutable_retired_index == index);
+        removed.immutable_retired_index = null;
+        if (index < self.retired_immutable_memtables.items.len) {
+            self.retired_immutable_memtables.items[index].immutable_retired_index = index;
         }
-        return false;
+        return removed;
     }
 
     fn reclaimRetiredImmutableMemtable(self: *Backend, state: *const State) void {
-        for (self.retired_immutable_memtables.items, 0..) |retired, i| {
-            if (retired != state) continue;
-            const removed = self.retired_immutable_memtables.swapRemove(i);
-            self.destroyImmutableMemtable(removed);
-            return;
-        }
+        const index = state.immutable_retired_index orelse return;
+        std.debug.assert(self.retired_immutable_memtables.items[index] == state);
+        self.destroyImmutableMemtable(self.removeRetiredImmutableMemtable(index));
     }
 
     pub fn prepareReadSnapshot(self: *Backend) !void {
@@ -4236,6 +4246,8 @@ pub const Backend = struct {
         // Publication reserves this slot before the replacement runs become
         // visible. The ownership transition after publication must not fail:
         // readers may still hold pointers into this immutable generation.
+        std.debug.assert(state.immutable_retired_index == null);
+        state.immutable_retired_index = self.retired_immutable_memtables.items.len;
         self.retired_immutable_memtables.appendAssumeCapacity(state);
         self.syncTrackedInMemoryStateUsageCurrentLocked();
     }
@@ -4273,8 +4285,7 @@ pub const Backend = struct {
                 i += 1;
                 continue;
             }
-            _ = self.retired_immutable_memtables.swapRemove(i);
-            self.destroyImmutableMemtable(state);
+            self.destroyImmutableMemtable(self.removeRetiredImmutableMemtable(i));
         }
         self.syncTrackedInMemoryStateUsageCurrentLocked();
     }
@@ -5972,7 +5983,9 @@ pub const Backend = struct {
             // Relieve history and coalesced WAL debt before admitting another
             // mutation. Never wait for this after its WAL has been committed.
             if (self.manifest_admitted_commits != 0 or self.manifest_publish_in_flight or self.manifest_checkpoint_build_in_flight) return error.ResourceBudgetExceeded;
+            @import("db/write_stall_trace.zig").sourcePhase("lsm_manifest_credit_flush");
             try self.flushMutable();
+            @import("db/write_stall_trace.zig").sourcePhase("lsm_manifest_credit_publish");
             try self.persistManifestLocked();
             if (self.manifest_journal.sequence != null) _ = try self.manifest_journal.runCheckpoint(self);
             self.reconcileManifestCredit();
@@ -6091,6 +6104,7 @@ pub const Backend = struct {
         defer if (self.options.resource_manager) |manager| {
             manager.observeUsage(.lsm_wal_write_working_set, &wal_write_bytes, 0);
         };
+        @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_lock");
         var wal_lock = try self.acquireWalOperationLock(.exclusive);
         defer wal_lock.release();
         if (self.wal_unrepaired_tail) |torn| {
@@ -6106,6 +6120,10 @@ pub const Backend = struct {
             // Nothing reached the segment: this commit has not applied.
             self.write_publication_attempts -%= 1;
         };
+        if (self.options.wal_sync_on_commit)
+            @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_append_sync")
+        else
+            @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_append");
         const append_result = try self.wal_retention.append(
             self.storage.?,
             self.allocator,
@@ -6115,6 +6133,7 @@ pub const Backend = struct {
             .{ .segment_bytes = self.options.wal_segment_bytes, .unrepaired_tail = &self.wal_unrepaired_tail, .proven_unwritten = &proven_unwritten },
             self.writeStatsNowNs(),
         );
+        @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_appended");
         self.noteMutableWalSegment(append_result.segment);
         self.syncTrackedWalRetentionUsageCurrentLocked();
         // Stands in for a sync failure after the record reached the segment.
@@ -13747,6 +13766,158 @@ fn implementationTests() type {
             // Excess index capacity still participates in the actual memory guard.
             try mutable.ordered.spare.ensureTotalCapacity(std.testing.allocator, 128 * 1024);
             try std.testing.expect(Backend.stateMeetsByteFlushThreshold(&mutable, logical_bytes + 1));
+        }
+
+        const ImmutablePinFixture = struct {
+            fn write(backend: *Backend, generation: usize) !void {
+                var key: [32]u8 = undefined;
+                const bytes = try std.fmt.bufPrint(&key, "key-{d:0>3}", .{generation});
+                var txn = try backend.beginWrite();
+                errdefer txn.abort();
+                try txn.put(.{ .name = "docs" }, bytes, bytes);
+                try txn.commit();
+            }
+
+            fn indexes(backend: *Backend) !void {
+                for (backend.immutable_memtable_pins.items, 0..) |pin, index| {
+                    try std.testing.expectEqual(index, pin.state.immutable_pin_index.?);
+                    try std.testing.expect(pin.readers > 0);
+                }
+                for (backend.retired_immutable_memtables.items, 0..) |state, index| {
+                    try std.testing.expectEqual(index, state.immutable_retired_index.?);
+                    try std.testing.expect(state.immutable_pin_index != null);
+                }
+            }
+        };
+
+        test "lsm immutable pin indexes survive out of order reader release and flush" {
+            const F = ImmutablePinFixture;
+            const a = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(a);
+            defer storage.deinit();
+            var backend = try Backend.open(a, "/immutable-indexes", .{
+                .storage = storage.storage(),
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+            });
+            defer backend.close();
+            const count = 24;
+            var first: [count]?[]*const State = @splat(null);
+            var second: [count]?[]*const State = @splat(null);
+            defer {
+                for (&first, &second) |*one, *two| {
+                    if (one.*) |snapshot| backend.releaseImmutableMemtableSnapshot(snapshot);
+                    if (two.*) |snapshot| backend.releaseImmutableMemtableSnapshot(snapshot);
+                }
+            }
+            for (0..count) |generation| {
+                try F.write(&backend, generation);
+                try std.testing.expectEqual(@as(usize, 1), backend.activeImmutableMemtableCount());
+                first[generation] = try backend.snapshotImmutableMemtables();
+                second[generation] = try backend.snapshotImmutableMemtables();
+                try std.testing.expectEqual(@as(usize, 2), backend.immutable_memtable_pins.items[first[generation].?[0].immutable_pin_index.?].readers);
+                var attempts: usize = 0;
+                while (backend.activeImmutableMemtableCount() != 0) : (attempts += 1) {
+                    try std.testing.expect(attempts < 64);
+                    try std.testing.expect(try backend.runMaintenanceStep());
+                }
+                try F.indexes(&backend);
+            }
+            try std.testing.expectEqual(@as(usize, count), backend.retired_immutable_memtables.items.len);
+            // A copied state gets independent backend membership, even while the
+            // source has both live pin and retired-generation indexes.
+            var clone = try first[0].?[0].clone(a);
+            defer clone.deinit(a);
+            try std.testing.expect(clone.immutable_pin_index == null and clone.immutable_retired_index == null);
+            for (0..count) |turn| {
+                // Coprime stride visits all slots, including moved first/middle/last
+                // members. One release keeps the source; the last retires that source.
+                const generation = (turn * 7 + 11) % count;
+                const state = first[generation].?[0];
+                backend.releaseImmutableMemtableSnapshot(first[generation].?);
+                first[generation] = null;
+                try std.testing.expectEqual(@as(usize, 1), backend.immutable_memtable_pins.items[state.immutable_pin_index.?].readers);
+                try std.testing.expectEqualStrings(state.entryAt(0).key, state.entryAt(0).value);
+                try F.indexes(&backend);
+                backend.releaseImmutableMemtableSnapshot(second[generation].?);
+                second[generation] = null;
+                try std.testing.expectEqual(count - turn - 1, backend.retired_immutable_memtables.items.len);
+                try F.indexes(&backend);
+            }
+            try std.testing.expectEqual(@as(usize, 0), backend.immutable_memtable_pins.items.len);
+            var reader = try backend.beginRead();
+            defer reader.abort();
+            try std.testing.expectEqualStrings("key-000", try reader.get(.{ .name = "docs" }, "key-000"));
+            try std.testing.expectEqualStrings("key-023", try reader.get(.{ .name = "docs" }, "key-023"));
+        }
+
+        test "lsm immutable pin indexes remain atomic on snapshot allocation failure" {
+            const F = ImmutablePinFixture;
+            for (0..2) |failure| {
+                var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+                const a = failing.allocator();
+                var storage = storage_io.MemoryStorage.init(std.testing.allocator);
+                defer storage.deinit();
+                var backend = try Backend.open(a, "/immutable-index-oom", .{
+                    .storage = storage.storage(),
+                    .flush_threshold = 1,
+                    .defer_flush_on_commit = true,
+                    .max_deferred_immutable_memtables = 64,
+                });
+                defer backend.close();
+                for (0..32) |generation| try F.write(&backend, generation);
+                try std.testing.expectEqual(@as(usize, 32), backend.activeImmutableMemtableCount());
+                failing.fail_index = failing.alloc_index + failure;
+                failing.resize_fail_index = failing.resize_index;
+                try std.testing.expectError(error.OutOfMemory, backend.snapshotImmutableMemtables());
+                failing.fail_index = std.math.maxInt(usize);
+                failing.resize_fail_index = std.math.maxInt(usize);
+                try std.testing.expectEqual(@as(usize, 0), backend.immutable_memtable_pins.items.len);
+                for (backend.immutable_memtables.items[backend.immutable_head..]) |state| try std.testing.expect(state.immutable_pin_index == null);
+                const snapshot = try backend.snapshotImmutableMemtables();
+                try F.indexes(&backend);
+                backend.releaseImmutableMemtableSnapshot(snapshot);
+                try std.testing.expectEqual(@as(usize, 0), backend.immutable_memtable_pins.items.len);
+                for (backend.immutable_memtables.items[backend.immutable_head..]) |state| try std.testing.expect(state.immutable_pin_index == null);
+            }
+        }
+
+        test "lsm overlapping immutable snapshot pin benchmark" {
+            const clock = @import("antfly_platform").time;
+            for ([_]usize{ 4, 32, 128 }) |count| {
+                var storage = storage_io.MemoryStorage.init(std.testing.allocator);
+                defer storage.deinit();
+                var backend = try Backend.open(std.testing.allocator, "/immutable-reader-pins", .{
+                    .storage = storage.storage(),
+                    .flush_threshold = 1,
+                    .defer_flush_on_commit = true,
+                    .max_deferred_immutable_memtables = 256,
+                });
+                defer backend.close();
+                for (0..count) |i| {
+                    const key = [1]u8{@intCast(i)};
+                    var txn = try backend.beginWrite();
+                    errdefer txn.abort();
+                    try txn.put(.{}, &key, &key);
+                    try txn.commit();
+                }
+                const held = try backend.snapshotImmutableMemtables();
+                defer backend.releaseImmutableMemtableSnapshot(held);
+                try std.testing.expectEqual(count, held.len);
+                var samples: [7]u64 = undefined;
+                for (&samples) |*sample| {
+                    const start = clock.monotonicNs();
+                    for (0..128) |_| {
+                        const snapshot = try backend.snapshotImmutableMemtables();
+                        backend.releaseImmutableMemtableSnapshot(snapshot);
+                    }
+                    sample.* = (clock.monotonicNs() - start) / 128;
+                }
+                std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+                std.debug.print("immutable generations={d} median_snapshot_acquire_release_ns={d}\n", .{ count, samples[3] });
+                try std.testing.expectEqual(count, backend.immutable_memtable_pins.items.len);
+                for (backend.immutable_memtable_pins.items) |pin| try std.testing.expectEqual(@as(usize, 1), pin.readers);
+            }
         }
 
         test "lsm backend probe owns immutable point values without retaining generations" {

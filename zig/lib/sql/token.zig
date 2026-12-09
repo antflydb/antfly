@@ -549,10 +549,6 @@ const keyword_map = std.StaticStringMapWithEql(
 /// StaticStringMap narrows candidates by byte length before doing an
 /// ASCII-case-insensitive comparison.
 pub fn keywordFromIdentifier(identifier: []const u8) ?TokenKeyword {
-    if (identifier.len == 0) return null;
-    for (identifier) |ch| {
-        if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return null;
-    }
     return keyword_map.get(identifier);
 }
 

@@ -126,12 +126,12 @@ def test_distributed_query_applies_reranker(
         table,
         {
             **QUERY,
+            "limit": 2,
             "reranker": {
                 "provider": "antfly",
                 "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
                 "url": inference_reranker,
                 "field": "text",
-                "top_n": 2,
             },
         },
     )
@@ -165,11 +165,12 @@ def test_retained_query_finalizes_capture_replay_and_cursor_windows(
         "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
         "url": inference_reranker,
         "field": "text",
-        "top_n": 2,
     }
     for snapshot in ({}, {"remote_snapshot": token}):
         result = _query(
-            distributed_api_url, table, {**body, **snapshot, "reranker": reranker}
+            distributed_api_url,
+            table,
+            {**body, **snapshot, "limit": 2, "reranker": reranker},
         )
         assert result["profile"]["shards"]["total"] == num_shards
         reranked = result["hits"]["hits"]

@@ -91,7 +91,7 @@ def test_gateway_uses_server_credential_for_readiness_and_search_and_bounds_rate
 
         def do_GET(self):
             requests.append((self.path, self.headers.get("Authorization")))
-            body = {"status": {"readiness": {"queryable": True}}}
+            body = {"status": {"milestones": {"queryable": {"reached": True}}}}
             self.send_response(200)
             self.end_headers()
             self.wfile.write(json.dumps(body).encode())

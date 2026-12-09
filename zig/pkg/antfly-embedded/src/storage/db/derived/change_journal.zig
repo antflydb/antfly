@@ -712,7 +712,25 @@ fn decodeBinaryStringListBorrowedScratch(
     return list.items;
 }
 
+// Check all list boundaries, including skipped fields, before any allocation
+// derived from this record. Key payloads remain borrowed during the scan.
+fn validateBinaryRecord(raw: []const u8) !void {
+    if (!looksLikeBinaryRecord(raw)) return error.InvalidBinaryRecord;
+    var cursor: BinaryCursor = .{ .raw = raw, .index = binary_magic.len };
+    _ = try cursor.readBytes(@sizeOf(u16) + @sizeOf(u64) + @sizeOf(u8));
+    const mask = try cursor.readInt(u8);
+    if (mask & 0xf0 != 0) return error.InvalidBinaryRecord;
+    for (0..4) |bit| {
+        if (mask & (@as(u8, 1) << @intCast(bit)) == 0) continue;
+        const count = try cursor.readInt(u32);
+        if (count > cursor.remaining() / @sizeOf(u32)) return error.UnexpectedEndOfInput;
+        for (0..count) |_| _ = try cursor.readBytes(try cursor.readInt(u32));
+    }
+    if (cursor.remaining() != 0) return error.InvalidBinaryRecord;
+}
+
 fn decodeBinaryRecord(alloc: Allocator, raw: []const u8) !Record {
+    try validateBinaryRecord(raw);
     var cursor = BinaryCursor{
         .raw = raw[binary_magic.len..],
         .index = 0,
@@ -721,7 +739,6 @@ fn decodeBinaryRecord(alloc: Allocator, raw: []const u8) !Record {
     const version = try cursor.readInt(u16);
     const sequence = try cursor.readInt(u64);
     const target_hints = try decodeHintMaskBorrowed(alloc, try cursor.readInt(u8));
-    errdefer freeTargetHintsIfOwned(alloc, target_hints);
 
     const field_mask: FieldMask = @bitCast(try cursor.readInt(u8));
 
@@ -790,7 +807,7 @@ pub const GraphRefreshCursor = struct {
 };
 
 pub fn decodeBinaryRecordBorrowed(alloc: Allocator, raw: []const u8) !BorrowedBinaryRecord {
-    if (!looksLikeBinaryRecord(raw)) return error.InvalidBinaryRecord;
+    try validateBinaryRecord(raw);
 
     var cursor = BinaryCursor{
         .raw = raw[binary_magic.len..],
@@ -800,7 +817,6 @@ pub fn decodeBinaryRecordBorrowed(alloc: Allocator, raw: []const u8) !BorrowedBi
     const version = try cursor.readInt(u16);
     const sequence = try cursor.readInt(u64);
     const target_hints = try decodeHintMaskBorrowed(alloc, try cursor.readInt(u8));
-    errdefer freeTargetHintsIfOwned(alloc, target_hints);
 
     const field_mask: FieldMask = @bitCast(try cursor.readInt(u8));
 
@@ -866,7 +882,7 @@ fn decodeSelectedArtifacts(alloc: Allocator, cursor: *BinaryCursor, list: *std.A
 }
 
 pub fn decodeBinaryRecordBorrowedScratchSelected(alloc: Allocator, raw: []const u8, scratch: *BorrowedBinaryRecordScratch, fields: RecordFields) !Record {
-    if (!looksLikeBinaryRecord(raw)) return error.InvalidBinaryRecord;
+    try validateBinaryRecord(raw);
     scratch.reset();
     var cursor = BinaryCursor{ .raw = raw[binary_magic.len..], .index = 0 };
     const version = try cursor.readInt(u16);
@@ -1656,4 +1672,52 @@ test "privacy change journal preserves empty document references and deletions" 
     try std.testing.expectEqualStrings("", record.changed_doc_keys[0]);
     try std.testing.expectEqual(@as(usize, 1), record.deleted_doc_keys.len);
     try std.testing.expectEqualStrings("", record.deleted_doc_keys[0]);
+}
+
+test "change journal binary decoders reject every truncated or trailing field before allocation" {
+    const a = std.testing.allocator;
+    const raw = try encodeRecord(a, .{ .changed_doc_keys = &.{ "first", "second" }, .deleted_doc_keys = &.{"deleted"}, .overwritten_doc_keys = &.{"overwritten"}, .changed_artifact_keys = &.{"artifact"}, .target_hints = &.{ .graph, .enrichment, .full_text } });
+    defer a.free(raw);
+    const Fixture = struct {
+        fn reject(payload: []const u8, expected: anyerror) !void {
+            var denied = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+            const alloc = denied.allocator();
+            try std.testing.expectError(expected, decodeRecord(alloc, payload));
+            try std.testing.expectError(expected, decodeBinaryRecordBorrowed(alloc, payload));
+            var scratch: BorrowedBinaryRecordScratch = .{};
+            defer scratch.deinit(alloc);
+            // The last field is unselected; it still must be validated before
+            // allocating descriptors for the first, otherwise valid, field.
+            try std.testing.expectError(expected, decodeBinaryRecordBorrowedScratchSelected(alloc, payload, &scratch, .{ .changed_artifact_keys = false }));
+            try std.testing.expect(!denied.has_induced_failure);
+            try std.testing.expectEqual(@as(usize, 0), denied.allocated_bytes);
+        }
+    };
+    for (binary_magic.len..raw.len) |end| try Fixture.reject(raw[0..end], error.UnexpectedEndOfInput);
+    const trailing = try std.mem.concat(a, u8, &.{ raw, "x" });
+    defer a.free(trailing);
+    try Fixture.reject(trailing, error.InvalidBinaryRecord);
+    const forged = try a.dupe(u8, raw);
+    defer a.free(forged);
+    std.mem.writeInt(u32, forged[16..20], std.math.maxInt(u32), .little);
+    try Fixture.reject(forged, error.UnexpectedEndOfInput);
+    @memcpy(forged, raw);
+    forged[15] |= 0x80;
+    try Fixture.reject(forged, error.InvalidBinaryRecord);
+}
+
+test "change journal allocation failure releases decoded keys and hints once" {
+    const a = std.testing.allocator;
+    const raw = try encodeRecord(a, .{ .changed_doc_keys = &.{ "first", "second" }, .target_hints = &.{ .graph, .enrichment } });
+    defer a.free(raw);
+    const Fixture = struct {
+        fn run(alloc: Allocator, payload: []const u8) !void {
+            var owned = try decodeRecord(alloc, payload);
+            defer owned.deinit();
+            var borrowed = try decodeBinaryRecordBorrowed(alloc, payload);
+            defer borrowed.deinit();
+            try std.testing.expectEqualDeep(owned.record, borrowed.record);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Fixture.run, .{raw});
 }

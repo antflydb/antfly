@@ -228,6 +228,13 @@ pub fn requestStats(context: *const CallContext) callconv(.c) abi.Status {
     return .ok;
 }
 
+pub fn pgwireStats(context: *const CallContext) callconv(.c) abi.Status {
+    const Result = ?server_mod.ApiHttpServer.PgwireStats;
+    if (validateCall(void, Result, context)) |failure| return failure;
+    output(Result, context).* = serverState(context).server.pgwireStats();
+    return .ok;
+}
+
 pub fn queryAdmissionStats(context: *const CallContext) callconv(.c) abi.Status {
     if (validateCall(void, server_mod.RequestAdmission.Stats, context)) |failure| return failure;
     output(server_mod.RequestAdmission.Stats, context).* = serverState(context).server.queryAdmissionStats();
@@ -604,10 +611,11 @@ const function_table: abi.FunctionTable = .{
         abi.Capability.route_manifest |
         abi.Capability.inference_admission_stats |
         abi.Capability.internal_service_ingress | abi.Capability.lake_stream_owner |
-        abi.Capability.context_statement | abi.Capability.generated_dag_publication,
+        abi.Capability.context_statement | abi.Capability.generated_dag_publication | abi.Capability.pgwire_stats,
     .create = &create,
     .destroy = &destroy,
     .request_stats = &requestStats,
+    .pgwire_stats = &pgwireStats,
     .query_admission_stats = &queryAdmissionStats,
     .write_admission_stats = &writeAdmissionStats,
     .set_provider = &setProvider,
@@ -865,7 +873,7 @@ test "linked API route manifest preserves internal scan response streaming" {
         }
     }
     try std.testing.expect(found_scan and found_query);
-    try std.testing.expectEqual(@as(usize, 23), gateway_routes);
+    try std.testing.expectEqual(@as(usize, 24), gateway_routes);
     try std.testing.expectEqual(@as(usize, 3), public_queries);
 }
 

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from ..models.edge_type_config import EdgeTypeConfig
     from ..models.graph_algebraic_planning_config import GraphAlgebraicPlanningConfig
     from ..models.graph_resolver_config import GraphResolverConfig
+    from ..models.graph_ttl_config import GraphTtlConfig
 
 
 T = TypeVar("T", bound="CreatedGraphIndex")
@@ -34,6 +35,7 @@ class CreatedGraphIndex:
         version (int | Unset): Version of the index implementation. Defaults to 0. Default: 0.
         enrichments (list[CreatedEnrichmentConfig] | Unset): Normalized inline managed enrichment definitions required
             by this index.
+        ttl (GraphTtlConfig | Unset):
         metrics (CreatedGraphIndexConfigMetrics | Unset):
         summarizer (CreatedProviderConfig | Unset): Credential-free provider configuration returned after index
             creation. Only non-secret provider settings are represented.
@@ -55,6 +57,7 @@ class CreatedGraphIndex:
     description: str | Unset = UNSET
     version: int | Unset = 0
     enrichments: list[CreatedEnrichmentConfig] | Unset = UNSET
+    ttl: GraphTtlConfig | Unset = UNSET
     metrics: CreatedGraphIndexConfigMetrics | Unset = UNSET
     summarizer: CreatedProviderConfig | Unset = UNSET
     template: str | Unset = UNSET
@@ -81,6 +84,10 @@ class CreatedGraphIndex:
             for enrichments_item_data in self.enrichments:
                 enrichments_item = enrichments_item_data.to_dict()
                 enrichments.append(enrichments_item)
+
+        ttl: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.ttl, Unset):
+            ttl = self.ttl.to_dict()
 
         metrics: dict[str, Any] | Unset = UNSET
         if not isinstance(self.metrics, Unset):
@@ -137,6 +144,8 @@ class CreatedGraphIndex:
             field_dict["version"] = version
         if enrichments is not UNSET:
             field_dict["enrichments"] = enrichments
+        if ttl is not UNSET:
+            field_dict["ttl"] = ttl
         if metrics is not UNSET:
             field_dict["metrics"] = metrics
         if summarizer is not UNSET:
@@ -168,6 +177,7 @@ class CreatedGraphIndex:
         from ..models.edge_type_config import EdgeTypeConfig
         from ..models.graph_algebraic_planning_config import GraphAlgebraicPlanningConfig
         from ..models.graph_resolver_config import GraphResolverConfig
+        from ..models.graph_ttl_config import GraphTtlConfig
 
         d = dict(src_dict)
         name = d.pop("name")
@@ -186,6 +196,13 @@ class CreatedGraphIndex:
                 enrichments_item = CreatedEnrichmentConfig.from_dict(enrichments_item_data)
 
                 enrichments.append(enrichments_item)
+
+        _ttl = d.pop("ttl", UNSET)
+        ttl: GraphTtlConfig | Unset
+        if isinstance(_ttl, Unset):
+            ttl = UNSET
+        else:
+            ttl = GraphTtlConfig.from_dict(_ttl)
 
         _metrics = d.pop("metrics", UNSET)
         metrics: CreatedGraphIndexConfigMetrics | Unset
@@ -252,6 +269,7 @@ class CreatedGraphIndex:
             description=description,
             version=version,
             enrichments=enrichments,
+            ttl=ttl,
             metrics=metrics,
             summarizer=summarizer,
             template=template,

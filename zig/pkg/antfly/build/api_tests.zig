@@ -24,7 +24,6 @@ const addCuratedTestRunArtifact = @import("../../../build_support/antfly/test_su
 pub const AddTestsOptions = struct {
     api_http_runtime_test_mod: *std.Build.Module,
     vopr: *std.Build.Module,
-    lmdb_engine: *std.Build.Module,
     optimize: std.lang.Optimize,
     openapi_root_check: *std.Build.Step.Run,
     antfly_imports: AntflyRootImports,
@@ -65,15 +64,33 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const optimize = options.optimize;
     const openapi_root_check = options.openapi_root_check;
     const antfly_imports = options.antfly_imports;
-    const test_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr, .lmdb_engine = options.lmdb_engine };
+    const test_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr };
     const antfly_test_mod = options.antfly_test_mod;
     const run_lib_usermgr_tests = options.run_lib_usermgr_tests;
+    const lake_store_opening_root = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/lake_store_opening_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configureConsumer(b, lake_store_opening_root);
+    lake_store_opening_root.addImport("antfly_source_root", lake_store_opening_root);
+    const lake_store_opening_tests = b.addTest(.{
+        .name = "lake-store-opening-tests",
+        .root_module = lake_store_opening_root,
+        .filters = &.{ "lake store opening", "statistics ownership", "statistics frequency" },
+        .max_rss = 3 * 1024 * 1024 * 1024,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const lake_store_opening_run = b.addRunArtifact(lake_store_opening_tests);
+    lake_store_opening_run.addArg("--require-no-skips");
+    b.step("antfly-lake-store-opening-test", "Verify lake provider and partial allocation ownership on opening failure")
+        .dependOn(&lake_store_opening_run.step);
     const privacy_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/privacy_test_root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, privacy_mod, true, true);
+    test_imports.configure(b, privacy_mod, true);
     const privacy_tests = b.addTest(.{ .root_module = privacy_mod, .filters = &.{ "privacy", "artifact publication upload", "ordered artifact inventory publication queue", "snappy", "lsm.table_file", "vector replay coalescing cancels and revives" } });
     const privacy_step = b.step("antfly-privacy-test", "Run privacy scan, evidence and transport fence contracts");
     privacy_step.dependOn(&b.addRunArtifact(privacy_tests).step);
@@ -289,8 +306,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx FK source control rejects missing service token in legacy internal mode",
         "hidden generation handoff receipt requires exact scoped read-index request",
         "hidden generation handoff identity requires exact scoped read-index request",
-        "api.sql_execution",
-        "api.sql_pgwire",
+        "api.sql.execution.execution.",
+        "api.sql.transport.pgwire.",
         "api.sql_session",
         "api.sql_prepared",
         "HTTP connection record",
@@ -678,12 +695,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, api_connections_test_mod, true, true);
+    test_imports.configure(b, api_connections_test_mod, true);
     api_connections_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const lib_api_connections_tests = b.addTest(.{
         .root_module = api_connections_test_mod,
         .filters = &.{
             "object probe cache identity covers every bucket and credential source",
+            "gateway and object probes retain cached worker errors",
             "connection filesystem probes use the explicit filesystem authority",
             "connection cache remains valid across every allocation failure",
             "build response exposes embedded inference as a local connection",
@@ -710,7 +728,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, api_storage_authority_test_mod, true, true);
+    test_imports.configure(b, api_storage_authority_test_mod, true);
     api_storage_authority_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const lib_api_storage_authority_tests = b.addTest(.{
         .name = @import("test_owner_names.zig").api_storage_authority,
@@ -818,7 +836,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, api_session_maintenance_test_mod, true, true);
+    test_imports.configure(b, api_session_maintenance_test_mod, true);
     api_session_maintenance_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const retained_quota_tests = b.addTest(.{
         .root_module = api_session_maintenance_test_mod,
@@ -1076,8 +1094,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "structured filter doc set cache returns owned clones",
             "structured filter doc set cache separates shared namespace generation keys",
             "cache invalidates ownership move prefix without reviving pinned generations",
-            "applyGraphUnion deduplicates by ordinals when hit pages are complete",
-            "applyGraphIntersection uses ordinals when hit pages are complete",
             "query merge preserves single-result doc ordinals",
             "fuseNamedSets deduplicates aliases by ordinal when complete",
             "graph result_ref fails closed when unbounded resolved doc-set cannot project",
@@ -1096,7 +1112,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, api_transactions_docid_test_mod, true, true);
+    test_imports.configure(b, api_transactions_docid_test_mod, true);
     api_transactions_docid_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const fk_validation_transactions = b.addTest(.{
         .root_module = api_transactions_docid_test_mod,
@@ -1109,7 +1125,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&fk_validation_run.step);
     const sql_transaction_lifecycle_tests = b.addTest(.{
         .root_module = api_transactions_docid_test_mod,
-        .filters = &.{ "SQL prepared transaction", "SQL command scope database", "distributed txn private COMMIT", "distributed txn external coordinator", "distributed txn document revision" },
+        .filters = &.{ "SQL prepared transaction", "SQL command scope database", "distributed txn private COMMIT", "distributed txn external coordinator", "distributed txn external session purpose", "distributed txn document revision" },
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 28 else 7) * 1024 * 1024 * 1024,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -1148,8 +1164,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     var write_implementation_imports = test_imports;
     write_implementation_imports.runtime = @import("lake_execution_tests.zig").sourceImports(b, antfly_imports);
-    write_implementation_imports.configure(b, write_implementation_module, true, true);
+    write_implementation_imports.configure(b, write_implementation_module, true);
     write_implementation_module.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const mixed_partials = b.addTest(.{
+        .root_module = write_implementation_module,
+        .filters = &.{"hosted mixed algebraic fallback"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-hosted-partials-fallback-test", "Verify partial-plan fallback, cancellation, and result ownership").dependOn(&b.addRunArtifact(mixed_partials).step);
+    const lsm_selection_bench = b.addTest(.{
+        .root_module = write_implementation_module,
+        .filters = &.{"LSM table maintenance selection compares"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("lsm-table-selection-bench", "Compare local LSM maintenance selection and foreground write latency").dependOn(&b.addRunArtifact(lsm_selection_bench).step);
     const native_history_root_tests = b.addTest(.{ .root_module = write_implementation_module, .filters = &.{"provisioned native history root"}, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     b.step("provisioned-native-history-test", "Verify provisioned native history identity, resident leases and writer reopen").dependOn(&b.addRunArtifact(native_history_root_tests).step);
     const ordered_history_tests = b.addTest(.{ .root_module = write_implementation_module, .filters = &.{ "ordered history consumer", "history page wire", "history grant wire" }, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
@@ -1170,6 +1198,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     test_imports.configureConsumer(b, api_table_reads_docid_test_mod);
     api_table_reads_docid_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const fanout_benchmark = @import("linked_tests.zig").add(b, .{
+        .name = "distributed-fanout-memory-benchmark",
+        .root_module = api_table_reads_docid_test_mod,
+        .filters = &.{"benchmark distributed fanout retained bytes"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-distributed-fanout-benchmark", "Measure shard scratch and search merge memory and latency").dependOn(&fanout_benchmark.run(b).step);
     const index_alias_tests = @import("linked_tests.zig").add(b, .{
         .name = "index-alias-tests",
         .root_module = api_table_reads_docid_test_mod,
@@ -1182,14 +1217,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, api_public_table_http_docid_test_mod, true, true);
+    test_imports.configure(b, api_public_table_http_docid_test_mod, true);
     api_public_table_http_docid_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const raft_transition_runtime_docid_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/raft_transition_runtime_test_root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, raft_transition_runtime_docid_test_mod, true, true);
+    test_imports.configure(b, raft_transition_runtime_docid_test_mod, true);
     raft_transition_runtime_docid_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const api_transactions_docid_tests = b.addTest(.{
         .root_module = api_transactions_docid_test_mod,
@@ -1254,6 +1289,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn coordinator never aborts after durable commit decision",
             "distributed txn coordinator never restarts a transaction id on topology change",
             "db transaction recovery runtime resolves table-group participants through distributed txn resolver",
+            "compiled table write boundary never discards pre-decision fences in legacy fallback",
             "compiled table write boundary transports cancellation and committed failure identity",
             "pre-decision context deadline has typed admission provenance",
             "bound stable single-group transaction retry does not reapply transforms",
@@ -1262,6 +1298,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "provisioned predicate-only batch validates matching and stale versions",
             "provisioned single-group commit preserves transaction graph transform contract",
             "raft single-group fast path retains ordinary graph transforms and rejects protected effects",
+            "single group write cancels inside catalog capture",
             "resident writer repair state distinguishes clean and metadata-pending writers",
             "api http client preserves group doc identity conflicts",
             "api http client transports txn resolve cancellation and visibility reason",
@@ -1357,8 +1394,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .name = "api-table-read-tests",
         .root_module = api_table_reads_docid_test_mod,
         .filters = &.{
+            "global lists rebuild",
+            "requiresCoordinatorFusion gates",
+            "graphRetrieverFusionRequest widens",
+            "union requests keep the coordinator window",
+            "distributed reachable collects",
             "retained read owner",
             "retained read RPC",
+            "algebraic partial response base64",
             "retained read client",
             "privacy source vtables retain static lifetime",
             "certified graph point cohorts",
@@ -1621,6 +1664,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_api_graph_wire_test_step = b.step("lib-api-graph-wire-test", "Run canonical internal graph wire-contract regressions");
     lib_api_graph_wire_test_step.dependOn(&run_lib_api_graph_wire_tests.step);
     const lib_api_distributed_query_availability_runtime_filters = &.{
+        "distributed fanout stops after cancellation",
+        "distributed fanout scratch honors",
+        "distributed partial fallback preserves",
+        "distributed preflight releases",
+        "time series temporal owner fanout bounds waves",
+        "external lake native reader pool amortizes",
         "distributed query transport failures become one retryable availability condition",
         "remote lookup transport failures preserve read availability without retrying",
     };
@@ -1686,7 +1735,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, api_derived_coverage_test_mod, true, true);
+    test_imports.configure(b, api_derived_coverage_test_mod, true);
     api_derived_coverage_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const lib_api_derived_coverage_tests = b.addTest(.{
         .name = "api-derived-coverage-tests",
@@ -1701,6 +1750,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             // borrows these contracts without collecting them a second time.
             "api.runtime_status.consumerTests.Suite.test.",
             "coverage policy accepts only the public embeddings contract",
+            "embeddings coverage policy agrees for public and translated storage sources",
             "index configs receive persistent private incarnations across index kinds",
             "create table parser preserves supported metadata fields",
             "create table rejects caller-managed schema versions",
@@ -1832,6 +1882,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "single embeddings index encoder keeps retrying coverage gaps catch-up coherent",
             "single embeddings index encoder scopes isolated enrichment failure to one index",
             "published embeddings snapshot remains queryable after isolated source failure",
+            "embedding enrichment replacement retains ownership through allocation failures",
             "multi-source embedding enrichments receive a shared semantic producer identity",
             "transcriber enrichment shorthand expands into a document extraction producer",
             "asset enrichment may consume another asset artifact",
@@ -1853,6 +1904,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api http maps missing physical index only for rebuilding lifecycle",
             "api http classifies catalog-to-serving index convergence without runtime status",
             "remote rebuild quarantine preserves its source and index failure",
+            "DAG activation observations override index milestones",
             "api http server create index installs exact visible config and defers lagging projection",
             "api http server create index expands schema-derived algebraic config",
             "hosted index lifecycle callback hands exact target to persistent control plane",
@@ -1922,7 +1974,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     evaluation_graph_step.dependOn(&evaluation_public_graph.step);
     evaluation_graph_step.dependOn(&evaluation_distributed_graph.step);
     const run_api_table_writes_docid_tests = @import("linked_tests.zig").runPair(b, api_table_writes_docid_tests, write_implementation_tests);
-    const graph_atomic_lane_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_writes_docid_tests.executable, &.{"raft single-group fast path retains ordinary graph transforms and rejects protected effects"});
+    const graph_atomic_lane_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_writes_docid_tests.executable, &.{ "raft single-group fast path retains ordinary graph transforms and rejects protected effects", "single group write cancels inside catalog capture" });
     graph_atomic_lane_run.addArg("--require-no-skips");
     b.step("antfly-api-graph-atomic-lane-test", "Qualify captured-owner atomic graph dispatch and protected-effect guards").dependOn(&graph_atomic_lane_run.step);
     const run_api_table_reads_docid_tests = @import("linked_tests.zig").runPair(b, api_table_reads_linked_tests, write_implementation_tests);
@@ -2091,7 +2143,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "replica retirement journal distinguishes active retained and committed removal",
             "replica retirement journal batches preserve every group phase",
             "replica retirement batch identity is canonical and rejects duplicate groups",
-            "replica retirement recovery discards a legacy orphan whose catalog removal aborted",
+            "retired repair intent formats",
+            "replica retirement recovery discards a prepared orphan whose catalog removal aborted",
             "hosted source publication recovers durable dropped-table intent",
             "hosted background writes carry the selected catalog fence through routed Raft admission",
             "provisioned table write source drop table retires old publication authority",
@@ -2341,6 +2394,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "replica retirement journal batches preserve every group phase",
             "replica retirement journal distinguishes active retained and committed removal",
+            "retired repair intent formats",
+            "replica retirement recovery discards a prepared orphan",
+            "malformed recovery intent is durably removed",
+            "provisioned table drop retains repair intent",
             "private initial child retirement requires canceled local publication",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -2444,7 +2501,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, api_backup_restore_test_mod, true, true);
+    test_imports.configure(b, api_backup_restore_test_mod, true);
     api_backup_restore_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const atomic_row_preparation_tests = b.addTest(.{
         .root_module = api_backup_restore_test_mod,
@@ -2514,7 +2571,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
     });
     test_imports.configureConsumer(b, sql_owner_lifecycle_test_mod);
-    @import("../../../build_support/embedded/storage.zig").configureLmdb(b, sql_owner_lifecycle_test_mod, options.lmdb_engine, true);
     sql_owner_lifecycle_test_mod.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
     sql_owner_lifecycle_test_mod.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
     sql_owner_lifecycle_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
@@ -2787,7 +2843,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const graph_preparation_contract = b.addTest(.{
         .root_module = sql_owner_lifecycle_test_mod,
-        .filters = &.{ "graph preparation service observes retained decisions before new readiness and never replays an ambiguous proposal", "catalog graph preparation vote requires native capability without an admin snapshot fallback", "graph preparation private projection selectors fail closed against strict older owner readers", "graph preparation calls separate readonly vote authority from independent admission submission", "graph preparation vote preserves ordinary atomic graph batches while new prepared effects fail closed without a witness", "SQL native graph", "retained graph" },
+        .filters = &.{ "graph preparation raw writes resolve released catalog bindings", "graph preparation service observes retained decisions before new readiness and never replays an ambiguous proposal", "catalog graph preparation vote requires native capability without an admin snapshot fallback", "graph preparation private projection selectors fail closed against strict older owner readers", "graph preparation calls separate readonly vote authority from independent admission submission", "graph preparation vote preserves ordinary atomic graph batches while new prepared effects fail closed without a witness", "SQL native graph", "retained graph" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const graph_preparation_contract_run = addFilteredTestRunArtifact(b, graph_preparation_contract);
@@ -3432,7 +3488,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .strip = false,
     });
     test_imports.configureConsumer(b, hosted_initial_fk_test_mod);
-    @import("../../../build_support/embedded/storage.zig").configureLmdb(b, hosted_initial_fk_test_mod, options.lmdb_engine, true);
     hosted_initial_fk_test_mod.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
     hosted_initial_fk_test_mod.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
     hosted_initial_fk_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
@@ -3490,7 +3545,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .strip = false,
     });
     test_imports.configureConsumer(b, hosted_fk_drop_test_mod);
-    @import("../../../build_support/embedded/storage.zig").configureLmdb(b, hosted_fk_drop_test_mod, options.lmdb_engine, true);
     hosted_fk_drop_test_mod.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
     hosted_fk_drop_test_mod.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
     hosted_fk_drop_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
@@ -3534,7 +3588,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .strip = false,
     });
     test_imports.configureConsumer(b, hosted_self_fk_test_mod);
-    @import("../../../build_support/embedded/storage.zig").configureLmdb(b, hosted_self_fk_test_mod, options.lmdb_engine, true);
     hosted_self_fk_test_mod.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
     hosted_self_fk_test_mod.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
     hosted_self_fk_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
@@ -3742,7 +3795,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .hosted_recovery_tests = hosted_recovery_tests,
         .hosted_recovery_step = hosted_recovery_step,
         // Alias metadata fixtures exercise native WAL calls just like table reads.
-        .linked_consumer_tests = b.allocator.dupe(*std.Build.Step.Compile, &.{ public_api_parity_tests, public_api_integration.executable, lib_api_auth_tests, cypher_cohort_tests.executable, index_alias_tests.executable, api_table_reads_linked_tests.executable, lib_api_distributed_query_availability_tests.executable, api_table_writes_docid_tests.executable, api_relational_topology_contract_tests.consumer.executable, api_table_writes_production_regression_tests.consumer.executable, hosted_batch_tests.consumer.executable, api_create_structural_retry_tests.consumer.executable, api_table_writes_restore_repeat_tests.consumer.executable, hosted_fk_placement_tests, sql_owner_lifecycle_tests, hosted_initial_fk_tests, hosted_initial_fk_fault_tests, hosted_initial_fk_transfer_tests, hosted_initial_fk_offline_tests, hosted_initial_fk_recovery_tests, hosted_fk_drop_tests, hosted_graph_truncate_tests, hosted_truncate_fk_recovery_tests, hosted_self_fk_retry_tests, hosted_self_fk_diagnostic_tests, hosted_self_fk_fault_tests, hosted_self_fk_metadata_restart_tests, hosted_self_fk_leader_transfer_tests, hosted_self_fk_recovery_tests }) catch @panic("OOM"),
+        .linked_consumer_tests = b.allocator.dupe(*std.Build.Step.Compile, &.{ public_api_parity_tests, public_api_integration.executable, lib_api_auth_tests, cypher_cohort_tests.executable, index_alias_tests.executable, api_table_reads_linked_tests.executable, lib_api_distributed_query_availability_tests.executable, api_table_writes_docid_tests.executable, api_relational_topology_contract_tests.consumer.executable, api_table_writes_production_regression_tests.consumer.executable, hosted_batch_tests.consumer.executable, replica_retirement_batch_tests.consumer.executable, api_create_structural_retry_tests.consumer.executable, api_table_writes_restore_repeat_tests.consumer.executable, hosted_fk_placement_tests, sql_owner_lifecycle_tests, hosted_initial_fk_tests, hosted_initial_fk_fault_tests, hosted_initial_fk_transfer_tests, hosted_initial_fk_offline_tests, hosted_initial_fk_recovery_tests, hosted_fk_drop_tests, hosted_graph_truncate_tests, hosted_truncate_fk_recovery_tests, hosted_self_fk_retry_tests, hosted_self_fk_diagnostic_tests, hosted_self_fk_fault_tests, hosted_self_fk_metadata_restart_tests, hosted_self_fk_leader_transfer_tests, hosted_self_fk_recovery_tests }) catch @panic("OOM"),
         .run_api_public_table_http_docid_tests = run_api_public_table_http_docid_tests,
         .run_raft_transition_runtime_docid_tests = run_raft_transition_runtime_docid_tests,
         .run_api_table_writes_production_regression_unit_tests = run_api_table_writes_production_regression_unit_tests,

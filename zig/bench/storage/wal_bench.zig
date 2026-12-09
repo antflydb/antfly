@@ -84,15 +84,12 @@ const NsStats = struct {
 
 const Summary = struct {
     elapsed_ns: NsStats = .{},
-    publish_ns: NsStats = .{},
     elapsed_samples: std.ArrayListUnmanaged(u64) = .empty,
-    publish_samples: std.ArrayListUnmanaged(u64) = .empty,
     grouped_commits: u64 = 0,
     physical_commits: u64 = 0,
 
     pub fn deinit(self: *Summary, alloc: std.mem.Allocator) void {
         self.elapsed_samples.deinit(alloc);
-        self.publish_samples.deinit(alloc);
         self.* = undefined;
     }
 };
@@ -259,34 +256,12 @@ fn printResult(label: []const u8, cfg: Config, total_ops: usize, result: RunResu
             result.stats.wal.max_requests_per_commit,
         },
     );
-    if (result.stats.commit) |commit| {
-        const avg_publish_ms = if (commit.publish_calls == 0) 0 else (@as(f64, @floatFromInt(commit.total_publish_ns)) / @as(f64, @floatFromInt(commit.publish_calls))) /
-            @as(f64, std.time.ns_per_ms);
-        std.debug.print(" avg_publish={d:.3}ms page_write_ns={d} data_sync_ns={d} meta_sync_ns={d}", .{
-            avg_publish_ms,
-            commit.total_page_write_ns,
-            commit.total_data_sync_ns,
-            commit.total_meta_sync_ns,
-        });
-        std.debug.print(" selected(sync={d},worker={d},async={d})", .{
-            commit.selected_sync_calls,
-            commit.selected_worker_thread_calls,
-            commit.selected_async_io_calls,
-        });
-    }
     std.debug.print("\n", .{});
 }
 
 fn accumulateSummary(alloc: std.mem.Allocator, summary: *Summary, result: RunResult) !void {
     summary.elapsed_ns.add(result.elapsed_ns);
     try summary.elapsed_samples.append(alloc, result.elapsed_ns);
-    if (result.stats.commit) |commit| {
-        if (commit.publish_calls > 0) {
-            const publish_ns: u64 = @intCast(commit.total_publish_ns / commit.publish_calls);
-            summary.publish_ns.add(publish_ns);
-            try summary.publish_samples.append(alloc, publish_ns);
-        }
-    }
     summary.grouped_commits += result.stats.wal.grouped_commits;
     summary.physical_commits += result.stats.wal.physical_commits;
 }
@@ -317,15 +292,6 @@ fn printSummary(label: []const u8, cfg: Config, total_ops: usize, summary: Summa
             avg_grouped,
         },
     );
-    if (summary.publish_ns.count > 0) {
-        const publish_sorted = summary.publish_samples;
-        std.sort.insertion(u64, publish_sorted.items, {}, lessThanU64);
-        std.debug.print(" avg_publish={d:.3}ms median_publish={d:.3}ms p95_publish={d:.3}ms", .{
-            @as(f64, @floatFromInt(summary.publish_ns.avg())) / @as(f64, std.time.ns_per_ms),
-            @as(f64, @floatFromInt(percentileSorted(publish_sorted.items, 50))) / @as(f64, std.time.ns_per_ms),
-            @as(f64, @floatFromInt(percentileSorted(publish_sorted.items, 95))) / @as(f64, std.time.ns_per_ms),
-        });
-    }
     std.debug.print("\n", .{});
 }
 

@@ -1080,6 +1080,13 @@ pub fn advance(store: *transactions.DurableSessionStore, a: A, principal: []cons
         // Scope records are retained. Absence beyond the admission window
         // proves an old registration can no longer arrive and create one.
         if (expired(prior.pending.?, cut.head)) {
+            // Other connections can advance the shared outcome window while
+            // this live enrollment waits. Absence at this cut proves that
+            // resubmitting the same registration cannot duplicate a scope.
+            if (!next.recovery and std.mem.eql(u8, &instance, &prior.instance)) {
+                next.pending = next.controlRequest(cut.head, nonce, .{ .register = prior.registration });
+                return replace(store, principal, prior, next);
+            }
             next.registration_absent = prior.registration.replaces != null;
             next.phase = .retired;
             next.recovery = true;

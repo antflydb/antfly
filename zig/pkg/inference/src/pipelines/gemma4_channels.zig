@@ -17,6 +17,19 @@
 //! delimiters; <channel|> closes thought content, not its header.
 const std = @import("std");
 
+pub fn stableRawStreamEnd(decoded: []const u8, emitted: usize) usize {
+    var at = @min(emitted, decoded.len);
+    while (at < decoded.len) {
+        const len = std.unicode.utf8ByteSequenceLength(decoded[at]) catch break;
+        if (len > decoded.len - at or !std.unicode.utf8ValidateSlice(decoded[at..][0..len])) break;
+        at += len;
+    }
+    // SentencePiece represents an incomplete byte run with U+FFFD. Adjacent
+    // replacement characters can all belong to that unfinished run.
+    while (at >= emitted + 3 and std.mem.eql(u8, decoded[at - 3 .. at], "�")) at -= 3;
+    return at;
+}
+
 pub const Projection = struct {
     stage: enum { start, header, thought, public, closed } = .start,
     inspected: usize = 0,

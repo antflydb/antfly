@@ -55,6 +55,14 @@ pub const specs = [_]common.CommandSpec{
         .link_libc = true,
     },
     .{
+        .name = "train-glide",
+        .root_source_file = "src/finetune/train/train_glide.zig",
+        .description = "Fine-tune the GLiDE decision readout or feed-forward adapters on CUDA",
+        .imports = &.{ .build_options, .inference_internal },
+        .native_link = .default,
+        .link_libc = true,
+    },
+    .{
         .name = "train-laya",
         .root_source_file = "src/finetune/train/train_laya.zig",
         .description = "Finetune native Laya typed decisions with resumable optimizer state and serving export",
@@ -222,13 +230,13 @@ pub const specs = [_]common.CommandSpec{
         .shared_check = false,
         .root_source_file = "src/finetune_eval_fused_chunker.zig",
         .description = "Evaluate a fused chunker-embedder boundary head checkpoint",
-        .imports = &.{ .build_options, .ml, .antfly_platform, .inference_linalg },
+        .imports = &.{ .antfly_decisions, .build_options, .ml, .antfly_platform, .inference_linalg },
         .native_link = .default,
     },
     .{
         .name = "train-eval-reranker-head",
         .root_source_file = "src/finetune/train/train_eval_reranker_head.zig",
-        .description = "Train and evaluate a bounded termite-owned reranker head",
+        .description = "Train and evaluate a bounded inference-owned reranker head",
         .imports = reranker_train_imports,
         .native_link = .default,
     },
@@ -249,7 +257,7 @@ pub const specs = [_]common.CommandSpec{
     .{
         .name = "train-eval-reranker-head-cached",
         .root_source_file = "src/finetune/train/train_eval_reranker_head_cached.zig",
-        .description = "Train and evaluate a termite-owned reranker head from persisted pooled caches",
+        .description = "Train and evaluate a inference-owned reranker head from persisted pooled caches",
         .imports = reranker_train_imports,
         .native_link = .default,
     },
@@ -263,7 +271,7 @@ pub const specs = [_]common.CommandSpec{
     .{
         .name = "materialize-reranker-head",
         .root_source_file = "src/finetune/tools/materialize_reranker_head.zig",
-        .description = "Materialize a trained termite-owned reranker head into native checkpoint tensors",
+        .description = "Materialize a trained inference-owned reranker head into native checkpoint tensors",
         .assets = .reranker_head,
     },
     .{
@@ -458,7 +466,7 @@ pub const specs = [_]common.CommandSpec{
         .name = "train-fused-chunker",
         .root_source_file = "src/finetune_train_fused_chunker_root.zig",
         .description = "End-to-end training for the fused chunker-embedder model",
-        .imports = &.{ .build_options, .ml, .antfly_platform, .inference_tokenizer, .inference_hf_tokenizer, .inference_linalg, .antfly_video },
+        .imports = &.{ .antfly_decisions, .build_options, .ml, .antfly_platform, .inference_tokenizer, .inference_hf_tokenizer, .inference_linalg, .antfly_video },
         .native_link = .default,
     },
 };

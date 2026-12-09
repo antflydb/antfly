@@ -4466,7 +4466,7 @@ test "public api integration supports hybrid query pruner and reranker" {
 
     const hybrid_query_body = try std.fmt.allocPrint(
         std.testing.allocator,
-        "{{\"full_text_search\":{{\"match\":{{\"field\":\"body\",\"text\":\"body\"}}}},\"semantic_search\":\"alpha concept\",\"embeddings\":{{\"sparse_idx\":{{\"indices\":[7,42],\"values\":[1.5,0.5]}}}},\"indexes\":[\"semantic_idx\",\"sparse_idx\"],\"merge_config\":{{\"strategy\":\"rsf\",\"window_size\":10}},\"pruner\":{{\"require_multi_index\":true}},\"reranker\":{{\"provider\":\"antfly\",\"model\":\"cross-encoder/ms-marco-MiniLM-L-6-v2\",\"url\":{f},\"field\":\"body\",\"candidate_count\":3,\"top_n\":2}},\"limit\":3,\"profile\":true}}",
+        "{{\"full_text_search\":{{\"match\":{{\"field\":\"body\",\"text\":\"body\"}}}},\"semantic_search\":\"alpha concept\",\"embeddings\":{{\"sparse_idx\":{{\"indices\":[7,42],\"values\":[1.5,0.5]}}}},\"indexes\":[\"semantic_idx\",\"sparse_idx\"],\"merge_config\":{{\"strategy\":\"rsf\",\"window_size\":10}},\"pruner\":{{\"require_multi_index\":true}},\"reranker\":{{\"provider\":\"antfly\",\"model\":\"cross-encoder/ms-marco-MiniLM-L-6-v2\",\"url\":{f},\"field\":\"body\",\"candidate_count\":3}},\"limit\":2,\"profile\":true}}",
         .{std.json.fmt(antfly_base_uri, .{})},
     );
     defer std.testing.allocator.free(hybrid_query_body);
@@ -4495,12 +4495,12 @@ test "public api integration supports hybrid query pruner and reranker" {
     };
     for (cases) |case| {
         const reranker = if (case.rerank) try std.fmt.allocPrint(std.testing.allocator,
-            \\,"reranker":{{"provider":"antfly","model":"cross-encoder/ms-marco-MiniLM-L-6-v2","url":{f},"field":"body","candidate_count":3,"top_n":2}}
+            \\,"reranker":{{"provider":"antfly","model":"cross-encoder/ms-marco-MiniLM-L-6-v2","url":{f},"field":"body","candidate_count":3}}
         , .{std.json.fmt(antfly_base_uri, .{})}) else try std.testing.allocator.dupe(u8, "");
         defer std.testing.allocator.free(reranker);
         const query = try std.fmt.allocPrint(std.testing.allocator,
-            \\{{"full_text_search":{{"match":{{"field":"body","text":"body"}}}},"graph_queries":{{"neighbors":{{"index":"knowledge","traverse":{{"start":{s},"edge_types":["link"],"direction":"out","max_depth":1}}}}}},"limit":3{s}}}
-        , .{ if (case.explicit) "{\"keys\":[\"doc:b\"]}" else "{\"result_ref\":\"$query_results\",\"limit\":1}", reranker });
+            \\{{"full_text_search":{{"match":{{"field":"body","text":"body"}}}},"graph_queries":{{"neighbors":{{"index":"knowledge","traverse":{{"start":{s},"edge_types":["link"],"direction":"out","max_depth":1}}}}}},"limit":{d}{s}}}
+        , .{ if (case.explicit) "{\"keys\":[\"doc:b\"]}" else "{\"result_ref\":\"$query_results\",\"limit\":1}", @as(u32, if (case.rerank) 2 else 3), reranker });
         defer std.testing.allocator.free(query);
         var response = try client.fetchQuery(base_uri, "docs", query);
         defer response.deinit(std.testing.allocator);

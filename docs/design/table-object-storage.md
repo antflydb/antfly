@@ -169,7 +169,7 @@ do not qualify full-archive performance or scale-to-zero startup.
 
 ### Cold opening and restart recovery
 
-Publication reader protocol 98 adds optional `opening_bundles` to the committed
+The protocol 103 publication can include `opening_bundles` in the committed
 catalog record. Each bundle contains compressed, individually authenticated
 opening artifacts and page ranges: source and index roots, row-identity paths,
 term statistics/directories, routing, file dictionaries, and a bounded selection
@@ -766,18 +766,17 @@ background recovery must resume missing recipes without rebuilding completed
 ones or allowing an old worker to publish into a newer cut.
 
 
-Reader protocol 102 / topology capability 89 separates durable recent-vector
-jobs by the authenticated archive generation, exact WAL-partition content and
-index recipe. Supplied-vector recipes run before managed model/chunker calls.
+Protocol 103 retains the recipe separation introduced with topology capability
+89. Durable recent-vector jobs are keyed by the authenticated archive generation,
+exact WAL-partition content and index recipe. Supplied-vector recipes run before managed model/chunker calls.
 Successful recipe partitions remain reusable when a different recipe is pending,
 failed or canceled. Query admission resolves its required dense/sparse recipes
 against the pinned publication and requires each at the same WAL horizon;
 selected reads cannot publish table-wide readiness. Each run retains its own
 cloud-generation map and expiry, and vector lanes and deferred chunk hydration
 select by both partition and index name. Retained descriptors authenticate and
-carry those exact runs. Older publications retain their prior interpretation;
-the coordinator republishes vector declarations under the new capability before
-using independent recipe cuts. Compatible text-only publications remain reusable.
+carry those exact runs. Both vector and text-only v0.3.x publications reopen
+under protocol 103.
 
 An unretained vector query can repair missing selected recipe partitions after
 restart using the same durable CAS claims as background reconciliation. Recovery

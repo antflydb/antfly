@@ -71,16 +71,6 @@ export function parseAdvancedIndexConfig(source: string): IndexConfig {
       });
     }
   }
-  if (config.type === "embeddings") {
-    for (const field of ["embedding_name", "source_artifact_name"] as const) {
-      if (
-        config[field] !== undefined &&
-        (typeof config[field] !== "string" || !config[field].trim())
-      ) {
-        throw new Error(`Embedding ${field} must be a non-empty string.`);
-      }
-    }
-  }
   validateCreateIndexRequestRelationships(config);
   return value as IndexConfig;
 }
@@ -92,11 +82,6 @@ export function usesArtifactBackedIndexSource(config: IndexConfig): boolean {
   switch (config.type) {
     case "full_text":
       return typeof raw.artifact_name === "string" && raw.artifact_name.trim().length > 0;
-    case "embeddings":
-      return (
-        (typeof raw.embedding_name === "string" && raw.embedding_name.trim().length > 0) ||
-        (typeof raw.source_artifact_name === "string" && raw.source_artifact_name.trim().length > 0)
-      );
     case "graph":
       return raw.source !== null && typeof raw.source === "object" && !Array.isArray(raw.source);
     default:

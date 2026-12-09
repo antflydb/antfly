@@ -13,10 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createWasmAbi } from './runtime/wasm-abi.js';
+import { createWasmAbi, deserializeWasmError } from './runtime/wasm-abi.js';
 import { resolvePreferredMemoryModel } from './runtime/wasm-capabilities.js';
 import { streamRegisterSafetensors } from './runtime/safetensors-stream.js';
 import { streamRegisterGguf } from './runtime/gguf-stream.js';
+import { WhisperSession } from './runtime/whisper-session.js';
 
 // Antfly Inference Web: browser-based ML inference via WASM SIMD.
 // Optionally accelerates heavy ops (matmul, attention) via WebGPU compute
@@ -144,6 +145,7 @@ export class InferenceWeb {
   constructor() {
     this.wasm = null;
     this.abi = null;
+    this._whisper = null;
     this.memoryModel = null;
     this.gpu = null;
     this._worker = null;       // inference Worker (worker mode)
@@ -194,10 +196,12 @@ export class InferenceWeb {
     const { source } = await instantiateWasmFromCandidates(wasmCandidates, importObject);
 
     this.wasm = source.instance.exports;
-    this.abi = createWasmAbi(this.wasm);
+    this.abi = createWasmAbi(this.wasm, { onFatal: error => this.destroy(error) });
+    this.wasm = this.abi.exports;
     this.memoryModel = this.abi.memoryModel;
     wasmMemory = this.wasm.memory;
     this.wasm.init();
+    this._whisper = new WhisperSession(this.abi);
   }
 
   // --- Worker mode (WASM in Web Worker, sync GPU downloads) ---
@@ -216,8 +220,8 @@ export class InferenceWeb {
     this._worker = new Worker(workerUrl, { type: 'module' });
 
     this._worker.onmessage = (e) => this._onWorkerMessage(e);
-    this._worker.onerror = (event) => this._rejectPending(Object.assign(new Error(event.message || 'Inference worker failed'), { fatal: true }));
-    this._worker.onmessageerror = () => this._rejectPending(Object.assign(new Error('Invalid inference worker message'), { fatal: true }));
+    this._worker.onerror = (event) => this.destroy(Object.assign(new Error(event.message || 'Inference worker failed'), { fatal: true }));
+    this._worker.onmessageerror = () => this.destroy(Object.assign(new Error('Invalid inference worker message'), { fatal: true }));
 
     // Resolve wasm candidates to absolute URLs for the worker's fetch() fallback chain.
     const absWasmUrls = wasmCandidates.map((candidate) =>
@@ -264,7 +268,9 @@ export class InferenceWeb {
       const pending = this._pendingCalls.get(id);
       if (pending) {
         this._pendingCalls.delete(id);
-        pending.reject(Object.assign(new Error(e.data.message), { fatal: e.data.fatal === true, code: e.data.code }));
+        const error = deserializeWasmError(e.data);
+        pending.reject(error);
+        if (error.fatal) this.destroy(error);
       }
       return;
     }
@@ -328,13 +334,13 @@ export class InferenceWeb {
   _inferGptConfigJsonFromGgufBytes(modelBytes) {
     const abi = this._getAbi();
     const modelPtr = abi.alloc(modelBytes.length);
-    if (!modelPtr) throw new Error('WASM allocation failed for GGUF data');
+    if (!modelPtr) throw this._getAbi().error('WASM allocation failed for GGUF data');
     abi.copyBytesIn(modelPtr, modelBytes);
 
     const outLenPtr = abi.alloc(4);
     if (!outLenPtr) {
       abi.free(modelPtr, modelBytes.length);
-      throw new Error('WASM allocation failed for GGUF config metadata');
+      throw this._getAbi().error('WASM allocation failed for GGUF config metadata');
     }
 
     const jsonPtr = this.wasm.gpt_config_json_from_gguf(modelPtr, abi.size(modelBytes.length), outLenPtr);
@@ -343,7 +349,7 @@ export class InferenceWeb {
     abi.free(modelPtr, modelBytes.length);
 
     if (!jsonPtr || jsonLen === 0) {
-      throw new Error('Failed to derive GPT config from GGUF metadata');
+      throw this._getAbi().error('Failed to derive GPT config from GGUF metadata');
     }
 
     const jsonBytes = abi.readCopy(Uint8Array, jsonPtr, jsonLen);
@@ -354,13 +360,13 @@ export class InferenceWeb {
   _inferGgufChatTemplateFromBytes(modelBytes) {
     const abi = this._getAbi();
     const modelPtr = abi.alloc(modelBytes.length);
-    if (!modelPtr) throw new Error('WASM allocation failed for GGUF data');
+    if (!modelPtr) throw this._getAbi().error('WASM allocation failed for GGUF data');
     abi.copyBytesIn(modelPtr, modelBytes);
 
     const outLenPtr = abi.alloc(4);
     if (!outLenPtr) {
       abi.free(modelPtr, modelBytes.length);
-      throw new Error('WASM allocation failed for GGUF chat template metadata');
+      throw this._getAbi().error('WASM allocation failed for GGUF chat template metadata');
     }
 
     const templatePtr = this.wasm.gguf_chat_template(modelPtr, abi.size(modelBytes.length), outLenPtr);
@@ -418,13 +424,13 @@ export class InferenceWeb {
     const configBytes = new TextEncoder().encode(configJson);
 
     const modelPtr = abi.alloc(modelBytes.length);
-    if (!modelPtr) throw new Error('WASM allocation failed for model data');
+    if (!modelPtr) throw this._getAbi().error('WASM allocation failed for model data');
     abi.copyBytesIn(modelPtr, modelBytes);
 
     const configPtr = abi.alloc(configBytes.length);
     if (!configPtr) {
       abi.free(modelPtr, modelBytes.length);
-      throw new Error('WASM allocation failed for config data');
+      throw this._getAbi().error('WASM allocation failed for config data');
     }
     abi.copyBytesIn(configPtr, configBytes);
 
@@ -441,7 +447,7 @@ export class InferenceWeb {
     abi.free(modelPtr, modelBytes.length);
     abi.free(configPtr, configBytes.length);
 
-    if (handle === 0) throw new Error('Failed to load model');
+    if (handle === 0) throw this._getAbi().error('Failed to load model');
     return handle;
   }
 
@@ -480,7 +486,7 @@ export class InferenceWeb {
 
     const idsPtr = abi.alloc(idsByteLen);
     const maskPtr = abi.alloc(maskByteLen);
-    if (!idsPtr || !maskPtr) throw new Error('WASM allocation failed for inputs');
+    if (!idsPtr || !maskPtr) throw this._getAbi().error('WASM allocation failed for inputs');
 
     abi.writeArray(BigInt64Array, idsPtr, ids);
     abi.writeArray(BigInt64Array, maskPtr, mask);
@@ -488,7 +494,7 @@ export class InferenceWeb {
     const maxOutputFloats = batchSize * 4096;
     const outByteLen = maxOutputFloats * 4;
     const outPtr = abi.alloc(outByteLen);
-    if (!outPtr) throw new Error('WASM allocation failed for output');
+    if (!outPtr) throw this._getAbi().error('WASM allocation failed for output');
 
     const resultLen = this.wasm.embed(
       modelHandle,
@@ -509,7 +515,7 @@ export class InferenceWeb {
     abi.free(maskPtr, maskByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('Embedding inference failed');
+    if (!output) throw this._getAbi().error('Embedding inference failed');
     return output;
   }
 
@@ -581,6 +587,7 @@ export class InferenceWeb {
     if (this._worker) {
       return this._workerCall('unload-model', { handle });
     }
+    if (this._whisper?.configs.has(handle)) return this._whisper.unloadModel(handle);
     this.wasm.unload_model(handle);
   }
 
@@ -600,13 +607,13 @@ export class InferenceWeb {
     const projectorBytes = new Uint8Array(await this._readBinarySource(source));
     const abi = this._getAbi();
     const ptr = abi.alloc(projectorBytes.length);
-    if (!ptr) throw new Error('WASM allocation failed for projector data');
+    if (!ptr) throw this._getAbi().error('WASM allocation failed for projector data');
     abi.copyBytesIn(ptr, projectorBytes);
 
     const handle = this.wasm.load_projector_gguf(ptr, abi.size(projectorBytes.length));
     abi.free(ptr, projectorBytes.length);
 
-    if (!handle) throw new Error('Failed to load projector GGUF');
+    if (!handle) throw this._getAbi().error('Failed to load projector GGUF');
     const rawKind = this.wasm.projector_kind(handle);
     return {
       handle,
@@ -626,14 +633,26 @@ export class InferenceWeb {
     this.wasm.unload_projector(handle);
   }
 
-  async _decodeAudioSource(audioSource) {
+  async _decodeAudioSource(audioSource, maxDuration) {
     const bytes = await this._readBinarySource(audioSource);
+    if (maxDuration !== undefined && bytes.byteLength === 0) throw new Error('Audio clip is empty');
     const AudioContextCtor = globalThis.AudioContext || globalThis.webkitAudioContext;
     if (!AudioContextCtor) throw new Error('AudioContext is not available in this environment');
 
     const context = new AudioContextCtor();
     try {
-      const decoded = await context.decodeAudioData(bytes.slice(0));
+      let decoded;
+      try {
+        // decodeAudioData detaches its input. Only ArrayBuffer is caller-owned;
+        // other source types have already been copied by _readBinarySource.
+        decoded = await context.decodeAudioData(audioSource instanceof ArrayBuffer ? bytes.slice(0) : bytes);
+      } catch (cause) {
+        throw new Error('Unable to decode audio; provide a browser-supported audio file', { cause });
+      }
+      if (maxDuration !== undefined) {
+        if (decoded.length === 0) throw new Error('Decoded audio clip is empty');
+        if (decoded.duration > maxDuration) throw new Error(`Audio clip exceeds ${maxDuration} seconds; split it before transcribing`);
+      }
       return {
         samples: _interleaveAudioBuffer(decoded),
         sampleRate: decoded.sampleRate,
@@ -667,14 +686,14 @@ export class InferenceWeb {
     const pcm = decoded.samples;
     const pcmByteLen = pcm.length * 4;
     const pcmPtr = abi.alloc(pcmByteLen);
-    if (!pcmPtr) throw new Error('WASM allocation failed for audio PCM');
+    if (!pcmPtr) throw this._getAbi().error('WASM allocation failed for audio PCM');
     abi.writeArray(Float32Array, pcmPtr, pcm);
 
     const outLen = this.wasm.audio_whisper_mel_size();
     const outByteLen = outLen * 4;
     const outPtr = abi.alloc(outByteLen);
     const metaPtr = abi.alloc(8);
-    if (!outPtr || !metaPtr) throw new Error('WASM allocation failed for Whisper audio output');
+    if (!outPtr || !metaPtr) throw this._getAbi().error('WASM allocation failed for Whisper audio output');
 
     const written = this.wasm.audio_whisper_mel_interleaved(
       pcmPtr,
@@ -697,7 +716,7 @@ export class InferenceWeb {
     abi.free(outPtr, outByteLen);
     abi.free(metaPtr, 8);
 
-    if (!data) throw new Error('Whisper audio preprocessing failed');
+    if (!data) throw this._getAbi().error('Whisper audio preprocessing failed');
     return { data, nMels, nFrames, sampleRate: decoded.sampleRate, channels: decoded.channels };
   }
 
@@ -706,14 +725,14 @@ export class InferenceWeb {
     const pcm = decoded.samples;
     const pcmByteLen = pcm.length * 4;
     const pcmPtr = abi.alloc(pcmByteLen);
-    if (!pcmPtr) throw new Error('WASM allocation failed for audio PCM');
+    if (!pcmPtr) throw this._getAbi().error('WASM allocation failed for audio PCM');
     abi.writeArray(Float32Array, pcmPtr, pcm);
 
     const outLen = this.wasm.audio_clap_feature_size(requestedChannels);
     const outByteLen = outLen * 4;
     const outPtr = abi.alloc(outByteLen);
     const metaPtr = abi.alloc(16);
-    if (!outPtr || !metaPtr) throw new Error('WASM allocation failed for CLAP audio output');
+    if (!outPtr || !metaPtr) throw this._getAbi().error('WASM allocation failed for CLAP audio output');
 
     const written = this.wasm.audio_clap_features_interleaved(
       pcmPtr,
@@ -739,7 +758,7 @@ export class InferenceWeb {
     abi.free(outPtr, outByteLen);
     abi.free(metaPtr, 16);
 
-    if (!data) throw new Error('CLAP audio preprocessing failed');
+    if (!data) throw this._getAbi().error('CLAP audio preprocessing failed');
     return {
       data,
       channelsUsed,
@@ -784,13 +803,13 @@ export class InferenceWeb {
     const configBytes = new TextEncoder().encode(configJson);
 
     const modelPtr = abi.alloc(modelBytes.length);
-    if (!modelPtr) throw new Error('WASM allocation failed for model data');
+    if (!modelPtr) throw this._getAbi().error('WASM allocation failed for model data');
     abi.copyBytesIn(modelPtr, modelBytes);
 
     const configPtr = abi.alloc(configBytes.length);
     if (!configPtr) {
       abi.free(modelPtr, modelBytes.length);
-      throw new Error('WASM allocation failed for config data');
+      throw this._getAbi().error('WASM allocation failed for config data');
     }
     abi.copyBytesIn(configPtr, configBytes);
 
@@ -804,7 +823,7 @@ export class InferenceWeb {
     abi.free(modelPtr, modelBytes.length);
     abi.free(configPtr, configBytes.length);
 
-    if (handle === 0) throw new Error('Failed to load CLIP model');
+    if (handle === 0) throw this._getAbi().error('Failed to load CLIP model');
     return handle;
   }
 
@@ -834,14 +853,14 @@ export class InferenceWeb {
 
     const idsByteLen = ids.length * 8;
     const idsPtr = abi.alloc(idsByteLen);
-    if (!idsPtr) throw new Error('WASM allocation failed for token IDs');
+    if (!idsPtr) throw this._getAbi().error('WASM allocation failed for token IDs');
     abi.writeArray(BigInt64Array, idsPtr, ids);
 
     // Output: batch * projection_dim (max 2048 for safety)
     const maxOutputFloats = batchSize * 2048;
     const outByteLen = maxOutputFloats * 4;
     const outPtr = abi.alloc(outByteLen);
-    if (!outPtr) throw new Error('WASM allocation failed for output');
+    if (!outPtr) throw this._getAbi().error('WASM allocation failed for output');
 
     const resultLen = this.wasm.clip_embed_text(
       modelHandle,
@@ -858,7 +877,7 @@ export class InferenceWeb {
     abi.free(idsPtr, idsByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('CLIP text embedding failed');
+    if (!output) throw this._getAbi().error('CLIP text embedding failed');
     return output;
   }
 
@@ -882,13 +901,13 @@ export class InferenceWeb {
     const abi = this._getAbi();
     const pixelByteLen = pixelValues.length * 4;
     const pixelPtr = abi.alloc(pixelByteLen);
-    if (!pixelPtr) throw new Error('WASM allocation failed for pixel data');
+    if (!pixelPtr) throw this._getAbi().error('WASM allocation failed for pixel data');
     abi.writeArray(Float32Array, pixelPtr, pixelValues);
 
     const maxOutputFloats = batchSize * 2048;
     const outByteLen = maxOutputFloats * 4;
     const outPtr = abi.alloc(outByteLen);
-    if (!outPtr) throw new Error('WASM allocation failed for output');
+    if (!outPtr) throw this._getAbi().error('WASM allocation failed for output');
 
     const resultLen = this.wasm.clip_embed_image(
       modelHandle,
@@ -905,7 +924,7 @@ export class InferenceWeb {
     abi.free(pixelPtr, pixelByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('CLIP image embedding failed');
+    if (!output) throw this._getAbi().error('CLIP image embedding failed');
     return output;
   }
 
@@ -935,21 +954,21 @@ export class InferenceWeb {
     // Direct mode
     const abi = this._getAbi();
     const rgbaPtr = abi.alloc(rgbaData.length);
-    if (!rgbaPtr) throw new Error('WASM allocation failed for image data');
+    if (!rgbaPtr) throw this._getAbi().error('WASM allocation failed for image data');
     abi.copyBytesIn(rgbaPtr, rgbaData);
 
     const meanArr = new Float32Array(mean);
     const stdArr = new Float32Array(std);
     const meanPtr = abi.alloc(12);
     const stdPtr = abi.alloc(12);
-    if (!meanPtr || !stdPtr) throw new Error('WASM allocation failed for normalization params');
+    if (!meanPtr || !stdPtr) throw this._getAbi().error('WASM allocation failed for normalization params');
     abi.writeArray(Float32Array, meanPtr, meanArr);
     abi.writeArray(Float32Array, stdPtr, stdArr);
 
     const outLen = 3 * targetSize * targetSize;
     const outByteLen = outLen * 4;
     const outPtr = abi.alloc(outByteLen);
-    if (!outPtr) throw new Error('WASM allocation failed for output');
+    if (!outPtr) throw this._getAbi().error('WASM allocation failed for output');
 
     const resultLen = this.wasm.preprocess_image(
       rgbaPtr, abi.size(rgbaData.length),
@@ -968,122 +987,64 @@ export class InferenceWeb {
     abi.free(stdPtr, 12);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('Image preprocessing failed');
+    if (!output) throw this._getAbi().error('Image preprocessing failed');
     return output;
   }
 
   // --- Whisper API ---
 
-  /**
-   * Load a Whisper model from SafeTensors.
-   * @param {string|URL|ArrayBuffer|Uint8Array} modelSource
-   * @param {object|string} config - Whisper config object or JSON string
-   * @returns {Promise<number>} model handle
-   */
-  async loadWhisperModel(modelSource, config) {
-    let modelBytes;
-    if (modelSource instanceof ArrayBuffer) {
-      modelBytes = new Uint8Array(modelSource);
-    } else if (modelSource instanceof Uint8Array) {
-      modelBytes = modelSource;
-    } else {
-      const resp = await fetch(modelSource);
-      modelBytes = new Uint8Array(await resp.arrayBuffer());
-    }
-    const configJson = typeof config === 'string' ? config : JSON.stringify(config);
-    if (this._worker) {
-      const resp = await this._workerCall('load-model-whisper', { modelBytes, configJson });
-      return resp.handle;
-    }
-    const abi = this._getAbi();
-    const configBytes = new TextEncoder().encode(configJson);
-    const modelPtr = abi.alloc(modelBytes.length);
-    if (!modelPtr) throw new Error('WASM allocation failed for model data');
-    abi.copyBytesIn(modelPtr, modelBytes);
-    const configPtr = abi.alloc(configBytes.length);
-    if (!configPtr) { abi.free(modelPtr, modelBytes.length); throw new Error('WASM allocation failed'); }
-    abi.copyBytesIn(configPtr, configBytes);
-    const handle = this.wasm.load_model_whisper(modelPtr, abi.size(modelBytes.length), configPtr, abi.size(configBytes.length));
-    abi.free(modelPtr, modelBytes.length);
-    abi.free(configPtr, configBytes.length);
-    if (handle === 0) throw new Error('Failed to load Whisper model');
-    return handle;
+  _directWhisper() {
+    this._getAbi();
+    if (this.gpu) throw new Error('WebGPU transcription requires worker mode for synchronous readback; use a worker or initialize without a GPU');
+    return this._whisper;
   }
 
-  /**
-   * Run Whisper encoder on mel features. Returns encoder hidden states.
-   * @param {number} modelHandle
-   * @param {Float32Array} melFeatures - [batch, n_mels, time_steps]
-   * @param {number} batchSize
-   * @param {number} timeSteps
-   * @returns {Float32Array|Promise<Float32Array>}
-   */
+  loadWhisperBundle(files, precision, onProgress) {
+    if (this._worker) return this._workerCall('whisper-load', { files, precision }, [], { onProgress }).then(r => r.model);
+    return this._directWhisper().load(files, precision, onProgress);
+  }
+
+  unloadWhisperBundle() {
+    this._whisperGeneration = (this._whisperGeneration ?? 0) + 1;
+    if (this._worker) return this._workerCall('whisper-unload');
+    this._whisper?.unload();
+  }
+
+  async transcribe({ audio, max_tokens }) {
+    if (!(audio instanceof Blob || audio instanceof ArrayBuffer || audio instanceof Uint8Array)) {
+      throw new TypeError('audio must be a Blob, ArrayBuffer or Uint8Array');
+    }
+    const worker = this._worker, session = this._whisper, generation = this._whisperGeneration;
+    const pcm = await this._decodeAudioSource(audio, 30);
+    if (worker !== this._worker || session !== this._whisper || generation !== this._whisperGeneration) {
+      throw new DOMException('Transcription was cancelled', 'AbortError');
+    }
+    if (worker) return this._workerCall('whisper-run', { pcm, max_tokens }, [pcm.samples.buffer]).then(r => r.result);
+    this._getAbi();
+    return session.transcribe(pcm, max_tokens);
+  }
+
+  async loadWhisperModel(source, config) {
+    const modelBytes = source instanceof Blob || source instanceof Uint8Array || source instanceof ArrayBuffer
+      ? source : await this._readBinarySource(source);
+    if (this._worker) return this._workerCall('load-model-whisper', { modelBytes, config }).then(r => r.handle);
+    return this._directWhisper().loadModel(modelBytes, config);
+  }
+
+  // Returns [batch, ceil(timeSteps / 2), d_model] encoder hidden states.
   whisperEncode(modelHandle, melFeatures, batchSize, timeSteps) {
-    if (this._worker) {
-      return this._workerCall('whisper-encode', { modelHandle, melFeatures, batchSize, timeSteps }).then(r => r.output);
-    }
-    const abi = this._getAbi();
-    const melByteLen = melFeatures.length * 4;
-    const melPtr = abi.alloc(melByteLen);
-    if (!melPtr) throw new Error('WASM allocation failed');
-    abi.writeArray(Float32Array, melPtr, melFeatures);
-    // Encoder output: batch * enc_seq * d_model. Conservative max.
-    const maxOut = batchSize * 1500 * 1024;
-    const outByteLen = maxOut * 4;
-    const outPtr = abi.alloc(outByteLen);
-    if (!outPtr) throw new Error('WASM allocation failed');
-    const resultLen = this.wasm.whisper_encode(modelHandle, melPtr, abi.size(melFeatures.length), batchSize, timeSteps, outPtr);
-    let output;
-    if (resultLen > 0) { output = abi.readCopy(Float32Array, outPtr, resultLen); }
-    abi.free(melPtr, melByteLen);
-    abi.free(outPtr, outByteLen);
-    if (!output) throw new Error('Whisper encode failed');
-    return output;
+    if (this._worker) return this._workerCall('whisper-encode', { modelHandle, melFeatures, batchSize, timeSteps }).then(r => r.output);
+    this._getAbi();
+    return this._whisper.encode(modelHandle, melFeatures, batchSize, timeSteps);
   }
 
-  /**
-   * Run Whisper decoder. Returns logits [batch, vocab_size].
-   * @param {number} modelHandle
-   * @param {BigInt64Array|number[]} decoderIds - [batch * dec_seq]
-   * @param {Float32Array} encoderHidden - from whisperEncode
-   * @param {BigInt64Array|number[]} encoderMask - [batch * enc_seq]
-   * @param {number} batchSize
-   * @param {number} decSeq
-   * @param {number} encSeq
-   * @returns {Float32Array|Promise<Float32Array>}
-   */
+  // Returns [batch, decSeq, vocab_size] logits.
   whisperDecode(modelHandle, decoderIds, encoderHidden, encoderMask, batchSize, decSeq, encSeq) {
-    if (this._worker) {
-      return this._workerCall('whisper-decode', {
-        modelHandle, decoderIds: Array.from(decoderIds instanceof BigInt64Array ? decoderIds.map(Number) : decoderIds),
-        encoderHidden, encoderMask: Array.from(encoderMask instanceof BigInt64Array ? encoderMask.map(Number) : encoderMask),
-        batchSize, decSeq, encSeq,
-      }).then(r => r.output);
-    }
-    const abi = this._getAbi();
-    const ids = decoderIds instanceof BigInt64Array ? decoderIds : new BigInt64Array(decoderIds.map(BigInt));
-    const mask = encoderMask instanceof BigInt64Array ? encoderMask : new BigInt64Array(encoderMask.map(BigInt));
-    const idsByteLen = ids.length * 8;
-    const idsPtr = abi.alloc(idsByteLen);
-    abi.writeArray(BigInt64Array, idsPtr, ids);
-    const encByteLen = encoderHidden.length * 4;
-    const encPtr = abi.alloc(encByteLen);
-    abi.writeArray(Float32Array, encPtr, encoderHidden);
-    const maskByteLen = mask.length * 8;
-    const maskPtr = abi.alloc(maskByteLen);
-    abi.writeArray(BigInt64Array, maskPtr, mask);
-    const maxOut = batchSize * 52000; // vocab_size
-    const outByteLen = maxOut * 4;
-    const outPtr = abi.alloc(outByteLen);
-    const resultLen = this.wasm.whisper_decode(modelHandle, idsPtr, abi.size(ids.length), encPtr, abi.size(encoderHidden.length), maskPtr, abi.size(mask.length), batchSize, decSeq, encSeq, outPtr);
-    let output;
-    if (resultLen > 0) { output = abi.readCopy(Float32Array, outPtr, resultLen); }
-    abi.free(idsPtr, idsByteLen);
-    abi.free(encPtr, encByteLen);
-    abi.free(maskPtr, maskByteLen);
-    abi.free(outPtr, outByteLen);
-    if (!output) throw new Error('Whisper decode failed');
-    return output;
+    if (this._worker) return this._workerCall('whisper-decode', {
+      modelHandle, decoderIds, encoderHidden, encoderMask, batchSize, decSeq, encSeq,
+    }).then(r => r.output);
+    this._getAbi();
+    return this._whisper.decode(modelHandle, decoderIds, encoderHidden, encoderMask, batchSize, decSeq, encSeq);
   }
 
   // --- CLAP API ---
@@ -1112,15 +1073,15 @@ export class InferenceWeb {
     const abi = this._getAbi();
     const configBytes = new TextEncoder().encode(configJson);
     const modelPtr = abi.alloc(modelBytes.length);
-    if (!modelPtr) throw new Error('WASM allocation failed');
+    if (!modelPtr) throw this._getAbi().error('WASM allocation failed');
     abi.copyBytesIn(modelPtr, modelBytes);
     const configPtr = abi.alloc(configBytes.length);
-    if (!configPtr) { abi.free(modelPtr, modelBytes.length); throw new Error('WASM allocation failed'); }
+    if (!configPtr) { abi.free(modelPtr, modelBytes.length); throw this._getAbi().error('WASM allocation failed'); }
     abi.copyBytesIn(configPtr, configBytes);
     const handle = this.wasm.load_model_clap(modelPtr, abi.size(modelBytes.length), configPtr, abi.size(configBytes.length));
     abi.free(modelPtr, modelBytes.length);
     abi.free(configPtr, configBytes.length);
-    if (handle === 0) throw new Error('Failed to load CLAP model');
+    if (handle === 0) throw this._getAbi().error('Failed to load CLAP model');
     return handle;
   }
 
@@ -1154,7 +1115,7 @@ export class InferenceWeb {
     abi.free(idsPtr, idsByteLen);
     abi.free(maskPtr, maskByteLen);
     abi.free(outPtr, outByteLen);
-    if (!output) throw new Error('CLAP text embedding failed');
+    if (!output) throw this._getAbi().error('CLAP text embedding failed');
     return output;
   }
 
@@ -1184,7 +1145,7 @@ export class InferenceWeb {
     abi.free(featPtr, featByteLen);
     abi.free(longerPtr, isLonger.length);
     abi.free(outPtr, outByteLen);
-    if (!output) throw new Error('CLAP audio embedding failed');
+    if (!output) throw this._getAbi().error('CLAP audio embedding failed');
     return output;
   }
 
@@ -1214,15 +1175,15 @@ export class InferenceWeb {
     const abi = this._getAbi();
     const configBytes = new TextEncoder().encode(configJson);
     const modelPtr = abi.alloc(modelBytes.length);
-    if (!modelPtr) throw new Error('WASM allocation failed');
+    if (!modelPtr) throw this._getAbi().error('WASM allocation failed');
     abi.copyBytesIn(modelPtr, modelBytes);
     const configPtr = abi.alloc(configBytes.length);
-    if (!configPtr) { abi.free(modelPtr, modelBytes.length); throw new Error('WASM allocation failed'); }
+    if (!configPtr) { abi.free(modelPtr, modelBytes.length); throw this._getAbi().error('WASM allocation failed'); }
     abi.copyBytesIn(configPtr, configBytes);
     const handle = this.wasm.load_model_florence(modelPtr, abi.size(modelBytes.length), configPtr, abi.size(configBytes.length));
     abi.free(modelPtr, modelBytes.length);
     abi.free(configPtr, configBytes.length);
-    if (handle === 0) throw new Error('Failed to load Florence model');
+    if (handle === 0) throw this._getAbi().error('Failed to load Florence model');
     return handle;
   }
 
@@ -1261,7 +1222,7 @@ export class InferenceWeb {
     abi.free(idsPtr, idsByteLen);
     abi.free(outPtr, outByteLen);
     abi.free(encSeqPtr, 4);
-    if (!hidden) throw new Error('Florence encode failed');
+    if (!hidden) throw this._getAbi().error('Florence encode failed');
     return { hidden, encSeq };
   }
 
@@ -1292,7 +1253,7 @@ export class InferenceWeb {
     }
     abi.free(idsPtr, idsByteLen);
     abi.free(outPtr, outByteLen);
-    if (!output) throw new Error('Florence text encode failed');
+    if (!output) throw this._getAbi().error('Florence text encode failed');
     return output;
   }
 
@@ -1329,7 +1290,7 @@ export class InferenceWeb {
     abi.free(encPtr, encByteLen);
     abi.free(maskPtr, maskByteLen);
     abi.free(outPtr, outByteLen);
-    if (!output) throw new Error('Florence decode failed');
+    if (!output) throw this._getAbi().error('Florence decode failed');
     return output;
   }
 
@@ -1382,7 +1343,7 @@ export class InferenceWeb {
 
     const abi = this._getAbi();
     const ptr = abi.alloc(tokenizerBytes.length);
-    if (!ptr) throw new Error('WASM allocation failed for tokenizer');
+    if (!ptr) throw this._getAbi().error('WASM allocation failed for tokenizer');
     abi.copyBytesIn(ptr, tokenizerBytes);
 
     const handle = format === 'gguf'
@@ -1390,7 +1351,7 @@ export class InferenceWeb {
       : this.wasm.load_tokenizer(ptr, abi.size(tokenizerBytes.length));
     abi.free(ptr, tokenizerBytes.length);
 
-    if (handle === 0) throw new Error('Failed to load tokenizer');
+    if (handle === 0) throw this._getAbi().error('Failed to load tokenizer');
     return handle;
   }
 
@@ -1412,13 +1373,13 @@ export class InferenceWeb {
     const abi = this._getAbi();
     const idsByteLen = ids.length * 4;
     const idsPtr = abi.alloc(idsByteLen);
-    if (!idsPtr) throw new Error('WASM allocation failed for token IDs');
+    if (!idsPtr) throw this._getAbi().error('WASM allocation failed for token IDs');
     abi.writeArray(Int32Array, idsPtr, ids);
 
     const outLenPtr = abi.alloc(4);
     if (!outLenPtr) {
       abi.free(idsPtr, idsByteLen);
-      throw new Error('WASM allocation failed for decode metadata');
+      throw this._getAbi().error('WASM allocation failed for decode metadata');
     }
 
     const textPtr = this.wasm.decode_tokens(
@@ -1431,7 +1392,7 @@ export class InferenceWeb {
     abi.free(outLenPtr, 4);
     abi.free(idsPtr, idsByteLen);
 
-    if (!textPtr) throw new Error('Token decode failed');
+    if (!textPtr) throw this._getAbi().error('Token decode failed');
     const textBytes = abi.readCopy(Uint8Array, textPtr, textLen);
     abi.free(textPtr, textLen);
     return TEXT_DECODER.decode(textBytes);
@@ -1474,7 +1435,7 @@ export class InferenceWeb {
     const systemPtr = abi.alloc(systemAllocLen);
     const userPtr = abi.alloc(userAllocLen);
     if (!templatePtr || !systemPtr || !userPtr) {
-      throw new Error('WASM allocation failed for chat template render input');
+      throw this._getAbi().error('WASM allocation failed for chat template render input');
     }
     if (templateBytes.length > 0) abi.copyBytesIn(templatePtr, templateBytes);
     if (systemBytes.length > 0) abi.copyBytesIn(systemPtr, systemBytes);
@@ -1485,7 +1446,7 @@ export class InferenceWeb {
       abi.free(templatePtr, templateAllocLen);
       abi.free(systemPtr, systemAllocLen);
       abi.free(userPtr, userAllocLen);
-      throw new Error('WASM allocation failed for chat template render metadata');
+      throw this._getAbi().error('WASM allocation failed for chat template render metadata');
     }
 
     const textPtr = this.wasm.render_chat_prompt(
@@ -1507,7 +1468,7 @@ export class InferenceWeb {
     abi.free(userPtr, userAllocLen);
 
     if (!textPtr || textLen === 0) {
-      throw new Error('Chat prompt render failed');
+      throw this._getAbi().error('Chat prompt render failed');
     }
 
     const textBytes = abi.readCopy(Uint8Array, textPtr, textLen);
@@ -1531,13 +1492,13 @@ export class InferenceWeb {
     const abi = this._getAbi();
     const textBytes = TEXT_ENCODER.encode(text);
     const textPtr = abi.alloc(textBytes.length);
-    if (!textPtr) throw new Error('WASM allocation failed for text');
+    if (!textPtr) throw this._getAbi().error('WASM allocation failed for text');
     abi.copyBytesIn(textPtr, textBytes);
 
     const idsByteLen = maxLen * 4;
     const idsPtr = abi.alloc(idsByteLen);
     const maskPtr = abi.alloc(idsByteLen);
-    if (!idsPtr || !maskPtr) throw new Error('WASM allocation failed for output');
+    if (!idsPtr || !maskPtr) throw this._getAbi().error('WASM allocation failed for output');
 
     const result = this.wasm.tokenize(
       tokenizerHandle,
@@ -1558,7 +1519,7 @@ export class InferenceWeb {
     abi.free(idsPtr, idsByteLen);
     abi.free(maskPtr, idsByteLen);
 
-    if (!ids) throw new Error('Tokenization failed');
+    if (!ids) throw this._getAbi().error('Tokenization failed');
     return { ids, mask };
   }
 
@@ -1582,14 +1543,14 @@ export class InferenceWeb {
 
     const aPtr = abi.alloc(aBytes.length);
     const bPtr = abi.alloc(bBytes.length);
-    if (!aPtr || !bPtr) throw new Error('WASM allocation failed for text');
+    if (!aPtr || !bPtr) throw this._getAbi().error('WASM allocation failed for text');
     abi.copyBytesIn(aPtr, aBytes);
     abi.copyBytesIn(bPtr, bBytes);
 
     const idsByteLen = maxLen * 4;
     const idsPtr = abi.alloc(idsByteLen);
     const maskPtr = abi.alloc(idsByteLen);
-    if (!idsPtr || !maskPtr) throw new Error('WASM allocation failed for output');
+    if (!idsPtr || !maskPtr) throw this._getAbi().error('WASM allocation failed for output');
 
     const result = this.wasm.tokenize_pair(
       tokenizerHandle,
@@ -1609,7 +1570,7 @@ export class InferenceWeb {
     abi.free(idsPtr, idsByteLen);
     abi.free(maskPtr, idsByteLen);
 
-    if (!ids) throw new Error('Pair tokenization failed');
+    if (!ids) throw this._getAbi().error('Pair tokenization failed');
     return { ids, mask };
   }
 
@@ -1654,14 +1615,14 @@ export class InferenceWeb {
     const maskByteLen = allMask.length * 8;
     const idsPtr = abi.alloc(idsByteLen);
     const maskPtr = abi.alloc(maskByteLen);
-    if (!idsPtr || !maskPtr) throw new Error('WASM allocation failed for rerank inputs');
+    if (!idsPtr || !maskPtr) throw this._getAbi().error('WASM allocation failed for rerank inputs');
 
     abi.writeArray(BigInt64Array, idsPtr, allIds);
     abi.writeArray(BigInt64Array, maskPtr, allMask);
 
     const outByteLen = batch * 4;
     const outPtr = abi.alloc(outByteLen);
-    if (!outPtr) throw new Error('WASM allocation failed for rerank output');
+    if (!outPtr) throw this._getAbi().error('WASM allocation failed for rerank output');
 
     const resultLen = this.wasm.rerank(
       modelHandle,
@@ -1680,7 +1641,7 @@ export class InferenceWeb {
     abi.free(maskPtr, maskByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!scores) throw new Error('Reranking failed');
+    if (!scores) throw this._getAbi().error('Reranking failed');
     return scores;
   }
 
@@ -1717,13 +1678,13 @@ export class InferenceWeb {
     const configBytes = new TextEncoder().encode(configJson);
 
     const modelPtr = abi.alloc(modelBytes.length);
-    if (!modelPtr) throw new Error('WASM allocation failed for model data');
+    if (!modelPtr) throw this._getAbi().error('WASM allocation failed for model data');
     abi.copyBytesIn(modelPtr, modelBytes);
 
     const configPtr = abi.alloc(configBytes.length);
     if (!configPtr) {
       abi.free(modelPtr, modelBytes.length);
-      throw new Error('WASM allocation failed for config data');
+      throw this._getAbi().error('WASM allocation failed for config data');
     }
     abi.copyBytesIn(configPtr, configBytes);
 
@@ -1737,7 +1698,7 @@ export class InferenceWeb {
     abi.free(modelPtr, modelBytes.length);
     abi.free(configPtr, configBytes.length);
 
-    if (handle === 0) throw new Error('Failed to load GLiNER model');
+    if (handle === 0) throw this._getAbi().error('Failed to load GLiNER model');
     return handle;
   }
 
@@ -1757,12 +1718,12 @@ export class InferenceWeb {
     const abi = this._getAbi();
     const textBytes = new TextEncoder().encode(text);
     const textPtr = abi.alloc(textBytes.length);
-    if (!textPtr) throw new Error('WASM allocation failed for text');
+    if (!textPtr) throw this._getAbi().error('WASM allocation failed for text');
     abi.copyBytesIn(textPtr, textBytes);
 
     const outByteLen = maxIds * 4;
     const outPtr = abi.alloc(outByteLen);
-    if (!outPtr) throw new Error('WASM allocation failed for output');
+    if (!outPtr) throw this._getAbi().error('WASM allocation failed for output');
 
     const numIds = this.wasm.tokenize_raw(
       tokenizerHandle,
@@ -1772,15 +1733,12 @@ export class InferenceWeb {
       maxIds,
     );
 
-    let ids;
-    if (numIds > 0) {
-      ids = abi.readCopy(Int32Array, outPtr, numIds);
-    }
+    const ids = abi.readCopy(Int32Array, outPtr, numIds);
 
     abi.free(textPtr, textBytes.length);
     abi.free(outPtr, outByteLen);
 
-    if (!ids) throw new Error('Raw tokenization failed');
+    abi.check();
     return ids;
   }
 
@@ -1954,7 +1912,7 @@ export class InferenceWeb {
       const maskPtr = abi.alloc(maskByteLen);
       const wmaskPtr = abi.alloc(wmaskByteLen);
       const spanPtr = abi.alloc(spanByteLen);
-      if (!idsPtr || !maskPtr || !wmaskPtr || !spanPtr) throw new Error('WASM allocation failed');
+      if (!idsPtr || !maskPtr || !wmaskPtr || !spanPtr) throw this._getAbi().error('WASM allocation failed');
 
       abi.writeArray(BigInt64Array, idsPtr, idsI64);
       abi.writeArray(BigInt64Array, maskPtr, maskI64);
@@ -1967,7 +1925,7 @@ export class InferenceWeb {
       const logitsPtr = abi.alloc(logitsByteLen);
       const metaByteLen = 3 * 4; // 3 x u32
       const metaPtr = abi.alloc(metaByteLen);
-      if (!logitsPtr || !metaPtr) throw new Error('WASM allocation failed for output');
+      if (!logitsPtr || !metaPtr) throw this._getAbi().error('WASM allocation failed for output');
 
       const numLogits = this.wasm.gliner(
         modelHandle,
@@ -1992,7 +1950,7 @@ export class InferenceWeb {
       abi.free(metaPtr, metaByteLen);
     }
 
-    if (!logits || !meta) throw new Error('GLiNER inference failed');
+    if (!logits || !meta) throw this._getAbi().error('GLiNER inference failed');
 
     // --- 7. Post-process: sigmoid + threshold + entity extraction ---
     report('Decoding GLiNER spans…');
@@ -2053,7 +2011,9 @@ export class InferenceWeb {
    * Terminate the inference worker (worker mode only).
    */
   destroy(reason) {
+    this.wasm = null;
     this.abi = null;
+    this._whisper = null;
     this._rejectPending(reason ?? new DOMException('Inference worker terminated; reload the model to continue', 'AbortError'));
     if (this._worker) {
       this._worker.terminate();
@@ -2166,13 +2126,13 @@ export class InferenceWeb {
     const configBytes = new TextEncoder().encode(configJson);
 
     const modelPtr = abi.alloc(modelBytes.length);
-    if (!modelPtr) throw new Error('WASM allocation failed for model data');
+    if (!modelPtr) throw this._getAbi().error('WASM allocation failed for model data');
     abi.copyBytesIn(modelPtr, modelBytes);
 
     const configPtr = abi.alloc(configBytes.length);
     if (!configPtr) {
       abi.free(modelPtr, modelBytes.length);
-      throw new Error('WASM allocation failed for config data');
+      throw this._getAbi().error('WASM allocation failed for config data');
     }
     abi.copyBytesIn(configPtr, configBytes);
 
@@ -2189,7 +2149,7 @@ export class InferenceWeb {
     abi.free(modelPtr, modelBytes.length);
     abi.free(configPtr, configBytes.length);
 
-    if (handle === 0) throw new Error('Failed to load GPT model');
+    if (handle === 0) throw this._getAbi().error('Failed to load GPT model');
     return handle;
   }
 
@@ -2236,11 +2196,11 @@ export class InferenceWeb {
     // Create empty model
     const configBytes = new TextEncoder().encode(configJson);
     const configPtr = abi.alloc(configBytes.length);
-    if (!configPtr) throw new Error('WASM allocation failed for config');
+    if (!configPtr) throw this._getAbi().error('WASM allocation failed for config');
     abi.copyBytesIn(configPtr, configBytes);
     const handle = this.wasm.create_model_gpt(configPtr, abi.size(configBytes.length));
     abi.free(configPtr, configBytes.length);
-    if (!handle) throw new Error('Failed to create empty GPT model');
+    if (!handle) throw this._getAbi().error('Failed to create empty GPT model');
 
     try {
       const response = toStreamResponse(urlOrResponse) ?? await fetch(urlOrResponse, { signal });
@@ -2255,8 +2215,9 @@ export class InferenceWeb {
       });
       return handle;
     } catch (err) {
-      this.wasm.unload_model(handle);
-      throw err;
+      const failure = abi.error(err);
+      if (!failure.fatal) this.wasm.unload_model(handle);
+      throw failure;
     }
   }
 
@@ -2339,11 +2300,11 @@ export class InferenceWeb {
     const abi = this._getAbi();
     const configBytes = new TextEncoder().encode(configJson);
     const configPtr = abi.alloc(configBytes.length);
-    if (!configPtr) throw new Error('WASM allocation failed for config');
+    if (!configPtr) throw this._getAbi().error('WASM allocation failed for config');
     abi.copyBytesIn(configPtr, configBytes);
     const handle = this.wasm.create_model_gpt(configPtr, abi.size(configBytes.length));
     abi.free(configPtr, configBytes.length);
-    if (!handle) throw new Error('Failed to create empty GPT model');
+    if (!handle) throw this._getAbi().error('Failed to create empty GPT model');
 
     try {
       const response = toStreamResponse(urlOrResponse) ?? await fetch(urlOrResponse, { signal });
@@ -2367,8 +2328,9 @@ export class InferenceWeb {
       await finalizeMetadataTasks();
       return handle;
     } catch (err) {
-      this.wasm.unload_model(handle);
-      throw err;
+      const failure = abi.error(err);
+      if (!failure.fatal) this.wasm.unload_model(handle);
+      throw failure;
     }
   }
 
@@ -2398,7 +2360,7 @@ export class InferenceWeb {
 
     const idsByteLen = ids.length * 8;
     const idsPtr = abi.alloc(idsByteLen);
-    if (!idsPtr) throw new Error('WASM allocation failed for token IDs');
+    if (!idsPtr) throw this._getAbi().error('WASM allocation failed for token IDs');
     abi.writeArray(BigInt64Array, idsPtr, ids);
 
     // Output: batch * seq_len * vocab_size (conservative: assume vocab_size <= 128256)
@@ -2407,7 +2369,7 @@ export class InferenceWeb {
     const outPtr = abi.alloc(outByteLen);
     if (!outPtr) {
       abi.free(idsPtr, idsByteLen);
-      throw new Error('WASM allocation failed for output');
+      throw this._getAbi().error('WASM allocation failed for output');
     }
 
     const resultLen = this.wasm.gpt_forward(
@@ -2425,7 +2387,7 @@ export class InferenceWeb {
     abi.free(idsPtr, idsByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('GPT forward pass failed');
+    if (!output) throw this._getAbi().error('GPT forward pass failed');
     return output;
   }
 
@@ -2511,7 +2473,7 @@ export class InferenceWeb {
       }
       handle = this.wasm.gpt_create_kv_cache(modelHandle, maxLen);
     }
-    if (!handle) throw new Error('Failed to create KV cache');
+    if (!handle) throw this._getAbi().error('Failed to create KV cache');
     return handle;
   }
 
@@ -2548,7 +2510,7 @@ export class InferenceWeb {
 
     const idsByteLen = ids.length * 8;
     const idsPtr = abi.alloc(idsByteLen);
-    if (!idsPtr) throw new Error('WASM allocation failed for token IDs');
+    if (!idsPtr) throw this._getAbi().error('WASM allocation failed for token IDs');
     abi.writeArray(BigInt64Array, idsPtr, ids);
 
     const maxOutputFloats = batchSize * seqLen * 128256;
@@ -2556,7 +2518,7 @@ export class InferenceWeb {
     const outPtr = abi.alloc(outByteLen);
     if (!outPtr) {
       abi.free(idsPtr, idsByteLen);
-      throw new Error('WASM allocation failed for output');
+      throw this._getAbi().error('WASM allocation failed for output');
     }
 
     const resultLen = this.wasm.gpt_forward_cached(
@@ -2574,7 +2536,7 @@ export class InferenceWeb {
     abi.free(idsPtr, idsByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('GPT cached forward pass failed');
+    if (!output) throw this._getAbi().error('GPT cached forward pass failed');
     return output;
   }
 
@@ -2772,13 +2734,13 @@ export class InferenceWeb {
     const configBytes = new TextEncoder().encode(configJson);
 
     const modelPtr = abi.alloc(modelBytes.length);
-    if (!modelPtr) throw new Error('WASM allocation failed for model data');
+    if (!modelPtr) throw this._getAbi().error('WASM allocation failed for model data');
     abi.copyBytesIn(modelPtr, modelBytes);
 
     const configPtr = abi.alloc(configBytes.length);
     if (!configPtr) {
       abi.free(modelPtr, modelBytes.length);
-      throw new Error('WASM allocation failed for config data');
+      throw this._getAbi().error('WASM allocation failed for config data');
     }
     abi.copyBytesIn(configPtr, configBytes);
 
@@ -2792,7 +2754,7 @@ export class InferenceWeb {
     abi.free(modelPtr, modelBytes.length);
     abi.free(configPtr, configBytes.length);
 
-    if (handle === 0) throw new Error('Failed to load T5 model');
+    if (handle === 0) throw this._getAbi().error('Failed to load T5 model');
     return handle;
   }
 
@@ -2818,13 +2780,13 @@ export class InferenceWeb {
     const maskByteLen = mask.length * 8;
 
     const idsPtr = abi.alloc(idsByteLen);
-    if (!idsPtr) throw new Error('WASM allocation failed for token IDs');
+    if (!idsPtr) throw this._getAbi().error('WASM allocation failed for token IDs');
     abi.writeArray(BigInt64Array, idsPtr, ids);
 
     const maskPtr = abi.alloc(maskByteLen);
     if (!maskPtr) {
       abi.free(idsPtr, idsByteLen);
-      throw new Error('WASM allocation failed for attention mask');
+      throw this._getAbi().error('WASM allocation failed for attention mask');
     }
     abi.writeArray(BigInt64Array, maskPtr, mask);
 
@@ -2835,7 +2797,7 @@ export class InferenceWeb {
     if (!outPtr) {
       abi.free(idsPtr, idsByteLen);
       abi.free(maskPtr, maskByteLen);
-      throw new Error('WASM allocation failed for output');
+      throw this._getAbi().error('WASM allocation failed for output');
     }
 
     const resultLen = this.wasm.t5_encode(
@@ -2855,7 +2817,7 @@ export class InferenceWeb {
     abi.free(maskPtr, maskByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('T5 encoder forward pass failed');
+    if (!output) throw this._getAbi().error('T5 encoder forward pass failed');
     return output;
   }
 
@@ -2884,13 +2846,13 @@ export class InferenceWeb {
     const decIdsByteLen = decIds.length * 8;
 
     const encOutPtr = abi.alloc(encOutByteLen);
-    if (!encOutPtr) throw new Error('WASM allocation failed for encoder output');
+    if (!encOutPtr) throw this._getAbi().error('WASM allocation failed for encoder output');
     abi.writeArray(Float32Array, encOutPtr, encoderOutput);
 
     const encMaskPtr = abi.alloc(encMaskByteLen);
     if (!encMaskPtr) {
       abi.free(encOutPtr, encOutByteLen);
-      throw new Error('WASM allocation failed for encoder mask');
+      throw this._getAbi().error('WASM allocation failed for encoder mask');
     }
     abi.writeArray(BigInt64Array, encMaskPtr, encMask);
 
@@ -2898,7 +2860,7 @@ export class InferenceWeb {
     if (!decIdsPtr) {
       abi.free(encOutPtr, encOutByteLen);
       abi.free(encMaskPtr, encMaskByteLen);
-      throw new Error('WASM allocation failed for decoder IDs');
+      throw this._getAbi().error('WASM allocation failed for decoder IDs');
     }
     abi.writeArray(BigInt64Array, decIdsPtr, decIds);
 
@@ -2911,7 +2873,7 @@ export class InferenceWeb {
       abi.free(encOutPtr, encOutByteLen);
       abi.free(encMaskPtr, encMaskByteLen);
       abi.free(decIdsPtr, decIdsByteLen);
-      throw new Error('WASM allocation failed for output');
+      throw this._getAbi().error('WASM allocation failed for output');
     }
 
     const resultLen = this.wasm.t5_decode(
@@ -2933,7 +2895,7 @@ export class InferenceWeb {
     abi.free(decIdsPtr, decIdsByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('T5 decoder forward pass failed');
+    if (!output) throw this._getAbi().error('T5 decoder forward pass failed');
     return output;
   }
 
@@ -3031,7 +2993,7 @@ export class InferenceWeb {
     const abi = this._getAbi();
     const inByteLen = pixelValues.length * 4;
     const inPtr = abi.alloc(inByteLen);
-    if (!inPtr) throw new Error('WASM allocation failed for pixel values');
+    if (!inPtr) throw this._getAbi().error('WASM allocation failed for pixel values');
     abi.writeArray(Float32Array, inPtr, pixelValues);
 
     // Max output: batch * 256 tokens * 3072 hidden = ~3MB per image
@@ -3040,7 +3002,7 @@ export class InferenceWeb {
     const outPtr = abi.alloc(outByteLen);
     if (!outPtr) {
       abi.free(inPtr, inByteLen);
-      throw new Error('WASM allocation failed for output');
+      throw this._getAbi().error('WASM allocation failed for output');
     }
 
     const resultLen = this.wasm.gpt_vision_encode(
@@ -3055,7 +3017,7 @@ export class InferenceWeb {
     abi.free(inPtr, inByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('Vision encode failed');
+    if (!output) throw this._getAbi().error('Vision encode failed');
     return output;
   }
 
@@ -3071,7 +3033,7 @@ export class InferenceWeb {
     const abi = this._getAbi();
     const inByteLen = pixelValues.length * 4;
     const inPtr = abi.alloc(inByteLen);
-    if (!inPtr) throw new Error('WASM allocation failed for projector pixel values');
+    if (!inPtr) throw this._getAbi().error('WASM allocation failed for projector pixel values');
     abi.writeArray(Float32Array, inPtr, pixelValues);
 
     const maxOutputFloats = batch * 256 * 3072;
@@ -3079,7 +3041,7 @@ export class InferenceWeb {
     const outPtr = abi.alloc(outByteLen);
     if (!outPtr) {
       abi.free(inPtr, inByteLen);
-      throw new Error('WASM allocation failed for projector output');
+      throw this._getAbi().error('WASM allocation failed for projector output');
     }
 
     const resultLen = this.wasm.gpt_projector_vision_encode(
@@ -3094,7 +3056,7 @@ export class InferenceWeb {
     abi.free(inPtr, inByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('Projector vision encode failed');
+    if (!output) throw this._getAbi().error('Projector vision encode failed');
     return output;
   }
 
@@ -3112,13 +3074,13 @@ export class InferenceWeb {
     const abi = this._getAbi();
     const bytes = imageBytes instanceof Uint8Array ? imageBytes : new Uint8Array(imageBytes);
     const inPtr = abi.alloc(bytes.length);
-    if (!inPtr) throw new Error('WASM allocation failed for image bytes');
+    if (!inPtr) throw this._getAbi().error('WASM allocation failed for image bytes');
     abi.writeArray(Uint8Array, inPtr, bytes);
 
     const outTokensPtr = abi.alloc(4);
     if (!outTokensPtr) {
       abi.free(inPtr, bytes.length);
-      throw new Error('WASM allocation failed for token count');
+      throw this._getAbi().error('WASM allocation failed for token count');
     }
 
     const maxOutputFloats = 4096 * 4096;
@@ -3127,7 +3089,7 @@ export class InferenceWeb {
     if (!outPtr) {
       abi.free(inPtr, bytes.length);
       abi.free(outTokensPtr, 4);
-      throw new Error('WASM allocation failed for projector embeddings');
+      throw this._getAbi().error('WASM allocation failed for projector embeddings');
     }
 
     const resultLen = this.wasm.gpt_projector_image_encode(
@@ -3145,7 +3107,7 @@ export class InferenceWeb {
     abi.free(outTokensPtr, 4);
     abi.free(outPtr, outByteLen);
 
-    if (!embeddings || !tokensPerImage) throw new Error('Projector image encode failed');
+    if (!embeddings || !tokensPerImage) throw this._getAbi().error('Projector image encode failed');
     return { embeddings, tokensPerImage };
   }
 
@@ -3163,13 +3125,13 @@ export class InferenceWeb {
     const abi = this._getAbi();
     const bytes = audioBytes instanceof Uint8Array ? audioBytes : new Uint8Array(audioBytes);
     const inPtr = abi.alloc(bytes.length);
-    if (!inPtr) throw new Error('WASM allocation failed for audio bytes');
+    if (!inPtr) throw this._getAbi().error('WASM allocation failed for audio bytes');
     abi.writeArray(Uint8Array, inPtr, bytes);
 
     const outTokensPtr = abi.alloc(4);
     if (!outTokensPtr) {
       abi.free(inPtr, bytes.length);
-      throw new Error('WASM allocation failed for audio token count');
+      throw this._getAbi().error('WASM allocation failed for audio token count');
     }
 
     const maxOutputFloats = 4096 * 4096;
@@ -3178,7 +3140,7 @@ export class InferenceWeb {
     if (!outPtr) {
       abi.free(inPtr, bytes.length);
       abi.free(outTokensPtr, 4);
-      throw new Error('WASM allocation failed for audio projector embeddings');
+      throw this._getAbi().error('WASM allocation failed for audio projector embeddings');
     }
 
     const resultLen = this.wasm.gpt_projector_audio_encode(
@@ -3196,7 +3158,7 @@ export class InferenceWeb {
     abi.free(outTokensPtr, 4);
     abi.free(outPtr, outByteLen);
 
-    if (!embeddings || !tokensPerAudio) throw new Error('Projector audio encode failed');
+    if (!embeddings || !tokensPerAudio) throw this._getAbi().error('Projector audio encode failed');
     return { embeddings, tokensPerAudio };
   }
 
@@ -3251,7 +3213,7 @@ export class InferenceWeb {
     abi.free(offPtr, offByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('Multimodal forward failed');
+    if (!output) throw this._getAbi().error('Multimodal forward failed');
     return output;
   }
 
@@ -3300,7 +3262,7 @@ export class InferenceWeb {
     abi.free(offPtr, offByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('Cached multimodal forward failed');
+    if (!output) throw this._getAbi().error('Cached multimodal forward failed');
     return output;
   }
 
@@ -3367,7 +3329,7 @@ export class InferenceWeb {
     abi.free(audioCountsPtr, audioCountsByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('Gemma4 multimodal forward failed');
+    if (!output) throw this._getAbi().error('Gemma4 multimodal forward failed');
     return output;
   }
 
@@ -3435,7 +3397,7 @@ export class InferenceWeb {
     abi.free(audioCountsPtr, audioCountsByteLen);
     abi.free(outPtr, outByteLen);
 
-    if (!output) throw new Error('Gemma4 cached multimodal forward failed');
+    if (!output) throw this._getAbi().error('Gemma4 cached multimodal forward failed');
     return output;
   }
 
@@ -3690,6 +3652,7 @@ function _gpuStubs() {
     gpu_attention_local: () => {},
     gpu_matmul_transb_f16: () => {},
     gpu_modern_op: () => {},
+    gpu_conv1d_im2col: () => {},
     gpu_deberta_disentangled_attention: () => {},
     gpu_causal_attention: () => {},
     gpu_gqa_causal_attention: () => {},

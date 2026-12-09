@@ -293,33 +293,18 @@ pub const ObjectWorkLeaseStore = struct {
         const trimmed = std.mem.trim(u8, result.body, " \t\r\n");
         var record: head_coordination.Record = undefined;
         var owner_id: ?[]u8 = null;
-        if (trimmed.len != 0 and trimmed[0] == '{') {
-            // Read the transitional JSON-body format so it can be migrated by
-            // the next conditional write.
-            var parsed = try std.json.parseFromSlice(head_coordination.Record, self.alloc, trimmed, .{
-                .ignore_unknown_fields = false,
-            });
+        const body_head = std.fmt.parseInt(u64, trimmed, 10) catch return error.InvalidWorkLeaseRecord;
+        if (try head_coordination.parseContentTypeAlloc(self.alloc, result.metadata.content_type)) |parsed_value| {
+            var parsed = parsed_value;
             defer parsed.deinit();
-            if (!head_coordination.valid(parsed.value))
+            if (!head_coordination.valid(parsed.value) or parsed.value.head_version != body_head)
                 return error.InvalidWorkLeaseRecord;
             if (parsed.value.owner_id) |borrowed_owner_id| {
                 owner_id = try self.alloc.dupe(u8, borrowed_owner_id);
             }
             record = parsed.value;
         } else {
-            const body_head = try std.fmt.parseInt(u64, trimmed, 10);
-            if (try head_coordination.parseContentTypeAlloc(self.alloc, result.metadata.content_type)) |parsed_value| {
-                var parsed = parsed_value;
-                defer parsed.deinit();
-                if (!head_coordination.valid(parsed.value) or parsed.value.head_version != body_head)
-                    return error.InvalidWorkLeaseRecord;
-                if (parsed.value.owner_id) |borrowed_owner_id| {
-                    owner_id = try self.alloc.dupe(u8, borrowed_owner_id);
-                }
-                record = parsed.value;
-            } else {
-                record = head_coordination.Record.fromLegacyHead(body_head);
-            }
+            record = head_coordination.Record.fromLegacyHead(body_head);
         }
         errdefer if (owner_id) |owned| self.alloc.free(owned);
         const owned_revision = try revision.clone(self.alloc);
@@ -763,6 +748,25 @@ test "serverless lease body CAS rejects a stale metadata-only renewal" {
         }),
     );
     try provider.validate("docs", "worker-b", replacement.fencing_token, 111);
+}
+
+test "serverless work lease and progress store reject JSON coordination HEAD bodies" {
+    const a = std.testing.allocator;
+    var memory = objectstore.MemoryClient.init(a);
+    defer memory.deinit();
+    var client = memory.client();
+    var leases = try ObjectWorkLeaseStore.initWithClient(a, client, "coordination", "tenant");
+    defer leases.deinit();
+    var progress_impl = try @import("../catalog/object_progress_store.zig").ObjectProgressStore.initWithClient(a, client, "coordination", "tenant");
+    var progress = progress_impl.progressStore();
+    defer progress.deinit();
+
+    const body = try std.json.Stringify.valueAlloc(a, head_coordination.Record{ .head_version = 7 }, .{});
+    defer a.free(body);
+    var stored = try client.putObject("coordination", "tenant/docs/HEAD", body, .{ .content_type = "application/json", .if_none_match = true });
+    defer stored.deinit(a);
+    try std.testing.expectError(error.InvalidHeadCoordinationRecord, progress.getHead("docs"));
+    try std.testing.expectError(error.InvalidWorkLeaseRecord, leases.provider().acquire("docs", "worker", 100, 10));
 }
 
 test "serverless legacy head writer cannot reset the fencing epoch" {

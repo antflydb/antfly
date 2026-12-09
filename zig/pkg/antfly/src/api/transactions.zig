@@ -606,6 +606,8 @@ pub const ExecutionPlan = struct {
     value: []const distributed_txn.TableCommitRequest,
     // Only the caller that durably chose this plan can prove a first dispatch.
     publication: ?ExecutionPlan.Publication = null,
+    // Owned by the plan arena when selected by the external preparation registry.
+    external_seal: []const u8 = &.{},
 
     pub fn firstAttempt(self: @This()) bool {
         return self.publication != null;
@@ -3550,13 +3552,21 @@ pub const DurableSessionStore = struct {
     /// Compact execution admission, published with every connection-owned SQL
     /// session write. Source completion must not decode staged rows or plans.
     pub fn connectionExecutionPendingTxn(_: *DurableSessionStore, txn: anytype, txn_id: db_mod.types.TxnId, connection: [32]u8, principal: []const u8, node: u64) !bool {
-        var key: [96]u8 = undefined;
-        const raw = txn.get(try connectionExecutionKey(&key, txn_id)) catch |err| return if (err == error.NotFound) error.InvalidTransactionSessionRecord else err;
-        if (raw.len != 74 or raw[0] != 1 or raw[1] > 2 or !std.mem.eql(u8, raw[2..34], &connection) or std.mem.readInt(u64, raw[34..42], .big) != node) return error.InvalidTransactionSessionRecord;
+        const raw = (try readConnectionExecutionTxn(txn, txn_id, connection, node)) orelse return error.InvalidTransactionSessionRecord;
         var hash: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(principal, &hash, .{});
         if (!std.mem.eql(u8, raw[42..74], &hash)) return error.InvalidTransactionSessionRecord;
         return raw[1] == 1;
+    }
+
+    fn readConnectionExecutionTxn(txn: anytype, txn_id: db_mod.types.TxnId, connection: [32]u8, node: u64) !?[]const u8 {
+        var key: [96]u8 = undefined;
+        const raw = txn.get(try connectionExecutionKey(&key, txn_id)) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        if (raw.len != 74 or raw[0] != 1 or raw[1] > 2 or !std.mem.eql(u8, raw[2..34], &connection) or std.mem.readInt(u64, raw[34..42], .big) != node) return error.InvalidTransactionSessionRecord;
+        return raw;
     }
 
     fn connectionExecutionKey(buffer: []u8, txn_id: db_mod.types.TxnId) ![]const u8 {
@@ -3621,15 +3631,24 @@ pub const DurableSessionStore = struct {
             };
             break :prefix try parseConnectionPrefix(bytes);
         };
-        if (packed_state) |p| return .{
-            .connection_id = std.fmt.bytesToHex(p[49..65].*, .lower),
-            .version = .{ .owner = std.mem.readInt(u64, p[1..9], .little), .touched = std.mem.readInt(u64, p[41..49], .little), .executing = p[0] & 2 != 0 },
-            .terminal = p[0] & 4 != 0,
-        };
+        if (packed_state) |p| projected: {
+            const connection = std.fmt.bytesToHex(p[49..65].*, .lower);
+            const version: Version = .{ .owner = std.mem.readInt(u64, p[1..9], .little), .touched = std.mem.readInt(u64, p[41..49], .little), .executing = p[0] & 2 != 0 };
+            var terminal = p[0] & 4 != 0;
+            if (version.executing and !terminal) {
+                // The session prefix tracks the final transaction decision. A
+                // durable named PREPARE also releases its connection while its
+                // independent decision remains outstanding. Both projections
+                // are written with the session in the same transaction.
+                const execution = (try readConnectionExecutionTxn(txn, id, connection, version.owner)) orelse break :projected;
+                terminal = execution[1] == 2;
+            }
+            return .{ .connection_id = connection, .version = version, .terminal = terminal };
+        }
         if (bounded) return error.Unsupported;
         var legacy = (try self.loadSessionTxn(txn, id)) orelse return null;
         defer legacy.deinit(self.alloc);
-        return .{ .connection_id = legacy.connection_id, .version = Version.of(legacy), .terminal = legacy.terminal_abort or legacy.terminal_commit != null };
+        return .{ .connection_id = legacy.connection_id, .version = Version.of(legacy), .terminal = legacy.terminal_abort or legacy.terminal_commit != null or legacy.external_preparation_prepared };
     }
 
     pub fn loadSessionTxn(self: *DurableSessionStore, txn: anytype, txn_id: db_mod.types.TxnId) !?Session {
@@ -6533,7 +6552,9 @@ pub const SessionRegistry = struct {
             defer region.deinit();
             const existing = try std.json.parseFromSliceLeaky(ExternalPreparationSeal, region.allocator(), bytes, .{});
             if (!(try existing.identity.owner(alloc)).eql(try seal.identity.owner(alloc))) return error.ExternalTransactionDecisionChanged;
-            const plan = try parseExecutionPlan(alloc, candidate.execution_plan orelse return error.InvalidTransactionSessionRecord);
+            var plan = try parseExecutionPlan(alloc, candidate.execution_plan orelse return error.InvalidTransactionSessionRecord);
+            errdefer plan.deinit();
+            plan.external_seal = try plan.arena.allocator().dupe(u8, bytes);
             candidate.deinit(alloc);
             return plan;
         }
@@ -6549,6 +6570,7 @@ pub const SessionRegistry = struct {
         if (sealed.len > @import("../system_catalog/prepared_transactions.zig").max_bytes) return error.TransactionSessionTooLarge;
         var result = try parseExecutionPlan(alloc, plan_bytes);
         errdefer result.deinit();
+        result.external_seal = try result.arena.allocator().dupe(u8, sealed);
         if (candidate.commit_body_digest == null) candidate.commit_body_digest = try commitBodyDigest(alloc, null);
         candidate.execution_plan = plan_bytes;
         candidate.external_preparation = sealed;
@@ -15191,8 +15213,12 @@ test "distributed txn external session purpose and delivery receipts survive col
         var plan = (try writer.sealExternalExecutionPlan(a, txn_id, seal, &tables)).?;
         defer plan.deinit();
         try std.testing.expectEqualStrings("exact-policy", plan.value[0].row_policy_principal_proof);
-        var retry = (try writer.sealExternalExecutionPlan(a, txn_id, seal, &.{.{ .table_name = "different" }})).?;
+        var reproposed = seal;
+        reproposed.admitted_at_ns += 1;
+        var retry = (try writer.sealExternalExecutionPlan(a, txn_id, reproposed, &.{.{ .table_name = "different" }})).?;
         defer retry.deinit();
+        try std.testing.expect(plan.external_seal.len != 0);
+        try std.testing.expectEqualSlices(u8, plan.external_seal, retry.external_seal);
         try std.testing.expectEqualStrings("docs", retry.value[0].table_name);
         try std.testing.expectError(error.TransactionCommitSealed, writer.sealExecutionPlan(a, try writer.mutation(a, txn_id, 7), &tables));
         try std.testing.expect(!writer.removeBeforeExecution(a, txn_id));

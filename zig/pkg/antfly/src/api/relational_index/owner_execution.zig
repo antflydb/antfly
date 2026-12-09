@@ -3184,9 +3184,9 @@ test "relational index publication claim receiver binds fresh build permission w
             try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, claimStep(alloc, &driver, &driver, plan.before.name, bad_close, .{}));
         }
         try testDeliveryProducer(alloc, permission, binding.?, root);
-        try std.testing.checkAllAllocationFailures(alloc, testDeliveryProducer, .{ permission, binding.?, root });
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, testDeliveryProducer, .{ permission, binding.?, root });
         try testDeliveryProducerLocal(alloc, permission, binding.?, root);
-        try std.testing.checkAllAllocationFailures(alloc, testDeliveryProducerLocal, .{ permission, binding.?, root });
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, testDeliveryProducerLocal, .{ permission, binding.?, root });
         try testSchedulerDelivery(alloc, permission, binding.?, root);
         try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, testSchedulerDelivery, .{ permission, binding.?, root });
         try testSchedulerDeliveryBeforeCommit(alloc, permission, binding.?, root);

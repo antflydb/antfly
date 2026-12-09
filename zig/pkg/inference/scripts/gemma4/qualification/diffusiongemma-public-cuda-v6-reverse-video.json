@@ -1,0 +1,32 @@
+{
+  "case": "reverse",
+  "wall_s": 132.85843574814498,
+  "timing": {
+    "peak_cuda_owned_device_buffer_bytes": 15489468488,
+    "peak_metal_owned_tensor_bytes": null,
+    "peak_process_rss_bytes": 7322759168,
+    "model_dir": "/home/ajroetker/antfly/.benchmark-results/diffusiongemma/goal-vision-native-export",
+    "architecture": "diffusion-gemma",
+    "prompt_tokens": 307,
+    "output_tokens": 27,
+    "committed_blocks": 1,
+    "decoder_passes": 3,
+    "finish_reason": "eos",
+    "load_and_prompt_ns": 20158550109,
+    "media_projection_ns": 4831327695,
+    "prompt_prefill_ns": 55602354449,
+    "refinement_ns": 56392139668,
+    "committed_block_encode_ns": 0,
+    "request_ns": 112004391073,
+    "total_ns": 132162941182,
+    "first_commit_ns": 132153063890,
+    "first_visible_ns": 132153133859
+  },
+  "compared_words": 67108864,
+  "differing_words": 0,
+  "relative_l2": 0,
+  "argmax_matches": 256,
+  "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+  "correct_answer": true,
+  "raw_sha256": "6c68a75e79bf3cad00481ac9881eb7dec64310a93a2e3af25dedd45c0f6d6e15"
+}

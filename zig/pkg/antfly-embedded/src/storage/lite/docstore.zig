@@ -3389,6 +3389,7 @@ pub const Store = struct {
     metadata_pool: @import("metadata_pool.zig").MetadataPool = .{},
     metadata_ready: std.atomic.Value(bool) = .init(false),
     workspace_mutex: std.atomic.Mutex = .unlocked,
+    session_write_mutex: std.atomic.Mutex = .unlocked,
     workspace_pending: [2]bool = .{ false, false },
     workspaces: [2]?*ReadWorkspace = .{ null, null },
     file: native.NativeFile,

@@ -122,7 +122,7 @@ to a minute for a newly pulled model to appear there.
 
 `--projector auto` is the default. Gemma 4's unified projector enables image and audio inputs and is recorded in the generated model manifest. Use `--projector none` for a text-only installation.
 
-On Apple silicon the Gemma 4 audio encoder runs on Metal end to end: the log-mel front end is two BLAS matrix products, and from the convolutional subsampler through the conformer blocks (clamped projections, chunked local attention with relative position bias, gated depthwise convolution) to the output projection every op executes as a device kernel inside one command buffer. The projector's tensors are served from the session's resident copies and the projector file is parsed once per model rather than per request. A 2.5-second clip encodes in about 50 ms on an M-series laptop, and the audio prompt tokens then flow through the same framed prefill as text. Set `TERMITE_SERVER_GENERATE_TIMING=1` to log the `multimodal_prepare`, `prefill` and `decode` split for each request, and `TERMITE_GEMMA4_AUDIO_METAL_PROFILE=1` to print the encoder's per-stage GPU time for each clip.
+On Apple silicon the Gemma 4 audio encoder runs on Metal end to end: the log-mel front end is two BLAS matrix products, and from the convolutional subsampler through the conformer blocks (clamped projections, chunked local attention with relative position bias, gated depthwise convolution) to the output projection every op executes as a device kernel inside one command buffer. The projector's tensors are served from the session's resident copies and the projector file is parsed once per model rather than per request. A 2.5-second clip encodes in about 50 ms on an M-series laptop, and the audio prompt tokens then flow through the same framed prefill as text. Set `ANTFLY_SERVER_GENERATE_TIMING=1` to log the `multimodal_prepare`, `prefill` and `decode` split for each request, and `ANTFLY_GEMMA4_AUDIO_METAL_PROFILE=1` to print the encoder's per-stage GPU time for each clip.
 
 Verified starting points, one per job. Start with the first model, which runs well on a laptop, and move to the second for quality:
 
@@ -168,7 +168,17 @@ antfly inference generate /models/gemma4 'Describe this video.' \
 
 The CLI, native generation library, and inference gateway support video. Named
 gateway targets declare `video: supported` under `inference_capabilities`.
-Audio tracks in the clip are ignored. Each selected frame contributes up to 70
+With a compatible E2B, E4B, or 12B audio projector, the same video prompt includes
+the supported MP4 or WebM soundtrack. For example, use `Transcribe the spoken words exactly.`
+with `--video clip.webm`. The Google 26B-A4B QAT projector accepts visual input
+only. To analyze dialogue with 26B-A4B, transcribe the soundtrack first and
+include the transcript as text alongside the video. For speech-only requests,
+the audio reader skips frame projection. The
+standard E2B and E4B audio frontends process up to 30 seconds per input. For a
+long recording, use the windowed Whisper reader or split it into bounded clips
+before sending them to Gemma. See [Transcription](./transcription.mdx).
+
+Each selected frame contributes up to 70
 visual tokens. The model targets one frame per second in presentation order and
 uniformly spaces up to 32 targets across the clip. MP4 edit bounds apply.
 
@@ -183,6 +193,24 @@ runtime tries the host's portable decoding route under the request's memory
 budget. Projection still runs on the selected backend. HEVC requires NVDEC or
 VideoToolbox. See the [inference gateway reference](../reference/inference-gateway.md)
 for supported inputs and host-specific decoder requirements.
+
+## Send Media Through the Gateway
+
+Use the media fields supported by the operation and model you select. For
+example, use document sources for PDF reading and extraction, ordered media
+parts for video embedding, audio for dictation or transcription, and image
+inputs for vision and OCR.
+
+For a framed attachment, declare the MIME type with the original bytes. Include
+codec parameters when they matter, such as `audio/webm;codecs=opus`. The gateway
+preserves declared types and can identify formats from bounded headers when a
+type is missing or is `application/octet-stream`. ISO BMFF and WebM can carry
+audio, video, or both. If their tracks cannot be identified from available
+metadata, declare the type explicitly. For remote URLs, provide the type when
+the route requires it.
+
+The selected provider or Antfly runtime validates the codec and prepares the
+media for the model. Supported media and limits vary by operation and model.
 
 ## Model Storage
 
@@ -299,7 +327,7 @@ The `enrichment_runtime` object carries sequence progress, retry and failure cou
 
 During capacity contention, `retrying: true`, `last_error_code: "EmbedAdmissionRefused"` (or `ResourceTemporarilyUnavailable`), and `next_retry_at_ms` explain the wait. Admission refusals do not consume the provider-failure attempt budget. A separate ceiling allows 16 admission attempts for the same request, approximately five minutes of capped backoff excluding execution time. That counter survives restart. Persistent refusals then become terminal repair debt, preserving the underlying error; they do not retry indefinitely. Once capacity or configuration is corrected, run a bounded repair pass for the affected documents.
 
-Index creation preserves permanent inference-budget failures as HTTP 400 `MODEL_RESOURCE_LIMIT` with `retryable: false`; a temporarily unavailable validation probe remains HTTP 503 with a retry hint. Query hierarchy validation reports a JSON pointer and a reason when grouped matches omit `fields` or child navigation uses an invalid `order_by`.
+Index creation preserves permanent inference-budget failures as HTTP 400 `MODEL_RESOURCE_LIMIT` with `retryable: false`; a temporarily unavailable validation probe remains HTTP 503 with a retry hint. Queries using `hierarchy.group_by` require top-level `fields` for the group hits and, when requesting nested matches, `hierarchy.group_by.matches.fields` for each match. Use `[]` at either level to return identity and hierarchy metadata without stored fields. Both query endpoints return HTTP 400 with a JSON pointer to the missing projection. Child navigation also reports a pointer for invalid `order_by`.
 
 For keys that have reached the durable repair queues, ask the bounded operator endpoint:
 

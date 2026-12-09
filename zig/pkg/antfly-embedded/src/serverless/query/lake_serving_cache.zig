@@ -637,13 +637,16 @@ pub const Cache = struct {
         }
     }
 
+    fn lookupImmutableAlloc(self: *Cache, a: Allocator, key: []const u8, context: Context) !?[]u8 {
+        const bytes = try self.lookup(a, key) orelse return null;
+        errdefer a.free(bytes);
+        try context.ensureActive();
+        if (context.trace) |trace| trace.add("ram_hits", 1);
+        return bytes;
+    }
+
     fn readImmutableKeyAlloc(self: *Cache, a: Allocator, key: []const u8, length: usize, digest: [32]u8, context: Context, loader: ImmutableLoader) ![]u8 {
-        if (try self.lookup(a, key)) |bytes| {
-            if (context.trace) |trace| trace.add("ram_hits", 1);
-            errdefer a.free(bytes);
-            try context.ensureActive();
-            return bytes;
-        }
+        if (try self.lookupImmutableAlloc(a, key, context)) |bytes| return bytes;
         var claim: ?Claim = null;
         if (context.io) |io| {
             while (true) {
@@ -664,27 +667,19 @@ pub const Cache = struct {
                     }
                 }
                 try context.ensureActive();
-                if (try self.lookup(a, key)) |bytes| return bytes;
+                if (try self.lookupImmutableAlloc(a, key, context)) |bytes| return bytes;
             }
         }
         defer if (claim) |active| self.finish(active, context.io.?);
-        if (claim != null) if (try self.lookup(a, key)) |bytes| return bytes;
-        const disk_bytes = if (comptime @import("builtin").os.tag == .freestanding) null else if (self.persistentCache()) |disk| try disk.readAlloc(a, key, length) else null;
-        if (disk_bytes) |bytes| {
-            var actual: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
-            if (bytes.len == length and std.mem.eql(u8, &actual, &digest)) {
-                errdefer a.free(bytes);
-                try context.ensureActive();
+        if (claim != null) if (try self.lookupImmutableAlloc(a, key, context)) |bytes| return bytes;
+        if (comptime @import("builtin").os.tag != .freestanding) if (self.persistentCache()) |disk| {
+            if (try disk.readAllocFor(a, key, length, digest, context)) |bytes| {
                 self.recordRead(true, bytes.len);
                 if (context.trace) |trace| trace.add("disk_hits", 1);
                 self.store(key, bytes) catch {};
                 return bytes;
             }
-            // An evictable cache entry is not authoritative. Retry the verified
-            // immutable provider rather than failing from local disk damage.
-            a.free(bytes);
-        }
+        };
         const io_started = if (context.trace) |trace| trace.begin() else 0;
         const bytes = loader.load(loader.ptr, a) catch |err| {
             if (context.trace) |trace| trace.endClass(io_started, 1, 0, true, context.io_class);
@@ -695,9 +690,7 @@ pub const Cache = struct {
             trace.endClass(io_started, traffic.requests, traffic.bytes, false, context.io_class);
         }
         errdefer a.free(bytes);
-        try context.ensureActive();
-        var actual: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(bytes, &actual, .{});
+        const actual = try context.sha256(bytes);
         if (bytes.len != length or !std.mem.eql(u8, &actual, &digest)) return error.ArtifactIntegrityMismatch;
         const traffic: ProviderRead = if (loader.provider_read) |read| read(loader.ptr) else .{ .requests = 1, .bytes = bytes.len };
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
@@ -1579,6 +1572,19 @@ test "external lake immutable artifact cache survives restart without provider r
         var cache = Cache.initWithMemoryLimit(a, 0);
         defer cache.deinit();
         try cache.ensurePersistent(io, root, .{}, .{});
+        var checks: usize = 0;
+        const Check = struct {
+            fn cancelInHash(raw: *anyopaque) !void {
+                const n: *usize = @ptrCast(@alignCast(raw));
+                n.* += 1;
+                if (n.* == 2) return error.Canceled;
+            }
+        };
+        try std.testing.expectError(error.Canceled, cache.readImmutableAlloc(a, @splat(1), "root", 13, digest, .{
+            .io = io,
+            .checkpoint = .{ .ptr = &checks, .check = Check.cancelInHash },
+        }, loader));
+        try std.testing.expectEqual(@as(u64, 0), cache.snapshot().disk_hits);
         const bytes = try cache.readImmutableAlloc(a, @splat(1), "root", 13, digest, .{ .io = io }, loader);
         defer a.free(bytes);
         try std.testing.expectEqualStrings("authenticated", bytes);
@@ -2699,4 +2705,45 @@ test "external lake exact prefetch flights prevent duplicate widened source read
     claimed = false;
     try task.await(io);
     try std.testing.expectEqual(@as(u64, 0), trace.snapshot().source_provider_reads);
+}
+
+test "lake SQL immutable artifact hash checkpoints discard an interrupted provider buffer" {
+    const Fixture = struct {
+        checks: usize = 0,
+        loads: usize = 0,
+        fail_at: ?usize,
+        fn check(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.checks += 1;
+            if (self.fail_at == self.checks) return error.Canceled;
+        }
+        fn load(raw: *anyopaque, a: Allocator) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.loads += 1;
+            const bytes = try a.alloc(u8, 300 * 1024);
+            @memset(bytes, 7);
+            return bytes;
+        }
+    };
+    const a = std.testing.allocator;
+    const payload: [300 * 1024]u8 = @splat(7);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&payload, &digest, .{});
+    var cache = Cache.init(a);
+    defer cache.deinit();
+    var fixture: Fixture = .{ .fail_at = 3 };
+    var trace: @import("lake_read_context.zig").IoTrace = .{};
+    const context: Context = .{ .io = std.testing.io, .trace = &trace, .checkpoint = .{ .ptr = &fixture, .check = Fixture.check } };
+    const loader: Cache.ImmutableLoader = .{ .ptr = &fixture, .load = Fixture.load };
+    try std.testing.expectError(error.Canceled, cache.readImmutableAlloc(a, @splat(1), "scoped-artifact", payload.len, digest, context, loader));
+    try std.testing.expectEqual(@as(usize, 1), fixture.loads);
+    try std.testing.expectEqual(@as(u64, 0), cache.snapshot().provider_reads);
+    try std.testing.expectEqual(@as(u64, payload.len), trace.snapshot().provider_bytes);
+    fixture.fail_at = null;
+    fixture.checks = 0;
+    const bytes = try cache.readImmutableAlloc(a, @splat(1), "scoped-artifact", payload.len, digest, context, loader);
+    defer a.free(bytes);
+    try std.testing.expectEqualSlices(u8, &payload, bytes);
+    try std.testing.expect(fixture.checks >= 3);
+    try std.testing.expectEqual(@as(usize, 2), fixture.loads);
 }

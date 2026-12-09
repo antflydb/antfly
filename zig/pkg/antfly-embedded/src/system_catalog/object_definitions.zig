@@ -183,7 +183,10 @@ pub fn init(backing: A, schema_json: []const u8, indexes_json: []const u8) !Owne
         }
         try builder.append(.index, name, "indexes", config, false);
     }
-    return .{ .arena = arena, .digest = try declarationDigest(a, builder.entries.items), .declarations = try builder.entries.toOwnedSlice(a), .names = builder.names, .schema = schema };
+    // Finish allocations before copying the arena and its final chunk list.
+    const digest = try declarationDigest(a, builder.entries.items);
+    const declarations = try builder.entries.toOwnedSlice(a);
+    return .{ .arena = arena, .digest = digest, .declarations = declarations, .names = builder.names, .schema = schema };
 }
 
 test "catalog object definitions share relational and document index descriptions while separating constraint ownership" {

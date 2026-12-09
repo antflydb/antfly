@@ -19,8 +19,10 @@
 const std = @import("std");
 const A = std.mem.Allocator;
 pub const max_parents = 512;
-pub const max_name_bytes = 256;
-pub const key_bytes = 768;
+// The directory is keyed by physical storage identities. Qualified restore
+// destinations can exceed the public identifier limit after encoding.
+pub const max_name_bytes = 1024;
+pub const key_bytes = 2 * max_name_bytes + 128;
 const magic = "AFKD01";
 const invalid = error.InvalidForeignKeyDependencies;
 

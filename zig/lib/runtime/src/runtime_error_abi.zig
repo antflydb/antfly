@@ -1317,6 +1317,9 @@ pub const Detail = enum(c_int) {
     graph_constraint_not_validated = 1225,
     graph_constraint_already_exists = 1226,
     transaction_prepare_aborted_graph_cycle = 1227,
+    external_transaction_decision_changed = 1228,
+    body_buffer_allocation_failed = 1229,
+    unsupported_hierarchy_grouping = 1230,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1710,6 +1713,7 @@ pub fn statusFromError(err: anyerror) Status {
 
         error.SettingAuthorityUnavailable => status(.unavailable, .setting_authority_unavailable),
         error.InvalidGenerationPublication => status(.invalid_argument, .invalid_generation_publication),
+        error.ExternalTransactionDecisionChanged => status(.conflict, .external_transaction_decision_changed),
         error.GenerationPublicationChanged => status(.conflict, .generation_publication_changed),
         error.InitialChildProvisionAlreadyCommitted => status(.conflict, .initial_child_provision_already_committed),
         error.InvalidRetirementSummary => status(.corrupt, .invalid_retirement_summary),
@@ -2234,7 +2238,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidTableIndexMetadata => status(.invalid_argument, .invalid_table_index_metadata),
         error.InvalidEnrichmentConfig => status(.invalid_argument, .invalid_enrichment_config),
         error.UnsupportedQueryRequest, error.UnsupportedAggregation => status(.unsupported, .unsupported_query_request),
-        error.UnsupportedHierarchyGrouping => status(.unsupported, .unsupported_query_request),
+        error.UnsupportedHierarchyGrouping => status(.unsupported, .unsupported_hierarchy_grouping),
         error.UnsupportedNodeFilterQuery => status(.invalid_argument, .unsupported_node_filter_query),
         error.UnsupportedFilterQueryRequest => status(.unsupported, .unsupported_filter_query_request),
         error.UnsupportedExclusionQueryRequest => status(.unsupported, .unsupported_exclusion_query_request),
@@ -2386,6 +2390,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.ResourceLimitExceeded => status(.unavailable, .resource_limit_exceeded),
         error.BodyTooLarge => status(.invalid_argument, .body_too_large),
         error.BodyCapacityExceeded => status(.retryable, .body_capacity_exceeded),
+        error.BodyBufferAllocationFailed => status(.unavailable, .body_buffer_allocation_failed),
         error.BodyReadFailed => status(.unavailable, .body_read_failed),
         error.InferenceProviderFailure => status(.internal, .inference_provider_failure),
         error.InferenceWorkerExecutableNotConfigured => status(.invalid_argument, .inference_worker_executable_not_configured),
@@ -2981,6 +2986,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .metric_not_ready => "MetricNotReady",
         .metric_stale => "MetricStale",
 
+        .external_transaction_decision_changed => "ExternalTransactionDecisionChanged",
         .generation_publication_changed => "GenerationPublicationChanged",
         .initial_child_provision_already_committed => "InitialChildProvisionAlreadyCommitted",
         .initial_child_publication_changed => "InitialChildPublicationChanged",
@@ -3729,6 +3735,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .resource_limit_exceeded => "ResourceLimitExceeded",
         .body_too_large => "BodyTooLarge",
         .body_capacity_exceeded => "BodyCapacityExceeded",
+        .body_buffer_allocation_failed => "BodyBufferAllocationFailed",
+        .unsupported_hierarchy_grouping => "UnsupportedHierarchyGrouping",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",
         .inference_worker_executable_not_configured => "InferenceWorkerExecutableNotConfigured",
@@ -4309,7 +4317,7 @@ pub fn errorFromStableName(name: []const u8) ?anyerror {
 }
 
 test "native normalization failures retain exact stable identities without accepting arbitrary names" {
-    for ([_]anyerror{ error.RelationalCheckViolation, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.InvalidBatchRequest, error.UniqueConstraintViolation, error.OutOfMemory, error.DeadlineExceeded }) |err| {
+    for ([_]anyerror{ error.RelationalCheckViolation, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.InvalidBatchRequest, error.UniqueConstraintViolation, error.OutOfMemory, error.BodyBufferAllocationFailed, error.DeadlineExceeded }) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
         try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
     }
@@ -4870,4 +4878,10 @@ test "published index alias owner detail numbers remain stable" {
 test "direct enrichment prerequisites retain stable runtime errors" {
     inline for (.{ error.UnsupportedCommitRequirement, error.CommitRequirementUnavailable, error.CommitRequirementTooLarge, error.CommitRequirementFailed }) |err|
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+}
+
+test "native lock recovery receives the external decision conflict across archives" {
+    const value = statusFromError(error.ExternalTransactionDecisionChanged);
+    try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
+    try std.testing.expectEqual(error.ExternalTransactionDecisionChanged, errorFromStatus(value));
 }

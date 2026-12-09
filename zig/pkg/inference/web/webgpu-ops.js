@@ -28,8 +28,10 @@
 const SHADER_PATHS = {
   matmul: './shaders/matmul.wgsl',
   matmulTransB: './shaders/matmul_transb.wgsl',
+  matmulTransBVec4: './shaders/matmul_transb_vec4.wgsl',
   matmulTransBF16: './shaders/matmul_transb_f16.wgsl',
   modernOps: './shaders/modern_ops.wgsl',
+  conv1dIm2col: './shaders/conv1d_im2col.wgsl',
   matmulTransBQ4_0: './shaders/matmul_transb_q4_0.wgsl',
   matmulTransBQ4_1: './shaders/matmul_transb_q4_1.wgsl',
   matmulTransBQ5_0: './shaders/matmul_transb_q5_0.wgsl',
@@ -116,12 +118,16 @@ const GQA_CACHED_ATTN_MAX_KV = 2048;
 
 function toJsIndex(value, label) {
   if (typeof value === 'bigint') {
-    if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new Error(`${label} exceeds JS safe integer range: ${value}`);
     }
     return Number(value);
   }
   return value;
+}
+
+function wasmOffset(ptr) {
+  return typeof ptr === 'number' ? ptr >>> 0 : toJsIndex(ptr, 'WASM pointer');
 }
 
 async function loadShaderText(path) {
@@ -228,6 +234,12 @@ export class WebGPUOps {
         entryPoint: 'matmul_transb',
       },
     });
+    const vec4Projection = this.device.createShaderModule({ code: shaderSources.matmulTransBVec4 });
+    for (const entryPoint of ['gemm', 'gemv']) {
+      this.pipelines[entryPoint] = this.device.createComputePipeline({
+        layout: matmulPipelineLayout, compute: { module: vec4Projection, entryPoint },
+      });
+    }
 
     this.pipelines.matmulTransBF16 = this.device.createComputePipeline({
       layout: matmulPipelineLayout,
@@ -426,6 +438,14 @@ export class WebGPUOps {
       compute: {
         module: this.device.createShaderModule({ code: shaderSources.gelu }),
         entryPoint: 'gelu',
+      },
+    });
+
+    this.pipelines.conv1dIm2col = this.device.createComputePipeline({
+      layout: matmulPipelineLayout,
+      compute: {
+        module: this.device.createShaderModule({ code: shaderSources.conv1dIm2col }),
+        entryPoint: 'conv1d_im2col',
       },
     });
 
@@ -635,11 +655,19 @@ export class WebGPUOps {
       bindGroupLayouts: [this.crossAttnBindGroupLayout],
     });
 
+    const crossAttnModule = this.device.createShaderModule({ code: shaderSources.crossAttention });
     this.pipelines.crossAttention = this.device.createComputePipeline({
       layout: crossAttnPipelineLayout,
       compute: {
-        module: this.device.createShaderModule({ code: shaderSources.crossAttention }),
+        module: crossAttnModule,
         entryPoint: 'cross_attention',
+      },
+    });
+    this.pipelines.crossAttentionTiled64 = this.device.createComputePipeline({
+      layout: crossAttnPipelineLayout,
+      compute: {
+        module: crossAttnModule,
+        entryPoint: 'cross_attention_tiled64',
       },
     });
 
@@ -741,7 +769,7 @@ export class WebGPUOps {
       gpu_upload: (id, ptr, sizeBytes) => {
         const buf = this.buffers.get(id);
         if (!buf) return;
-        const ptrIndex = toJsIndex(ptr, 'WASM pointer');
+        const ptrIndex = wasmOffset(ptr);
         const size = toJsIndex(sizeBytes, 'GPU upload size');
         const src = new Uint8Array(memory.buffer, ptrIndex, size);
         this.device.queue.writeBuffer(buf, 0, src);
@@ -751,7 +779,7 @@ export class WebGPUOps {
         // In direct mode, downloads are async and require flush().
         const buf = this.buffers.get(id);
         if (!buf) return;
-        const ptrIndex = toJsIndex(ptr, 'WASM pointer');
+        const ptrIndex = wasmOffset(ptr);
         const size = toJsIndex(sizeBytes, 'GPU download size');
 
         const staging = this.device.createBuffer({
@@ -779,6 +807,7 @@ export class WebGPUOps {
       },
       gpu_matmul_transb_f16: (a, b, out, m, n, k) => this._dispatchMatmul('matmulTransBF16', a, b, out, m, n, k),
       gpu_modern_op: (...args) => this._dispatchModern(...args),
+      gpu_conv1d_im2col: (...args) => this._dispatchConv1dIm2col(...args),
       gpu_attention_local: (...args) => this._dispatchAttention(...args),
 
       gpu_add: (aId, bId, outId, len) => {
@@ -1057,7 +1086,7 @@ export class WebGPUOps {
       gpu_write_buffer_at_offset: (id, offsetBytes, ptr, sizeBytes) => {
         const buf = this.buffers.get(id);
         if (!buf) return;
-        const ptrIndex = toJsIndex(ptr, 'WASM pointer');
+        const ptrIndex = wasmOffset(ptr);
         const offset = toJsIndex(offsetBytes, 'GPU buffer offset');
         const size = toJsIndex(sizeBytes, 'GPU upload size');
         const src = new Uint8Array(memory.buffer, ptrIndex, size);
@@ -1103,6 +1132,10 @@ export class WebGPUOps {
 
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
+    if (pipelineName === 'matmulTransB' && k % 4 === 0 && k >= 32) {
+      if (m <= 4 && Math.ceil(n / 8) <= this.device.limits.maxComputeWorkgroupsPerDimension) pipelineName = 'gemv';
+      else if (m >= 16 && n >= 32) pipelineName = 'gemm';
+    }
     pass.setPipeline(this.pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
     // MMV variants ship one workgroup per output column with the K-reduction
@@ -1110,6 +1143,10 @@ export class WebGPUOps {
     // workgroup. Detect by name suffix; the bind-group layout is identical.
     if (pipelineName.endsWith('Mmv')) {
       pass.dispatchWorkgroups(n, 1, 1);
+    } else if (pipelineName === 'gemm') {
+      pass.dispatchWorkgroups(Math.ceil(n / 32), Math.ceil(m / 32));
+    } else if (pipelineName === 'gemv') {
+      pass.dispatchWorkgroups(Math.ceil(n / 8), m);
     } else {
       pass.dispatchWorkgroups(Math.ceil(n / TILE), Math.ceil(m / TILE));
     }
@@ -1117,6 +1154,12 @@ export class WebGPUOps {
     this.device.queue.submit([encoder.finish()]);
 
     paramsBuffer.destroy();
+  }
+
+  _dispatchElements(pass, len) {
+    const groups = Math.ceil(len / 256);
+    const rows = Math.max(1, Math.ceil(groups / this.device.limits.maxComputeWorkgroupsPerDimension));
+    pass.dispatchWorkgroups(Math.ceil(groups / rows), rows);
   }
 
   _dispatchVectorBinary(pipelineName, aId, bId, outId, len) {
@@ -1146,7 +1189,7 @@ export class WebGPUOps {
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(Math.ceil(len / 256));
+    this._dispatchElements(pass, len);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
     paramsBuffer.destroy();
@@ -1179,7 +1222,7 @@ export class WebGPUOps {
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(Math.ceil(len / 256));
+    this._dispatchElements(pass, len);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
     paramsBuffer.destroy();
@@ -1212,7 +1255,7 @@ export class WebGPUOps {
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(Math.ceil(len / 256));
+    this._dispatchElements(pass, len);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
     paramsBuffer.destroy();
@@ -1247,7 +1290,7 @@ export class WebGPUOps {
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.pipelines.whereSelect);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(Math.ceil(len / 256));
+    this._dispatchElements(pass, len);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
     paramsBuffer.destroy();
@@ -1307,7 +1350,7 @@ export class WebGPUOps {
 
   _dispatchReduce(pipelineName, inputId, outId, outLen, reduceCount, inRank, outRank, memory, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr) {
     const readU32 = (ptr) => {
-      const index = toJsIndex(ptr, 'WASM pointer');
+      const index = wasmOffset(ptr);
       return Array.from(new Uint32Array(memory.buffer, index, 8));
     };
     this._dispatchReduceWithParams(
@@ -1372,7 +1415,7 @@ export class WebGPUOps {
 
   _dispatchBroadcastInDim(inputId, outId, outLen, outRank, inRank, memory, targetShapePtr, inputShapePtr, axesPtr, outStridesPtr, inStridesPtr) {
     const readU32 = (ptr) => {
-      const index = toJsIndex(ptr, 'WASM pointer');
+      const index = wasmOffset(ptr);
       return Array.from(new Uint32Array(memory.buffer, index, 8));
     };
     this._dispatchBroadcastInDimWithParams(
@@ -1443,19 +1486,44 @@ export class WebGPUOps {
     ] });
     const encoder = this.device.createCommandEncoder(), pass = encoder.beginComputePass();
     pass.setPipeline(this.pipelines.modernOps); pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(Math.ceil(len / 256)); pass.end();
+    this._dispatchElements(pass, len); pass.end();
+    this.device.queue.submit([encoder.finish()]); params.destroy();
+  }
+
+  _dispatchConv1dIm2col(input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor) {
+    const params = this.device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(params, 0, new Uint32Array([len, channels, time, kernel, stride, padding, outTime, timeMajor]));
+    const source = this.buffers.get(input);
+    const group = this.device.createBindGroup({ layout: this.matmulBindGroupLayout, entries: [
+      { binding: 0, resource: { buffer: source } },
+      { binding: 1, resource: { buffer: source } },
+      { binding: 2, resource: { buffer: this.buffers.get(out) } },
+      { binding: 3, resource: { buffer: params } },
+    ] });
+    const encoder = this.device.createCommandEncoder(), pass = encoder.beginComputePass();
+    pass.setPipeline(this.pipelines.conv1dIm2col); pass.setBindGroup(0, group);
+    this._dispatchElements(pass, len); pass.end();
     this.device.queue.submit([encoder.finish()]); params.destroy();
   }
 
   _dispatchAttention(qId, kId, vId, maskId, outId, batch, seqLen, numHeads, headDim, window = 0) {
+    // Long global attention shares the asymmetric kernel, not the 512-key
+    // local/causal/GQA shaders. Q and K/V have the same live extent here.
+    if (window === 0 && seqLen > 512) {
+      return this._dispatchCrossAttention(qId, kId, vId, maskId, outId, batch, seqLen, seqLen, numHeads, headDim);
+    }
+    if (seqLen > 512) throw new RangeError('local attention supports at most 512 keys');
     const qBuf = this.buffers.get(qId);
     const kBuf = this.buffers.get(kId);
     const vBuf = this.buffers.get(vId);
-    const maskBuf = this.buffers.get(maskId);
+    const maskBuf = maskId === 0 ? qBuf : this.buffers.get(maskId);
     const outBuf = this.buffers.get(outId);
     if (!qBuf || !kBuf || !vBuf || !maskBuf || !outBuf) return;
+    if (maskId !== 0 && maskBuf.size < batch * seqLen * Uint32Array.BYTES_PER_ELEMENT) {
+      throw new RangeError(`attention mask requires ${batch * seqLen} u32 entries`);
+    }
 
-    // Params: seq_len, num_heads, head_dim, scale (16 bytes, matches Params struct)
+    // Params: seq_len, num_heads, head_dim, scale, window, has_mask, padding.
     const scale = 1.0 / Math.sqrt(headDim);
     const paramsAB = new ArrayBuffer(32);
     const paramsU32 = new Uint32Array(paramsAB);
@@ -1465,6 +1533,7 @@ export class WebGPUOps {
     paramsU32[2] = headDim;
     paramsF32[3] = scale;
     paramsU32[4] = window;
+    paramsU32[5] = maskId !== 0 ? 1 : 0;
 
     const paramsBuffer = this.device.createBuffer({
       size: 32,
@@ -1796,6 +1865,11 @@ export class WebGPUOps {
     const maskBuf = (maskId === 0 ? qBuf : this.buffers.get(maskId));
     const outBuf = this.buffers.get(outId);
     if (!qBuf || !kBuf || !vBuf || !maskBuf || !outBuf) return;
+    if (encSeq > 2048) throw new RangeError('cross attention supports at most 2048 keys');
+    if (maskId !== 0 && maskBuf.size < batch * encSeq * Uint32Array.BYTES_PER_ELEMENT) {
+      throw new RangeError(`attention mask requires ${batch * encSeq} u32 entries`);
+    }
+    const tiled = headDim === 64 && decSeq >= 8;
 
     // Params: dec_seq, enc_seq, num_heads, head_dim, scale, has_mask (24 bytes)
     const scale = 1.0 / Math.sqrt(headDim);
@@ -1829,10 +1903,10 @@ export class WebGPUOps {
 
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
-    pass.setPipeline(this.pipelines.crossAttention);
+    pass.setPipeline(tiled ? this.pipelines.crossAttentionTiled64 : this.pipelines.crossAttention);
     pass.setBindGroup(0, bindGroup);
-    // Dispatch (num_heads, batch, dec_seq) workgroups
-    pass.dispatchWorkgroups(numHeads, batch, decSeq);
+    // The tiled schedule shares each K/V tile across sixteen query rows.
+    pass.dispatchWorkgroups(numHeads, batch, tiled ? Math.ceil(decSeq / 16) : decSeq);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
 
@@ -1952,6 +2026,9 @@ export class WebGPUOps {
       case 'modern_op':
         this._dispatchModern(msg.input, msg.indices, msg.out, msg.len, msg.mode, msg.dim, msg.stride, msg.offset, msg.seq, msg.theta);
         break;
+      case 'conv1d_im2col':
+        this._dispatchConv1dIm2col(msg.input, msg.out, msg.len, msg.channels, msg.time, msg.kernel, msg.stride, msg.padding, msg.outTime, msg.timeMajor);
+        break;
       case 'matmul_transb_f16':
         this._dispatchMatmul('matmulTransBF16', msg.a, msg.b, msg.out, msg.m, msg.n, msg.k);
         break;
@@ -1973,23 +2050,16 @@ export class WebGPUOps {
         break;
       }
 
-      case 'upload': {
-        const buf = this.buffers.get(msg.id);
-        if (buf) {
-          const size = toJsIndex(msg.size, 'GPU upload size');
-          const src = new Uint8Array(sab, dataOffset, size);
-          this.device.queue.writeBuffer(buf, 0, src);
-        }
-        break;
-      }
-
       case 'write_buffer_at_offset': {
         const buf = this.buffers.get(msg.id);
-        if (buf) {
-          const size = toJsIndex(msg.sizeBytes, 'GPU upload size');
-          const offset = toJsIndex(msg.offsetBytes, 'GPU buffer offset');
-          const src = new Uint8Array(sab, dataOffset, size);
-          this.device.queue.writeBuffer(buf, offset, src);
+        const size = toJsIndex(msg.sizeBytes, 'GPU upload size');
+        const offset = toJsIndex(msg.offsetBytes, 'GPU buffer offset');
+        if (!buf || !Number.isSafeInteger(size) || size < 0 || size % 4 !== 0 ||
+            !Number.isSafeInteger(offset) || offset < 0 || offset % 4 !== 0 ||
+            size > sab.byteLength - dataOffset || offset > buf.size || size > buf.size - offset) {
+          result = -1;
+        } else if (size > 0) {
+          this.device.queue.writeBuffer(buf, offset, new Uint8Array(sab, dataOffset, size));
         }
         break;
       }
@@ -2015,7 +2085,8 @@ export class WebGPUOps {
             const encoder = this.device.createCommandEncoder();
             encoder.copyBufferToBuffer(buf, offset, staging, 0, size);
             this.device.queue.submit([encoder.finish()]);
-            await this.device.queue.onSubmittedWorkDone();
+            // mapAsync waits for the submitted copy into this staging buffer.
+            // A second queue-wide fence adds a round trip on every decoded token.
             await staging.mapAsync(GPUMapMode.READ);
             mapped = true;
             const bytes = new Uint8Array(staging.getMappedRange());

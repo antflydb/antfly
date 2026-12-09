@@ -65,6 +65,8 @@ pub fn sameColumnType(a: Column, b: Column) bool {
 pub const TransactionStatus = enum(u8) { idle = 'I', in_transaction = 'T', failed = 'E' };
 
 pub const Identity = struct {
+    // Borrowed from the authenticated identity until release.
+    principal: ?[]const u8 = null,
     renewable: bool = false,
     context: *anyopaque,
     release: *const fn (*anyopaque, std.mem.Allocator) void,
@@ -96,6 +98,9 @@ pub const Request = struct {
     /// the describe/execute arena; backend-owned execution scratch/results can
     /// release memory independently instead of nesting under that arena.
     scratch_allocator: ?std.mem.Allocator = null,
+    /// Independently owned native results held by a portal or SQL cursor
+    /// must share its retained budget, including nested SQL EXECUTE.
+    retained_result_allocator: ?std.mem.Allocator = null,
     parameters: []const std.json.Value = &.{},
     parameter_cells: ?[]const @import("antfly_local_sources").sql_scalar.Datum = null,
     parameter_owner: ?@import("antfly_local_sources").sql_parameter_frame.PayloadLease = null,
@@ -130,6 +135,15 @@ pub const Request = struct {
     setting_overlay: []const @import("antfly_local_sources").sql_setting_catalog.OverlayEntry = &.{},
     sequence_state: ?@import("antfly_local_sources").sql_sequence_session.Borrowed = null,
     setting_baseline: ?[]const @import("antfly_local_sources").sql_setting_catalog.OverlayEntry = null,
+
+    pub fn workContext(self: *const Request, alloc: std.mem.Allocator) @import("antfly_local_sources").sql_numeric_value.Context {
+        return .{ .alloc = alloc, .remaining = std.math.maxInt(u64), .ptr = @constCast(self), .checkpoint = checkpoint };
+    }
+
+    fn checkpoint(raw: ?*anyopaque) anyerror!void {
+        const self: *const Request = @ptrCast(@alignCast(raw.?));
+        try self.check();
+    }
 
     pub fn check(self: Request) !void {
         try self.io.checkCancel();

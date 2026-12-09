@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -85,73 +84,12 @@ def _bootstrap_empty(cluster: HACluster) -> None:
     assert topology["catalog"]["ranges"] == []
     assert topology["replicas"] == []
 
-    def flags(values):
-        return [
-            part
-            for key, value in values.items()
-            for part in ("--" + key.replace("_", "-"), str(value))
-        ]
-
-    common = {
-        "generation": generation,
-        "slot": "standby-a",
-        "capture_receipt_sha256": capture["capture_receipt_sha256"],
-        **binding,
-    }
-    identity = {
-        "ha_cluster_id": cluster.primary.cluster_id,
-        "ha_shard_id": 0,
-        "ha_table_id": 0,
-        "ha_timeline_id": cluster.primary.timeline_id,
-        "ha_epoch": cluster.primary.epoch,
-    }
-
-    def artifact(action, **values):
-        result = subprocess.run(
-            [
-                cluster.primary.binary,
-                "standby",
-                "artifact",
-                action,
-                *flags({**common, **values}),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=90,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
-        return json.loads(result.stdout)
-
-    # Use the same file-backed object-store transport supported by operator
-    # fixtures. Never copy the primary's live catalog into the standby.
-    location = (cluster.root / "object-store").as_uri()
-    artifact(
-        "publish",
-        location=location,
-        manifest=capture["manifest_path"],
-        content_root=capture["content_root"],
-        capture_receipt=Path(capture["generation_root"]) / "COMPLETE.json",
-    )
-    staging = cluster.root / "standby-staging"
-    target = cluster.standby.node_root / "standby-generations"
-    artifact("restore", location=location, staging_root=staging, **identity)
-    activated = artifact(
-        "activate",
-        staging_root=staging,
-        target_root=target,
-        target_local_node_id=1,
-        target_replica_id=1,
-        **identity,
+    activated, target = cluster.materialize_captured_seed(
+        capture, generation, "standby-a", binding
     )
     # Repeating activation must reuse the exact published generation.
-    repeated = artifact(
-        "activate",
-        staging_root=staging,
-        target_root=target,
-        target_local_node_id=1,
-        target_replica_id=1,
-        **identity,
+    repeated = cluster.activate_captured_seed(
+        capture, generation, "standby-a", binding, target
     )
     assert repeated["generation_path"] == activated["generation_path"]
 
@@ -173,7 +111,7 @@ def _bootstrap_empty(cluster: HACluster) -> None:
             )
         },
     }
-    cluster.standby.extra_runtime_args += flags(
+    cluster.standby.extra_runtime_args += cluster.cli_flags(
         {"hot_standby_startup_" + key: value for key, value in startup.items()}
     )
     cluster.primary.admin_post(

@@ -55,6 +55,7 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
     defer parsed.deinit();
 
+    if (parsed.value != .object) return error.InvalidWhisperConfig;
     const obj = parsed.value.object;
     var config = Config{};
 
@@ -140,14 +141,14 @@ pub fn parseGgufMetadata(view: gguf_metadata.View) ?Config {
 
 fn jsonU32(val: std.json.Value) ?u32 {
     return switch (val) {
-        .integer => |i| @intCast(i),
+        .integer => |i| std.math.cast(u32, i),
         else => null,
     };
 }
 
 fn jsonI32(val: std.json.Value) ?i32 {
     return switch (val) {
-        .integer => |i| @intCast(i),
+        .integer => |i| std.math.cast(i32, i),
         else => null,
     };
 }

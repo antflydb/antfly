@@ -34,7 +34,6 @@ class CreateGraphIndexRequest:
         version (int | Unset): Version of the index implementation. Defaults to 0. Default: 0.
         enrichments (list[EnrichmentConfig] | Unset): Inline managed enrichment definitions required by this index.
         ttl (GraphTtlConfig | Unset):
-        ttl_duration (str | Unset): Compatibility alias for ttl.duration. Do not specify together with ttl.
         metrics (GraphIndexConfigMetrics | Unset): Named published graph metrics. Serverless supports background refresh
             only and limits configurations to 16 metrics per graph, 64 total per publication, 64 types per filter, and 128
             UTF-8 bytes per metric name.
@@ -68,7 +67,6 @@ class CreateGraphIndexRequest:
     version: int | Unset = 0
     enrichments: list[EnrichmentConfig] | Unset = UNSET
     ttl: GraphTtlConfig | Unset = UNSET
-    ttl_duration: str | Unset = UNSET
     metrics: GraphIndexConfigMetrics | Unset = UNSET
     sources: list[GraphArtifactSourceConfig] | Unset = UNSET
     summarizer: GeneratorConfig | Unset = UNSET
@@ -98,8 +96,6 @@ class CreateGraphIndexRequest:
         ttl: dict[str, Any] | Unset = UNSET
         if not isinstance(self.ttl, Unset):
             ttl = self.ttl.to_dict()
-
-        ttl_duration = self.ttl_duration
 
         metrics: dict[str, Any] | Unset = UNSET
         if not isinstance(self.metrics, Unset):
@@ -161,8 +157,6 @@ class CreateGraphIndexRequest:
             field_dict["enrichments"] = enrichments
         if ttl is not UNSET:
             field_dict["ttl"] = ttl
-        if ttl_duration is not UNSET:
-            field_dict["ttl_duration"] = ttl_duration
         if metrics is not UNSET:
             field_dict["metrics"] = metrics
         if sources is not UNSET:
@@ -220,8 +214,6 @@ class CreateGraphIndexRequest:
             ttl = UNSET
         else:
             ttl = GraphTtlConfig.from_dict(_ttl)
-
-        ttl_duration = d.pop("ttl_duration", UNSET)
 
         _metrics = d.pop("metrics", UNSET)
         metrics: GraphIndexConfigMetrics | Unset
@@ -295,7 +287,6 @@ class CreateGraphIndexRequest:
             version=version,
             enrichments=enrichments,
             ttl=ttl,
-            ttl_duration=ttl_duration,
             metrics=metrics,
             sources=sources,
             summarizer=summarizer,

@@ -14,33 +14,37 @@
 // limitations under the License.
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { closeSync, openSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { closeSync, constants, openSync } from "node:fs";
+import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 /** Each schema generation owns a fresh real server; no unrelated table-retirement work. */
-export async function createRemoteServer(binary: string) {
+export async function createRemoteServer(binary: string, baseline?: string) {
   const directory = await mkdtemp(join(tmpdir(), "antfly-auth-remote-"));
+  const data = join(directory, "data");
   let child: ChildProcess | undefined;
   let url = "";
   async function stop() {
-    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
-    const exited = new Promise<void>((resolve) => child!.once("exit", () => resolve()));
-    child.kill("SIGTERM");
-    let timer: ReturnType<typeof setTimeout>;
+    const active = child;
+    if (!active?.pid || active.exitCode !== null || active.signalCode !== null) return;
+    const exited = new Promise<void>((resolve) => active.once("exit", () => resolve()));
+    active.kill("SIGTERM");
+    let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
       exited,
       new Promise<void>((resolve) => {
         timer = setTimeout(resolve, 5000);
       }),
     ]);
-    clearTimeout(timer!);
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGKILL");
+    clearTimeout(timer);
+    if (active.exitCode === null && active.signalCode === null) {
+      active.kill("SIGKILL");
       await exited;
+      return false;
     }
+    return active.exitCode === 0;
   }
   async function start() {
     await stop();
@@ -59,15 +63,7 @@ export async function createRemoteServer(binary: string) {
     const fd = openSync(logfile, "w");
     child = spawn(
       resolve(binary),
-      [
-        "standalone",
-        "--port",
-        String(port),
-        "--health",
-        "false",
-        "--data-dir",
-        join(directory, "data"),
-      ],
+      ["standalone", "--port", String(port), "--health", "false", "--data-dir", data],
       { stdio: ["ignore", fd, fd] }
     );
     closeSync(fd);
@@ -89,6 +85,7 @@ export async function createRemoteServer(binary: string) {
     throw new Error(`Disposable server did not start: ${await readFile(logfile, "utf8")}`);
   }
   try {
+    if (baseline) await cp(baseline, data, { recursive: true, mode: constants.COPYFILE_FICLONE });
     await start();
   } catch (error) {
     await stop();
@@ -98,6 +95,10 @@ export async function createRemoteServer(binary: string) {
   return {
     get url() {
       return url;
+    },
+    async saveBaseline(destination: string) {
+      if (!(await stop())) throw new Error("Schema fixture did not stop gracefully");
+      await cp(data, destination, { recursive: true, mode: constants.COPYFILE_FICLONE });
     },
     async close() {
       await stop();

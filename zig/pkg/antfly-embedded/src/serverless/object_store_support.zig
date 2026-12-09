@@ -97,18 +97,17 @@ pub fn gcsConfigAlloc(alloc: Allocator, maybe_options: ?GcsOptions) !object_stor
             var auth_cfg_owned = true;
             errdefer if (auth_cfg_owned) auth_cfg.deinit(alloc);
             const source = try alloc.create(google_auth.CachedTokenSource);
-            errdefer alloc.destroy(source);
+            var source_allocation_owned = true;
+            errdefer if (source_allocation_owned) alloc.destroy(source);
             source.* = try google_auth.CachedTokenSource.init(alloc, auth_cfg);
             auth_cfg_owned = false;
             var source_owned = true;
-            errdefer if (source_owned) {
-                source.deinit();
-                alloc.destroy(source);
-            };
+            errdefer if (source_owned) source.deinit();
             var result = try object_storage.Gcs.jsonApiClientConfigAlloc(alloc);
             errdefer result.deinit(alloc);
             result.auth = .{ .google_token_source = source };
             source_owned = false;
+            source_allocation_owned = false;
             if (options.project_id orelse discovered_project) |project_id| {
                 result.project_id = try alloc.dupe(u8, project_id);
             }
@@ -117,16 +116,19 @@ pub fn gcsConfigAlloc(alloc: Allocator, maybe_options: ?GcsOptions) !object_stor
     };
     errdefer cfg.deinit(alloc);
     if (options.endpoint) |endpoint| {
+        const replacement = try alloc.dupe(u8, endpoint);
         alloc.free(cfg.endpoint);
-        cfg.endpoint = try alloc.dupe(u8, endpoint);
+        cfg.endpoint = replacement;
     }
     if (options.upload_endpoint) |upload_endpoint| {
+        const replacement = try alloc.dupe(u8, upload_endpoint);
         alloc.free(cfg.upload_endpoint);
-        cfg.upload_endpoint = try alloc.dupe(u8, upload_endpoint);
+        cfg.upload_endpoint = replacement;
     }
     if (options.project_id) |project_id| {
+        const replacement = try alloc.dupe(u8, project_id);
         if (cfg.project_id) |owned| alloc.free(owned);
-        cfg.project_id = try alloc.dupe(u8, project_id);
+        cfg.project_id = replacement;
     }
     return cfg;
 }
@@ -229,12 +231,15 @@ pub const OpenedObjectStore = struct {
         fs.* = try object_storage.FilesystemObjectStorage.init(alloc, if (manifest) std.fs.path.dirname(path) orelse "." else path);
 
         var owned_client = fs.client();
+        errdefer owned_client.deinit();
         if (options.ensure_bucket and !(try owned_client.bucketExists(bucket))) try owned_client.makeBucket(bucket);
+        const owned_bucket = try alloc.dupe(u8, bucket);
+        errdefer alloc.free(owned_bucket);
         return .{
             .alloc = alloc,
             .client = owned_client,
             .fs_client = fs,
-            .bucket = try alloc.dupe(u8, bucket),
+            .bucket = owned_bucket,
             .prefix = try alloc.dupe(u8, if (manifest) std.fs.path.basename(path) else ""),
         };
     }
@@ -265,7 +270,8 @@ pub const OpenedObjectStore = struct {
             try object_storage.Gcs.jsonApiClientConfigWithBearerTokenAlloc(alloc, token, null)
         else
             try object_storage.Gcs.jsonApiClientConfigFromEnvWithAuthoritiesAlloc(alloc, null, options.io, null);
-        errdefer cfg.deinit(alloc);
+        var cfg_owned = true;
+        errdefer if (cfg_owned) cfg.deinit(alloc);
         if (options.gcs_endpoint) |endpoint| {
             const owned = try alloc.dupe(u8, endpoint);
             alloc.free(cfg.endpoint);
@@ -278,6 +284,7 @@ pub const OpenedObjectStore = struct {
         }
         if (options.io) |io| cfg.io = io;
         gcs.* = try object_storage.Gcs.JsonApiClient.init(alloc, cfg);
+        cfg_owned = false;
         if (gcs.owned_httpx) |transport| {
             transport.client.config.request_limit = options.requests;
             transport.client.config.query_request_limit = options.query_requests;
@@ -286,12 +293,15 @@ pub const OpenedObjectStore = struct {
         }
 
         var owned_client = gcs.client();
+        errdefer owned_client.deinit();
         if (options.ensure_bucket and !(try owned_client.bucketExists(bucket))) try owned_client.makeBucket(bucket);
+        const owned_bucket = try alloc.dupe(u8, bucket);
+        errdefer alloc.free(owned_bucket);
         return .{
             .alloc = alloc,
             .client = owned_client,
             .gcs_client = gcs,
-            .bucket = try alloc.dupe(u8, bucket),
+            .bucket = owned_bucket,
             .prefix = try alloc.dupe(u8, prefix),
         };
     }
@@ -438,11 +448,13 @@ pub const OpenedObjectStore = struct {
     ) !OpenedObjectStore {
         var owned_client = client;
         if (options.ensure_bucket and !(try owned_client.bucketExists(bucket))) try owned_client.makeBucket(bucket);
+        const owned_bucket = try alloc.dupe(u8, bucket);
+        errdefer alloc.free(owned_bucket);
         return .{
             .alloc = alloc,
             .client = owned_client,
             .owns_client = false,
-            .bucket = try alloc.dupe(u8, bucket),
+            .bucket = owned_bucket,
             .prefix = try alloc.dupe(u8, prefix),
         };
     }
@@ -528,4 +540,75 @@ test "external lake provider clients preserve explicit GCS endpoint and bearer c
     try std.testing.expectEqualStrings("http://127.0.0.1:1/storage/v1", cfg.endpoint);
     try std.testing.expectEqualStrings("http://127.0.0.1:1/upload/storage/v1", cfg.upload_endpoint);
     try std.testing.expectEqualStrings("local-test-only", cfg.auth.bearer_token);
+}
+
+test "lake store opening retires filesystem client at every allocation failure" {
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    const uri = try std.fmt.allocPrint(std.testing.allocator, "file://.zig-cache/tmp/{s}", .{directory.sub_path});
+    defer std.testing.allocator.free(uri);
+    const Fixture = struct {
+        fn open(allocator: Allocator, source: []const u8) !void {
+            var store = try OpenedObjectStore.initFileUriWithOptions(allocator, source, "existing", .{ .ensure_bucket = false });
+            defer store.deinit();
+            try std.testing.expectEqualStrings("existing", store.bucket);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.open, .{uri});
+}
+
+test "lake store opening preserves GCS config ownership when overriding endpoints" {
+    const Fixture = struct {
+        fn open(allocator: Allocator) !void {
+            var cfg = try gcsConfigAlloc(allocator, .{
+                .credential_source = .bearer_token,
+                .bearer_token = "test-token",
+                .endpoint = "http://localhost/storage",
+                .upload_endpoint = "http://localhost/upload",
+                .project_id = "test-project",
+            });
+            defer cfg.deinit(allocator);
+            try std.testing.expectEqualStrings("test-project", cfg.project_id.?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.open, .{});
+}
+
+test "lake store opening retires GCS client and transferred config at every allocation failure" {
+    const Fixture = struct {
+        fn open(allocator: Allocator) !void {
+            var store = try OpenedObjectStore.initGcsUriWithBearerTokenAndOptions(allocator, "existing", "lake/prefix", "test-token", .{ .ensure_bucket = false });
+            defer store.deinit();
+            try std.testing.expectEqualStrings("lake/prefix", store.prefix);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.open, .{});
+}
+
+test "lake store opening retires S3 client at every allocation failure" {
+    const Fixture = struct {
+        fn open(allocator: Allocator) !void {
+            var store = try OpenedObjectStore.initS3UriWithOverridesAndOptions(allocator, "existing", "lake/prefix", .{ .endpoint = "http://127.0.0.1:1", .use_ssl = false, .region = "us-east-1", .access_key_id = "test-id", .secret_access_key = "test-secret" }, .{ .ensure_bucket = false });
+            defer store.deinit();
+            try std.testing.expectEqualStrings("lake/prefix", store.prefix);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.open, .{});
+}
+
+test "lake store opening frees partial names without destroying borrowed client" {
+    var memory = object_storage.MemoryObjectStorage.init(std.testing.allocator);
+    defer memory.deinit();
+    var client = memory.client();
+    try client.makeBucket("existing");
+    const Fixture = struct {
+        fn open(allocator: Allocator, borrowed: object_storage.ObjectStorage) !void {
+            var store = try OpenedObjectStore.initWithClientOptions(allocator, borrowed, "existing", "lake/prefix", .{ .ensure_bucket = false });
+            defer store.deinit();
+            try std.testing.expect(!store.owns_client);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.open, .{client});
+    // A rejected opening must neither destroy nor replace its producer.
+    try std.testing.expect(try client.bucketExists("existing"));
 }

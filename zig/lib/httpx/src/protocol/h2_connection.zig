@@ -55,7 +55,7 @@ pub const H2Connection = struct {
     peer_settings: Http2Settings,
     is_server: bool,
     goaway_sent: bool = false,
-    goaway_received: bool = false,
+    goaway_received: std.atomic.Value(bool) = .init(false),
     last_peer_stream_id: u31 = 0,
     /// Highest peer-initiated stream ID we have processed (for GOAWAY, RFC 7540 §6.8).
     last_processed_stream_id: u31 = 0,
@@ -68,7 +68,8 @@ pub const H2Connection = struct {
 
     /// Signaled when send window increases (WINDOW_UPDATE received), allowing
     /// writeDataBlocking to wake up and send more data.
-    send_window_event: Io.Event = .unset,
+    transport_closed: bool = false, // Protected by write_mutex.
+    send_window_generation: std.atomic.Value(u32) = .init(0),
 
     /// Maximum bytes of DATA payload allowed per stream. 0 = unlimited.
     /// Set from ServerConfig.max_body_size or ClientConfig.max_response_size.
@@ -221,15 +222,16 @@ pub const H2Connection = struct {
     // ---------------------------------------------------------------
 
     /// Resets CONTINUATION reassembly state after an error.
-    /// payload is freed by the caller's errdefer, not here.
     fn resetContinuation(self: *Self) void {
         self.continuation_stream_id = null;
+        self.continuation_flags = 0;
         self.continuation_buf.clearRetainingCapacity();
     }
 
     /// Reads one HTTP/2 frame. Handles CONTINUATION reassembly.
     /// Returns the complete frame; caller owns the payload memory.
     pub fn readFrame(self: *Self, reader: anytype) !Frame {
+        errdefer self.resetContinuation();
         while (true) {
             var hdr_buf: [9]u8 = undefined;
             try readExact(reader, &hdr_buf);
@@ -238,62 +240,47 @@ pub const H2Connection = struct {
             // Enforce MAX_FRAME_SIZE (RFC 7540 §4.2).
             if (hdr.length > self.local_settings.max_frame_size) return error.FrameSizeError;
 
+            if (self.continuation_stream_id) |stream_id| {
+                if (hdr.frame_type != .continuation or hdr.stream_id != stream_id) return error.ProtocolError;
+                try self.readHeaderFragment(reader, hdr.length);
+                if (hdr.flags & FLAG_END_HEADERS == 0) continue;
+
+                const assembled = try self.continuation_buf.toOwnedSlice(self.allocator);
+                const flags = self.continuation_flags | FLAG_END_HEADERS;
+                self.resetContinuation();
+                return .{
+                    .header = .{ .length = @intCast(assembled.len), .frame_type = .headers, .flags = flags, .stream_id = stream_id },
+                    .payload = assembled,
+                };
+            }
+            if (hdr.frame_type == .headers and hdr.flags & FLAG_END_HEADERS == 0) {
+                try self.readHeaderFragment(reader, hdr.length);
+                const padded = hdr.flags & FLAG_PADDED != 0;
+                const prefix: usize = @as(usize, @intFromBool(padded)) + @as(usize, if (hdr.flags & FLAG_PRIORITY != 0) 5 else 0);
+                if (hdr.length < prefix) return error.InvalidFrame;
+                if (padded) {
+                    // Padding belongs to the first frame. Keep its length field
+                    // and priority bytes valid when subsequent HPACK bytes arrive.
+                    const padding = self.continuation_buf.items[0];
+                    if (padding > hdr.length - prefix) return error.InvalidFrame;
+                    self.continuation_buf.items.len -= padding;
+                    self.continuation_buf.items[0] = 0;
+                }
+                self.continuation_stream_id = hdr.stream_id;
+                self.continuation_flags = hdr.flags;
+                continue;
+            }
+
             const payload = try self.allocator.alloc(u8, hdr.length);
             errdefer self.allocator.free(payload);
             try readExact(reader, payload);
-
-            // CONTINUATION reassembly (RFC 7540 §6.10).
-            if (self.continuation_stream_id) |cont_id| {
-                if (hdr.frame_type != .continuation or hdr.stream_id != cont_id) {
-                    // payload freed by errdefer above.
-                    return error.ProtocolError;
-                }
-                // Cap reassembly to prevent CONTINUATION bombs.
-                if (self.continuation_buf.items.len + payload.len > max_continuation_size) {
-                    // payload freed by errdefer above.
-                    self.resetContinuation();
-                    return error.HeaderBlockTooLarge;
-                }
-                self.continuation_buf.appendSlice(self.allocator, payload) catch |err| {
-                    self.resetContinuation();
-                    return err;
-                };
-                self.allocator.free(payload);
-
-                if (hdr.flags & FLAG_END_HEADERS != 0) {
-                    const assembled = try self.continuation_buf.toOwnedSlice(self.allocator);
-                    const stream_id = cont_id;
-                    const flags = self.continuation_flags | FLAG_END_HEADERS;
-                    self.continuation_stream_id = null;
-                    self.continuation_flags = 0;
-                    return .{
-                        .header = .{
-                            .length = @intCast(assembled.len),
-                            .frame_type = .headers,
-                            .flags = flags,
-                            .stream_id = stream_id,
-                        },
-                        .payload = assembled,
-                    };
-                }
-                continue;
-            }
-
-            // Check if this HEADERS frame needs CONTINUATION reassembly.
-            if (hdr.frame_type == .headers and hdr.flags & FLAG_END_HEADERS == 0) {
-                self.continuation_stream_id = hdr.stream_id;
-                self.continuation_flags = hdr.flags;
-                self.continuation_buf.clearRetainingCapacity();
-                self.continuation_buf.appendSlice(self.allocator, payload) catch |err| {
-                    self.resetContinuation();
-                    return err;
-                };
-                self.allocator.free(payload);
-                continue;
-            }
-
             return .{ .header = hdr, .payload = payload };
         }
+    }
+
+    fn readHeaderFragment(self: *Self, reader: anytype, length: usize) !void {
+        if (length > max_continuation_size - self.continuation_buf.items.len) return error.HeaderBlockTooLarge;
+        try readExact(reader, try self.continuation_buf.addManyAsSlice(self.allocator, length));
     }
 
     /// Writes a single frame (header + payload).
@@ -308,6 +295,11 @@ pub const H2Connection = struct {
         const hdr_bytes = hdr.serialize();
         try writer.writeAll(&hdr_bytes);
         if (payload.len > 0) try writer.writeAll(payload);
+        // A buffered TLS transport must publish the whole frame before the
+        // owner waits for a reply or flow-control credit.
+        const W = @TypeOf(writer);
+        const T = if (@typeInfo(W) == .pointer) std.meta.Child(W) else W;
+        if (@hasDecl(T, "flushFrame")) try writer.flushFrame();
     }
 
     /// Sends HEADERS (+ CONTINUATION if needed), splitting at MAX_FRAME_SIZE.
@@ -368,6 +360,11 @@ pub const H2Connection = struct {
         if (end_stream) stream.sendEndStream();
     }
 
+    pub fn notifySendCredit(self: *Self, io: Io) void {
+        _ = self.send_window_generation.fetchAdd(1, .release);
+        io.futexWake(u32, &self.send_window_generation.raw, std.math.maxInt(u32));
+    }
+
     /// Sends DATA frame(s) with flow-control back-pressure. Unlike `writeData`,
     /// this method blocks (yields the fiber) when the send window is exhausted,
     /// waiting for WINDOW_UPDATE frames from the peer.
@@ -375,9 +372,13 @@ pub const H2Connection = struct {
     /// **Caller must hold `write_mutex`**. The mutex is temporarily released
     /// while waiting for window space so the receive loop can process frames.
     pub fn writeDataBlocking(self: *Self, writer: anytype, stream_id: u31, data: []const u8, end_stream: bool) !void {
-        const max_size = self.peer_settings.max_frame_size;
+        return self.writeDataWithCredit(writer, stream_id, data, end_stream, null);
+    }
 
+    /// An exclusive inline connection can pump the peer for credit itself.
+    pub fn writeDataWithCredit(self: *Self, writer: anytype, stream_id: u31, data: []const u8, end_stream: bool, pump: anytype) !void {
         var offset: usize = 0;
+        var stall_deadline: ?Io.Timeout = null;
         while (offset < data.len) {
             const stream = self.stream_manager.getStream(stream_id) orelse return error.InvalidStreamId;
             if (stream.responseWriteError(self.is_server)) |err| return err;
@@ -388,28 +389,28 @@ pub const H2Connection = struct {
             const sw: usize = if (stream.send_window > 0) @intCast(stream.send_window) else 0;
             const cw: usize = if (self.stream_manager.connection_send_window > 0) @intCast(self.stream_manager.connection_send_window) else 0;
             const window = @min(sw, cw);
-            const chunk_size = @min(remaining, @min(window, max_size));
+            const chunk_size = @min(remaining, @min(window, self.peer_settings.max_frame_size));
 
             if (chunk_size == 0) {
-                // Window exhausted — release mutex, wait for WINDOW_UPDATE, reacquire.
-                {
-                    self.write_mutex.unlock(self.io);
-                    defer self.write_mutex.lockUncancelable(self.io);
-                    self.send_window_event.reset();
-                    // Re-check after reset (receive loop may have updated between our check and reset).
-                    const s2 = self.stream_manager.getStream(stream_id) orelse return error.InvalidStreamId;
-                    if (s2.responseWriteError(self.is_server)) |err| return err;
-                    const sw2: usize = if (s2.send_window > 0) @intCast(s2.send_window) else 0;
-                    const cw2: usize = if (self.stream_manager.connection_send_window > 0) @intCast(self.stream_manager.connection_send_window) else 0;
-                    if (sw2 == 0 or cw2 == 0) {
-                        self.send_window_event.waitTimeout(self.io, self.send_window_timeout) catch |err| switch (err) {
-                            error.Timeout => return error.Timeout,
-                            error.Canceled => return error.Canceled,
-                        };
-                    }
+                if (stall_deadline == null) stall_deadline = self.send_window_timeout.toDeadline(self.io);
+                if (stall_deadline.?.toDurationFromNow(self.io)) |duration| {
+                    if (duration.raw.toNanoseconds() <= 0) return error.Timeout;
                 }
+                if (comptime @TypeOf(pump) != @TypeOf(null)) {
+                    try pump.readForCredit(self, writer, stall_deadline.?);
+                    continue;
+                }
+                const generation = self.send_window_generation.load(.acquire);
+                self.write_mutex.unlock(self.io);
+                {
+                    defer self.write_mutex.lockUncancelable(self.io);
+                    try self.io.futexWaitTimeout(u32, &self.send_window_generation.raw, generation, stall_deadline.?);
+                }
+                // Spurious wakes and competing streams cannot replace the
+                // original stall deadline. State is rechecked under the lock.
                 continue;
             }
+            stall_deadline = null;
 
             const chunk_i32: i32 = @intCast(chunk_size);
             try stream.updateSendWindow(-chunk_i32);
@@ -448,6 +449,7 @@ pub const H2Connection = struct {
             return;
         }
         try self.applyPeerSettings(frame.payload);
+        self.notifySendCredit(self.io);
         try self.sendSettingsAck(writer);
     }
 
@@ -510,7 +512,7 @@ pub const H2Connection = struct {
             };
         }
         // Wake any fiber blocked in writeDataBlocking waiting for window space.
-        self.send_window_event.set(self.io);
+        self.notifySendCredit(self.io);
     }
 
     /// Handles a received GOAWAY frame. Signals streams above the peer's
@@ -519,11 +521,12 @@ pub const H2Connection = struct {
     pub fn handleGoaway(self: *Self, frame: *const Frame) !void {
         if (frame.payload.len < 8) return error.FrameSizeError;
         const received_last_stream_id: u31 = @intCast(mem.readInt(u32, frame.payload[0..4], .big) & 0x7FFFFFFF);
-        self.last_peer_stream_id = if (self.goaway_received)
+        self.last_peer_stream_id = if (self.goaway_received.load(.acquire))
             @min(self.last_peer_stream_id, received_last_stream_id)
         else
             received_last_stream_id;
-        self.goaway_received = true;
+        defer self.notifySendCredit(self.io);
+        self.goaway_received.store(true, .release);
 
         // Signal streams above last_stream_id — they were never processed.
         var it = self.stream_manager.streams.iterator();
@@ -550,7 +553,7 @@ pub const H2Connection = struct {
     pub fn peerGoawayState(self: *Self) PeerGoawayState {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
-        if (!self.goaway_received) return .none;
+        if (!self.goaway_received.load(.acquire)) return .none;
         var it = self.stream_manager.streams.iterator();
         while (it.next()) |entry| {
             const stream = entry.value_ptr.*;
@@ -571,7 +574,7 @@ pub const H2Connection = struct {
     /// Returns true if the connection is draining (GOAWAY sent or received)
     /// and no streams are still open.
     pub fn isDrained(self: *const Self) bool {
-        return (self.goaway_sent or self.goaway_received) and
+        return (self.goaway_sent or self.goaway_received.load(.acquire)) and
             self.stream_manager.activeStreamCount() == 0;
     }
 
@@ -809,6 +812,18 @@ pub const H2Connection = struct {
     // Per-stream mailbox delivery and frame pumping
     // ---------------------------------------------------------------
 
+    /// A closed stream still participates in connection-wide compression and
+    /// flow control. Discard payload ownership while preserving sibling state.
+    fn discardClosedStreamFrame(self: *Self, frame: *const Frame) !void {
+        if (frame.header.frame_type == .headers) {
+            const decoded = try self.decodeFrameHeaders(frame.payload, frame.header.flags);
+            stream_mod.freeDecodedHeaders(self.allocator, decoded.headers);
+        } else if (frame.header.frame_type == .data and frame.payload.len > 0) {
+            try self.stream_manager.updateConnectionRecvWindow(-@as(i32, @intCast(frame.payload.len)));
+        }
+        return error.ClosedStream;
+    }
+
     /// Delivers a stream-level frame to the target stream's mailbox.
     /// Copies payload data so the original frame can be freed afterward.
     /// HPACK decoding happens here (in the receive loop) to avoid concurrent
@@ -828,10 +843,10 @@ pub const H2Connection = struct {
             // fully processed and removed are a stream error, not a
             // connection error. Return ClosedStream so the caller can
             // send RST_STREAM(STREAM_CLOSED) without killing the connection.
-            if (sid <= self.stream_manager.max_closed_stream_id) return error.ClosedStream;
+            if (sid <= self.stream_manager.max_closed_stream_id) return self.discardClosedStreamFrame(frame);
 
             // RFC 7540 §5.1.2: Don't create new streams after GOAWAY.
-            if (self.goaway_received) return error.ProtocolError;
+            if (self.goaway_received.load(.acquire)) return error.ProtocolError;
 
             // RFC 7540 §5.1.1: Peer stream IDs must be monotonically increasing.
             if (is_peer_initiated) {
@@ -839,7 +854,7 @@ pub const H2Connection = struct {
                     self.stream_manager.next_client_stream_id
                 else
                     self.stream_manager.next_server_stream_id;
-                if (sid < last_seen) return error.ClosedStream;
+                if (sid < last_seen) return self.discardClosedStreamFrame(frame);
             }
 
             break :blk try self.stream_manager.getOrCreateStream(sid);
@@ -908,10 +923,10 @@ pub const H2Connection = struct {
 
                 if (stream.data_event) |ev| ev.set(self.io);
                 if (frame.header.flags & FLAG_END_STREAM != 0) {
-                    // RFC 7540 §8.1.2.6: HEADERS with END_STREAM and a
-                    // non-zero content-length is a stream error.
+                    // Initial HEADERS end an empty body. Trailers end all DATA
+                    // received so far. A rejected body may already be discarded.
                     if (stream.content_length) |cl| {
-                        if (cl != 0) {
+                        if (!stream.bodyCapacityFailed() and cl != stream.total_data_received) {
                             stream.stream_error = error.ContentLengthMismatch;
                             stream.completed = true;
                             if (stream.data_event) |ev2| ev2.set(self.io);
@@ -955,6 +970,12 @@ pub const H2Connection = struct {
                     // is a connection error. Return the error so the caller
                     // can send GOAWAY(FLOW_CONTROL_ERROR).
                     try self.stream_manager.updateConnectionRecvWindow(-data_len);
+                }
+                // The frame still consumes flow-control credit after body admission failed.
+                // Discard subsequent DATA while the handler sends the terminal response.
+                if (self.is_server and stream.bodyCapacityFailed()) {
+                    if (frame.header.flags & FLAG_END_STREAM != 0) stream.receiveEndStream();
+                    return;
                 }
                 // RFC 7540 §5.1: DATA on half-closed-remote or closed is a stream error.
                 // Checked after recv window decrement so flow control stays consistent.
@@ -1002,6 +1023,7 @@ pub const H2Connection = struct {
                 if (budget) |shared| {
                     if (!shared.tryReserve(data_payload.len)) {
                         stream.stream_error = error.BodyCapacityExceeded;
+                        if (self.is_server and frame.header.flags & FLAG_END_STREAM != 0) stream.receiveEndStream();
                         stream.completed = true;
                         if (stream.data_event) |ev| ev.set(self.io);
                         stream.completion_event.set(self.io);
@@ -1010,7 +1032,13 @@ pub const H2Connection = struct {
                 }
                 stream.data_buf.appendSlice(self.allocator, data_payload) catch |err| {
                     if (budget) |shared| shared.release(data_payload.len);
-                    return err;
+                    if (!self.is_server) return err;
+                    stream.stream_error = error.BodyBufferAllocationFailed;
+                    if (frame.header.flags & FLAG_END_STREAM != 0) stream.receiveEndStream();
+                    stream.completed = true;
+                    if (stream.data_event) |ev| ev.set(self.io);
+                    stream.completion_event.set(self.io);
+                    return;
                 };
                 if (budget) |shared| {
                     stream.data_budget = shared;
@@ -1051,6 +1079,7 @@ pub const H2Connection = struct {
                 if (stream.state == .closed) return;
                 stream.cancellation.store(true, .release);
                 stream.stream_error = error.StreamReset;
+                self.notifySendCredit(self.io);
                 stream.completed = true;
                 stream.reset();
                 stream.completion_event.set(self.io);
@@ -1073,9 +1102,9 @@ pub const H2Connection = struct {
             self.deliverToMailbox(&Frame{ .header = sf.header, .payload = sf.payload }) catch |err| switch (err) {
                 // RFC 7540 §5.1: late frame for a closed stream — send
                 // RST_STREAM(STREAM_CLOSED) but keep the connection alive.
-                // No WINDOW_UPDATE accumulation: deliverToMailbox returned
-                // before accepting the data, so no credit was consumed.
                 error.ClosedStream => {
+                    if (sf.header.frame_type == .data and sf.payload.len > 0)
+                        try self.accumulateWindowUpdate(writer, sf.header.stream_id, @intCast(sf.payload.len));
                     self.sendRstStream(writer, sf.header.stream_id, .stream_closed) catch {};
                     return sf.header.stream_id;
                 },
@@ -1083,8 +1112,6 @@ pub const H2Connection = struct {
             };
             // Accumulate WINDOW_UPDATE *after* successful delivery so the
             // credit matches the actual recv window decrement in deliverToMailbox.
-            // This avoids permanent window inflation when delivery fails
-            // (ClosedStream) after accumulateWindowUpdate has already flushed.
             if (sf.header.frame_type == .data and sf.payload.len > 0) {
                 try self.accumulateWindowUpdate(writer, sf.header.stream_id, @intCast(sf.payload.len));
             }
@@ -1097,7 +1124,7 @@ pub const H2Connection = struct {
                         // A server handler already waiting on this body can
                         // translate aggregate ingress exhaustion into a 429
                         // response, then reset the still-open remote half.
-                        const is_body_capacity = if (stream.stream_error) |err| err == error.BodyCapacityExceeded else false;
+                        const is_body_capacity = stream.bodyCapacityFailed();
                         if (!(is_body_capacity and stream.data_event != null)) {
                             const code: Http2ErrorCode = if (is_body_capacity)
                                 .enhance_your_calm
@@ -1145,6 +1172,8 @@ pub const H2Connection = struct {
                 // ensuring the shared hpack_decode_ctx is not accessed concurrently.
                 self.deliverToMailbox(&Frame{ .header = sf.header, .payload = sf.payload }) catch |err| switch (err) {
                     error.ClosedStream => {
+                        if (sf.header.frame_type == .data and sf.payload.len > 0)
+                            try self.accumulateWindowUpdate(writer, sf.header.stream_id, @intCast(sf.payload.len));
                         self.sendRstStream(writer, sf.header.stream_id, .stream_closed) catch {};
                         return sf.header.stream_id;
                     },
@@ -1160,7 +1189,7 @@ pub const H2Connection = struct {
                 if (sf.header.frame_type == .data) {
                     if (self.stream_manager.getStream(sf.header.stream_id)) |stream| {
                         if (stream.stream_error != null) {
-                            const is_body_capacity = if (stream.stream_error) |err| err == error.BodyCapacityExceeded else false;
+                            const is_body_capacity = stream.bodyCapacityFailed();
                             if (!(is_body_capacity and stream.data_event != null)) {
                                 const code: Http2ErrorCode = if (is_body_capacity)
                                     .enhance_your_calm
@@ -1228,11 +1257,13 @@ pub const H2Connection = struct {
     pub fn signalAllStreams(self: *Self, err: anyerror) void {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
+        defer self.notifySendCredit(self.io);
+        self.transport_closed = true;
         var it = self.stream_manager.streams.iterator();
         while (it.next()) |entry| {
             const s = entry.value_ptr.*;
             s.cancellation.store(true, .release);
-            if (!s.completed) {
+            if (s.state != .closed) {
                 s.stream_error = err;
                 s.completed = true;
                 if (s.data_event) |ev| ev.set(self.io);
@@ -1268,11 +1299,16 @@ pub const H2Connection = struct {
         } else if (@hasDecl(Child, "recv")) {
             return reader.recv(buf);
         } else if (Reader == *std.Io.Reader) {
-            var iov = [_][]u8{buf};
-            return reader.readVec(&iov) catch |err| switch (err) {
-                error.EndOfStream => @as(usize, 0),
-                else => err,
+            // Io.Reader can return zero after buffering input. Only an explicit
+            // EndOfStream is EOF; preserve the progress already in its buffer.
+            const bytes = reader.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => return 0,
+                else => return err,
             };
+            const n = @min(buf.len, bytes.len);
+            @memcpy(buf[0..n], bytes[0..n]);
+            reader.toss(n);
+            return n;
         } else {
             @compileError("readSome: reader must have .read() or .recv() method, got " ++ @typeName(Reader));
         }
@@ -1461,7 +1497,7 @@ test "GOAWAY handling" {
     defer frame.deinit(allocator);
 
     try conn.handleGoaway(&frame);
-    try std.testing.expect(conn.goaway_received);
+    try std.testing.expect(conn.goaway_received.load(.acquire));
     try std.testing.expectEqual(@as(u31, 7), conn.last_peer_stream_id);
 }
 
@@ -1548,6 +1584,23 @@ test "HEADERS with CONTINUATION reassembly" {
     try std.testing.expect(frame.header.flags & H2Connection.FLAG_END_HEADERS != 0);
     try std.testing.expect(frame.header.flags & H2Connection.FLAG_END_STREAM != 0);
     try std.testing.expectEqualSlices(u8, "hello world", frame.payload);
+}
+
+test "CONTINUATION preserves padded HEADERS priority and strips first-frame padding" {
+    const a = std.testing.allocator;
+    var wire = std.ArrayListUnmanaged(u8).empty;
+    defer wire.deinit(a);
+    const writer = testWriter(&wire, a);
+    var conn = H2Connection.initServer(a, std.testing.io);
+    defer conn.deinit();
+    const flags = H2Connection.FLAG_PADDED | H2Connection.FLAG_PRIORITY | H2Connection.FLAG_END_STREAM;
+    try conn.writeFrame(writer, .headers, flags, 1, &.{ 2, 0, 0, 0, 0, 15, 0x82, 0, 0 });
+    try conn.writeFrame(writer, .continuation, H2Connection.FLAG_END_HEADERS, 1, &.{0x84});
+    var reader = TestReader{ .data = wire.items };
+    var frame = try conn.readFrame(&reader);
+    defer frame.deinit(a);
+    try std.testing.expectEqual(flags | H2Connection.FLAG_END_HEADERS, frame.header.flags);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 15, 0x82, 0x84 }, frame.payload);
 }
 
 test "single HEADERS frame (no CONTINUATION)" {
@@ -2515,6 +2568,15 @@ test "CONTINUATION reassembly rejects oversized header block" {
     try std.testing.expect(server.continuation_stream_id == null);
     try std.testing.expectEqual(@as(usize, 0), server.continuation_buf.items.len);
 
+    // The opening fragment has the same cap, even if a larger frame was negotiated.
+    var opening = cont_hdr;
+    opening.frame_type = .headers;
+    opening.flags = 0;
+    const header = opening.serialize();
+    var first = TestReader{ .data = &header };
+    try std.testing.expectError(error.HeaderBlockTooLarge, server.readFrame(&first));
+    try std.testing.expect(server.continuation_stream_id == null);
+
     _ = writer;
 }
 
@@ -2524,7 +2586,7 @@ test "deliverToMailbox refuses new streams after GOAWAY" {
     defer server.deinit();
 
     // Simulate receiving GOAWAY.
-    server.goaway_received = true;
+    server.goaway_received.store(true, .release);
 
     // Try to deliver a HEADERS frame for a new stream.
     var frame = Frame{
@@ -2537,7 +2599,7 @@ test "deliverToMailbox refuses new streams after GOAWAY" {
     // Existing stream should still work.
     const stream = try server.stream_manager.getOrCreateStream(1);
     stream.state = .open;
-    server.goaway_received = true; // re-set after getOrCreateStream
+    server.goaway_received.store(true, .release); // re-set after getOrCreateStream
 
     var data_frame = Frame{
         .header = .{ .length = 5, .frame_type = .data, .flags = 0, .stream_id = 1 },
@@ -3344,7 +3406,6 @@ test "Frame.deinit frees zero-length payload" {
 test "CONTINUATION OOM resets state so connection can recover" {
     // Regression: OOM in continuation_buf.appendSlice left stale
     // continuation_stream_id and buffer, corrupting subsequent frames.
-    // Also verifies no double-free (errdefer handles payload free).
     const allocator = std.testing.allocator;
 
     // Build a HEADERS frame without END_HEADERS to trigger continuation mode.
@@ -3361,7 +3422,7 @@ test "CONTINUATION OOM resets state so connection can recover" {
     try c2s.appendSlice(allocator, &hdr1.serialize());
     try c2s.appendSlice(allocator, &headers_payload);
 
-    // CONTINUATION frame with a small payload (OOM will be on appendSlice).
+    // Complete the split header block so allocation checks reach final assembly.
     const cont_payload = [_]u8{ 0x84, 0x86 }; // two indexed headers
     const cont_hdr = Http2FrameHeader{
         .length = cont_payload.len,
@@ -3372,39 +3433,29 @@ test "CONTINUATION OOM resets state so connection can recover" {
     try c2s.appendSlice(allocator, &cont_hdr.serialize());
     try c2s.appendSlice(allocator, &cont_payload);
 
-    // Use a FailingAllocator that allows initial setup but fails on a
-    // later allocation (the continuation_buf.appendSlice).
-    // Count: H2Connection.initServer does some allocs for HPACK tables, etc.
-    // We need to find the right fail_index by trial — try from 0 upwards.
-    var fail_index: usize = 0;
-    while (fail_index < 100) : (fail_index += 1) {
-        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
-        const fa = failing.allocator();
-
-        var server = H2Connection.initServer(fa, std.testing.io);
-        defer server.deinit();
-
-        var reader = TestReader{ .data = c2s.items };
-        const result = server.readFrame(&reader);
-
-        if (result) |f| {
-            // Success — this fail_index didn't hit the right alloc. Clean up.
-            var frame = f;
-            frame.deinit(fa);
-            continue;
-        } else |err| {
-            if (err == error.OutOfMemory) {
-                // Hit OOM — verify state was cleaned up.
-                try std.testing.expect(server.continuation_stream_id == null);
+    // Force final assembly to allocate even when the backing allocator can shrink in place.
+    var no_resize = std.testing.FailingAllocator.init(allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_resize.allocator(), struct {
+        fn read(a: std.mem.Allocator, bytes: []const u8) !void {
+            var server = H2Connection.initServer(a, std.testing.io);
+            defer server.deinit();
+            var reader: TestReader = .{ .data = bytes };
+            var result = server.readFrame(&reader) catch |err| {
+                try std.testing.expectEqual(@as(?u31, null), server.continuation_stream_id);
                 try std.testing.expectEqual(@as(usize, 0), server.continuation_buf.items.len);
-                return; // Test passed.
-            }
-            // Other errors during init are fine, keep trying.
-            continue;
+                return err;
+            };
+            defer result.deinit(a);
+            try std.testing.expectEqualSlices(u8, &.{ 0x82, 0x84, 0x86 }, result.payload);
         }
-    }
-    // If we never hit OOM, something is wrong with the test setup.
-    return error.TestExpectedOom;
+    }.read, .{c2s.items});
+
+    var server = H2Connection.initServer(allocator, std.testing.io);
+    defer server.deinit();
+    var incomplete = TestReader{ .data = c2s.items[0 .. 9 + headers_payload.len] };
+    try std.testing.expectError(error.ConnectionClosed, server.readFrame(&incomplete));
+    try std.testing.expect(server.continuation_stream_id == null);
+    try std.testing.expectEqual(@as(usize, 0), server.continuation_buf.items.len);
 }
 
 test "sendGoaway is idempotent — second call is a no-op" {
@@ -3531,4 +3582,178 @@ test "H2 error envelopes select their bounded limit before DATA allocation" {
             try std.testing.expectEqual(@as(usize, 0), stream.data_buf.items.len);
         }
     }
+}
+
+test "H2 flow disconnect wakes credit waiters even with no DATA event" {
+    var h2 = H2Connection.initServer(std.testing.allocator, std.testing.io);
+    defer h2.deinit();
+    const stream = try h2.stream_manager.getOrCreateStream(1);
+    stream.state = .half_closed_remote;
+    stream.completed = true;
+    stream.end_stream_received = true;
+    stream.send_window = 0;
+    const generation = h2.send_window_generation.load(.acquire);
+    h2.signalAllStreams(error.ConnectionClosed);
+    try std.testing.expect(h2.send_window_generation.load(.acquire) != generation);
+    try std.testing.expectEqual(error.ConnectionClosed, stream.stream_error.?);
+    try std.testing.expectEqual(error.ConnectionClosed, stream.responseWriteError(true).?);
+    // Notification before the physical wait cannot be lost.
+    try std.testing.io.futexWaitTimeout(u32, &h2.send_window_generation.raw, generation, .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } });
+}
+
+test "two H2 writers wake independently as their streams regain credit" {
+    const io = std.testing.io;
+    var h2 = H2Connection.initServer(std.testing.allocator, io);
+    defer h2.deinit();
+    for ([_]u31{ 1, 3 }) |id| {
+        const stream = try h2.stream_manager.getOrCreateStream(id);
+        stream.state = .half_closed_remote;
+        stream.send_window = 0;
+    }
+    const Worker = struct {
+        fn write(conn: *H2Connection, id: u31, ready: *Io.Event) !void {
+            var output: Io.Writer.Discarding = .init(&.{});
+            conn.write_mutex.lockUncancelable(conn.io);
+            defer conn.write_mutex.unlock(conn.io);
+            ready.set(conn.io);
+            try conn.writeDataBlocking(&output.writer, id, "x", true);
+            try std.testing.expectEqual(@as(usize, 10), output.fullCount());
+        }
+        fn grant(conn: *H2Connection, id: u31) !void {
+            conn.write_mutex.lockUncancelable(conn.io);
+            defer conn.write_mutex.unlock(conn.io);
+            var payload = [_]u8{ 0, 0, 0, 1 };
+            const frame: Frame = .{ .header = .{ .length = 4, .frame_type = .window_update, .flags = 0, .stream_id = id }, .payload = &payload };
+            try conn.handleWindowUpdate(&frame);
+        }
+    };
+    var first_ready: Io.Event = .unset;
+    var second_ready: Io.Event = .unset;
+    var first = try io.concurrent(Worker.write, .{ &h2, @as(u31, 1), &first_ready });
+    defer first.cancel(io) catch {};
+    try first_ready.wait(io);
+    var second = try io.concurrent(Worker.write, .{ &h2, @as(u31, 3), &second_ready });
+    defer second.cancel(io) catch {};
+    try second_ready.wait(io);
+    try Worker.grant(&h2, 3);
+    try second.await(io);
+    try Worker.grant(&h2, 1);
+    try first.await(io);
+}
+
+test "late retired-stream DATA refunds only connection credit" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |locked| {
+        var conn = H2Connection.initServer(alloc, std.testing.io);
+        defer conn.deinit();
+        conn.window_update_threshold = 1;
+        const stream = try conn.stream_manager.getOrCreateStream(1);
+        stream.state = .open;
+        conn.stream_manager.removeStream(1);
+        const initial = conn.stream_manager.connection_recv_window;
+        for (0..8) |_| {
+            var input: std.ArrayListUnmanaged(u8) = .empty;
+            defer input.deinit(alloc);
+            try conn.writeFrame(testWriter(&input, alloc), .data, 0, 1, "abc");
+            var reader: TestReader = .{ .data = input.items };
+            var output: std.ArrayListUnmanaged(u8) = .empty;
+            defer output.deinit(alloc);
+            const writer = testWriter(&output, alloc);
+            const delivered = if (locked) try conn.processOneFrameLocked(&reader, writer) else try conn.processOneFrame(&reader, writer);
+            try std.testing.expectEqual(@as(?u31, 1), delivered);
+            try std.testing.expectEqual(initial, conn.stream_manager.connection_recv_window);
+            try std.testing.expectEqual(@as(u32, 0), conn.pending_conn_window_update);
+            try std.testing.expectEqual(@as(usize, 0), conn.stream_manager.activeStreamCount());
+            var reply_reader: TestReader = .{ .data = output.items };
+            var credit = try conn.readFrame(&reply_reader);
+            defer credit.deinit(alloc);
+            try std.testing.expectEqual(Http2FrameType.window_update, credit.header.frame_type);
+            try std.testing.expectEqual(@as(u31, 0), credit.header.stream_id);
+            try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, credit.payload[0..4], .big));
+            var reset = try conn.readFrame(&reply_reader);
+            defer reset.deinit(alloc);
+            try std.testing.expectEqual(Http2FrameType.rst_stream, reset.header.frame_type);
+            try std.testing.expectEqual(@as(u31, 1), reset.header.stream_id);
+        }
+    }
+}
+
+test "late retired-stream HEADERS preserve shared HPACK state" {
+    const alloc = std.testing.allocator;
+    var sender = H2Connection.initServer(alloc, std.testing.io);
+    defer sender.deinit();
+    var receiver = H2Connection.initClient(alloc, std.testing.io);
+    defer receiver.deinit();
+    const first = try receiver.stream_manager.createStream();
+    first.state = .open;
+    receiver.stream_manager.removeStream(first.id);
+    const second = try receiver.stream_manager.createStream();
+    const headers = [_]hpack.HeaderEntry{ .{ .name = ":status", .value = "200" }, .{ .name = "x-retained-table", .value = "shared-value" } };
+    var wire: std.ArrayListUnmanaged(u8) = .empty;
+    defer wire.deinit(alloc);
+    const writer = testWriter(&wire, alloc);
+    try sender.sendHeaders(writer, 1, &headers, true);
+    try sender.sendHeaders(writer, second.id, &headers, true);
+    var reader: TestReader = .{ .data = wire.items };
+    var discarded = try receiver.readFrame(&reader);
+    defer discarded.deinit(alloc);
+    try std.testing.expectError(error.ClosedStream, receiver.deliverToMailbox(&discarded));
+    var accepted = try receiver.readFrame(&reader);
+    defer accepted.deinit(alloc);
+    try receiver.deliverToMailbox(&accepted);
+    const decoded = second.request_headers.?;
+    try std.testing.expectEqualStrings("x-retained-table", decoded[1].name);
+    try std.testing.expectEqualStrings("shared-value", decoded[1].value);
+    try std.testing.expect(second.completed);
+}
+
+test "server body allocation refusal releases reservation and preserves sibling DATA" {
+    const a = std.testing.allocator;
+    var conn = H2Connection.initServer(a, std.testing.io);
+    defer conn.deinit();
+    var budget = SharedBodyBudget.init(128);
+    conn.recv_data_budget = &budget;
+    const first = try conn.stream_manager.getOrCreateStream(1);
+    try first.open();
+    try first.data_buf.ensureTotalCapacityPrecise(a, 3);
+    const sibling = try conn.stream_manager.getOrCreateStream(3);
+    try sibling.open();
+    var wake: Io.Event = .unset;
+    first.data_event = &wake;
+    const initial_window = conn.stream_manager.connection_recv_window;
+    const Feed = struct {
+        fn data(server: *H2Connection, id: u31, flags: u8, payload: []const u8) !void {
+            var bytes: [9 + 96]u8 = undefined;
+            const header = Http2FrameHeader{ .length = @intCast(payload.len), .frame_type = .data, .flags = flags, .stream_id = id };
+            bytes[0..9].* = header.serialize();
+            @memcpy(bytes[9..][0..payload.len], payload);
+            var reader = TestReader{ .data = bytes[0 .. 9 + payload.len] };
+            var output = std.ArrayListUnmanaged(u8).empty;
+            defer output.deinit(std.testing.allocator);
+            _ = try server.processOneFrameLocked(&reader, testWriter(&output, std.testing.allocator));
+        }
+    };
+    try Feed.data(&conn, 1, 0, "abc");
+    const next: [96]u8 = @splat(1);
+    // Permit the frame allocation and refuse the subsequent mailbox growth.
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1, .resize_fail_index = 0 });
+    {
+        conn.allocator = failing.allocator();
+        defer conn.allocator = a;
+        try Feed.data(&conn, 1, 0, &next);
+    }
+    try std.testing.expectEqual(error.BodyBufferAllocationFailed, first.stream_error.?);
+    try std.testing.expect(first.completed and wake.isSet());
+    try std.testing.expectEqual(@as(?anyerror, null), first.responseWriteError(true));
+    try std.testing.expectEqual(@as(usize, 3), budget.stats().in_use);
+    try Feed.data(&conn, 1, H2Connection.FLAG_END_STREAM, "end");
+    try std.testing.expect(first.end_stream_received);
+    try std.testing.expectEqual(@as(usize, 3), first.data_buf.items.len);
+    try Feed.data(&conn, 3, H2Connection.FLAG_END_STREAM, "abc");
+    try std.testing.expect(sibling.completed and sibling.stream_error == null);
+    try std.testing.expectEqualSlices(u8, "abc", sibling.data_buf.items);
+    try std.testing.expectEqual(initial_window, conn.stream_manager.connection_recv_window);
+    conn.stream_manager.removeStream(1);
+    conn.stream_manager.removeStream(3);
+    try std.testing.expectEqual(@as(usize, 0), budget.stats().in_use);
 }

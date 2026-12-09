@@ -89,41 +89,25 @@ pub const ReplicationLog = struct {
 
     pub fn iterateFrom(self: *ReplicationLog, alloc: Allocator, from_lsn: u64) ![]Entry {
         const wal_entries = try self.wal.iterateFrom(alloc, from_lsn);
-        defer {
-            for (wal_entries) |entry| alloc.free(entry.data);
-            alloc.free(wal_entries);
+        defer alloc.free(wal_entries);
+        errdefer for (wal_entries) |entry| alloc.free(entry.data);
+
+        const results = try alloc.alloc(Entry, wal_entries.len);
+        errdefer alloc.free(results);
+        for (wal_entries, results) |entry, *result| {
+            result.* = .{
+                .wal_lsn = entry.lsn,
+                .encoded = entry.data,
+                .record = try decodeAt(entry.lsn, entry.data),
+            };
         }
-
-        var results = std.ArrayListUnmanaged(Entry).empty;
-        errdefer {
-            for (results.items) |*entry| entry.deinit(alloc);
-            results.deinit(alloc);
-        }
-
-        for (wal_entries) |wal_entry| {
-            const decoded = try replication_record.decode(wal_entry.data);
-            if (decoded.lsn != wal_entry.lsn) return error.RecordWalLsnMismatch;
-            if (decoded.previous_lsn + 1 != decoded.lsn) return error.RecordPreviousLsnMismatch;
-
-            const owned = try alloc.dupe(u8, wal_entry.data);
-            errdefer alloc.free(owned);
-            const owned_decoded = try replication_record.decode(owned);
-            try results.append(alloc, .{
-                .wal_lsn = wal_entry.lsn,
-                .encoded = owned,
-                .record = owned_decoded,
-            });
-        }
-
-        return try results.toOwnedSlice(alloc);
+        return results;
     }
 
     pub fn entryAt(self: *ReplicationLog, alloc: Allocator, lsn: u64) !?Entry {
         const wal_entry = (try self.wal.readAt(alloc, lsn)) orelse return null;
         errdefer alloc.free(wal_entry.data);
-        const decoded = try replication_record.decode(wal_entry.data);
-        if (decoded.lsn != wal_entry.lsn) return error.RecordWalLsnMismatch;
-        if (decoded.previous_lsn + 1 != decoded.lsn) return error.RecordPreviousLsnMismatch;
+        const decoded = try decodeAt(wal_entry.lsn, wal_entry.data);
         return .{
             .wal_lsn = wal_entry.lsn,
             .encoded = wal_entry.data,
@@ -155,6 +139,13 @@ pub const ReplicationLog = struct {
     }
 };
 
+fn decodeAt(lsn: u64, data: []const u8) !replication_record.RecordView {
+    const decoded = try replication_record.decode(data);
+    if (decoded.lsn != lsn) return error.RecordWalLsnMismatch;
+    if (lsn == 0 or decoded.previous_lsn != lsn - 1) return error.RecordPreviousLsnMismatch;
+    return decoded;
+}
+
 const EncodedByteCountContext = struct {
     to_lsn: u64,
     total: u64 = 0,
@@ -169,18 +160,14 @@ const RetainedAgeContext = struct {
 
 fn countEncodedBytes(context: *EncodedByteCountContext, entry: wal_mod.WalEntry) !wal_mod.WAL.ScanAction {
     if (entry.lsn > context.to_lsn) return .stop;
-    const decoded = try replication_record.decode(entry.data);
-    if (decoded.lsn != entry.lsn) return error.RecordWalLsnMismatch;
-    if (decoded.previous_lsn + 1 != decoded.lsn) return error.RecordPreviousLsnMismatch;
+    _ = try decodeAt(entry.lsn, entry.data);
     context.total += @intCast(entry.data.len);
     return .@"continue";
 }
 
 fn scanRetainedAge(context: *RetainedAgeContext, entry: wal_mod.WalEntry) !wal_mod.WAL.ScanAction {
     if (entry.lsn > context.to_lsn) return .stop;
-    const decoded = try replication_record.decode(entry.data);
-    if (decoded.lsn != entry.lsn) return error.RecordWalLsnMismatch;
-    if (decoded.previous_lsn + 1 != decoded.lsn) return error.RecordPreviousLsnMismatch;
+    const decoded = try decodeAt(entry.lsn, entry.data);
     if (decoded.commit_timestamp_ns > 0) {
         context.has_timestamp = true;
         context.min_timestamp_ns = @min(context.min_timestamp_ns, decoded.commit_timestamp_ns);
@@ -243,6 +230,15 @@ test "storage.hot_standby replication log appends and iterates records in wal or
     try std.testing.expectEqual(@as(u64, 2), entries[1].wal_lsn);
     try std.testing.expectEqual(@as(u64, 2), entries[1].record.lsn);
     try std.testing.expectEqualStrings("two", entries[1].record.payload);
+
+    const Trial = struct {
+        fn scan(a: Allocator, source: *ReplicationLog) !void {
+            const records = try source.iterateFrom(a, 1);
+            defer freeEntries(a, records);
+            try std.testing.expectEqual(@as(usize, 2), records.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(alloc, Trial.scan, .{&log});
 }
 
 test "storage.hot_standby replication log reads retained entries by exact lsn" {
@@ -303,6 +299,20 @@ test "storage.hot_standby replication log rejects non-contiguous records" {
     var bad_previous = baseRecord(1, "bad-prev");
     bad_previous.previous_lsn = 9;
     try std.testing.expectError(error.UnexpectedPreviousLsn, log.append(alloc, bad_previous));
+}
+
+test "storage.hot_standby replication log validates continuity at the LSN boundary" {
+    const a = std.testing.allocator;
+    const last = std.math.maxInt(u64);
+    var record = baseRecord(last, "last");
+    const valid = try replication_record.encodeAlloc(a, record);
+    defer a.free(valid);
+    try std.testing.expectEqual(last - 1, (try decodeAt(last, valid)).previous_lsn);
+    try std.testing.expectError(error.RecordWalLsnMismatch, decodeAt(last - 1, valid));
+    record.previous_lsn = last;
+    const invalid = try replication_record.encodeAlloc(a, record);
+    defer a.free(invalid);
+    try std.testing.expectError(error.RecordPreviousLsnMismatch, decodeAt(last, invalid));
 }
 
 test "storage.hot_standby replication log detects corrupt durable entries" {

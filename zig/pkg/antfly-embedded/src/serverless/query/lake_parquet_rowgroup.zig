@@ -417,6 +417,17 @@ pub const PersistentObjectRangeCache = struct {
         cache_key: []const u8,
         expected_len: usize,
     ) !?[]u8 {
+        return self.readAllocFor(alloc, cache_key, expected_len, null, .{});
+    }
+
+    pub fn readAllocFor(
+        self: *PersistentObjectRangeCache,
+        alloc: Allocator,
+        cache_key: []const u8,
+        expected_len: usize,
+        expected_digest: ?[32]u8,
+        context: @import("lake_read_context.zig").Context,
+    ) !?[]u8 {
         if (expected_len > range_io.max_physical_range_read_bytes) return error.InvalidLakeRangeRead;
         const state = self.state;
         if (cache_key.len > state.policy.max_cache_key_bytes) {
@@ -432,7 +443,7 @@ pub const PersistentObjectRangeCache = struct {
         };
         var valid = true;
         defer state.releaseEntry(entry, valid);
-        const bytes = persistentObjectRangeReadEntryWithIoAlloc(
+        const payload = persistentObjectRangeReadEntryWithIoAlloc(
             state.io,
             alloc,
             path,
@@ -450,8 +461,18 @@ pub const PersistentObjectRangeCache = struct {
                 return null;
             },
         };
+        errdefer alloc.free(payload.bytes);
+        const actual = try context.sha256(payload.bytes);
+        if (!std.crypto.timing_safe.eql([32]u8, payload.digest, actual) or
+            (expected_digest != null and !std.mem.eql(u8, &actual, &expected_digest.?)))
+        {
+            alloc.free(payload.bytes);
+            valid = false;
+            state.recordReadMiss();
+            return null;
+        }
         state.recordReadHit();
-        return bytes;
+        return payload.bytes;
     }
 
     pub fn enqueueWrite(
@@ -519,15 +540,8 @@ pub const PersistentObjectRangeCache = struct {
             valid = false;
             return null;
         }
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        var offset: usize = 0;
-        while (offset < payload.len) {
-            try context.ensureActive();
-            const end = @min(offset + 256 * 1024, payload.len);
-            hash.update(payload[offset..end]);
-            offset = end;
-        }
-        if (!std.mem.eql(u8, &hash.finalResult(), &expected_digest)) {
+        const actual = try context.sha256(payload);
+        if (!std.mem.eql(u8, &actual, &expected_digest)) {
             valid = false;
             return null;
         }
@@ -1560,7 +1574,7 @@ fn persistentObjectRangeReadEntryWithIoAlloc(
     path: []const u8,
     cache_key: []const u8,
     expected_len: usize,
-) ![]u8 {
+) !struct { bytes: []u8, digest: [32]u8 } {
     const digest_len = std.crypto.hash.sha2.Sha256.digest_length;
     const key_len_field = 4;
     const fixed_header_len = persistent_object_range_cache_magic.len + key_len_field + digest_len;
@@ -1619,10 +1633,7 @@ fn persistentObjectRangeReadEntryWithIoAlloc(
     if (try file.readPositionalAll(io, &extra, exact_len_u64) != 0)
         return error.InvalidPersistentObjectRangeCache;
     if (try file.length(io) != exact_len_u64) return error.InvalidPersistentObjectRangeCache;
-    const actual_checksum = objectRangeCacheDigest(payload);
-    if (!std.crypto.timing_safe.eql([digest_len]u8, expected_checksum, actual_checksum))
-        return error.InvalidPersistentObjectRangeCache;
-    return payload;
+    return .{ .bytes = payload, .digest = expected_checksum };
 }
 
 fn persistentObjectRangeEnsureParentDir(io: std.Io, path: []const u8) !void {

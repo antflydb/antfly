@@ -19,6 +19,7 @@ const web_chat_template = @import("chat_template_api.zig");
 const web_clap = @import("clap_api.zig");
 const web_clip = @import("clip_api.zig");
 const ctx = @import("entry_context.zig");
+const diagnostics = @import("diagnostics.zig");
 const web_florence = @import("florence_api.zig");
 const web_gliner = @import("gliner_api.zig");
 const web_host = @import("host_abi.zig");
@@ -29,10 +30,32 @@ const web_tokenizer = @import("tokenizer_api.zig");
 const web_whisper = @import("whisper_api.zig");
 const audio = @import("../pipelines/audio.zig");
 
+fn fail(comptime Result: type, err: anyerror) Result {
+    diagnostics.record(err);
+    return if (@typeInfo(Result) == .optional) null else 0;
+}
+
+export fn inference_error_ptr() [*]const u8 {
+    return diagnostics.message().ptr;
+}
+
+export fn inference_error_len() web_host.HostLen {
+    return @intCast(diagnostics.message().len);
+}
+
+export fn inference_error_kind() u32 {
+    return @backingInt(diagnostics.kind);
+}
+
+export fn whisper_abi_version() u32 {
+    return 3;
+}
+
 export fn init() void {}
 
 export fn wasm_alloc(size: web_profile.HostSize) ?[*]u8 {
-    const slice = ctx.allocator.alloc(u8, web_profile.hostToLen(size)) catch return null;
+    diagnostics.clear();
+    const slice = ctx.allocator.alloc(u8, web_profile.hostToLen(size)) catch |err| return fail(?[*]u8, err);
     return slice.ptr;
 }
 
@@ -58,13 +81,14 @@ export fn audio_whisper_mel(
     out_ptr: [*]f32,
     out_meta_ptr: [*]u32,
 ) u32 {
+    diagnostics.clear();
     return web_audio.whisperMel(
         ctx.allocator,
         web_host.sliceConst(f32, samples_ptr, samples_len),
         sample_rate,
         out_ptr,
         out_meta_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn audio_whisper_mel_interleaved(
@@ -75,6 +99,7 @@ export fn audio_whisper_mel_interleaved(
     out_ptr: [*]f32,
     out_meta_ptr: [*]u32,
 ) u32 {
+    diagnostics.clear();
     return web_audio.whisperMelInterleaved(
         ctx.allocator,
         web_host.sliceConst(f32, samples_ptr, samples_len),
@@ -82,7 +107,7 @@ export fn audio_whisper_mel_interleaved(
         input_channels,
         out_ptr,
         out_meta_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn audio_clap_features(
@@ -93,6 +118,7 @@ export fn audio_clap_features(
     out_ptr: [*]f32,
     out_meta_ptr: [*]u32,
 ) u32 {
+    diagnostics.clear();
     return web_audio.clapFeatures(
         ctx.allocator,
         web_host.sliceConst(f32, samples_ptr, samples_len),
@@ -100,7 +126,7 @@ export fn audio_clap_features(
         channels,
         out_ptr,
         out_meta_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn audio_clap_features_interleaved(
@@ -112,6 +138,7 @@ export fn audio_clap_features_interleaved(
     out_ptr: [*]f32,
     out_meta_ptr: [*]u32,
 ) u32 {
+    diagnostics.clear();
     return web_audio.clapFeaturesInterleaved(
         ctx.allocator,
         web_host.sliceConst(f32, samples_ptr, samples_len),
@@ -120,7 +147,7 @@ export fn audio_clap_features_interleaved(
         output_channels,
         out_ptr,
         out_meta_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn load_model_gguf(
@@ -129,27 +156,30 @@ export fn load_model_gguf(
     config_json_ptr: [*]const u8,
     config_json_len: web_host.HostLen,
 ) u32 {
+    diagnostics.clear();
     return web_bert.loadGguf(
         ctx.allocator,
         &ctx.runtime,
         web_host.sliceConst(u8, gguf_ptr, gguf_len),
         web_host.sliceConst(u8, config_json_ptr, config_json_len),
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn load_projector_gguf(
     gguf_ptr: [*]const u8,
     gguf_len: web_host.HostLen,
 ) u32 {
+    diagnostics.clear();
     return web_projector.loadGguf(
         ctx.allocator,
         &ctx.runtime,
         web_host.sliceConst(u8, gguf_ptr, gguf_len),
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn projector_kind(projector_handle: u32) u32 {
-    const projector = ctx.runtime.getProjector(projector_handle) catch return 0;
+    diagnostics.clear();
+    const projector = ctx.runtime.getProjector(projector_handle) catch |err| return fail(u32, err);
     return @backingInt(projector.kind) + 1;
 }
 
@@ -163,12 +193,13 @@ export fn load_model_safetensors(
     config_json_ptr: [*]const u8,
     config_json_len: web_host.HostLen,
 ) u32 {
+    diagnostics.clear();
     return web_bert.loadSafetensors(
         ctx.allocator,
         &ctx.runtime,
         web_host.sliceConst(u8, st_ptr, st_len),
         web_host.sliceConst(u8, config_json_ptr, config_json_len),
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn load_model_gliner(
@@ -177,12 +208,13 @@ export fn load_model_gliner(
     config_json_ptr: [*]const u8,
     config_json_len: web_host.HostLen,
 ) u32 {
+    diagnostics.clear();
     return web_gliner.load(
         ctx.allocator,
         &ctx.runtime,
         web_host.sliceConst(u8, st_ptr, st_len),
         web_host.sliceConst(u8, config_json_ptr, config_json_len),
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn embed(
@@ -195,7 +227,8 @@ export fn embed(
     seq_len: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
     return web_bert.embed(
         ctx.allocator,
         model,
@@ -204,7 +237,7 @@ export fn embed(
         batch_size,
         seq_len,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn unload_model(handle: u32) void {
@@ -212,15 +245,17 @@ export fn unload_model(handle: u32) void {
 }
 
 export fn load_tokenizer(json_ptr: [*]const u8, json_len: web_host.HostLen) u32 {
-    return web_tokenizer.loadTokenizer(ctx.allocator, &ctx.runtime, web_host.sliceConst(u8, json_ptr, json_len)) catch return 0;
+    diagnostics.clear();
+    return web_tokenizer.loadTokenizer(ctx.allocator, &ctx.runtime, web_host.sliceConst(u8, json_ptr, json_len)) catch |err| return fail(u32, err);
 }
 
 export fn load_tokenizer_gguf(gguf_ptr: [*]const u8, gguf_len: web_host.HostLen) u32 {
+    diagnostics.clear();
     return web_tokenizer.loadTokenizerFromGguf(
         ctx.allocator,
         &ctx.runtime,
         web_host.sliceConst(u8, gguf_ptr, gguf_len),
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn gguf_chat_template(
@@ -228,10 +263,11 @@ export fn gguf_chat_template(
     gguf_len: web_host.HostLen,
     out_len_ptr: [*]u32,
 ) ?[*]u8 {
+    diagnostics.clear();
     const template = web_tokenizer.chatTemplateFromGguf(
         ctx.allocator,
         web_host.sliceConst(u8, gguf_ptr, gguf_len),
-    ) catch return null;
+    ) catch |err| return fail(?[*]u8, err);
     if (template) |value| {
         out_len_ptr[0] = @intCast(value.len);
         return value.ptr;
@@ -248,6 +284,7 @@ export fn tokenize(
     out_ids_ptr: [*]i32,
     out_mask_ptr: [*]i32,
 ) u32 {
+    diagnostics.clear();
     return web_tokenizer.tokenize(
         ctx.allocator,
         &ctx.runtime,
@@ -256,7 +293,7 @@ export fn tokenize(
         max_len,
         out_ids_ptr,
         out_mask_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn tokenize_pair(
@@ -269,6 +306,7 @@ export fn tokenize_pair(
     out_ids_ptr: [*]i32,
     out_mask_ptr: [*]i32,
 ) u32 {
+    diagnostics.clear();
     return web_tokenizer.tokenizePair(
         ctx.allocator,
         &ctx.runtime,
@@ -278,7 +316,7 @@ export fn tokenize_pair(
         max_len,
         out_ids_ptr,
         out_mask_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn unload_tokenizer(handle: u32) void {
@@ -292,6 +330,7 @@ export fn tokenize_raw(
     out_ids_ptr: [*]i32,
     max_ids: u32,
 ) u32 {
+    diagnostics.clear();
     return web_tokenizer.tokenizeRaw(
         ctx.allocator,
         &ctx.runtime,
@@ -299,7 +338,7 @@ export fn tokenize_raw(
         web_host.sliceConst(u8, text_ptr, text_len),
         out_ids_ptr,
         max_ids,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn decode_tokens(
@@ -308,12 +347,13 @@ export fn decode_tokens(
     ids_len: web_host.HostLen,
     out_len_ptr: [*]u32,
 ) ?[*]u8 {
+    diagnostics.clear();
     const text = web_tokenizer.decode(
         ctx.allocator,
         &ctx.runtime,
         tok_handle,
         web_host.sliceConst(i32, ids_ptr, ids_len),
-    ) catch return null;
+    ) catch |err| return fail(?[*]u8, err);
     out_len_ptr[0] = @intCast(text.len);
     return text.ptr;
 }
@@ -329,6 +369,7 @@ export fn render_chat_prompt(
     add_generation_prompt: u32,
     out_len_ptr: [*]u32,
 ) ?[*]u8 {
+    diagnostics.clear();
     const prompt = web_chat_template.renderSingleTurn(
         ctx.allocator,
         &ctx.runtime,
@@ -337,7 +378,7 @@ export fn render_chat_prompt(
         web_host.sliceConst(u8, system_ptr, system_len),
         web_host.sliceConst(u8, user_ptr, user_len),
         add_generation_prompt != 0,
-    ) catch return null;
+    ) catch |err| return fail(?[*]u8, err);
     out_len_ptr[0] = @intCast(prompt.len);
     return prompt.ptr;
 }
@@ -353,7 +394,8 @@ export fn rerank(
     num_labels: u32,
     out_scores_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
     return web_rerank.rerank(
         ctx.allocator,
         model,
@@ -363,7 +405,7 @@ export fn rerank(
         seq_len,
         num_labels,
         out_scores_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn gliner(
@@ -381,7 +423,8 @@ export fn gliner(
     out_logits_ptr: [*]f32,
     out_meta_ptr: [*]u32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
     return web_gliner.run(
         ctx.allocator,
         model,
@@ -393,7 +436,7 @@ export fn gliner(
         seq_len,
         out_logits_ptr,
         out_meta_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn load_model_clip(
@@ -402,12 +445,13 @@ export fn load_model_clip(
     config_json_ptr: [*]const u8,
     config_json_len: web_host.HostLen,
 ) u32 {
+    diagnostics.clear();
     return web_clip.load(
         ctx.allocator,
         &ctx.runtime,
         web_host.sliceConst(u8, st_ptr, st_len),
         web_host.sliceConst(u8, config_json_ptr, config_json_len),
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn clip_embed_text(
@@ -418,7 +462,8 @@ export fn clip_embed_text(
     seq_len: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
     return web_clip.embedText(
         ctx.allocator,
         model,
@@ -426,7 +471,7 @@ export fn clip_embed_text(
         batch_size,
         seq_len,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn clip_embed_image(
@@ -436,14 +481,15 @@ export fn clip_embed_image(
     batch_size: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
     return web_clip.embedImage(
         ctx.allocator,
         model,
         web_host.sliceConst(f32, pixel_ptr, pixel_len),
         batch_size,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn preprocess_image(
@@ -456,6 +502,7 @@ export fn preprocess_image(
     std_ptr: [*]const f32,
     out_ptr: [*]f32,
 ) u32 {
+    diagnostics.clear();
     return web_clip.preprocessImage(
         ctx.allocator,
         web_host.sliceConst(u8, rgba_ptr, rgba_len),
@@ -465,7 +512,7 @@ export fn preprocess_image(
         mean_ptr[0..3].*,
         std_ptr[0..3].*,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn load_model_whisper(
@@ -474,12 +521,13 @@ export fn load_model_whisper(
     config_json_ptr: [*]const u8,
     config_json_len: web_host.HostLen,
 ) u32 {
+    diagnostics.clear();
     return web_whisper.load(
         ctx.allocator,
         &ctx.runtime,
         web_host.sliceConst(u8, st_ptr, st_len),
         web_host.sliceConst(u8, config_json_ptr, config_json_len),
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn whisper_encode(
@@ -489,16 +537,18 @@ export fn whisper_encode(
     batch_size: u32,
     time_steps: u32,
     out_ptr: [*]f32,
+    out_capacity: web_host.HostLen,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
     return web_whisper.encode(
         ctx.allocator,
         model,
         web_host.sliceConst(f32, mel_ptr, mel_len),
         batch_size,
         time_steps,
-        out_ptr,
-    ) catch return 0;
+        web_host.sliceMut(f32, out_ptr, out_capacity),
+    ) catch |err| return fail(u32, err);
 }
 
 export fn whisper_decode(
@@ -513,8 +563,10 @@ export fn whisper_decode(
     dec_seq: u32,
     enc_seq: u32,
     out_ptr: [*]f32,
+    out_capacity: web_host.HostLen,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
     return web_whisper.decode(
         ctx.allocator,
         model,
@@ -524,8 +576,48 @@ export fn whisper_decode(
         batch_size,
         dec_seq,
         enc_seq,
-        out_ptr,
-    ) catch return 0;
+        web_host.sliceMut(f32, out_ptr, out_capacity),
+    ) catch |err| return fail(u32, err);
+}
+
+export fn whisper_request_create(
+    model_handle: u32,
+    mel_ptr: [*]const f32,
+    mel_len: web_host.HostLen,
+    time_steps: u32,
+) u32 {
+    diagnostics.clear();
+    return web_whisper.createRequest(
+        ctx.allocator,
+        &ctx.runtime,
+        model_handle,
+        web_host.sliceConst(f32, mel_ptr, mel_len),
+        time_steps,
+    ) catch |err| return fail(u32, err);
+}
+
+export fn whisper_request_step(
+    model_handle: u32,
+    request_id: u32,
+    dec_ids_ptr: [*]const i64,
+    dec_ids_len: web_host.HostLen,
+    out_ptr: [*]f32,
+    out_capacity: web_host.HostLen,
+) u32 {
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
+    return web_whisper.stepRequest(
+        ctx.allocator,
+        model,
+        request_id,
+        web_host.sliceConst(i64, dec_ids_ptr, dec_ids_len),
+        web_host.sliceMut(f32, out_ptr, out_capacity),
+    ) catch |err| return fail(u32, err);
+}
+
+export fn whisper_request_free(model_handle: u32, request_id: u32) void {
+    const model = ctx.getModel(model_handle) catch return;
+    web_whisper.freeRequest(model, request_id);
 }
 
 export fn load_model_clap(
@@ -534,12 +626,13 @@ export fn load_model_clap(
     config_json_ptr: [*]const u8,
     config_json_len: web_host.HostLen,
 ) u32 {
+    diagnostics.clear();
     return web_clap.load(
         ctx.allocator,
         &ctx.runtime,
         web_host.sliceConst(u8, st_ptr, st_len),
         web_host.sliceConst(u8, config_json_ptr, config_json_len),
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn clap_embed_text(
@@ -552,7 +645,8 @@ export fn clap_embed_text(
     seq_len: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
     return web_clap.embedText(
         ctx.allocator,
         model,
@@ -561,7 +655,7 @@ export fn clap_embed_text(
         batch_size,
         seq_len,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn clap_embed_audio(
@@ -576,7 +670,8 @@ export fn clap_embed_audio(
     is_longer_len: web_host.HostLen,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
     return web_clap.embedAudio(
         ctx.allocator,
         model,
@@ -587,7 +682,7 @@ export fn clap_embed_audio(
         mel_bins,
         web_host.sliceConst(u8, is_longer_ptr, is_longer_len),
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn load_model_florence(
@@ -596,12 +691,13 @@ export fn load_model_florence(
     config_json_ptr: [*]const u8,
     config_json_len: web_host.HostLen,
 ) u32 {
+    diagnostics.clear();
     return web_florence.load(
         ctx.allocator,
         &ctx.runtime,
         web_host.sliceConst(u8, st_ptr, st_len),
         web_host.sliceConst(u8, config_json_ptr, config_json_len),
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn florence_encode(
@@ -614,7 +710,8 @@ export fn florence_encode(
     out_ptr: [*]f32,
     out_enc_seq_ptr: [*]u32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
     return web_florence.encode(
         ctx.allocator,
         model,
@@ -623,7 +720,7 @@ export fn florence_encode(
         batch_size,
         out_ptr,
         out_enc_seq_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn florence_encode_text(
@@ -634,7 +731,8 @@ export fn florence_encode_text(
     seq_len: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
     return web_florence.encodeText(
         ctx.allocator,
         model,
@@ -642,7 +740,7 @@ export fn florence_encode_text(
         batch_size,
         seq_len,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }
 
 export fn florence_decode(
@@ -658,7 +756,8 @@ export fn florence_decode(
     enc_seq: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
     return web_florence.decode(
         ctx.allocator,
         model,
@@ -669,5 +768,5 @@ export fn florence_decode(
         dec_seq,
         enc_seq,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return fail(u32, err);
 }

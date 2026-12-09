@@ -1433,13 +1433,13 @@ paths:
         probabilities from raw cosine similarities.
       tags:
       - Inference
-      requestBody:
+      requestBody: &decisionRequestBody
         required: true
         content:
           application/json:
             schema:
               $ref: '../ai/decision.yaml#/components/schemas/DecisionRequest'
-      responses:
+      responses: &decisionResponses
         '200':
           description: Named decision answers, diagnostics and aggregate token usage
           content:
@@ -1466,6 +1466,16 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/TransientCapacity'
+
+  /decide:
+    post:
+      operationId: decideAlias
+      summary: Answer named decision questions (imperative alias)
+      description: Alias for POST /decisions with the same request and response.
+      tags:
+      - Inference
+      requestBody: *decisionRequestBody
+      responses: *decisionResponses
 
   /extract:
     post:
@@ -2279,17 +2289,6 @@ components:
         instruction:
           type: string
           description: "Task description for instruction-aware embedding models (Qwen3-Embedding), rendered inside the query instruction wrapper (\"Instruct: {instruction}\\nQuery:{input}\"). Optional for RETRIEVAL_QUERY, which has a model-owned default; required for other non-document task types; rejected for document tasks and models without instruction support."
-        input_type:
-          type: string
-          deprecated: true
-          description: Deprecated compatibility alias for task_type. search_query/query map to RETRIEVAL_QUERY; search_document/document map to RETRIEVAL_DOCUMENT; classification and clustering map to their Google task_type equivalents.
-          enum:
-            - search_query
-            - search_document
-            - query
-            - document
-            - classification
-            - clustering
         error_policy:
           type: string
           description: |
@@ -2534,9 +2533,11 @@ components:
               description: Position of this chunk object in the response data array.
     RerankRequest:
       type: object
+      additionalProperties: false
       required:
         - model
         - query
+        - documents
       properties:
         model:
           type: string
@@ -2547,12 +2548,13 @@ components:
           description: Search query for relevance scoring
           example: machine learning applications
         documents:
+          minItems: 1
           type: array
           items:
             $ref: '../shared/generating.yaml#/components/schemas/ChatMessageContent'
           description: |
             Documents to rerank. Each entry is a string or an array of text and image
-            content parts. Exactly one of `documents` and `prompts` is required.
+            content parts. An empty array is invalid.
           example:
             - Introduction to machine learning...
             - - type: text
@@ -2560,15 +2562,6 @@ components:
               - type: image_url
                 image_url:
                   url: data:image/png;base64,iVBORw0KGgo...
-        prompts:
-          type: array
-          deprecated: true
-          items:
-            type: string
-          description: |
-            Deprecated text-only form of `documents`. Accepted so older clients keep
-            working; send `documents` instead. Exactly one of `documents` and `prompts`
-            is required.
     RerankResponse:
       type: object
       required:
@@ -3106,6 +3099,16 @@ components:
           type: string
           enum: [native, transcription, interpretation, derived, estimated]
           description: Default provenance of this region; nested region origins override it.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/ReaderAttribution'
+          nullable: true
+          description: Accepted reader for this region. Explicit child attribution overrides it.
+        reader_evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReaderEvidence'
+          description: Evidence that supported this region's accepted text.
         text_start:
           type: integer
           format: int64
@@ -3151,6 +3154,10 @@ components:
         label:
           type: string
           description: Semantic label from layout analysis (e.g., text, title, table)
+        coordinate_space:
+          type: string
+          enum: [unknown, image_pixels_top_left]
+          description: Coordinate convention reported by the reader for this region of the supplied image.
     DocumentTableCell:
       type: object
       required: [row, column, text]
@@ -3207,6 +3214,37 @@ components:
           minItems: 4
           maxItems: 4
           items: {type: integer, minimum: 0, maximum: 1000}
+    ReaderAttribution:
+      type: object
+      required: [model, revision, revision_source]
+      description: Immutable identity of the reader that supplied the attributed text or evidence.
+      properties:
+        model:
+          type: string
+          description: Concrete model identifier including its artifact variant when configured.
+        revision:
+          type: string
+          description: Model revision captured from the binding or verified installation.
+        revision_source:
+          type: string
+          enum: [configured, verified_installation]
+          description: Evidence used to determine the executed revision.
+    ReaderEvidence:
+      type: object
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [native_text, independent_reader]
+        reader_alias:
+          type: string
+          nullable: true
+          description: Verifier binding, when corroborated by an independent reader.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/ReaderAttribution'
+          nullable: true
+          description: Concrete verifier identity, when available.
     ReadResult:
       type: object
       required:
@@ -3241,6 +3279,25 @@ components:
         status:
           type: string
           enum: [complete, unresolved, truncated]
+        model:
+          type: string
+          nullable: true
+          description: Reader alias reported for the page.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/ReaderAttribution'
+          nullable: true
+          description: Whole-page reader attribution, when available. Independently revised regions require separate attribution.
+        base_reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/ReaderAttribution'
+          nullable: true
+          description: Default reader for the retained text of a mixed page. Explicit region attribution overrides it.
+        reader_evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReaderEvidence'
+          description: Evidence that supported the accepted page or the retained base text of a mixed page.
         origin:
           type: string
           enum: [native, transcription, interpretation, derived, estimated]
@@ -4134,6 +4191,9 @@ components:
         tool_call_id:
           type: string
           description: ID of the tool call this message is responding to (only for role=tool)
+        reasoning_content:
+          type: string
+          description: Reasoning from an earlier assistant turn, when replaying Qwen4 chat history.
     GenerateStreamOptions:
       type: object
       description: Options that apply only to streamed generation responses.
@@ -4369,6 +4429,11 @@ components:
         tool_choice:
           $ref: '#/components/schemas/ToolChoice'
           description: Controls how the model uses tools
+        reasoning_effort:
+          description: Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh. Inkling2 also accepts a numeric effort.
+          oneOf:
+            - {type: string}
+            - {type: number, format: double}
     GenerateResponseFormat:
       type: object
       required:
@@ -5447,35 +5512,6 @@ components:
           type: string
           description: Optional AWS session token for temporary credentials. Supports keystore syntax for secret lookup.
           example: your-session-token
-    Level:
-      type: string
-      description: Logging verbosity level
-      enum:
-        - debug
-        - info
-        - warn
-        - error
-      default: info
-      example: info
-    Style:
-      type: string
-      description: Logging output format style. 'terminal' for colorized console, 'json' for structured JSON, 'logfmt' for token-efficient key=value pairs, 'noop' for silent.
-      enum:
-        - terminal
-        - json
-        - logfmt
-        - noop
-      default: terminal
-      example: terminal
-    schemas-Config:
-      type: object
-      description: Legacy inference-local logging configuration. The current unified Zig runtime ignores it; configure the top-level `log` object instead.
-      deprecated: true
-      properties:
-        level:
-          $ref: '#/components/schemas/Level'
-        style:
-          $ref: '#/components/schemas/Style'
     EmbeddingObject:
       type: object
       description: A single embedding result

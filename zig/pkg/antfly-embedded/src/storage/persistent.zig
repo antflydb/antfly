@@ -60,18 +60,13 @@ const CommitStats = wal_mod.CommitStats;
 const storage_sim = @import("sim_runtime.zig");
 const sim_fixture = @import("sim_fixture.zig");
 const persistent_sim_fixture = @import("persistent_sim_fixture.zig");
-const zig_lmdb = if (builtin.is_test) @import("lmdb_engine") else struct {
-    pub const storage_sim_soak = false;
-    pub const is_zig_backend = false;
-    pub const sim = struct {};
-};
 const index_mod = @import("../index.zig");
 const resource_manager_mod = @import("resource_manager.zig");
 const segment_mod = @import("../segment.zig");
 const inverted_mod = @import("../section/inverted.zig");
 const introducer_mod = @import("../introducer.zig");
 const roaring = @import("../encoding/roaring.zig");
-const storage_sim_soak = zig_lmdb.storage_sim_soak;
+const storage_sim_soak = builtin.is_test and @hasDecl(build_options, "storage_sim_soak") and build_options.storage_sim_soak;
 
 var bench_persistent_publish_cache: std.atomic.Value(u8) = .init(0);
 
@@ -5574,7 +5569,7 @@ pub const PersistentIndex = struct {
             }
 
             fn of(node: *std.DoublyLinkedList.Node) *SegmentVersions {
-                return @fieldParentPtr("node", node);
+                return @alignCast(@fieldParentPtr("node", node));
             }
 
             fn destroy(self: *SegmentVersions, alloc: Allocator) void {
@@ -9294,16 +9289,6 @@ fn persistentReplayArtifactPath(buf: []u8, suffix: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}{x}-{d}-{s}.fixture", .{ base, random, nonce, suffix }) catch unreachable;
 }
 
-fn writePersistentReplayArtifactFile(path: []const u8, contents: []const u8) !void {
-    var file = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{});
-    defer file.close(std.testing.io);
-
-    var file_buf: [4096]u8 = undefined;
-    var writer = file.writer(std.testing.io, &file_buf);
-    try writer.interface.writeAll(contents);
-    try writer.end();
-}
-
 fn writePersistentReplayFixtureArtifact(
     alloc: Allocator,
     opts: PersistentIndexOptions,
@@ -9336,7 +9321,7 @@ fn writePersistentReplayFixtureArtifact(
     );
     defer alloc.free(normalized);
 
-    try writePersistentReplayArtifactFile(path, normalized);
+    try sim_fixture.writeArtifact(std.testing.io, .cwd(), path, normalized, false);
     return path;
 }
 
@@ -9368,7 +9353,7 @@ fn reportReducedPersistentSchedule(
         }
     };
 
-    const reduced = try zig_lmdb.sim.reduceFailingSequence(
+    const reduced = try sim_fixture.reduceFailingSequence(
         PersistentSimAction,
         alloc,
         actions,

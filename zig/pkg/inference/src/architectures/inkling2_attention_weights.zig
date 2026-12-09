@@ -33,6 +33,25 @@ pub fn projectionWidth(text: model.TextConfig, weight: Weight) u32 {
     };
 }
 
+pub const adapter_count = model.layer_count * lora_projection_weights.len + 1;
+pub const AdapterProjection = struct {
+    module: []const u8,
+    native: []const u8,
+    input: usize,
+    output: usize,
+};
+
+/// PEFT factors and their unpadded native checkpoint range.
+pub fn adapterProjection(arena: std.mem.Allocator, text: model.TextConfig, index: usize) !AdapterProjection {
+    if (index >= adapter_count) return error.InvalidShape;
+    if (index == adapter_count - 1) return .{ .module = "lm_head", .native = "model.llm.unembed.weight", .input = text.hidden_size, .output = text.unpadded_vocab_size };
+    const layer = index / 4;
+    const key = lora_projection_weights[index % 4];
+    const width = projectionWidth(text, if (key == .out) .q else key);
+    const name = ([_][]const u8{ "q_proj", "k_proj", "v_proj", "o_proj" })[index % 4];
+    return .{ .module = try std.fmt.allocPrint(arena, "model.language_model.layers.{d}.self_attn.{s}.linear", .{ layer, name }), .native = try std.fmt.allocPrint(arena, "model.llm.layers.{d}.{s}", .{ layer, tensorName(key, false) }), .input = if (key == .out) width else text.hidden_size, .output = if (key == .out) text.hidden_size else width };
+}
+
 pub fn projectionSize(text: model.TextConfig, weights: []const Weight) u32 {
     var width: u32 = 0;
     for (weights) |weight| width += projectionWidth(text, weight);

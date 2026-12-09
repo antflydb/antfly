@@ -207,7 +207,7 @@ pub const TensorStore = struct {
                 break :alias try owner.source.reader.mappedF32Bytes(name);
             } else if (self.vtable == &ShardedSafetensorsStore.vtable) alias: {
                 const owner: *ShardedSafetensorsStore = @ptrCast(@alignCast(self.ptr));
-                const resolved = try owner.source.findTensorMeta(name);
+                const resolved = try owner.source.reader.findTensorMeta(name);
                 break :alias try resolved.reader.mappedF32Bytes(name);
             } else 0;
             result.mapped_f32_alias_bytes = std.math.add(usize, result.mapped_f32_alias_bytes, aliased) catch return error.ResourceLimitExceeded;
@@ -343,6 +343,34 @@ pub const TensorStore = struct {
         return store.rawData();
     }
 
+    pub fn ggufMappedArtifactBytes(self: TensorStore) ?[]const u8 {
+        if (self.vtable != &GgufStore.vtable) return null;
+        const store: *const GgufStore = @ptrCast(@alignCast(self.ptr));
+        return if (store.mmap_region) |mapping| mapping.data else null;
+    }
+
+    /// Borrow the canonical decoder mapping and its open descriptor together.
+    /// A projector-backed store still keeps the two GGUF files independent.
+    pub fn primaryGgufMapping(self: TensorStore) ?struct { bytes: []const u8, fd: std.posix.fd_t } {
+        const primary = if (self.vtable == &CompositeProjectorStore.vtable) blk: {
+            const composite: *CompositeProjectorStore = @ptrCast(@alignCast(self.ptr));
+            break :blk composite.primary.tensorStore();
+        } else self;
+        return .{
+            .bytes = primary.ggufMappedArtifactBytes() orelse return null,
+            .fd = primary.streamedGgufDescriptor() orelse return null,
+        };
+    }
+
+    /// Borrow the opened GGUF on supported hosts for positional reads of streamed
+    /// weights. The descriptor has the same lifetime and identity as the map.
+    pub fn streamedGgufDescriptor(self: TensorStore) ?std.posix.fd_t {
+        if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return null;
+        if (self.vtable != &GgufStore.vtable) return null;
+        const store: *const GgufStore = @ptrCast(@alignCast(self.ptr));
+        return if (store.mmap_region) |mapping| mapping.fd else null;
+    }
+
     pub const NativeQuantizedSource = struct {
         tensor_type: gguf_mod.tensor_types.TensorType,
         raw_bytes: []const u8,
@@ -411,8 +439,8 @@ pub const TensorStore = struct {
             break :blk &store.source.reader;
         } else if (self.vtable == &ShardedSafetensorsStore.vtable) blk: {
             const store: *const ShardedSafetensorsStore = @ptrCast(@alignCast(self.ptr));
-            const shard = store.source.index.weight_map.get(ref.name) orelse return error.TensorNotFound;
-            break :blk store.source.readers.get(shard) orelse return error.NativeTypedShardNotOpened;
+            const shard = store.source.reader.index.weight_map.get(ref.name) orelse return error.TensorNotFound;
+            break :blk store.source.reader.readers.get(shard) orelse return error.NativeTypedShardNotOpened;
         } else return null;
         const meta = reader.header.tensors.get(ref.name) orelse return error.TensorNotFound;
         if (meta.encoding != .dense or (meta.dtype != .f32 and meta.dtype != .bf16 and meta.dtype != .f16)) return null;
@@ -606,7 +634,7 @@ pub const ShardedSafetensorsStore = struct {
     }
 
     fn visitStorageSpansImpl(self: *ShardedSafetensorsStore, visitor: StorageVisitor) !void {
-        var readers = self.source.readers.valueIterator();
+        var readers = self.source.reader.readers.valueIterator();
         while (readers.next()) |reader| try visitSafetensorsStorage(reader.*, visitor);
     }
 
@@ -619,7 +647,7 @@ pub const ShardedSafetensorsStore = struct {
     }
 
     fn describeTensorImpl(self: *ShardedSafetensorsStore, allocator: std.mem.Allocator, name: []const u8) !LazyTensorRef {
-        const resolved = try self.source.findTensorMeta(name);
+        const resolved = try self.source.reader.findTensorMeta(name);
         return .{
             .name = try allocator.dupe(u8, name),
             .byte_len = @intCast(resolved.meta.data_end - resolved.meta.data_start),
@@ -628,8 +656,8 @@ pub const ShardedSafetensorsStore = struct {
     }
 
     fn describeTensorRangeImpl(self: *ShardedSafetensorsStore, allocator: std.mem.Allocator, name: []const u8) !?TensorRangeRef {
-        const resolved = try self.source.findTensorMetaWithShard(name);
-        const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.source.model_dir, resolved.shard_name });
+        const resolved = try self.source.reader.findTensorMetaWithShard(name);
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.source.reader.model_dir, resolved.shard_name });
         errdefer allocator.free(path);
         return .{
             .name = name,
@@ -643,7 +671,7 @@ pub const ShardedSafetensorsStore = struct {
     }
 
     fn loadTensorRefImpl(self: *ShardedSafetensorsStore, tensor_ref: *const LazyTensorRef) !weight_source_mod.LoadedWeight {
-        const resolved = try self.source.findTensorMeta(tensor_ref.name);
+        const resolved = try self.source.reader.findTensorMeta(tensor_ref.name);
         return .{
             .tensor = try resolved.reader.readTensor(tensor_ref.name),
             .quantized = false,
@@ -659,7 +687,7 @@ pub const ShardedSafetensorsStore = struct {
     }
 
     fn deinitSelf(self: *ShardedSafetensorsStore) void {
-        const allocator = self.source.allocator;
+        const allocator = self.source.reader.allocator;
         self.source.weightSource().deinit();
         allocator.destroy(self);
     }
@@ -687,27 +715,18 @@ pub const GgufStore = struct {
     };
 
     pub fn initAbsolute(allocator: std.mem.Allocator, path: []const u8) !*GgufStore {
+        if (comptime builtin.os.tag == .freestanding) return error.UnsupportedOnFreestanding;
         const self = try allocator.create(GgufStore);
         errdefer allocator.destroy(self);
 
-        var mmap_region = try c_file.MmapRegion.init(allocator, path);
-        errdefer mmap_region.deinit();
-
-        var parsed = try gguf_mod.format.parse(allocator, mmap_region.data);
-        errdefer parsed.deinit(allocator);
-        try gguf_mod.format.validateTensorDataRanges(&parsed, mmap_region.data.len);
-
-        // Mark the tensor data region as random-access to prevent kernel
-        // readahead from faulting the entire file into RAM. Header/metadata
-        // was already read sequentially by parse().
-        mmap_region.adviseSequentialPrefix(parsed.data_region_offset);
-
+        var mapped = try @import("mapped_gguf.zig").MappedGguf.open(allocator, path);
+        errdefer mapped.deinit(allocator);
         self.* = .{
             .allocator = allocator,
             .path = try allocator.dupe(u8, path),
-            .mmap_region = mmap_region,
+            .mmap_region = mapped.region,
             .owned_bytes = null,
-            .parsed = parsed,
+            .parsed = mapped.parsed,
         };
         return self;
     }
@@ -1602,7 +1621,14 @@ pub fn openFromManifest(allocator: std.mem.Allocator, manifest: manifest_mod.Mod
         .projector => {
             const store = try CompositeProjectorStore.initAbsolute(allocator, manifest.gguf_path.?, manifest.gguf_projector_path.?);
             if (store.hasGemma4AudioEncoder()) return store.tensorStore();
-            store.tensorStore().deinit();
+            // The vision pipeline opens its own projector. Transfer the
+            // already-parsed decoder mapping to the caller and keep clean
+            // projector pages available for the upcoming media request.
+            const primary = store.primary.tensorStore();
+            store.projector.preserveFileCacheOnDeinitImpl();
+            store.projector.deinitSelf();
+            allocator.destroy(store);
+            return primary;
         },
     }
     return switch (manifest.nativeWeightArtifactKind() orelse return error.NoTensorStoreFound) {
@@ -1927,6 +1953,13 @@ test "open gguf checkpoint with its gemma4 audio projector from manifest" {
     const store = try openFromManifest(allocator, manifest);
     defer store.deinit();
     try expectMappedStorageInventory(store, allocator, primary.items.len + projector.items.len);
+    if (builtin.os.tag == .macos or builtin.os.tag == .linux) {
+        const model = store.primaryGgufMapping() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u8, primary.items, model.bytes);
+        const alias = try std.posix.mmap(null, model.bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, model.fd, 0);
+        defer std.posix.munmap(alias);
+        try std.testing.expectEqualSlices(u8, primary.items, alias);
+    }
     try std.testing.expectEqual(StoreKind.gguf, store.kind());
     try std.testing.expect(store.ggufFile() != null);
 
@@ -2117,7 +2150,7 @@ fn appendString(allocator: std.mem.Allocator, data: *std.ArrayListUnmanaged(u8),
 }
 
 fn testScratchDir(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
-    const root = try std.fmt.allocPrint(allocator, "termite-model-tests-{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "antfly-inference-model-tests-{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     const dir_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", root, name });
     errdefer allocator.free(dir_path);

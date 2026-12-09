@@ -71,11 +71,14 @@ func microsoftRunnerGraphRuntime(t *testing.T, r *Runner, c *CollaborationConnec
 }
 func TestMicrosoftRunnerDeltaUsesCommittedGraphAndRecovers410(t *testing.T) {
 	runner, fixture, _, mode, baselines, cursors := microsoftDeltaRunnerFixture(t)
+	var resyncs []MicrosoftResyncReason
+	fixture.connector.OnMicrosoftResync = func(reason MicrosoftResyncReason) { resyncs = append(resyncs, reason) }
 	require.NoError(t, runner.Sync(t.Context()))
 	first := microsoftRunnerGraphReceipt(t, runner)
 	require.NotNil(t, first.MicrosoftGraph)
 	require.Equal(t, 1, *baselines)
 	require.Zero(t, *cursors)
+	require.Empty(t, resyncs, "initial baselines are not incremental resyncs")
 	downloads := fixture.downloadCalls
 	*mode = "empty"
 	require.NoError(t, runner.Sync(t.Context()))
@@ -86,6 +89,7 @@ func TestMicrosoftRunnerDeltaUsesCommittedGraphAndRecovers410(t *testing.T) {
 	require.NotEqual(t, first.MicrosoftGraph.Generation, second.MicrosoftGraph.Generation)
 	require.Equal(t, first.MicrosoftGraph.Generation, second.MicrosoftGraph.Prior)
 	require.Equal(t, downloads, fixture.downloadCalls, "unchanged content can be reused after fresh metadata and access checks")
+	require.Empty(t, resyncs, "ordinary incremental success is not a resync")
 	runtime := microsoftRunnerGraphRuntime(t, runner, fixture.connector)
 	graph, ref, found, err := runtime.store.load(t.Context(), runtime.scope, runtime.key, second.Revision)
 	require.NoError(t, err)
@@ -96,12 +100,34 @@ func TestMicrosoftRunnerDeltaUsesCommittedGraphAndRecovers410(t *testing.T) {
 	require.NoError(t, runner.Sync(t.Context()))
 	require.Equal(t, 2, *baselines)
 	require.Equal(t, 2, *cursors, "410 restarts at the trusted root, never Location")
+	require.Equal(t, []MicrosoftResyncReason{MicrosoftResyncCursorExpired}, resyncs)
 	final := microsoftRunnerGraphReceipt(t, runner)
 	require.NotNil(t, final.MicrosoftGraph)
 	raw, err := os.ReadFile(filepath.Join(runner.StateDir, testSourceID+".json"))
 	require.NoError(t, err)
 	require.NotContains(t, string(raw), "token=done")
 	require.NotContains(t, string(raw), "token=next")
+}
+
+func TestMicrosoftRunnerReportsResyncAttemptWhenBaselineFails(t *testing.T) {
+	runner, fixture, _, mode, _, _ := microsoftDeltaRunnerFixture(t)
+	require.NoError(t, runner.Sync(t.Context()))
+	first := microsoftRunnerGraphReceipt(t, runner)
+	var resyncs []MicrosoftResyncReason
+	fixture.connector.OnMicrosoftResync = func(reason MicrosoftResyncReason) { resyncs = append(resyncs, reason) }
+	original := fixture.connector.HTTPClient.Transport
+	fixture.connector.HTTPClient.Transport = microsoftTestTransport(func(request *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(request.URL.Path, "/root/delta") && request.URL.RawQuery == "" {
+			return microsoftTestResponse(http.StatusServiceUnavailable, "PRIVATE_PROVIDER_PROSE"), nil
+		}
+		return original.RoundTrip(request)
+	})
+	*mode = "gone"
+	require.Error(t, runner.Sync(t.Context()))
+	require.Equal(t, []MicrosoftResyncReason{MicrosoftResyncCursorExpired}, resyncs, "count attempts even when the replacement fails")
+	current := microsoftRunnerGraphReceipt(t, runner)
+	require.Equal(t, first.Revision, current.Revision)
+	require.Equal(t, first.MicrosoftGraph, current.MicrosoftGraph, "telemetry must not advance the committed graph")
 }
 func TestMicrosoftRunnerDeltaDoesNotAdvanceOnCatalogFailure(t *testing.T) {
 	runner, fixture, _, mode, _, _ := microsoftDeltaRunnerFixture(t)

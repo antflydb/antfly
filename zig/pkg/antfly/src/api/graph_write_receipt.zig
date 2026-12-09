@@ -64,7 +64,10 @@ pub fn execute(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdentit
     };
     retained_plan.* = started.plan;
     const plan = &retained_plan.*.?;
-    const outcome = (writer.commitTransactionAttempt(alloc, id, started.begin_timestamp, plan.value, .full_index, plan.firstAttempt(), normalized.cancellation) catch |err| {
+    // The sealed plan carries trigger receipts, but a process-local signer
+    // cannot be serialized. Rebind it to the exact decoded receipt set.
+    const execution_tables = @import("sql/triggers/authority.zig").attachMinters(server, input_alloc, context, plan.value) catch return .{ .status = .unknown };
+    const outcome = (writer.commitTransactionAttempt(alloc, id, started.begin_timestamp, execution_tables, .full_index, plan.firstAttempt(), normalized.cancellation) catch |err| {
         const rejection = sessions.classifyCommitRejection(plan.firstAttempt(), err);
         if (rejection == .confirmed or rejection == .fresh) {
             _ = (registry.recordAttemptAbort(owned, id, if (rejection == .fresh) plan.publication else null) catch null) orelse return .{ .status = .unknown };

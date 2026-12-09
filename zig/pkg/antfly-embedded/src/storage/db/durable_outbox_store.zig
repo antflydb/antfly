@@ -27,6 +27,7 @@ pub const PendingPage = struct {
     legacy_replay: ?[]u8,
     legacy_schema: ?[]u8,
     entries: []docstore.OwnedKVPair,
+    byte_limited: bool = false,
 
     pub fn isEmpty(self: PendingPage) bool {
         return self.legacy_batch == null and self.legacy_replay == null and
@@ -42,20 +43,30 @@ pub const PendingPage = struct {
     }
 };
 
+// Limit the bytes copied during one apply-lock hold. A larger individual
+// intent travels alone so it can still be recovered.
+const keyed_page_bytes = 4 * 1024 * 1024;
+
 /// Own one bounded page and all three rolling-upgrade singleton obligations.
 /// Buffers survive releasing the apply fence so remote waits do not hold it.
 pub fn readPending(alloc: Allocator, store: *docstore.DocStore) !PendingPage {
+    return readPendingLimit(alloc, store, outbox.replication_outbox_recovery_batch_size);
+}
+
+pub fn readPendingLimit(alloc: Allocator, store: *docstore.DocStore, limit: usize) !PendingPage {
     const batch = try readOptional(alloc, store, outbox.replication_batch_outbox_key);
     errdefer if (batch) |bytes| alloc.free(bytes);
     const replay = try readOptional(alloc, store, outbox.replication_replay_outbox_key);
     errdefer if (replay) |bytes| alloc.free(bytes);
     const schema = try readOptional(alloc, store, outbox.replication_schema_outbox_key);
     errdefer if (schema) |bytes| alloc.free(bytes);
+    const keyed = try store.scanPrefixPageBytes(alloc, outbox.replication_outbox_v2_prefix, null, limit, keyed_page_bytes);
     return .{
         .legacy_batch = batch,
         .legacy_replay = replay,
         .legacy_schema = schema,
-        .entries = try store.scanPrefixPage(alloc, outbox.replication_outbox_v2_prefix, null, outbox.replication_outbox_recovery_batch_size),
+        .entries = keyed.entries,
+        .byte_limited = keyed.byte_limited,
     };
 }
 
@@ -117,6 +128,19 @@ test "storage.hot_standby durable outbox storage pages legacy and mutation oblig
         const key = try outbox.durableReplicationOutboxKeyAlloc(alloc, .batch, @intCast(i + 1), 1, "pending");
         defer alloc.free(key);
         try store.putBatch(&.{.{ .key = key, .value = value }}, &.{});
+    }
+    // Even an intent larger than the page budget must advance recovery.
+    // Resume after the returned identity without skipping its successor.
+    {
+        const prefix = outbox.replication_outbox_v2_prefix;
+        const first = try store.scanPrefixPageBytes(alloc, prefix, null, 16, 1);
+        defer docstore.DocStore.freeResults(alloc, first.entries);
+        try std.testing.expectEqual(@as(usize, 1), first.entries.len);
+        try std.testing.expect(first.byte_limited);
+        const next = try store.scanPrefixPageBytes(alloc, prefix, first.entries[0].key, 16, 1);
+        defer docstore.DocStore.freeResults(alloc, next.entries);
+        try std.testing.expectEqual(@as(usize, 1), next.entries.len);
+        try std.testing.expect(std.mem.order(u8, first.entries[0].key, next.entries[0].key) == .lt);
     }
     {
         var page = try readPending(alloc, &store);

@@ -1955,7 +1955,7 @@ test "kernel JIT artifact identity includes source target compiler and baseline"
         .target_identity = "sm_89",
         .device_identity = "gpu-0",
         .schedule_identity = "threads=256,cols=4",
-        .baseline_identity = "termite_q4_0_tile4/v1",
+        .baseline_identity = "antfly_q4_0_tile4/v1",
         .compiler_identity = "nvrtc/13.2",
         .compiler_options = "--gpu-architecture=compute_89",
         .source = "extern \"C\" __global__ void k() {}",
@@ -1969,13 +1969,13 @@ test "kernel JIT artifact identity includes source target compiler and baseline"
     const source_changed = artifactKey(changed);
     try std.testing.expect(!std.mem.eql(u8, &first, &source_changed));
     changed = base;
-    changed.baseline_identity = "termite_q4_0_tile4/v2";
+    changed.baseline_identity = "antfly_q4_0_tile4/v2";
     const baseline_changed = artifactKey(changed);
     try std.testing.expect(!std.mem.eql(u8, &first, &baseline_changed));
 
     const compile_key = compileArtifactKey(base);
     changed = base;
-    changed.baseline_identity = "termite_q4_0_tile4/v2";
+    changed.baseline_identity = "antfly_q4_0_tile4/v2";
     changed.device_identity = "gpu-1";
     const compile_evidence_changed = compileArtifactKey(changed);
     try std.testing.expectEqualSlices(u8, &compile_key, &compile_evidence_changed);

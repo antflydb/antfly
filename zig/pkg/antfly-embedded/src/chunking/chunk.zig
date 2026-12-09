@@ -128,6 +128,8 @@ pub const NativeTextQualityProvenance = struct {
 };
 
 pub const NativeTextDiagnosticsProvenance = struct {
+    startxref_corrected: bool = false,
+    glyph_mappings: ?struct { direct: usize, fallback: usize, unresolved: usize } = null,
     policy: []const u8,
     extraction_complete: bool,
     semantic_coverage: []const u8,
@@ -145,6 +147,35 @@ pub const NativeTextDiagnosticsProvenance = struct {
     outline_fallback: bool,
     has_nontext_visual: bool,
     has_unrendered_annotations: bool,
+
+    pub fn from(source: anytype) ?@This() {
+        const diagnostics = source orelse return null;
+        return .{
+            .policy = @tagName(diagnostics.policy),
+            .extraction_complete = diagnostics.extraction_complete,
+            .semantic_coverage = @tagName(diagnostics.semantic_coverage),
+            .startxref_corrected = diagnostics.startxref_corrected,
+            .glyph_mappings = if (diagnostics.glyph_mappings) |counts| .{
+                .direct = counts.direct,
+                .fallback = counts.fallback,
+                .unresolved = counts.unresolved,
+            } else null,
+            .actual_text_replacements = diagnostics.actual_text_replacements,
+            .outside_page_runs = diagnostics.outside_page_runs,
+            .invisible_runs = diagnostics.invisible_runs,
+            .unaligned_runs = diagnostics.unaligned_runs,
+            .unsupported_ordering_runs = diagnostics.unsupported_ordering_runs,
+            .source_run_count = diagnostics.source_run_count,
+            .emitted_run_count = diagnostics.emitted_run_count,
+            .outside_page_spans = diagnostics.outside_page_spans,
+            .invisible_spans = diagnostics.invisible_spans,
+            .unpositioned_spans = diagnostics.unpositioned_spans,
+            .actual_text_incomplete = diagnostics.actual_text_incomplete,
+            .outline_fallback = diagnostics.outline_fallback,
+            .has_nontext_visual = diagnostics.has_nontext_visual,
+            .has_unrendered_annotations = diagnostics.has_unrendered_annotations,
+        };
+    }
 };
 
 pub const RenderPolicyProvenance = struct {
@@ -283,19 +314,24 @@ pub fn artifactTextAlloc(
         else => return null,
     };
     defer parsed.deinit();
-    if (parsed.value != .object) return null;
+    const text = artifactText(parsed.value, source_field) orelse return null;
+    return try alloc.dupe(u8, text);
+}
 
-    if (parsed.value.object.get(source_field)) |source| {
-        if (source == .string and source.string.len > 0) return try alloc.dupe(u8, source.string);
+pub fn artifactText(value: std.json.Value, source_field: []const u8) ?[]const u8 {
+    if (value != .object) return null;
+
+    if (value.object.get(source_field)) |source| {
+        if (source == .string and source.string.len > 0) return source.string;
         return null;
     }
     if (!std.mem.eql(u8, source_field, "text")) return null;
 
-    const stored_source_field = parsed.value.object.get("_source_field") orelse return null;
+    const stored_source_field = value.object.get("_source_field") orelse return null;
     if (stored_source_field != .string or stored_source_field.string.len == 0) return null;
-    const source = parsed.value.object.get(stored_source_field.string) orelse return null;
+    const source = value.object.get(stored_source_field.string) orelse return null;
     if (source != .string or source.string.len == 0) return null;
-    return try alloc.dupe(u8, source.string);
+    return source.string;
 }
 
 fn appendProvenanceFields(
@@ -445,9 +481,10 @@ fn putStructJsonValue(alloc: Allocator, object: *std.json.ObjectMap, key: []cons
     try object.put(alloc, owned_key, encoded);
 }
 
-fn provenanceScalarJsonValueAlloc(alloc: Allocator, value: anytype) !std.json.Value {
+fn provenanceFieldJsonValueAlloc(alloc: Allocator, value: anytype) !std.json.Value {
     return switch (@typeInfo(@TypeOf(value))) {
-        .optional => if (value) |item| try provenanceScalarJsonValueAlloc(alloc, item) else .null,
+        .@"struct" => try structJsonValueAlloc(alloc, value),
+        .optional => if (value) |item| try provenanceFieldJsonValueAlloc(alloc, item) else .null,
         .bool => .{ .bool = value },
         .int => .{ .integer = std.math.cast(i64, value) orelse return error.Overflow },
         .float => .{ .float = value },
@@ -475,7 +512,7 @@ fn structJsonValueAlloc(alloc: Allocator, value: anytype) !std.json.Value {
         object.deinit(alloc);
     }
     inline for (info.field_names) |field_name| {
-        const encoded = try provenanceScalarJsonValueAlloc(alloc, @field(value, field_name));
+        const encoded = try provenanceFieldJsonValueAlloc(alloc, @field(value, field_name));
         errdefer freeJsonValue(alloc, encoded);
         const key = try alloc.dupe(u8, field_name);
         errdefer alloc.free(key);
@@ -622,6 +659,8 @@ test "append artifact fields stores unit-local and document-global provenance" {
             .policy = "page",
             .extraction_complete = true,
             .semantic_coverage = "partial",
+            .startxref_corrected = true,
+            .glyph_mappings = .{ .direct = 4, .fallback = 2, .unresolved = 1 },
             .actual_text_replacements = 1,
             .outside_page_runs = 2,
             .invisible_runs = 3,
@@ -651,6 +690,9 @@ test "append artifact fields stores unit-local and document-global provenance" {
     try std.testing.expectEqualStrings("pdf_text", format_provenance.get("extraction_method").?.string);
     try std.testing.expectEqual(@as(f64, 0.94), provenance.get("confidence").?.float);
     try std.testing.expectEqual(@as(f64, 0.94), format_provenance.get("confidence").?.float);
+    try std.testing.expectEqual(@as(i64, 1), provenance.get("native_text_diagnostics").?.object.get("glyph_mappings").?.object.get("unresolved").?.integer);
+    try std.testing.expect(provenance.get("native_text_diagnostics").?.object.get("startxref_corrected").?.bool);
+    try std.testing.expect(format_provenance.get("native_text_diagnostics").?.object.get("startxref_corrected").?.bool);
     try std.testing.expectEqualStrings("page", provenance.get("native_text_diagnostics").?.object.get("policy").?.string);
     try std.testing.expectEqual(@as(i64, 2), format_provenance.get("native_text_diagnostics").?.object.get("outside_page_runs").?.integer);
     try std.testing.expectEqual(@as(i64, 5), provenance.get("native_text_quality").?.object.get("trimmed_len").?.integer);
@@ -684,6 +726,7 @@ fn exerciseNativeTextProvenanceOwnership(alloc: Allocator) !void {
     });
     try putStructJsonValue(alloc, &object, "native_text_diagnostics", NativeTextDiagnosticsProvenance{
         .policy = "visible",
+        .glyph_mappings = .{ .direct = 1, .fallback = 2, .unresolved = 3 },
         .extraction_complete = true,
         .semantic_coverage = "text_only",
         .actual_text_replacements = 2,

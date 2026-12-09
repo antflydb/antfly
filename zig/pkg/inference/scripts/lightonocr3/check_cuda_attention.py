@@ -84,7 +84,13 @@ class CombineParams(c.Structure):
 
     @classmethod
     def from_packet(cls, packet):
-        return cls(packet.out, packet.partials, packet.statistics, packet.items * packet.heads, packet.chunks)
+        return cls(
+            packet.out,
+            packet.partials,
+            packet.statistics,
+            packet.items * packet.heads,
+            packet.chunks,
+        )
 
 
 assert c.sizeof(CombineParams) == 32
@@ -117,7 +123,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--reference-artifact", type=Path, help="pre-change packet-ABI PTX for bitwise combine comparison")
+    parser.add_argument(
+        "--reference-artifact",
+        type=Path,
+        help="pre-change packet-ABI PTX for bitwise combine comparison",
+    )
     parser.add_argument("--chunk128", action="store_true")
     parser.add_argument("--grouped", action="store_true")
     args = parser.parse_args()
@@ -141,13 +151,21 @@ def main():
 
     def combine(packet, output):
         grid = (packet.items * packet.heads, 1)
-        launch(d, "antfly_paged_attention_combine_partials_d256", grid, CombineParams.from_packet(packet))
+        launch(
+            d,
+            "antfly_paged_attention_combine_partials_d256",
+            grid,
+            CombineParams.from_packet(packet),
+        )
         if reference:
             previous = torch.full_like(output, 123456.0)
             old_params = Params.from_buffer_copy(packet)
             old_params.out = previous.data_ptr()
             launch(reference, "lighton_attention_combine", grid, old_params)
-            assert torch.equal(previous.view(torch.int32), output.view(torch.int32)), (grid, packet.chunks)
+            assert torch.equal(previous.view(torch.int32), output.view(torch.int32)), (
+                grid,
+                packet.chunks,
+            )
 
     results = []
     try:
@@ -343,7 +361,12 @@ def main():
         if reference:
             reference.close()
         d.close()
-    args.output.write_text(json.dumps(dict(status="passed", bitwise_reference=bool(reference), cases=results), indent=2))
+    args.output.write_text(
+        json.dumps(
+            dict(status="passed", bitwise_reference=bool(reference), cases=results),
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":

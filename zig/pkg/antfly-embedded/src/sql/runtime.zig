@@ -1137,7 +1137,12 @@ pub const Context = struct {
                         // Non-finite and other temporal domains cannot be
                         // represented by the legacy native timestamp envelope.
                         const nanos = if (temporal.kind() == .timestamp_tz) temporal.timestamp_tz.unixNanoseconds() else null;
-                        if (nanos == null or nanos.? < 0 or nanos.? > std.math.maxInt(u64)) {
+                        // The lake scan envelope accepts signed RFC3339 times.
+                        // Document storage uses unsigned epoch nanoseconds.
+                        if (nanos == null or (table_def.external_base_source == null and
+                            (nanos.? < 0 or nanos.? > std.math.maxInt(u64))) or
+                            !@import("../datetime.zig").isSupportedDateTimeNs(nanos.?))
+                        {
                             output.complete = false;
                             return;
                         }
@@ -9947,4 +9952,54 @@ test "SQL ordered scalar groups keep the cut alive and stop after accepted HAVIN
         if (!empty) try std.testing.expectEqualStrings("63", result.output.rows[0][0].string);
         try std.testing.expectEqual(@as(usize, 1), driver.closed);
     }
+}
+
+test "SQL constrained partition join preserves every row across shared memory limits" {
+    const a = std.testing.allocator;
+    var fixture: TestBackend = .{ .row_count = 2000 };
+    var backend = fixture.coordinated();
+    backend.pinned_statement_snapshot = true;
+    backend.execution_io = std.testing.io;
+    var compiled = try compiler.compile(a, "SELECT COUNT(*) AS n, SUM(CAST(a._id AS BIGINT)) AS total FROM things a JOIN things b ON a._id = b._id", .{});
+    defer compiled.deinit();
+    for ([_]usize{ 256 * 1024, 384 * 1024, 512 * 1024 }) |retained_bytes| {
+        var quota: MemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 2 * retained_bytes };
+        {
+            var result = try execute(quota.allocator(), backend, &compiled, &.{}, .{ .retained_bytes = retained_bytes, .page_rows = 16 });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.output.rows.len);
+            try std.testing.expectEqualStrings("2000", result.output.rows[0][0].string);
+            try std.testing.expectEqualStrings("1999000", result.output.rows[0][1].string);
+            try std.testing.expect(result.state.budget.peak <= retained_bytes);
+        }
+        try std.testing.expectEqual(@as(usize, 0), quota.live);
+    }
+}
+
+test "SQL search relations receive row-local WHERE conjuncts as scan conditions" {
+    const a = std.testing.allocator;
+    const Native = struct {
+        var seen: usize = 0;
+        fn open(raw: *anyopaque, alloc: std.mem.Allocator, scans: []const catalog.StatementScan) !catalog.StatementRead {
+            try std.testing.expectEqual(@as(usize, 1), scans.len);
+            _ = scans[0].request.search orelse return error.TestExpectedEqual;
+            seen = scans[0].request.conditions.len;
+            for (scans[0].request.conditions) |condition| {
+                try std.testing.expectEqualStrings("id", condition.column);
+                try std.testing.expectEqual(catalog.Condition.Op.gte, condition.op);
+            }
+            return TestBackend.openStatement(raw, alloc, scans);
+        }
+    };
+    var fixture: TestBackend = .{ .row_count = 0 };
+    var backend = fixture.iface();
+    backend.supports_search_relations = true;
+    var vtable = backend.vtable.*;
+    vtable.open_statement = Native.open;
+    backend.vtable = &vtable;
+    var compiled = try compiler.compile(a, "SELECT s._id FROM antfly_search('things','body:alpha',1) s WHERE s.id >= 5", .{});
+    defer compiled.deinit();
+    var result = try execute(a, backend, &compiled, &.{}, .{});
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), Native.seen);
 }

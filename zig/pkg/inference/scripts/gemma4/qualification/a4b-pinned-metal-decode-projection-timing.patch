@@ -1,0 +1,40 @@
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -44,2 +44,3 @@
+         int  debug_graph) {
++        this->trace_command_buffer = cmd_buf;
+         this->dev             = dev;
+@@ -76,2 +77,10 @@
+         return idxs.size();
++    }
++
++    ggml_metal_cmd_buf_t trace_command_buffer = nullptr;
++
++    void next_trace_encoder() {
++        ggml_metal_encoder_end_encoding(enc);
++        ggml_metal_encoder_free(enc);
++        enc = ggml_metal_encoder_init(trace_command_buffer, use_concurrency);
+     }
+@@ -546,2 +555,15 @@
+ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
++    // Isolate layer 15's routed decode projections during fixed-history replay.
++    // Keep prefill and every other layer on the original encoder.
++    const ggml_tensor * node = ctx->node(idx);
++    const char * role = nullptr;
++    if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->type == GGML_TYPE_Q4_0 &&
++        node->src[2]->ne[1] == 1 && strstr(node->src[0]->name, "blk.15.")) {
++        if (node->src[0]->ne[0] == 2816) role = "a4b-profile-gate-up";
++        if (node->src[0]->ne[0] == 704) role = "a4b-profile-down";
++    }
++    if (role) {
++        ctx->next_trace_encoder();
++        ggml_metal_encoder_debug_group_push(ctx->enc, role);
++    }
+     if (ctx->use_capture) {
+@@ -560,2 +582,6 @@
+
++    if (role) {
++        ggml_metal_encoder_debug_group_pop(ctx->enc);
++        ctx->next_trace_encoder();
++    }
+     return res;

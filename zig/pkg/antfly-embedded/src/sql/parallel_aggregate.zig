@@ -56,7 +56,7 @@ const ReduceWork = struct {
         const result = try a.create(Result);
         result.* = .{ .backing = a, .budget = .{ .backing = a, .limit = self.workspace } };
         errdefer result.deinit();
-        result.grouped = try operators.Grouped.create(result.budget.allocator(), self.sources[0].?.grouped.?.specs, .{ .groups = self.context.limits.scan_rows, .bytes = self.workspace / 2, .spill = self.context.spill });
+        result.grouped = try operators.Grouped.create(result.budget.allocator(), self.sources[0].?.grouped.?.specs, .{ .groups = self.context.limits.scan_rows, .bytes = self.workspace / 2, .spill = self.context.spill, .widen_control = .{ .ptr = self.context.backend.ptr, .check = self.context.backend.vtable.checkpoint } });
         var ordinal: u64 = 0;
         for (self.sources, self.selections) |source, selections| {
             try self.context.checkpoint();
@@ -184,7 +184,7 @@ const Work = struct {
         var context = self.context;
         context.alloc = result.budget.allocator();
         context.limits.retained_bytes = self.workspace;
-        const local = operators.Grouped.create(context.alloc, self.bound.specs, .{ .groups = context.limits.scan_rows, .bytes = self.workspace / 2, .spill = context.spill }) catch return error.ParallelAggregateMemoryExceeded;
+        const local = operators.Grouped.create(context.alloc, self.bound.specs, .{ .groups = context.limits.scan_rows, .bytes = self.workspace / 2, .spill = context.spill, .widen_control = .{ .ptr = context.backend.ptr, .check = context.backend.vtable.checkpoint } }) catch return error.ParallelAggregateMemoryExceeded;
         result.grouped = local;
         if (self.bound.group_count == 0) local.ensureGlobalGroup() catch return error.ParallelAggregateMemoryExceeded;
         while (true) {

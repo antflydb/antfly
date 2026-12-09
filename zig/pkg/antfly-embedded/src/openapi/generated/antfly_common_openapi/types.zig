@@ -260,14 +260,11 @@ pub const Config = struct {
     storage: ?StorageConfig = null,
     lake_cache: ?LakeCacheConfig = null,
     transaction_sessions: ?TransactionSessionConfig = null,
-    /// DEPRECATED: use hot_standby
-    ha: ?HotStandbyConfig = null,
     hot_standby: ?HotStandbyConfig = null,
     metadata: ?MetadataInfo = null,
     /// Deployment policy for public inference APIs. Does not disable internal database inference.
     public_inference: ?std.json.Value = null,
     inference: ?antfly_inference_config_openapi.RuntimeConfig = null,
-    tls: ?TLSInfo = null,
     remote_content: ?antfly_scraping_openapi.RemoteContentConfig = null,
     /// Deployment policy for integrations, separate from named connections and login providers.
     connectors: ?std.json.Value = null,
@@ -335,12 +332,10 @@ pub const Config = struct {
         .{ "storage", "storage", true },
         .{ "lake_cache", "lake_cache", true },
         .{ "transaction_sessions", "transaction_sessions", true },
-        .{ "ha", "ha", true },
         .{ "hot_standby", "hot_standby", true },
         .{ "metadata", "metadata", true },
         .{ "public_inference", "public_inference", true },
         .{ "inference", "inference", false },
-        .{ "tls", "tls", true },
         .{ "remote_content", "remote_content", false },
         .{ "connectors", "connectors", true },
         .{ "connections", "connections", true },
@@ -434,10 +429,6 @@ pub const Config = struct {
             try jw.objectField("transaction_sessions");
             try jw.write(value);
         }
-        if (self.ha) |value| {
-            try jw.objectField("ha");
-            try jw.write(value);
-        }
         if (self.hot_standby) |value| {
             try jw.objectField("hot_standby");
             try jw.write(value);
@@ -456,10 +447,6 @@ pub const Config = struct {
         } else if (jw.options.emit_null_optional_fields) {
             try jw.objectField("inference");
             try jw.write(@as(?u8, null));
-        }
-        if (self.tls) |value| {
-            try jw.objectField("tls");
-            try jw.write(value);
         }
         if (self.remote_content) |value| {
             try jw.objectField("remote_content");
@@ -1224,9 +1211,9 @@ pub const GcsExternalIoConfig = struct {
 
 /// How the hot-standby admin API of this node is reached and authenticated.
 pub const HotStandbyAdminConfig = struct {
-    /// URL where this node's hot-standby admin API is reachable. Used as the default target by `antfly ha` when no `--admin-url`, `--data-dir`, or local handle flag is given. Not used by the server itself.
+    /// URL where this node's hot-standby admin API is reachable. Used as the default target by `antfly standby` when no `--admin-url`, `--data-dir`, or local handle flag is given. Not used by the server itself.
     url: ?[]const u8 = null,
-    /// Name of the environment variable holding the admin bearer token. The server requires `Authorization: Bearer <token>` on admin and hot-standby routes when set (`--admin-token-env`); `antfly ha` reads the same variable to authenticate. Tokens never appear in configuration.
+    /// Name of the environment variable holding the admin bearer token. The server requires `Authorization: Bearer <token>` on admin and hot-standby routes when set (`--admin-token-env`); `antfly standby` reads the same variable to authenticate. Tokens never appear in configuration.
     token_env: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -1257,7 +1244,7 @@ pub const HotStandbyAdminConfig = struct {
     }
 };
 
-/// Hot-standby replication settings for a standalone node. Every field mirrors an `antfly standalone --ha-*` flag; a flag given on the command line wins over the value here. `antfly ha --config <file>` reads the same section to find the node's replication state and admin endpoint, so the replication identity and paths are written once, in the same way a PostgreSQL standby carries `primary_conninfo` in its configuration. This section was named `ha` before v0.3; that spelling is still accepted for one minor release (see `ha` on `Config`), but `hot_standby` is the name going forward and wins if both are set.
+/// Hot-standby replication settings for a standalone node. Every field mirrors an `antfly standalone --hot-standby-*` flag; a flag given on the command line wins over the value here. `antfly standby --config <file>` reads the same section to find the node's replication state and admin endpoint, so the replication identity and paths are written once, in the same way a PostgreSQL standby carries `primary_conninfo` in its configuration. This section was named `ha` before v0.3; that spelling is still accepted for one minor release (see `ha` on `Config`), but `hot_standby` is the name going forward and wins if both are set.
 pub const HotStandbyConfig = struct {
     admin: ?HotStandbyAdminConfig = null,
     identity: ?HotStandbyIdentityConfig = null,
@@ -1265,9 +1252,9 @@ pub const HotStandbyConfig = struct {
     standby: ?HotStandbyStandbyConfig = null,
     sync: ?HotStandbySyncConfig = null,
     retention: ?HotStandbyRetentionConfig = null,
-    /// Durable promotion fence WAL path (`--ha-fence-wal`).
+    /// Durable promotion fence WAL path (`--hot-standby-fence-wal`).
     fence_wal: ?[]const u8 = null,
-    /// Replication log a demoted primary rewinds in place (`--ha-former-primary-log`).
+    /// Replication log a demoted primary rewinds in place (`--hot-standby-former-primary-log`).
     former_primary_log: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -1330,15 +1317,15 @@ pub const HotStandbyConfig = struct {
 
 /// Replication identity shared by the primary and its standbys.
 pub const HotStandbyIdentityConfig = struct {
-    /// Replicated cluster id (`--ha-cluster-id`).
+    /// Replicated cluster id (`--hot-standby-cluster-id`).
     cluster_id: ?i64 = null,
-    /// Replicated shard id; 0 means the whole instance (`--ha-shard-id`).
+    /// Replicated shard id; 0 means the whole instance (`--hot-standby-shard-id`).
     shard_id: ?i64 = null,
-    /// Replicated table id; 0 means the whole instance (`--ha-table-id`).
+    /// Replicated table id; 0 means the whole instance (`--hot-standby-table-id`).
     table_id: ?i64 = null,
-    /// Current timeline id (`--ha-timeline-id`).
+    /// Current timeline id (`--hot-standby-timeline-id`).
     timeline_id: ?i64 = null,
-    /// Current epoch (`--ha-epoch`).
+    /// Current epoch (`--hot-standby-epoch`).
     epoch: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -1386,13 +1373,13 @@ pub const HotStandbyIdentityConfig = struct {
 
 /// Primary-role state. Setting `log` and `slots` enables the primary hot-standby role.
 pub const HotStandbyPrimaryConfig = struct {
-    /// Replication log path (`--ha-primary-log`).
+    /// Replication log path (`--hot-standby-primary-log`).
     log: ?[]const u8 = null,
-    /// Replication slot store path (`--ha-primary-slots`).
+    /// Replication slot store path (`--hot-standby-primary-slots`).
     slots: ?[]const u8 = null,
-    /// Node id stamped into typed admin receipts (`--ha-primary-node-id`).
+    /// Node id stamped into typed admin receipts (`--hot-standby-primary-node-id`).
     node_id: ?[]const u8 = null,
-    /// Runtime-owned immutable seed generation root (`--ha-seed-capture-root`).
+    /// Runtime-owned immutable seed generation root (`--hot-standby-seed-capture-root`).
     seed_capture_root: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -1435,11 +1422,11 @@ pub const HotStandbyPrimaryConfig = struct {
 
 /// Retention caps after which the primary marks lagging slots reseed-required. 0 disables a cap.
 pub const HotStandbyRetentionConfig = struct {
-    /// `--ha-retention-max-lag-lsn`.
+    /// `--hot-standby-retention-max-lag-lsn`.
     max_lag_lsn: ?i64 = null,
-    /// `--ha-retention-max-retained-bytes`.
+    /// `--hot-standby-retention-max-retained-bytes`.
     max_retained_bytes: ?i64 = null,
-    /// `--ha-retention-max-retained-age-ns`.
+    /// `--hot-standby-retention-max-retained-age-ns`.
     max_retained_age_ns: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -1477,15 +1464,15 @@ pub const HotStandbyRetentionConfig = struct {
 
 /// Standby-role state. Setting `log` and `progress` enables the standby hot-standby role.
 pub const HotStandbyStandbyConfig = struct {
-    /// Received replication log path (`--ha-standby-log`).
+    /// Received replication log path (`--hot-standby-standby-log`).
     log: ?[]const u8 = null,
-    /// Durable receive/apply progress WAL path (`--ha-standby-progress`).
+    /// Durable receive/apply progress WAL path (`--hot-standby-standby-progress`).
     progress: ?[]const u8 = null,
-    /// Node id stamped into typed admin receipts (`--ha-standby-node-id`).
+    /// Node id stamped into typed admin receipts (`--hot-standby-standby-node-id`).
     node_id: ?[]const u8 = null,
-    /// Primary URL to pull from (`--ha-standby-upstream-url`). This is the initial upstream; `antfly ha follow` can repoint a running standby without a restart.
+    /// Primary URL to pull from (`--hot-standby-standby-upstream-url`). This is the initial upstream; `antfly standby follow` can repoint a running standby without a restart.
     upstream_url: ?[]const u8 = null,
-    /// Replication slot name on the upstream (`--ha-standby-slot`).
+    /// Replication slot name on the upstream (`--hot-standby-standby-slot`).
     slot: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -1533,15 +1520,15 @@ pub const HotStandbyStandbyConfig = struct {
 
 /// Synchronous replication policy enforced by the primary.
 pub const HotStandbySyncConfig = struct {
-    /// `--ha-sync-mode`.
+    /// `--hot-standby-sync-mode`.
     mode: ?[]const u8 = null,
-    /// `--ha-sync-selection`.
+    /// `--hot-standby-sync-selection`.
     selection: ?[]const u8 = null,
-    /// Required standby acknowledgements; not allowed with `selection: all` (`--ha-sync-required`).
+    /// Required standby acknowledgements; not allowed with `selection: all` (`--hot-standby-sync-required`).
     required: ?i64 = null,
-    /// Standby names participating in the sync policy (`--ha-sync-standby`, repeatable).
+    /// Standby names participating in the sync policy (`--hot-standby-sync-standby`, repeatable).
     standbys: ?[]const []const u8 = null,
-    /// `--ha-sync-failure`.
+    /// `--hot-standby-sync-failure`.
     failure: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -2320,6 +2307,18 @@ pub const PgwireConfig = struct {
     bind_host: ?[]const u8 = null,
     bind_port: ?i64 = null,
     max_connections: ?i64 = null,
+    /// Concurrent SQL transaction slots per pgwire listener, capped by max_connections.
+    max_transactions: ?i64 = null,
+    /// Maximum clients queued for a transaction slot on this listener. Zero rejects excess work immediately.
+    max_transaction_waiters: ?i64 = null,
+    /// Maximum aggregate session bytes including session structures from startup onward, I/O buffers, protocol heap and cleanup reserves.
+    max_session_bytes: ?i64 = null,
+    /// Maximum aggregate heap bytes retained by prepared statements, portals and cursors within the session budget.
+    max_retained_bytes: ?i64 = null,
+    /// Maximum time in milliseconds to wait for a transaction slot, also bounded by the statement timeout.
+    transaction_wait_timeout_ms: ?i64 = null,
+    /// Maximum time in milliseconds between messages while a transaction holds a slot, including failed transactions and implicit extended-query cycles. The ordinary connection idle timeout also applies.
+    idle_transaction_timeout_ms: ?i64 = null,
     /// Acknowledges that a TLS proxy or authenticated private transport protects a non-loopback listener. Does not enable native TLS.
     externally_protected_transport: ?bool = null,
     /// Enables logical replication for the named Antfly publication on installations with retained history and qualified spool storage.
@@ -2333,6 +2332,12 @@ pub const PgwireConfig = struct {
         .{ "bind_host", "bind_host", true },
         .{ "bind_port", "bind_port", true },
         .{ "max_connections", "max_connections", true },
+        .{ "max_transactions", "max_transactions", true },
+        .{ "max_transaction_waiters", "max_transaction_waiters", true },
+        .{ "max_session_bytes", "max_session_bytes", true },
+        .{ "max_retained_bytes", "max_retained_bytes", true },
+        .{ "transaction_wait_timeout_ms", "transaction_wait_timeout_ms", true },
+        .{ "idle_transaction_timeout_ms", "idle_transaction_timeout_ms", true },
         .{ "externally_protected_transport", "externally_protected_transport", true },
         .{ "replication_publication", "replication_publication", true },
         .{ "replication_spool", "replication_spool", true },
@@ -2362,6 +2367,30 @@ pub const PgwireConfig = struct {
         }
         if (self.max_connections) |value| {
             try jw.objectField("max_connections");
+            try jw.write(value);
+        }
+        if (self.max_transactions) |value| {
+            try jw.objectField("max_transactions");
+            try jw.write(value);
+        }
+        if (self.max_transaction_waiters) |value| {
+            try jw.objectField("max_transaction_waiters");
+            try jw.write(value);
+        }
+        if (self.max_session_bytes) |value| {
+            try jw.objectField("max_session_bytes");
+            try jw.write(value);
+        }
+        if (self.max_retained_bytes) |value| {
+            try jw.objectField("max_retained_bytes");
+            try jw.write(value);
+        }
+        if (self.transaction_wait_timeout_ms) |value| {
+            try jw.objectField("transaction_wait_timeout_ms");
+            try jw.write(value);
+        }
+        if (self.idle_transaction_timeout_ms) |value| {
+            try jw.objectField("idle_transaction_timeout_ms");
             try jw.write(value);
         }
         if (self.externally_protected_transport) |value| {
@@ -2610,41 +2639,6 @@ pub const StorageEngine = enum {
             .{ "object", .object },
         });
         return map.get(s) orelse error.UnexpectedToken;
-    }
-};
-
-/// Unsupported by the built-in Zig server. Any non-null `tls` object causes startup to fail closed. Terminate TLS at a trusted reverse proxy or load balancer.
-pub const TLSInfo = struct {
-    /// Legacy certificate path; rejected by the current Zig server.
-    cert: ?[]const u8 = null,
-    /// Legacy private-key path; rejected by the current Zig server.
-    key: ?[]const u8 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "cert", "cert", true },
-        .{ "key", "key", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.cert) |value| {
-            try jw.objectField("cert");
-            try jw.write(value);
-        }
-        if (self.key) |value| {
-            try jw.objectField("key");
-            try jw.write(value);
-        }
-        try jw.endObject();
     }
 };
 

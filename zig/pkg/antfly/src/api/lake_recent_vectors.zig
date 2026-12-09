@@ -97,7 +97,7 @@ fn cutDigest(a: A, table: local.common_topology_records.TableRecord, publication
 }
 fn recipeCutDigest(a: A, table: local.common_topology_records.TableRecord, publication: local.metadata_lake_index_catalog.Publication, overlay: *const overlay_api.Overlay, declarations: []const Declared) ![32]u8 {
     const cut = try cutDigest(a, table, publication, overlay);
-    return if (publication.reader_protocol >= 102 and declarations.len == 1 and isRecipe(declarations[0]))
+    return if (declarations.len == 1 and isRecipe(declarations[0]))
         @import("lake_wal_image.zig").digest(.{ .format = "recipe-partition-recent-vectors-v1", .cut = cut, .recipe = declarations[0] })
     else
         cut;
@@ -111,7 +111,7 @@ fn cancellation(context: Context) Cancellation {
 const Aggregate = struct { required: u16 = 1, ready: u16 = 0, until_ms: u64 = std.math.maxInt(u64), last_error: ?[]const u8 = null, next_retry_ms: u64 = 0 };
 const BuildMode = enum { observe, background, query };
 pub fn prepare(a: A, table: local.common_topology_records.TableRecord, publication: local.metadata_lake_index_catalog.Publication, overlay: *const overlay_api.Overlay, declarations: []const Declared, store: *Store, context: Context, options: local.inference_managed_embedder.InitOptions, build: bool, cut_expires_ms: u64, memo: ?*Cache) !Prepared {
-    const prepared = if (publication.reader_protocol < 102 or !hasRecipes(declarations)) prepareLegacy(a, table, publication, overlay, declarations, store, context, options, build, cut_expires_ms, memo) else prepareRecipes(a, table, publication, overlay, declarations, store, context, options, build, cut_expires_ms, memo, true);
+    const prepared = if (!hasRecipes(declarations)) prepareCohort(a, table, publication, overlay, declarations, store, context, options, build, cut_expires_ms, memo) else prepareRecipes(a, table, publication, overlay, declarations, store, context, options, build, cut_expires_ms, memo, true);
     return prepared catch |err| {
         try context.ensureActive();
         return err;
@@ -144,10 +144,6 @@ fn selectRecipe(a: A, selected: *std.ArrayList(Declared), declarations: []const 
     try selected.append(a, declaration);
 }
 pub fn prepareQuery(a: A, table: local.common_topology_records.TableRecord, publication: local.metadata_lake_index_catalog.Publication, overlay: *const overlay_api.Overlay, declarations: []const Declared, store: *Store, context: Context, options: local.inference_managed_embedder.InitOptions, cut_expires_ms: u64, memo: ?*Cache, req: local.storage_db_types.SearchRequest) !Prepared {
-    if (publication.reader_protocol < 102) return prepareLegacy(a, table, publication, overlay, declarations, store, context, options, false, cut_expires_ms, memo) catch |err| {
-        try context.ensureActive();
-        return err;
-    };
     const selected = try selectedRecipes(a, declarations, req);
     defer a.free(selected);
     // Restart cannot make a durable accepted cut depend on winning a race with
@@ -227,7 +223,7 @@ fn prepareRecipes(a: A, table: local.common_topology_records.TableRecord, public
     const encoded = try std.json.Stringify.valueAlloc(work, result, .{});
     return std.json.parseFromSliceLeaky(Prepared, a, encoded, .{ .allocate = .alloc_always });
 }
-fn prepareLegacy(a: A, table: local.common_topology_records.TableRecord, publication: local.metadata_lake_index_catalog.Publication, overlay: *const overlay_api.Overlay, declarations: []const Declared, store: *Store, context: Context, options: local.inference_managed_embedder.InitOptions, build: bool, cut_expires_ms: u64, memo: ?*Cache) !Prepared {
+fn prepareCohort(a: A, table: local.common_topology_records.TableRecord, publication: local.metadata_lake_index_catalog.Publication, overlay: *const overlay_api.Overlay, declarations: []const Declared, store: *Store, context: Context, options: local.inference_managed_embedder.InitOptions, build: bool, cut_expires_ms: u64, memo: ?*Cache) !Prepared {
     var aggregate: Aggregate = .{};
     const prepared = preparePartitions(a, table, publication, overlay, declarations, store, context, options, if (build) .background else .observe, cut_expires_ms, memo, &aggregate) catch |err| {
         if (err == error.IndexRebuilding) _ = try publishStatus(a, table, publication, overlay, store, context, if (aggregate.last_error != null) .failed else .building, cut_expires_ms, aggregate);
@@ -1128,9 +1124,9 @@ test "external lake bounded WAL recipe readiness is durable selected and cannot 
     }
     const mixed: local.storage_db_types.SearchRequest = .{ .dense_queries = &.{ req.dense_queries[0], .{ .name = "m", .index_name = "managed", .query = .{ .vector = &.{1} } } } };
     try std.testing.expectError(error.IndexRebuilding, prepareQuery(work, table, publication, &overlay, &.{ managed, manual }, &reader, .{}, .{}, now + 300_000, null, mixed));
-    var old_publication = publication;
-    old_publication.reader_protocol = 101;
-    try std.testing.expectError(error.IndexRebuilding, prepareQuery(work, table, old_publication, &overlay, &.{ managed, manual }, &reader, .{}, .{}, now + 300_000, null, req));
+    try std.testing.expectError(error.FileNotFound, client.getObject(store.opened.bucket, status_key, .{}));
+    // A table-wide background status must survive a successful single-recipe query.
+    try std.testing.expect(try publishStatus(work, table, publication, &overlay, &store, .{}, .building, now + 300_000, .{}));
     var status_before = try client.getObject(store.opened.bucket, status_key, .{});
     defer status_before.deinit(client.allocator);
 

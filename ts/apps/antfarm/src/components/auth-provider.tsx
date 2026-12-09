@@ -1,6 +1,6 @@
 import { AntflyClient } from "@antfly/sdk";
 import type { ReactNode } from "react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { isProductEnabled } from "../config/products";
 import type { Permission, User } from "../contexts/auth-context";
 import { AuthContext } from "../contexts/auth-context";
@@ -13,6 +13,24 @@ interface AuthProviderProps {
 
 export function AuthProvider({ children }: AuthProviderProps) {
   const { apiUrl } = useApiConfig();
+  return (
+    <EndpointAuthProvider key={apiUrl} apiUrl={apiUrl}>
+      {children}
+    </EndpointAuthProvider>
+  );
+}
+
+function EndpointAuthProvider({ apiUrl, children }: AuthProviderProps & { apiUrl: string }) {
+  const session = useRef<{ username: string; password: string } | null>(null);
+  const request = useRef(0);
+  useEffect(() => {
+    // Remove credentials left by earlier versions.
+    try {
+      localStorage.removeItem("antfly_auth");
+    } catch {
+      /* Storage can be disabled. */
+    }
+  }, []);
   const [user, setUser] = useState<User | null>(null);
   const [authEnabled, setAuthEnabled] = useState<boolean | null>(null);
 
@@ -31,27 +49,6 @@ export function AuthProvider({ children }: AuthProviderProps) {
     },
     [apiUrl]
   );
-
-  // Get stored credentials
-  const getStoredCredentials = useCallback(() => {
-    const stored = localStorage.getItem("antfly_auth");
-    if (!stored) return null;
-    try {
-      return JSON.parse(stored);
-    } catch {
-      return null;
-    }
-  }, []);
-
-  // Store credentials
-  const storeCredentials = useCallback((username: string, password: string) => {
-    localStorage.setItem("antfly_auth", JSON.stringify({ username, password }));
-  }, []);
-
-  // Clear stored credentials
-  const clearCredentials = useCallback(() => {
-    localStorage.removeItem("antfly_auth");
-  }, []);
 
   // Check if authentication is enabled
   const checkAuthEnabled = useCallback(async (): Promise<boolean> => {
@@ -96,22 +93,24 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
   // Refresh user info
   const refreshUser = useCallback(async () => {
+    const pending = ++request.current;
     try {
       setIsLoading(true);
       setError(null);
 
       // First check if auth is enabled
       const isAuthEnabled = await checkAuthEnabled();
+      if (request.current !== pending) return;
       setAuthEnabled(isAuthEnabled);
 
       if (!isAuthEnabled) {
-        // Auth is disabled, no need to authenticate
+        session.current = null;
         setUser(null);
         setIsLoading(false);
         return;
       }
 
-      const credentials = getStoredCredentials();
+      const credentials = session.current;
       if (!credentials) {
         setUser(null);
         setIsLoading(false);
@@ -119,41 +118,47 @@ export function AuthProvider({ children }: AuthProviderProps) {
       }
 
       const userData = await fetchCurrentUser(credentials.username, credentials.password);
-      setUser(userData);
+      if (request.current === pending) setUser(userData);
     } catch (err) {
+      if (request.current !== pending) return;
       setError(err instanceof Error ? err.message : "Authentication failed");
-      clearCredentials();
+      session.current = null;
       setUser(null);
     } finally {
-      setIsLoading(false);
+      if (request.current === pending) setIsLoading(false);
     }
-  }, [getStoredCredentials, fetchCurrentUser, clearCredentials, checkAuthEnabled]);
+  }, [fetchCurrentUser, checkAuthEnabled]);
 
   // Login
   const login = useCallback(
     async (username: string, password: string) => {
+      const pending = ++request.current;
       try {
         setIsLoading(true);
         setError(null);
         const userData = await fetchCurrentUser(username, password);
-        storeCredentials(username, password);
+        if (request.current !== pending) return;
+        session.current = { username, password };
         setUser(userData);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Login failed");
+        if (request.current === pending)
+          setError(err instanceof Error ? err.message : "Login failed");
         throw err;
       } finally {
-        setIsLoading(false);
+        if (request.current === pending) setIsLoading(false);
       }
     },
-    [fetchCurrentUser, storeCredentials]
+    [fetchCurrentUser]
   );
 
   // Logout
   const logout = useCallback(() => {
-    clearCredentials();
+    ++request.current;
+    setIsLoading(false);
+    session.current = null;
     setUser(null);
     setError(null);
-  }, [clearCredentials]);
+  }, []);
 
   // Check if user has a specific permission
   const hasPermission = useCallback(
@@ -188,6 +193,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
   const value = {
     user,
+    credentials: user ? session.current : null,
     isAuthenticated: authEnabled === false ? true : !!user, // If auth is disabled, always authenticated
     isLoading,
     error,

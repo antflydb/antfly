@@ -88,6 +88,7 @@ CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 */
+#ifndef ANTFLY_DESCENDING_ROW_ONLY
 
 // Isolated CUDA 12.8 math profile for PyTorch 2.9.1+cu128 training parity.
 // Build with scripts/regen-cuda-training-math.py, not the CUDA 13.2 bundle.
@@ -279,6 +280,9 @@ extern "C" __global__ void termite_gliner25_scan_vector_v1(float* output,const f
     }
 }
 
+
+#endif
+
 // FP32 specialization of PyTorch 2.9.1 Reduce.cuh (5811a8d7da87).
 // Dense row-major inputs; launch geometry comes from reduction_plan.zig.
 // A second launch replaces the reference semaphore while retaining CTA order.
@@ -298,7 +302,8 @@ __device__ unsigned gliner25_reduce_input_offset(Gliner25ReduceConfig c, unsigne
  }
  return offset;
 }
-__device__ void gliner25_reduce_block(float (&v)[4], float* shared, Gliner25ReduceConfig c) {
+template<bool descending_warp = false>
+__device__ __forceinline__ void gliner25_reduce_block(float (&v)[4], float* shared, Gliner25ReduceConfig c) {
  unsigned t=threadIdx.x+threadIdx.y*blockDim.x, vec=c.vector_output;
  if(c.input_y){
   for(unsigned j=0;j<vec;++j)shared[t*vec+j]=v[j];
@@ -321,8 +326,13 @@ __device__ void gliner25_reduce_block(float (&v)[4], float* shared, Gliner25Redu
    width=32;
   }
   __syncthreads();
-  for(unsigned offset=1;offset<width;offset<<=1)
-   for(unsigned j=0;j<vec;++j)v[j]+=__shfl_down_sync(__activemask(),v[j],offset);
+  if constexpr (descending_warp) {
+   for(unsigned offset=width/2;offset;offset>>=1)
+    for(unsigned j=0;j<vec;++j)v[j]+=__shfl_down_sync(__activemask(),v[j],offset);
+  } else {
+   for(unsigned offset=1;offset<width;offset<<=1)
+    for(unsigned j=0;j<vec;++j)v[j]+=__shfl_down_sync(__activemask(),v[j],offset);
+  }
  }
 }
 __device__ unsigned gliner25_reduce_staging_offset(Gliner25ReduceConfig c,unsigned tile){
@@ -330,8 +340,8 @@ __device__ unsigned gliner25_reduce_staging_offset(Gliner25ReduceConfig c,unsign
  if(!c.input_x)offset=threadIdx.x+offset*blockDim.x;
  return offset*c.vector_output;
 }
-extern "C" __global__ void termite_gliner25_reduce_part_v1(float* output,const float* input,float* staging,Gliner25ReduceConfig c){
- __shared__ float shared[512];
+template<bool descending_warp>
+__device__ __forceinline__ void reduce_f32_part(float* output,const float* input,float* staging,Gliner25ReduceConfig c,float* shared){
  unsigned oi=(threadIdx.x*c.output_x+threadIdx.y*c.output_y+blockIdx.x*c.step_output)*c.vector_output;
  unsigned idx=threadIdx.x*c.input_x+threadIdx.y*c.input_y+blockIdx.y*c.input_cta;
  float v[4]={0,0,0,0};
@@ -363,11 +373,17 @@ extern "C" __global__ void termite_gliner25_reduce_part_v1(float* output,const f
   }
   for(unsigned j=0;j<c.vector_output;++j){v[j]=a[0][j];for(unsigned k=1;k<4;++k)v[j]+=a[k][j];}
  }
- gliner25_reduce_block(v,shared,c);
+ gliner25_reduce_block<descending_warp>(v,shared,c);
  if(oi<c.outputs&&(!c.input_x||threadIdx.x==0)&&(!c.input_y||threadIdx.y==0)){
   if(c.ctas>1){unsigned offset=gliner25_reduce_staging_offset(c,blockIdx.y);for(unsigned j=0;j<c.vector_output;++j)staging[offset+j]=v[j];}
   else for(unsigned j=0;j<c.vector_output;++j)output[oi+j]=v[j]*c.factor;
  }
+}
+#ifndef ANTFLY_DESCENDING_ROW_ONLY
+// Keep the existing reduction ABI and schedule for its qualified callers.
+extern "C" __global__ void termite_gliner25_reduce_part_v1(float* out,const float* in,float* staging,Gliner25ReduceConfig c){
+ __shared__ float shared[512];
+ reduce_f32_part<false>(out,in,staging,c,shared);
 }
 extern "C" __global__ void termite_gliner25_reduce_finish_v1(float* output,const float* staging,Gliner25ReduceConfig c){
  __shared__ float shared[512];
@@ -498,6 +514,7 @@ extern "C" __global__ void termite_gliner25_listwise_vjp_v1(
  out[target]=__fadd_rn(negative,__fmul_rn(seed,expf(__fsub_rn(x[i],all_lse))));
 }
 
+#define ANTFLY_GLINER25_TRAINING_MATH_IMAGE
 #include "../kernels/training_row_softmax.cuh"
 
 extern "C" __global__ void termite_gliner25_record_target_exp_v1(
@@ -651,3 +668,15 @@ extern "C" __global__ void termite_gliner25_norm_total_v1(float* out,const float
  gliner25_reduce_block(v,shared,c);
  if(t==0)out[0]=__fsqrt_rn(v[0]);
 }
+
+#else
+// The descending shuffle matches the CUDA row-sum order used by current ATen.
+extern "C" __global__ void antfly_reduce_contiguous_rows_vec4_descending_f32(float* out,const float* in,float* staging,Gliner25ReduceConfig c){
+ // The planner admits one contiguous vectorized row per thread group.
+ c.rank=2; c.mask=2; c.red_contiguous=1; c.red_stride=1;
+ c.vector_input=1; c.vector_output=1; c.ctas=1;
+ c.input_x=1; c.input_y=0; c.input_cta=0; c.output_x=0;
+ __shared__ float shared[512];
+ reduce_f32_part<true>(out,in,staging,c,shared);
+}
+#endif

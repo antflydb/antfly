@@ -28,16 +28,25 @@ GRAPH = "ANTFLY_CUDA_ENABLE_LIGHTON_MODEL_GRAPH"
 
 
 class AutomaticGraphProfileTests(unittest.TestCase):
-    def profile(self, *args, inherited=None):
-        env = {} if inherited is None else {GRAPH: inherited}
+    def profile(self, *args, inherited=None, name="lighton4b", extra_env=None):
+        env = dict(extra_env or {})
+        if inherited is not None:
+            env[GRAPH] = inherited
         output = io.StringIO()
         with (
             patch.dict(os.environ, env, clear=True),
-            patch("sys.argv", ["profile", "lighton4b", *args, "--print-env"]),
+            patch("sys.argv", ["profile", name, *args, "--print-env"]),
             contextlib.redirect_stdout(output),
         ):
             main()
         return json.loads(output.getvalue())
+
+    def test_verified_decode_is_scoped_to_small_reader_and_can_be_disabled(self):
+        key = "ANTFLY_INFERENCE_CUDA_VERIFIED_GREEDY_PAIR"
+        self.assertEqual(self.profile(name="lighton08")[key], "1")
+        self.assertEqual(self.profile(name="lighton08", extra_env={key: "0"})[key], "0")
+        self.assertEqual(self.profile(name="lighton4b")[key], "0")
+        self.assertNotIn(key, self.profile(name="florence"))
 
     def test_omitted_graph_flag_does_not_override_runtime_default(self):
         self.assertNotIn(GRAPH, self.profile())

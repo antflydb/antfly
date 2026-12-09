@@ -21,7 +21,7 @@ const builtin = @import("builtin");
 //   - x86_64 with AVX-512F: 512-bit zmm = 16 lanes
 //   - else (AVX/AVX2, NEON): 256-bit = 8 lanes
 // Mirrors pkg/inference/src/web/profile.zig::simd_f32_lanes; kept here so
-// lib/linalg has no termite import dependency.  termite's activations.zig
+// lib/linalg has no inference import dependency.  The inference runtime's activations.zig
 // re-exports `vec_len` and `expVec` from this file so the two sides cannot
 // diverge.
 pub const vec_len = blk: {
@@ -31,10 +31,10 @@ pub const vec_len = blk: {
 };
 const F32xN = @Vector(vec_len, f32);
 
-/// Explicit FMA on baseline Linux x86 lowers to a scalar software call per
-/// lane. Only that target uses separate multiply/add; other targets retain
-/// their established arithmetic and accelerated x86 objects retain FMA.
+/// Baseline WASM SIMD and baseline Linux x86 have no fused vector multiply-add.
+/// Use their vector multiply and add rather than software FMA per scalar lane.
 pub inline fn mulAdd(comptime T: type, a: T, b: T, c: T) T {
+    if (comptime builtin.cpu.arch.isWasm()) return a * b + c;
     if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .x86_64 and
         !std.Target.x86.featureSetHas(builtin.cpu.features, .fma))
     {
@@ -87,7 +87,7 @@ pub fn axpyPtrs(alpha: f32, x: [*]const f32, y: [*]f32, len: usize) void {
 // attention scores at -inf underflow cleanly to 0 instead of producing NaN).
 //
 // Mirrors pkg/inference/src/backends/activations.zig::expVec; copied here so
-// lib/linalg stays free of termite imports.  Used by softmaxRow and
+// lib/linalg stays free of inference imports.  Used by softmaxRow and
 // expSubtractAndSum on the attention hot path where @exp(@Vector) currently
 // lowers to per-lane libm expf.
 pub inline fn expVec(x_in: F32xN) F32xN {

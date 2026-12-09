@@ -20,7 +20,7 @@ const safetensors = @import("../models/safetensors.zig");
 const DType = @import("../backends/tensor.zig").DType;
 const Group = @import("../runtime/kv/hybrid_paged.zig").Group;
 
-pub const architecture = "inkling2_loop";
+pub const architecture = @import("../models/manifest.zig").inkling2_architecture;
 pub const shard_name = "model-00001-of-00001.safetensors";
 pub const draft_name = "mtp.safetensors";
 pub const header_options: safetensors.HeaderOptions = .{ .allow_e4m3fn = true };

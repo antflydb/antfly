@@ -102,13 +102,25 @@ pub fn awsLoginKindFromConfig(data: []const u8, profile: []const u8) !AwsLoginKi
 
 /// The returned login_profile is owned by the caller.
 pub fn resolveAwsProfile(alloc: std.mem.Allocator, io: std.Io, profile: []const u8) !AwsProfile {
+    return resolveAwsProfileWithContext(alloc, io, profile, .{});
+}
+
+pub fn resolveAwsProfileWithContext(alloc: std.mem.Allocator, io: std.Io, profile: []const u8, context: @import("aws.zig").RequestContext) !AwsProfile {
+    try context.check(io);
+    const resolved = try resolveAwsProfileOnce(alloc, io, profile, context);
+    errdefer alloc.free(resolved.login_profile);
+    try context.check(io);
+    return resolved;
+}
+
+fn resolveAwsProfileOnce(alloc: std.mem.Allocator, io: std.Io, profile: []const u8, context: @import("aws.zig").RequestContext) !AwsProfile {
     try validateProfile(profile);
     const path = if (platform.env.getenv("AWS_CONFIG_FILE")) |value| try alloc.dupe(u8, value) else blk: {
         const home = platform.env.getenv("HOME") orelse return .{ .kind = .none, .login_profile = try alloc.dupe(u8, profile), .requires_export = false };
         break :blk try std.fs.path.join(alloc, &.{ home, ".aws", "config" });
     };
     defer alloc.free(path);
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |err| switch (err) {
+    const data = @import("controlled_file.zig").readAlloc(alloc, io, path, 1 << 20, context) catch |err| switch (err) {
         error.FileNotFound => return .{ .kind = .none, .login_profile = try alloc.dupe(u8, profile), .requires_export = false },
         else => return err,
     };
@@ -197,6 +209,10 @@ pub const VendorCommand = struct {
     executable: []u8,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) !VendorCommand {
+        return initWithBudget(alloc, io, argv, null);
+    }
+
+    fn initWithBudget(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8, budget: ?CommandBudget) !VendorCommand {
         const builtin = @import("builtin");
         const environ: std.process.Environ = switch (builtin.os.tag) {
             .windows => .{ .block = .global },
@@ -208,7 +224,7 @@ pub const VendorCommand = struct {
         };
         var environment = try environ.createMap(alloc);
         errdefer environment.deinit();
-        const executable = try findExecutable(alloc, io, environment.get("PATH") orelse return error.FileNotFound, argv[0]);
+        const executable = try findExecutable(alloc, io, environment.get("PATH") orelse return error.FileNotFound, argv[0], budget);
         errdefer alloc.free(executable);
         const owned_argv = try alloc.dupe([]const u8, argv);
         owned_argv[0] = executable;
@@ -222,10 +238,11 @@ pub const VendorCommand = struct {
     }
 };
 
-fn findExecutable(alloc: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8) ![]u8 {
+fn findExecutable(alloc: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8, budget: ?CommandBudget) ![]u8 {
     const separator: u8 = if (@import("builtin").os.tag == .windows) ';' else ':';
     var directories = std.mem.splitScalar(u8, path, separator);
     while (directories.next()) |directory| {
+        if (budget) |b| try b.check(io);
         // Do not search implicit current-directory entries for a credential tool.
         if (directory.len == 0) continue;
         const candidate = try std.fs.path.join(alloc, &.{ directory, name });
@@ -242,37 +259,62 @@ fn findExecutable(alloc: std.mem.Allocator, io: std.Io, path: []const u8, name: 
 }
 
 pub fn runVendorCaptured(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8, timeout_ms: u64, cancellation: ?CancellationToken) !std.process.RunResult {
-    var command = try VendorCommand.init(alloc, io, argv);
-    defer command.deinit();
-    return runCaptured(alloc, io, .{
-        .argv = command.argv,
-        .environ_map = &command.environment,
+    return runCapturedImpl(alloc, io, .{
+        .argv = argv,
         .stdout_limit = .limited(64 << 10),
         .stderr_limit = .limited(64 << 10),
-    }, timeout_ms, cancellation);
+    }, timeout_ms, cancellation, true);
 }
 
 /// Bound the entire subprocess, including waiting after its output pipes close.
 /// Cancellation kills and reaps the child before freeing its captured output.
 pub fn runCaptured(alloc: std.mem.Allocator, io: std.Io, options: std.process.RunOptions, timeout_ms: u64, cancellation: ?CancellationToken) !std.process.RunResult {
+    return runCapturedImpl(alloc, io, options, timeout_ms, cancellation, false);
+}
+
+const CommandBudget = struct {
+    deadline: i96,
+    cancellation: ?CancellationToken,
+
+    fn check(self: @This(), io: std.Io) !void {
+        if (self.cancellation) |token| if (token.isCancelled()) return error.Cancelled;
+        if (std.Io.Timestamp.now(io, .awake).toNanoseconds() >= self.deadline) return error.Timeout;
+    }
+};
+
+fn runCapturedImpl(alloc: std.mem.Allocator, io: std.Io, options: std.process.RunOptions, timeout_ms: u64, cancellation: ?CancellationToken, vendor: bool) !std.process.RunResult {
     const Task = struct {
         done: std.Io.Event = .unset,
         result: ?std.process.RunResult = null,
         failure: ?anyerror = null,
 
-        fn execute(self: *@This(), a: std.mem.Allocator, task_io: std.Io, opts: std.process.RunOptions) void {
+        fn execute(self: *@This(), a: std.mem.Allocator, task_io: std.Io, opts: std.process.RunOptions, budget: CommandBudget, resolve_vendor: bool) void {
             defer self.done.set(task_io);
-            self.result = std.process.run(a, task_io, opts) catch |err| {
+            self.result = run(a, task_io, opts, budget, resolve_vendor) catch |err| {
                 self.failure = err;
                 return;
             };
+        }
+
+        fn run(a: std.mem.Allocator, task_io: std.Io, opts: std.process.RunOptions, budget: CommandBudget, resolve_vendor: bool) !std.process.RunResult {
+            try budget.check(task_io);
+            var command = if (resolve_vendor) try VendorCommand.initWithBudget(a, task_io, opts.argv, budget) else null;
+            defer if (command) |*c| c.deinit();
+            var resolved = opts;
+            if (command) |*c| {
+                resolved.argv = c.argv;
+                resolved.environ_map = &c.environment;
+            }
+            try budget.check(task_io);
+            return std.process.run(a, task_io, resolved);
         }
     };
     if (cancellation) |token| if (token.isCancelled()) return error.Cancelled;
     if (timeout_ms == 0) return error.Timeout;
     const deadline = std.Io.Timestamp.now(io, .awake).toNanoseconds() + @as(i96, timeout_ms) * std.time.ns_per_ms;
     var task: Task = .{};
-    var future = try io.concurrent(Task.execute, .{ &task, alloc, io, options });
+    const budget: CommandBudget = .{ .deadline = deadline, .cancellation = cancellation };
+    var future = try io.concurrent(Task.execute, .{ &task, alloc, io, options, budget, vendor });
     var transferred = false;
     defer {
         future.cancel(io);
@@ -290,6 +332,7 @@ pub fn runCaptured(alloc: std.mem.Allocator, io: std.Io, options: std.process.Ru
             else => return err,
         };
         future.await(io);
+        try budget.check(io);
         if (task.failure) |failure| return failure;
         transferred = true;
         return task.result.?;
@@ -400,4 +443,29 @@ test "cloud credentials bound subprocess exit and honor cancellation" {
     var canceller = try io.concurrent(Cancel.execute, .{ io, &signal });
     defer canceller.cancel(io);
     try std.testing.expectError(error.Cancelled, runCaptured(std.testing.allocator, io, options, 3_000, CancellationToken.fromAtomic(&signal)));
+}
+
+test "cloud credentials bound stalled vendor discovery before spawning" {
+    if (!@import("builtin").link_libc or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const Probe = struct {
+        var entered: std.atomic.Value(bool) = .init(false);
+        fn access(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.AccessOptions) std.Io.Dir.AccessError!void {
+            entered.store(true, .release);
+            try std.testing.io.sleep(.fromSeconds(2), .awake);
+            return error.Unexpected;
+        }
+    };
+    const real_io = std.testing.io;
+    var vtable = real_io.vtable.*;
+    vtable.dirAccess = Probe.access;
+    const io: std.Io = .{ .userdata = real_io.userdata, .vtable = &vtable };
+    for ([_]bool{ false, true }) |cancel| {
+        Probe.entered.store(false, .release);
+        const token: ?CancellationToken = if (cancel) CancellationToken.fromAtomic(&Probe.entered) else null;
+        const started = std.Io.Timestamp.now(io, .awake);
+        const result = runVendorCaptured(std.testing.allocator, io, &.{"unused-vendor"}, if (cancel) 3000 else 150, token);
+        try std.testing.expectError(if (cancel) error.Cancelled else error.Timeout, result);
+        try std.testing.expect(Probe.entered.load(.acquire));
+        try std.testing.expect(std.Io.Timestamp.now(io, .awake).toNanoseconds() - started.toNanoseconds() < std.time.ns_per_s);
+    }
 }

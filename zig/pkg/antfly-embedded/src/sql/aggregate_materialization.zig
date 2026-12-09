@@ -190,6 +190,13 @@ pub fn reuseFromBound(a: A, table: catalog.Table, bound: binding.Bound) !?Reuse 
 fn groupConstant(program: scalar.Program, columns: []const u32) bool {
     for (program.instructions) |instruction| switch (instruction.operation) {
         .literal, .parameter, .in_list => {},
+        // The comparison binder widens integer keys to NUMERIC for decimal
+        // literals. This lossless conversion depends only on the group key.
+        .cast => |cast| {
+            if (cast.type != .number or cast.element_type != .numeric or
+                cast.numeric_modifier != null or cast.domain_check or
+                program.instructions[cast.operand].type.kind != .integer) return false;
+        },
         .column => |column| if (std.mem.indexOfScalar(u32, columns, column) == null) return false,
         .unary => |unary| switch (unary.op) {
             .positive, .negative => return false,
@@ -253,6 +260,7 @@ test "SQL native materialization recipe proves bound columns and null semantics"
         "SELECT COUNT(*) FROM docs HAVING COUNT(*) >= 0",
         "SELECT COUNT(n) FROM docs",
         "SELECT COUNT(DISTINCT n) FROM docs",
+        "SELECT n, COUNT(*) FROM docs WHERE n = 3.0 GROUP BY n",
     };
     var reference: ?[32]u8 = null;
     var count_star: ?[32]u8 = null;
@@ -289,6 +297,12 @@ test "SQL native materialization recipe proves bound columns and null semantics"
                 var owned = program;
                 owned.deinit();
             }
+        }
+        if (index == 10) {
+            const reuse = try reuseFromBound(scratch, table, bound);
+            try std.testing.expect(reuse != null);
+            try std.testing.expectEqualStrings("n", reuse.?.recipe.keys[0].path);
+            continue;
         }
         const recipe = try fromBound(scratch, table, bound);
         if (index >= 2 and index <= 6) {

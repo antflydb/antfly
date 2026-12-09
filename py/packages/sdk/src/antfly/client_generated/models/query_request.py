@@ -9,7 +9,6 @@ from attrs import field as _attrs_field
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
-    from ..models.analyses import Analyses
     from ..models.autocomplete_query import AutocompleteQuery
     from ..models.bool_field_query import BoolFieldQuery
     from ..models.bool_query import BoolQuery
@@ -45,18 +44,25 @@ if TYPE_CHECKING:
     from ..models.pruner import Pruner
     from ..models.query_evaluation import QueryEvaluation
     from ..models.query_execution import QueryExecution
+    from ..models.query_fusion import QueryFusion
     from ..models.query_hierarchy import QueryHierarchy
     from ..models.query_highlight import QueryHighlight
     from ..models.query_request_aggregations import QueryRequestAggregations
+    from ..models.query_request_computed import QueryRequestComputed
     from ..models.query_request_embeddings import QueryRequestEmbeddings
     from ..models.query_request_foreign_sources import QueryRequestForeignSources
     from ..models.query_request_params import QueryRequestParams
+    from ..models.query_request_post_filter import QueryRequestPostFilter
     from ..models.query_request_query import QueryRequestQuery
+    from ..models.query_request_retrievers import QueryRequestRetrievers
     from ..models.query_request_select import QueryRequestSelect
+    from ..models.query_rerank_stage import QueryRerankStage
     from ..models.query_string_query import QueryStringQuery
+    from ..models.reachable_query import ReachableQuery
     from ..models.read_requirements import ReadRequirements
     from ..models.regexp_query import RegexpQuery
     from ..models.reranker_config import RerankerConfig
+    from ..models.similar_query import SimilarQuery
     from ..models.sort_field import SortField
     from ..models.term_query import TermQuery
     from ..models.term_range_query import TermRangeQuery
@@ -82,8 +88,12 @@ class QueryRequest:
         evaluate (QueryEvaluation | Unset): Evaluate expressions after global retrieval merging, before final
             offset/limit. Candidates require candidate_count; matches require
             max_rows and fail if the full qualifying population exceeds that budget.
-            Cursor pagination, reranking, pruning, and ordinary aggregations cannot
-            be combined with evaluation. NULL inputs skip inference; errors fail.
+            Cursor pagination, pruning, and ordinary aggregations cannot be combined
+            with evaluation. A reranker may order the candidates first (candidates
+            scope only). NULL inputs skip inference; errors fail.
+            Evaluation working memory is bounded at 64 MiB per request; exceeding it
+            fails with a decision limit error instead of returning partial results.
+            Embedded storage queries reject evaluation.
         table_target (CatalogTableTarget | Unset): An explicit native table target. Components are literal names; dots
             do not qualify a string table name.
         table (str | Unset): Literal table name in default.public. Global queries require exactly one of table or
@@ -100,12 +110,44 @@ class QueryRequest:
             path; text clauses are resolved through the text index before scoring.
              Example: {'bool': {'must': [{'match': {'field': 'body', 'text': 'computer'}}], 'filter': [{'term': {'path':
             '/tenant', 'value': 'acme'}}], 'must_not': [{'exists': {'path': '/deleted_at'}}]}}.
+        retrievers (QueryRequestRetrievers | Unset): Named ranked sources. Each retriever produces one ranked list; with
+            several,
+            `fusion` combines them. When retrievers are present, `query` decides
+            membership only and never scores. Replaces `full_text_search`,
+            `full_text_index`, `semantic_search`, `embeddings`, `indexes`,
+            `embedding_template`, `search_effort`, `distance_under`, `distance_over`
+            and `graph_metric`, which remain accepted as aliases through v0.4 but may
+            not be combined with `retrievers`. Graph operations reference a
+            retriever's list as `$retrievers.<name>`.
+             Example: {'title_and_body': {'text': {'query': {'match': {'field': 'body', 'text': 'raft snapshots'}}}},
+            'body_vectors': {'semantic': {'index': 'body_embedding', 'text': 'raft snapshots', 'k': 100}}}.
+        fusion (QueryFusion | Unset): Combines retriever lists; replaces `merge_config`.
+        rerank (list[QueryRerankStage] | Unset): Ordered stages over the fused candidates, each at most once, run in the
+            order given: a `graph_metric` blend, a `model` cross-encoder and an
+            `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the
+            candidate window of `evaluate`.
+        computed (QueryRequestComputed | Unset): Named computed values returned in `_computed`, in the `select` grammar
+            (ProjectionExpression). Pure expressions run after paging. Inference calls
+            (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional
+            arguments of the SQL functions, for example
+            `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"},
+            {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values
+            that `post_filter`, `order_by` or an aggregation reference run over the
+            candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path
+            `_computed.<name>`. Replaces `select` and `evaluate.compute`.
+        post_filter (QueryRequestPostFilter | Unset): Predicate over computed values, applied after ranking and after
+            aggregations, as in Elasticsearch: hits are filtered, facet counts are
+            not. Requires an `evaluate` rerank stage. Uses the `evaluate.where`
+            grammar.
+        graph (GraphQueries | Unset): Named canonical graph operations. When graph_queries is present it must contain at
+            least one operation. A request may contain at most 64 operations, of which at most eight may be MATCH
+            operations. Keys use the versioned GraphIdentifier policy.
         full_text_search (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery |
             ContainsQuery | DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery |
             GeoBoundingBoxQuery | GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery
             | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
-            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
-            Unset | WildcardQuery):
+            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery |
+            TermQuery | TermRangeQuery | Unset | WildcardQuery):
         full_text_index (str | Unset): Full-text index used by `full_text_search` and by scoring text clauses in
             `query`.
             Use this to query a named document- or artifact-backed full-text index. The selected
@@ -161,7 +203,9 @@ class QueryRequest:
              Example: ['title_body_nomic', 'description_embedding'].
         filter_prefix (str | Unset): Filter results by key prefix. Only returns documents whose keys start with this
             string.
-            Applied before scoring to improve performance.
+            Applied before scoring to improve performance. The prefix is the literal key text,
+            not base64. Prefer `{"prefix": {"field": "_id", "value": "tenant:acme:"}}` inside
+            `query`, which lowers to this field.
 
             Common use cases:
             - Multi-tenant filtering: `"tenant:acme:"`
@@ -171,14 +215,14 @@ class QueryRequest:
             DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery |
             GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery | MatchesQuery |
             MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery | NumericRangeQuery |
-            PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery | Unset |
-            WildcardQuery):
+            PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery | TermQuery |
+            TermRangeQuery | Unset | WildcardQuery):
         exclusion_query (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery |
             ContainsQuery | DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery |
             GeoBoundingBoxQuery | GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery
             | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
-            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
-            Unset | WildcardQuery):
+            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery |
+            TermQuery | TermRangeQuery | Unset | WildcardQuery):
         aggregations (QueryRequestAggregations | Unset): Aggregation requests for computing metrics and bucketing
             results.
             Each key is a user-defined name for the aggregation, and the value specifies the aggregation configuration.
@@ -259,8 +303,7 @@ class QueryRequest:
             size predictable. The presence of this object selects the canonical contract:
             without `group_by` or `children`, including when the object is empty, direct index
             matches are returned. `ancestors` only controls projected context and never changes result
-            cardinality. Omit `hierarchy` entirely to retain the v0.2-compatible implicit
-            source-grouped result shape.
+            cardinality. Omitting `hierarchy` also returns direct index matches.
         highlight (QueryHighlight | Unset): Ask for highlighted fragments of the stored fields matched by
             `full_text_search` and by named full-text queries. Matches are located
             by re-analyzing the stored value with the field's analyzer, so stemmed
@@ -357,13 +400,9 @@ class QueryRequest:
         graph_metric_rerank (GraphMetricRerank | Unset): Blends a published graph metric into hit scores. Multi-shard
             tables require a globally coordinated metric snapshot and otherwise return
             graph_metric_global_materialization_required.
-        analyses (Analyses | Unset):
         graph_queries (GraphQueries | Unset): Named canonical graph operations. When graph_queries is present it must
             contain at least one operation. A request may contain at most 64 operations, of which at most eight may be MATCH
             operations. Keys use the versioned GraphIdentifier policy.
-        document_renderer (str | Unset): Not supported on queries, which do not generate text; requests that
-            set it are rejected. Set `document_renderer` on a retrieval agent
-            request to control how documents appear in the generation prompt.
         pruner (Pruner | Unset): Configuration for pruning search results based on score quality.
             Helps filter out low-relevance results in RAG pipelines by detecting
             score gaps or deviations from top results. Pruning runs once on the
@@ -413,6 +452,12 @@ class QueryRequest:
     table_target: CatalogTableTarget | Unset = UNSET
     table: str | Unset = UNSET
     query: QueryRequestQuery | Unset = UNSET
+    retrievers: QueryRequestRetrievers | Unset = UNSET
+    fusion: QueryFusion | Unset = UNSET
+    rerank: list[QueryRerankStage] | Unset = UNSET
+    computed: QueryRequestComputed | Unset = UNSET
+    post_filter: QueryRequestPostFilter | Unset = UNSET
+    graph: GraphQueries | Unset = UNSET
     full_text_search: (
         AutocompleteQuery
         | BooleanQuery
@@ -441,7 +486,9 @@ class QueryRequest:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -480,7 +527,9 @@ class QueryRequest:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -514,7 +563,9 @@ class QueryRequest:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -542,9 +593,7 @@ class QueryRequest:
     reranker: RerankerConfig | Unset = UNSET
     graph_metric: GraphMetricQuery | Unset = UNSET
     graph_metric_rerank: GraphMetricRerank | Unset = UNSET
-    analyses: Analyses | Unset = UNSET
     graph_queries: GraphQueries | Unset = UNSET
-    document_renderer: str | Unset = UNSET
     pruner: Pruner | Unset = UNSET
     join: JoinClause | Unset = UNSET
     foreign_sources: QueryRequestForeignSources | Unset = UNSET
@@ -565,6 +614,7 @@ class QueryRequest:
         from ..models.geo_bounding_box_query import GeoBoundingBoxQuery
         from ..models.geo_bounding_polygon_query import GeoBoundingPolygonQuery
         from ..models.geo_distance_query import GeoDistanceQuery
+        from ..models.geo_shape_query import GeoShapeQuery
         from ..models.ip_range_query import IPRangeQuery
         from ..models.match_all_query import MatchAllQuery
         from ..models.match_none_query import MatchNoneQuery
@@ -577,6 +627,7 @@ class QueryRequest:
         from ..models.phrase_query import PhraseQuery
         from ..models.prefix_query import PrefixQuery
         from ..models.query_string_query import QueryStringQuery
+        from ..models.reachable_query import ReachableQuery
         from ..models.regexp_query import RegexpQuery
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
@@ -605,6 +656,33 @@ class QueryRequest:
         query: dict[str, Any] | Unset = UNSET
         if not isinstance(self.query, Unset):
             query = self.query.to_dict()
+
+        retrievers: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.retrievers, Unset):
+            retrievers = self.retrievers.to_dict()
+
+        fusion: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.fusion, Unset):
+            fusion = self.fusion.to_dict()
+
+        rerank: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.rerank, Unset):
+            rerank = []
+            for rerank_item_data in self.rerank:
+                rerank_item = rerank_item_data.to_dict()
+                rerank.append(rerank_item)
+
+        computed: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.computed, Unset):
+            computed = self.computed.to_dict()
+
+        post_filter: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.post_filter, Unset):
+            post_filter = self.post_filter.to_dict()
+
+        graph: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.graph, Unset):
+            graph = self.graph.to_dict()
 
         full_text_search: dict[str, Any] | Unset
         if isinstance(self.full_text_search, Unset):
@@ -668,6 +746,10 @@ class QueryRequest:
         elif isinstance(self.full_text_search, GeoDistanceQuery):
             full_text_search = self.full_text_search.to_dict()
         elif isinstance(self.full_text_search, GeoBoundingPolygonQuery):
+            full_text_search = self.full_text_search.to_dict()
+        elif isinstance(self.full_text_search, GeoShapeQuery):
+            full_text_search = self.full_text_search.to_dict()
+        elif isinstance(self.full_text_search, ReachableQuery):
             full_text_search = self.full_text_search.to_dict()
         else:
             full_text_search = self.full_text_search.to_dict()
@@ -747,6 +829,10 @@ class QueryRequest:
             filter_query = self.filter_query.to_dict()
         elif isinstance(self.filter_query, GeoBoundingPolygonQuery):
             filter_query = self.filter_query.to_dict()
+        elif isinstance(self.filter_query, GeoShapeQuery):
+            filter_query = self.filter_query.to_dict()
+        elif isinstance(self.filter_query, ReachableQuery):
+            filter_query = self.filter_query.to_dict()
         else:
             filter_query = self.filter_query.to_dict()
 
@@ -812,6 +898,10 @@ class QueryRequest:
         elif isinstance(self.exclusion_query, GeoDistanceQuery):
             exclusion_query = self.exclusion_query.to_dict()
         elif isinstance(self.exclusion_query, GeoBoundingPolygonQuery):
+            exclusion_query = self.exclusion_query.to_dict()
+        elif isinstance(self.exclusion_query, GeoShapeQuery):
+            exclusion_query = self.exclusion_query.to_dict()
+        elif isinstance(self.exclusion_query, ReachableQuery):
             exclusion_query = self.exclusion_query.to_dict()
         else:
             exclusion_query = self.exclusion_query.to_dict()
@@ -891,15 +981,9 @@ class QueryRequest:
         if not isinstance(self.graph_metric_rerank, Unset):
             graph_metric_rerank = self.graph_metric_rerank.to_dict()
 
-        analyses: dict[str, Any] | Unset = UNSET
-        if not isinstance(self.analyses, Unset):
-            analyses = self.analyses.to_dict()
-
         graph_queries: dict[str, Any] | Unset = UNSET
         if not isinstance(self.graph_queries, Unset):
             graph_queries = self.graph_queries.to_dict()
-
-        document_renderer = self.document_renderer
 
         pruner: dict[str, Any] | Unset = UNSET
         if not isinstance(self.pruner, Unset):
@@ -930,6 +1014,18 @@ class QueryRequest:
             field_dict["table"] = table
         if query is not UNSET:
             field_dict["query"] = query
+        if retrievers is not UNSET:
+            field_dict["retrievers"] = retrievers
+        if fusion is not UNSET:
+            field_dict["fusion"] = fusion
+        if rerank is not UNSET:
+            field_dict["rerank"] = rerank
+        if computed is not UNSET:
+            field_dict["computed"] = computed
+        if post_filter is not UNSET:
+            field_dict["post_filter"] = post_filter
+        if graph is not UNSET:
+            field_dict["graph"] = graph
         if full_text_search is not UNSET:
             field_dict["full_text_search"] = full_text_search
         if full_text_index is not UNSET:
@@ -990,12 +1086,8 @@ class QueryRequest:
             field_dict["graph_metric"] = graph_metric
         if graph_metric_rerank is not UNSET:
             field_dict["graph_metric_rerank"] = graph_metric_rerank
-        if analyses is not UNSET:
-            field_dict["analyses"] = analyses
         if graph_queries is not UNSET:
             field_dict["graph_queries"] = graph_queries
-        if document_renderer is not UNSET:
-            field_dict["document_renderer"] = document_renderer
         if pruner is not UNSET:
             field_dict["pruner"] = pruner
         if join is not UNSET:
@@ -1007,7 +1099,6 @@ class QueryRequest:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
-        from ..models.analyses import Analyses
         from ..models.autocomplete_query import AutocompleteQuery
         from ..models.bool_field_query import BoolFieldQuery
         from ..models.bool_query import BoolQuery
@@ -1043,18 +1134,25 @@ class QueryRequest:
         from ..models.pruner import Pruner
         from ..models.query_evaluation import QueryEvaluation
         from ..models.query_execution import QueryExecution
+        from ..models.query_fusion import QueryFusion
         from ..models.query_hierarchy import QueryHierarchy
         from ..models.query_highlight import QueryHighlight
         from ..models.query_request_aggregations import QueryRequestAggregations
+        from ..models.query_request_computed import QueryRequestComputed
         from ..models.query_request_embeddings import QueryRequestEmbeddings
         from ..models.query_request_foreign_sources import QueryRequestForeignSources
         from ..models.query_request_params import QueryRequestParams
+        from ..models.query_request_post_filter import QueryRequestPostFilter
         from ..models.query_request_query import QueryRequestQuery
+        from ..models.query_request_retrievers import QueryRequestRetrievers
         from ..models.query_request_select import QueryRequestSelect
+        from ..models.query_rerank_stage import QueryRerankStage
         from ..models.query_string_query import QueryStringQuery
+        from ..models.reachable_query import ReachableQuery
         from ..models.read_requirements import ReadRequirements
         from ..models.regexp_query import RegexpQuery
         from ..models.reranker_config import RerankerConfig
+        from ..models.similar_query import SimilarQuery
         from ..models.sort_field import SortField
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
@@ -1100,6 +1198,50 @@ class QueryRequest:
         else:
             query = QueryRequestQuery.from_dict(_query)
 
+        _retrievers = d.pop("retrievers", UNSET)
+        retrievers: QueryRequestRetrievers | Unset
+        if isinstance(_retrievers, Unset):
+            retrievers = UNSET
+        else:
+            retrievers = QueryRequestRetrievers.from_dict(_retrievers)
+
+        _fusion = d.pop("fusion", UNSET)
+        fusion: QueryFusion | Unset
+        if isinstance(_fusion, Unset):
+            fusion = UNSET
+        else:
+            fusion = QueryFusion.from_dict(_fusion)
+
+        _rerank = d.pop("rerank", UNSET)
+        rerank: list[QueryRerankStage] | Unset = UNSET
+        if _rerank is not UNSET:
+            rerank = []
+            for rerank_item_data in _rerank:
+                rerank_item = QueryRerankStage.from_dict(rerank_item_data)
+
+                rerank.append(rerank_item)
+
+        _computed = d.pop("computed", UNSET)
+        computed: QueryRequestComputed | Unset
+        if isinstance(_computed, Unset):
+            computed = UNSET
+        else:
+            computed = QueryRequestComputed.from_dict(_computed)
+
+        _post_filter = d.pop("post_filter", UNSET)
+        post_filter: QueryRequestPostFilter | Unset
+        if isinstance(_post_filter, Unset):
+            post_filter = UNSET
+        else:
+            post_filter = QueryRequestPostFilter.from_dict(_post_filter)
+
+        _graph = d.pop("graph", UNSET)
+        graph: GraphQueries | Unset
+        if isinstance(_graph, Unset):
+            graph = UNSET
+        else:
+            graph = GraphQueries.from_dict(_graph)
+
         def _parse_full_text_search(
             data: object,
         ) -> (
@@ -1130,7 +1272,9 @@ class QueryRequest:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -1378,11 +1522,27 @@ class QueryRequest:
                 return componentsschemas_query_type_29
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                return componentsschemas_query_type_30
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+            componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-            return componentsschemas_query_type_30
+            return componentsschemas_query_type_32
 
         full_text_search = _parse_full_text_search(d.pop("full_text_search", UNSET))
 
@@ -1426,7 +1586,9 @@ class QueryRequest:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -1674,11 +1836,27 @@ class QueryRequest:
                 return componentsschemas_query_type_29
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                return componentsschemas_query_type_30
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+            componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-            return componentsschemas_query_type_30
+            return componentsschemas_query_type_32
 
         filter_query = _parse_filter_query(d.pop("filter_query", UNSET))
 
@@ -1712,7 +1890,9 @@ class QueryRequest:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -1960,11 +2140,27 @@ class QueryRequest:
                 return componentsschemas_query_type_29
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                return componentsschemas_query_type_30
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+            componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-            return componentsschemas_query_type_30
+            return componentsschemas_query_type_32
 
         exclusion_query = _parse_exclusion_query(d.pop("exclusion_query", UNSET))
 
@@ -2069,21 +2265,12 @@ class QueryRequest:
         else:
             graph_metric_rerank = GraphMetricRerank.from_dict(_graph_metric_rerank)
 
-        _analyses = d.pop("analyses", UNSET)
-        analyses: Analyses | Unset
-        if isinstance(_analyses, Unset):
-            analyses = UNSET
-        else:
-            analyses = Analyses.from_dict(_analyses)
-
         _graph_queries = d.pop("graph_queries", UNSET)
         graph_queries: GraphQueries | Unset
         if isinstance(_graph_queries, Unset):
             graph_queries = UNSET
         else:
             graph_queries = GraphQueries.from_dict(_graph_queries)
-
-        document_renderer = d.pop("document_renderer", UNSET)
 
         _pruner = d.pop("pruner", UNSET)
         pruner: Pruner | Unset
@@ -2114,6 +2301,12 @@ class QueryRequest:
             table_target=table_target,
             table=table,
             query=query,
+            retrievers=retrievers,
+            fusion=fusion,
+            rerank=rerank,
+            computed=computed,
+            post_filter=post_filter,
+            graph=graph,
             full_text_search=full_text_search,
             full_text_index=full_text_index,
             semantic_search=semantic_search,
@@ -2144,9 +2337,7 @@ class QueryRequest:
             reranker=reranker,
             graph_metric=graph_metric,
             graph_metric_rerank=graph_metric_rerank,
-            analyses=analyses,
             graph_queries=graph_queries,
-            document_renderer=document_renderer,
             pruner=pruner,
             join=join,
             foreign_sources=foreign_sources,

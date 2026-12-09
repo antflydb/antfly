@@ -43,7 +43,7 @@ In this workspace the equivalent is
 `pnpm --filter @antfly/web prepare:runtime --zig-root ../../../zig --out /absolute/public/inference --zig /path/to/pinned/zig`.
 The compiler must match `scripts/ci/toolchain-policy.json` (currently Zig 0.17.0).
 The command checks the checkout's source fingerprint against the package,
-builds CPU and WebGPU WASM serially with `-j1`, checks extraction ABI version 2,
+builds CPU and WebGPU WASM serially with `-j1`, checks the extraction and Whisper ABIs,
 and copies all matching assets into
 `<out>/<package-version>-<runtime-id-prefix>/`. It checks packaged asset hashes,
 checks the source fingerprint again after compilation, and writes the final
@@ -118,10 +118,18 @@ The shared contract also describes `embedding_similarity` answers, whose cosine
 similarities and abstention policies have distinct semantics. The browser does
 not substitute trained heads for embedding-similarity decisions.
 
+For local speech-to-text, load a Whisper SafeTensors bundle with `config.json`,
+`tokenizer.json` and `model.safetensors`. Then call
+`client.transcribe({ audio: file, max_tokens: 96 })` and read `result.value.text`.
+Audio can be a `Blob` (including a `File`), `ArrayBuffer` or `Uint8Array`.
+The runtime accepts one decodable clip of at most 30 seconds. The default
+budget is 96 new tokens or the remaining model positions, whichever is smaller.
+The response is text only; the model may return an empty transcript.
+
 `inspectModel(files)` reads model configuration sidecars and optional
-`model_manifest.json` without allocating model weights. It fetches the prepared
-CPU WASM asset and checks configuration with the same parser used by loading,
-in an isolated instance that leaves the active model untouched.
+`model_manifest.json` without allocating model weights. Extraction and decision
+adapters use the prepared CPU WASM parser in an isolated instance that leaves the
+active model untouched. Whisper checks the bundle and tensor header directly.
 Its `tasks` and `capabilities` retain advertised
 metadata, including native config-owned role corrections for Laya and embedding
 models; `execution` intersects declared support with the browser adapter.
@@ -142,6 +150,7 @@ policies. Missing, duplicated or mismatched pinned files reject the bundle.
 | GLiNER marker-head Decide | extract, decide | DeBERTa and ModernBERT marker encoders; unused legacy heads are skipped |
 | Laya / OpenDecider | decide | ModernBERT vocabulary up to 262,144, including multilingual models; bounded geometry/sequence sizes |
 | EmbeddingGemma2 | embed, decide | Retrieval embeddings; text choice and multi-choice, exact artifact identity, prototypes and qualified calibrations; FP32/BF16 |
+| Whisper | transcribe | One 30-second window; 80 mel bins; text only |
 
 Support depends on configuration, declared capabilities, tensor layout, selected
 precision and request geometry. This table describes adapters, not qualification
@@ -179,7 +188,7 @@ The request's `model` string labels the response; `loadModel()` selects the bund
 V1 extraction offsets are UTF-8 bytes; v2 reports `offset_unit` per input.
 `validateExtraction()` and `validateDecision()` return `{ valid: true,
 encoded_tokens }` inside a `ValidationResult`. Invalid requests leave the model
-usable. `InferenceClient`, `run()`, `validateRequest()`, `runExtension()` and
+usable. `run()`, `validateRequest()`, `runExtension()` and
 `validateExtension()` remain compatibility APIs for the earlier model-specific
 wire; new consumers should use `Inference` and the public task methods. Compatibility
 methods enforce the same declared task and capability restrictions. Catalog
@@ -250,6 +259,21 @@ cd ts
 pnpm --filter @antfly/web exec playwright install chromium
 EXTRACTION_GPU=1 pnpm --filter @antfly/web test:browser
 ```
+
+To measure warmed Whisper WebGPU latency, set `WHISPER_MODEL` to a local
+checkpoint directory after building the package and both WASM profiles. From
+`ts/packages/web`, run:
+
+```sh
+WHISPER_BENCH_RUNS=5 node --test --test-name-pattern='warm Whisper' test/browser/whisper-runtime.test.mjs
+```
+
+The benchmark checks the transcript each time. It reports the first call
+separately, then wall time for each warm public API call (audio decode through
+text, excluding model load). The realtime factor is audio duration divided by
+wall time. To measure a different recording, set `WHISPER_BENCH_WAV` to its
+absolute path and `WHISPER_BENCH_WORDS` to space-separated expected words.
+Set `WHISPER_BENCH_BACKEND=wasm` to measure the CPU worker instead of WebGPU.
 
 These GPU tests currently request Chromium's Metal WebGPU backend on macOS.
 They fail rather than count CPU fallback as successful GPU execution, except

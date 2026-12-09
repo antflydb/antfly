@@ -289,7 +289,8 @@ pub const Class = struct {
             try attrs.put(alloc, "relreplident", .{ .string = try alloc.dupe(u8, item.replica_identity) });
             output.* = .{ .id = try std.fmt.allocPrint(alloc, "{d:0>10}", .{item.oid}), .version = 1, .value = .{ .object = attrs } };
         }
-        return .{ .rows = rows, .owned_arena = arena, .after = if (end < items.len) try std.fmt.allocPrint(alloc, "{d}", .{end}) else null };
+        const after = if (end < items.len) try std.fmt.allocPrint(alloc, "{d}", .{end}) else null;
+        return .{ .rows = rows, .owned_arena = arena, .after = after };
     }
 };
 
@@ -375,7 +376,8 @@ pub const PrimaryIndex = struct {
                 truth,                                  Datum.typedArray(&key_array),
             });
         }
-        return .{ .rows = rows, .owned_arena = arena, .after = if (end < items.len) try std.fmt.allocPrint(alloc, "{d}", .{end}) else null };
+        const after = if (end < items.len) try std.fmt.allocPrint(alloc, "{d}", .{end}) else null;
+        return .{ .rows = rows, .owned_arena = arena, .after = after };
     }
 };
 
@@ -391,10 +393,16 @@ pub fn isAttributes(table: catalog.Table) bool {
 pub const Attribute = struct {
     relation: u32,
     ordinal: u16,
-    column: catalog.Column,
+    name: []const u8,
+    type_oid: u32,
+    length: i16,
+    modifier: i32,
+    nullable: bool,
+    defaulted: bool,
+    generated: bool,
+    identity: []const u8,
 
-    fn attrs(self: Attribute, alloc: std.mem.Allocator) !std.json.ObjectMap {
-        const column = self.column;
+    pub fn fromColumn(relation: u32, ordinal: u16, column: catalog.Column) !Attribute {
         const wire = @import("../pgwire/backend.zig");
         const pg_values = @import("../pgwire/values.zig");
         const descriptor: wire.Column = .{
@@ -414,18 +422,37 @@ pub const Attribute = struct {
             try pg_values.columnOid(descriptor);
         const length = pg_values.columnTypeSize(descriptor);
         const modifier = try pg_values.columnModifier(descriptor);
+        return .{
+            .relation = relation,
+            .ordinal = ordinal,
+            .name = column.name,
+            .type_oid = oid,
+            .length = length,
+            .modifier = modifier,
+            .nullable = column.nullable,
+            .defaulted = column.defaulted or column.generated,
+            .generated = column.generated,
+            .identity = if (column.sequence_default) |sequence| switch (sequence.generation) {
+                .always => "a",
+                .by_default => "d",
+                .serial => "",
+            } else "",
+        };
+    }
+
+    fn attrs(self: Attribute, alloc: std.mem.Allocator) !std.json.ObjectMap {
         var values: std.json.ObjectMap = .empty;
         try values.put(alloc, "attrelid", .{ .integer = self.relation });
-        try values.put(alloc, "attname", .{ .string = try alloc.dupe(u8, column.name) });
-        try values.put(alloc, "atttypid", .{ .integer = oid });
-        try values.put(alloc, "attlen", .{ .integer = length });
+        try values.put(alloc, "attname", .{ .string = try alloc.dupe(u8, self.name) });
+        try values.put(alloc, "atttypid", .{ .integer = self.type_oid });
+        try values.put(alloc, "attlen", .{ .integer = self.length });
         try values.put(alloc, "attnum", .{ .integer = self.ordinal });
-        try values.put(alloc, "atttypmod", .{ .integer = modifier });
-        try values.put(alloc, "attnotnull", .{ .bool = !column.nullable });
-        try values.put(alloc, "atthasdef", .{ .bool = column.defaulted or column.generated });
+        try values.put(alloc, "atttypmod", .{ .integer = self.modifier });
+        try values.put(alloc, "attnotnull", .{ .bool = !self.nullable });
+        try values.put(alloc, "atthasdef", .{ .bool = self.defaulted });
         try values.put(alloc, "attisdropped", .{ .bool = false });
-        try values.put(alloc, "attidentity", .{ .string = "" });
-        try values.put(alloc, "attgenerated", .{ .string = if (column.generated) "s" else "" });
+        try values.put(alloc, "attidentity", .{ .string = self.identity });
+        try values.put(alloc, "attgenerated", .{ .string = if (self.generated) "s" else "" });
         return values;
     }
 
@@ -450,7 +477,8 @@ pub const Attribute = struct {
             .version = 1,
             .value = .{ .object = try item.attrs(alloc) },
         };
-        return .{ .rows = rows, .owned_arena = arena, .after = if (end < items.len) try std.fmt.allocPrint(alloc, "{d}", .{end}) else null };
+        const after = if (end < items.len) try std.fmt.allocPrint(alloc, "{d}", .{end}) else null;
+        return .{ .rows = rows, .owned_arena = arena, .after = after };
     }
 };
 
@@ -619,7 +647,8 @@ fn namespacePage(a: std.mem.Allocator, items: []const Namespace, start: usize, l
         try value.put(scratch, "nspname", .{ .string = try scratch.dupe(u8, item.name) });
         entry.* = .{ .id = try std.fmt.allocPrint(scratch, "{d:0>10}", .{item.oid}), .version = 1, .value = .{ .object = value } };
     }
-    return .{ .rows = rows, .owned_arena = arena, .after = if (end < items.len) try std.fmt.allocPrint(scratch, "{d}", .{end}) else null };
+    const after = if (end < items.len) try std.fmt.allocPrint(scratch, "{d}", .{end}) else null;
+    return .{ .rows = rows, .owned_arena = arena, .after = after };
 }
 
 pub fn scanNamespaces(a: std.mem.Allocator, request: catalog.Scan, items: []const Namespace) !catalog.Page {
@@ -728,12 +757,17 @@ pub fn openRole(a: std.mem.Allocator, request: catalog.Scan, role: Role) !catalo
 
 const PostgresInputProcedure = local.sql_compiler.PostgresInputProcedure;
 
-const Type = struct {
+pub const Type = struct {
     oid: u32,
     name: []const u8,
     category: []const u8,
     length: i16,
     input: PostgresInputProcedure,
+    kind: []const u8 = "b",
+    namespace: u32 = pg_catalog_oid,
+    base: u32 = 0,
+    not_null: bool = false,
+    typmod: i32 = -1,
     element: u32 = 0,
     array: u32 = 0,
 
@@ -741,12 +775,34 @@ const Type = struct {
         return .{ .oid = element.oid(), .name = name, .category = category, .length = length, .input = input, .array = element.arrayOid() };
     }
 
-    fn arrayType(item: Type, comptime name: []const u8) Type {
-        return .{ .oid = item.array, .name = name, .category = "A", .length = -1, .input = .array_in, .element = item.oid };
+    pub fn arrayType(item: Type, name: []const u8) Type {
+        return .{ .oid = item.array, .namespace = item.namespace, .name = name, .category = "A", .length = -1, .input = .array_in, .element = item.oid };
+    }
+
+    fn page(a: std.mem.Allocator, items: []const Type, start: usize, limit: u32) !catalog.Page {
+        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer arena.deinit();
+        const owned = arena.allocator();
+        const end = @min(items.len, start +| limit);
+        const rows = try owned.alloc(catalog.Row, end - start);
+        for (items[start..end], rows) |item, *out| out.* = try row(owned, item);
+        const after = if (end < items.len) try std.fmt.allocPrint(owned, "{d}", .{end}) else null;
+        return .{ .rows = rows, .owned_arena = arena, .after = after };
     }
 };
 
 const base_types = [_]Type{
+    .{ .oid = 17, .name = "bytea", .category = "U", .length = -1, .input = .byteain },
+    .{ .oid = 1042, .name = "bpchar", .category = "S", .length = -1, .input = .bpcharin },
+    .{ .oid = 1082, .name = "date", .category = "D", .length = 4, .input = .date_in },
+    .{ .oid = 1083, .name = "time", .category = "D", .length = 8, .input = .time_in },
+    .{ .oid = 1266, .name = "timetz", .category = "D", .length = 12, .input = .timetz_in },
+    .{ .oid = 1114, .name = "timestamp", .category = "D", .length = 8, .input = .timestamp_in },
+    .{ .oid = 1186, .name = "interval", .category = "T", .length = 16, .input = .interval_in },
+    .{ .oid = 3906, .name = "numrange", .kind = "r", .category = "R", .length = -1, .input = .range_in },
+    .{ .oid = 3908, .name = "tsrange", .kind = "r", .category = "R", .length = -1, .input = .range_in },
+    .{ .oid = 3910, .name = "tstzrange", .kind = "r", .category = "R", .length = -1, .input = .range_in },
+    .{ .oid = 3912, .name = "daterange", .kind = "r", .category = "R", .length = -1, .input = .range_in },
     .builtin(.boolean, "bool", "B", 1, .boolin),
     .builtin(.int64, "int8", "N", 8, .int8in),
     .builtin(.int16, "int2", "N", 2, .int2in),
@@ -761,7 +817,7 @@ const base_types = [_]Type{
     .builtin(.jsonb, "jsonb", "U", -1, .jsonb_in),
 };
 
-const types = blk: {
+pub const types = blk: {
     @setEvalBranchQuota(10_000);
     var all: [base_types.len + @typeInfo(Element).@"enum".field_names.len]Type = undefined;
     var count: usize = 0;
@@ -785,17 +841,17 @@ const types = blk: {
 fn row(alloc: std.mem.Allocator, item: Type) !catalog.Row {
     var value: std.json.ObjectMap = .empty;
     try value.put(alloc, "oid", .{ .integer = item.oid });
-    try value.put(alloc, "typname", .{ .string = item.name });
-    try value.put(alloc, "typnamespace", .{ .integer = pg_catalog_oid });
+    try value.put(alloc, "typname", .{ .string = try alloc.dupe(u8, item.name) });
+    try value.put(alloc, "typnamespace", .{ .integer = item.namespace });
     try value.put(alloc, "typlen", .{ .integer = item.length });
-    try value.put(alloc, "typtype", .{ .string = "b" });
+    try value.put(alloc, "typtype", .{ .string = item.kind });
     try value.put(alloc, "typcategory", .{ .string = item.category });
-    try value.put(alloc, "typnotnull", .{ .bool = false });
+    try value.put(alloc, "typnotnull", .{ .bool = item.not_null });
     try value.put(alloc, "typinput", .{ .string = @tagName(item.input) });
     try value.put(alloc, "typelem", .{ .integer = item.element });
     try value.put(alloc, "typarray", .{ .integer = item.array });
-    try value.put(alloc, "typbasetype", .{ .integer = 0 });
-    try value.put(alloc, "typtypmod", .{ .integer = -1 });
+    try value.put(alloc, "typbasetype", .{ .integer = item.base });
+    try value.put(alloc, "typtypmod", .{ .integer = item.typmod });
     return .{ .id = try std.fmt.allocPrint(alloc, "{d:0>10}", .{item.oid}), .version = 1, .value = .{ .object = value } };
 }
 
@@ -806,19 +862,14 @@ fn startOf(after: ?[]const u8, length: usize) !usize {
     return index;
 }
 
-fn page(a: std.mem.Allocator, start: usize, limit: u32) !catalog.Page {
-    var arena = std.heap.ArenaAllocator.init(a);
-    errdefer arena.deinit();
-    const owned = arena.allocator();
-    const end = @min(types.len, start + limit);
-    const rows = try owned.alloc(catalog.Row, end - start);
-    for (types[start..end], rows) |item, *result| result.* = try row(owned, item);
-    return .{ .rows = rows, .owned_arena = arena, .after = if (end < types.len) try std.fmt.allocPrint(owned, "{d}", .{end}) else null };
+pub fn scanTypes(a: std.mem.Allocator, request: catalog.Scan, items: []const Type) !catalog.Page {
+    if (request.search != null) return error.UnsupportedSqlShape;
+    return Type.page(a, items, try startOf(request.after, items.len), request.limit);
 }
 
 pub fn scan(a: std.mem.Allocator, request: catalog.Scan) !catalog.Page {
     if (request.search != null) return error.UnsupportedSqlShape;
-    return page(a, try startOf(request.after, types.len), request.limit);
+    return scanTypes(a, request, &types);
 }
 
 const Cursor = struct {
@@ -827,7 +878,7 @@ const Cursor = struct {
 
     fn next(raw: *anyopaque, a: std.mem.Allocator, limit: u32) !catalog.Page {
         const self: *Cursor = @ptrCast(@alignCast(raw));
-        const result = try page(a, self.index, limit);
+        const result = try Type.page(a, &types, self.index, limit);
         self.index += result.rows.len;
         return result;
     }
@@ -844,6 +895,13 @@ pub fn open(a: std.mem.Allocator, request: catalog.Scan) !catalog.Cursor {
     const cursor = try a.create(Cursor);
     cursor.* = .{ .alloc = a, .index = index };
     return .{ .ptr = cursor, .next = Cursor.next, .close = Cursor.close, .estimated_rows = types.len - index };
+}
+
+test "pgwire catalog page owns its continuation allocation" {
+    // A zero-row page makes the continuation the arena's first allocation.
+    var page = try Type.page(std.testing.allocator, &types, 0, 0);
+    defer page.deinit();
+    try std.testing.expectEqualStrings("0", page.after.?);
 }
 
 test "pgwire pg_type reflects the scalar and array wire OIDs" {
@@ -904,7 +962,7 @@ test "pgwire pg_index preserves primary key order and int2vector subscripts" {
 
 test "pgwire pg_attribute preserves array OIDs and numeric modifiers" {
     const a = std.testing.allocator;
-    const attribute: Attribute = .{ .relation = 17000, .ordinal = 2, .column = .{
+    const attribute = try Attribute.fromColumn(17000, 2, .{
         .name = "amount",
         .path = "amount",
         .type = .array,
@@ -912,7 +970,7 @@ test "pgwire pg_attribute preserves array OIDs and numeric modifiers" {
         .numeric_modifier = .{ .precision = 12, .scale = -2 },
         .nullable = false,
         .generated = true,
-    } };
+    });
     const captured = try scanAttributes(a, .{ .fields = &.{}, .limit = 1 }, &.{attribute});
     defer captured.deinit();
     const attrs = captured.rows[0].value.object;

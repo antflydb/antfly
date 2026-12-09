@@ -17,6 +17,7 @@
 //! qualification entrypoint is used here. All offsets and decoding stay in Zig.
 const std = @import("std");
 const ctx = @import("entry_context.zig");
+const diagnostics = @import("diagnostics.zig");
 const WasmCompute = @import("../ops/wasm_compute.zig").WasmCompute;
 const HfTokenizer = @import("inference_hf_tokenizer").HfTokenizer;
 const boundary = @import("../models/gliner_boundary.zig");
@@ -96,14 +97,13 @@ pub const Model = struct {
 
 var active: ?*Model = null;
 var next_handle: u32 = 1;
-pub var last_error: []const u8 = "";
 pub var result: []u8 = &.{};
 var hasher = std.crypto.hash.sha2.Sha256.init(.{});
 var hash_size: u64 = 0;
 var digest_buffer: [64]u8 = undefined;
 
 pub fn fail(err: anyerror) u32 {
-    last_error = @errorName(err);
+    diagnostics.record(err);
     return 0;
 }
 pub fn clearResult() void {
@@ -300,7 +300,6 @@ pub fn run(handle: u32, json: []const u8, validate_only: bool) !void {
     // Compatibility envelopes retain their old wire format, but must obey the
     // same advertised task/head restrictions as the public task entrypoint.
     clearResult();
-    last_error = "";
     const model = try get(handle);
     if (!model.ready) return error.ModelNotReady;
     try wire.scanJsonEnvelope(json, limits);
@@ -350,7 +349,6 @@ fn adapter(model: *const Model) Adapter {
 
 pub fn runTask(handle: u32, json: []const u8, task: u32, validate_only: bool) !void {
     clearResult();
-    last_error = "";
     const model = try get(handle);
     if (!model.ready) return error.ModelNotReady;
     try wire.scanJsonEnvelope(json, limits);
@@ -465,7 +463,6 @@ fn validateSchemaCapabilities(model: *const Model, caps: []const []const u8, sch
 
 fn runWithDecision(handle: u32, json: []const u8, validate_only: bool, decision: ?decision_api.Request) !void {
     clearResult();
-    last_error = "";
     const model = try get(handle);
     if (!model.ready) return error.ModelNotReady;
     if (json.len > limits.max_request_bytes) return error.ExtractionRequestLimitExceeded;

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 test {
+    _ = @import("antfly_local_sources").storage_vector_payload_store;
     _ = @import("storage/vector_fetch_batches_bench.zig");
     _ = @import("storage/vector_member_bindings_bench.zig");
     _ = @import("antfly_local_sources").storage_vector_block_store;

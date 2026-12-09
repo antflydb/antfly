@@ -195,7 +195,9 @@ def main():
                                             .get("status", {})
                                         )
                                         if (
-                                            status.get("readiness", {}).get("complete")
+                                            status.get("milestones", {})
+                                            .get("complete", {})
+                                            .get("reached")
                                             and status.get("query_visible_doc_count")
                                             == args.rows
                                         ):

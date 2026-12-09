@@ -31,9 +31,7 @@ const seed_namespace_control = @import("seed_namespace_control.zig");
 const standby_mod = @import("standby.zig");
 const validation = @import("validation.zig");
 
-pub const legacy_format_version: u16 = 1;
 pub const chunked_format_version: u16 = 2;
-pub const topology_format_version: u16 = 3;
 pub const format_version: u16 = 4;
 pub const complete_name = "COMPLETE.json";
 pub const manifest_name = "manifest.afha";
@@ -257,7 +255,7 @@ const StagingState = enum {
 
 const PruneReceipt = struct {
     // This is an action-result schema, not an artifact transport schema.
-    format_version: u16 = legacy_format_version,
+    format_version: u16 = 1,
     slot_name: []const u8,
     current_generation: []const u8,
     retained_generations: usize,
@@ -612,7 +610,6 @@ pub fn verifyRemote(
             alloc,
             store,
             expected.generation,
-            receipt.format_version,
             index,
             file,
             limits,
@@ -686,7 +683,7 @@ pub fn restoreToStaging(alloc: Allocator, store: Store, request: RestoreRequest)
 
         const destination = try std.fs.path.join(alloc, &.{ request.staging_root, file.path });
         defer alloc.free(destination);
-        const restored = try restoreArtifactFile(alloc, store, request.expected.generation, receipt.format_version, idx, file, destination, request.limits);
+        const restored = try restoreArtifactFile(alloc, store, request.expected.generation, idx, file, destination, request.limits);
         aggregateFile(&aggregate, file.path, restored.size_bytes, &restored.sha256);
         total_bytes = try std.math.add(u64, total_bytes, restored.size_bytes);
     }
@@ -791,7 +788,10 @@ pub fn prune(alloc: Allocator, store: Store, request: PruneRequest) !PruneResult
         defer parsed.deinit();
         if (!std.mem.eql(u8, parsed.value.generation, generation)) return error.GenerationConflict;
         if (!std.mem.eql(u8, parsed.value.slot_name, request.slot_name)) continue;
-        try candidates.append(alloc, .{
+        // Retention counts restorable generations. Leave unsupported objects untouched.
+        if (!supportsArtifactVersion(parsed.value.format_version)) continue;
+        try candidates.ensureUnusedCapacity(alloc, 1);
+        candidates.appendAssumeCapacity(.{
             .generation = try alloc.dupe(u8, generation),
             .checkpoint_lsn = parsed.value.checkpoint_lsn,
         });
@@ -903,30 +903,31 @@ fn readOptionalLocalFileAlloc(alloc: Allocator, path: []const u8, max_bytes: usi
     };
 }
 
+pub fn supportsArtifactVersion(version: u16) bool {
+    return version == chunked_format_version or version == format_version;
+}
+
 fn validateReceipt(receipt: Receipt, expected: ExpectedArtifact, limits: Limits) !void {
-    if (receipt.format_version != legacy_format_version and receipt.format_version != chunked_format_version and
-        receipt.format_version != topology_format_version and receipt.format_version != format_version)
+    if (!supportsArtifactVersion(receipt.format_version))
         return error.UnsupportedArtifactVersion;
     if (limits.max_chunk_bytes == 0 or limits.max_chunk_bytes > limits.max_file_bytes)
         return error.InvalidArtifactChunkSize;
     if (!std.mem.eql(u8, receipt.generation, expected.generation)) return error.WrongArtifactGeneration;
     if (!std.mem.eql(u8, receipt.slot_name, expected.slot_name)) return error.WrongArtifactSlot;
     try expectIdentity(expected.identity, receipt.identity());
-    if (receipt.format_version == topology_format_version or receipt.format_version == format_version) {
+    if (receipt.format_version == format_version) {
         const binding = expected.binding orelse return error.ArtifactBindingRequired;
         try validateLifecycleBinding(binding);
         try expectLifecycleBinding(binding, receipt);
-    } else if (expected.binding != null) {
-        return error.ArtifactBindingMissing;
-    }
-    if (receipt.format_version == format_version) {
+
         if (!isCanonicalSha256(receipt.capture_receipt_sha256)) return error.InvalidCaptureReceiptDigest;
         if (expected.capture_receipt_sha256) |digest| {
             if (!isCanonicalSha256(digest) or !std.mem.eql(u8, digest, receipt.capture_receipt_sha256))
                 return error.WrongCaptureReceiptDigest;
         }
-    } else if (expected.capture_receipt_sha256 != null) {
-        return error.CaptureReceiptAuthorityMissing;
+    } else {
+        if (expected.binding != null) return error.ArtifactBindingMissing;
+        if (expected.capture_receipt_sha256 != null) return error.CaptureReceiptAuthorityMissing;
     }
     if (receipt.manifest_id.len == 0) return error.InvalidManifestId;
     if (receipt.backup_lsn == 0 or receipt.checkpoint_lsn < receipt.backup_lsn) return error.InvalidArtifactBoundary;
@@ -941,22 +942,16 @@ fn validateReceipt(receipt: Receipt, expected: ExpectedArtifact, limits: Limits)
         if (file.size_bytes > limits.max_file_bytes) return error.ArtifactFileTooLarge;
         if (file.sha256.len != Sha256.digest_length * 2) return error.InvalidArtifactDigest;
         total = try std.math.add(u64, total, file.size_bytes);
-        switch (receipt.format_version) {
-            legacy_format_version => if (file.chunks != null) return error.InvalidArtifactChunks,
-            chunked_format_version, topology_format_version, format_version => {
-                const chunks = file.chunks orelse return error.InvalidArtifactChunks;
-                var chunk_total: u64 = 0;
-                for (chunks, 0..) |chunk, chunk_index| {
-                    if (chunk.index != chunk_index or chunk.size_bytes == 0 or
-                        chunk.size_bytes > limits.max_chunk_bytes or
-                        chunk.sha256.len != Sha256.digest_length * 2)
-                        return error.InvalidArtifactChunks;
-                    chunk_total = try std.math.add(u64, chunk_total, chunk.size_bytes);
-                }
-                if (chunk_total != file.size_bytes) return error.InvalidArtifactChunks;
-            },
-            else => unreachable,
+        const chunks = file.chunks orelse return error.InvalidArtifactChunks;
+        var chunk_total: u64 = 0;
+        for (chunks, 0..) |chunk, chunk_index| {
+            if (chunk.index != chunk_index or chunk.size_bytes == 0 or
+                chunk.size_bytes > limits.max_chunk_bytes or
+                chunk.sha256.len != Sha256.digest_length * 2)
+                return error.InvalidArtifactChunks;
+            chunk_total = try std.math.add(u64, chunk_total, chunk.size_bytes);
         }
+        if (chunk_total != file.size_bytes) return error.InvalidArtifactChunks;
         for (receipt.files[0..idx]) |previous| {
             if (std.mem.eql(u8, previous.path, file.path)) return error.DuplicateArtifactPath;
         }
@@ -985,15 +980,14 @@ fn validateExistingReceipt(
 ) !void {
     var parsed = std.json.parseFromSlice(Receipt, alloc, raw, .{}) catch return error.GenerationConflict;
     defer parsed.deinit();
-    if ((parsed.value.format_version != legacy_format_version and parsed.value.format_version != chunked_format_version and
-        parsed.value.format_version != topology_format_version and parsed.value.format_version != format_version) or
+    if (!supportsArtifactVersion(parsed.value.format_version) or
         !std.mem.eql(u8, parsed.value.generation, generation) or !std.mem.eql(u8, parsed.value.slot_name, slot_name)) return error.GenerationConflict;
     if (binding) |expected_binding| {
         if (parsed.value.format_version != format_version) return error.GenerationConflict;
         expectLifecycleBinding(expected_binding, parsed.value) catch return error.GenerationConflict;
         const expected_capture = capture_receipt_sha256 orelse return error.GenerationConflict;
         if (!std.mem.eql(u8, parsed.value.capture_receipt_sha256, expected_capture)) return error.GenerationConflict;
-    } else if (parsed.value.format_version == topology_format_version or parsed.value.format_version == format_version) return error.GenerationConflict;
+    } else if (parsed.value.format_version == format_version) return error.GenerationConflict;
     var digest: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(manifest_bytes, &digest, .{});
     const hex = try hexAlloc(alloc, &digest);
@@ -1092,13 +1086,6 @@ fn deleteObjectIfPresent(store: Store, key: []const u8) !void {
     };
 }
 
-fn generationFileKeyAlloc(alloc: Allocator, prefix: []const u8, generation: []const u8, path: []const u8) ![]u8 {
-    try backup_manifest.validatePath(path);
-    const suffix = try std.fmt.allocPrint(alloc, "files/{s}", .{path});
-    defer alloc.free(suffix);
-    return try generationKeyAlloc(alloc, prefix, generation, suffix);
-}
-
 fn generationChunkKeyAlloc(
     alloc: Allocator,
     prefix: []const u8,
@@ -1157,7 +1144,6 @@ fn checksumRemoteArtifactFile(
     alloc: Allocator,
     store: Store,
     generation: []const u8,
-    receipt_version: u16,
     file_index: usize,
     receipt: FileReceipt,
     limits: Limits,
@@ -1165,48 +1151,20 @@ fn checksumRemoteArtifactFile(
     var sha = Sha256.init(.{});
     var crc = Crc32.init();
     var read_bytes: u64 = 0;
-    switch (receipt_version) {
-        legacy_format_version => {
-            const object_key = try generationFileKeyAlloc(alloc, store.prefix, generation, receipt.path);
-            defer alloc.free(object_key);
-            if (receipt.size_bytes == 0) {
-                var metadata = store.client.statObject(store.bucket, object_key) catch |err| switch (err) {
-                    error.NoSuchKey, error.ObjectNotFound, error.FileNotFound => return error.IncompleteSeedArtifact,
-                    else => return err,
-                };
-                defer metadata.deinit(store.client.allocator);
-                if (metadata.content_length != 0) return error.ArtifactFileSizeMismatch;
-            } else {
-                while (read_bytes < receipt.size_bytes) {
-                    const remaining = receipt.size_bytes - read_bytes;
-                    const requested: usize = @intCast(@min(remaining, limits.max_chunk_bytes));
-                    var object = try getRequiredObjectResult(store, object_key, .{
-                        .range = .{ .offset = read_bytes, .length = @intCast(requested) },
-                    });
-                    defer object.deinit(store.client.allocator);
-                    if (object.body.len != requested) return error.ArtifactFileSizeMismatch;
-                    try absorbVerifiedBytes(&sha, &crc, &read_bytes, object.body, receipt.size_bytes);
-                }
-            }
-        },
-        chunked_format_version, topology_format_version, format_version => {
-            const chunks = receipt.chunks orelse return error.InvalidArtifactChunks;
-            for (chunks, 0..) |chunk, index| {
-                if (chunk.index != index) return error.InvalidArtifactChunks;
-                const object_key = try generationChunkKeyAlloc(alloc, store.prefix, generation, file_index, index);
-                defer alloc.free(object_key);
-                const probe_len = std.math.add(u64, chunk.size_bytes, 1) catch return error.ArtifactChunkSizeMismatch;
-                var object = try getRequiredObjectResult(store, object_key, .{
-                    .range = .{ .offset = 0, .length = probe_len },
-                });
-                defer object.deinit(store.client.allocator);
-                if (object.body.len != chunk.size_bytes or object.body.len > limits.max_chunk_bytes)
-                    return error.ArtifactChunkSizeMismatch;
-                try expectSha256(object.body, chunk.sha256, error.ArtifactChunkDigestMismatch);
-                try absorbVerifiedBytes(&sha, &crc, &read_bytes, object.body, receipt.size_bytes);
-            }
-        },
-        else => return error.UnsupportedArtifactVersion,
+    const chunks = receipt.chunks orelse return error.InvalidArtifactChunks;
+    for (chunks, 0..) |chunk, index| {
+        if (chunk.index != index) return error.InvalidArtifactChunks;
+        const object_key = try generationChunkKeyAlloc(alloc, store.prefix, generation, file_index, index);
+        defer alloc.free(object_key);
+        const probe_len = std.math.add(u64, chunk.size_bytes, 1) catch return error.ArtifactChunkSizeMismatch;
+        var object = try getRequiredObjectResult(store, object_key, .{
+            .range = .{ .offset = 0, .length = probe_len },
+        });
+        defer object.deinit(store.client.allocator);
+        if (object.body.len != chunk.size_bytes or object.body.len > limits.max_chunk_bytes)
+            return error.ArtifactChunkSizeMismatch;
+        try expectSha256(object.body, chunk.sha256, error.ArtifactChunkDigestMismatch);
+        try absorbVerifiedBytes(&sha, &crc, &read_bytes, object.body, receipt.size_bytes);
     }
     if (read_bytes != receipt.size_bytes) return error.ArtifactFileSizeMismatch;
     if (crc.final() != receipt.crc32) return error.ArtifactFileChecksumMismatch;
@@ -1259,7 +1217,6 @@ fn restoreArtifactFile(
     alloc: Allocator,
     store: Store,
     generation: []const u8,
-    receipt_version: u16,
     file_index: usize,
     receipt: FileReceipt,
     destination: []const u8,
@@ -1283,48 +1240,20 @@ fn restoreArtifactFile(
         var write_buffer: [64 * 1024]u8 = undefined;
         var writer = file.writer(io, &write_buffer);
 
-        switch (receipt_version) {
-            legacy_format_version => {
-                const object_key = try generationFileKeyAlloc(alloc, store.prefix, generation, receipt.path);
-                defer alloc.free(object_key);
-                if (receipt.size_bytes == 0) {
-                    var metadata = store.client.statObject(store.bucket, object_key) catch |err| switch (err) {
-                        error.NoSuchKey, error.ObjectNotFound, error.FileNotFound => return error.IncompleteSeedArtifact,
-                        else => return err,
-                    };
-                    defer metadata.deinit(store.client.allocator);
-                    if (metadata.content_length != 0) return error.ArtifactFileSizeMismatch;
-                } else {
-                    while (written < receipt.size_bytes) {
-                        const remaining = receipt.size_bytes - written;
-                        const requested: usize = @intCast(@min(remaining, limits.max_chunk_bytes));
-                        var object = try getRequiredObjectResult(store, object_key, .{
-                            .range = .{ .offset = written, .length = @intCast(requested) },
-                        });
-                        defer object.deinit(store.client.allocator);
-                        if (object.body.len != requested) return error.ArtifactFileSizeMismatch;
-                        try appendRestoredBytes(&writer.interface, &sha, &crc, &written, object.body, receipt.size_bytes);
-                    }
-                }
-            },
-            chunked_format_version, topology_format_version, format_version => {
-                const chunks = receipt.chunks orelse return error.InvalidArtifactChunks;
-                for (chunks, 0..) |chunk, index| {
-                    if (chunk.index != index) return error.InvalidArtifactChunks;
-                    const object_key = try generationChunkKeyAlloc(alloc, store.prefix, generation, file_index, index);
-                    defer alloc.free(object_key);
-                    const probe_len = std.math.add(u64, chunk.size_bytes, 1) catch return error.ArtifactChunkSizeMismatch;
-                    var object = try getRequiredObjectResult(store, object_key, .{
-                        .range = .{ .offset = 0, .length = probe_len },
-                    });
-                    defer object.deinit(store.client.allocator);
-                    if (object.body.len != chunk.size_bytes or object.body.len > limits.max_chunk_bytes)
-                        return error.ArtifactChunkSizeMismatch;
-                    try expectSha256(object.body, chunk.sha256, error.ArtifactChunkDigestMismatch);
-                    try appendRestoredBytes(&writer.interface, &sha, &crc, &written, object.body, receipt.size_bytes);
-                }
-            },
-            else => return error.UnsupportedArtifactVersion,
+        const chunks = receipt.chunks orelse return error.InvalidArtifactChunks;
+        for (chunks, 0..) |chunk, index| {
+            if (chunk.index != index) return error.InvalidArtifactChunks;
+            const object_key = try generationChunkKeyAlloc(alloc, store.prefix, generation, file_index, index);
+            defer alloc.free(object_key);
+            const probe_len = std.math.add(u64, chunk.size_bytes, 1) catch return error.ArtifactChunkSizeMismatch;
+            var object = try getRequiredObjectResult(store, object_key, .{
+                .range = .{ .offset = 0, .length = probe_len },
+            });
+            defer object.deinit(store.client.allocator);
+            if (object.body.len != chunk.size_bytes or object.body.len > limits.max_chunk_bytes)
+                return error.ArtifactChunkSizeMismatch;
+            try expectSha256(object.body, chunk.sha256, error.ArtifactChunkDigestMismatch);
+            try appendRestoredBytes(&writer.interface, &sha, &crc, &written, object.body, receipt.size_bytes);
         }
 
         if (written != receipt.size_bytes) return error.ArtifactFileSizeMismatch;
@@ -1663,7 +1592,7 @@ test "storage.hot_standby seed artifact v2 chunks every data object within the c
         try std.testing.expectEqual(chunk.size_bytes, body.len);
     }
 
-    const legacy_key = try generationFileKeyAlloc(alloc, store.prefix, "gen-v2-chunks", "data/catalog");
+    const legacy_key = try generationKeyAlloc(alloc, store.prefix, "gen-v2-chunks", "files/data/catalog");
     defer alloc.free(legacy_key);
     try std.testing.expectError(error.FileNotFound, getOptionalObject(alloc, store, legacy_key, 64));
 
@@ -1739,111 +1668,6 @@ test "storage.hot_standby seed artifact does not publish COMPLETE before all v2 
         },
         .staging_root = staging_root,
     }));
-}
-
-test "storage.hot_standby seed artifact restores a legacy v1 single-object generation" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
-    defer alloc.free(root);
-    const staging_root = try std.fs.path.join(alloc, &.{ root, "legacy-staging" });
-    defer alloc.free(staging_root);
-    const body = "legacy-v1";
-    const files = [_]backup_manifest.FileEntry{.{
-        .path = "data/catalog",
-        .kind = .manifest,
-        .size_bytes = body.len,
-        .crc32 = backup_manifest.crc32(body),
-    }};
-    const manifest_bytes = try backup_manifest.encodeAlloc(alloc, .{
-        .identity = testIdentity(),
-        .manifest_id = "seed-v1-compat",
-        .backup_lsn = 8,
-        .checkpoint_lsn = 11,
-        .files = &files,
-    });
-    defer alloc.free(manifest_bytes);
-
-    var manifest_digest: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash(manifest_bytes, &manifest_digest, .{});
-    var file_digest: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash(body, &file_digest, .{});
-    var aggregate = Sha256.init(.{});
-    aggregate.update(&manifest_digest);
-    aggregateFile(&aggregate, files[0].path, files[0].size_bytes, &file_digest);
-    var aggregate_digest: [Sha256.digest_length]u8 = undefined;
-    aggregate.final(&aggregate_digest);
-    const manifest_hex = try hexAlloc(alloc, &manifest_digest);
-    defer alloc.free(manifest_hex);
-    const file_hex = try hexAlloc(alloc, &file_digest);
-    defer alloc.free(file_hex);
-    const aggregate_hex = try hexAlloc(alloc, &aggregate_digest);
-    defer alloc.free(aggregate_hex);
-    const receipt_files = [_]FileReceipt{.{
-        .path = files[0].path,
-        .size_bytes = files[0].size_bytes,
-        .crc32 = files[0].crc32,
-        .sha256 = file_hex,
-    }};
-    const receipt_json = try std.json.Stringify.valueAlloc(alloc, Receipt{
-        .format_version = 1,
-        .generation = "gen-v1-compat",
-        .slot_name = "standby-a",
-        .cluster_id = testIdentity().cluster_id,
-        .shard_id = testIdentity().shard_id,
-        .table_id = testIdentity().table_id,
-        .timeline_id = testIdentity().timeline_id,
-        .epoch = testIdentity().epoch,
-        .manifest_id = "seed-v1-compat",
-        .backup_lsn = 8,
-        .checkpoint_lsn = 11,
-        .manifest_sha256 = manifest_hex,
-        .aggregate_sha256 = aggregate_hex,
-        .total_bytes = body.len,
-        .files = &receipt_files,
-    }, .{});
-    defer alloc.free(receipt_json);
-
-    var memory = object_storage.MemoryObjectStorage.init(alloc);
-    defer memory.deinit();
-    var client = memory.client();
-    try client.makeBucket("ha-seeds");
-    const store = Store{ .client = &client, .bucket = "ha-seeds" };
-    const file_key = try generationFileKeyAlloc(alloc, store.prefix, "gen-v1-compat", files[0].path);
-    defer alloc.free(file_key);
-    const manifest_key = try generationKeyAlloc(alloc, store.prefix, "gen-v1-compat", manifest_name);
-    defer alloc.free(manifest_key);
-    const complete_key = try generationKeyAlloc(alloc, store.prefix, "gen-v1-compat", complete_name);
-    defer alloc.free(complete_key);
-    try putImmutable(alloc, store, file_key, body, "application/octet-stream");
-    try putImmutable(alloc, store, manifest_key, manifest_bytes, "application/vnd.antfly.hot_standby-manifest");
-    try putImmutable(alloc, store, complete_key, receipt_json, "application/json");
-
-    var verified_remote = try verifyRemote(alloc, store, .{
-        .generation = "gen-v1-compat",
-        .slot_name = "standby-a",
-        .identity = testIdentity(),
-        .minimum_checkpoint_lsn = 11,
-    }, .{ .max_chunk_bytes = 4 });
-    defer verified_remote.deinit(alloc);
-    try std.testing.expectEqualStrings(receipt_json, verified_remote.receipt_json);
-
-    var restored = try restoreToStaging(alloc, store, .{
-        .expected = .{
-            .generation = "gen-v1-compat",
-            .slot_name = "standby-a",
-            .identity = testIdentity(),
-            .minimum_checkpoint_lsn = 11,
-        },
-        .staging_root = staging_root,
-    });
-    defer restored.deinit(alloc);
-    const restored_path = try std.fs.path.join(alloc, &.{ staging_root, files[0].path });
-    defer alloc.free(restored_path);
-    const restored_body = try readFileAlloc(alloc, restored_path, 64);
-    defer alloc.free(restored_body);
-    try std.testing.expectEqualStrings(body, restored_body);
 }
 
 test "storage.hot_standby seed artifact rejects incomplete stale and cross-cluster generations" {
@@ -1956,6 +1780,27 @@ test "storage.hot_standby seed artifact prunes older complete generations publis
             .content_root = content_root,
         });
         published.deinit(alloc);
+    }
+
+    for ([_]u16{ 1, 3 }) |version| {
+        const name = try std.fmt.allocPrint(alloc, "retired-{d}", .{version});
+        defer alloc.free(name);
+        const current_key = try generationKeyAlloc(alloc, store.prefix, "gen-0003", complete_name);
+        defer alloc.free(current_key);
+        const raw = try getRequiredObject(alloc, store, current_key, 16 * 1024);
+        defer alloc.free(raw);
+        var receipt = try std.json.parseFromSlice(Receipt, alloc, raw, .{});
+        defer receipt.deinit();
+        receipt.value.format_version = version;
+        receipt.value.generation = name;
+        receipt.value.checkpoint_lsn += 1;
+        const expected: ExpectedArtifact = .{ .generation = name, .slot_name = "standby-a", .identity = testIdentity() };
+        try std.testing.expectError(error.UnsupportedArtifactVersion, validateReceipt(receipt.value, expected, .{}));
+        const bytes = try std.json.Stringify.valueAlloc(alloc, receipt.value, .{});
+        defer alloc.free(bytes);
+        const key = try generationKeyAlloc(alloc, store.prefix, name, complete_name);
+        defer alloc.free(key);
+        try putImmutable(alloc, store, key, bytes, "application/json");
     }
 
     var pruned = try prune(alloc, store, .{

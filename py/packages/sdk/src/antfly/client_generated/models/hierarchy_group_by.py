@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from attrs import define as _attrs_define
 
+from ..models.hierarchy_group_by_field import HierarchyGroupByField
 from ..models.hierarchy_group_by_level import HierarchyGroupByLevel
 from ..types import UNSET, Unset
 
@@ -17,20 +18,29 @@ T = TypeVar("T", bound="HierarchyGroupBy")
 
 @_attrs_define
 class HierarchyGroupBy:
-    """
+    """Specify exactly one of `field` or `level`.
+
     Attributes:
-        level (HierarchyGroupByLevel): Hierarchy level used to group the records matched by the targeted index.
+        field (HierarchyGroupByField | Unset): Collapse matches on this hierarchy column; replaces `level`.
+        level (HierarchyGroupByLevel | Unset): Hierarchy level used to group the records matched by the targeted index.
             Unit groups are relevance-ranked and do not accept `order_by`, `search_after`,
             or `search_before`; use `hierarchy.children` for sequential, cursor-paginated
             unit traversal.
         matches (HierarchyMatches | Unset):
     """
 
-    level: HierarchyGroupByLevel
+    field: HierarchyGroupByField | Unset = UNSET
+    level: HierarchyGroupByLevel | Unset = UNSET
     matches: HierarchyMatches | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
-        level = self.level.value
+        field: str | Unset = UNSET
+        if not isinstance(self.field, Unset):
+            field = self.field.value
+
+        level: str | Unset = UNSET
+        if not isinstance(self.level, Unset):
+            level = self.level.value
 
         matches: dict[str, Any] | Unset = UNSET
         if not isinstance(self.matches, Unset):
@@ -38,11 +48,11 @@ class HierarchyGroupBy:
 
         field_dict: dict[str, Any] = {}
 
-        field_dict.update(
-            {
-                "level": level,
-            }
-        )
+        field_dict.update({})
+        if field is not UNSET:
+            field_dict["field"] = field
+        if level is not UNSET:
+            field_dict["level"] = level
         if matches is not UNSET:
             field_dict["matches"] = matches
 
@@ -53,7 +63,19 @@ class HierarchyGroupBy:
         from ..models.hierarchy_matches import HierarchyMatches
 
         d = dict(src_dict)
-        level = HierarchyGroupByLevel(d.pop("level"))
+        _field = d.pop("field", UNSET)
+        field: HierarchyGroupByField | Unset
+        if isinstance(_field, Unset):
+            field = UNSET
+        else:
+            field = HierarchyGroupByField(_field)
+
+        _level = d.pop("level", UNSET)
+        level: HierarchyGroupByLevel | Unset
+        if isinstance(_level, Unset):
+            level = UNSET
+        else:
+            level = HierarchyGroupByLevel(_level)
 
         _matches = d.pop("matches", UNSET)
         matches: HierarchyMatches | Unset
@@ -63,6 +85,7 @@ class HierarchyGroupBy:
             matches = HierarchyMatches.from_dict(_matches)
 
         hierarchy_group_by = cls(
+            field=field,
             level=level,
             matches=matches,
         )

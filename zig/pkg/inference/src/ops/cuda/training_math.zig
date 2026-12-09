@@ -22,6 +22,10 @@ const Buffer = @import("buffer.zig").DeviceBuffer;
 const Scan = @import("ml").graph.node.PrefixScanAttrs;
 const SpanFeatures = @import("ml").graph.node.FrozenSpanFeaturesAttrs;
 const reduction = @import("reduction_plan.zig");
+// This image is part of GLiNER2.5 training checkpoint identity: its digest
+// enters the run fingerprint that optimizer-state restore checks. It keeps
+// its original termite_ entry points so checkpoints resume across upgrades;
+// regenerating or renaming it would make every saved checkpoint unresumable.
 const ptx = @embedFile("artifacts/gliner25_training_math.ptx");
 
 pub fn artifactHash() [32]u8 {
@@ -62,8 +66,13 @@ const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     .listwise_vjp = "termite_gliner25_listwise_vjp_v1",
 });
 
+const RowReduction = @import("embedded_module.zig").EmbeddedModule(struct {
+    pub const image = @embedFile("artifacts/reduce_contiguous_rows_f32.ptx");
+}, .{ .part = "antfly_reduce_contiguous_rows_vec4_descending_f32" });
+
 pub const Module = struct {
     program: Program,
+    descending_rows: RowReduction = .{},
     shared_memory_per_block: u32,
     multiprocessors: u32,
     max_threads_per_multiprocessor: u32,
@@ -88,6 +97,7 @@ pub const Module = struct {
     }
 
     pub fn deinit(self: *Module, ctx: *Context) void {
+        self.descending_rows.deinit(ctx);
         self.program.deinit(ctx);
     }
 
@@ -95,18 +105,24 @@ pub const Module = struct {
         return .{ .multiprocessors = self.multiprocessors, .max_threads_per_multiprocessor = self.max_threads_per_multiprocessor };
     }
 
-    pub fn launchReduction(self: *const Module, ctx: *Context, plan: reduction.Plan, output: Buffer, input: Buffer, scratch: Buffer) !void {
+    pub fn launchReduction(self: *Module, ctx: *Context, plan: reduction.Plan, output: Buffer, input: Buffer, scratch: Buffer) !void {
         var config = plan.config;
         const input_bytes = try std.math.mul(usize, try std.math.mul(usize, config.inputs, config.outputs), 4);
         const output_bytes = try std.math.mul(usize, config.outputs, 4);
-        if (input.ptr == 0 or input.ptr % 16 != 0 or input.len < input_bytes or output.ptr == 0 or output.len < output_bytes or
+        // Vector plans group loads by the input's 16-byte alignment, as the
+        // reference kernel does. Scalar plans need only float alignment.
+        const input_alignment: usize = if (config.vector_input != 0) 16 else @alignOf(f32);
+        if (input.ptr == 0 or input.ptr % input_alignment != 0 or input.len < input_bytes or output.ptr == 0 or output.len < output_bytes or
             scratch.len < plan.scratch_bytes or (plan.scratch_bytes != 0 and scratch.ptr == 0)) return error.InvalidCudaState;
         var out = output.ptr;
         var in = input.ptr;
         var staging = scratch.ptr;
         var params = [_]?*anyopaque{ @ptrCast(&out), @ptrCast(&in), @ptrCast(&staging), @ptrCast(&config) };
         try ctx.makeCurrent();
-        const part = self.program.function(.reduce_part) orelse return error.CudaKernelUnavailable;
+        const part = (if (plan.row_warp_order == .descending) blk: {
+            try self.descending_rows.initCurrent(&ctx.driver);
+            break :blk self.descending_rows.function(.part);
+        } else self.program.function(.reduce_part)) orelse return error.CudaKernelUnavailable;
         try ctx.launchKernel(part, plan.grid, config.ctas, 1, plan.block[0], plan.block[1], 1, 0, ctx.stream, &params, null);
         ctx.noteKernelLaunch();
         if (config.ctas > 1) {

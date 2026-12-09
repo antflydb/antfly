@@ -404,7 +404,10 @@ pub const sql_external_completion_version: u16 = 262;
 pub const graph_external_commit_version: u16 = 263;
 /// Inactive `documents/` rows can be removed after retirement.
 pub const job_state_delete_version: u16 = 264;
-pub const current_version: u16 = job_state_delete_version;
+/// Initial FK publication authenticates the submitting SQL command, and ordinary
+/// CREATE records backing-index name collisions before topology effects.
+pub const fenced_initial_create_version: u16 = 265;
+pub const current_version: u16 = fenced_initial_create_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

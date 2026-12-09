@@ -93,6 +93,8 @@ class Client:
                 "--cpus",
                 "1",
                 "-e",
+                "QUALIFICATION_DATABASE_PASSWORD",
+                "-e",
                 "JAVA_TOOL_OPTIONS=-Xmx256m -XX:ActiveProcessorCount=2",
                 "--mount",
                 f"type=bind,source={self.directory / 'connector.properties'},target=/connector.properties,readonly",
@@ -102,6 +104,12 @@ class Client:
                 "/connector.properties",
             ],
             stdout=subprocess.PIPE,
+            env={
+                **os.environ,
+                "QUALIFICATION_DATABASE_PASSWORD": os.environ.get(
+                    "QUALIFICATION_DATABASE_PASSWORD", "local-test-only"
+                ),
+            },
             stderr=self.stderr,
             text=True,
         )
@@ -260,7 +268,7 @@ def run(options, directory):
                 "--label",
                 "antfly.qualification=debezium",
                 "-e",
-                f"POSTGRES_PASSWORD={password}",
+                "POSTGRES_PASSWORD",
                 "-e",
                 f"POSTGRES_USER={options.user}",
                 "-e",
@@ -272,6 +280,7 @@ def run(options, directory):
                 "max_replication_slots=10",
                 "-c",
                 f"port={options.port}",
+                env={**os.environ, "POSTGRES_PASSWORD": password},
             )
             host = command(
                 "docker",
@@ -317,7 +326,6 @@ def run(options, directory):
             "database.port": options.port,
             "database.dbname": options.database,
             "database.user": options.user,
-            "database.password": password,
             "database.sslmode": "disable",
             "topic.prefix": "qualification",
             "slot.name": slot,

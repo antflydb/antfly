@@ -284,6 +284,10 @@ pub const Driver = struct {
         const key = try records.key(a, hint.query, null, 0);
         var current = (try records.load(a, key)) orelse return;
         defer current.deinit(a);
+        if (hint.discover and self.principal_scopes) hint.tenant = current.value.tenant orelse return;
+        hint.discover = false;
+        service.tenant = hint.tenant;
+        service.authorize(hint.query, current.value) catch return;
         if (current.value.terminal()) {
             service.retire(hint.query);
             var client = records.client;
@@ -297,23 +301,10 @@ pub const Driver = struct {
         }
         const now = service.clock.now();
         if (current.value.status == .running and !std.mem.eql(u8, current.value.owner, service.owner) and current.value.until_ms +| 30_000 >= now) return;
-        if (hint.discover and self.principal_scopes) {
-            if (current.value.tenant) |tenant| hint.tenant = tenant else {
-                const plan_key = try std.fmt.allocPrint(a, "{s}/sql-execution-v2/{d:0>20}/{s}/plan.json", .{ records.prefix, hint.query.expires_ms, hint.query.id });
-                var client = records.client;
-                client.allocator = a;
-                var object = try client.getObject(records.bucket, plan_key, .{ .skip_metadata_probe = true, .max_response_bytes = 1024 * 1024, .cancellation = @import("antfly_local_sources").serverless_external_source_mod.lake_catalog.types.contextCancellation(&service.context) });
-                defer object.deinit(a);
-                hint.tenant = (try std.json.parseFromSliceLeaky(struct { tenant: state.Digest }, a, object.body, .{ .ignore_unknown_fields = true })).tenant;
-            }
-        }
-        hint.discover = false;
-        service.tenant = hint.tenant;
         const owned = current.value.status == .running and std.mem.eql(u8, current.value.owner, service.owner);
         hint.renew_by_ms = if (owned and current.value.until_ms < hint.query.expires_ms) current.value.until_ms -| 20_000 else 0;
         if (owned and current.value.until_ms > now and hint.renew_by_ms != 0 and hint.renew_by_ms <= now and !current.value.cancel_requested) {
             // Renewal is independent of task enumeration and has reserved lanes.
-            try service.authorize(a, hint.query, current.value);
             if (service.coordination) |coordination| {
                 if (!coordination.enter(coordination.ptr, hint.query)) {
                     hint.not_before_ms = now +| self.interval_ms;
@@ -437,6 +428,9 @@ pub const Driver = struct {
             records.context = service.context;
             var current = (try records.load(a, key)) orelse continue;
             defer current.deinit(a);
+            var scoped = service;
+            if (self.principal_scopes) scoped.tenant = current.value.tenant orelse continue;
+            scoped.authorize(query, current.value) catch continue;
             if (current.value.terminal()) {
                 try client.deleteObject(self.service.state_store.bucket, entry.key, .{ .cancellation = @import("antfly_local_sources").serverless_external_source_mod.lake_catalog.types.contextCancellation(&service.context) });
                 continue;
@@ -444,16 +438,6 @@ pub const Driver = struct {
             // A live foreign owner drives its own fast loop. Its lease remains
             // discoverable for takeover after failure, without reopening plans.
             if (current.value.status == .running and !std.mem.eql(u8, current.value.owner, service.owner) and current.value.until_ms +| 30_000 >= service.clock.now()) continue;
-            var scoped = service;
-            if (self.principal_scopes and current.value.tenant != null) {
-                scoped.tenant = current.value.tenant.?;
-            } else if (self.principal_scopes) {
-                const plan_key = try std.fmt.allocPrint(a, "{s}/sql-execution-v2/{d:0>20}/{s}/plan.json", .{ service.state_store.prefix, query.expires_ms, query.id });
-                var object = client.getObject(service.state_store.bucket, plan_key, .{ .skip_metadata_probe = true, .max_response_bytes = 1024 * 1024, .cancellation = @import("antfly_local_sources").serverless_external_source_mod.lake_catalog.types.contextCancellation(&service.context) }) catch continue;
-                defer object.deinit(a);
-                const identity = std.json.parseFromSliceLeaky(struct { tenant: @import("state.zig").Digest }, a, object.body, .{ .ignore_unknown_fields = true }) catch continue;
-                scoped.tenant = identity.tenant;
-            }
             _ = scoped.turn(query, self.dispatcher) catch |err| switch (err) {
                 error.SqlExecutionFenced, error.PreconditionFailed, error.SqlExecutionNotFound => continue,
                 error.Canceled, error.Cancelled => return err,

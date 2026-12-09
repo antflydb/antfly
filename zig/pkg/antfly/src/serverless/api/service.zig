@@ -168,16 +168,15 @@ pub const Service = struct {
     }
 
     pub fn ingestTableBatch(self: *Service, req: api_types.TableIngestBatchDomainRequest) !api_types.TableIngestBatchResult {
-        var result = try self.ingestBatch(.{
+        const result = try self.ingestBatch(.{
             .namespace = req.table_name,
             .operation_id = req.operation_id,
             .timestamp_ns = req.timestamp_ns,
             .mutations = req.mutations,
         });
-        defer result.deinit(self.alloc);
-
+        // Transfer the owned namespace from the accepted batch.
         return .{
-            .table_name = try self.alloc.dupe(u8, req.table_name),
+            .table_name = result.namespace,
             .mutation_count = result.mutation_count,
             .start_lsn = result.start_lsn,
             .end_lsn = result.end_lsn,

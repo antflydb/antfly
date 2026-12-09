@@ -4137,7 +4137,11 @@ test "system catalog relation namespace transaction publication verifies replica
             try std.testing.expect(!try RaftApplyStore.relationWriterEnabledTxn(&read, group));
         }
         const next = try r.State.init(group, try r.nextJobId(&first), try T.epoch(&store));
+        const before_scan = try store.standaloneRevisionState();
         try T.control(&store, .{ .start = .{ .next = next, .prior = first } });
+        const scanning = try store.standaloneRevisionState();
+        try std.testing.expect(scanning.revision > before_scan.revision);
+        try std.testing.expectEqual(before_scan.projection_revision, scanning.projection_revision);
         const second = try reconcileRestoreNamesForTest(&store, a, next);
         const second_wire = try T.wire(.{ .publish = .{ .state = second, .activation = activated } });
         defer a.free(second_wire);
@@ -4164,6 +4168,7 @@ test "system catalog relation namespace transaction publication verifies replica
         const third_start = try r.State.init(group, try r.nextJobId(&second), try T.epoch(&store));
         try T.control(&store, .{ .start = .{ .next = third_start, .prior = second } });
         const third = try reconcileRestoreNamesForTest(&store, a, third_start);
+        const before_swap = try store.standaloneRevisionState();
         var published = false;
         for (0..32) |_| {
             T.control(&store, .{ .publish = .{ .state = third, .prior = after.generation, .activation = activated } }) catch |err| {
@@ -4175,6 +4180,9 @@ test "system catalog relation namespace transaction publication verifies replica
             break;
         }
         try std.testing.expect(published);
+        const after_swap = try store.standaloneRevisionState();
+        try std.testing.expect(after_swap.revision > before_swap.revision);
+        try std.testing.expectEqual(before_swap.projection_revision, after_swap.projection_revision);
         retained = try T.live(&store);
         try std.testing.expect(retained.generation.eql(r.Generation.of(&third)));
         try std.testing.expectEqual(@as(u64, 1), retained.sequence);
@@ -8863,7 +8871,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try store.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = 2, .role = "data", .lifecycle = metadata_table_manager.node_lifecycle_active } });
                 try store.applyStandaloneCommand(group, .{ .register_store = current });
                 if (authority == .raft) try store.applyStandaloneCommand(group, .{ .upsert_replica_intent = .{ .expected_metadata_version = null, .expected_version_fence = 0, .expected_target_drain_requested = false, .replacement = placement } });
-                const activation = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.index_publication_head_version, .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) }, .{});
+                const activation = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.index_delivery_version, .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) }, .{});
                 defer a.free(activation);
                 try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
                 try adoptRelationWriterForTest(&store, a, group);
@@ -11762,6 +11770,13 @@ test "system catalog relation namespace transaction FK generation publication in
     try std.testing.expectEqual(@as(usize, 2), provisioning.tables.len);
     try std.testing.expectEqual(@as(usize, 2), provisioning.ranges.len);
     try std.testing.expectEqual(candidate.child_ranges.len, provisioning.initial_fk_owners.len);
+    var private = try store.captureProvisioningCatalogWithScope(alloc, group_id, .private);
+    defer private.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), private.tables.len);
+    try std.testing.expectEqual(candidate.child.table_id, private.tables[0].table_id);
+    try std.testing.expectEqual(@as(usize, 1), private.ranges.len);
+    try std.testing.expectEqual(candidate.child_ranges[0].group_id, private.ranges[0].group_id);
+    try std.testing.expectEqualDeep(provisioning.initial_fk_owners, private.initial_fk_owners);
     const decision_json = try store.fkInitialChildDecisionJson(alloc, group_id, .{
         .plan_id = id,
         .child_table_id = candidate.child.table_id,
@@ -20162,6 +20177,13 @@ pub const RaftApplyStore = struct {
         if (command == .compare_and_replace_table) if (command.compare_and_replace_table.relation_guard) |guard| {
             try self.validateRelationReplacementTxn(&txn, group_id, guard, command.compare_and_replace_table.expected, command.compare_and_replace_table.replacement);
         };
+        // A verified root swap rebuilds the index against the same source
+        // epoch as the live root. Only first publication or expanded name
+        // coverage changes what SQL can resolve.
+        const previous_coverage: ?relation_reconciliation.Coverage = if (publication != null) blk: {
+            const live = try relation_reconciliation.LiveStore(docstore.DocStore.Txn).open(&txn, group_id);
+            break :blk if (live) |value| value.root.coverage else null;
+        } else null;
         const index_ack_source_before = if (command == .ack_relational_index_publication)
             try relation_reconciliation.readSourceRevision(&txn, group_id)
         else
@@ -20194,6 +20216,14 @@ pub const RaftApplyStore = struct {
             // invalidate if the accepted receiver emitted a structural change.
             .apply_sql_relation_boot => |bytes| !self.standaloneSqlRelationProjectionNeutral(bytes) or outcomeChangesCatalog(outcome.projection_signals.items),
             .apply_sql_prepared_transaction => |bytes| @import("../schema_reader_wire.zig").requiresSqlPreparedCatalogCompletion(bytes) and outcomeChangesCatalog(outcome.projection_signals.items),
+            // Reconciliation builds a derived name index against a pinned
+            // source catalog. Scanning candidates and reclaiming old pages
+            // cannot change a table route observed by a concurrent SQL writer.
+            .apply_relation_reconciliation => |bytes| switch (try relation_control.Command.decode(bytes)) {
+                .start, .advance, .garbage => false,
+                .publish => |request| previous_coverage != request.state.coverage,
+                .adopt, .foreign_keys => true,
+            },
             .apply_changefeed_control => false,
             .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .update_sql_selinux_authority => false,
             else => true,
@@ -25108,6 +25138,13 @@ pub const RaftApplyStore = struct {
             const plan = command.plan.?;
             if (!try metadataIncarnationMatchesTxn(txn, group_id, plan.expected_incarnation)) return error.GenerationPublicationChanged;
             if (prior != null) return error.GenerationPublicationChanged;
+            if (plan.command_fence) |fence| {
+                _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.fenced_initial_create_version);
+                @import("../../system_catalog/command_fence.zig").check(a, txn, group_id, try catalogIncarnationTxn(txn, group_id), fence) catch |err| switch (err) {
+                    error.CatalogGenerationChanged, error.CatalogPublicationProofPending => if (committed) return error.StaleInitialFkCreateCommand else return err,
+                    else => return err,
+                };
+            }
             try self.requireNativeTablePlacementTxn(a, txn, group_id, plan.child);
             if (plan.child.sql_persistence) |descriptor| if (descriptor.data_generation != 1) return error.InvalidSqlRelationPersistence;
 
@@ -30856,6 +30893,7 @@ pub const RaftApplyStore = struct {
         try self.validateGeneratedConstraintNamesTxn(a, &txn, group_id, command, meta);
         const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = &txn, .group_id = group_id, .meta = meta } };
         try validateCatalogTopology(command);
+        try self.validateCreateIndexNamesTxn(reader, command);
         try validateSqlDropNameMutation(reader, command);
         if (command.topology) |topology| switch (topology) {
             .create => |create| {
@@ -31758,6 +31796,10 @@ pub const RaftApplyStore = struct {
             else => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
         };
         defer delta.deinit(a);
+        self.validateCreateIndexNamesTxn(reader, command) catch |err| switch (err) {
+            error.SqlIndexAlreadyExists, error.CatalogOccupancyNotReady, error.InvalidCatalogMutation => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
+            else => return err,
+        };
         @import("../../system_catalog/trigger_restore_leases.zig").requireUnleasedDelta(txn, group_id, delta) catch |failure| return sql_catalog_mutations.Outcome.fromError(failure) orelse return failure;
         const temporary_source = self.prepareTemporaryNamespaceSourceTxn(a, txn, group_id, command, delta) catch |err| switch (err) {
             // Validation is complete before any namespace or binding effect.
@@ -33746,17 +33788,34 @@ pub const RaftApplyStore = struct {
         defer catalog_state.deinit();
         return (@import("../lake_index_lifecycle.zig").State{}).synchronize(a, catalog_state.value);
     }
+    const LakeLifecycleWrite = struct {
+        lifecycle: []u8,
+        source_owner: []u8,
+
+        fn encode(a: std.mem.Allocator, state: @import("../lake_index_lifecycle.zig").State) !LakeLifecycleWrite {
+            const lifecycle = try @import("../lake_index_lifecycle.zig").encode(a, state);
+            errdefer a.free(lifecycle);
+            // Persist an empty owner too, so serving reads stay bounded for unowned sources.
+            const source_owner = try @import("../lake_source_owner_view.zig").encode(a, .{ .dropped = state.dropped, .owner = state.source_owner });
+            return .{ .lifecycle = lifecycle, .source_owner = source_owner };
+        }
+
+        fn deinit(self: LakeLifecycleWrite, a: std.mem.Allocator) void {
+            a.free(self.source_owner);
+            a.free(self.lifecycle);
+        }
+
+        fn put(self: LakeLifecycleWrite, txn: *docstore.DocStore.Txn, group_id: u64, table_id: u64) !void {
+            var buffer: [160]u8 = undefined;
+            try txn.put(try lakeIndexLifecycleKeyForGroup(&buffer, group_id, table_id), self.lifecycle);
+            try txn.put(try lakeSourceOwnerKeyForGroup(&buffer, group_id, table_id), self.source_owner);
+        }
+    };
+
     fn putLakeIndexLifecycleTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, table_id: u64, state: @import("../lake_index_lifecycle.zig").State) !void {
-        var buffer: [160]u8 = undefined;
-        const bytes = try @import("../lake_index_lifecycle.zig").encode(self.alloc, state);
-        defer self.alloc.free(bytes);
-        try txn.put(try lakeIndexLifecycleKeyForGroup(&buffer, group_id, table_id), bytes);
-        // Materialize absence too: unowned sources must not decode retained
-        // lifecycle history on every query just to discover no native owner.
-        const view = @import("../lake_source_owner_view.zig");
-        const projected = try view.encode(self.alloc, .{ .dropped = state.dropped, .owner = state.source_owner });
-        defer self.alloc.free(projected);
-        try txn.put(try lakeSourceOwnerKeyForGroup(&buffer, group_id, table_id), projected);
+        const write = try LakeLifecycleWrite.encode(self.alloc, state);
+        defer write.deinit(self.alloc);
+        try write.put(txn, group_id, table_id);
     }
     fn synchronizeLakeLifecycleState(
         txn: *docstore.DocStore.Txn,
@@ -33775,7 +33834,7 @@ pub const RaftApplyStore = struct {
         return state.synchronize(a, catalog_state);
     }
 
-    fn prepareLakeIndexLifecycleTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, table: metadata.TableRecord) !?[]u8 {
+    fn prepareLakeIndexLifecycleTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, table: metadata.TableRecord) !?LakeLifecycleWrite {
         // Legacy/native tables without lake state don't create maintenance rows.
         var buffer: [160]u8 = undefined;
         const prior = try stagingGet(txn, try lakeIndexLifecycleKeyForGroup(&buffer, group_id, table.table_id));
@@ -33786,7 +33845,7 @@ pub const RaftApplyStore = struct {
         const state = if (prior) |bytes| try @import("../lake_index_lifecycle.zig").parse(a, bytes) else @import("../lake_index_lifecycle.zig").State{};
         var catalog_state = try @import("antfly_local_sources").metadata_lake_index_catalog.parse(a, table.lake_index_catalog_json);
         defer catalog_state.deinit();
-        return try @import("../lake_index_lifecycle.zig").encode(self.alloc, try synchronizeLakeLifecycleState(txn, a, group_id, state, catalog_state.value));
+        return try LakeLifecycleWrite.encode(self.alloc, try synchronizeLakeLifecycleState(txn, a, group_id, state, catalog_state.value));
     }
     fn dropLakeIndexLifecycleTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, table: metadata.TableRecord) !void {
         var buffer: [160]u8 = undefined;
@@ -34924,7 +34983,7 @@ pub const RaftApplyStore = struct {
         return txn;
     }
 
-    fn ensureQueryCatalogIndexes(self: *RaftApplyStore, group_id: u64) !void {
+    pub fn ensureQueryCatalogIndexes(self: *RaftApplyStore, group_id: u64) !void {
         var txn = try self.beginQueryCatalogReadTxn(group_id);
         txn.abort();
     }
@@ -42391,14 +42450,18 @@ pub const RaftApplyStore = struct {
     /// Only internal placement/provisioning uses this paired snapshot. Public
     /// catalog and routing projections remain strictly publication-only.
     pub fn captureProvisioningCatalog(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !restore_staging.ProvisioningProjection {
+        return self.captureProvisioningCatalogWithScope(alloc, group_id, .all);
+    }
+
+    pub fn captureProvisioningCatalogWithScope(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, scope: enum { all, private }) !restore_staging.ProvisioningProjection {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
-        var tables = std.ArrayList(metadata.TableRecord).fromOwnedSlice(try self.listTablesTxn(alloc, &txn, group_id));
+        var tables: std.ArrayList(metadata.TableRecord) = if (scope == .all) .fromOwnedSlice(try self.listTablesTxn(alloc, &txn, group_id)) else .empty;
         errdefer {
             for (tables.items) |table| metadata_table_manager.freeTable(alloc, table);
             tables.deinit(alloc);
         }
-        var ranges = std.ArrayList(metadata.RangeRecord).fromOwnedSlice(try self.listRangesTxn(alloc, &txn, group_id));
+        var ranges: std.ArrayList(metadata.RangeRecord) = if (scope == .all) .fromOwnedSlice(try self.listRangesTxn(alloc, &txn, group_id)) else .empty;
         var jobs: std.ArrayList([]const u8) = .empty;
         var initial_fk_owners: std.ArrayList(restore_staging.ProvisioningProjection.InitialFkOwner) = .empty;
         errdefer initial_fk_owners.deinit(alloc);
@@ -45689,6 +45752,22 @@ pub const RaftApplyStore = struct {
         for (renames) |rename| if (rename.kind == .index and try live.getEntry(.{ .namespace_id = scope.namespace_id, .name = rename.to }) != null) return error.CatalogGenerationChanged;
     }
 
+    /// Both proposal preflight and ordered apply must check the same namespace.
+    /// Preflight can report an unpublished occupancy index before submission.
+    fn validateCreateIndexNamesTxn(self: *RaftApplyStore, reader: CatalogReader, command: SystemCatalogCommand) !void {
+        const topology = command.topology orelse return;
+        if (topology != .create) return;
+        const view = reader.view;
+        _ = self.requireTopologyActivationTxn(view.txn, view.group_id, topology_protocol.fenced_initial_create_version) catch |err| switch (err) {
+            error.TableTopologyProtocolUpgradeRequired => return,
+            else => return err,
+        };
+        const namespace = try view.namespaceFor(command.mutation.database, command.mutation.namespace);
+        const table = topology.create.table;
+        const empty: metadata.TableRecord = .{ .table_id = table.table_id, .name = table.name, .schema_json = "{}" };
+        try self.validateAddedIndexNamesTxn(view.txn, view.group_id, namespace.id, empty, table);
+    }
+
     /// SQL index creation retains its online build path. Its guarded schema
     /// publication must still admit relation names against active AND reserved
     /// entries in the same native transaction, before any persistent write.
@@ -48658,7 +48737,7 @@ pub const RaftApplyStore = struct {
         identity: struct { table_id: u64, name: []const u8 },
         value: []u8,
         previous_name: ?[]u8,
-        lake_value: ?[]u8,
+        lake_value: ?LakeLifecycleWrite,
         column_identity_value: ?[]u8,
         retire_previous_attributes: bool,
         sequence_defaults: ?sql_sequence_uses.Prepared,
@@ -48678,7 +48757,7 @@ pub const RaftApplyStore = struct {
             collation_layouts.freeSpecs(alloc, self.collation_guards);
             alloc.free(self.value);
             if (self.previous_name) |name| alloc.free(name);
-            if (self.lake_value) |bytes| alloc.free(bytes);
+            if (self.lake_value) |write| write.deinit(alloc);
             if (self.column_identity_value) |bytes| alloc.free(bytes);
             if (self.sequence_defaults) |*prepared| prepared.deinit();
             if (self.foreign_key_dependencies) |*prepared| prepared.deinit();
@@ -48907,7 +48986,7 @@ pub const RaftApplyStore = struct {
             _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.schema_validation_publication_version);
         const lake_value = try self.prepareLakeIndexLifecycleTxn(txn, group_id, record);
         defer if (!prepared_transferred) {
-            if (lake_value) |bytes| self.alloc.free(bytes);
+            if (lake_value) |write| write.deinit(self.alloc);
         };
         const column_preparation = self.prepareTrackedColumnIdentitiesTxn(txn, group_id, record, defaults_changed, objects_changed) catch |err| switch (err) {
             error.ColumnIdentityDefinitionRejected => return null,
@@ -49068,10 +49147,7 @@ pub const RaftApplyStore = struct {
             self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = &column_key });
         }
         if (prepared.previous_name) |name| try self.deleteTableNameIndexTxn(txn, group_id, name);
-        if (prepared.lake_value) |bytes| {
-            var buffer: [160]u8 = undefined;
-            try txn.put(try lakeIndexLifecycleKeyForGroup(&buffer, group_id, record.table_id), bytes);
-        }
+        if (prepared.lake_value) |write| try write.put(txn, group_id, record.table_id);
         if (prepared.source_changed) try relation_reconciliation.advanceSource(txn, group_id);
         try putPrivacyWork(self.alloc, txn, group_id, definition);
         try txn.put(key, prepared.value);
@@ -62344,10 +62420,11 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     var table_buf: [128]u8 = undefined;
     const tables_prefix = try tablePrefixForGroup(&table_buf, group_id);
     var plan_buffers: [4][160]u8 = undefined;
+    const initial_prefix = try fk_generation_publication.initialPrefixForGroup(&plan_buffers[2], group_id);
     const plan_prefixes = [_][]const u8{
         try index_publication.planPrefix(&plan_buffers[0], group_id),
         try fk_generation_publication.prefixForGroup(&plan_buffers[1], group_id),
-        try fk_generation_publication.initialPrefixForGroup(&plan_buffers[2], group_id),
+        initial_prefix,
         try restore_staging.jobPrefix(&plan_buffers[3], group_id),
     };
     var head_prefix_buf: [160]u8 = undefined;
@@ -62469,6 +62546,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                     required_version = @max(required_version, topology_protocol.sql_partition_membership_version);
             }
         } else {
+            if (std.mem.startsWith(u8, row.key, initial_prefix) and @import("../schema_reader_wire.zig").requiresSqlCommandFence(row.value))
+                required_version = @max(required_version, topology_protocol.fenced_initial_create_version);
             for (plan_prefixes) |prefix| {
                 if (std.mem.startsWith(u8, row.key, prefix)) {
                     if (@import("../schema_reader_wire.zig").requiresTruncatePreparation(row.value))
@@ -74055,7 +74134,7 @@ test "metadata.lake reader authority survives DROP and snapshots without changin
     try std.testing.expect(control.dropped);
     try std.testing.expectEqual(@as(usize, 1), control.readers.len);
     try std.testing.expectEqual(@as(usize, 1), control.publications.len);
-    const restored_owner = try owner_view.parse(ca, try store.getLakeSourceOwner(ca, group_id, 4));
+    const restored_owner = try owner_view.parse(ca, try store.store.get(ca, try lakeSourceOwnerKeyForGroup(&owner_key, group_id, 4)));
     try std.testing.expect(restored_owner.dropped);
     try std.testing.expectEqualSlices(u8, &source_scope.owner, &restored_owner.owner.?.owner);
 }
@@ -74800,6 +74879,76 @@ test "runtime status automatic store profile retains v19 media counters" {
     try std.testing.expectEqualDeep(report.enrichment.output_counts, decoded.runtime_statuses[0].enrichment.output_counts);
 }
 
+/// Queue the actual encoded proposal, then cancel before the caller can observe apply.
+/// The caller resumes apply on the real store and checks the recovered state.
+fn interruptedMetadataProposal(a: std.mem.Allocator, store: *RaftApplyStore, group: u64, write: anytype) ![]const u8 {
+    const resolver = @import("../resolver_authority.zig");
+    const lake = @import("../lake_index_lifecycle.zig");
+    const context_mod = @import("antfly_local_sources").api_operation;
+    const Service = struct {
+        alloc: std.mem.Allocator,
+        store: *RaftApplyStore,
+        metadata_group_id: u64,
+        cancelled: std.atomic.Value(bool) = .init(true),
+        proposal: ?[]const u8 = null,
+        interrupted: bool = false,
+        cancel_after_read: bool = false,
+        fail_observation: ?*std.testing.FailingAllocator = null,
+        const Receipt = struct { term: u64 = 1, index: u64 = 1 };
+
+        pub fn projectedStore(self: *@This()) ?*RaftApplyStore {
+            return self.store;
+        }
+        pub fn ensureLinearizableReadWithContext(self: *@This(), request: context_mod.RequestContext) !void {
+            try request.ensureActive();
+            if (self.cancel_after_read) self.cancelled.store(true, .release);
+        }
+        pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: TransitionCommand) !Receipt {
+            try std.testing.expect(self.proposal == null);
+            self.proposal = try encodeTransitionCommand(self.alloc, command);
+            self.cancelled.store(true, .release);
+            return .{};
+        }
+        pub fn waitForTransitionAppliedWithContext(self: *@This(), _: Receipt, request: context_mod.RequestContext) !void {
+            if (self.fail_observation) |allocator| {
+                allocator.fail_index = allocator.alloc_index;
+                return;
+            }
+            request.ensureActive() catch |err| {
+                self.interrupted = err == error.Canceled;
+                return err;
+            };
+            return error.UnexpectedApply;
+        }
+        pub fn catalogIdentity(_: *@This()) !@import("../api.zig").CatalogIdentity {
+            unreachable;
+        }
+    };
+    var service: Service = .{ .alloc = a, .store = store, .metadata_group_id = group };
+    const context: context_mod.RequestContext = .{ .cancellation = .fromAtomic(&service.cancelled) };
+    const domain = if (@TypeOf(write) == resolver.Write) resolver else lake;
+    try std.testing.expectError(error.Canceled, domain.mutateOnService(&service, a, write, context));
+    try std.testing.expect(service.proposal == null);
+    service.cancelled.store(false, .release);
+    service.cancel_after_read = true;
+    try std.testing.expectError(error.Canceled, domain.mutateOnService(&service, a, write, context));
+    try std.testing.expect(service.proposal == null);
+    service.cancel_after_read = false;
+    // Lose the read-back allocation after a successful receipt wait.
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    service.fail_observation = &failing;
+    service.cancelled.store(false, .release);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, domain.mutateOnService(&service, failing.allocator(), write, context));
+    try std.testing.expect(failing.has_induced_failure and service.proposal != null);
+    a.free(service.proposal.?);
+    service.proposal = null;
+    service.fail_observation = null;
+    service.cancelled.store(false, .release);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, domain.mutateOnService(&service, a, write, context));
+    try std.testing.expect(service.interrupted);
+    return service.proposal orelse error.MissingAcceptedProposal;
+}
+
 test "resolver curation namespace propagation native authority commits deltas and restores indexed receipts" {
     const domain = @import("../resolver_authority.zig");
     const pure = @import("antfly_resolver");
@@ -74820,10 +74969,12 @@ test "resolver curation namespace propagation native authority commits deltas an
     const namespace: resolver_curation.Namespace = .{ .key_template = template, .revision = 1, .merges = &.{.{ .key = "concept/a", .target = "concept/b" }} };
     var write: domain.Write = .{ .table_id = 1, .standalone = true, .catalog_revision = try store.standaloneRevision(), .schema = try domain.schemaFingerprint(scratch, before), .bootstrap = .{ .expected_indexes = try pure.fingerprint(scratch, before.indexes_json) }, .patches = &.{try domain.records.difference(scratch, .{ .key_template = template }, namespace)} };
     const body = try std.json.Stringify.valueAlloc(scratch, write, .{});
-    const wire = try encodeTransitionCommand(scratch, .{ .apply_resolver_authority = body });
+    const wire = try interruptedMetadataProposal(scratch, &store, group, write);
     const decoded = (try decodeTransitionCommand(scratch, wire)).?;
     try std.testing.expectEqualStrings(body, decoded.apply_resolver_authority);
     try store.applyStandaloneCommand(group, decoded);
+    const receipt_bytes = try store.resolverCatalogRead(scratch, group, .{ .table_name = "entities", .table_id = 1, .mode = .authority, .authority = .{ .mode = .receipt, .id = try write.receipt(scratch) } });
+    try std.testing.expect((try std.json.parseFromSliceLeaky(domain.View, scratch, receipt_bytes, .{})).receipt);
     const table = (try store.getTable(scratch, group, 1)).?;
     try std.testing.expect(std.mem.indexOf(u8, table.indexes_json, "record_store") != null);
     try std.testing.expect(std.mem.indexOf(u8, table.indexes_json, "concept/a") == null);
@@ -81008,7 +81159,7 @@ test "SQL command fence guards native catalog and counter effects through cold r
                     try adoptRelationWriterForTest(&store, a, T.group);
                     _ = try publishLiveRelationRootWithCoverageForTest(&store, a, T.group, .constraint_names);
                     create = .{ .admission = .{ .nonce = @splat(50), .head = try store.sqlSequenceAdmissionHead(T.group), .command_fence = fence }, .target = .{ .table = "scoped_counter" }, .namespace_id = system_catalog.default_namespace_id, .incarnation = backend.incarnation, .operation = .{ .create = .{ .options = .{} } } };
-                    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.sqlSequencePreflight(a, T.group, create));
+                    try std.testing.expectEqual(.TableTopologyProtocolUpgradeRequired, (try store.sqlSequencePreflight(a, T.group, create)).rejected);
                     try Helper.activation(&store, a, topology_protocol.current_version);
                     try Helper.scope(&store, a, backend, standalone, 40, .{ .register = .{ .lease = .{ .backend = backend, .database = 1, .node = if (standalone) 0 else 9, .principal = fence.principal, .expires_at_ms = 1000 }, .connection = @splat('2'), .nonce = @splat(5), .standalone = standalone } });
                     try Helper.scope(&store, a, backend, standalone, 41, .{ .begin = frame });
@@ -85013,8 +85164,8 @@ test "metadata.lake query-only ownership reserves global row without a table" {
     var store = try RaftApplyStore.init(a, .{ .root_dir = root });
     defer store.deinit();
     const before = try lifecycle.parse(ca, try store.getLakeIndexLifecycle(ca, 22, 0));
-    const command: TransitionCommand = .{ .mutate_lake_index_lifecycle = .{ .table_id = 0, .expected_revision = before.revision, .mutation = .{ .retain_query_store = .{ .binding = .{ .identity = @splat(4), .locator = .{ .protocol = .filesystem, .bucket = "indexes", .prefix = "", .root = "/artifacts" } }, .until_ms = 100 } } } };
-    const encoded = try encodeTransitionCommand(ca, command);
+    const write: lifecycle.Write = .{ .table_id = 0, .expected_revision = before.revision, .mutation = .{ .retain_query_store = .{ .binding = .{ .identity = @splat(4), .locator = .{ .protocol = .filesystem, .bucket = "indexes", .prefix = "", .root = "/artifacts" } }, .until_ms = 100 } } };
+    const encoded = try interruptedMetadataProposal(ca, &store, 22, write);
     var decoded = (try decodeTransitionCommand(a, encoded)).?;
     defer decoded.deinit(a);
     try store.applyStandaloneCommand(22, decoded);

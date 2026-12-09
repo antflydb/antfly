@@ -154,7 +154,7 @@ fn executePhysical(a: A, io: std.Io, table: local.common_topology_records.TableR
 /// obligation; do not mistake a matching definition signature for available
 /// derived storage. Transient provider errors retain the existing obligation.
 fn durableDirectoryAvailable(a: A, store: *Store, ready: catalog.Publication, cancellation: Cancellation) !bool {
-    if (ready.namespace == null or (ready.reader_protocol < catalog.minimum_reader_protocol or ready.reader_protocol > catalog.native_reader_protocol)) return false;
+    if (ready.namespace == null or ready.reader_protocol != catalog.native_reader_protocol) return false;
     const directory = ready.directory orelse return false;
     var cloud_binding = try @import("lake_cloud_publication.zig").Binding.init(std.heap.page_allocator, &store.implementation, ready, cancellation);
     defer if (cloud_binding) |*held| held.deinit();
@@ -188,10 +188,6 @@ fn durableDirectoryAvailable(a: A, store: *Store, ready: catalog.Publication, ca
     // Unsupported declarations remain an explicit repair obligation.
     for (document.declarations) |declaration| {
         if (declaration.artifact.kind == .text_segment and declaration.artifact.metadata_version != @import("lake_index_native_text.zig").metadata_version) return false;
-        // Old readers interpret recent runs as one all-recipe cohort. Upgrade
-        // vector publications before issuing independently prepared recipe cuts;
-        // compatible text-only generations keep their existing fast recovery.
-        if (ready.reader_protocol < 102 and (declaration.artifact.kind == .vector_segment or declaration.artifact.kind == .sparse_segment)) return false;
     }
     return true;
 }
@@ -823,13 +819,13 @@ test "external lake global frontier coordinator rebuilds missing cloud map direc
     };
     var manager: local.sql_spill.Manager = .{ .alloc = a, .io = std.testing.io, .context = &marker, .checkpoint = Check.call };
     defer manager.deinit();
-    var builder = try logical.Builder.init(a, &manager, &.{"file"}, 64 * 1024, .{ .source = "source", .snapshot = "snapshot" });
-    defer builder.deinit();
-    try builder.add(.{ .id = @splat(5), .values = @splat(6) }, .{ .file = 0, .group = 0, .row = 0 });
     var reads: u64 = 1024 * 1024;
     var writes: u64 = 1024 * 1024;
     var pages: page_api.PageStore = .{ .domain = scope.domain, .attempt = scope.attempt, .artifacts = &artifacts, .remaining_read_bytes = &reads, .remaining_write_bytes = &writes };
-    var row_root = try builder.finish(&pages, "source", "snapshot", @splat(1), @splat(2), @splat(3));
+    const builder = try @import("lake_row_identity_delta.zig").Builder.create(a, &manager, &pages, &.{"file"}, null, null, &.{}, "source", "snapshot");
+    defer builder.deinit();
+    try builder.add(.{ .id = @splat(5), .values = @splat(6) }, .{ .file = 0, .group = 0, .row = 0 });
+    var row_root = try builder.finish(@splat(1), @splat(2), @splat(3));
     row_root.artifacts = @splat(7);
     const row_ref = try logical.publish(a, &artifacts, row_root, .none);
     defer a.free(row_ref.artifact_id);

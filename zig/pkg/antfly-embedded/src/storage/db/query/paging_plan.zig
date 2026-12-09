@@ -17,7 +17,7 @@
 //! schema, model, wire parser, source catalog or execution-provider imports.
 pub const default_aggregation_full_result_budget: u32 = 100_000;
 pub const Paging = struct { offset: u32, limit: u32 };
-pub const RerankingWindow = struct { candidate_count: ?u32 = null, top_n: ?u32 = null };
+pub const RerankingWindow = struct { candidate_count: ?u32 = null };
 pub const Input = struct {
     offset: u32 = 0,
     limit: u32 = 10,
@@ -28,14 +28,14 @@ pub const Input = struct {
 
 pub fn componentPaging(input: Input) Paging {
     var limit = if (input.reranking) |reranker|
-        reranker.candidate_count orelse (reranker.top_n orelse input.limit) +| input.offset
+        reranker.candidate_count orelse input.limit +| input.offset
     else
         input.limit +| input.offset;
     if (input.merge_window == null and input.reranking == null and !input.has_pruner)
         return .{ .offset = input.offset, .limit = input.limit };
     if (input.merge_window) |window| limit = @max(limit, window);
     if (input.reranking) |reranker| {
-        const window = reranker.candidate_count orelse (reranker.top_n orelse input.limit) +| input.offset;
+        const window = reranker.candidate_count orelse input.limit +| input.offset;
         limit = @max(limit, window);
     }
     return .{ .offset = 0, .limit = limit };

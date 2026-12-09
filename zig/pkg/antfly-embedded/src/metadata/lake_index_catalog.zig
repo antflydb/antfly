@@ -27,12 +27,9 @@ pub const Token = [16]u8;
 pub const DirectoryRef = struct { artifact_id: []const u8, checksum: []const u8, byte_len: u64, count: u32 };
 pub const max_directory_artifacts: usize = 4096;
 pub const native_reader_protocol: u16 = 103;
-pub const minimum_reader_protocol: u16 = 97;
-pub const construction_reader_protocol: u16 = 103;
 
-// Readers retain the prior contract while new writers publish opening bundles.
 fn validateReaderProtocol(protocol: u16) !void {
-    if (protocol < minimum_reader_protocol or protocol > native_reader_protocol) return error.InvalidLakeIndexCatalog;
+    if (protocol != native_reader_protocol) return error.InvalidLakeIndexCatalog;
 }
 pub const max_contributions: usize = 1024 * 1024;
 pub const max_directory_bytes: usize = 16 * 1024 * 1024;
@@ -189,7 +186,6 @@ pub const Publication = struct {
         }
         try writer.objectField("cloud_generations");
         try writer.write(self.cloud_generations);
-        // Preserve the legacy wire shape when upgrading a retained old cut.
         if (self.opening_bundles.len != 0) {
             try writer.objectField("opening_bundles");
             try writer.write(self.opening_bundles);
@@ -198,10 +194,10 @@ pub const Publication = struct {
     }
     pub fn validate(self: Publication) !void {
         try validateReaderProtocol(self.reader_protocol);
-        if (self.opening_bundles.len > 4 or (self.opening_bundles.len != 0 and self.reader_protocol < 98)) return error.InvalidLakeIndexCatalog;
+        if (self.opening_bundles.len > 4) return error.InvalidLakeIndexCatalog;
         var locator_count: usize = 0;
         for (self.opening_bundles) |bundle| {
-            if (bundle.provider_locators.len != 0 and (self.reader_protocol < 99 or self.cloud_generations == null)) return error.InvalidLakeIndexCatalog;
+            if (bundle.provider_locators.len != 0 and self.cloud_generations == null) return error.InvalidLakeIndexCatalog;
             locator_count += bundle.provider_locators.len;
             if (locator_count > 128) return error.InvalidLakeIndexCatalog;
             for (bundle.provider_locators) |locator| {
@@ -211,7 +207,7 @@ pub const Publication = struct {
             if (bundle.artifact.kind != .doc_values or bundle.artifact.metadata_version != 1 or bundle.artifact.byte_len > 5 * 1024 * 1024 or bundle.decoded_bytes < 5 or bundle.decoded_bytes > 4 * 1024 * 1024) return error.InvalidLakeIndexCatalog;
             try artifactValid(bundle.artifact);
         }
-        if (self.construction.len > max_artifacts or (self.reader_protocol < construction_reader_protocol and self.construction.len != 0)) return error.InvalidLakeIndexCatalog;
+        if (self.construction.len > max_artifacts) return error.InvalidLakeIndexCatalog;
         for (self.construction, 0..) |work, ordinal| {
             if (work.name.len == 0 or work.name.len > 128 or work.manifest.kind != .doc_values or work.manifest.metadata_version != 1 or work.manifest.byte_len > 1024 * 1024) return error.InvalidLakeIndexCatalog;
             try artifactValid(work.manifest);
@@ -219,7 +215,7 @@ pub const Publication = struct {
         }
         if (self.cloud_generations) |cloud| {
             try cloud.root.validate();
-            if (cloud.navigation.len > 17 or (cloud.navigation.len != 0 and self.reader_protocol < 101)) return error.InvalidLakeIndexCatalog;
+            if (cloud.navigation.len > 17) return error.InvalidLakeIndexCatalog;
             var navigation_bytes: usize = 0;
             for (cloud.navigation, 0..) |page, i| {
                 try page.ref.validate();
@@ -227,7 +223,7 @@ pub const Publication = struct {
                 navigation_bytes += page.body.len;
                 for (cloud.navigation[0..i]) |prior| if (std.mem.eql(u8, prior.ref.artifact_id, page.ref.artifact_id)) return error.InvalidLakeIndexCatalog;
             }
-            if (cloud.bootstrap.len > 32 or (cloud.bootstrap.len != 0 and self.reader_protocol < 100)) return error.InvalidLakeIndexCatalog;
+            if (cloud.bootstrap.len > 32) return error.InvalidLakeIndexCatalog;
             for (cloud.bootstrap, 0..) |locator, i| {
                 if (locator.id.len == 0 or locator.id.len > 512 or locator.bytes == 0 or locator.bytes > 32 * 1024 * 1024 or locator.generation.len == 0 or locator.generation.len > 4096 or std.mem.eql(u8, locator.generation, "null")) return error.InvalidLakeIndexCatalog;
                 for (cloud.bootstrap[0..i]) |prior| if (std.mem.eql(u8, prior.id, locator.id)) return error.InvalidLakeIndexCatalog;
@@ -540,7 +536,29 @@ fn locatorEqual(a: A, left: ?StoreLocator, right: ?StoreLocator) !bool {
     return std.mem.eql(u8, before, after);
 }
 
-test "metadata.lake opening publication preserves ready roots and fences changed definitions" {
+test "metadata.lake index reopens a v0.3.0 serving publication and resumes its checkpoint" {
+    const a = std.testing.allocator;
+    // Encoded by v0.3.0 State.begin, publish, begin and saveCheckpoint.
+    var reopened = try parse(a, @embedFile("testdata/v0.3.0-lake-index.json"));
+    defer reopened.deinit();
+    const state = reopened.value;
+    try std.testing.expectEqual(@as(u64, 1), state.published.?.generation);
+    try std.testing.expectEqualStrings("inventory", state.published.?.inventory.artifact_id);
+    const pending = state.pending.?;
+    const resumed = try state.begin(pending.signature, @splat('7'), pending.lease_expires_at_ms, 20);
+    try std.testing.expectEqualDeep(state.published, resumed.published);
+    var ready = resumed.checkpoint.?;
+    try std.testing.expectEqualStrings("bulk-progress", ready.construction[0].manifest.artifact_id);
+    ready.construction = &.{};
+    ready.generation = resumed.generation;
+    ready.token = resumed.pending.?.token;
+    ready.published_at_ms = pending.lease_expires_at_ms + 1;
+    const finished = try resumed.publish(ready, ready.published_at_ms);
+    try std.testing.expectEqual(@as(u64, 3), finished.published.?.generation);
+    try std.testing.expect(finished.checkpoint == null and finished.pending == null);
+}
+
+test "metadata.lake index opening publication preserves ready roots and fences changed definitions" {
     const a = std.testing.allocator;
     const Table = @import("../common/topology_records.zig").TableRecord;
     var table: Table = .{ .table_id = 4, .name = "lake", .schema_json = "{}" };
@@ -557,12 +575,9 @@ test "metadata.lake opening publication preserves ready roots and fences changed
         .inventory = inventory,
         .declarations = &.{},
     };
-    var previous = publication;
-    previous.reader_protocol = minimum_reader_protocol;
-    try previous.validate();
-    const legacy_bytes = try std.json.Stringify.valueAlloc(a, previous, .{});
-    defer a.free(legacy_bytes);
-    try std.testing.expect(std.mem.indexOf(u8, legacy_bytes, "opening_bundles") == null);
+    const plain_bytes = try std.json.Stringify.valueAlloc(a, publication, .{});
+    defer a.free(plain_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, plain_bytes, "opening_bundles") == null);
     var accelerated = publication;
     accelerated.opening_bundles = &.{.{ .artifact = .{ .kind = .doc_values, .metadata_version = 1, .artifact_id = "bundle", .checksum = inventory.checksum, .byte_len = 128 }, .decoded_bytes = 1024 }};
     try accelerated.validate();
@@ -598,24 +613,19 @@ test "metadata.lake opening publication preserves ready roots and fences changed
     defer located_roundtrip.deinit();
     try located_roundtrip.value.validate();
     try std.testing.expectEqualStrings("payload-version", located_roundtrip.value.opening_bundles[0].provider_locators[0].generation);
-    located.reader_protocol = 98;
+    located.cloud_generations = null;
     try std.testing.expectError(error.InvalidLakeIndexCatalog, located.validate());
     hinted_bundle.provider_generation = "";
     accelerated.opening_bundles = &.{hinted_bundle};
     try std.testing.expectError(error.InvalidLakeIndexCatalog, accelerated.validate());
-    accelerated.opening_bundles = publication.opening_bundles;
-    accelerated.reader_protocol = minimum_reader_protocol;
     accelerated.opening_bundles = roundtrip.value.opening_bundles;
-    try std.testing.expectError(error.InvalidLakeIndexCatalog, accelerated.validate());
     var paged = publication;
     paged.inventory.metadata_version = 1;
     try std.testing.expectError(error.InvalidLakeIndexCatalog, paged.validate());
     paged.namespace = @splat(1);
     paged.source_navigation = .{ .kind = .doc_values, .metadata_version = 4, .artifact_id = "navigation", .byte_len = 42, .checksum = inventory.checksum };
     try paged.validate();
-    paged.reader_protocol = 52;
-    try std.testing.expectError(error.InvalidLakeIndexCatalog, paged.validate());
-    for (0..minimum_reader_protocol) |protocol| {
+    for (0..native_reader_protocol) |protocol| {
         var invalid_attempt = attempt.pending.?;
         invalid_attempt.reader_protocol = @intCast(protocol);
         try std.testing.expectError(error.InvalidLakeIndexCatalog, invalid_attempt.validate());
@@ -653,18 +663,11 @@ test "metadata.lake opening publication preserves ready roots and fences changed
     invalid_serving.pending = null;
     invalid_serving.published = private;
     try std.testing.expectError(error.InvalidLakeIndexCatalog, invalid_serving.validate());
-    for (minimum_reader_protocol..construction_reader_protocol) |protocol| {
-        private.reader_protocol = @intCast(protocol);
-        try std.testing.expectError(error.InvalidLakeIndexCatalog, private.validate());
-        var readable = publication;
-        readable.reader_protocol = @intCast(protocol);
-        try readable.validate();
-    }
     private.construction = &.{};
     try private.validate();
-    const private_legacy_bytes = try std.json.Stringify.valueAlloc(a, private, .{});
-    defer a.free(private_legacy_bytes);
-    try std.testing.expect(std.mem.indexOf(u8, private_legacy_bytes, "construction") == null);
+    const without_work_bytes = try std.json.Stringify.valueAlloc(a, private, .{});
+    defer a.free(without_work_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, without_work_bytes, "construction") == null);
     var future = publication;
     future.reader_protocol = native_reader_protocol + 1;
     try std.testing.expectError(error.InvalidLakeIndexCatalog, future.validate());

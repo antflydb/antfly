@@ -87,6 +87,7 @@ pub const Runtime = struct {
     batch_steps: [max_active_requests - 1]std.atomic.Value(u64),
 
     pub fn load(allocator: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
+        if (manifest.inkling2_adapter_config_path != null) return error.UnsupportedInkling2AdapterBackend;
         var source = try checkpoint.Checkpoint.openFiles(
             allocator,
             manifest.config_path orelse return error.NoModelFileFound,

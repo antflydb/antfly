@@ -51,7 +51,6 @@ def exercise_cached_setting_plans(server, password):
         )
         response.raise_for_status()
 
-    define_setting("before")
     url = f"postgres://admin:{password}@127.0.0.1:{server.pgwire_port}/default"
     query = "SELECT current_setting('app.cached_driver')"
     with (
@@ -59,6 +58,9 @@ def exercise_cached_setting_plans(server, password):
         psycopg.connect(url, autocommit=True, prepare_threshold=None) as migrator,
         psycopg.ClientCursor(conn) as cursor,
     ):
+        # Login pins the identities of settings that already exist. Register
+        # the fixture afterward to isolate prepared-plan epoch rebinding.
+        define_setting("before")
         cursor.execute("PREPARE cached_setting AS " + query)
 
         def assert_cached(value, expected_name=None):
@@ -87,7 +89,9 @@ def exercise_bound_portals(server, password):
     """Commit DDL after the client receives BindComplete and before Execute."""
     import socket
     import struct
+    import time
 
+    from pgwire_drivers.ddl import execute_autocommit_write
     import psycopg
     import requests
 
@@ -114,8 +118,9 @@ def exercise_bound_portals(server, password):
         wire.settimeout(10)
         create = "CREATE TABLE portal_target (id TEXT, n BIGINT)"
         insert = "INSERT INTO portal_target (id, n) VALUES ('a', 0)"
+
         migrator.execute(create)
-        migrator.execute(insert)
+        execute_autocommit_write(migrator, insert)
 
         def parse(name, sql):
             body = name.encode() + b"\0" + sql.encode() + bytes(3)
@@ -164,10 +169,29 @@ def exercise_bound_portals(server, password):
                     timeout=10,
                 )
                 response.raise_for_status()
+            if migration in ("alter", "noop"):
+                # The schema endpoint publishes its target before retiring the
+                # old read layout. Wait for cutover with the original portal
+                # still bound, then execute that portal exactly once.
+                deadline = time.monotonic() + 10
+                while True:
+                    status = requests.get(
+                        server.api_url + "/tables/portal_target",
+                        auth=("admin", password),
+                        timeout=10,
+                    )
+                    status.raise_for_status()
+                    if not status.json().get("migration"):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            "portal_target schema migration did not finish"
+                        )
+                    time.sleep(0.05)
             if migration == "replace":
                 migrator.execute("DROP TABLE portal_target")
                 migrator.execute(create)
-                migrator.execute(insert)
+                execute_autocommit_write(migrator, insert)
             execute(b"C40001" if migration == "replace" else None)
             assert migrator.execute("SELECT n FROM portal_target").fetchone() == (
                 0 if migration == "replace" else 9,
@@ -177,7 +201,7 @@ def exercise_bound_portals(server, password):
         bind("drop")
         migrator.execute("DROP TABLE portal_target")
         migrator.execute(create)
-        migrator.execute(insert)
+        execute_autocommit_write(migrator, insert)
         execute(b"C40001")
         assert migrator.execute("SELECT n FROM portal_target").fetchone() == (0,)
 
@@ -196,14 +220,26 @@ def exercise_bound_portals(server, password):
 
         parse("policy", "DROP POLICY IF EXISTS portal_policy ON portal_target")
         bind("policy")
+
+        def publish_policy(statement):
+            # Policy publication owns an independent catalog command. The
+            # pgwire portal being exercised retains its original session.
+            response = requests.post(
+                server.api_url + "/sql",
+                auth=("admin", password),
+                json={"statement": statement},
+                timeout=10,
+            )
+            response.raise_for_status()
+
         policy = "CREATE POLICY portal_policy ON portal_target USING (n >= 0)"
-        migrator.execute(policy)
+        publish_policy(policy)
         execute(b"C40001")
         bind("policy")
-        migrator.execute("DROP POLICY portal_policy ON portal_target")
-        migrator.execute(policy)
+        publish_policy("DROP POLICY portal_policy ON portal_target")
+        publish_policy(policy)
         execute(b"C40001")
-        migrator.execute("DROP POLICY portal_policy ON portal_target")
+        publish_policy("DROP POLICY portal_policy ON portal_target")
 
         migrator.execute("ALTER TABLE portal_target ADD COLUMN scratch TEXT")
         parse("column", "ALTER TABLE portal_target DROP COLUMN scratch")
@@ -233,9 +269,8 @@ def exercise_bound_portals(server, password):
             migrator.execute("ALTER TABLE portal_target ADD COLUMN scratch BIGINT")
             execute(b"C40001")
 
-        constraint = (
-            "ALTER TABLE portal_target ADD CONSTRAINT nonnegative CHECK (n >= 0)"
-        )
+        # Bind the constraint identity without starting a historical-row rewrite.
+        constraint = "ALTER TABLE portal_target ADD CONSTRAINT nonnegative CHECK (n >= 0) NOT VALID"
         drop_constraint = "ALTER TABLE portal_target DROP CONSTRAINT nonnegative"
         migrator.execute(constraint)
         parse("constraint", drop_constraint)
@@ -518,7 +553,10 @@ def run_clients(url, drivers, http_url=None):
     }
     for driver in drivers:
         for cwd, command in commands[driver]:
-            subprocess.run(command, cwd=cwd, env=env, check=True, timeout=300)
+            # The Kysely suite has separate deadlines for CRUD, streaming,
+            # introspection, and migration phases and their worker processes.
+            timeout = 900 if command == ["node", "kysely.mjs"] else 300
+            subprocess.run(command, cwd=cwd, env=env, check=True, timeout=timeout)
 
 
 def main():
@@ -546,7 +584,7 @@ def main():
         return
     sys.path.insert(0, str(ROOT / "zig" / "e2e" / "antfly"))
     import psycopg
-    from conftest import AUTH_BOOTSTRAP_PASSWORD, StandaloneAntflyServer
+    from conftest import AUTH_BOOTSTRAP_PASSWORD, StandaloneAntflyServer, _read_log_tail
 
     startup_ddl = iter(
         (
@@ -586,7 +624,8 @@ def main():
         )
     except BaseException:
         failed = True
-        print(server.log_path.read_text()[-16000:], file=sys.stderr)
+        if logs := _read_log_tail(server.log_path, limit=16000):
+            print(logs, file=sys.stderr)
         raise
     finally:
         server.stop(test_failed=failed)

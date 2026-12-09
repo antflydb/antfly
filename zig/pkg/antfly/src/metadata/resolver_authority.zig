@@ -161,14 +161,21 @@ pub fn sourceDefinitionFingerprint(a: A, indexes: []const u8) ![32]u8 {
     writer.hasher.final(&hash);
     return hash;
 }
-pub fn mutateOnService(svc: anytype, a: A, write: Write, context: local.api_operation.RequestContext) ![]u8 {
-    try context.ensureActive();
+pub fn mutateOnService(svc: anytype, a: A, write: Write, caller: local.api_operation.RequestContext) ![]u8 {
+    const context = try caller.platformDeadline();
     try write.validate();
     try svc.ensureLinearizableReadWithContext(context);
     const body = try std.json.Stringify.valueAlloc(a, write, .{});
     defer a.free(body);
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_resolver_authority = body });
-    svc.waitForTransitionApplied(receipt) catch return error.MetadataMutationOutcomeUnknown;
+    const receipt = try @import("service.zig").proposeCatalogWithContext(svc, context, .{ .apply_resolver_authority = body });
+    svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    return observeMutation(svc, a, write, receipt) catch |err| switch (err) {
+        error.CatalogGenerationChanged, error.ResolverCurationConflict => |conflict| return conflict,
+        else => return error.MetadataMutationOutcomeUnknown,
+    };
+}
+
+fn observeMutation(svc: anytype, a: A, write: Write, receipt: anytype) ![]u8 {
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const receipt_id = try write.receipt(a);
     defer a.free(receipt_id);
@@ -180,7 +187,6 @@ pub fn mutateOnService(svc: anytype, a: A, write: Write, context: local.api_oper
         if (try store.writeValidationRevision(svc.metadata_group_id) != write.catalog_revision.?) return error.CatalogGenerationChanged;
         return error.ResolverCurationConflict;
     }
-    try context.ensureActive();
     var response = result.value;
     const identity = try svc.catalogIdentity();
     response.stamp = .{ .metadata_group_id = identity.metadata_group_id, .metadata_incarnation = identity.metadata_incarnation, .term = receipt.term, .index = receipt.index };

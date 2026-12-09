@@ -56,14 +56,16 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Specifica
     return parsed;
 }
 pub fn registry(a: std.mem.Allocator, spec: Specification) !providers.Registry {
-    var root = d.jsonObject();
-    defer root.object.deinit(a);
+    var result = providers.Registry.init(a);
+    errdefer result.deinit();
     if (spec.embedders != .null) {
         if (spec.decider.embedder == null or spec.embedders != .object or spec.embedders.object.count() != 1) return error.InvalidDecisionSpecification;
-        try d.put(a, &root, "embedders", spec.embedders);
+        const name = spec.decider.embedder.?;
+        const value = spec.embedders.object.get(name) orelse return error.UnknownEmbedder;
+        var config = try embeddings.parseStoredConfigFromValue(a, value, .{});
+        defer config.deinit(a);
+        try result.registerEmbedderConfig(name, config);
     }
-    var result = try providers.Registry.parseFromValue(a, root);
-    errdefer result.deinit();
     try result.registerDeciderConfig("materialized", spec.decider);
     if (spec.decider.embedder) |name| {
         const cfg = try result.getEmbedderConfig(name);

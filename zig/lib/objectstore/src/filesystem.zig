@@ -114,6 +114,13 @@ pub const FilesystemClient = struct {
 
         const object_path = try objectPathAlloc(alloc, self.root_dir, bucket, key);
         defer alloc.free(object_path);
+        // Unconditional writes can digest immutable input while another writer publishes.
+        // Conditional writes check the current ETag before paying for a rejected body.
+        var digest: ?[]u8 = if (!opts.if_none_match and opts.if_match_etag == null)
+            try sha256HexAllocWithCancellation(alloc, body, opts.cancellation)
+        else
+            null;
+        errdefer if (digest) |owned| alloc.free(owned);
         var object_lock = try lockObject(self.io, alloc, self.root_dir, bucket, key);
         defer object_lock.deinit();
         if (fileExists(self.io, object_path)) {
@@ -128,8 +135,8 @@ pub const FilesystemClient = struct {
         }
 
         try self.durable_dirs.ensure(self.alloc, self.io, std.fs.path.dirname(object_path) orelse ".");
-        const etag = try sha256HexAllocWithCancellation(alloc, body, opts.cancellation);
-        errdefer alloc.free(etag);
+        if (digest == null) digest = try sha256HexAllocWithCancellation(alloc, body, opts.cancellation);
+        const etag = digest.?;
         const staging_path = try stagingPathAlloc(alloc, self.io, self.root_dir, bucket);
         defer alloc.free(staging_path);
         try writeObjectAtomically(self.io, object_path, staging_path, body, etag, opts.content_type orelse "", opts.cancellation);

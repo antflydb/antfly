@@ -48,10 +48,10 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 				switch {
 				case strings.Contains(r.URL.Path, "/indexes/"):
 					if problem == "units_index_pending" && strings.HasSuffix(r.URL.Path, "/"+corpusUnitsIndex) {
-						fmt.Fprint(w, `{"status":{"readiness":{"complete":false,"queryable":false}}}`)
+						fmt.Fprint(w, `{"status":{"milestones":{"complete":{"reached":false},"queryable":{"reached":false}}}}`)
 						return
 					}
-					fmt.Fprint(w, `{"status":{"readiness":{"complete":true,"queryable":true}},"shard_status":{"one":{"readiness":{"complete":true,"queryable":true}}}}`)
+					fmt.Fprint(w, `{"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"one":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}}}}`)
 				case strings.Contains(r.URL.Path, "/artifacts/"):
 					artifact := map[string]any{"source_url": source, "generation": 1, "unit_count": 2, "ocr_attempted_count": 2, "ocr_failed_count": 0, "route_type": "pdf", "merge_status": "converged"}
 					switch problem {

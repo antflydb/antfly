@@ -519,8 +519,6 @@ pub const NamedCountAggregate = struct {
     distinct: bool = false,
 };
 
-pub const ExpandStrategy = enum { @"union", intersection };
-
 pub const GraphMetricFreshness = enum { published, fresh };
 
 pub const GraphMetricRead = struct {
@@ -1131,6 +1129,30 @@ pub const GraphQueryEngine = struct {
             };
         }
         return result;
+    }
+
+    /// Runs a query over a built-in edge source instead of a graph index.
+    /// `readers` carries one adapter per algorithm family (`traversal`,
+    /// `path`, `pattern`); graph metrics need an index and are rejected.
+    pub fn executeWithEdgeReaders(
+        self: *GraphQueryEngine,
+        readers: anytype,
+        gq: GraphQuery,
+        resolved_keys: []const []const u8,
+    ) !GraphQueryResult {
+        if (gq.metrics.len != 0 or gq.order_by.len != 0 or gq.where_metric.len != 0) return error.UnsupportedQueryRequest;
+        if (gq.match_pattern != null) return error.UnsupportedQueryRequest;
+        return switch (gq.query_type) {
+            .traverse => self.traverseStartsWithEdgeReader(readers.traversal, gq.params, resolved_keys, resolveTargetKeys(gq), gq.start_nodes),
+            .neighbors => blk: {
+                var params = gq.params;
+                params.max_depth = 1;
+                break :blk self.traverseStartsWithEdgeReader(readers.traversal, params, resolved_keys, resolveTargetKeys(gq), gq.start_nodes);
+            },
+            .shortest_path => self.shortestPathsWithEdgeReader(readers.path, gq, resolved_keys),
+            .k_shortest_paths => self.kShortestPathsWithEdgeReader(readers.path, gq, resolved_keys),
+            .pattern => self.patternWithEdgeReader(readers.pattern, gq, resolved_keys),
+        };
     }
 
     fn graphMetricPostProcessingNeedsFullCandidateSet(gq: GraphQuery) bool {
@@ -2714,6 +2736,32 @@ pub const GraphQueryEngine = struct {
             }
         }
 
+        return try self.traverseStartsWithEdgeReader(
+            traversal_mod.GraphIndexEdgeReader{ .graph_index = graph_index, .now_ns = self.ttl_now_ns orelse graph_index.clock.nowRealtimeNs() },
+            params,
+            start_keys,
+            target_keys,
+            start_selector,
+        );
+    }
+
+    /// BFS from every admitted start over any edge reader: the graph index
+    /// after its algebraic attempt, or a built-in edge source.
+    fn traverseStartsWithEdgeReader(
+        self: *GraphQueryEngine,
+        edge_reader: anytype,
+        params: QueryParams,
+        start_keys: []const []const u8,
+        target_keys: []const []const u8,
+        start_selector: NodeSelector,
+    ) !GraphQueryResult {
+        const identities = switch (start_selector) {
+            .identities => |items| items,
+            else => &.{},
+        };
+        const qualified = for (identities) |identity| {
+            if (identity.table) |table| if (!std.mem.eql(u8, table, self.scope.owning_table)) break true;
+        } else false;
         var target_set = std.StringHashMapUnmanaged(void).empty;
         defer target_set.deinit(self.alloc);
         for (target_keys) |key| try target_set.put(self.alloc, key, {});
@@ -2766,7 +2814,7 @@ pub const GraphQueryEngine = struct {
                 const table = identities[start_index].table orelse break :blk null;
                 break :blk if (std.mem.eql(u8, table, self.scope.owning_table)) null else table;
             } else null;
-            const trav_results = try traversal_mod.traverse(self.alloc, graph_index, key, rules);
+            const trav_results = try traversal_mod.traverseWithEdgeReader(self.alloc, edge_reader, key, rules);
             defer traversal_mod.freeOwnedResults(self.alloc, trav_results);
 
             for (trav_results) |*tr| {
@@ -2879,21 +2927,39 @@ pub const GraphQueryEngine = struct {
             }
         }
 
-        const opts = paths_mod.PathFindOptions{
-            .weight_mode = gq.params.weight_mode,
+        return try self.shortestPathsWithEdgeReader(
+            paths_mod.GraphIndexEdgeReader{ .graph_index = graph_index, .now_ns = self.ttl_now_ns orelse graph_index.clock.nowRealtimeNs() },
+            gq,
+            start_keys,
+        );
+    }
+
+    fn pathFindOptions(self: *GraphQueryEngine, params: QueryParams) paths_mod.PathFindOptions {
+        return .{
+            .weight_mode = params.weight_mode,
             .ttl_now_ns = self.ttl_now_ns,
-            .edge_types = gq.params.edge_types,
-            .edge_filter = gq.params.edge_filter,
-            .direction = gq.params.direction,
-            .max_depth = gq.params.max_depth,
-            .min_weight = gq.params.min_weight,
-            .max_weight = gq.params.max_weight,
+            .edge_types = params.edge_types,
+            .edge_filter = params.edge_filter,
+            .direction = params.direction,
+            .max_depth = params.max_depth,
+            .min_weight = params.min_weight,
+            .max_weight = params.max_weight,
             .node_admission = self.node_admission,
             .max_intermediate_states = if (self.work_budget) |budget| budget.max_intermediate_states else work_budget_mod.default_max_intermediate_states,
             .work_budget = self.work_budget,
             .owning_table = self.scope.owning_table,
             .expand_cross_table_local = self.scope.expand_cross_table_local,
         };
+    }
+
+    fn shortestPathsWithEdgeReader(
+        self: *GraphQueryEngine,
+        edge_reader: anytype,
+        gq: GraphQuery,
+        start_keys: []const []const u8,
+    ) !GraphQueryResult {
+        const target_keys = resolveTargetKeys(gq);
+        const opts = self.pathFindOptions(gq.params);
         const admitted_starts = try self.admittedStartKeysAlloc(start_keys, gq.params.direction);
         defer if (admitted_starts) |mask| self.alloc.free(mask);
 
@@ -2906,7 +2972,7 @@ pub const GraphQueryEngine = struct {
         outer: for (start_keys, 0..) |sk, start_index| {
             if (admitted_starts) |mask| if (!mask[start_index]) continue;
             for (target_keys) |tk| {
-                const path = try paths_mod.findShortestPath(self.alloc, graph_index, sk, tk, opts);
+                const path = try paths_mod.findShortestPathWithEdgeReader(self.alloc, edge_reader, sk, tk, opts);
                 if (path) |p| {
                     defer paths_mod.freePath(self.alloc, p);
                     var node = try pathToResultNodeRetained(self.alloc, &p, self.work_budget);
@@ -3007,22 +3073,21 @@ pub const GraphQueryEngine = struct {
         if (gq.k == 1) {
             if (try self.executeAlgebraicShortestPath(graph_index, gq.params, start_keys, target_keys)) |result| return result;
         }
+        return try self.kShortestPathsWithEdgeReader(
+            paths_mod.GraphIndexEdgeReader{ .graph_index = graph_index, .now_ns = self.ttl_now_ns orelse graph_index.clock.nowRealtimeNs() },
+            gq,
+            start_keys,
+        );
+    }
 
-        const opts = paths_mod.PathFindOptions{
-            .weight_mode = gq.params.weight_mode,
-            .ttl_now_ns = self.ttl_now_ns,
-            .edge_types = gq.params.edge_types,
-            .edge_filter = gq.params.edge_filter,
-            .direction = gq.params.direction,
-            .max_depth = gq.params.max_depth,
-            .min_weight = gq.params.min_weight,
-            .max_weight = gq.params.max_weight,
-            .node_admission = self.node_admission,
-            .max_intermediate_states = if (self.work_budget) |budget| budget.max_intermediate_states else work_budget_mod.default_max_intermediate_states,
-            .work_budget = self.work_budget,
-            .owning_table = self.scope.owning_table,
-            .expand_cross_table_local = self.scope.expand_cross_table_local,
-        };
+    fn kShortestPathsWithEdgeReader(
+        self: *GraphQueryEngine,
+        edge_reader: anytype,
+        gq: GraphQuery,
+        start_keys: []const []const u8,
+    ) !GraphQueryResult {
+        const target_keys = resolveTargetKeys(gq);
+        const opts = self.pathFindOptions(gq.params);
         const admitted_starts = try self.admittedStartKeysAlloc(start_keys, gq.params.direction);
         defer if (admitted_starts) |mask| self.alloc.free(mask);
 
@@ -3038,7 +3103,7 @@ pub const GraphQueryEngine = struct {
                 // Limit search work as well as output allocation. Metric
                 // filtering/order supplies its larger candidate bound here.
                 const remaining: u32 = if (gq.params.max_results == 0) gq.k else @intCast(gq.params.max_results - all_results.items.len);
-                const found = try paths_mod.findKShortestPaths(self.alloc, graph_index, sk, tk, @min(gq.k, remaining), opts);
+                const found = try paths_mod.findKShortestPathsWithEdgeReader(self.alloc, edge_reader, sk, tk, @min(gq.k, remaining), opts);
                 defer paths_mod.freePaths(self.alloc, found);
 
                 for (found) |p| {
@@ -3080,21 +3145,38 @@ pub const GraphQueryEngine = struct {
             }
         }
 
-        const matches = try pattern_mod.matchPattern(
+        return try self.patternWithEdgeReader(
+            pattern_mod.LocalGraphIndexEdgeReader.init(graph_index, self.patternMatchOptions(gq)),
+            gq,
+            start_keys,
+        );
+    }
+
+    fn patternMatchOptions(self: *GraphQueryEngine, gq: GraphQuery) pattern_mod.MatchOptions {
+        return .{
+            .max_results = gq.params.max_results,
+            .return_aliases = gq.return_aliases,
+            .node_admission = self.node_admission,
+            .max_intermediate_states = if (self.work_budget) |budget| budget.max_intermediate_states else work_budget_mod.default_max_intermediate_states,
+            .work_budget = self.work_budget,
+            .ttl_now_ns = self.ttl_now_ns,
+            .owning_table = self.scope.owning_table,
+            .expand_cross_table_local = self.scope.expand_cross_table_local,
+        };
+    }
+
+    fn patternWithEdgeReader(
+        self: *GraphQueryEngine,
+        edge_reader: anytype,
+        gq: GraphQuery,
+        start_keys: []const []const u8,
+    ) !GraphQueryResult {
+        const matches = try pattern_mod.matchPatternWithEdgeReader(
             self.alloc,
-            graph_index,
+            edge_reader,
             start_keys,
             gq.pattern,
-            .{
-                .max_results = gq.params.max_results,
-                .return_aliases = gq.return_aliases,
-                .node_admission = self.node_admission,
-                .max_intermediate_states = if (self.work_budget) |budget| budget.max_intermediate_states else work_budget_mod.default_max_intermediate_states,
-                .work_budget = self.work_budget,
-                .ttl_now_ns = self.ttl_now_ns,
-                .owning_table = self.scope.owning_table,
-                .expand_cross_table_local = self.scope.expand_cross_table_local,
-            },
+            self.patternMatchOptions(gq),
         );
         errdefer pattern_mod.freeMatches(self.alloc, matches);
 

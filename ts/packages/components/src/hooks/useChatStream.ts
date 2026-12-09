@@ -209,7 +209,6 @@ export function useChatStream() {
               error:
                 result.status === "completed" &&
                 request.steps?.generation &&
-                request.steps.generation.enabled !== false &&
                 !(result.generation?.trim() || t.assistantMessage.trim())
                   ? "Retrieval completed without generating an answer."
                   : t.error,

@@ -44,7 +44,7 @@ LLAMA_EVAL = re.compile(
 )
 TOKEN_IDS = re.compile(r"^token_ids:\s*(.*?)\s*$", re.MULTILINE)
 MAX_RSS = re.compile(r"^\s*(\d+)\s+maximum resident set size\s*$", re.MULTILINE)
-POLICY_PREFIXES = ("TERMITE_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_")
+POLICY_PREFIXES = ("ANTFLY_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_")
 FALSE_ENV_VALUES = ("", "0", "false", "no", "off")
 FORBIDDEN = (
     "CompactMoeChunkExecutionFailed",
@@ -106,15 +106,15 @@ def run_antfly(
     json_path = args.out_dir / f"{label}.json"
     log_path = args.out_dir / f"{label}.log"
     env_extra = {
-        "TERMITE_GEN_STAGE_DEBUG": "1",
+        "ANTFLY_GEN_STAGE_DEBUG": "1",
         "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
     }
     if a4b or exercise_a4b_feature:
-        env_extra["TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"] = "1"
+        env_extra["ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"] = "1"
         if not specialized:
-            env_extra["TERMITE_METAL_DISABLE_A4B_SPECIALIZED_ID"] = "1"
+            env_extra["ANTFLY_METAL_DISABLE_A4B_SPECIALIZED_ID"] = "1"
     if a4b and prepared_a4b:
-        env_extra["TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE"] = "1"
+        env_extra["ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE"] = "1"
     if extra_env:
         env_extra.update(extra_env)
     command = [
@@ -205,7 +205,7 @@ def run_antfly(
         raise GateError(f"rollback sample used specialized A4B kernel: {log_path}")
     if a4b:
         route_tg_disabled = env_flag_enabled(
-            env_extra, "TERMITE_METAL_DISABLE_A4B_ROUTE_SELECT_TG"
+            env_extra, "ANTFLY_METAL_DISABLE_A4B_ROUTE_SELECT_TG"
         )
         route_tg_marker = "metal_a4b_route_select_tg: enabled=1"
         if route_tg_disabled and route_tg_marker in log:
@@ -213,7 +213,7 @@ def run_antfly(
         if not route_tg_disabled and route_tg_marker not in log:
             raise GateError(f"A4B SIMD-group route-select marker missing: {log_path}")
         lm_head_nbodd_disabled = env_flag_enabled(
-            env_extra, "TERMITE_METAL_DISABLE_A4B_LM_HEAD_NBODD"
+            env_extra, "ANTFLY_METAL_DISABLE_A4B_LM_HEAD_NBODD"
         )
         lm_head_nbodd_marker = "metal_a4b_lm_head_nbodd: enabled=1"
         if lm_head_nbodd_disabled and lm_head_nbodd_marker in log:
@@ -221,7 +221,7 @@ def run_antfly(
         if not lm_head_nbodd_disabled and lm_head_nbodd_marker not in log:
             raise GateError(f"A4B LM-head nb-odd marker missing: {log_path}")
         argmax_tg_disabled = env_flag_enabled(
-            env_extra, "TERMITE_METAL_DISABLE_A4B_ARGMAX_TG"
+            env_extra, "ANTFLY_METAL_DISABLE_A4B_ARGMAX_TG"
         )
         argmax_tg_marker = "metal_a4b_argmax_tg: enabled=1"
         if argmax_tg_disabled and argmax_tg_marker in log:
@@ -282,20 +282,20 @@ def run_antfly(
         if int(q4_policy.get("mmv_variant_fallbacks") or 0):
             raise GateError(f"Q4_0 schedule fell back: {json_path}")
         high_memory_fast_path = env_flag_enabled(
-            env_extra, "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"
+            env_extra, "ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"
         ) and not env_flag_enabled(
-            env_extra, "TERMITE_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH"
+            env_extra, "ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH"
         )
         pipelined_decode = (
             prepared_a4b
             and (
                 high_memory_fast_path
                 or env_flag_enabled(
-                    env_extra, "TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME"
+                    env_extra, "ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"
                 )
             )
             and not env_flag_enabled(
-                env_extra, "TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME"
+                env_extra, "ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME"
             )
         )
         expected_prepared_frames = (
@@ -324,10 +324,10 @@ def run_antfly(
         register_selector = (
             high_memory_fast_path
             or env_flag_enabled(
-                env_extra, "TERMITE_METAL_ENABLE_A4B_ROUTE_SELECT_REGISTER"
+                env_extra, "ANTFLY_METAL_ENABLE_A4B_ROUTE_SELECT_REGISTER"
             )
         ) and not env_flag_enabled(
-            env_extra, "TERMITE_METAL_DISABLE_A4B_ROUTE_SELECT_REGISTER"
+            env_extra, "ANTFLY_METAL_DISABLE_A4B_ROUTE_SELECT_REGISTER"
         )
         register_marker = "metal_a4b_route_select_register: enabled=1"
         if register_selector and register_marker not in log:
@@ -336,29 +336,44 @@ def run_antfly(
             raise GateError(
                 f"A4B register route-selector rollback was not honored: {log_path}"
             )
-        lm_head_nr4_nsg1 = (
-            high_memory_fast_path
-            or env_flag_enabled(env_extra, "TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR4_NSG1")
-        ) and not env_flag_enabled(
-            env_extra, "TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR4_NSG1"
-        )
-        lm_head_nr4_marker = "metal_a4b_lm_head_nr4_nsg1: enabled=1"
-        if lm_head_nr4_nsg1 and lm_head_nr4_marker not in log:
-            raise GateError(f"A4B NR4/NSG1 LM-head marker missing: {log_path}")
-        if not lm_head_nr4_nsg1 and lm_head_nr4_marker in log:
-            raise GateError(
-                f"A4B NR4/NSG1 LM-head rollback was not honored: {log_path}"
+
+        def lm_head_enabled(schedule: str, automatic: bool = False) -> bool:
+            return (
+                automatic
+                or env_flag_enabled(
+                    env_extra, f"ANTFLY_METAL_ENABLE_A4B_LM_HEAD_{schedule}"
+                )
+            ) and not env_flag_enabled(
+                env_extra, f"ANTFLY_METAL_DISABLE_A4B_LM_HEAD_{schedule}"
             )
+
+        schedules = ("NR8_NSG1", "NR6_NSG1", "NR4_NSG1", "NR4_NSG2", "NR1")
+        selected_schedule = None
+        if lm_head_enabled("NBODD", high_memory_fast_path):
+            selected_schedule = next(
+                (
+                    s
+                    for s in schedules
+                    if lm_head_enabled(s, s == "NR4_NSG1" and high_memory_fast_path)
+                ),
+                None,
+            )
+        for schedule in schedules:
+            marker = f"metal_a4b_lm_head_{schedule.lower()}: enabled=1"
+            if (schedule == selected_schedule) != (marker in log):
+                raise GateError(
+                    f"A4B LM-head dispatch differs from {selected_schedule}: {log_path}"
+                )
         concurrent_hazard = (
             prepared_a4b
             and (
                 high_memory_fast_path
                 or env_flag_enabled(
-                    env_extra, "TERMITE_METAL_ENABLE_A4B_CONCURRENT_HAZARD"
+                    env_extra, "ANTFLY_METAL_ENABLE_A4B_CONCURRENT_HAZARD"
                 )
             )
             and not env_flag_enabled(
-                env_extra, "TERMITE_METAL_DISABLE_A4B_CONCURRENT_HAZARD"
+                env_extra, "ANTFLY_METAL_DISABLE_A4B_CONCURRENT_HAZARD"
             )
         )
         concurrent_marker = "metal_a4b_concurrent_hazard: enabled=1"
@@ -372,15 +387,13 @@ def run_antfly(
             (
                 high_memory_fast_path
                 or env_flag_enabled(
-                    env_extra, "TERMITE_METAL_ENABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH"
+                    env_extra, "ANTFLY_METAL_ENABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH"
                 )
             )
             and not env_flag_enabled(
-                env_extra, "TERMITE_METAL_DISABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH"
+                env_extra, "ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH"
             )
-            and not env_flag_enabled(
-                env_extra, "TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT"
-            )
+            and not env_flag_enabled(env_extra, "ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT")
         )
         split_frame_scratch_marker = (
             "metal_a4b_decode_gqa_split_frame_scratch: enabled=1 slots=2"
@@ -394,12 +407,12 @@ def run_antfly(
                 f"A4B frame-owned split-GQA scratch rollback was not honored: {log_path}"
             )
         flash_prefill_hd256 = (
-            env_flag_enabled(env_extra, "TERMITE_METAL_ENABLE_A4B_FLASH_PREFILL_HD256")
+            env_flag_enabled(env_extra, "ANTFLY_METAL_ENABLE_A4B_FLASH_PREFILL_HD256")
             and not env_flag_enabled(
-                env_extra, "TERMITE_METAL_DISABLE_A4B_FLASH_PREFILL_HD256"
+                env_extra, "ANTFLY_METAL_DISABLE_A4B_FLASH_PREFILL_HD256"
             )
             and not env_flag_enabled(
-                env_extra, "TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED"
+                env_extra, "ANTFLY_METAL_DISABLE_FLASH_PREFILL_GENERATED"
             )
         )
         flash_prefill_marker = "metal_a4b_flash_prefill_hd256: enabled=1"
@@ -558,7 +571,7 @@ def parse_control(value: str) -> tuple[str, Path]:
 def parse_policy_env(value: str) -> tuple[str, str]:
     name, separator, setting = value.partition("=")
     if not separator or not re.fullmatch(
-        r"(?:TERMITE|ANTFLY_GEMMA4|ANTFLY_INFERENCE)_[A-Za-z0-9_]+",
+        r"ANTFLY_[A-Za-z0-9_]+",
         name,
     ):
         raise argparse.ArgumentTypeError(

@@ -25,7 +25,6 @@ const wal = if (supports_native_derived_log) @import("../../wal.zig") else struc
         adaptive,
     };
     pub const StorageBackend = enum {
-        lmdb,
         lsm,
         lsm_memory,
     };
@@ -231,11 +230,11 @@ const PlatformDerivedLog = struct {
     }
 
     pub fn lastSequence(self: *DerivedLog) u64 {
-        return self.wal_impl.next_lsn - 1;
+        return self.wal_impl.lastLsn();
     }
 
     pub fn nextAppendSequence(self: *DerivedLog) u64 {
-        return self.wal_impl.next_lsn;
+        return self.wal_impl.nextLsn();
     }
 
     pub fn statsSnapshot(self: *DerivedLog) wal.WalStats {

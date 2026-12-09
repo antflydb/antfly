@@ -141,7 +141,9 @@ pub const Methods = struct {
     setProbe: *const fn (doc: *Document, probe: Probe) anyerror!void,
     count: *const fn (doc: *Document) anyerror!usize,
     text: *const fn (doc: *Document, page: usize) anyerror![]u8,
+    wasStartXrefCorrected: *const fn (doc: *Document) anyerror!bool,
     plainText: *const fn (doc: *Document) anyerror![]u8,
+    completeText: *const fn (doc: *Document) anyerror![]u8,
     emptyRuledGrid: *const fn (doc: *Document, page: usize) anyerror!?pdf.EmptyRuledGrid,
     analysis: *const fn (doc: *Document, page: usize, limit: usize) anyerror!pdf.reader.PageTextAnalysis,
     runs: *const fn (doc: *Document, page: usize) anyerror![]pdf.reader.TextRun,
@@ -176,7 +178,7 @@ pub fn signature(comptime name: []const u8) native.CallContract {
     @setEvalBranchQuota(100_000);
     return .of("pdf_native_v5." ++ name, Function(name), Args(name), Wire(name));
 }
-const layout_types = .{ Failure, WorkBorrow, work.Control, pdf.reader.PageRenderRuns, pdf.reader.ImageRun, pdf.reader.ShadingRun, pdf.reader.PatternRun, pdf.GraphicsMatrix, pdf.SharedImageRgba, pdf.ShadingKind, pdf.PatternKind, pdf.PatternMode, pdf.FillRule, pdf.BlendMode, pdf.PageRotation, pdf.reader.ShapeRun, pdf.reader.ShapeKind, pdf.reader.ShapeLineCap, pdf.reader.ShapeLineJoin, Options, Executor, Plan, PngBatch, RasterBatch, PngResult, RasterResult, pdf.PreparedPageRenderPlan, @FieldType(pdf.PreparedPageRenderPlan, "_geometry"), pdf.PageRenderRequest, pdf.PageRenderRequest.Codecs, pdf.PageRenderGeometry, pdf.RenderedPagePng, pdf.RenderedPageImage, pdf.RenderedPageImage.MimeType, pdf.RenderedPageRaster, pdf.PageRasterTransform, pdf.reader.PageTextAnalysis, pdf.reader.SemanticTextSpan, @FieldType(pdf.reader.SemanticTextSpan, "paint"), pdf.reader.NativeTextDiagnostics, pdf.reader.TextExtractionPolicy, pdf.reader.TextRun, pdf.reader.PageRenderDiagnostics, Probe, Limits, Box, pdf.EmptyRuledGrid, pdf.RuledGridShape, A.VTable, pdf.RenderProfile, pdf.RenderQuality, pdf.PixelFormat, pdf.RenderBatchOutputKind };
+const layout_types = .{ Failure, WorkBorrow, work.Control, pdf.reader.PageRenderRuns, pdf.reader.ImageRun, pdf.reader.ShadingRun, pdf.reader.PatternRun, pdf.GraphicsMatrix, pdf.SharedImageRgba, pdf.ShadingKind, pdf.PatternKind, pdf.PatternMode, pdf.FillRule, pdf.BlendMode, pdf.PageRotation, pdf.reader.ShapeRun, pdf.reader.ShapeKind, pdf.reader.ShapeLineCap, pdf.reader.ShapeLineJoin, Options, Executor, Plan, PngBatch, RasterBatch, PngResult, RasterResult, pdf.PreparedPageRenderPlan, @FieldType(pdf.PreparedPageRenderPlan, "_geometry"), pdf.PageRenderRequest, pdf.PageRenderRequest.Codecs, pdf.PageRenderGeometry, pdf.RenderedPagePng, pdf.RenderedPageImage, pdf.RenderedPageImage.MimeType, pdf.RenderedPageRaster, pdf.PageRasterTransform, pdf.reader.PageTextAnalysis, pdf.reader.SemanticTextSpan, @FieldType(pdf.reader.SemanticTextSpan, "paint"), pdf.reader.NativeTextDiagnostics, pdf.reader.GlyphMappings, pdf.reader.TextExtractionPolicy, pdf.reader.TextRun, pdf.reader.PageRenderDiagnostics, Probe, Limits, Box, pdf.EmptyRuledGrid, pdf.RuledGridShape, A.VTable, pdf.RenderProfile, pdf.RenderQuality, pdf.PixelFormat, pdf.RenderBatchOutputKind };
 pub const layouts = blk: {
     @setEvalBranchQuota(100_000);
     var result: [layout_types.len]native.TypeContract = undefined;

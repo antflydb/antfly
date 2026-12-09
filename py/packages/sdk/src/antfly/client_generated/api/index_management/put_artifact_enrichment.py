@@ -97,7 +97,7 @@ def sync_detailed(
 
      Registers a table-level generated artifact definition. Reusing the same
     artifact name replaces the existing mapping.
-    Omitting all producer fields (producer, producer_json and transcriber)
+    Omitting all producer fields (producer and transcriber)
     on an existing same-kind artifact retains its admitted producer. Supplying
     any one of these fields explicitly replaces the producer; mutually
     exclusive spellings cannot be combined. Execution-policy updates persist
@@ -155,7 +155,7 @@ def sync(
 
      Registers a table-level generated artifact definition. Reusing the same
     artifact name replaces the existing mapping.
-    Omitting all producer fields (producer, producer_json and transcriber)
+    Omitting all producer fields (producer and transcriber)
     on an existing same-kind artifact retains its admitted producer. Supplying
     any one of these fields explicitly replaces the producer; mutually
     exclusive spellings cannot be combined. Execution-policy updates persist
@@ -208,7 +208,7 @@ async def asyncio_detailed(
 
      Registers a table-level generated artifact definition. Reusing the same
     artifact name replaces the existing mapping.
-    Omitting all producer fields (producer, producer_json and transcriber)
+    Omitting all producer fields (producer and transcriber)
     on an existing same-kind artifact retains its admitted producer. Supplying
     any one of these fields explicitly replaces the producer; mutually
     exclusive spellings cannot be combined. Execution-policy updates persist
@@ -264,7 +264,7 @@ async def asyncio(
 
      Registers a table-level generated artifact definition. Reusing the same
     artifact name replaces the existing mapping.
-    Omitting all producer fields (producer, producer_json and transcriber)
+    Omitting all producer fields (producer and transcriber)
     on an existing same-kind artifact retains its admitted producer. Supplying
     any one of these fields explicitly replaces the producer; mutually
     exclusive spellings cannot be combined. Execution-policy updates persist

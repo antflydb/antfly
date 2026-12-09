@@ -464,6 +464,8 @@ fn applyGlinerLabelTokenIds(allocator: std.mem.Allocator, model_path: []const u8
 
 pub fn detectArchitectureFromGguf(allocator: std.mem.Allocator, gguf_path: []const u8) !?ArchConfig {
     const store = try tensor_store_mod.GgufStore.initAbsolute(allocator, gguf_path);
+    // Architecture discovery borrows the checkpoint before the weight owner opens it.
+    store.tensorStore().preserveFileCacheOnDeinit();
     defer store.tensorStore().deinit();
 
     const file = store.tensorStore().ggufFile() orelse return null;
@@ -514,6 +516,14 @@ fn detectArchitectureFromGgufFile(file: *const gguf_mod.format.File) !?ArchConfi
         return .{ .clap = cfg };
     }
     return null;
+}
+
+pub fn diffusionGemmaBackboneFromStore(allocator: std.mem.Allocator, weights: tensor_store_mod.TensorStore) !gpt_mod.Config {
+    const file = weights.ggufFile() orelse return error.InvalidCheckpoint;
+    var config = gpt_mod.parseDiffusionGemmaBackboneMetadata(gguf_mod.metadata.View.init(file)) orelse return error.InvalidCheckpoint;
+    refineGptConfigFromGgufFile(&config, file);
+    try refineRopeDimFromStore(allocator, &config, weights);
+    return config;
 }
 
 /// Detect effective RoPE dimension from rope_freqs.weight tensor.

@@ -162,8 +162,8 @@ if __name__ == "__main__":
     # Grep consumes only search bindings, but their wire schema must remain
     # identical to management, including semantic member projections.
     for target in [
-        "zig/pkg/antfly-grep/schema/sources-v2.json",
-        "zig/pkg/antfly-grep/schema/tables-v1.json",
+        "zig/pkg/grepaf/schema/sources-v2.json",
+        "zig/pkg/grepaf/schema/tables-v1.json",
     ]:
         path = ROOT / target
         data = json.loads(path.read_text())

@@ -693,6 +693,14 @@ fn consumerTests() type {
                 scalar_calls: usize = 0,
                 omit_last_route: bool = false,
 
+                fn unexpectedSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+                    return error.UnexpectedCatalogRead;
+                }
+
+                fn freeSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {
+                    unreachable;
+                }
+
                 fn localNodeId(_: *anyopaque) u64 {
                     return 1;
                 }
@@ -745,10 +753,13 @@ fn consumerTests() type {
                     .resolve_group_routes = State.resolveRoutes,
                 },
             };
-            const unused_catalog: table_catalog.CatalogSource = undefined;
+            const catalog: table_catalog.CatalogSource = .{
+                .ptr = &state,
+                .vtable = &.{ .admin_snapshot = State.unexpectedSnapshot, .free_admin_snapshot = State.freeSnapshot },
+            };
             const routes = (try resolveGroupRoutes(
                 std.testing.allocator,
-                unused_catalog,
+                catalog,
                 router,
                 &.{ 7, 9, 11 },
                 .prefer_leader,
@@ -759,7 +770,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 107), routes[0].remote.node_id);
             try std.testing.expectEqualStrings("http://group-11", routes[2].remote.base_uri);
 
-            var single = (try resolveGroupRoute(std.testing.allocator, unused_catalog, router, 11, .prefer_leader)).?;
+            var single = (try resolveGroupRoute(std.testing.allocator, catalog, router, 11, .prefer_leader)).?;
             defer single.deinit(std.testing.allocator);
             try std.testing.expectEqualStrings("http://group-11", single.remote.base_uri);
             try std.testing.expectEqual(@as(usize, 2), state.batch_calls);
@@ -768,16 +779,16 @@ fn consumerTests() type {
             state.omit_last_route = true;
             try std.testing.expectError(
                 error.InvalidGroupRouteBatch,
-                resolveGroupRoute(std.testing.allocator, unused_catalog, router, 11, .prefer_leader),
+                resolveGroupRoute(std.testing.allocator, catalog, router, 11, .prefer_leader),
             );
             try std.testing.expectError(
                 error.InvalidGroupRouteBatch,
-                resolveGroupRoutes(std.testing.allocator, unused_catalog, router, &.{ 7, 9, 11 }, .prefer_leader),
+                resolveGroupRoutes(std.testing.allocator, catalog, router, &.{ 7, 9, 11 }, .prefer_leader),
             );
             try std.testing.expectEqual(@as(usize, 4), state.batch_calls);
-            try std.testing.expectError(error.Timeout, resolveGroupRoutes(std.testing.allocator, unused_catalog, router.withBudget(.{ .clock = .{ .deadline_ns = 0 } }), &.{7}, .prefer_leader));
+            try std.testing.expectError(error.Timeout, resolveGroupRoutes(std.testing.allocator, catalog, router.withBudget(.{ .clock = .{ .deadline_ns = 0 } }), &.{7}, .prefer_leader));
             var canceled = std.atomic.Value(bool).init(true);
-            try std.testing.expectError(error.Cancelled, resolveGroupRoute(std.testing.allocator, unused_catalog, router.withBudget(.{ .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&canceled) }), 7, .prefer_leader));
+            try std.testing.expectError(error.Cancelled, resolveGroupRoute(std.testing.allocator, catalog, router.withBudget(.{ .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&canceled) }), 7, .prefer_leader));
             try std.testing.expectEqual(@as(usize, 4), state.batch_calls);
         }
 

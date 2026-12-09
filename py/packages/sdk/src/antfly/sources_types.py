@@ -121,9 +121,6 @@ class SearchStream(TypedDict):
     retrieval: NotRequired[RetrievalBindings]
 
 
-TextStream = SearchStream
-
-
 class RetrievalBindings(TypedDict):
     exact: NotRequired[ExactRetrieval]
     full_text: NotRequired[FullTextRetrieval]

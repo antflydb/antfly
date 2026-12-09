@@ -1804,7 +1804,7 @@ fn computedPhysicalScenario(a: std.mem.Allocator) !void {
 }
 test "SQL physical computed outputs and FILTER masks retain native lanes under allocation faults" {
     try computedPhysicalScenario(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, computedPhysicalScenario, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, computedPhysicalScenario, .{});
 }
 
 test "SQL physical computed vectors share parallel scheduling and typed delivery" {

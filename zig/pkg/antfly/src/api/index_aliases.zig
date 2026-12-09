@@ -55,7 +55,7 @@ pub fn executeObserved(server: anytype, a: A, table: []const u8, name: []const u
         const status_bytes = try server.indexAliasTargetResource(scratch, before, request.index, context);
         const status = try std.json.parseFromSliceLeaky(std.json.Value, scratch, status_bytes, .{});
         const aggregate = status.object.get("status") orelse return error.IndexAliasTargetNotReady;
-        readiness = aggregate.object.get("readiness") orelse return error.IndexAliasTargetNotReady;
+        readiness = try aliasReadiness(scratch, aggregate);
         // Runtime status was collected separately; reject if its catalog cut
         // changed instead of attaching a new generation's proof to an old one.
         const after = (try server.loadOwnedTableRecord(scratch, table)) orelse return error.TableGenerationChanged;
@@ -83,6 +83,28 @@ pub fn executeObserved(server: anytype, a: A, table: []const u8, name: []const u
         try server.source.replaceTableDefinition(before, replacement);
     }
     return response;
+}
+
+// Alias receipts retain the observation that admitted the swap, including
+// per-source publication fences. Stored v0.3 receipts use this same shape.
+fn aliasReadiness(a: A, status: std.json.Value) !std.json.Value {
+    if (status != .object) return error.IndexAliasTargetNotReady;
+    const milestones = status.object.get("milestones") orelse return error.IndexAliasTargetNotReady;
+    if (milestones != .object) return error.IndexAliasTargetNotReady;
+    var receipt: std.json.Value = .{ .object = .empty };
+    inline for (.{ "queryable", "complete" }) |field| {
+        const milestone = milestones.object.get(field) orelse return error.IndexAliasTargetNotReady;
+        if (milestone != .object) return error.IndexAliasTargetNotReady;
+        const reached = milestone.object.get("reached") orelse return error.IndexAliasTargetNotReady;
+        if (reached != .bool) return error.IndexAliasTargetNotReady;
+        try receipt.object.put(a, field, reached);
+    }
+    try receipt.object.put(a, "state", status.object.get("readiness_state") orelse return error.IndexAliasTargetNotReady);
+    try receipt.object.put(a, "pending_reasons", status.object.get("pending_reasons") orelse return error.IndexAliasTargetNotReady);
+    inline for (.{ "sources", "incarnation", "published_revision", "target_revision" }) |field| {
+        if (status.object.get(field)) |value| try receipt.object.put(a, field, value);
+    }
+    return receipt;
 }
 
 pub fn remove(server: anytype, a: A, table: []const u8, name: []const u8, if_match: ?[]const u8, context: local.api_operation.RequestContext) ![]u8 {
@@ -124,7 +146,7 @@ test "index alias commits one CAS and reconciles a retry after rollback" {
         }
         pub fn indexAliasTargetResource(self: *Self, a: A, _: metadata.TableRecord, _: []const u8, _: local.api_operation.RequestContext) ![]u8 {
             if (self.race) self.table.description = "changed during readiness collection";
-            return std.json.Stringify.valueAlloc(a, .{ .status = .{ .readiness = .{ .queryable = self.ready, .complete = self.ready } } }, .{});
+            return std.json.Stringify.valueAlloc(a, .{ .status = .{ .readiness_state = if (self.ready) "ready" else @as([]const u8, "pending"), .pending_reasons = @as([]const []const u8, &.{}), .milestones = .{ .queryable = .{ .reached = self.ready }, .complete = .{ .reached = self.ready } } } }, .{});
         }
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

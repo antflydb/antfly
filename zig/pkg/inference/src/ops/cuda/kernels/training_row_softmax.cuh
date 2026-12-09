@@ -89,15 +89,16 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 */
 #pragma once
+#include <cuda_bf16.h>
 
 // Pinned PyTorch 2.9.1 PersistentSoftmax.cuh arithmetic, FP32 rows <= 1024.
 // Forward takes logits. Backward takes an already-rounded dy * probability,
 // matching the separate multiplication preceding the reference backward kernel.
 // One warp/subwarp owns each row; there are no floating point atomics.
-template<unsigned LogWidth, bool Backward, bool Logarithmic = false>
+template<unsigned LogWidth, bool Backward, bool Logarithmic = false, typename Storage = float>
 __device__ __forceinline__ void antfly_training_softmax_warp(
-    float* output, const float* input, const float* probability,
-    unsigned rows, unsigned width
+    Storage* output, const Storage* input, const float* probability,
+    unsigned rows, unsigned width, unsigned valid_columns
 ) {
     constexpr unsigned padded_width = 1u << LogWidth;
     constexpr unsigned lanes = padded_width < 32 ? padded_width : 32;
@@ -113,8 +114,8 @@ __device__ __forceinline__ void antfly_training_softmax_warp(
         #pragma unroll
         for (unsigned i = 0; i < iterations; ++i) {
             const unsigned column = lane + i * lanes;
-            values[b][i] = first + b < rows && column < width ?
-                input[(first + b) * width + column] : (Backward ? 0.0f : __int_as_float(0xff800000));
+            values[b][i] = first + b < rows && column < valid_columns ?
+                static_cast<float>(input[(first + b) * width + column]) : (Backward ? 0.0f : __int_as_float(0xff800000));
             maximum[b] = maximum[b] > values[b][i] ? maximum[b] : values[b][i];
         }
     }
@@ -168,8 +169,8 @@ template<bool Logarithmic> __device__ __forceinline__ void antfly_training_softm
     else {if(width==0 || width>1024)return;}
     const unsigned log_width=width==1?0:32-__clz(width-1);
     #define ANTFLY_TRAINING_SOFTMAX_CASE(n) case n: \
-        if(backward)antfly_training_softmax_warp<n,true,Logarithmic>(output,input,probability,rows,width); \
-        else antfly_training_softmax_warp<n,false,Logarithmic>(output,input,probability,rows,width);break;
+        if(backward)antfly_training_softmax_warp<n,true,Logarithmic>(output,input,probability,rows,width,width); \
+        else antfly_training_softmax_warp<n,false,Logarithmic>(output,input,probability,rows,width,width);break;
     switch(log_width){
         ANTFLY_TRAINING_SOFTMAX_CASE(0)
         ANTFLY_TRAINING_SOFTMAX_CASE(1)
@@ -183,19 +184,34 @@ template<bool Logarithmic> __device__ __forceinline__ void antfly_training_softm
         ANTFLY_TRAINING_SOFTMAX_CASE(9)
         ANTFLY_TRAINING_SOFTMAX_CASE(10)
         case 11:if constexpr(Logarithmic){
-            if(backward)antfly_training_softmax_warp<11,true,true>(output,input,probability,rows,width);
-            else antfly_training_softmax_warp<11,false,true>(output,input,probability,rows,width);
+            if(backward)antfly_training_softmax_warp<11,true,true>(output,input,probability,rows,width,width);
+            else antfly_training_softmax_warp<11,false,true>(output,input,probability,rows,width,width);
         }break;
     }
     #undef ANTFLY_TRAINING_SOFTMAX_CASE
 }
-// Legacy exported names are a stable device ABI, shared by all model consumers.
-extern "C" __global__ void termite_gliner25_softmax_f32(
+// The GLiNER2.5 training-math image is part of training checkpoint identity
+// and keeps its original entry points and kernel set (training_math.zig).
+#ifdef ANTFLY_GLINER25_TRAINING_MATH_IMAGE
+#define ANTFLY_TRAINING_SOFTMAX_EXPORT(name) termite_##name
+#else
+#define ANTFLY_TRAINING_SOFTMAX_EXPORT(name) antfly_##name
+#endif
+extern "C" __global__ void ANTFLY_TRAINING_SOFTMAX_EXPORT(gliner25_softmax_f32)(
     float* output,const float* input,const float* probability,unsigned rows,unsigned width,unsigned backward
 ) { antfly_training_softmax_dispatch<false>(output,input,probability,rows,width,backward); }
-extern "C" __global__ void termite_gliner25_log_softmax_warp_f32(
+extern "C" __global__ void ANTFLY_TRAINING_SOFTMAX_EXPORT(gliner25_log_softmax_warp_f32)(
     float* output,const float* input,const float* probability,unsigned rows,unsigned width,unsigned backward
 ) { antfly_training_softmax_dispatch<true>(output,input,probability,rows,width,backward); }
+
+#ifndef ANTFLY_GLINER25_TRAINING_MATH_IMAGE
+// Four warps per block. Round only the final FP32 quotient to BF16.
+extern "C" __global__ void antfly_prefix_softmax_bf16_warp32(
+    __nv_bfloat16* scores, unsigned rows, unsigned width, unsigned valid_columns
+) {
+    antfly_training_softmax_warp<10, false>(scores, scores, nullptr, rows, width, valid_columns);
+}
+#endif
 
 // FP32 contiguous-row arithmetic from PyTorch 2.9.1 SoftMax.cu and
 // block_reduce.cuh. Shared-memory caching and vector loads can be omitted
@@ -283,7 +299,7 @@ __device__ __forceinline__ float antfly_training_softmax_vector_rows(const float
     }
     return sum;
 }
-extern "C" __global__ void termite_gliner25_log_softmax_block_f32(
+extern "C" __global__ void ANTFLY_TRAINING_SOFTMAX_EXPORT(gliner25_log_softmax_block_f32)(
     float* output, const float* input, const float* log_probability,
     unsigned width, unsigned backward, unsigned warp_reduction
 ) {

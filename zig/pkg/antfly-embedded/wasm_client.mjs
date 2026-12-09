@@ -38,12 +38,51 @@ function coerceTemplateValue(value) {
     return JSON.stringify(value);
 }
 
-function scrubHtml(text) {
-    return String(text)
-        .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
-        .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, "")
-        .replace(/<[^>]+>/g, "")
-        .trim();
+// Extract plain text for embedding templates. The result is text, never browser markup.
+function scrubHtml(value) {
+    const text = String(value);
+    const parts = [];
+    const tag = /<\/?([a-z][a-z0-9:-]*)(?=[\s/>])/iy;
+    let offset = 0;
+    while (offset < text.length) {
+        const start = text.indexOf("<", offset);
+        if (start < 0) {
+            parts.push(text.slice(offset));
+            break;
+        }
+        parts.push(text.slice(offset, start));
+        if (text.startsWith("<!--", start)) {
+            const end = text.indexOf("-->", start + 4);
+            if (end < 0) break;
+            offset = end + 3;
+            continue;
+        }
+        tag.lastIndex = start;
+        const match = tag.exec(text);
+        if (!match) {
+            parts.push("<");
+            offset = start + 1;
+            continue;
+        }
+        let quote = "";
+        offset = tag.lastIndex;
+        while (offset < text.length) {
+            const ch = text[offset++];
+            if (quote) {
+                if (ch === quote) quote = "";
+            } else if (ch === '"' || ch === "'") {
+                quote = ch;
+            } else if (ch === ">") break;
+        }
+        const name = match[1].toLowerCase();
+        if (text[start + 1] !== "/" && (name === "script" || name === "style")) {
+            const close = name === "script" ? /<\/script\s*>/ig : /<\/style\s*>/ig;
+            close.lastIndex = offset;
+            if (!close.exec(text)) break;
+            offset = close.lastIndex;
+        }
+    }
+    return parts.join("").trim();
 }
 
 function parseHelperExpression(expr) {
@@ -586,7 +625,7 @@ export function bindAntflyEmbeddedApi(exports) {
             return JSON.parse(this.listEnrichmentsJson());
         },
 
-        // --- Termite model lifecycle (uses termite's exports directly) ---
+        // --- Antfly Inference model lifecycle (uses the inference exports directly) ---
 
         loadEmbeddingModel(bytes) {
             const ptr = Number(exports.wasm_alloc(bytes.length));

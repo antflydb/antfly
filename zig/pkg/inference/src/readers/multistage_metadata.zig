@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const PublishedArtifacts = @import("../registry/published_artifacts.zig").PublishedArtifacts;
 const c_file = @import("../util/c_file.zig");
 
 const max_metadata_bytes = 256 * 1024;
@@ -61,8 +62,49 @@ pub fn isMultiStageModelDir(allocator: std.mem.Allocator, model_dir: []const u8)
 }
 
 pub fn loadFromDir(allocator: std.mem.Allocator, model_dir: []const u8) !MultiStageMetadata {
-    var artifacts = try @import("../registry/published_artifacts.zig").PublishedArtifacts.init(allocator, std.Options.debug_io, model_dir, null);
+    var artifacts = try PublishedArtifacts.init(allocator, std.Options.debug_io, model_dir, null);
     defer artifacts.deinit();
+    return loadMetadata(allocator, &artifacts);
+}
+
+/// Inventory checks only resolve published members. The loader verifies their
+/// contents and initializes the graphs when a reader is acquired.
+pub fn probeModelDir(allocator: std.mem.Allocator, model_dir: []const u8) !bool {
+    var artifacts = try PublishedArtifacts.init(allocator, std.Options.debug_io, model_dir, null);
+    defer artifacts.deinit();
+    var metadata = loadMetadata(allocator, &artifacts) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return err,
+    };
+    defer metadata.deinit();
+    if (!isMultiStage(&metadata)) return false;
+    const detector = metadata.stages.get("detection") orelse return error.InvalidMetadata;
+    const processor = detector.post_processor orelse return error.InvalidMetadata;
+    if (!std.mem.eql(u8, processor, "db") and !std.mem.eql(u8, processor, "heatmap")) return error.InvalidMetadata;
+    try requireMember(&artifacts, detector.model_file);
+    for ([_][]const u8{ "layout", "order" }) |name| {
+        if (metadata.stages.get(name)) |stage| try requireMember(&artifacts, stage.model_file);
+    }
+    if (metadata.stages.get("recognition")) |rec| {
+        const kind = rec.stage_type orelse return error.InvalidMetadata;
+        if (std.mem.eql(u8, kind, "ctc")) {
+            try requireMember(&artifacts, rec.model_file);
+            try requireMember(&artifacts, rec.char_dict_file);
+        } else if (std.mem.eql(u8, kind, "vision2seq")) {
+            try requireMember(&artifacts, rec.encoder_file);
+            try requireMember(&artifacts, rec.decoder_file);
+            try requireMember(&artifacts, "tokenizer.json");
+        } else return error.InvalidMetadata;
+    }
+    return true;
+}
+
+fn requireMember(artifacts: *const PublishedArtifacts, relative: ?[]const u8) !void {
+    const path = try artifacts.resolve(relative orelse return error.InvalidMetadata) orelse return error.InvalidMetadata;
+    artifacts.allocator.free(path);
+}
+
+fn loadMetadata(allocator: std.mem.Allocator, artifacts: *const PublishedArtifacts) !MultiStageMetadata {
     const bytes = try artifacts.read("antfly_metadata.json", max_metadata_bytes);
     defer allocator.free(bytes);
 

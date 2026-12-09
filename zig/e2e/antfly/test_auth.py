@@ -34,6 +34,7 @@ import requests
 from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
+    E2E_BACKUP_CONNECTION,
     StatefulAntflyServer,
     _read_log_tail,
     _standalone_stateful_command,
@@ -478,6 +479,185 @@ def test_standalone_auth_user_and_api_key_flow(auth_api: AuthApi):
         and permission["type"] == "read"
         for permission in me["permissions"]
     )
+
+
+def test_authenticated_cli_backup_restore(auth_api: AuthApi, tmp_path: Path):
+    auth_api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    token = auth_api.post("/auth/v1/users/admin/api-keys", {"name": "archive"})[
+        "encoded"
+    ]
+    auth_api.create_table(
+        "archive_test",
+        {
+            "num_shards": 1,
+            "schema": {
+                "default_type": "doc",
+                "document_schemas": {
+                    "doc": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {"body": {"type": "text"}},
+                        }
+                    }
+                },
+            },
+        },
+    )
+    auth_api.batch_write(
+        "archive_test",
+        {"inserts": {"a": {"body": "original"}}, "sync_level": "full_index"},
+    )
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    args = [
+        "--tables",
+        "archive_test",
+        "--backup-id",
+        "scheduled",
+        "--connection",
+        E2E_BACKUP_CONNECTION,
+        "--location",
+        archive.as_uri(),
+    ]
+    env = {
+        **os.environ,
+        "ANTFLY_URL": auth_api.url.removesuffix("/db/v1"),
+        "ANTFLY_TOKEN": token,
+    }
+    for name in ("ANTFLY_USERNAME", "ANTFLY_PASSWORD"):
+        env.pop(name, None)
+    rejected = subprocess.run(
+        [binary, "backup", *args],
+        env={**env, "ANTFLY_TOKEN": "invalid"},
+        capture_output=True,
+        timeout=30,
+    )
+    assert rejected.returncode != 0
+    subprocess.run([binary, "backup", *args], env=env, check=True, timeout=90)
+    auth_api.batch_write(
+        "archive_test",
+        {"inserts": {"a": {"body": "changed"}}, "sync_level": "full_index"},
+    )
+    assert auth_api.lookup_key("archive_test", "a")["body"] == "changed"
+    subprocess.run(
+        [binary, "restore", *args, "--mode", "overwrite", "--wait"],
+        env=env,
+        check=True,
+        timeout=90,
+    )
+    assert auth_api.lookup_key("archive_test", "a")["body"] == "original"
+
+
+def test_v04_request_spellings(auth_api: AuthApi):
+    auth_api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    for field, value in (
+        ("ttl_field", "created"),
+        ("ttl_duration_ns", 10),
+        ("ttl_duration", "1d"),
+    ):
+        response = auth_api.s.post(
+            f"{auth_api.url}/tables/ttl_test",
+            json={"schema": {field: value}},
+            timeout=10,
+        )
+        assert response.status_code == 400, response.text
+    auth_api.create_table(
+        "ttl_test", {"num_shards": 1, "schema": {"ttl": {"duration": "1d"}}}
+    )
+    assert auth_api.get("/tables/ttl_test")["schema"]["ttl"]["duration"] == "1d"
+    path = f"{auth_api.url}/tables/ttl_test/indexes"
+    for field in (
+        "query_input_type",
+        "document_input_type",
+        "query_instruction",
+        "input_type",
+    ):
+        response = auth_api.s.post(
+            f"{path}/vectors",
+            json={
+                "type": "embeddings",
+                "dimension": 3,
+                "embedder": {"provider": "cohere", "model": "embed-v4.0", field: "old"},
+            },
+            timeout=10,
+        )
+        assert response.status_code == 400, response.text
+        assert "embedder.retrieval" in response.text, response.text
+    decision = {
+        "version": "v1",
+        "decider": {
+            "decision_method": "embedding_similarity",
+            "embedder": "dense",
+            "embedding_options": {"dimensions": 3},
+        },
+        "embedders": {
+            "dense": {
+                "provider": "cohere",
+                "model": "embed-v4.0",
+                "dimensions": 3,
+                "input_type": "classification",
+            }
+        },
+        "questions": [
+            {
+                "name": "route",
+                "type": "choice",
+                "instructions": "Choose.",
+                "choices": [{"value": "a"}, {"value": "b"}],
+            }
+        ],
+    }
+    endpoint = f"{auth_api.url}/tables/ttl_test/artifacts/route/enrichment"
+    recipe = {
+        "kind": "asset",
+        "field": "body",
+        "content_type": "application/json",
+        "producer": {"type": "decision", "config": decision},
+    }
+    response = auth_api.s.put(endpoint, json=recipe, timeout=10)
+    assert response.status_code == 400, response.text
+    assert "embedder.retrieval" in response.text, response.text
+    dense = decision["embedders"]["dense"]
+    role = dense.pop("input_type")
+    dense["retrieval"] = {"query_input_type": role, "document_input_type": role}
+    response = auth_api.s.put(endpoint, json=recipe, timeout=10)
+    assert response.ok, response.text
+    for field in ("embedding_name", "source_artifact_name"):
+        response = auth_api.s.post(
+            f"{path}/vectors",
+            json={"type": "embeddings", "dimension": 3, field: "old"},
+            timeout=10,
+        )
+        assert response.status_code == 400, response.text
+    response = auth_api.s.post(
+        f"{path}/edges", json={"type": "graph", "ttl_duration": "1d"}, timeout=10
+    )
+    assert response.status_code == 400, response.text
+    auth_api.post(
+        "/tables/ttl_test/indexes/edges", {"type": "graph", "ttl": {"duration": "1d"}}
+    )
+    assert (
+        auth_api.get("/tables/ttl_test/indexes/edges")["config"]["ttl"]["duration"]
+        == "1d"
+    )
+    for step in ("classification", "generation", "followup", "confidence"):
+        response = auth_api.s.post(
+            f"{auth_api.url}/agents/retrieval",
+            json={
+                "query": "find docs",
+                "stream": False,
+                "steps": {step: {"enabled": False}},
+                "queries": [
+                    {
+                        "table": "ttl_test",
+                        "full_text_search": {"match": "docs", "field": "body"},
+                    }
+                ],
+            },
+            timeout=10,
+        )
+        assert response.status_code == 400, (step, response.text)
 
 
 def test_service_credential_query_timing(auth_api: AuthApi):

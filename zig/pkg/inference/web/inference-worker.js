@@ -13,10 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { createWasmAbi } from './runtime/wasm-abi.js';
+import { createWasmAbi, serializeWasmError } from './runtime/wasm-abi.js';
 import { streamRegisterSafetensors } from './runtime/safetensors-stream.js';
 import { streamRegisterGguf } from './runtime/gguf-stream.js';
 import { ExtractionSession } from './runtime/extraction-session.js';
+import { WhisperSession } from './runtime/whisper-session.js';
 
 // Replaced with a content identity when preparing the npm runtime assets.
 const INFERENCE_RUNTIME_ID = '__ANTFLY_RUNTIME_ID__';
@@ -50,6 +51,7 @@ let abi = null;
 let sab = null;   // SharedArrayBuffer
 let ctrl = null;  // Int32Array view of control region (first 16 ints)
 let extraction = null;
+let whisper = null;
 
 const DATA_OFFSET = 64;
 const TEXT_ENCODER = new TextEncoder();
@@ -60,8 +62,18 @@ const TEXT_DECODER = new TextDecoder();
 function gpuSync(msg) {
   Atomics.store(ctrl, 0, 0);   // response not ready
   self.postMessage({ type: 'gpu-sync', ...msg });
-  if (Atomics.wait(ctrl, 0, 0, 30000) === 'timed-out') throw new Error('WebGPU bridge timed out');
-  return ctrl[1];               // result value
+  const deadline = performance.now() + 30000;
+  let remaining = 30000;
+  for (;;) {
+    const wake = Atomics.wait(ctrl, 0, 0, remaining);
+    // A previous reply can notify after we reset the flag for this request.
+    // Only a published ready flag makes the result (and any payload) ours.
+    if (Atomics.load(ctrl, 0) !== 0) return Atomics.load(ctrl, 1);
+    remaining = deadline - performance.now();
+    if (wake === 'timed-out' || remaining <= 0) {
+      throw Object.assign(new Error('WebGPU bridge timed out'), { fatal: true });
+    }
+  }
 }
 
 function gpuAsync(msg, transfer) {
@@ -90,7 +102,8 @@ function gpuWriteBufferAtOffsetSync(id, offsetBytes, srcBytes) {
     const take = Math.min(maxChunk, srcBytes.length - offset);
     const dst = new Uint8Array(sab, DATA_OFFSET, take);
     dst.set(srcBytes.subarray(offset, offset + take));
-    gpuSync({ cmd: 'write_buffer_at_offset', id, offsetBytes: offsetBytes + offset, sizeBytes: take });
+    const result = gpuSync({ cmd: 'write_buffer_at_offset', id, offsetBytes: offsetBytes + offset, sizeBytes: take });
+    if (result !== 0) throw Object.assign(new Error(`GPU upload failed at byte offset ${offsetBytes + offset}`), { fatal: true });
     offset += take;
   }
 }
@@ -101,7 +114,7 @@ function gpuReadBufferSync(id, dstBytes) {
   while (offset < dstBytes.length) {
     const take = Math.min(maxChunk, dstBytes.length - offset);
     const result = gpuSync({ cmd: 'download', id, offsetBytes: offset, size: take });
-    if (result !== 0) throw new Error(`GPU download failed at byte offset ${offset}`);
+    if (result !== 0) throw Object.assign(new Error(`GPU download failed at byte offset ${offset}`), { fatal: true });
     dstBytes.set(new Uint8Array(sab, DATA_OFFSET, take), offset);
     offset += take;
   }
@@ -114,7 +127,8 @@ function toJsIndex(value, label) {
     }
     return Number(value);
   }
-  return value;
+  // wasm32 pointers and unsigned sizes cross the JS boundary as signed i32.
+  return value >>> 0;
 }
 
 function readU32Params(memoryFn, ptr) {
@@ -151,13 +165,10 @@ function getGpuImports(memoryFn) {
     },
 
     gpu_upload: (id, ptr, size) => {
-      // Copy WASM memory to SAB data region, then signal main thread
       const ptrIndex = toJsIndex(ptr, 'WASM pointer');
       const byteSize = toJsIndex(size, 'GPU upload size');
       const src = new Uint8Array(memoryFn().buffer, ptrIndex, byteSize);
-      const dst = new Uint8Array(sab, DATA_OFFSET, byteSize);
-      dst.set(src);
-      gpuSync({ cmd: 'upload', id, size });
+      gpuWriteBufferAtOffsetSync(id, 0, src);
     },
 
     gpu_download: (id, ptr, size) => {
@@ -181,6 +192,7 @@ function getGpuImports(memoryFn) {
     },
     gpu_matmul_transb_f16: (a, b, out, m, n, k) => gpuAsync({ cmd: 'matmul_transb_f16', a, b, out, m, n, k }),
     gpu_modern_op: (input, indices, out, len, mode, dim, stride, offset, seq, theta) => gpuAsync({ cmd: 'modern_op', input, indices, out, len, mode, dim, stride, offset, seq, theta }),
+    gpu_conv1d_im2col: (input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor) => gpuAsync({ cmd: 'conv1d_im2col', input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor }),
     gpu_attention_local: (q, k, v, mask, out, batch, seqLen, numHeads, headDim, window) => gpuAsync({ cmd: 'attention_local', q, k, v, mask, out, batch, seqLen, numHeads, headDim, window }),
 
     gpu_add: (a, b, out, len) => {
@@ -513,6 +525,7 @@ self.onmessage = async (e) => {
   const { type, id } = e.data;
 
   try {
+    if (type !== 'init') abi?.assertValid();
     switch (type) {
       case 'init': {
         if (e.data.expectedRuntimeId && e.data.expectedRuntimeId !== INFERENCE_RUNTIME_ID) {
@@ -628,6 +641,7 @@ self.onmessage = async (e) => {
             gpu_attention_local: () => {},
             gpu_matmul_transb_f16: () => {},
             gpu_modern_op: () => {},
+            gpu_conv1d_im2col: () => {},
             gpu_deberta_disentangled_attention: () => {},
             gpu_causal_attention: () => {},
             gpu_gqa_causal_attention: () => {},
@@ -643,9 +657,11 @@ self.onmessage = async (e) => {
         const source = await instantiateFromWasmUrls(wasmUrls, importObject);
         wasm = source.instance.exports;
         abi = createWasmAbi(wasm);
+        wasm = abi.exports;
         wasmMemory = wasm.memory;
         wasm.init();
         extraction = new ExtractionSession(wasm, abi);
+        whisper = new WhisperSession(abi);
 
         self.postMessage({ type: 'init-done', id, runtimeId: INFERENCE_RUNTIME_ID });
         break;
@@ -670,14 +686,14 @@ self.onmessage = async (e) => {
         const { modelBytes, configJson, format } = e.data;
 
         const modelPtr = abi.alloc(modelBytes.length);
-        if (!modelPtr) throw new Error('WASM alloc failed for model');
+        if (!modelPtr) throw abi.error('WASM alloc failed for model');
         abi.copyBytesIn(modelPtr, modelBytes);
 
         const configBytes = new TextEncoder().encode(configJson);
         const configPtr = abi.alloc(configBytes.length);
         if (!configPtr) {
           abi.free(modelPtr, modelBytes.length);
-          throw new Error('WASM alloc failed for config');
+          throw abi.error('WASM alloc failed for config');
         }
         abi.copyBytesIn(configPtr, configBytes);
 
@@ -692,13 +708,14 @@ self.onmessage = async (e) => {
         abi.free(modelPtr, modelBytes.length);
         abi.free(configPtr, configBytes.length);
 
-        if (handle === 0) throw new Error('Failed to load model');
+        if (handle === 0) throw abi.error('Failed to load model');
         self.postMessage({ type: 'load-model-done', id, handle });
         break;
       }
 
       case 'unload-model': {
-        wasm.unload_model(e.data.handle);
+        if (whisper.configs.has(e.data.handle)) whisper.unloadModel(e.data.handle);
+        else wasm.unload_model(e.data.handle);
         self.postMessage({ type: 'unload-model-done', id });
         break;
       }
@@ -706,13 +723,13 @@ self.onmessage = async (e) => {
       case 'load-projector': {
         const { projectorBytes } = e.data;
         const ptr = abi.alloc(projectorBytes.length);
-        if (!ptr) throw new Error('WASM alloc failed for projector');
+        if (!ptr) throw abi.error('WASM alloc failed for projector');
         abi.copyBytesIn(ptr, projectorBytes);
 
         const handle = wasm.load_projector_gguf(ptr, abi.size(projectorBytes.length));
         abi.free(ptr, projectorBytes.length);
 
-        if (handle === 0) throw new Error('Failed to load projector GGUF');
+        if (handle === 0) throw abi.error('Failed to load projector GGUF');
         const rawKind = wasm.projector_kind(handle);
         self.postMessage({
           type: 'load-projector-done',
@@ -736,7 +753,7 @@ self.onmessage = async (e) => {
       case 'load-tokenizer': {
         const { tokenizerBytes, format = 'json' } = e.data;
         const ptr = abi.alloc(tokenizerBytes.length);
-        if (!ptr) throw new Error('WASM alloc failed for tokenizer');
+        if (!ptr) throw abi.error('WASM alloc failed for tokenizer');
         abi.copyBytesIn(ptr, tokenizerBytes);
 
         const handle = format === 'gguf'
@@ -744,7 +761,7 @@ self.onmessage = async (e) => {
           : wasm.load_tokenizer(ptr, abi.size(tokenizerBytes.length));
         abi.free(ptr, tokenizerBytes.length);
 
-        if (handle === 0) throw new Error('Failed to load tokenizer');
+        if (handle === 0) throw abi.error('Failed to load tokenizer');
         self.postMessage({ type: 'load-tokenizer-done', id, handle });
         break;
       }
@@ -760,13 +777,13 @@ self.onmessage = async (e) => {
         const ids = Int32Array.from(tokenIds);
         const idsByteLen = ids.length * 4;
         const idsPtr = abi.alloc(idsByteLen);
-        if (!idsPtr) throw new Error('WASM alloc failed for decode token IDs');
+        if (!idsPtr) throw abi.error('WASM alloc failed for decode token IDs');
         abi.writeArray(Int32Array, idsPtr, ids);
 
         const outLenPtr = abi.alloc(4);
         if (!outLenPtr) {
           abi.free(idsPtr, idsByteLen);
-          throw new Error('WASM alloc failed for decode metadata');
+          throw abi.error('WASM alloc failed for decode metadata');
         }
 
         const textPtr = wasm.decode_tokens(
@@ -779,7 +796,7 @@ self.onmessage = async (e) => {
         abi.free(outLenPtr, 4);
         abi.free(idsPtr, idsByteLen);
 
-        if (!textPtr) throw new Error('Token decode failed');
+        if (!textPtr) throw abi.error('Token decode failed');
         const textBytes = abi.readCopy(Uint8Array, textPtr, textLen);
         abi.free(textPtr, textLen);
 
@@ -805,7 +822,7 @@ self.onmessage = async (e) => {
         const userPtr = abi.alloc(userAllocLen);
         const systemPtr = abi.alloc(systemAllocLen);
         if (!templatePtr || !userPtr || !systemPtr) {
-          throw new Error('WASM alloc failed for chat template render input');
+          throw abi.error('WASM alloc failed for chat template render input');
         }
         if (templateBytes.length > 0) abi.copyBytesIn(templatePtr, templateBytes);
         if (userBytes.length > 0) abi.copyBytesIn(userPtr, userBytes);
@@ -816,7 +833,7 @@ self.onmessage = async (e) => {
           abi.free(templatePtr, templateAllocLen);
           abi.free(userPtr, userAllocLen);
           abi.free(systemPtr, systemAllocLen);
-          throw new Error('WASM alloc failed for chat template render metadata');
+          throw abi.error('WASM alloc failed for chat template render metadata');
         }
 
         const textPtr = wasm.render_chat_prompt(
@@ -837,7 +854,7 @@ self.onmessage = async (e) => {
         abi.free(userPtr, userAllocLen);
         abi.free(systemPtr, systemAllocLen);
 
-        if (!textPtr || textLen === 0) throw new Error('Chat prompt render failed');
+        if (!textPtr) throw abi.error('Chat prompt render failed');
         const textBytes = abi.readCopy(Uint8Array, textPtr, textLen);
         abi.free(textPtr, textLen);
 
@@ -859,7 +876,7 @@ self.onmessage = async (e) => {
         const maskByteLen = mask.length * 8;
         const idsPtr = abi.alloc(idsByteLen);
         const maskPtr = abi.alloc(maskByteLen);
-        if (!idsPtr || !maskPtr) throw new Error('WASM alloc failed for embed inputs');
+        if (!idsPtr || !maskPtr) throw abi.error('WASM alloc failed for embed inputs');
 
         abi.writeArray(BigInt64Array, idsPtr, ids);
         abi.writeArray(BigInt64Array, maskPtr, mask);
@@ -867,7 +884,7 @@ self.onmessage = async (e) => {
         const maxOutputFloats = batchSize * 4096;
         const outByteLen = maxOutputFloats * 4;
         const outPtr = abi.alloc(outByteLen);
-        if (!outPtr) throw new Error('WASM alloc failed for embed output');
+        if (!outPtr) throw abi.error('WASM alloc failed for embed output');
 
         const resultLen = wasm.embed(
           modelHandle, idsPtr, abi.size(ids.length), maskPtr, abi.size(mask.length),
@@ -883,7 +900,7 @@ self.onmessage = async (e) => {
         abi.free(maskPtr, maskByteLen);
         abi.free(outPtr, outByteLen);
 
-        if (!output) throw new Error('Embedding inference failed');
+        if (!output) throw abi.error('Embedding inference failed');
         self.postMessage({ type: 'embed-done', id, output }, [output.buffer]);
         break;
       }
@@ -895,14 +912,14 @@ self.onmessage = async (e) => {
 
         const pcmByteLen = pcm.length * 4;
         const pcmPtr = abi.alloc(pcmByteLen);
-        if (!pcmPtr) throw new Error('WASM alloc failed for audio PCM');
+        if (!pcmPtr) throw abi.error('WASM alloc failed for audio PCM');
         abi.writeArray(Float32Array, pcmPtr, pcm);
 
         const outLen = wasm.audio_whisper_mel_size();
         const outByteLen = outLen * 4;
         const outPtr = abi.alloc(outByteLen);
         const metaPtr = abi.alloc(8);
-        if (!outPtr || !metaPtr) throw new Error('WASM alloc failed for Whisper audio output');
+        if (!outPtr || !metaPtr) throw abi.error('WASM alloc failed for Whisper audio output');
 
         const written = wasm.audio_whisper_mel_interleaved(
           pcmPtr,
@@ -927,7 +944,7 @@ self.onmessage = async (e) => {
         abi.free(outPtr, outByteLen);
         abi.free(metaPtr, 8);
 
-        if (!data) throw new Error('Whisper audio preprocessing failed');
+        if (!data) throw abi.error('Whisper audio preprocessing failed');
         self.postMessage({ type: 'audio-whisper-mel-done', id, data, nMels, nFrames }, [data.buffer]);
         break;
       }
@@ -940,14 +957,14 @@ self.onmessage = async (e) => {
 
         const pcmByteLen = pcm.length * 4;
         const pcmPtr = abi.alloc(pcmByteLen);
-        if (!pcmPtr) throw new Error('WASM alloc failed for audio PCM');
+        if (!pcmPtr) throw abi.error('WASM alloc failed for audio PCM');
         abi.writeArray(Float32Array, pcmPtr, pcm);
 
         const outLen = wasm.audio_clap_feature_size(outputChannels);
         const outByteLen = outLen * 4;
         const outPtr = abi.alloc(outByteLen);
         const metaPtr = abi.alloc(16);
-        if (!outPtr || !metaPtr) throw new Error('WASM alloc failed for CLAP audio output');
+        if (!outPtr || !metaPtr) throw abi.error('WASM alloc failed for CLAP audio output');
 
         const written = wasm.audio_clap_features_interleaved(
           pcmPtr,
@@ -977,7 +994,7 @@ self.onmessage = async (e) => {
         abi.free(outPtr, outByteLen);
         abi.free(metaPtr, 16);
 
-        if (!data) throw new Error('CLAP audio preprocessing failed');
+        if (!data) throw abi.error('CLAP audio preprocessing failed');
         self.postMessage({
           type: 'audio-clap-features-done',
           id,
@@ -994,13 +1011,13 @@ self.onmessage = async (e) => {
         const { tokenizerHandle, text, maxLen } = e.data;
         const textBytes = new TextEncoder().encode(text);
         const textPtr = abi.alloc(textBytes.length);
-        if (!textPtr) throw new Error('WASM alloc failed for text');
+        if (!textPtr) throw abi.error('WASM alloc failed for text');
         abi.copyBytesIn(textPtr, textBytes);
 
         const idsByteLen = maxLen * 4;
         const idsPtr = abi.alloc(idsByteLen);
         const maskPtr = abi.alloc(idsByteLen);
-        if (!idsPtr || !maskPtr) throw new Error('WASM alloc failed for tokenize output');
+        if (!idsPtr || !maskPtr) throw abi.error('WASM alloc failed for tokenize output');
 
         const result = wasm.tokenize(
           tokenizerHandle,
@@ -1021,7 +1038,7 @@ self.onmessage = async (e) => {
         abi.free(idsPtr, idsByteLen);
         abi.free(maskPtr, idsByteLen);
 
-        if (!ids) throw new Error('Tokenization failed');
+        if (!ids) throw abi.error('Tokenization failed');
         self.postMessage({ type: 'tokenize-done', id, ids, mask }, [ids.buffer, mask.buffer]);
         break;
       }
@@ -1033,14 +1050,14 @@ self.onmessage = async (e) => {
 
         const aPtr = abi.alloc(aBytes.length);
         const bPtr = abi.alloc(bBytes.length);
-        if (!aPtr || !bPtr) throw new Error('WASM alloc failed for text');
+        if (!aPtr || !bPtr) throw abi.error('WASM alloc failed for text');
         abi.copyBytesIn(aPtr, aBytes);
         abi.copyBytesIn(bPtr, bBytes);
 
         const idsByteLen = maxLen * 4;
         const idsPtr = abi.alloc(idsByteLen);
         const maskPtr = abi.alloc(idsByteLen);
-        if (!idsPtr || !maskPtr) throw new Error('WASM alloc failed for tokenize output');
+        if (!idsPtr || !maskPtr) throw abi.error('WASM alloc failed for tokenize output');
 
         const result = wasm.tokenize_pair(
           tokenizerHandle, aPtr, abi.size(aBytes.length), bPtr, abi.size(bBytes.length),
@@ -1058,7 +1075,7 @@ self.onmessage = async (e) => {
         abi.free(idsPtr, idsByteLen);
         abi.free(maskPtr, idsByteLen);
 
-        if (!ids) throw new Error('Pair tokenization failed');
+        if (!ids) throw abi.error('Pair tokenization failed');
         self.postMessage({ type: 'tokenize-pair-done', id, ids, mask }, [ids.buffer, mask.buffer]);
         break;
       }
@@ -1067,14 +1084,14 @@ self.onmessage = async (e) => {
         const { modelBytes, configJson } = e.data;
 
         const modelPtr = abi.alloc(modelBytes.length);
-        if (!modelPtr) throw new Error('WASM alloc failed for model');
+        if (!modelPtr) throw abi.error('WASM alloc failed for model');
         abi.copyBytesIn(modelPtr, modelBytes);
 
         const configBytes = new TextEncoder().encode(configJson);
         const configPtr = abi.alloc(configBytes.length);
         if (!configPtr) {
           abi.free(modelPtr, modelBytes.length);
-          throw new Error('WASM alloc failed for config');
+          throw abi.error('WASM alloc failed for config');
         }
         abi.copyBytesIn(configPtr, configBytes);
 
@@ -1088,7 +1105,7 @@ self.onmessage = async (e) => {
         abi.free(modelPtr, modelBytes.length);
         abi.free(configPtr, configBytes.length);
 
-        if (handle === 0) throw new Error('Failed to load GLiNER model');
+        if (handle === 0) throw abi.error('Failed to load GLiNER model');
         self.postMessage({ type: 'load-model-gliner-done', id, handle });
         break;
       }
@@ -1097,12 +1114,12 @@ self.onmessage = async (e) => {
         const { tokenizerHandle, text, maxIds } = e.data;
         const textBytes = TEXT_ENCODER.encode(text);
         const textPtr = abi.alloc(textBytes.length);
-        if (!textPtr) throw new Error('WASM alloc failed for text');
+        if (!textPtr) throw abi.error('WASM alloc failed for text');
         abi.copyBytesIn(textPtr, textBytes);
 
         const outByteLen = maxIds * 4;
         const outPtr = abi.alloc(outByteLen);
-        if (!outPtr) throw new Error('WASM alloc failed for output');
+        if (!outPtr) throw abi.error('WASM alloc failed for output');
 
         const numIds = wasm.tokenize_raw(
           tokenizerHandle,
@@ -1112,15 +1129,12 @@ self.onmessage = async (e) => {
           maxIds,
         );
 
-        let ids;
-        if (numIds > 0) {
-          ids = abi.readCopy(Int32Array, outPtr, numIds);
-        }
+        const ids = abi.readCopy(Int32Array, outPtr, numIds);
 
         abi.free(textPtr, textBytes.length);
         abi.free(outPtr, outByteLen);
 
-        if (!ids) throw new Error('Raw tokenization failed');
+        abi.check();
         self.postMessage({ type: 'tokenize-raw-done', id, ids }, [ids.buffer]);
         break;
       }
@@ -1142,7 +1156,7 @@ self.onmessage = async (e) => {
         const maskPtr = abi.alloc(maskByteLen);
         const wmaskPtr = abi.alloc(wmaskByteLen);
         const spanPtr = abi.alloc(spanByteLen);
-        if (!idsPtr || !maskPtr || !wmaskPtr || !spanPtr) throw new Error('WASM alloc failed');
+        if (!idsPtr || !maskPtr || !wmaskPtr || !spanPtr) throw abi.error('WASM alloc failed');
 
         abi.writeArray(BigInt64Array, idsPtr, idsI64);
         abi.writeArray(BigInt64Array, maskPtr, maskI64);
@@ -1155,7 +1169,7 @@ self.onmessage = async (e) => {
         const logitsPtr = abi.alloc(logitsByteLen);
         const metaByteLen = 3 * 4;
         const metaPtr = abi.alloc(metaByteLen);
-        if (!logitsPtr || !metaPtr) throw new Error('WASM alloc failed for output');
+        if (!logitsPtr || !metaPtr) throw abi.error('WASM alloc failed for output');
 
         const numLogits = wasm.gliner(
           modelHandle,
@@ -1181,7 +1195,7 @@ self.onmessage = async (e) => {
         abi.free(logitsPtr, logitsByteLen);
         abi.free(metaPtr, metaByteLen);
 
-        if (!logits) throw new Error('GLiNER inference failed');
+        if (!logits) throw abi.error('GLiNER inference failed');
         self.postMessage({ type: 'gliner-done', id, logits, meta }, [logits.buffer, meta.buffer]);
         break;
       }
@@ -1190,14 +1204,14 @@ self.onmessage = async (e) => {
         const { modelBytes, configJson } = e.data;
 
         const modelPtr = abi.alloc(modelBytes.length);
-        if (!modelPtr) throw new Error('WASM alloc failed for model');
+        if (!modelPtr) throw abi.error('WASM alloc failed for model');
         abi.copyBytesIn(modelPtr, modelBytes);
 
         const configBytes = new TextEncoder().encode(configJson);
         const configPtr = abi.alloc(configBytes.length);
         if (!configPtr) {
           abi.free(modelPtr, modelBytes.length);
-          throw new Error('WASM alloc failed for config');
+          throw abi.error('WASM alloc failed for config');
         }
         abi.copyBytesIn(configPtr, configBytes);
 
@@ -1211,7 +1225,7 @@ self.onmessage = async (e) => {
         abi.free(modelPtr, modelBytes.length);
         abi.free(configPtr, configBytes.length);
 
-        if (handle === 0) throw new Error('Failed to load CLIP model');
+        if (handle === 0) throw abi.error('Failed to load CLIP model');
         self.postMessage({ type: 'load-model-clip-done', id, handle });
         break;
       }
@@ -1222,13 +1236,13 @@ self.onmessage = async (e) => {
         const ids = new BigInt64Array(tokenIds.map(BigInt));
         const idsByteLen = ids.length * 8;
         const idsPtr = abi.alloc(idsByteLen);
-        if (!idsPtr) throw new Error('WASM alloc failed for token IDs');
+        if (!idsPtr) throw abi.error('WASM alloc failed for token IDs');
         abi.writeArray(BigInt64Array, idsPtr, ids);
 
         const maxOutputFloats = batchSize * 2048;
         const outByteLen = maxOutputFloats * 4;
         const outPtr = abi.alloc(outByteLen);
-        if (!outPtr) throw new Error('WASM alloc failed for output');
+        if (!outPtr) throw abi.error('WASM alloc failed for output');
 
         const resultLen = wasm.clip_embed_text(
           modelHandle, idsPtr, abi.size(ids.length), batchSize, seqLen, outPtr,
@@ -1242,7 +1256,7 @@ self.onmessage = async (e) => {
         abi.free(idsPtr, idsByteLen);
         abi.free(outPtr, outByteLen);
 
-        if (!output) throw new Error('CLIP text embedding failed');
+        if (!output) throw abi.error('CLIP text embedding failed');
         self.postMessage({ type: 'clip-embed-text-done', id, output }, [output.buffer]);
         break;
       }
@@ -1252,13 +1266,13 @@ self.onmessage = async (e) => {
 
         const pixelByteLen = pixelValues.length * 4;
         const pixelPtr = abi.alloc(pixelByteLen);
-        if (!pixelPtr) throw new Error('WASM alloc failed for pixel data');
+        if (!pixelPtr) throw abi.error('WASM alloc failed for pixel data');
         abi.writeArray(Float32Array, pixelPtr, pixelValues);
 
         const maxOutputFloats = batchSize * 2048;
         const outByteLen = maxOutputFloats * 4;
         const outPtr = abi.alloc(outByteLen);
-        if (!outPtr) throw new Error('WASM alloc failed for output');
+        if (!outPtr) throw abi.error('WASM alloc failed for output');
 
         const resultLen = wasm.clip_embed_image(
           modelHandle, pixelPtr, abi.size(pixelValues.length), batchSize, outPtr,
@@ -1272,7 +1286,7 @@ self.onmessage = async (e) => {
         abi.free(pixelPtr, pixelByteLen);
         abi.free(outPtr, outByteLen);
 
-        if (!output) throw new Error('CLIP image embedding failed');
+        if (!output) throw abi.error('CLIP image embedding failed');
         self.postMessage({ type: 'clip-embed-image-done', id, output }, [output.buffer]);
         break;
       }
@@ -1281,21 +1295,21 @@ self.onmessage = async (e) => {
         const { rgbaData, width, height, targetSize, mean, std } = e.data;
 
         const rgbaPtr = abi.alloc(rgbaData.length);
-        if (!rgbaPtr) throw new Error('WASM alloc failed for image data');
+        if (!rgbaPtr) throw abi.error('WASM alloc failed for image data');
         abi.copyBytesIn(rgbaPtr, rgbaData);
 
         const meanArr = new Float32Array(mean);
         const stdArr = new Float32Array(std);
         const meanPtr = abi.alloc(12);
         const stdPtr = abi.alloc(12);
-        if (!meanPtr || !stdPtr) throw new Error('WASM alloc failed for normalization params');
+        if (!meanPtr || !stdPtr) throw abi.error('WASM alloc failed for normalization params');
         abi.writeArray(Float32Array, meanPtr, meanArr);
         abi.writeArray(Float32Array, stdPtr, stdArr);
 
         const outLen = 3 * targetSize * targetSize;
         const outByteLen = outLen * 4;
         const outPtr = abi.alloc(outByteLen);
-        if (!outPtr) throw new Error('WASM alloc failed for output');
+        if (!outPtr) throw abi.error('WASM alloc failed for output');
 
         const resultLen = wasm.preprocess_image(
           rgbaPtr, abi.size(rgbaData.length), width, height, targetSize,
@@ -1312,70 +1326,42 @@ self.onmessage = async (e) => {
         abi.free(stdPtr, 12);
         abi.free(outPtr, outByteLen);
 
-        if (!output) throw new Error('Image preprocessing failed');
+        if (!output) throw abi.error('Image preprocessing failed');
         self.postMessage({ type: 'preprocess-image-done', id, output }, [output.buffer]);
         break;
       }
 
       // --- Whisper worker handlers ---
 
+      case 'whisper-load': {
+        const model = await whisper.load(e.data.files, e.data.precision, progress => self.postMessage({ type: 'progress', id, ...progress }));
+        self.postMessage({ type: 'whisper-load-done', id, model });
+        break;
+      }
+      case 'whisper-run': {
+        const result = whisper.transcribe(e.data.pcm, e.data.max_tokens);
+        self.postMessage({ type: 'whisper-run-done', id, result });
+        break;
+      }
+      case 'whisper-unload': {
+        whisper.unload();
+        self.postMessage({ type: 'whisper-unload-done', id });
+        break;
+      }
       case 'load-model-whisper': {
-        const { modelBytes, configJson } = e.data;
-        const configBytes = new TextEncoder().encode(configJson);
-        const modelPtr = abi.alloc(modelBytes.length);
-        abi.copyBytesIn(modelPtr, modelBytes);
-        const configPtr = abi.alloc(configBytes.length);
-        abi.copyBytesIn(configPtr, configBytes);
-        const handle = wasm.load_model_whisper(modelPtr, abi.size(modelBytes.length), configPtr, abi.size(configBytes.length));
-        abi.free(modelPtr, modelBytes.length);
-        abi.free(configPtr, configBytes.length);
-        if (handle === 0) throw new Error('Failed to load Whisper model');
+        const handle = await whisper.loadModel(e.data.modelBytes, e.data.config);
         self.postMessage({ type: 'load-model-whisper-done', id, handle });
         break;
       }
-
       case 'whisper-encode': {
         const { modelHandle, melFeatures, batchSize, timeSteps } = e.data;
-        const melByteLen = melFeatures.length * 4;
-        const melPtr = abi.alloc(melByteLen);
-        abi.writeArray(Float32Array, melPtr, melFeatures);
-        const maxOut = batchSize * 1500 * 1024;
-        const outByteLen = maxOut * 4;
-        const outPtr = abi.alloc(outByteLen);
-        const resultLen = wasm.whisper_encode(modelHandle, melPtr, abi.size(melFeatures.length), batchSize, timeSteps, outPtr);
-        let output;
-        if (resultLen > 0) { output = abi.readCopy(Float32Array, outPtr, resultLen); }
-        abi.free(melPtr, melByteLen);
-        abi.free(outPtr, outByteLen);
-        if (!output) throw new Error('Whisper encode failed');
+        const output = whisper.encode(modelHandle, melFeatures, batchSize, timeSteps);
         self.postMessage({ type: 'whisper-encode-done', id, output }, [output.buffer]);
         break;
       }
-
       case 'whisper-decode': {
         const { modelHandle, decoderIds, encoderHidden, encoderMask, batchSize, decSeq, encSeq } = e.data;
-        const ids = new BigInt64Array(decoderIds.map(BigInt));
-        const mask = new BigInt64Array(encoderMask.map(BigInt));
-        const idsByteLen = ids.length * 8;
-        const idsPtr = abi.alloc(idsByteLen);
-        abi.writeArray(BigInt64Array, idsPtr, ids);
-        const encByteLen = encoderHidden.length * 4;
-        const encPtr = abi.alloc(encByteLen);
-        abi.writeArray(Float32Array, encPtr, encoderHidden);
-        const maskByteLen = mask.length * 8;
-        const maskPtr = abi.alloc(maskByteLen);
-        abi.writeArray(BigInt64Array, maskPtr, mask);
-        const maxOut = batchSize * 52000;
-        const outByteLen = maxOut * 4;
-        const outPtr = abi.alloc(outByteLen);
-        const resultLen = wasm.whisper_decode(modelHandle, idsPtr, abi.size(ids.length), encPtr, abi.size(encoderHidden.length), maskPtr, abi.size(mask.length), batchSize, decSeq, encSeq, outPtr);
-        let output;
-        if (resultLen > 0) { output = abi.readCopy(Float32Array, outPtr, resultLen); }
-        abi.free(idsPtr, idsByteLen);
-        abi.free(encPtr, encByteLen);
-        abi.free(maskPtr, maskByteLen);
-        abi.free(outPtr, outByteLen);
-        if (!output) throw new Error('Whisper decode failed');
+        const output = whisper.decode(modelHandle, decoderIds, encoderHidden, encoderMask, batchSize, decSeq, encSeq);
         self.postMessage({ type: 'whisper-decode-done', id, output }, [output.buffer]);
         break;
       }
@@ -1392,7 +1378,7 @@ self.onmessage = async (e) => {
         const handle = wasm.load_model_clap(modelPtr, abi.size(modelBytes.length), configPtr, abi.size(configBytes.length));
         abi.free(modelPtr, modelBytes.length);
         abi.free(configPtr, configBytes.length);
-        if (handle === 0) throw new Error('Failed to load CLAP model');
+        if (handle === 0) throw abi.error('Failed to load CLAP model');
         self.postMessage({ type: 'load-model-clap-done', id, handle });
         break;
       }
@@ -1416,7 +1402,7 @@ self.onmessage = async (e) => {
         abi.free(idsPtr, idsByteLen);
         abi.free(maskPtr, maskByteLen);
         abi.free(outPtr, outByteLen);
-        if (!output) throw new Error('CLAP text embedding failed');
+        if (!output) throw abi.error('CLAP text embedding failed');
         self.postMessage({ type: 'clap-embed-text-done', id, output }, [output.buffer]);
         break;
       }
@@ -1437,7 +1423,7 @@ self.onmessage = async (e) => {
         abi.free(featPtr, featByteLen);
         abi.free(longerPtr, isLonger.length);
         abi.free(outPtr, outByteLen);
-        if (!output) throw new Error('CLAP audio embedding failed');
+        if (!output) throw abi.error('CLAP audio embedding failed');
         self.postMessage({ type: 'clap-embed-audio-done', id, output }, [output.buffer]);
         break;
       }
@@ -1454,7 +1440,7 @@ self.onmessage = async (e) => {
         const handle = wasm.load_model_florence(modelPtr, abi.size(modelBytes.length), configPtr, abi.size(configBytes.length));
         abi.free(modelPtr, modelBytes.length);
         abi.free(configPtr, configBytes.length);
-        if (handle === 0) throw new Error('Failed to load Florence model');
+        if (handle === 0) throw abi.error('Failed to load Florence model');
         self.postMessage({ type: 'load-model-florence-done', id, handle });
         break;
       }
@@ -1482,7 +1468,7 @@ self.onmessage = async (e) => {
         abi.free(idsPtr, idsByteLen);
         abi.free(outPtr, outByteLen);
         abi.free(encSeqPtr, 4);
-        if (!hidden) throw new Error('Florence encode failed');
+        if (!hidden) throw abi.error('Florence encode failed');
         self.postMessage({ type: 'florence-encode-done', id, hidden, encSeq }, [hidden.buffer]);
         break;
       }
@@ -1503,7 +1489,7 @@ self.onmessage = async (e) => {
         }
         abi.free(idsPtr, idsByteLen);
         abi.free(outPtr, outByteLen);
-        if (!output) throw new Error('Florence text encode failed');
+        if (!output) throw abi.error('Florence text encode failed');
         self.postMessage({ type: 'florence-encode-text-done', id, output }, [output.buffer]);
         break;
       }
@@ -1531,7 +1517,7 @@ self.onmessage = async (e) => {
         abi.free(encPtr, encByteLen);
         abi.free(maskPtr, maskByteLen);
         abi.free(outPtr, outByteLen);
-        if (!output) throw new Error('Florence decode failed');
+        if (!output) throw abi.error('Florence decode failed');
         self.postMessage({ type: 'florence-decode-done', id, output }, [output.buffer]);
         break;
       }
@@ -1603,7 +1589,7 @@ self.onmessage = async (e) => {
         abi.free(maskPtr, maskByteLen);
         abi.free(outPtr, outByteLen);
 
-        if (!scores) throw new Error('Reranking failed');
+        if (!scores) throw abi.error('Reranking failed');
         self.postMessage({ type: 'rerank-done', id, scores }, [scores.buffer]);
         break;
       }
@@ -1614,14 +1600,14 @@ self.onmessage = async (e) => {
         const { modelBytes, configJson, format } = e.data;
 
         const modelPtr = abi.alloc(modelBytes.length);
-        if (!modelPtr) throw new Error('WASM alloc failed for model');
+        if (!modelPtr) throw abi.error('WASM alloc failed for model');
         abi.copyBytesIn(modelPtr, modelBytes);
 
         const configBytes = new TextEncoder().encode(configJson);
         const configPtr = abi.alloc(configBytes.length);
         if (!configPtr) {
           abi.free(modelPtr, modelBytes.length);
-          throw new Error('WASM alloc failed for config');
+          throw abi.error('WASM alloc failed for config');
         }
         abi.copyBytesIn(configPtr, configBytes);
 
@@ -1636,7 +1622,7 @@ self.onmessage = async (e) => {
         abi.free(modelPtr, modelBytes.length);
         abi.free(configPtr, configBytes.length);
 
-        if (handle === 0) throw new Error('Failed to load GPT model');
+        if (handle === 0) throw abi.error('Failed to load GPT model');
         self.postMessage({ type: 'load-model-gpt-done', id, handle });
         break;
       }
@@ -1646,12 +1632,12 @@ self.onmessage = async (e) => {
 
         const configBytes = new TextEncoder().encode(configJson);
         const configPtr = abi.alloc(configBytes.length);
-        if (!configPtr) throw new Error('WASM alloc failed for config');
+        if (!configPtr) throw abi.error('WASM alloc failed for config');
         abi.copyBytesIn(configPtr, configBytes);
 
         const handle = wasm.create_model_gpt(configPtr, abi.size(configBytes.length));
         abi.free(configPtr, configBytes.length);
-        if (!handle) throw new Error('Failed to create empty GPT model');
+        if (!handle) throw abi.error('Failed to create empty GPT model');
 
         try {
           const response = await fetch(modelUrl);
@@ -1679,12 +1665,12 @@ self.onmessage = async (e) => {
 
         const configBytes = new TextEncoder().encode(configJson);
         const configPtr = abi.alloc(configBytes.length);
-        if (!configPtr) throw new Error('WASM alloc failed for config');
+        if (!configPtr) throw abi.error('WASM alloc failed for config');
         abi.copyBytesIn(configPtr, configBytes);
 
         const handle = wasm.create_model_gpt(configPtr, abi.size(configBytes.length));
         abi.free(configPtr, configBytes.length);
-        if (!handle) throw new Error('Failed to create empty GPT model');
+        if (!handle) throw abi.error('Failed to create empty GPT model');
 
         try {
           const response = await fetch(modelUrl);
@@ -1720,13 +1706,13 @@ self.onmessage = async (e) => {
       case 'infer-gpt-config-gguf': {
         const { modelBytes } = e.data;
         const modelPtr = abi.alloc(modelBytes.length);
-        if (!modelPtr) throw new Error('WASM alloc failed for GGUF data');
+        if (!modelPtr) throw abi.error('WASM alloc failed for GGUF data');
         abi.copyBytesIn(modelPtr, modelBytes);
 
         const outLenPtr = abi.alloc(4);
         if (!outLenPtr) {
           abi.free(modelPtr, modelBytes.length);
-          throw new Error('WASM alloc failed for GGUF config metadata');
+          throw abi.error('WASM alloc failed for GGUF config metadata');
         }
 
         const jsonPtr = wasm.gpt_config_json_from_gguf(modelPtr, abi.size(modelBytes.length), outLenPtr);
@@ -1735,7 +1721,7 @@ self.onmessage = async (e) => {
         abi.free(modelPtr, modelBytes.length);
 
         if (!jsonPtr || jsonLen === 0) {
-          throw new Error('Failed to derive GPT config from GGUF metadata');
+          throw abi.error('Failed to derive GPT config from GGUF metadata');
         }
 
         const jsonBytes = abi.readCopy(Uint8Array, jsonPtr, jsonLen);
@@ -1752,13 +1738,13 @@ self.onmessage = async (e) => {
       case 'infer-chat-template-gguf': {
         const { modelBytes } = e.data;
         const modelPtr = abi.alloc(modelBytes.length);
-        if (!modelPtr) throw new Error('WASM alloc failed for GGUF data');
+        if (!modelPtr) throw abi.error('WASM alloc failed for GGUF data');
         abi.copyBytesIn(modelPtr, modelBytes);
 
         const outLenPtr = abi.alloc(4);
         if (!outLenPtr) {
           abi.free(modelPtr, modelBytes.length);
-          throw new Error('WASM alloc failed for GGUF chat template metadata');
+          throw abi.error('WASM alloc failed for GGUF chat template metadata');
         }
 
         const templatePtr = wasm.gguf_chat_template(modelPtr, abi.size(modelBytes.length), outLenPtr);
@@ -1787,7 +1773,7 @@ self.onmessage = async (e) => {
         const ids = new BigInt64Array(tokenIds.map(BigInt));
         const idsByteLen = ids.length * 8;
         const idsPtr = abi.alloc(idsByteLen);
-        if (!idsPtr) throw new Error('WASM alloc failed for token IDs');
+        if (!idsPtr) throw abi.error('WASM alloc failed for token IDs');
         abi.writeArray(BigInt64Array, idsPtr, ids);
 
         // Output: batch * seq_len * vocab_size (conservative max)
@@ -1796,7 +1782,7 @@ self.onmessage = async (e) => {
         const outPtr = abi.alloc(outByteLen);
         if (!outPtr) {
           abi.free(idsPtr, idsByteLen);
-          throw new Error('WASM alloc failed for output');
+          throw abi.error('WASM alloc failed for output');
         }
 
         const resultLen = wasm.gpt_forward(
@@ -1814,7 +1800,7 @@ self.onmessage = async (e) => {
         abi.free(idsPtr, idsByteLen);
         abi.free(outPtr, outByteLen);
 
-        if (!output) throw new Error('GPT forward pass failed');
+        if (!output) throw abi.error('GPT forward pass failed');
         self.postMessage({ type: 'gpt-forward-done', id, output }, [output.buffer]);
         break;
       }
@@ -1823,7 +1809,7 @@ self.onmessage = async (e) => {
         const { modelHandle, projectorHandle, pixelValues, batch } = e.data;
         const pixelByteLen = pixelValues.length * 4;
         const pixelPtr = abi.alloc(pixelByteLen);
-        if (!pixelPtr) throw new Error('WASM alloc failed for projector pixel values');
+        if (!pixelPtr) throw abi.error('WASM alloc failed for projector pixel values');
         abi.writeArray(Float32Array, pixelPtr, pixelValues);
 
         const maxOutputFloats = batch * 256 * 3072;
@@ -1831,7 +1817,7 @@ self.onmessage = async (e) => {
         const outPtr = abi.alloc(outByteLen);
         if (!outPtr) {
           abi.free(pixelPtr, pixelByteLen);
-          throw new Error('WASM alloc failed for projector output');
+          throw abi.error('WASM alloc failed for projector output');
         }
 
         const resultLen = wasm.gpt_projector_vision_encode(
@@ -1850,7 +1836,7 @@ self.onmessage = async (e) => {
         abi.free(pixelPtr, pixelByteLen);
         abi.free(outPtr, outByteLen);
 
-        if (!output) throw new Error('Projector vision encode failed');
+        if (!output) throw abi.error('Projector vision encode failed');
         self.postMessage({ type: 'gpt-projector-vision-encode-done', id, output }, [output.buffer]);
         break;
       }
@@ -1858,13 +1844,13 @@ self.onmessage = async (e) => {
       case 'gpt-projector-image-encode': {
         const { projectorHandle, imageBytes } = e.data;
         const inPtr = abi.alloc(imageBytes.length);
-        if (!inPtr) throw new Error('WASM alloc failed for image bytes');
+        if (!inPtr) throw abi.error('WASM alloc failed for image bytes');
         abi.copyBytesIn(inPtr, imageBytes);
 
         const outTokensPtr = abi.alloc(4);
         if (!outTokensPtr) {
           abi.free(inPtr, imageBytes.length);
-          throw new Error('WASM alloc failed for image token count');
+          throw abi.error('WASM alloc failed for image token count');
         }
 
         const maxOutputFloats = 4096 * 4096;
@@ -1873,7 +1859,7 @@ self.onmessage = async (e) => {
         if (!outPtr) {
           abi.free(inPtr, imageBytes.length);
           abi.free(outTokensPtr, 4);
-          throw new Error('WASM alloc failed for projector embeddings');
+          throw abi.error('WASM alloc failed for projector embeddings');
         }
 
         const resultLen = wasm.gpt_projector_image_encode(
@@ -1894,7 +1880,7 @@ self.onmessage = async (e) => {
         abi.free(outTokensPtr, 4);
         abi.free(outPtr, outByteLen);
 
-        if (!embeddings || !tokensPerImage) throw new Error('Projector image encode failed');
+        if (!embeddings || !tokensPerImage) throw abi.error('Projector image encode failed');
         self.postMessage({ type: 'gpt-projector-image-encode-done', id, embeddings, tokensPerImage }, [embeddings.buffer]);
         break;
       }
@@ -1902,13 +1888,13 @@ self.onmessage = async (e) => {
       case 'gpt-projector-audio-encode': {
         const { projectorHandle, audioBytes } = e.data;
         const inPtr = abi.alloc(audioBytes.length);
-        if (!inPtr) throw new Error('WASM alloc failed for audio bytes');
+        if (!inPtr) throw abi.error('WASM alloc failed for audio bytes');
         abi.copyBytesIn(inPtr, audioBytes);
 
         const outTokensPtr = abi.alloc(4);
         if (!outTokensPtr) {
           abi.free(inPtr, audioBytes.length);
-          throw new Error('WASM alloc failed for audio token count');
+          throw abi.error('WASM alloc failed for audio token count');
         }
 
         const maxOutputFloats = 4096 * 4096;
@@ -1917,7 +1903,7 @@ self.onmessage = async (e) => {
         if (!outPtr) {
           abi.free(inPtr, audioBytes.length);
           abi.free(outTokensPtr, 4);
-          throw new Error('WASM alloc failed for audio projector embeddings');
+          throw abi.error('WASM alloc failed for audio projector embeddings');
         }
 
         const resultLen = wasm.gpt_projector_audio_encode(
@@ -1938,7 +1924,7 @@ self.onmessage = async (e) => {
         abi.free(outTokensPtr, 4);
         abi.free(outPtr, outByteLen);
 
-        if (!embeddings || !tokensPerAudio) throw new Error('Projector audio encode failed');
+        if (!embeddings || !tokensPerAudio) throw abi.error('Projector audio encode failed');
         self.postMessage({ type: 'gpt-projector-audio-encode-done', id, embeddings, tokensPerAudio }, [embeddings.buffer]);
         break;
       }
@@ -1956,25 +1942,25 @@ self.onmessage = async (e) => {
         const audioCountsByteLen = audioCounts.length * 4;
 
         const idsPtr = abi.alloc(idsByteLen);
-        if (!idsPtr) throw new Error('WASM alloc failed for multimodal IDs');
+        if (!idsPtr) throw abi.error('WASM alloc failed for multimodal IDs');
         abi.writeArray(BigInt64Array, idsPtr, ids);
         const imgEmbPtr = abi.alloc(imgEmbByteLen);
-        if (!imgEmbPtr) throw new Error('WASM alloc failed for image embeddings');
+        if (!imgEmbPtr) throw abi.error('WASM alloc failed for image embeddings');
         abi.writeArray(Float32Array, imgEmbPtr, imageEmbeddings);
         const imgCountsPtr = abi.alloc(imgCountsByteLen);
-        if (!imgCountsPtr) throw new Error('WASM alloc failed for image token counts');
+        if (!imgCountsPtr) throw abi.error('WASM alloc failed for image token counts');
         abi.writeArray(Uint32Array, imgCountsPtr, imageCounts);
         const audioEmbPtr = abi.alloc(audioEmbByteLen);
-        if (!audioEmbPtr) throw new Error('WASM alloc failed for audio embeddings');
+        if (!audioEmbPtr) throw abi.error('WASM alloc failed for audio embeddings');
         abi.writeArray(Float32Array, audioEmbPtr, audioEmbeddings);
         const audioCountsPtr = abi.alloc(audioCountsByteLen);
-        if (!audioCountsPtr) throw new Error('WASM alloc failed for audio token counts');
+        if (!audioCountsPtr) throw abi.error('WASM alloc failed for audio token counts');
         abi.writeArray(Uint32Array, audioCountsPtr, audioCounts);
 
         const maxOutputFloats = batchSize * seqLen * 262144;
         const outByteLen = maxOutputFloats * 4;
         const outPtr = abi.alloc(outByteLen);
-        if (!outPtr) throw new Error('WASM alloc failed for multimodal output');
+        if (!outPtr) throw abi.error('WASM alloc failed for multimodal output');
 
         const resultLen = wasm.gpt_forward_multimodal_gemma4(
           modelHandle,
@@ -2001,7 +1987,7 @@ self.onmessage = async (e) => {
         abi.free(audioCountsPtr, audioCountsByteLen);
         abi.free(outPtr, outByteLen);
 
-        if (!output) throw new Error('Gemma4 multimodal forward failed');
+        if (!output) throw abi.error('Gemma4 multimodal forward failed');
         self.postMessage({ type: 'gpt-forward-multimodal-gemma4-done', id, output }, [output.buffer]);
         break;
       }
@@ -2019,25 +2005,25 @@ self.onmessage = async (e) => {
         const audioCountsByteLen = audioCounts.length * 4;
 
         const idsPtr = abi.alloc(idsByteLen);
-        if (!idsPtr) throw new Error('WASM alloc failed for cached multimodal IDs');
+        if (!idsPtr) throw abi.error('WASM alloc failed for cached multimodal IDs');
         abi.writeArray(BigInt64Array, idsPtr, ids);
         const imgEmbPtr = abi.alloc(imgEmbByteLen);
-        if (!imgEmbPtr) throw new Error('WASM alloc failed for cached image embeddings');
+        if (!imgEmbPtr) throw abi.error('WASM alloc failed for cached image embeddings');
         abi.writeArray(Float32Array, imgEmbPtr, imageEmbeddings);
         const imgCountsPtr = abi.alloc(imgCountsByteLen);
-        if (!imgCountsPtr) throw new Error('WASM alloc failed for cached image token counts');
+        if (!imgCountsPtr) throw abi.error('WASM alloc failed for cached image token counts');
         abi.writeArray(Uint32Array, imgCountsPtr, imageCounts);
         const audioEmbPtr = abi.alloc(audioEmbByteLen);
-        if (!audioEmbPtr) throw new Error('WASM alloc failed for cached audio embeddings');
+        if (!audioEmbPtr) throw abi.error('WASM alloc failed for cached audio embeddings');
         abi.writeArray(Float32Array, audioEmbPtr, audioEmbeddings);
         const audioCountsPtr = abi.alloc(audioCountsByteLen);
-        if (!audioCountsPtr) throw new Error('WASM alloc failed for cached audio token counts');
+        if (!audioCountsPtr) throw abi.error('WASM alloc failed for cached audio token counts');
         abi.writeArray(Uint32Array, audioCountsPtr, audioCounts);
 
         const maxOutputFloats = batchSize * seqLen * 262144;
         const outByteLen = maxOutputFloats * 4;
         const outPtr = abi.alloc(outByteLen);
-        if (!outPtr) throw new Error('WASM alloc failed for cached multimodal output');
+        if (!outPtr) throw abi.error('WASM alloc failed for cached multimodal output');
 
         const resultLen = wasm.gpt_forward_cached_multimodal_gemma4(
           modelHandle,
@@ -2065,12 +2051,13 @@ self.onmessage = async (e) => {
         abi.free(audioCountsPtr, audioCountsByteLen);
         abi.free(outPtr, outByteLen);
 
-        if (!output) throw new Error('Gemma4 cached multimodal forward failed');
+        if (!output) throw abi.error('Gemma4 cached multimodal forward failed');
         self.postMessage({ type: 'gpt-forward-cached-multimodal-gemma4-done', id, output }, [output.buffer]);
         break;
       }
     }
   } catch (err) {
-    self.postMessage({ type: 'error', id, message: err.message, fatal: err instanceof WebAssembly.RuntimeError || err?.cause instanceof WebAssembly.RuntimeError });
+    const failure = abi?.error(err) ?? err;
+    self.postMessage({ type: 'error', id, ...serializeWasmError(failure) });
   }
 };

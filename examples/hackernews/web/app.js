@@ -56,7 +56,7 @@ function renderHit(hit) {
   // HN content and highlights are untrusted; never interpret them as HTML.
   const highlight = hit._highlights?.body;
   snippet.textContent = String(Array.isArray(highlight) ? highlight.join(' … ') : highlight || row.body || '')
-    .slice(0, 600).replace(/<[^>]*>/g, '');
+    .slice(0, 600).replaceAll('<mark>', '').replaceAll('</mark>', '').replaceAll('<em>', '').replaceAll('</em>', '');
   item.append(kind, link, meta, snippet);
   results.append(item);
 }

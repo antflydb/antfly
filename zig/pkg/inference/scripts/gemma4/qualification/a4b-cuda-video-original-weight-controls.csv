@@ -1,0 +1,6 @@
+variant,wall_s,media_ms,prefill_ms,decode_ms,native_prefix,llama_prefix,llama_matching_positions
+original,7.6006,2431,302,1696,28,28,28
+original_ordered,8.2027,3232,301,1805,28,28,28
+original_native_attention,8.1172,3146,303,1666,28,28,28
+original_no_mirrors,7.5524,3042,300,1671,28,28,28
+original_native_ordered,8.7829,3455,304,1803,128,50,50

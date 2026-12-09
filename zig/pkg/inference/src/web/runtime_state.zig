@@ -24,6 +24,7 @@ const projector_format_mod = @import("../architectures/projector_format.zig");
 const t5_config = @import("../models/t5.zig");
 const projector_store_mod = @import("projector_store.zig");
 const whisper_config = @import("../models/whisper.zig");
+const whisper_arch = @import("../architectures/whisper.zig");
 const wasm_compute = @import("../ops/wasm_compute.zig");
 const hf_tokenizer_mod = @import("inference_hf_tokenizer");
 
@@ -42,9 +43,15 @@ pub const ModelConfig = union(enum) {
     whisper: whisper_config.Config,
 };
 
+pub const WhisperRequest = struct {
+    id: u32,
+    cache: whisper_arch.DecodeCache,
+};
+
 pub const Model = struct {
     compute: wasm_compute.WasmCompute,
     config: ModelConfig,
+    whisper_request: ?WhisperRequest = null,
 };
 
 pub const Projector = struct {
@@ -56,6 +63,8 @@ pub const Runtime = struct {
     models: [max_models]?Model = @as([max_models]?Model, @splat(null)),
     projectors: [max_projectors]?Projector = @as([max_projectors]?Projector, @splat(null)),
     tokenizers: [max_tokenizers]?*hf_tokenizer_mod.HfTokenizer = @as([max_tokenizers]?*hf_tokenizer_mod.HfTokenizer, @splat(null)),
+    // Never reuse request IDs, including after a model slot is unloaded.
+    next_whisper_request: u32 = 1,
 
     pub fn storeModel(self: *Runtime, compute: wasm_compute.WasmCompute, config: ModelConfig) !u32 {
         for (&self.models, 1..) |*slot, handle| {
@@ -76,6 +85,7 @@ pub const Runtime = struct {
         if (handle == 0 or handle > max_models) return;
         if (self.models[handle - 1]) |*model| {
             var cb = model.compute.computeBackend();
+            if (model.whisper_request) |*request| request.cache.deinit(&cb);
             cb.deinit();
             self.models[handle - 1] = null;
         }

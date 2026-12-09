@@ -6,7 +6,7 @@ import {
   AutosuggestFacets,
   AutosuggestResults,
   type GeneratorConfig,
-  getCitedDocumentIds,
+  getCitedResourceIds,
   QueryBox,
   Results,
   renderAsMarkdownLinks,
@@ -608,7 +608,7 @@ export const StyledRAGExample = () => {
                   hits.length > 0 &&
                   (() => {
                     // Filter hits to only show cited documents
-                    const citedIds = getCitedDocumentIds(summary);
+                    const citedIds = getCitedResourceIds(summary);
                     const citedHits = hits.filter((hit) => citedIds.includes(hit._id));
 
                     return (

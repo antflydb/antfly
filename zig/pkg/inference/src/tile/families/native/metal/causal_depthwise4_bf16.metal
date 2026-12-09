@@ -15,8 +15,8 @@
 
 // native-program:entry antfly_causal_depthwise4_head_norm_d128_bf16
 struct CausalDepthwise4Bf16Params {
-    uint channels, rows, valid_history, dynamic, normalize;
-    float output_scale, clip, epsilon;
+    uint channels, rows, valid_history, dynamic, normalize, ordered;
+    float output_scale, clip, epsilon, output_divisor;
 };
 
 inline bfloat antfly_causal_depthwise4_sample(
@@ -63,7 +63,8 @@ inline void antfly_causal_depthwise4_apply(
             sum = fma(sample, w, sum);
         }
         const ulong index = ulong(row) * p.channels + channel;
-        rounded[i] = float(bfloat((sum + float(input[index])) * p.output_scale));
+        const float residual = sum + float(input[index]);
+        rounded[i] = float(bfloat(p.output_divisor > 0.0f ? precise::divide(residual, p.output_divisor) : residual * p.output_scale));
         if (p.normalize) square = fma(rounded[i], rounded[i], square);
         else output[index] = bfloat(rounded[i]);
         if (row == 0) {
@@ -76,7 +77,7 @@ inline void antfly_causal_depthwise4_apply(
     for (uint delta = 16u; delta != 0u; delta >>= 1u)
         square += simd_shuffle_down(square, delta);
     square = simd_broadcast(square, 0);
-    const float factor = p.clip > 0.0f ? min(1.0f, p.clip / (sqrt(square) + p.epsilon))
+    const float factor = p.ordered && !dynamic && p.rows > 1u && p.rows <= 128u && heads == 8u ? antfly_strided_head_factor(rounded, p.clip, p.epsilon, lane) : p.ordered ? antfly_ordered_head_factor(rounded, 128u, heads * p.rows, p.clip, p.epsilon, lane) : p.clip > 0.0f ? min(1.0f, p.clip / (sqrt(square) + p.epsilon))
                                        : rsqrt(square / 128.0f + p.epsilon);
     ulong target = ulong(row) * heads + head;
     if (paged) {

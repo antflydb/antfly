@@ -55,16 +55,13 @@ const antfly_tests_build = @import("pkg/antfly/build/tests.zig");
 const inference_runtime_build = @import("pkg/inference/build/runtime.zig");
 const platform_build = @import("antfly_platform");
 
-const LmdbBackend = antfly_storage_build.LmdbBackend;
-const makeLmdbBuildOptions = antfly_storage_build.makeLmdbBuildOptions;
-const makeLmdbEngineModule = antfly_storage_build.makeLmdbEngineModule;
 const makeRootBuildOptions = antfly_storage_build.makeRootBuildOptions;
 const selectTestFilters = antfly_tests_build.selectTestFilters;
 
 pub fn build(b: *std.Build) void {
     if (b.option(bool, "grep-only", "Compose only the standalone native grep CLI") orelse false) {
         defer @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
-        @import("pkg/antfly-grep/build.zig").add(b, b.standardTargetOptions(.{}), b.standardOptimizeOption(.{}));
+        @import("pkg/grepaf/build.zig").add(b, b.standardTargetOptions(.{}), b.standardOptimizeOption(.{}));
         return;
     }
     if (b.option(bool, "embedded-only", "Compose only the Apache embedded products") orelse false) {
@@ -126,8 +123,6 @@ pub fn create(b: *std.Build) ?Artifacts {
     @import("antfly_video").support.addTests(b, b.path("lib/video"), target, optimize);
     const vopr_mod = shared.vopr_mod;
     const strip = shared.strip;
-    const lmdb_backend = shared.lmdb_backend;
-    const lmdb_evented_async_io = shared.lmdb_evented_async_io;
     const with_tla = shared.with_tla;
     const link_libc = shared.link_libc;
     const sanitize_thread = shared.sanitize_thread;
@@ -138,7 +133,6 @@ pub fn create(b: *std.Build) ?Artifacts {
     b.modules.put(b.allocator, "antfly-inference", shared.inference_graph.inference_mod) catch @panic("OOM");
     const platform_test_step = shared.platform_test_step;
     const standalone_runtime_build_options = shared.standalone_runtime_build_options;
-    const lmdb_engine_mod = shared.lmdb_engine_mod;
     const raft_engine_mod = shared.raft_engine_mod;
     const json_mod = shared.json_mod;
     const httpx_mod = shared.httpx_mod;
@@ -161,7 +155,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     const usermgr_mod = shared.usermgr_mod;
     const fst_mod = shared.fst_mod;
     const regex_mod = shared.regex_mod;
-    @import("pkg/antfly-grep/build.zig").addConfigured(b, target, optimize, @import("pkg/antfly-grep/build.zig").releaseVersion(b), strip);
+    @import("pkg/grepaf/build.zig").addConfigured(b, target, optimize, @import("pkg/grepaf/build.zig").releaseVersion(b), strip);
     const jsonschema_mod = shared.jsonschema_mod;
     const toon_mod = shared.toon_mod;
     const mcp_mod = shared.mcp_mod;
@@ -200,11 +194,9 @@ pub fn create(b: *std.Build) ?Artifacts {
     b.step("apple-bridge-loader-test", "Test Apple bridge OS gating, ABI, concurrency, and relocated CLI/Lite layouts").dependOn(&loader_tests.step);
 
     production_antfly_imports = @import("build_support/antfly/dependencies.zig").finalizeMediaClients(b, production_antfly_imports);
-    @import("pkg/antfly/build/lake_execution_tests.zig").add(b, target, optimize, antfly_imports, vopr_mod, lmdb_engine_mod);
-    @import("pkg/antfly/build/read_session_tests.zig").add(b, target, optimize, antfly_imports, vopr_mod, lmdb_engine_mod);
+    @import("pkg/antfly/build/lake_execution_tests.zig").add(b, target, optimize, antfly_imports, vopr_mod);
+    @import("pkg/antfly/build/read_session_tests.zig").add(b, target, optimize, antfly_imports, vopr_mod);
 
-    // The public package has the same storage boundary as the linked server:
-    // LMDB is retained only by explicitly configured test/benchmark modules.
     const antfly_mod = b.addModule("antfly-zig", .{
         .root_source_file = b.path("pkg/antfly/src/root.zig"),
         .target = target,
@@ -224,7 +216,6 @@ pub fn create(b: *std.Build) ?Artifacts {
     const embedded = antfly_embedded_build.addEmbedded(b, .{
         .version = shared.antfly_version,
         .server_integration_tests = true,
-        .lmdb_engine = lmdb_engine_mod,
         .vopr = vopr_mod,
         .optimize = optimize,
         .strip = strip,
@@ -456,7 +447,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     });
     const run_httpx_transport_regression_tests = b.addRunArtifact(httpx_transport_regression_tests);
 
-    const group_source_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/storage/db/group_sources.zig"), .target = target, .optimize = optimize }) });
+    const group_source_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/group_sources_test_root.zig"), .target = target, .optimize = optimize }) });
     group_source_tests.root_module.addImport("antfly-json", json_mod);
     const run_group_source_tests = b.addRunArtifact(group_source_tests);
     b.step("group-sources-test", "Run durable grouped-source membership and fencing tests").dependOn(&run_group_source_tests.step);
@@ -781,11 +772,8 @@ pub fn create(b: *std.Build) ?Artifacts {
         .strip = strip,
         .inference_enable_cuda = inference_enable_cuda,
         .apple_bridge = if (install_apple_bridge) |install| install.source else null,
-        .lmdb_engine = lmdb_engine_mod,
         .vopr = vopr_mod,
         .optimize = optimize,
-        .lmdb_backend = lmdb_backend,
-        .lmdb_evented_async_io = lmdb_evented_async_io,
         .standalone_runtime_build_options = standalone_runtime_build_options,
         .openapi_root_check = openapi_root_check,
         .usermgr_mod = usermgr_mod,
@@ -1029,11 +1017,8 @@ pub fn create(b: *std.Build) ?Artifacts {
 
     const benchmarks = antfly_benches_build.addBenchmarks(b, .{
         .vopr = vopr_mod,
-        .lmdb_engine = lmdb_engine_mod,
         .api_bench_standalone = api_bench_standalone,
         .optimize = optimize,
-        .lmdb_backend = lmdb_backend,
-        .lmdb_evented_async_io = lmdb_evented_async_io,
         .with_tla = with_tla,
         .antfly_imports = antfly_imports,
         .antfly_mod = antfly_mod,
@@ -1210,7 +1195,7 @@ pub fn create(b: *std.Build) ?Artifacts {
             tests.root_module.linkLibrary(runtime_library_artifacts[@backingInt(@as(@import("pkg/antfly/build/runtime.zig").RuntimeLibraryUnit, unit))].?);
     }
 
-    const storage_owner_runs = @import("pkg/antfly/build/storage_owner_tests.zig").add(b, target, optimize, production_antfly_imports, vopr_mod, lmdb_engine_mod, runtime_library_artifacts);
+    const storage_owner_runs = @import("pkg/antfly/build/storage_owner_tests.zig").add(b, target, optimize, production_antfly_imports, vopr_mod, runtime_library_artifacts);
     const storage_failure_identity_tests = b.addTest(.{ .root_module = production_antfly_imports.storage_boundary.identity });
     storage_owner_runs.runs[0].step.dependOn(&b.addRunArtifact(storage_failure_identity_tests).step);
     b.step("antfly-storage-owner-test", "Run real compiled storage owner ABI regressions").dependOn(&storage_owner_runs.runs[0].step);
@@ -1241,7 +1226,6 @@ pub fn create(b: *std.Build) ?Artifacts {
         .optimize = optimize,
     });
     antfly_imports.configure(b, maintenance_process_mod, link_libc);
-    @import("build_support/embedded/storage.zig").configureLmdb(b, maintenance_process_mod, lmdb_engine_mod, true);
     maintenance_process_mod.addImport("vopr", vopr_mod);
     maintenance_process_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     maintenance_process_mod.addImport("antfly_platform", platform_mod);

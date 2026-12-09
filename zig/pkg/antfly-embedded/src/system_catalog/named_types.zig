@@ -31,11 +31,17 @@ pub const Identity = struct {
     oid: u32,
     array_oid: u32,
 
+    pub fn oidForId(id: u64) !u32 {
+        if (id == 0 or id > (std.math.maxInt(u32) - 16385) / 2) return error.InvalidSqlNamedType;
+        return @intCast(16384 + id * 2);
+    }
+
     pub fn init(id: u64, namespace_id: u64, generation: u32, origin_id: [16]u8) !Identity {
         // Reserve a disjoint pair above PostgreSQL's builtin OID space. The
         // catalog allocator never reuses IDs, including after retirement.
-        if (id == 0 or namespace_id == 0 or generation == 0 or std.mem.allEqual(u8, &origin_id, 0) or id > (std.math.maxInt(u32) - 16385) / 2) return error.InvalidSqlNamedType;
-        return .{ .id = id, .namespace_id = namespace_id, .origin_id = origin_id, .generation = generation, .oid = @intCast(16384 + id * 2), .array_oid = @intCast(16385 + id * 2) };
+        if (namespace_id == 0 or generation == 0 or std.mem.allEqual(u8, &origin_id, 0)) return error.InvalidSqlNamedType;
+        const oid = try oidForId(id);
+        return .{ .id = id, .namespace_id = namespace_id, .origin_id = origin_id, .generation = generation, .oid = oid, .array_oid = oid + 1 };
     }
     /// A restore may remap local catalog routing and wire OIDs. The logical
     /// origin remains unchanged, so physical migration cannot change values.

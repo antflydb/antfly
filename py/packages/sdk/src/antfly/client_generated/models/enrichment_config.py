@@ -60,14 +60,10 @@ class EnrichmentConfig:
             chunk_overlap (int | Unset): Chunk overlap for chunk enrichments.
             chunker (ChunkerConfig | Unset): A unified configuration for a chunking provider. Example: {'provider':
                 'antfly', 'model': 'fixed', 'text': {'target_tokens': 500, 'overlap_tokens': 50}}.
-            chunker_json (str | Unset): Legacy serialized chunker configuration for chunk enrichments. Cannot be combined
-                with chunker.
             full_text_index (bool | Unset): When true on a chunk or asset enrichment, route generated text into the table's
                 default full-text index. Default: False.
             content_type (str | Unset): Produced asset content type for asset enrichments.
             producer (EnrichmentProducerConfig | Unset):
-            producer_json (str | Unset): Write-only serialized producer configuration. For managed embedding enrichments
-                Antfly stores a canonical semantic producer identity here; credentials and execution policy are excluded.
             neighbor_context (EnrichmentNeighborContextConfig | Unset): Bounded sample of the document's same-shard graph
                 neighbors appended to an asset producer's rendered input as a compact JSON block
                 ({"neighbors":[{"edge_type":...,"direction":...,"target":...,"weight":...}]}), ordered by edge type then target
@@ -134,11 +130,9 @@ class EnrichmentConfig:
     chunk_size: int | Unset = UNSET
     chunk_overlap: int | Unset = UNSET
     chunker: ChunkerConfig | Unset = UNSET
-    chunker_json: str | Unset = UNSET
     full_text_index: bool | Unset = False
     content_type: str | Unset = UNSET
     producer: EnrichmentProducerConfig | Unset = UNSET
-    producer_json: str | Unset = UNSET
     neighbor_context: EnrichmentNeighborContextConfig | Unset = UNSET
     context_sources: EnrichmentConfigContextSources | Unset = UNSET
     seed: EnrichmentSeedMapping | Unset = UNSET
@@ -182,8 +176,6 @@ class EnrichmentConfig:
         if not isinstance(self.chunker, Unset):
             chunker = self.chunker.to_dict()
 
-        chunker_json = self.chunker_json
-
         full_text_index = self.full_text_index
 
         content_type = self.content_type
@@ -191,8 +183,6 @@ class EnrichmentConfig:
         producer: dict[str, Any] | Unset = UNSET
         if not isinstance(self.producer, Unset):
             producer = self.producer.to_dict()
-
-        producer_json = self.producer_json
 
         neighbor_context: dict[str, Any] | Unset = UNSET
         if not isinstance(self.neighbor_context, Unset):
@@ -248,16 +238,12 @@ class EnrichmentConfig:
             field_dict["chunk_overlap"] = chunk_overlap
         if chunker is not UNSET:
             field_dict["chunker"] = chunker
-        if chunker_json is not UNSET:
-            field_dict["chunker_json"] = chunker_json
         if full_text_index is not UNSET:
             field_dict["full_text_index"] = full_text_index
         if content_type is not UNSET:
             field_dict["content_type"] = content_type
         if producer is not UNSET:
             field_dict["producer"] = producer
-        if producer_json is not UNSET:
-            field_dict["producer_json"] = producer_json
         if neighbor_context is not UNSET:
             field_dict["neighbor_context"] = neighbor_context
         if context_sources is not UNSET:
@@ -333,8 +319,6 @@ class EnrichmentConfig:
         else:
             chunker = ChunkerConfig.from_dict(_chunker)
 
-        chunker_json = d.pop("chunker_json", UNSET)
-
         full_text_index = d.pop("full_text_index", UNSET)
 
         content_type = d.pop("content_type", UNSET)
@@ -345,8 +329,6 @@ class EnrichmentConfig:
             producer = UNSET
         else:
             producer = EnrichmentProducerConfig.from_dict(_producer)
-
-        producer_json = d.pop("producer_json", UNSET)
 
         _neighbor_context = d.pop("neighbor_context", UNSET)
         neighbor_context: EnrichmentNeighborContextConfig | Unset
@@ -404,11 +386,9 @@ class EnrichmentConfig:
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
             chunker=chunker,
-            chunker_json=chunker_json,
             full_text_index=full_text_index,
             content_type=content_type,
             producer=producer,
-            producer_json=producer_json,
             neighbor_context=neighbor_context,
             context_sources=context_sources,
             seed=seed,

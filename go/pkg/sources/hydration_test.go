@@ -171,7 +171,7 @@ func TestAttachmentPreviewKeepsParentAndBoundedChildren(t *testing.T) {
 }
 
 func TestSourceRecordSchemaAcceptsEveryProvider(t *testing.T) {
-	data, err := os.ReadFile("../../../zig/pkg/antfly-grep/schema/source-record-v1.json")
+	data, err := os.ReadFile("../../../zig/pkg/grepaf/schema/source-record-v1.json")
 	require.NoError(t, err)
 	var schema any
 	require.NoError(t, json.Unmarshal(data, &schema))

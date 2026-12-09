@@ -2970,6 +2970,12 @@ test "pinned local ranges verify digest, bound reads, detect edits and revoke ac
     defer tmp.cleanup();
     const data = "0123456789";
     try tmp.dir.writeFile(io, .{ .sub_path = "video file.mp4", .data = data });
+    // Establish a distinct file version even on filesystems with coarse timestamps.
+    {
+        const initial = try tmp.dir.openFile(io, "video file.mp4", .{});
+        defer initial.close(io);
+        try initial.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = std.time.ns_per_s } } });
+    }
     const path = try tmp.dir.realPathFileAlloc(io, "video file.mp4", a);
     defer a.free(path);
     const raw = try std.fmt.allocPrint(a, "file://{s}", .{path});
@@ -3027,6 +3033,9 @@ test "local verification receipts avoid repeated full-file reads and invalidate 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "media", .data = "0123456789" });
+    // Give the first receipt a distinct version even when immediate writes
+    // fall within the same filesystem timestamp tick.
+    try tmp.dir.setTimestamps(io, "media", .{ .modify_timestamp = .{ .new = .fromNanoseconds(std.time.ns_per_s) } });
     const path = try tmp.dir.realPathFileAlloc(io, "media", a);
     defer a.free(path);
     const uri = try std.fmt.allocPrint(a, "file://{s}", .{path});

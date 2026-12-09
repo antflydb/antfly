@@ -1,0 +1,326 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Train the last GLiDE feed-forward block on the exact readout positions.
+//! Everything before this boundary is frozen, so each prompt's residual can
+//! be cached across optimizer steps. All subsequent operations are on tape.
+const std = @import("std");
+const ml = @import("ml").graph;
+const ops = @import("../ops/ops.zig");
+const seeded = @import("../graph/seeded_training.zig");
+const Input = @import("../graph/interpreter.zig").RuntimeInput;
+const controller = @import("seeded_gradient_trainer.zig");
+const checkpoint = @import("safetensors_checkpoint.zig");
+const train = @import("glide_training.zig");
+const glide = @import("../models/glide.zig");
+const TailShape = @import("../architectures/session_factory.zig").GlideTailShape;
+const Staging = @import("embedding_gemma2_fs.zig").OwnedStagingDir;
+const LoRALayer = @import("lora_adapter_set.zig").LoRALayer;
+const A = std.mem.Allocator;
+const CT = ops.CT;
+const ReductionDevice = @import("../ops/resident_program_ops.zig").CudaReduction.Device;
+
+const Tail = struct {
+    shape: TailShape,
+    reduction: ReductionDevice,
+    encoder: bool,
+    projections: []const []const u8,
+    pre_norm: []const u8,
+    final_norm: []const u8,
+    options: u32,
+    frozen: std.StringHashMap(CT),
+
+    fn init(a: A, scratch: A, cb: *ops.ComputeBackend, head: *const glide.Head, shape: TailShape, options: u32, reduction: ReductionDevice) !Tail {
+        const encoder = head.config.backbone == .encoder;
+        const prefix = if (encoder) "model" else "model.language_model";
+        const layer = try std.fmt.allocPrint(a, "{s}.layers.{d}", .{ prefix, shape.layer });
+        const suffixes: []const []const u8 = if (encoder) &.{ "Wi", "Wo" } else &.{ "gate_proj", "up_proj", "down_proj" };
+        const names = try a.alloc([]const u8, suffixes.len);
+        for (suffixes, names) |suffix, *name| name.* = try std.fmt.allocPrint(a, "{s}.mlp.{s}.weight", .{ layer, suffix });
+        var tail = Tail{
+            .shape = shape,
+            .reduction = reduction,
+            .encoder = encoder,
+            .options = options,
+            .projections = names,
+            .pre_norm = try std.fmt.allocPrint(a, "{s}.{s}.weight", .{ layer, if (encoder) "mlp_norm" else "post_attention_layernorm" }),
+            .final_norm = if (encoder) "model.final_norm.weight" else "model.language_model.norm.weight",
+            .frozen = std.StringHashMap(CT).init(a),
+        };
+        errdefer tail.deinit(cb);
+        for (names, 0..) |name, i| {
+            const dim = tail.dimensions(i);
+            try tail.bindFrozen(scratch, cb, name, &.{ @intCast(dim[1]), @intCast(dim[0]) }, false);
+        }
+        for ([_][]const u8{ tail.pre_norm, tail.final_norm }) |name| try tail.bindFrozen(scratch, cb, name, &.{@intCast(shape.hidden)}, !encoder);
+        const readout = try upload(cb, head.readout[0 .. options * shape.hidden], &.{ @intCast(options), @intCast(shape.hidden) });
+        errdefer cb.free(readout);
+        try tail.frozen.put("readout", readout);
+        return tail;
+    }
+
+    fn bindFrozen(self: *Tail, a: A, cb: *ops.ComputeBackend, name: []const u8, dims: []const i32, plus_one: bool) !void {
+        const weight = try cb.getWeight(name);
+        defer cb.free(weight);
+        const actual = try cb.tensorShape(weight, a);
+        defer a.free(actual);
+        if (actual.len != dims.len) return error.InvalidGlideAdapterShape;
+        for (actual, dims) |x, y| if (x != y) return error.InvalidGlideAdapterShape;
+        // Only the active block needs persistent FP32 operands for forward
+        // and transposed VJPs. All other packed projections stay offloaded.
+        const values = try cb.toFloat32(weight, a);
+        defer a.free(values);
+        if (plus_one) for (values) |*v| {
+            v.* += 1;
+        };
+        const result = try upload(cb, values, dims);
+        errdefer cb.free(result);
+        try self.frozen.put(name, result);
+    }
+
+    fn deinit(self: *Tail, cb: *ops.ComputeBackend) void {
+        var it = self.frozen.valueIterator();
+        while (it.next()) |v| cb.free(v.*);
+        self.frozen.deinit();
+    }
+
+    fn dimensions(self: Tail, i: usize) [2]u32 {
+        const s = self.shape;
+        if (i + 1 == self.projections.len) return .{ s.intermediate, s.hidden };
+        return .{ s.hidden, if (self.encoder) 2 * s.intermediate else s.intermediate };
+    }
+
+    fn linear(self: Tail, b: *ml.Builder, x: ml.NodeId, rows: u32, i: usize) !ml.NodeId {
+        const dim = self.dimensions(i);
+        const w = try b.parameter(self.projections[i], ml.Shape.init(.f32, &.{ dim[1], dim[0] }));
+        return b.linearNoBias(x, w, rows, dim[0], dim[1]);
+    }
+
+    fn norm(self: Tail, b: *ml.Builder, x: ml.NodeId, name: []const u8) !ml.NodeId {
+        const w = try b.parameter(name, ml.Shape.init(.f32, &.{self.shape.hidden}));
+        if (self.encoder) return b.layerNorm(x, w, try b.scalarConst(.f32, 0), self.shape.hidden, self.shape.eps);
+        return b.rmsNorm(x, w, self.shape.hidden, self.shape.eps);
+    }
+
+    fn graph(self: Tail, a: A, rows: u32, cfg: train.Config) !ml.lora.LoRAResult {
+        var graph_ = ml.Graph.init(a);
+        defer graph_.deinit();
+        var b = ml.Builder.init(&graph_);
+        const x = try b.parameter("residual", ml.Shape.init(.f32, &.{ rows, self.shape.hidden }));
+        const normed = try self.norm(&b, x, self.pre_norm);
+        const first = try self.linear(&b, normed, rows, 0);
+        const gated = if (self.encoder) blk: {
+            const gate = try b.sliceLastDim(first, 0, self.shape.intermediate);
+            const value = try b.sliceLastDim(first, self.shape.intermediate, 2 * self.shape.intermediate);
+            break :blk try b.mul(try b.geluExact(gate), value);
+        } else try b.mul(try b.silu(first), try self.linear(&b, normed, rows, 1));
+        const down = try self.linear(&b, gated, rows, self.projections.len - 1);
+        const hidden = try self.norm(&b, try b.add(x, down), self.final_norm);
+        const readout = try b.parameter("readout", ml.Shape.init(.f32, &.{ self.options, self.shape.hidden }));
+        try graph_.markOutput(try b.linearNoBias(hidden, readout, rows, self.shape.hidden, self.options));
+        // Preserve the CUDA training module's forward and backward
+        // activation kernels through graph lowering.
+        for (graph_.nodes.items) |*node| switch (node.op) {
+            .fused_gelu_exact, .fused_silu => node.vjp_alternate = ml.null_node,
+            else => {},
+        };
+        return ml.lora.injectLoRA(a, &graph_, .{ .target_patterns = self.projections, .strict_target_patterns = true, .rank = cfg.rank, .alpha = cfg.alpha });
+    }
+};
+
+fn upload(cb: *ops.ComputeBackend, values: []const f32, shape: []const i32) !CT {
+    return cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = values, .shape = shape } }, .{});
+}
+
+fn startTrainer(a: A, cb: *ops.ComputeBackend, tail: Tail, cfg: train.Config) !controller.Trainer {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    var params: std.ArrayList(controller.Parameter) = .empty;
+    for (tail.projections, 0..) |name, i| {
+        const dim = tail.dimensions(i);
+        const layer = try LoRALayer.init(tmp, tail.shape.layer, name, dim[0], dim[1], cfg.rank);
+        const a_dims = try tmp.dupe(i32, &.{ @intCast(cfg.rank), @intCast(dim[0]) });
+        const b_dims = try tmp.dupe(i32, &.{ @intCast(dim[1]), @intCast(cfg.rank) });
+        try params.append(tmp, .{ .name = try std.fmt.allocPrint(tmp, "{s}.lora_A", .{name}), .values = layer.A, .dimensions = a_dims, .group = 0 });
+        try params.append(tmp, .{ .name = try std.fmt.allocPrint(tmp, "{s}.lora_B", .{name}), .values = layer.B, .dimensions = b_dims, .group = 0 });
+    }
+    // Keep the configured learning rate and Adam bias corrections in FP64.
+    // The transaction also validates the FP32 projection of the same group.
+    const optimizer = ml.optimizers.AdamWConfig64{ .weight_decay = 0 };
+    const schedule = ml.optimizers.LearningRateSchedule64{ .constant = cfg.learning_rate };
+    return controller.Trainer.init(a, cb, params.items, .{
+        .groups = &.{.{
+            .optimizer = optimizer.cast(f32),
+            .schedule = schedule.cast(f32),
+            .pytorch_fused = .{ .optimizer = optimizer, .schedule = schedule },
+        }},
+        .max_grad_norm = 0,
+        .execution = .resident_cuda,
+    });
+}
+
+fn saveSnapshot(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, dir: []const u8, file: []const u8, gradients: []const controller.ResidentGradient) !void {
+    try trainer.ensureHostState(null);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    var tensors: std.ArrayList(checkpoint.NamedTensor) = .empty;
+    for (trainer.owner.regular_params.items) |slot| {
+        const shape = try tmp.alloc(usize, slot.dims.len);
+        for (slot.dims, shape) |dim, *out| out.* = @intCast(dim);
+        try tensors.append(tmp, .{ .name = slot.name, .shape = shape, .data = slot.weights });
+        for (gradients) |g| if (std.mem.eql(u8, g.name, slot.name)) {
+            try tensors.append(tmp, .{ .name = try std.fmt.allocPrint(tmp, "grad.{s}", .{g.name}), .shape = shape, .data = try cb.toFloat32(g.value.tensor, tmp) });
+        };
+    }
+    try checkpoint.save(a, try std.fs.path.join(tmp, &.{ dir, file }), tensors.items);
+}
+
+const BatchPlan = struct {
+    adapted: ml.lora.LoRAResult,
+    session: seeded.Session,
+
+    fn init(a: A, tail: Tail, cfg: train.Config, rows: u32) !BatchPlan {
+        var adapted = try tail.graph(a, rows, cfg);
+        errdefer adapted.deinit();
+        const graph = &adapted.graph;
+        const output = graph.outputs.items[0];
+        var builder = ml.Builder.init(graph);
+        const seed = try builder.parameter("decision_gradient", graph.node(output).output_shape);
+        var wrt: std.ArrayList(ml.NodeId) = .empty;
+        defer wrt.deinit(a);
+        for (adapted.adapter.adapters.items) |adapter| try wrt.appendSlice(a, &.{ adapter.lora_a_id, adapter.lora_b_id });
+        const session = try seeded.Session.init(a, graph, &.{.{ .output = output, .cotangent = seed }}, wrt.items, .{ .execution = .resident_cuda, .gradient = .{ .require_all_gradients = true }, .resident = .{ .program = .{ .instruction = .{ .cuda_reduction = tail.reduction, .cuda_row_warp_order = if (tail.encoder) .ascending else .descending } } } });
+        return .{ .adapted = adapted, .session = session };
+    }
+
+    fn deinit(self: *BatchPlan) void {
+        self.session.deinit();
+        self.adapted.deinit();
+    }
+};
+
+const Plans = std.AutoHashMap(usize, BatchPlan);
+
+fn batch(a: A, cb: *ops.ComputeBackend, tail: Tail, plan: *BatchPlan, trainer: *controller.Trainer, residual: []const f32, labels: []const train.Label, temperature: f64, update: bool, capture: ?[]const u8) !train.Metrics {
+    const graph = &plan.adapted.graph;
+    const x = try upload(cb, residual, &.{ @intCast(labels.len), @intCast(tail.shape.hidden) });
+    defer cb.free(x);
+    var inputs: std.ArrayList(Input) = .empty;
+    defer inputs.deinit(a);
+    for (graph.parameters.items) |id| {
+        const name = graph.parameterName(graph.node(id));
+        if (tail.frozen.get(name)) |v| try inputs.append(a, .{ .node_id = id, .value = v }) else if (std.mem.eql(u8, name, "residual")) try inputs.append(a, .{ .node_id = id, .value = x });
+    }
+    const identity = trainer.identity();
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    digest.update(std.mem.sliceAsBytes(residual));
+    const step = seeded.StepIdentity{ .optimizer_step = identity.optimizer_step, .microbatch = identity.microbatch_step, .binding = digest.finalResult() };
+    var binding = try trainer.bind(graph, null);
+    var bound = true;
+    defer if (bound) binding.deinit();
+    try inputs.appendSlice(a, binding.inputs);
+    var tape = try plan.session.forward(cb, inputs.items, step, null);
+    defer tape.deinit();
+    const logits = try cb.toFloat32(try tape.logits(0), a);
+    defer a.free(logits);
+    const gradient = try a.alloc(f32, logits.len);
+    defer a.free(gradient);
+    const metrics = try train.objective(logits, tail.options, labels, temperature, if (update) gradient else null);
+    if (!update) return metrics;
+    var decisions: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(gradient), &decisions, .{});
+    try tape.sealDecisions(decisions);
+    const dy = try upload(cb, gradient, &.{ @intCast(labels.len), @intCast(tail.options) });
+    defer cb.free(dy);
+    var back = try tape.backward(step, decisions, @floatCast(metrics.nll), &.{dy}, null);
+    defer back.deinit(cb);
+    binding.deinit();
+    bound = false;
+    const grads = try a.alloc(controller.ResidentGradient, back.parameter_ids.len);
+    defer a.free(grads);
+    for (grads, back.parameter_ids, back.gradients.outputs) |*g, id, value| g.* = .{ .name = graph.parameterName(graph.node(id)), .value = .{ .tensor = value } };
+    const result = try trainer.submitResident(identity, @floatCast(metrics.nll), grads, null);
+    try plan.session.advanceParameterEpoch();
+    if (!result.optimizer_stepped) return error.MissingGlideOptimizerUpdate;
+    if (capture) |dir| {
+        var buf: [64]u8 = undefined;
+        try saveSnapshot(a, cb, trainer, dir, try std.fmt.bufPrint(&buf, "step-{d}.safetensors", .{result.identity.optimizer_step}), grads);
+    }
+    return metrics;
+}
+
+fn epoch(a: A, cb: *ops.ComputeBackend, tail: Tail, cfg: train.Config, plans: *Plans, trainer: *controller.Trainer, dataset: train.Dataset, temperature: f64, losses: ?*std.ArrayList(f64), dir: ?[]const u8) !train.Metrics {
+    var total = train.Metrics{ .nll = 0, .correct = 0, .rows = 0 };
+    while (total.rows < dataset.labels.items.len) {
+        const end = @min(total.rows + cfg.batch_size, dataset.labels.items.len);
+        const rows = end - total.rows;
+        const plan = try plans.getOrPut(rows);
+        if (!plan.found_existing) plan.value_ptr.* = BatchPlan.init(a, tail, cfg, @intCast(rows)) catch |err| {
+            _ = plans.remove(rows);
+            return err;
+        };
+        const m = try batch(a, cb, tail, plan.value_ptr, trainer, dataset.hidden.items[total.rows * tail.shape.hidden .. end * tail.shape.hidden], dataset.labels.items[total.rows..end], temperature, losses != null, dir);
+        total.nll += m.nll * @as(f64, @floatFromInt(m.rows));
+        total.correct += m.correct;
+        total.rows = end;
+        if (losses) |list| try list.append(a, m.nll);
+    }
+    total.nll /= @floatFromInt(total.rows);
+    return total;
+}
+
+pub fn trainAdapters(a: A, io: std.Io, cfg: train.Config, cb: *ops.ComputeBackend, shape: TailShape, head: *const glide.Head, training: train.Dataset, eval: train.Dataset) !void {
+    if (cfg.rank > @min(shape.hidden, shape.intermediate)) return error.InvalidGlideAdapterConfig;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    try compute.enableResidentTrainingBlas();
+    try compute.enableResidentTrainingMath();
+    var tail = try Tail.init(tmp, a, cb, head, shape, @intCast(@max(training.optionCount(), eval.optionCount())), compute.training_math.?.reductionDevice());
+    defer tail.deinit(cb);
+    var plans = Plans.init(a);
+    defer {
+        var it = plans.valueIterator();
+        while (it.next()) |plan| plan.deinit();
+        plans.deinit();
+    }
+    var trainer = try startTrainer(a, cb, tail, cfg);
+    defer trainer.deinit();
+    var stage = try Staging.create(a, io, cfg.output_dir, "training");
+    defer stage.deinit();
+    const temperature = head.config.temperature;
+    const initial_train = try epoch(a, cb, tail, cfg, &plans, &trainer, training, temperature, null, null);
+    const initial_eval = try epoch(a, cb, tail, cfg, &plans, &trainer, eval, temperature, null, null);
+    if (cfg.capture_trajectory) {
+        try saveSnapshot(a, cb, &trainer, stage.path, "initial.safetensors", &.{});
+        try checkpoint.save(a, try std.fs.path.join(tmp, &.{ stage.path, "features.safetensors" }), &.{
+            .{ .name = "train", .shape = &.{ training.labels.items.len, shape.hidden }, .data = training.hidden.items },
+            .{ .name = "eval", .shape = &.{ eval.labels.items.len, shape.hidden }, .data = eval.hidden.items },
+        });
+    }
+    var losses: std.ArrayList(f64) = .empty;
+    defer losses.deinit(a);
+    for (0..cfg.epochs) |_| _ = try epoch(a, cb, tail, cfg, &plans, &trainer, training, temperature, &losses, if (cfg.capture_trajectory) stage.path else null);
+    try saveSnapshot(a, cb, &trainer, stage.path, "adapter_model.safetensors", &.{});
+    const final_train = try epoch(a, cb, tail, cfg, &plans, &trainer, training, temperature, null, null);
+    const final_eval = try epoch(a, cb, tail, cfg, &plans, &trainer, eval, temperature, null, null);
+    const report = try std.json.Stringify.valueAlloc(tmp, .{ .backend = "cuda", .method = cfg.method, .backbone = head.config.backbone, .target_weights = tail.projections, .rank = cfg.rank, .alpha = cfg.alpha, .projection_dtype = if (cfg.method == .lora and compute.strict_f32_weights) "f32" else "f16", .quantization = if (cfg.method == .qlora) "nf4-block64" else "none", .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(tmp, &.{ stage.path, "report.json" }), .data = report });
+    try stage.publish(cfg.output_dir);
+    std.debug.print("GLiDE CUDA {s}, {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ @tagName(cfg.method), losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
+}

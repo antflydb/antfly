@@ -458,3 +458,77 @@ test "row-policy coupled schema preserves physical old rows through protected co
         try expectProtectedScan(a, &db, &.{"a"});
     }
 }
+
+test "row-policy coupled schema and ordinary publication recover their committed receipt after replication completion fails" {
+    const contract = @import("replication_contract.zig");
+    const outbox = @import("durable_outbox.zig");
+    const Mirror = contract.AsyncMetadataMirror;
+    const Journal = struct {
+        barrier: @import("antfly_runtime_abi").mutation_barrier.MutationBarrier = .{},
+        digest: ?[32]u8 = null,
+        available: bool = false,
+        recovered: bool = false,
+
+        fn state(m: Mirror) *@This() {
+            return @ptrCast(@alignCast(m.publisher.ptr));
+        }
+        fn next(_: *anyopaque) u64 {
+            return 1;
+        }
+        fn identity(_: *anyopaque) contract.Publisher.Identity {
+            return .{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .timeline_id = 1, .epoch = 1 };
+        }
+        fn hash(bytes: []const u8) [32]u8 {
+            var result: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &result, .{});
+            return result;
+        }
+        fn publish(m: Mirror, _: outbox.Kind, bytes: []const u8, _: @TypeOf(namespace)) !u64 {
+            try std.testing.expect(state(m).digest == null);
+            state(m).digest = hash(bytes);
+            return 1;
+        }
+        fn recover(m: Mirror, kind: outbox.Kind, pending: outbox.DurableReplicationOutbox, _: @TypeOf(namespace)) !u64 {
+            try std.testing.expectEqual(outbox.Kind.row_policy, kind);
+            try std.testing.expectEqual(@as(u64, 1), pending.from_lsn);
+            try std.testing.expectEqualDeep(state(m).digest.?, hash(pending.payload));
+            state(m).recovered = true;
+            return 1;
+        }
+        fn preflight(_: Mirror, _: bool) !void {}
+        fn complete(m: Mirror, _: u64) !void {
+            if (!state(m).available) return error.CommitCompletionPending;
+        }
+        fn mirror(self: *@This()) Mirror {
+            return .{ .publisher = .{ .ptr = self, .vtable = &.{ .next_lsn = next, .identity = identity, .publish = publish, .recover = recover, .preflight = preflight, .complete = complete } }, .mutation_barrier = &self.barrier, .requirements = .{ .synchronous = true, .durable_outbox = true } };
+        }
+    };
+    const Case = enum { initial, staged, coupled_serving, renewed_receipt };
+    for (std.enums.values(Case)) |case| {
+        const a = std.testing.allocator;
+        var dir = try @import("../../common/test_directory.zig").TestDirectory.init("policy-postcommit");
+        defer dir.cleanup();
+        const generation: u64 = if (case == .initial) 1 else 2;
+        const phase: policies.Publication.Phase = if (case == .coupled_serving) .serving_install else .pending_install;
+        const bytes = try bundleBytes(a, generation, phase, case != .initial);
+        defer a.free(bytes);
+        var journal: Journal = .{};
+        {
+            var db = try open(a, dir.path(), null);
+            defer db.close();
+            if (case == .initial) try db.setSchemaJson(a, before_json) else try installInitial(a, &db);
+            if (case == .coupled_serving or case == .renewed_receipt) try stageCandidate(a, &db);
+            db.local_execution.replication_async_metadata_mirror = journal.mirror();
+            try std.testing.expectError(error.DurabilityOutcomeUnknown, db.applyReplicatedRowPolicyPublication(bytes, try request(a, generation, phase), .{ .term = 3, .index = 21 }));
+            try std.testing.expect(journal.digest != null);
+            journal.available = true;
+            try db.flushDurableReplicationOutboxes();
+            try std.testing.expect(journal.recovered);
+        }
+        var db = try open(a, dir.path(), null);
+        defer db.close();
+        const receipt = try db.loadRowPolicyReceipt(generation, phase);
+        try std.testing.expectEqual(@as(u64, 3), receipt.applied_term);
+        try std.testing.expectEqual(@as(u64, 21), receipt.applied_index);
+    }
+}

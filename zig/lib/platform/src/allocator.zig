@@ -184,6 +184,12 @@ pub const SynchronizedAllocator = struct {
     child: std.mem.Allocator,
     mutex: std.atomic.Mutex = .unlocked,
 
+    /// Put concurrent child arenas on the caller's reclaimable backing. An
+    /// enclosing quota allocator remains in the chain.
+    pub fn forScratch(parent: std.mem.Allocator) @This() {
+        return .{ .child = reclaimingScratch(parent) };
+    }
+
     pub fn allocator(self: *@This()) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }

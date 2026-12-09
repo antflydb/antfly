@@ -13,13 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Compatibility WASM entry point for browser-based Termite inference.
+// Compatibility WASM entry point for browser-based Antfly Inference.
 //
 // `build.zig` now selects `src/wasm_entry_wasm32.zig` or
 // `src/wasm_entry_wasm64.zig` explicitly. This file remains as a generic root
 // that dispatches to the matching profile shim for direct uses.
 
 const std = @import("std");
+pub const panic = @import("web/diagnostics.zig").panic;
 const web_profile = @import("web/profile.zig");
 const exports_profile = if (web_profile.is_wasm64)
     @import("web/exports_wasm64.zig")

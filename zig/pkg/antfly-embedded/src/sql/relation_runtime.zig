@@ -164,7 +164,7 @@ test "graph condition deduplication preserves exact operand domains and NULL sem
 pub fn outerGraphScans(a: Allocator, relation: *const binding.Bound, predicate: ?scalar.Program) ![]const catalog.StatementScan {
     const program = predicate orelse return relation.scans;
     const has_graph = for (relation.scans) |scan| {
-        if (scan.table.graph != null and !scan.request.graph_source_ordinals) break true;
+        if ((scan.table.graph != null or scan.request.search != null) and !scan.request.graph_source_ordinals) break true;
     } else false;
     if (!has_graph) return relation.scans;
     const scans = try a.dupe(catalog.StatementScan, relation.scans);
@@ -3151,7 +3151,7 @@ fn Engine(comptime Context: type) type {
                     // that lane before admitting build payloads, not after OOM.
                     const retained = self.engine.context.limits.retained_bytes;
                     const build_bytes = if (!shared and self.engine.context.spill != null) retained - retained / 4 else retained;
-                    self.hash_join = try operators.HashJoin.create(self.engine.context.alloc, .{ .rows = self.engine.context.limits.scan_rows, .bytes = build_bytes, .spill = self.engine.context.spill });
+                    self.hash_join = try operators.HashJoin.create(self.engine.context.alloc, .{ .rows = self.engine.context.limits.scan_rows, .bytes = build_bytes, .spill = self.engine.context.spill, .widen_control = .{ .ptr = self.engine.context.backend.ptr, .check = self.engine.context.backend.vtable.checkpoint } });
                     if (!shared and kind != .left and kind != .full) try self.prepareScanFilter(if (self.flipped_join) join.right_keys else join.left_keys);
                     var scratch = std.heap.ArenaAllocator.init(self.engine.context.alloc);
                     defer scratch.deinit();
@@ -3677,7 +3677,7 @@ fn Engine(comptime Context: type) type {
                             if (operation.membership != null) {
                                 self.membership_index = try operators.TupleMembership.create(self.engine.context.alloc, operation.right_keys.len, .{ .rows = self.engine.context.limits.scan_rows, .bytes = self.engine.context.limits.retained_bytes / 16, .work = self.engine.context.limits.scan_rows *| 64 }, .{ .ptr = self.engine, .call = Iterator.membershipCheckpoint });
                             } else if (!join.factor_only) {
-                                self.join_hash = try operators.HashJoin.create(self.engine.context.alloc, .{ .rows = self.engine.context.limits.scan_rows, .bytes = self.engine.context.limits.retained_bytes / 16, .spill = self.engine.context.spill });
+                                self.join_hash = try operators.HashJoin.create(self.engine.context.alloc, .{ .rows = self.engine.context.limits.scan_rows, .bytes = self.engine.context.limits.retained_bytes / 16, .spill = self.engine.context.spill, .widen_control = .{ .ptr = self.engine.context.backend.ptr, .check = self.engine.context.backend.vtable.checkpoint } });
                             }
                             var page_arena = std.heap.ArenaAllocator.init(self.engine.context.alloc);
                             defer page_arena.deinit();
@@ -3937,9 +3937,15 @@ fn Engine(comptime Context: type) type {
                 return self.ordinal == 0 and self.pending_failure == null and self.iterator.pages == 0 and
                     !self.iterator.apply_mode and self.iterator.recursive_id == null;
             }
+            fn hasWeightProducer(self: *const Adapter) bool {
+                for (self.engine.cursors) |cursor| {
+                    if (cursor.enable_weights != null or cursor.enable_aggregate_weights != null) return true;
+                }
+                return false;
+            }
             fn enableWeights(ptr: *anyopaque, multiplicity: catalog.Multiplicity) !bool {
                 const self: *Adapter = @ptrCast(@alignCast(ptr));
-                if (!self.untouched()) return false;
+                if (!self.untouched() or !self.hasWeightProducer()) return false;
                 const a = self.engine.context.arena;
                 const fields = self.requested_fields orelse blk: {
                     const names = try a.alloc([]const u8, self.iterator.node.columns.len);
@@ -3958,7 +3964,7 @@ fn Engine(comptime Context: type) type {
             }
             fn enableGroups(ptr: *anyopaque, requests: []const catalog.AggregateWeight, orders: []const @import("cypher").runtime.NodeCursor.GroupOrder, grouped: *operators.Grouped) !bool {
                 const self: *Adapter = @ptrCast(@alignCast(ptr));
-                if (!self.untouched()) return false;
+                if (!self.untouched() or self.engine.cursors.len == 0) return false;
                 const plan = (try @import("weighted_relation.zig").Plan.initWithParameters(self.engine.context.arena, self.iterator.node, requests, self.engine.cursors, self.engine.context.parameters)) orelse return false;
                 if (plan.terminal != .scan) return false;
                 for (plan.physical) |request| if (request.observer == null) return false;
@@ -3968,7 +3974,7 @@ fn Engine(comptime Context: type) type {
             }
             fn enableAggregateWeights(ptr: *anyopaque, requests: []const catalog.AggregateWeight) !bool {
                 const self: *Adapter = @ptrCast(@alignCast(ptr));
-                if (!self.untouched()) return false;
+                if (!self.untouched() or !self.hasWeightProducer()) return false;
                 const plan = (try @import("weighted_relation.zig").Plan.initWithParameters(self.engine.context.arena, self.iterator.node, requests, self.engine.cursors, self.engine.context.parameters)) orelse return false;
                 const reader = try WeightedReader.create(self.engine, plan);
                 if (!reader.compressed) {
@@ -4108,13 +4114,25 @@ fn Source(comptime Context: type) type {
                     out.column = origin.name;
                 }
                 const index = scan_index orelse break :negotiate;
-                if (scans[index].table.graph == null) break :negotiate;
+                // A search scan may also attest order: the hierarchy
+                // navigation scan behind `_hierarchy_parent`/`_hierarchy_level`
+                // predicates already returns `_hierarchy_position` order
+                // (`docs/design/query-api.md` "Hierarchy"). Whether it truly
+                // does is the cursor's own `order_satisfied` below, not this
+                // request-shape check, so proposing the order here is never
+                // unsound even for an ordinary (non-hierarchy) search.
+                if (scans[index].table.graph == null and scans[index].request.search == null) break :negotiate;
                 const changed = try search_arena.allocator().dupe(catalog.StatementScan, scans);
                 changed[index].request.order = physical;
                 // A costing row_goal is never a source cap. Grant a separate
                 // exact-prefix proof across identity frames and a completely
                 // consumed predicate, without fallible outputs or cardinality observers.
+                // The graph-predicate certificate below assumes a graph table;
+                // a search scan never attempts it (search has no comparable
+                // exact-filter proof), so it only ever gains the plain order
+                // attestation, never the extra `ordered_window` truncation.
                 license: {
+                    if (scans[index].table.graph == null) break :license;
                     if (relation.statement.limit == null or relation.statement.scalar_cardinality_limit or binding.rowPreservingScan(relation.root) != index) break :license;
                     for (context.binding.scalars.projections) |program| if (program) |value| {
                         if (value.instructions.len != 1 or value.root != 0) break :license;

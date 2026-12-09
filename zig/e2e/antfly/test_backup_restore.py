@@ -1193,6 +1193,14 @@ def test_metadata_quorum_leader_discovery_requires_self_confirmation() -> None:
 
 
 class ThreeByThreeBackupCluster:
+    auth_enabled = False
+
+    @property
+    def data_status_requires_auth(self) -> bool:
+        return self.auth_enabled or bool(
+            os.environ.get("ANTFLY_TRUSTED_PRINCIPAL_SECRET")
+        )
+
     # Use the executable's production Raft/control cadence. A 5 ms Raft tick
     # makes real disk sync latency exceed the election budget on CI storage.
     def __init__(self, binary: str, *, online_merge_enabled: bool | None = None):
@@ -1449,9 +1457,7 @@ class ThreeByThreeBackupCluster:
                 url,
                 timeout=30.0,
                 processes=processes,
-                allow_unauthorized=bool(
-                    os.environ.get("ANTFLY_TRUSTED_PRINCIPAL_SECRET")
-                ),
+                allow_unauthorized=self.data_status_requires_auth,
             )
 
         for url, live in zip(
@@ -1759,8 +1765,7 @@ class ThreeByThreeBackupCluster:
             url,
             path=path,
             timeout=startup_timeout_s,
-            allow_unauthorized=not metadata
-            and bool(os.environ.get("ANTFLY_TRUSTED_PRINCIPAL_SECRET")),
+            allow_unauthorized=not metadata and self.data_status_requires_auth,
             processes=[(f"restarted node {index}", procs[index])],
         ), self.debug_logs()
 
@@ -1970,10 +1975,42 @@ class ThreeByThreeBackupCluster:
             self.tempdir.cleanup()
 
 
+class PgwireBackupCluster(ThreeByThreeBackupCluster):
+    auth_enabled = True
+
+    def __init__(self, binary, pgwire_options):
+        self.pgwire_options = pgwire_options
+        super().__init__(binary)
+
+    def _write_config(self):
+        super()._write_config()
+        self.pgwire_ports = self.port_reservations.reserve_many(3)
+        self.data_configs = []
+        for index, port in enumerate(self.pgwire_ports):
+            config = json.loads(self.config_path.read_text())
+            config["pgwire"] = {
+                "enabled": True,
+                "bind_port": port,
+                **self.pgwire_options,
+            }
+            path = self.root / f"pgwire-data-{index}.json"
+            path.write_text(json.dumps(config))
+            self.data_configs.append(path)
+
+    def _data_listener_ports(self, index):
+        return (*super()._data_listener_ports(index), self.pgwire_ports[index])
+
+    def _data_command(self, index):
+        command = super()._data_command(index)
+        command[command.index("--config") + 1] = str(self.data_configs[index])
+        return [*command, "--auth", "true"]
+
+
 @pytest.fixture
 @e2e_resource("antfly_process")
 def three_by_three_backup_cluster(
     request: pytest.FixtureRequest,
+    monkeypatch,
 ) -> ThreeByThreeBackupCluster:
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     resolved = Path(binary)
@@ -1982,9 +2019,12 @@ def three_by_three_backup_cluster(
     if not resolved.exists():
         pytest.skip(f"antfly binary not built: {resolved}")
 
-    cluster = ThreeByThreeBackupCluster(
-        str(resolved), online_merge_enabled=getattr(request, "param", None)
-    )
+    options = getattr(request, "param", None)
+    if isinstance(options, dict) and "pgwire" in options:
+        monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
+        cluster = PgwireBackupCluster(str(resolved), options["pgwire"])
+    else:
+        cluster = ThreeByThreeBackupCluster(str(resolved), online_merge_enabled=options)
     try:
         yield cluster
     finally:
@@ -2154,7 +2194,7 @@ def test_table_backup_restore_round_trip_managed_chunked_semantic(
         until="complete",
         require_query_fresh=True,
     )
-    before_readiness_incarnation = before_status["readiness"]["incarnation"]
+    before_readiness_incarnation = before_status["incarnation"]
     before_coverage = {
         key: before_status["coverage"][key]
         for key in (
@@ -2217,9 +2257,7 @@ def test_table_backup_restore_round_trip_managed_chunked_semantic(
             require_query_fresh=True,
         )
         if backup_format == "native":
-            assert (
-                after_status["readiness"]["incarnation"] == before_readiness_incarnation
-            )
+            assert after_status["incarnation"] == before_readiness_incarnation
             assert {
                 key: after_status["coverage"].get(key) for key in before_coverage
             } == before_coverage

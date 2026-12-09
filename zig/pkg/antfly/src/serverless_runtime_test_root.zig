@@ -18,6 +18,7 @@ test {
     _ = @import("serverless/runtime/bootstrap.zig");
     _ = @import("serverless/build/coordinator.zig");
     _ = @import("serverless/enrichment/worker.zig");
+    _ = @import("serverless/enrichment/named_producers.zig");
 }
 
 pub const antfly_sources = @import("source_owner_physical.zig");

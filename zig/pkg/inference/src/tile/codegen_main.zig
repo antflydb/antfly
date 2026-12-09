@@ -33,6 +33,8 @@ pub const files = [_]File{
     .{ .path = "../../lib/vectorindex/src/kmeans_distance.msl.h", .data = gpu.sourceMacro("ANTFLY_TILE_DISTANCE_MSL", @import("antfly_tile").scoring.metal_distance) },
     .{ .path = "src/ops/metal/generated/tile_whisper_logits_partials.metal", .data = gpu.renderMetal(whisper.kernel) },
     .{ .path = "src/ops/metal/generated/tile_whisper_logits_partials.msl.h", .data = gpu.renderMetalHeader(whisper.kernel, "antfly_tile_whisper_logits_partials_msl") },
+    .{ .path = "src/ops/cuda/prototypes/gated_residual_streams_f32.cu", .data = gpu.license_header ++ @import("families/gated_residual_streams_f32.zig").source },
+    .{ .path = "src/ops/cuda/prototypes/pooled_key_selection.cu", .data = gpu.license_header ++ @import("families/pooled_key_selection.zig").source },
     .{ .path = "src/ops/cuda/generated/tile_whisper_logits.cu", .data = gpu.renderCuda(whisper.kernel) },
     .{ .path = "src/ops/metal/generated/tile_whisper_model.metal", .data = gpu_model.renderModule(whisper_model.kernels, .metal, "src/tile/whisper_model.zig") },
     .{ .path = "src/ops/cuda/generated/tile_whisper_model.cu", .data = gpu_model.renderModule(whisper_model.kernels, .cuda, "src/tile/whisper_model.zig") },

@@ -399,9 +399,7 @@ class CAbiPackagingTests(unittest.TestCase):
         self.assertNotIn(
             'crane digest "$destination" 2>/dev/null || true', container_workflow
         )
-        self.assertIn(
-            "ref: ${{ inputs.promotion_controller_commit }}", container_workflow
-        )
+        self.assertIn("ref: ${{ github.sha }}", container_workflow)
         self.assertNotIn("ref: ${{ inputs.source_commit }}", container_workflow)
         self.assertIn("release-build-${{ github.run_id }}", container_workflow)
         self.assertNotIn("Commit stable container aliases last", container_workflow)

@@ -38,12 +38,9 @@ pub const addCuratedTestRunArtifact = @import("../../../build_support/antfly/tes
 pub const expectQuietSuccess = @import("../../../build_support/antfly/test_support.zig").expectQuietSuccess;
 pub const release_scale_test_filters = @import("../../../build_support/antfly/test_support.zig").release_scale_test_filters;
 const addSnowballModule = @import("../../../build_support/embedded/snowball.zig").addSnowballModule;
-const makeLmdbBuildOptions = @import("../../../build_support/embedded/storage.zig").makeLmdbBuildOptions;
-const makeLmdbEngineModule = @import("../../../build_support/embedded/storage.zig").makeLmdbEngineModule;
-const makeLmdbModule = @import("../../../build_support/embedded/storage.zig").makeLmdbModule;
+const makeStorageModule = @import("../../../build_support/embedded/storage.zig").makeStorageModule;
 
 const AntflyRootImports = @import("../../../build_support/antfly/imports.zig").AntflyRootImports;
-const LmdbBackend = @import("../../../build_support/embedded/storage.zig").LmdbBackend;
 
 pub const AddTestsOptions = struct {
     native_inference: *std.Build.Step.Compile,
@@ -51,10 +48,7 @@ pub const AddTestsOptions = struct {
     inference_enable_cuda: bool,
     apple_bridge: ?std.Build.LazyPath = null,
     vopr: *std.Build.Module,
-    lmdb_engine: *std.Build.Module,
     optimize: std.lang.Optimize,
-    lmdb_backend: LmdbBackend,
-    lmdb_evented_async_io: bool,
     standalone_runtime_build_options: *std.Build.Step.Options,
     openapi_root_check: *std.Build.Step.Run,
     usermgr_mod: *std.Build.Module,
@@ -101,11 +95,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const target = options.antfly_imports.platform_target;
     const optimize = options.optimize;
     const production_vopr_compile_max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target);
-    const lmdb_backend = options.lmdb_backend;
-    const lmdb_evented_async_io = options.lmdb_evented_async_io;
     const build_options = options.antfly_imports.build_options;
     const standalone_runtime_build_options = options.standalone_runtime_build_options;
-    const lmdb_engine_mod = options.lmdb_engine;
     const raft_engine_mod = options.antfly_imports.raft_engine;
     const httpx_mod = options.antfly_imports.httpx;
     const structlog_mod = options.antfly_imports.structlog;
@@ -122,13 +113,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const reranking_mod = options.antfly_imports.reranking;
     const pdf_mod = options.antfly_imports.pdf;
     const antfly_imports = options.antfly_imports;
-    const test_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr, .lmdb_engine = options.lmdb_engine };
+    const test_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr };
     const postgres_replication_provider_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/postgres_replication_provider_test_root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, postgres_replication_provider_mod, true, true);
+    test_imports.configure(b, postgres_replication_provider_mod, true);
     const postgres_replication_provider_tests = b.addTest(.{
         .root_module = postgres_replication_provider_mod,
         .filters = &.{
@@ -140,6 +131,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "postgres libpq prepared replication snapshot",
             "postgres libpq exact cutover authority failure",
             "postgres libpq poll resumes from durable checkpoint",
+            "translate filter",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -150,7 +142,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, replication_custody_mod, true, true);
+    test_imports.configure(b, replication_custody_mod, true);
     const replication_custody_tests = b.addTest(.{
         .root_module = replication_custody_mod,
         .filters = &.{ "replication payload", "replication snapshot capture", "subscription capture", "subscription native transaction admission", "Source artifact custody", "Source physical", "Source terminal participant", "native Source streamed", "initialization attestation", "Source READY attestation", "SQL logical replication subscription work" },
@@ -181,14 +173,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
         .strip = options.strip,
     });
-    test_imports.configure(b, antfly_test_mod, true, true);
+    test_imports.configure(b, antfly_test_mod, true);
     antfly_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const producer_readiness_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/producer_readiness_test_root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, producer_readiness_test_mod, true, true);
+    test_imports.configure(b, producer_readiness_test_mod, true);
     producer_readiness_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const producer_readiness_tests = b.addTest(.{
         .root_module = producer_readiness_test_mod,
@@ -210,7 +202,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, apple_local_test_mod, true, true);
+    test_imports.configure(b, apple_local_test_mod, true);
     const apple_local_tests = b.addTest(.{
         .root_module = apple_local_test_mod,
         .filters = &.{ "apple OCR", "document extraction Apple", "Apple generation", "Apple transcription", "Apple native", "Apple strict completion factory" },
@@ -219,16 +211,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     @import("../../../lib/apple_native/build_support.zig").configureTest(b, run_apple_local_tests, options.apple_bridge);
     apple_provider_test_step.dependOn(&run_apple_local_tests.step);
     // The audit embeds library sources outside the Antfly package boundary.
-    antfly_test_mod.addAnonymousImport("lmdb_vopr_source", .{
-        .root_source_file = b.path("lib/lmdb/src/lmdb_vopr.zig"),
-    });
 
     const replay_allocation_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/replay_allocation_test_root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, replay_allocation_mod, true, true);
+    test_imports.configure(b, replay_allocation_mod, true);
     const replay_allocation_tests = b.addTest(.{
         .root_module = replay_allocation_mod,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -241,7 +230,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, lookup_key_bench_mod, true, true);
+    test_imports.configure(b, lookup_key_bench_mod, true);
     const lookup_key_bench = b.addExecutable(.{ .name = "lookup-key-bench", .root_module = lookup_key_bench_mod });
     b.step("lookup-key-bench", "Measure document lookup key preparation with pooled and individual ownership")
         .dependOn(&b.addInstallArtifact(lookup_key_bench, .{}).step);
@@ -250,7 +239,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, replay_allocation_bench_mod, true, true);
+    test_imports.configure(b, replay_allocation_bench_mod, true);
     const replay_allocation_bench = b.addExecutable(.{ .name = "replay-allocation-bench", .root_module = replay_allocation_bench_mod });
     b.step("replay-allocation-bench", "Build the allocation-counted replay benchmark")
         .dependOn(&b.addInstallArtifact(replay_allocation_bench, .{}).step);
@@ -260,7 +249,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, batch_contract_mod, true, true);
+    test_imports.configure(b, batch_contract_mod, true);
     const batch_contract_tests = b.addTest(.{
         .name = "storage-batch-contract-tests",
         .root_module = batch_contract_mod,
@@ -283,7 +272,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, functions_test_mod, true, true);
+    test_imports.configure(b, functions_test_mod, true);
     const functions_tests = b.addTest(.{ .root_module = functions_test_mod, .filters = &.{ "decision functions", "function bindings", "decision provider", "provider quotas" } });
     b.step("functions-test", "Run provider and expression decision function contracts").dependOn(&b.addRunArtifact(functions_tests).step);
 
@@ -292,7 +281,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, admission_api_root, true, true);
+    test_imports.configure(b, admission_api_root, true);
     admission_api_root.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const admission_api_tests = b.addTest(.{
         .root_module = admission_api_root,
@@ -343,7 +332,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, api_http_runtime_test_mod, true, true);
+    test_imports.configure(b, api_http_runtime_test_mod, true);
     api_http_runtime_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
 
     const schema_contract_mod = b.createModule(.{
@@ -351,12 +340,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, schema_contract_mod, true, true);
+    test_imports.configure(b, schema_contract_mod, true);
     schema_contract_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const schema_contract_tests = b.addTest(.{
         .root_module = schema_contract_mod,
         .use_llvm = @import("../../../build_support/embedded/source_owner.zig").llvmBackend(target.result),
-        .filters = selectTestFilters(b, &.{ "relational contract schema parsing uses bounded stack", "relational contract property child traversal", "created nested response allowlists cover generated schemas", "api http public sort capability gate", "logical field public capability ownership" }),
+        .filters = selectTestFilters(b, &.{ "relational contract schema parsing uses bounded stack", "relational contract property child traversal", "created nested response allowlists cover generated schemas", "api http public sort capability gate", "logical field public capability ownership", "schema patch preserves and clears stored v0.3 TTL" }),
     });
     const parser_source = schema_contract_mod.import_table.get("antfly_local_sources").?;
     const parser_selection = b.addOptions();
@@ -379,7 +368,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, embedding_contract_mod, true, true);
+    test_imports.configure(b, embedding_contract_mod, true);
     const embedding_source = embedding_contract_mod.import_table.get("antfly_local_sources").?;
     const embedding_selection = b.addOptions();
     embedding_selection.addOption([]const []const u8, "names", &.{"inference_managed_embedder"});
@@ -396,7 +385,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, api_graph_metric_test_mod, true, true);
+    test_imports.configure(b, api_graph_metric_test_mod, true);
     api_graph_metric_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
 
     const metadata_unit_baseline_root_paths = [_][]const u8{
@@ -417,7 +406,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             .target = target,
             .optimize = optimize,
         });
-        test_imports.configure(b, test_mod.*, true, true);
+        test_imports.configure(b, test_mod.*, true);
         test_mod.*.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     }
     const native_reporter_recovery_tests = b.addTest(.{
@@ -526,7 +515,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, pg_spool_artifact_mod, true, true);
+    test_imports.configure(b, pg_spool_artifact_mod, true);
     pg_spool_artifact_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const pg_spool_artifact_tests = b.addTest(.{
         .root_module = pg_spool_artifact_mod,
@@ -539,7 +528,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     pg_spool_step.dependOn(&run_pg_spool_artifact_tests.step);
 
     const pg_spool_stream_mod = b.createModule(.{ .root_source_file = b.path("pkg/antfly/src/pg_spool_stream_test_root.zig"), .target = target, .optimize = optimize });
-    test_imports.configure(b, pg_spool_stream_mod, true, true);
+    test_imports.configure(b, pg_spool_stream_mod, true);
     pg_spool_stream_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const pg_spool_stream_tests = b.addTest(.{ .root_module = pg_spool_stream_mod, .filters = &.{"pg spool stream"}, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     const run_pg_spool_stream_tests = addFilteredTestRunArtifact(b, pg_spool_stream_tests);
@@ -549,7 +538,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     pgoutput_step.dependOn(&run_pgoutput_tests.step);
 
     const history_control_entry_mod = b.createModule(.{ .root_source_file = b.path("pkg/antfly/src/history_control_entry_test_root.zig"), .target = target, .optimize = optimize });
-    test_imports.configure(b, history_control_entry_mod, true, true);
+    test_imports.configure(b, history_control_entry_mod, true);
     history_control_entry_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const history_control_entry_tests = b.addTest(.{ .root_module = history_control_entry_mod, .filters = &.{ "history control entry", "source producer closure entry", "source legacy terminal", "source legacy inventory", "source producer closure ingress", "source producer control", "history root control outcome", "history root control driver", "history root control observation", "history root discovery", "history page ingress", "history feed metadata port", "raft batch", "raft protocol barrier", "ordered artifact merge adoption" }, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     const source_plan_entry_tests = b.addTest(.{ .root_module = history_control_entry_mod, .filters = &.{"source plan entry"}, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
@@ -563,7 +552,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_history_control_entry_tests = b.addRunArtifact(history_control_entry_tests);
     b.step("history-control-entry-test", "Verify bounded fail-closed ordered retention envelopes").dependOn(&run_history_control_entry_tests.step);
     const completion_plan_mod = b.createModule(.{ .root_source_file = b.path("pkg/antfly/src/completion_plan_test_root.zig"), .target = target, .optimize = optimize });
-    test_imports.configure(b, completion_plan_mod, true, true);
+    test_imports.configure(b, completion_plan_mod, true);
     completion_plan_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const completion_plan_tests = b.addTest(.{ .root_module = completion_plan_mod, .filters = &.{"completion frozen plan"}, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     const run_completion_plan_tests = b.addRunArtifact(completion_plan_tests);
@@ -909,7 +898,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, rewrite_name_admission_mod, true, true);
+    test_imports.configure(b, rewrite_name_admission_mod, true);
     const rewrite_name_admission_tests = b.addTest(.{
         .root_module = rewrite_name_admission_mod,
         .filters = &.{ "relational integrity restore staging rewrite intent binds original schema source pin and immutable target", "metadata raft apply store generated primary rewrite cannot reserve names or jobs below capability", "system catalog relation namespace transaction generated addition races publish and recover under activated occupancy", "metadata raft apply store activated primary rewrite" },
@@ -922,7 +911,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, relation_command_test_mod, true, true);
+    test_imports.configure(b, relation_command_test_mod, true);
     const relation_command_tests = b.addTest(.{ .root_module = relation_command_test_mod, .filters = &.{"system catalog relation"} });
     b.step("system-catalog-reconciliation-command-test", "Verify bounded catalog control framing and decoder/activation floors")
         .dependOn(&b.addRunArtifact(relation_command_tests).step);
@@ -931,7 +920,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, relation_worker_test_mod, true, true);
+    test_imports.configure(b, relation_worker_test_mod, true);
     const relation_worker_tests = b.addTest(.{ .root_module = relation_worker_test_mod, .filters = &.{ "relation reconciliation worker", "relation publication preparation", "relation publication proof pool" } });
     b.step("system-catalog-reconciliation-worker-test", "Verify bounded publication preparation and capability-preserving coordinator scheduling")
         .dependOn(&b.addRunArtifact(relation_worker_tests).step);
@@ -1030,7 +1019,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, row_filter_test_mod, true, true);
+    test_imports.configure(b, row_filter_test_mod, true);
     row_filter_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const row_filter_tests = b.addTest(.{
         .root_module = row_filter_test_mod,
@@ -1055,7 +1044,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, schema_recovery_mod, true, true);
+    test_imports.configure(b, schema_recovery_mod, true);
     schema_recovery_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const schema_recovery_tests = b.addTest(.{
         .root_module = schema_recovery_mod,
@@ -1256,7 +1245,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             .target = target,
             .optimize = optimize,
         });
-        test_imports.configure(b, test_mod.*, true, true);
+        test_imports.configure(b, test_mod.*, true);
         test_mod.*.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     }
 
@@ -1265,7 +1254,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, raft_harness_test_mod, true, true);
+    test_imports.configure(b, raft_harness_test_mod, true);
     raft_harness_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
 
     const introducer_test_mod = b.createModule(.{
@@ -1273,7 +1262,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, introducer_test_mod, true, true);
+    test_imports.configure(b, introducer_test_mod, true);
 
     const data_consumer_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/data_runtime_test_root.zig"),
@@ -1283,7 +1272,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     test_imports.configureConsumer(b, data_consumer_module);
     // Control-plane session/lease stores also support the legacy engine. This
     // does not expose the physical DB owner to the consumer compilation unit.
-    @import("../../../build_support/embedded/storage.zig").configureLmdb(b, data_consumer_module, lmdb_engine_mod, true);
     data_consumer_module.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
     data_consumer_module.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
     // HA replication test fixtures in data/runtime.zig construct a real
@@ -1295,7 +1283,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, data_implementation_module, true, true);
+    test_imports.configure(b, data_implementation_module, true);
     for ([_]*std.Build.Module{ data_consumer_module, data_implementation_module }) |module| {
         module.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
         const auth = b.createModule(.{
@@ -1344,7 +1332,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, raft_runtime_test_mod, true, true);
+    test_imports.configure(b, raft_runtime_test_mod, true);
     raft_runtime_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
 
     const raft_restore_test_mod = b.createModule(.{
@@ -1352,7 +1340,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, raft_restore_test_mod, true, true);
+    test_imports.configure(b, raft_restore_test_mod, true);
     raft_restore_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
 
     const filesystem_capacity_test_mod = b.createModule(.{
@@ -1360,14 +1348,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, filesystem_capacity_test_mod, true, true);
+    test_imports.configure(b, filesystem_capacity_test_mod, true);
 
     const data_storage_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/data_storage_test_root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, data_storage_test_mod, true, true);
+    test_imports.configure(b, data_storage_test_mod, true);
     data_storage_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
 
     const usermgr_storage_lib_mod = b.createModule(.{
@@ -1434,7 +1422,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, api_artifact_reprocess_jobs_test_mod, true, true);
+    test_imports.configure(b, api_artifact_reprocess_jobs_test_mod, true);
     api_artifact_reprocess_jobs_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const api_artifact_reprocess_jobs_tests = b.addTest(.{
         .root_module = api_artifact_reprocess_jobs_test_mod,
@@ -1468,7 +1456,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, api_restore_jobs_test_mod, true, true);
+    test_imports.configure(b, api_restore_jobs_test_mod, true);
     const restore_owner_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/storage_restore_owner_test_root.zig"),
         .target = target,
@@ -1476,7 +1464,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     var restore_source_imports = test_imports;
     restore_source_imports.runtime = @import("lake_execution_tests.zig").sourceImports(b, antfly_imports);
-    restore_source_imports.configure(b, restore_owner_test_mod, true, true);
+    restore_source_imports.configure(b, restore_owner_test_mod, true);
     const restore_owner_tests = b.addTest(.{
         .root_module = restore_owner_test_mod,
         .filters = &.{ "restore owner SQL population", "restore owner verified decoder", "restore owner independent repository snapshot", "restore decoder", "relational integrity portable decoder resumes bounded row pages across LSM reopen", "relational integrity topology durable backup seal survives restart and later writes", "relational integrity historical restore stays fenced while coherent HA seed preserves namespace", "relational integrity accepted generation survives restart and bounded two-phase GC", "mapped restore admission" },
@@ -1494,7 +1482,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, relational_index_system_mod, true, true);
+    test_imports.configure(b, relational_index_system_mod, true);
     const relational_index_system_tests = b.addTest(.{
         .root_module = relational_index_system_mod,
         .filters = &.{ "relational index system", "relational index records", "relational rows snapshot", "ordinal typed projection", "ordinal native SQL" },
@@ -1756,7 +1744,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         },
     });
     const index_document_producer_mod = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/asset_producer_runtime.zig"), .target = target, .optimize = optimize });
-    test_imports.configure(b, index_document_producer_mod, true, true);
+    test_imports.configure(b, index_document_producer_mod, true);
     index_document_producer_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const reader_discovery_tests = b.addTest(.{
         .root_module = index_document_producer_mod,
@@ -1768,13 +1756,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-transcriber-credentials-test", "Verify native STT credentials, source ownership and batching").dependOn(&b.addRunArtifact(transcriber_credential_tests).step);
     const asset_inference_connection_tests = b.addTest(.{
         .root_module = index_document_producer_mod,
-        .filters = &.{ "asset producer runtime resolves native extraction", "asset producer runtime resolves an inference connection", "asset producer runtime resolves a managed reader connection" },
+        .filters = &.{
+            "asset producer runtime resolves native extraction",
+            "asset producer runtime retains shared extractor attribution",
+            "asset producer runtime single extractor response",
+            "asset producer runtime typed extractor response parsing",
+            "asset producer runtime resolves an inference connection",
+            "asset producer runtime resolves a managed reader connection",
+        },
     });
     b.step("antfly-asset-inference-connection-test", "Verify managed connections for asset generation and extraction").dependOn(&b.addRunArtifact(asset_inference_connection_tests).step);
     const index_document_producer_tests = b.addTest(.{ .root_module = index_document_producer_mod, .filters = &.{"index document checkpoint producer"} });
     b.step("antfly-index-document-producer-test", "Verify native indexed document checkpoint propagation and final replay").dependOn(&b.addRunArtifact(index_document_producer_tests).step);
     const index_document_checkpoint_mod = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/storage/db/enrichment/document_checkpoints.zig"), .target = target, .optimize = optimize });
-    test_imports.configure(b, index_document_checkpoint_mod, true, true);
+    test_imports.configure(b, index_document_checkpoint_mod, true);
     const index_document_checkpoint_tests = b.addTest(.{ .root_module = index_document_checkpoint_mod, .filters = &.{"index document checkpoint"} });
     b.step("antfly-index-document-checkpoint-test", "Verify index-owned document replay, fencing and bounded collection").dependOn(&b.addRunArtifact(index_document_checkpoint_tests).step);
     const api_document_runs_tests = b.addTest(.{
@@ -1826,7 +1821,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, portable_backup_test_mod, true, true);
+    test_imports.configure(b, portable_backup_test_mod, true);
     const portable_backup_tests = b.addTest(.{
         .root_module = portable_backup_test_mod,
         .filters = &.{
@@ -1895,11 +1890,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, generating_test_mod, true, true);
+    test_imports.configure(b, generating_test_mod, true);
     generating_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
-    generating_test_mod.addAnonymousImport("lmdb_vopr_source", .{
-        .root_source_file = b.path("lib/lmdb/src/lmdb_vopr.zig"),
-    });
     const lib_generating_runtime_tests = b.addTest(.{
         .root_module = generating_test_mod,
         .filters = &.{
@@ -2088,7 +2080,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, remote_content_owner_provider_mod, false, true);
+    test_imports.configure(b, remote_content_owner_provider_mod, true);
     const remote_content_owner_provider = @import("../../../build_support/embedded/shared_library.zig").addProviderArchive(
         b,
         remote_content_owner_provider_mod,
@@ -2100,7 +2092,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, remote_content_adapter_test_mod, false, true);
+    test_imports.configure(b, remote_content_adapter_test_mod, true);
     antfly_imports.storage_boundary.configureProfile(remote_content_adapter_test_mod, true, false, .owner);
     remote_content_adapter_test_mod.linkLibrary(remote_content_owner_provider);
     const remote_content_adapter_tests = b.addTest(.{
@@ -2146,7 +2138,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, shard_ops_provider_mod, true, true);
+    test_imports.configure(b, shard_ops_provider_mod, true);
     const shard_ops_provider = b.addLibrary(.{
         .name = "shard-ops-abi-test-provider",
         .use_llvm = @import("../../../build_support/embedded/source_owner.zig").llvmBackend(target.result),
@@ -2158,9 +2150,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    // The provider owns the C implementation; the consumer needs only its
-    // declarations. Linking both copies duplicates LMDB's global symbols.
-    test_imports.configure(b, shard_ops_test_mod, false, true);
+    test_imports.configure(b, shard_ops_test_mod, true);
     shard_ops_test_mod.linkLibrary(shard_ops_provider);
     const shard_ops_tests = b.addTest(.{
         .root_module = shard_ops_test_mod,
@@ -2175,7 +2165,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, api_cluster_secret_status_test_mod, true, true);
+    test_imports.configure(b, api_cluster_secret_status_test_mod, true);
     api_cluster_secret_status_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const api_cluster_secret_status_tests = b.addTest(.{
         .root_module = api_cluster_secret_status_test_mod,
@@ -2765,7 +2755,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "retrieval agent generation requires a canonical generator when the step is present",
         "retrieval agent authenticated row filter conjoins generated filter",
         "query builder infers graph multi hop pattern from intent",
-        "query builder maps canonical graph queries and ignores legacy expansion",
+        "query builder maps canonical graph queries",
         "retrieval root scan pushes row inclusion and exclusion predicates into one filter",
         "retrieval contains filter treats wildcard operators as literals",
         "api query contract graph evaluation preserves base hit paging and shard windows",
@@ -2912,15 +2902,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "remote canonical graph result stats and aggregate exactness fail closed",
         "api query contract preserves algebraic graph path provenance",
         "api query contract owns the admitted graph wire for exact proxying",
-        "api query contract preserves opaque legacy graph operation names",
-        "graph wire envelope capture normalizes nulls and escaped dialect names",
-        "graph wire envelope validates dialect and exact operation set once",
+
+        "graph wire envelope validates canonical and removed fields",
+        "graph wire envelope validates exact operation set once",
         "graph wire envelope preserves allocator failures",
-        "graph response format uses admitted metadata and fails closed on plan drift",
-        "deprecated graph search preserves its response envelope",
-        "admitted graph dialect drives the owned deprecation signal",
+        "graph response encoding checks admitted operations for plan drift",
+
         "canonical graph contract rejects modes without exact public execution",
-        "generated stateful graph result union decodes pre-discriminator legacy responses",
+
         "api query contract preflight summarizes query lanes and result refs",
         "parse supported graph queries accepts pattern requests",
         "graph node filters reject analyzer-backed text clauses",
@@ -3115,8 +3104,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx schema patch merges at the authority and accepts version zero ETag",
         "httpx relational row query mutation endpoints enforce exact versions and schema epochs",
         "httpx SQL",
-        "api.sql_execution",
-        "api.sql_pgwire",
+        "api.sql.execution.execution.",
+        "api.sql.transport.pgwire.",
         "SQL schema cache",
         "SQL catalog",
         "SQL policy DDL",
@@ -3233,6 +3222,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx inference connection preserves upstream retry guidance",
         "api http client preserves exact-group join unavailability and absence",
         "api http client distinguishes invalid restore sources from retryable owners",
+        "distributed join rejects a delayed",
         "distributed join translates native and borrowed deadline boundaries",
         "distributed join context forwards one absolute deadline to every query callback",
         "distributed graph translates native worker and catalog deadline boundaries",
@@ -3324,6 +3314,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "native memory HTTP validates route and space without loading a model",
         "native memory HTTP and MCP share persistent storage and private provenance",
     };
+    const cold_serving_tests = b.addTest(.{
+        .root_module = api_http_runtime_test_mod,
+        .filters = &.{"cold serving"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-cold-serving-test", "Check cold catalog, document and group admission without a workload replay")
+        .dependOn(&addFilteredTestRunArtifact(b, cold_serving_tests).step);
+
     const read_availability_tests = b.addTest(.{
         .root_module = api_http_runtime_test_mod,
         .filters = read_availability_filters,
@@ -3428,6 +3426,22 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const execution_budget_step = b.step("antfly-api-execution-budget-test", "Verify public deadlines and SQL engine budgets");
     execution_budget_step.dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, execution_budget_tests, execution_budget_filters).step);
+    const pooled_read_filters = &.{
+        "distributed join finalizer imports cached result",
+        "distributed join group-local hit pagination",
+        "distributed join rejects a delayed",
+        "SQL pgwire datetime parameter conversion",
+        "SQL pgwire native COPY originals",
+        "SQL pgwire native prepared streams",
+        "SQL pgwire retained reads track the serving policy",
+    };
+    const pooled_read_tests = b.addTest(.{
+        .root_module = api_http_runtime_test_mod,
+        .filters = selectTestFilters(b, pooled_read_filters),
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-pooled-read-test", "Verify pgwire and distributed join publication after waits")
+        .dependOn(&addFilteredTestRunArtifact(b, pooled_read_tests).step);
     const routing_deadline_filters = &.{ "public execution routing budgets", "metadata routing server converts relative budget to local deadline", "system catalog forwarding retains its executor clock" };
     const routing_deadline_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
@@ -3532,7 +3546,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, secret_backend_test_mod, true, true);
+    test_imports.configure(b, secret_backend_test_mod, true);
     secret_backend_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const secret_backend_tests = b.addTest(.{
         .name = "secret-backends-tests",
@@ -3556,7 +3570,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, lite_native_test_mod, true, true);
+    test_imports.configure(b, lite_native_test_mod, true);
     lite_native_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const lite_native_tests = b.addTest(.{
         .root_module = lite_native_test_mod,
@@ -3569,6 +3583,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_lite_native_tests = addFilteredTestRunArtifact(b, lite_native_tests);
     const lite_native_test_step = b.step("lite-native-test", "Run Lite native backend tests");
     lite_native_test_step.dependOn(&run_lite_native_tests.step);
+    const storage_contention_bench = b.addTest(.{
+        .root_module = lite_native_test_mod,
+        .filters = &.{"storage contention benchmark"},
+    });
+    b.step("storage-contention-benchmark", "Measure storage contention, retained SQL widening, lake renewals and HTTP response deadlines")
+        .dependOn(&b.addRunArtifact(storage_contention_bench).step);
     const backup_preflight_tests = b.addTest(.{
         .root_module = lite_native_test_mod,
         .filters = &.{ "backup preflight", "canonical JSON", "lite restore staging", "storage.backup_bundle_io.", "storage.backup_bundle." },
@@ -3580,7 +3600,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, lite_reader_test_mod, true, true);
+    test_imports.configure(b, lite_reader_test_mod, true);
     const lite_reader_tests = b.addTest(.{
         .root_module = lite_reader_test_mod,
         .filters = selectTestFilters(b, &.{ "search.search.", "search.query.", "search.scorer.", "search.aggregation.", "datetime.", "index.", "merger.", "segment.", "segment_view.", "section.inverted.", "section.typed_doc_values.", "section.doc_values.", "section.vector_section." }),
@@ -3693,7 +3713,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, maintenance_worker_test_mod, true, true);
+    test_imports.configure(b, maintenance_worker_test_mod, true);
     maintenance_worker_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     maintenance_worker_test_mod.addImport("antfly-zig", antfly_mod);
     maintenance_worker_test_mod.addImport("antfly-client", antfly_client_pkg_mod);
@@ -3721,7 +3741,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, lite_cmd_test_mod, true, true);
+    test_imports.configure(b, lite_cmd_test_mod, true);
     lite_cmd_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const lite_cmd_usermgr_storage_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/usermgr/storage_imports.zig"),
@@ -3750,10 +3770,15 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const recall_test_step = b.step("antfly-storage-vectorindex-recall-test", "Run HBC vector recall quality tests");
 
+    // Managed Raft snapshot tests and full-cluster VOPR both call the real
+    // storage owner. Isolate their provider links from ordinary unit tests.
+    var full_cluster_vopr_consumer_mod_copies: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
+    const full_cluster_vopr_consumer_mod = @import("../../../build_support/antfly/test_partitions.zig").cloneModule(b, antfly_test_mod, &full_cluster_vopr_consumer_mod_copies);
+    @import("../../../build_support/embedded/source_owner.zig").adopt(full_cluster_vopr_consumer_mod);
     const raft_unit_default_filters = [_][]const u8{ "raft.", "trace files preserve overlapping producers" };
     const raft_unit_tests = b.addTest(.{
         .name = "raft-unit-tests",
-        .root_module = antfly_test_mod,
+        .root_module = full_cluster_vopr_consumer_mod,
         .max_rss = @import("runtime_memory.zig").testCompileMaxRss("raft-unit-tests", b.graph.host.result, target.result, optimize, if (target.result.os.tag == .macos) 12 * 1024 * 1024 * 1024 else 0),
         .filters = selectTestFilters(b, &raft_unit_default_filters),
     });
@@ -3769,7 +3794,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, raft_read_gate_test_mod, true, true);
+    test_imports.configure(b, raft_read_gate_test_mod, true);
     const raft_read_gate_tests = b.addTest(.{
         .root_module = raft_read_gate_test_mod,
         .filters = &.{"raft.read_gate."},
@@ -3923,7 +3948,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, raft_storage_test_mod, true, true);
+    test_imports.configure(b, raft_storage_test_mod, true);
     const raft_storage_runtime_filters = selectTestFilters(b, &.{
         "raft.storage.file_snapshot_store.",
         "raft.storage.native_snapshot.",
@@ -4157,7 +4182,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, cloudflare_host_mod, true, true);
+    test_imports.configure(b, cloudflare_host_mod, true);
     const cloudflare_host_tests = b.addTest(.{
         .root_module = cloudflare_host_mod,
         .filters = &.{ "serverless live", "serverless indexed", "serverless visibility", "serverless query cursors", "serverless mutation decoder", "serverless embedding checkpoints" },
@@ -4167,7 +4192,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, cloudflare_host_tests).step);
 
     const object_wal_mod = b.createModule(.{ .root_source_file = b.path("pkg/antfly/src/object_wal_test_root.zig"), .target = target, .optimize = optimize });
-    test_imports.configure(b, object_wal_mod, true, true);
+    test_imports.configure(b, object_wal_mod, true);
     const object_wal_tests = b.addTest(.{
         .root_module = object_wal_mod,
         // Cache imports reach the archive engine too. Keep this owner focused
@@ -4206,7 +4231,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // The page engine is shared with Lite/object-store users. Dependency
     // module tests need their own compilation root after the extraction.
     const ordered_tree_mod = b.createModule(.{ .root_source_file = b.path("lib/objectstore/src/ordered_tree.zig"), .target = target, .optimize = optimize });
-    test_imports.configure(b, ordered_tree_mod, true, true);
+    test_imports.configure(b, ordered_tree_mod, true);
     const ordered_tree_tests = b.addTest(.{ .root_module = ordered_tree_mod, .filters = &.{"serverless"}, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     const run_ordered_tree_tests = addFilteredTestRunArtifactWithRuntimeFilters(b, ordered_tree_tests, &.{"serverless"});
     serverless_test_step.dependOn(&run_ordered_tree_tests.step);
@@ -4216,7 +4241,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     object_store_test_step.dependOn(&run_ordered_tree_tests.step);
     for ([_]struct { path: []const u8, filter: []const u8 }{ .{ .path = "lib/objectstore/src/immutable_log.zig", .filter = "immutable log" }, .{ .path = "lib/objectstore/src/transactional_store.zig", .filter = "object-native" } }) |suite| {
         const mod = b.createModule(.{ .root_source_file = b.path(suite.path), .target = target, .optimize = optimize });
-        test_imports.configure(b, mod, true, true);
+        test_imports.configure(b, mod, true);
         const tests = b.addTest(.{ .root_module = mod, .filters = &.{suite.filter}, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
         const run = addFilteredTestRunArtifactWithRuntimeFilters(b, tests, &.{suite.filter});
         object_store_test_step.dependOn(&run.step);
@@ -4228,7 +4253,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, document_facts_test_mod, true, true);
+    test_imports.configure(b, document_facts_test_mod, true);
     document_facts_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const document_facts_tests = b.addTest(.{
         .root_module = document_facts_test_mod,
@@ -4259,7 +4284,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, graph_page_test_mod, true, true);
+    test_imports.configure(b, graph_page_test_mod, true);
     graph_page_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const graph_page_tests = b.addTest(.{
         .root_module = graph_page_test_mod,
@@ -4276,7 +4301,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, serverless_manifest_test_mod, true, true);
+    test_imports.configure(b, serverless_manifest_test_mod, true);
     serverless_manifest_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const serverless_manifest_tests = b.addTest(.{
         .root_module = serverless_manifest_test_mod,
@@ -4302,11 +4327,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, serverless_runtime_test_mod, true, true);
+    test_imports.configure(b, serverless_runtime_test_mod, true);
     serverless_runtime_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const serverless_runtime_tests = b.addTest(.{
         .root_module = serverless_runtime_test_mod,
-        .filters = selectTestFilters(b, &.{ "managed runtime", "background publisher" }),
+        .filters = selectTestFilters(b, &.{ "managed runtime", "background publisher", "serverless named producers" }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_serverless_runtime_tests = addFilteredTestRunArtifact(b, serverless_runtime_tests);
@@ -4317,14 +4342,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, lake_scaffold_test_mod, true, true);
+    test_imports.configure(b, lake_scaffold_test_mod, true);
     lake_scaffold_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const source_transaction_lake_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/lake_scaffold_test_root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, source_transaction_lake_mod, true, true);
+    test_imports.configure(b, source_transaction_lake_mod, true);
     const source_transaction_lake_source = source_transaction_lake_mod.import_table.get("antfly_local_sources").?;
     const source_transaction_lake_selection = b.addOptions();
     source_transaction_lake_selection.addOption([]const []const u8, "names", &.{"serverless_external_source_mod"});
@@ -4354,7 +4379,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     var lake_integration_imports = test_imports;
     lake_integration_imports.runtime = @import("lake_execution_tests.zig").sourceImports(b, antfly_imports);
-    lake_integration_imports.configure(b, lake_integration_mod, true, true);
+    lake_integration_imports.configure(b, lake_integration_mod, true);
     lake_integration_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const lake_integration_tests = b.addTest(.{
         .root_module = lake_integration_mod,
@@ -4383,7 +4408,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, lake_vacuum_mod, true, true);
+    test_imports.configure(b, lake_vacuum_mod, true);
     lake_vacuum_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const lake_vacuum_tests = b.addTest(.{
         .root_module = lake_vacuum_mod,
@@ -4396,7 +4421,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, text_frontier_mod, true, true);
+    test_imports.configure(b, text_frontier_mod, true);
     text_frontier_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const text_frontier_tests = b.addTest(.{
         .root_module = text_frontier_mod,
@@ -4414,7 +4439,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, native_source_mod, true, true);
+    test_imports.configure(b, native_source_mod, true);
     const native_source_filters = selectTestFilters(b, &.{"external lake execution"});
     const native_source_tests = b.addTest(.{
         .root_module = native_source_mod,
@@ -4428,7 +4453,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, recent_native_mod, true, true);
+    test_imports.configure(b, recent_native_mod, true);
     const recent_native_tests = b.addTest(.{
         .root_module = recent_native_mod,
         .filters = &.{"external lake bounded WAL native"},
@@ -4442,7 +4467,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, filtered_topk_mod, true, true);
+    test_imports.configure(b, filtered_topk_mod, true);
     const filtered_topk_tests = b.addTest(.{
         .root_module = filtered_topk_mod,
         .filters = &.{ "producer top k", "logical value borrowed", "deferred membership refines", "PostingsIterator advanceTo", "observed physical ordering", "streaming boolean", "search.scorer.", "sparse exclusion masks", "public ordering seeks complete ties", "public tie row cursors", "warm tie pagination", "sparse predicate planning", "text statistics", "necessary term routing", "retained closure", "dynamic exact keys" },
@@ -4456,12 +4481,24 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // empty local-owner selection or importing a second copy of the engine.
     const run_ordered_rank_tests = addFilteredTestRunArtifactWithRuntimeFilters(b, ordered_tree_tests, &.{"rank cursors"});
     filtered_topk_step.dependOn(&run_ordered_rank_tests.step);
+    const lake_renewal_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/lake_renewal_benchmark.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configure(b, lake_renewal_mod, true);
+    const remote_renewals = b.addRunArtifact(b.addTest(.{
+        .root_module = lake_renewal_mod,
+        .filters = &.{"remote lake renewal benchmark"},
+    }));
+    remote_renewals.has_side_effects = true;
+    b.step("remote-lake-renewal-benchmark", "Measure lake renewals against ANTFLY_LAKE_BENCH_URI").dependOn(&remote_renewals.step);
     const lake_refinement_bench_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/lake_refinement_bench_root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, lake_refinement_bench_mod, true, true);
+    test_imports.configure(b, lake_refinement_bench_mod, true);
     lake_refinement_bench_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const lake_refinement_bench = b.addTest(.{ .root_module = lake_refinement_bench_mod, .filters = &.{"native dictionary refinement benchmark"} });
     b.step("lake-native-refinement-bench", "Compare repeated and reused native Parquet dictionary decoding").dependOn(&b.addRunArtifact(lake_refinement_bench).step);
@@ -4540,7 +4577,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const api_tests_addTests_result = api_tests.addTests(b, .{
         .api_http_runtime_test_mod = api_http_runtime_test_mod,
-        .lmdb_engine = lmdb_engine_mod,
         .vopr = vopr_mod,
         .optimize = optimize,
         .openapi_root_check = openapi_root_check,
@@ -4837,7 +4873,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     // The root file-imports cli_root.zig, which reaches storage and runtime
     // sources that need the same module graph as the full test module.
-    test_imports.configure(b, standby_cli_test_mod, true, true);
+    test_imports.configure(b, standby_cli_test_mod, true);
     standby_cli_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     standby_cli_test_mod.addImport("antfly-zig", antfly_mod);
     const standby_cli_tests = b.addTest(.{
@@ -5050,6 +5086,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db chunked dense enrichment replays cached artifacts after dense reset without re-embedding",
             "db restore dense rebuild publishes mixed progress before worker wait",
             "index repair state root-generation reset atomically rebinds replacement debt",
+            "index repair state reads inherited v7 and v12 checkpoints",
+            "index repair state rejects retired checkpoints with valid checksums",
             "index repair state persists through backend storage",
             "index repair state persists intent and provisional replay pin atomically",
             "index generation manifest is durable and fenced by identity",
@@ -5078,6 +5116,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db document artifact child range batch atomically tracks dense artifact counters",
             "db ttl delete callback atomically removes dense artifacts and updates repair counters",
             "db replay skips a missing dense artifact after its source document was deleted",
+            "db dense checksum failure on reopen preserves primary reads and journal debt",
             "db replay blocks dense embedding writes when artifact payload is missing",
             "db replay blocks and preserves corrupt dense embedding artifacts",
             "db repeated replay preserves nonblocking dense artifact repair intent",
@@ -5159,6 +5198,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     dense_index_lifecycle_regression_step.dependOn(&run_dense_index_repair_status_tests.step);
     dense_index_lifecycle_regression_step.dependOn(&run_dense_index_repair_runtime_tests.step);
 
+    const cold_split_tests = b.addTest(.{
+        .root_module = antfly_test_mod,
+        .filters = &.{ "replay matrix reads exact native base", "dense split matrix reads inline primary", "dense vector block physical order", "independent maintenance" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-cold-split-test", "Check dense maintenance reads and replay generation fences")
+        .dependOn(&addFilteredTestRunArtifact(b, cold_split_tests).step);
     const dense_inline_coverage_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{ "db inline dense generation remains rebuilding until outcomes cover the live corpus", "applied sequence coalescer", "db dense artifact repair retains one source cut", "db vector indexes combine direct document and chunk-backed artifact sources", "dense repair read retains source cut", "dense repair primary matrix", "dense repair native WAL", "replay matrix reads exact native base", "db field vector repair", "db restart automatically resumes pinned explicit dense generation rebuild", "native rerank", "native read scratch pool", "native residual scratch", "dense vector load session caches decoded" },
@@ -5458,20 +5504,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("transaction-runtime-regression-test", "Check transaction identity, recovery clocks, and safe stateless retries").dependOn(&addCuratedTestRunArtifact(b, transaction_runtime_regressions, transaction_runtime_filters).step);
-    // This whole "full cluster"/"production cluster" VOPR family boots the
-    // real metadata and data-plane harness, which reaches the production
-    // storage owner through storage.kernel_owner_client the same way the
-    // server does; VoprIo only swaps the simulated transport underneath it.
-    // Give the family its own clone of antfly_test_mod (not the shared
-    // module every other unit test compiles against) so only these compiles
-    // pull in the storage-kernel/enrichment-compute/inference provider
-    // archives as a link prerequisite. The clone must be recursive (not just
-    // the top-level module): antfly_test_mod reaches usermgr_storage_test_mod,
-    // which imports antfly_test_mod back as "antfly_root", so a shallow clone
-    // would make pkg/antfly/src/root.zig the root of two live modules at once.
-    var full_cluster_vopr_consumer_mod_copies: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
-    const full_cluster_vopr_consumer_mod = @import("../../../build_support/antfly/test_partitions.zig").cloneModule(b, antfly_test_mod, &full_cluster_vopr_consumer_mod_copies);
-    @import("../../../build_support/embedded/source_owner.zig").adopt(full_cluster_vopr_consumer_mod);
     const vopr_runtime_regression_tests = b.addTest(.{
         .root_module = full_cluster_vopr_consumer_mod,
         .filters = &.{
@@ -6622,7 +6654,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, template_test_mod, false, true);
+    test_imports.configure(b, template_test_mod, true);
     const lib_template_tests = b.addTest(.{
         .root_module = template_test_mod,
         .filters = b.option([]const []const u8, "template-test-filter", "Compile only selected template test names") orelse &.{},
@@ -6638,7 +6670,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, audio_test_mod, false, true);
+    test_imports.configure(b, audio_test_mod, true);
     const lib_audio_tests = b.addTest(.{
         .root_module = audio_test_mod,
     });
@@ -6658,7 +6690,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     var standalone_runtime_imports = test_imports;
     standalone_runtime_imports.runtime.build_options = standalone_runtime_build_options;
-    standalone_runtime_imports.configure(b, standalone_runtime_test_mod, true, true);
+    standalone_runtime_imports.configure(b, standalone_runtime_test_mod, true);
     standalone_runtime_test_mod.addImport("antfly_openapi_specs", standalone_runtime_imports.runtime.embedded_openapi);
     const usermgr_storage_standalone_runtime_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/usermgr/storage_imports.zig"),
@@ -6676,7 +6708,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    standalone_runtime_imports.configure(b, system_catalog_standalone_test_mod, true, true);
+    standalone_runtime_imports.configure(b, system_catalog_standalone_test_mod, true);
     system_catalog_standalone_test_mod.addImport("antfly_openapi_specs", standalone_runtime_imports.runtime.embedded_openapi);
     const catalog_usermgr_storage_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/usermgr/storage_imports.zig"),
@@ -6770,7 +6802,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    standalone_runtime_imports.configure(b, lib_standalone_runtime_test_mod, true, true);
+    standalone_runtime_imports.configure(b, lib_standalone_runtime_test_mod, true);
     lib_standalone_runtime_test_mod.addImport("antfly_openapi_specs", standalone_runtime_imports.runtime.embedded_openapi);
     const usermgr_storage_lib_standalone_runtime_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/usermgr/storage_imports.zig"),
@@ -6789,10 +6821,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "privacy standalone progress retains routing and join planning generations",
             "privacy standalone compact bindings refresh on policy publication and survive progress",
             "standalone metadata admission observes cancellation",
+            "standalone lifecycle read cancels",
             "standalone.runtime.test.system catalog",
             "catalog.domain.",
             "standalone runtime local generator accepts media url data uris",
             "standalone runtime local dense embed preserves borrowed binary media",
+            "standalone inference response cancellation retires host ownership",
+            "standalone provider adapters carry caller progress and document storage",
             "standalone encoded reader ABI round trips borrowed payloads",
             "standalone raster reader ABI preserves borrowed strided pages and identity",
             "standalone runtime local generator preflights mixed resident media exactly",
@@ -6813,7 +6848,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "parse cli accepts HA primary sync policy flags",
             "promoted HA primary retains exact predecessor startup provenance",
             "parse cli accepts HA standby runtime flags",
-            "deprecated --ha-* flags remain aliases for --hot-standby-* flags",
+
             "standalone HA standby replication flags require upstream and slot",
             "standalone HA string classifier distinguishes missing padded and valid values",
             "standalone HA runtime rejects ambiguous role flags",
@@ -6907,7 +6942,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = lib_standalone_runtime_test_mod,
         .filters = &.{"standalone native index owner catalog calls preserve authority and capability barriers"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .max_rss = @as(usize, if (target.result.os.tag == .macos) 18 else 7) * 1024 * 1024 * 1024,
+        .max_rss = @as(usize, if (target.result.os.tag == .macos) 18 else if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) 14 else 7) * 1024 * 1024 * 1024,
     });
     if (options.antfly_imports.shared_inference_core)
         @import("../../../build_support/embedded/source_owner.zig").registerLocalProvider(native_schema_submission_tests.executable.root_module, options.native_inference);
@@ -6931,7 +6966,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    standalone_runtime_imports.configure(b, standalone_initial_fk_test_mod, true, true);
+    standalone_runtime_imports.configure(b, standalone_initial_fk_test_mod, true);
     standalone_runtime_imports.runtime.storage_boundary.configureProfile(standalone_initial_fk_test_mod, true, true, .all);
     standalone_initial_fk_test_mod.addImport("antfly_openapi_specs", standalone_runtime_imports.runtime.embedded_openapi);
     const usermgr_storage_initial_fk_test_mod = b.createModule(.{
@@ -6983,7 +7018,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    standalone_runtime_imports.configure(b, standalone_policy_ha_test_mod, true, true);
+    standalone_runtime_imports.configure(b, standalone_policy_ha_test_mod, true);
     standalone_runtime_imports.runtime.storage_boundary.configureProfile(standalone_policy_ha_test_mod, false, true, .all);
     standalone_policy_ha_test_mod.addImport("antfly_openapi_specs", standalone_runtime_imports.runtime.embedded_openapi);
     const usermgr_storage_policy_ha_test_mod = b.createModule(.{
@@ -7140,7 +7175,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    test_imports.configure(b, server_db_test_mod, true, true);
+    test_imports.configure(b, server_db_test_mod, true);
     const local_recovery_tests = b.addTest(.{
         .root_module = server_db_test_mod,
         .filters = &.{"local transaction recovery"},
@@ -7276,41 +7311,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // The standalone Raft library owns the ready-continuation selection.
     // Preserve its focused target without repeating it in the aggregate.
 
-    const lmdb_unit_tests = b.addTest(.{
-        .root_module = lmdb_engine_mod,
-    });
-    const run_lmdb_unit_tests = b.addRunArtifact(lmdb_unit_tests);
-
-    const lmdb_test_step = b.step("lmdb-test", "Run Zig LMDB port unit tests");
-    lmdb_test_step.dependOn(&run_lmdb_unit_tests.step);
-
-    const storage_lmdb_test_mod = makeLmdbModule(b, "lib/lmdb/src/lmdb.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
-    const storage_lmdb_unit_tests = b.addTest(.{
-        .root_module = storage_lmdb_test_mod,
-    });
-    const run_storage_lmdb_unit_tests = b.addRunArtifact(storage_lmdb_unit_tests);
-
-    const storage_lmdb_test_step = b.step("antfly-storage-lmdb-test", "Run storage/lmdb wrapper unit tests");
-    storage_lmdb_test_step.dependOn(&run_storage_lmdb_unit_tests.step);
-
-    const storage_lmdb_replay_tests = b.addTest(.{
-        .root_module = storage_lmdb_test_mod,
-        .filters = &.{"LMDB replay fixtures stay green"},
-    });
-    const run_storage_lmdb_replay_tests = addFilteredTestRunArtifact(b, storage_lmdb_replay_tests);
-    const storage_lmdb_replay_step = b.step("lmdb-replay-fixtures", "Run only the LMDB replay fixture test");
-    storage_lmdb_replay_step.dependOn(&run_storage_lmdb_replay_tests.step);
-
-    const lmdb_vopr_test_mod = makeLmdbModule(b, "lib/lmdb/src/lmdb_vopr.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
-    lmdb_vopr_test_mod.addImport("vopr", vopr_mod);
-    const lmdb_vopr_tests = b.addTest(.{
-        .root_module = lmdb_vopr_test_mod,
-        .filters = &.{"LMDB VOPR"},
-    });
-    const run_lmdb_vopr_tests = addFilteredTestRunArtifact(b, lmdb_vopr_tests);
-    const lmdb_vopr_test_step = b.step("lmdb-vopr-test", "Run replayable C-versus-Zig LMDB VOPR campaigns");
-    lmdb_vopr_test_step.dependOn(&run_lmdb_vopr_tests.step);
-
     const storage_vopr_runtime_test_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/storage_sim_runtime_root.zig"),
         .target = target,
@@ -7329,18 +7329,31 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const storage_vopr_runtime_test_step = b.step("storage-vopr-runtime-test", "Run storage VOPR runtime and modeled-device tests");
     storage_vopr_runtime_test_step.dependOn(&run_storage_vopr_runtime_tests.step);
 
-    const storage_lmdb_soak_build_options = makeLmdbBuildOptions(b, lmdb_backend, lmdb_evented_async_io, true);
-    const storage_lmdb_soak_engine_mod = makeLmdbEngineModule(b, target, optimize, true, storage_lmdb_soak_build_options, platform_mod);
-    const storage_lmdb_soak_test_mod = makeLmdbModule(b, "lib/lmdb/src/lmdb.zig", target, optimize, storage_lmdb_soak_build_options, storage_lmdb_soak_engine_mod, platform_mod, hash_mod);
-    const storage_lmdb_soak_tests = b.addTest(.{
-        .root_module = storage_lmdb_soak_test_mod,
-        .filters = &.{"LMDB sim soak stays green"},
+    const storage_fixture_promote_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/storage_fixture_promote.zig"),
+        .target = target,
+        .optimize = optimize,
     });
-    const run_storage_lmdb_soak_tests = addFilteredTestRunArtifact(b, storage_lmdb_soak_tests);
-    const storage_lmdb_soak_step = b.step("lmdb-workload-soak", "Run only the legacy LMDB randomized workload soak");
-    storage_lmdb_soak_step.dependOn(&run_storage_lmdb_soak_tests.step);
+    const fixture_format = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("pkg/antfly-embedded/src/storage/sim_fixture.zig"),
+    });
+    storage_fixture_promote_mod.addImport("storage_sim_fixture", fixture_format);
+    const storage_fixture_promote = b.addExecutable(.{
+        .name = "storage_fixture_promote",
+        .root_module = storage_fixture_promote_mod,
+    });
 
-    const docstore_test_mod = makeLmdbModule(b, "pkg/antfly/src/docstore_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const storage_fixture_promote_step = b.step("storage-fixture-promote", "Build and install storage_fixture_promote");
+    storage_fixture_promote_step.dependOn(&b.addInstallArtifact(storage_fixture_promote, .{}).step);
+
+    for ([_]*std.Build.Module{ fixture_format, storage_fixture_promote_mod }) |fixture_mod| {
+        const fixture_tests = b.addTest(.{ .root_module = fixture_mod });
+        storage_vopr_runtime_test_step.dependOn(&b.addRunArtifact(fixture_tests).step);
+    }
+
+    const docstore_test_mod = makeStorageModule(b, "pkg/antfly/src/docstore_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
     antfly_imports.configureRuntimeContracts(docstore_test_mod);
     docstore_test_mod.addImport("bloom", bloom_mod);
     docstore_test_mod.addImport("antfly_pdf", pdf_mod);
@@ -7374,11 +7387,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
     }) });
     const run_committed_frame_tests = b.addRunArtifact(committed_frame_tests);
-    const source_admission_codec_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly-embedded/src/storage/source_admission.zig"),
-        .target = target,
-        .optimize = optimize,
-    }) });
+    const source_admission_codec_tests = b.addTest(.{
+        .root_module = docstore_test_mod,
+        .filters = &.{"source admission"},
+    });
     const run_source_admission_codec_tests = b.addRunArtifact(source_admission_codec_tests);
     b.step("source-admission-codec-test", "Verify bounded durable source receipts and pending replay fencing").dependOn(&run_source_admission_codec_tests.step);
     unit_test_step.dependOn(&run_source_admission_codec_tests.step);
@@ -7427,7 +7439,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("docstore-transaction-debt-test", "Verify epoch-bound atomic transaction debt, bounded legacy reconciliation and invalidation GC")
         .dependOn(&transaction_debt_run.step);
 
-    const vector_payload_bench_mod = makeLmdbModule(b, "pkg/antfly/src/vector_payload_bench.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const vector_payload_bench_mod = makeStorageModule(b, "pkg/antfly/src/vector_payload_bench.zig", target, optimize, build_options, platform_mod, hash_mod);
     antfly_imports.configureRuntimeContracts(vector_payload_bench_mod);
     vector_payload_bench_mod.addImport("bloom", bloom_mod);
     vector_payload_bench_mod.addImport("antfly_vectorindex", vectorindex_mod);
@@ -7437,7 +7449,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const install_vector_payload_bench = b.addInstallArtifact(vector_payload_bench, .{});
     b.step("vector-payload-bench", "Build real-file source payload and hash benchmarks").dependOn(&install_vector_payload_bench.step);
 
-    const vector_payload_test_mod = makeLmdbModule(b, "pkg/antfly/src/vector_payload_store_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const vector_payload_test_mod = makeStorageModule(b, "pkg/antfly/src/vector_payload_store_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
+    vector_payload_test_mod.addImport("antfly_regex", regex_mod);
+    vector_payload_test_mod.addImport("antfly_schema_openapi", options.antfly_imports.schema_openapi);
     vector_payload_test_mod.addImport("antfly_test_error_logs", antfly_imports.storage_boundary.test_error_logs);
     antfly_imports.configureRuntimeContracts(vector_payload_test_mod);
     vector_payload_test_mod.addImport("storage_engine_errors", antfly_imports.storage_boundary.engine_errors);
@@ -7455,7 +7469,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     vector_payload_test_step.dependOn(&run_vector_payload_tests.step);
     // The storage support artifact owns vector payload tests; keep their focused target.
 
-    const native_vector_store_test_mod = makeLmdbModule(b, "pkg/antfly/src/native_vector_store_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const native_vector_store_test_mod = makeStorageModule(b, "pkg/antfly/src/native_vector_store_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
+    native_vector_store_test_mod.addImport("antfly_regex", regex_mod);
+    native_vector_store_test_mod.addImport("antfly_schema_openapi", options.antfly_imports.schema_openapi);
     antfly_imports.configureRuntimeContracts(native_vector_store_test_mod);
     native_vector_store_test_mod.addImport("storage_engine_errors", antfly_imports.storage_boundary.engine_errors);
     native_vector_store_test_mod.addImport("antfly_test_error_logs", antfly_imports.storage_boundary.test_error_logs);
@@ -7463,10 +7479,23 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     native_vector_store_test_mod.addImport("antfly_vectorindex", vectorindex_mod);
     native_vector_store_test_mod.addImport("antfly-json", json_mod);
     native_vector_store_test_mod.addImport("structlog", structlog_mod);
+    const cold_storage_tests = b.addTest(.{
+        .root_module = native_vector_store_test_mod,
+        .filters = &.{ "source vector payloads background checkpoint starts", "sealed vector WAL recovers multiple extents", "source vector payloads published readers and WAL suffix progress", "source vector payloads preparation rechecks eligibility", "vector WAL tail repair unwinds allocation failures" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-cold-storage-test", "Check sealed WAL recovery and foreground writes during checkpoint staging")
+        .dependOn(&addFilteredTestRunArtifact(b, cold_storage_tests).step);
+    const checkpoint_bench = b.addTest(.{
+        .root_module = native_vector_store_test_mod,
+        .filters = &.{"source checkpoint foreground write latency benchmark"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, checkpoint_bench, "install-source-vector-checkpoint-bench", "Install Linux source checkpoint latency benchmark", "source-vector-checkpoint-bench");
     const native_vector_store_tests = b.addTest(.{
         .root_module = native_vector_store_test_mod,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .filters = &.{ "storage.vector_block_store", "vector block", "vector WAL", "native compaction", "sealed vector", "empty vector authority", "owned staged base", "cold projection workers", "source vector payloads adaptive" },
+        .filters = &.{ "storage.vector_block_store", "vector block", "vector WAL", "native compaction", "sealed vector", "empty vector authority", "owned staged base", "cold projection workers", "source vector payloads adaptive", "source vector payloads detached" },
     });
     const run_native_vector_store_tests = b.addRunArtifact(native_vector_store_tests);
     const native_vector_store_test_step = b.step("vector-block-store-test", "Run native vector segment publication and recovery tests");
@@ -7478,7 +7507,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("vector-block-fd-test", "Qualify mapped vector descriptor admission and generation leases").dependOn(&b.addRunArtifact(vector_fd_tests).step);
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, vector_fd_tests, "install-vector-block-fd-tests", "Install descriptor qualification for isolated low-RLIMIT children", "vector-block-fd-tests");
-    const shard_test_mod = makeLmdbModule(b, "pkg/antfly/src/shard_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const shard_test_mod = makeStorageModule(b, "pkg/antfly/src/shard_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
     antfly_imports.configureRuntimeContracts(shard_test_mod);
     shard_test_mod.addImport("bloom", bloom_mod);
     const shard_unit_tests = b.addTest(.{
@@ -7489,7 +7518,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const shard_test_step = b.step("shard-test", "Run storage/shard unit tests");
     shard_test_step.dependOn(&run_shard_unit_tests.step);
 
-    const wal_test_mod = makeLmdbModule(b, "pkg/antfly/src/wal_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const wal_test_mod = makeStorageModule(b, "pkg/antfly/src/wal_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
     antfly_imports.configureRuntimeContracts(wal_test_mod);
     wal_test_mod.addImport("bloom", bloom_mod);
     wal_test_mod.addImport("structlog", structlog_mod);
@@ -7550,10 +7579,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const wal_replay_step = b.step("wal-replay-fixtures", "Run only the WAL replay fixture tests");
     wal_replay_step.dependOn(&run_wal_replay_tests.step);
 
-    const wal_soak_build_options = makeLmdbBuildOptions(b, lmdb_backend, lmdb_evented_async_io, true);
-    const wal_soak_engine_mod = makeLmdbEngineModule(b, target, optimize, true, wal_soak_build_options, platform_mod);
-    const wal_soak_test_mod = makeLmdbModule(b, "pkg/antfly/src/wal_test_root.zig", target, optimize, wal_soak_build_options, wal_soak_engine_mod, platform_mod, hash_mod);
-    antfly_imports.configureRuntimeContracts(wal_soak_test_mod);
+    const storage_soak_build_options = @import("../../../build_support/embedded/storage.zig").makeRootBuildOptions(b, true, false, true, false, false);
+    var storage_soak_imports = antfly_imports;
+    storage_soak_imports.build_options = storage_soak_build_options;
+    const wal_soak_test_mod = makeStorageModule(b, "pkg/antfly/src/wal_test_root.zig", target, optimize, storage_soak_build_options, platform_mod, hash_mod);
+    storage_soak_imports.configure(b, wal_soak_test_mod, true);
     wal_soak_test_mod.addImport("bloom", bloom_mod);
     wal_soak_test_mod.addImport("vopr", vopr_mod);
     const wal_soak_tests = b.addTest(.{
@@ -7564,11 +7594,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const wal_soak_step = b.step("wal-workload-soak", "Run only the legacy WAL randomized workload soak");
     wal_soak_step.dependOn(&run_wal_soak_tests.step);
 
-    const storage_workload_soak_step = b.step("storage-workload-soak", "Run the legacy LMDB and WAL randomized workload soaks");
-    storage_workload_soak_step.dependOn(&run_storage_lmdb_soak_tests.step);
+    const storage_workload_soak_step = b.step("storage-workload-soak", "Run the WAL and persistent-index randomized workload soaks");
     storage_workload_soak_step.dependOn(&run_wal_soak_tests.step);
 
-    const persistent_test_mod = makeLmdbModule(b, "pkg/antfly/src/persistent_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const persistent_test_mod = makeStorageModule(b, "pkg/antfly/src/persistent_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
     antfly_imports.configureRuntimeContracts(persistent_test_mod);
     persistent_test_mod.addImport("antfly_pdf", pdf_mod);
     persistent_test_mod.addImport("bloom", bloom_mod);
@@ -7656,10 +7685,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const persistent_vopr_step = b.step("persistent-vopr-test", "Run persistent modeled-storage VOPR smoke tests");
     persistent_vopr_step.dependOn(&run_persistent_vopr_tests.step);
 
-    const persistent_soak_build_options = makeLmdbBuildOptions(b, lmdb_backend, lmdb_evented_async_io, true);
-    const persistent_soak_engine_mod = makeLmdbEngineModule(b, target, optimize, true, persistent_soak_build_options, platform_mod);
-    const persistent_soak_test_mod = makeLmdbModule(b, "pkg/antfly/src/persistent_test_root.zig", target, optimize, persistent_soak_build_options, persistent_soak_engine_mod, platform_mod, hash_mod);
-    antfly_imports.configureRuntimeContracts(persistent_soak_test_mod);
+    const persistent_soak_test_mod = makeStorageModule(b, "pkg/antfly/src/persistent_test_root.zig", target, optimize, storage_soak_build_options, platform_mod, hash_mod);
+    storage_soak_imports.configure(b, persistent_soak_test_mod, true);
     persistent_soak_test_mod.addImport("bloom", bloom_mod);
     persistent_soak_test_mod.addImport("antfly_fst", fst_mod);
     persistent_soak_test_mod.addImport("antfly_regex", regex_mod);
@@ -7676,7 +7703,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     storage_workload_soak_step.dependOn(&run_persistent_soak_tests.step);
 
-    const index_manager_test_mod = makeLmdbModule(b, "pkg/antfly/src/index_manager_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const index_manager_test_mod = makeStorageModule(b, "pkg/antfly/src/index_manager_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
     // These implementation fixtures use the same dependency composition as
     // the other DB test roots. A hand-maintained subset silently falls behind
     // whenever production code gains a named import or changes source owners.
@@ -7736,7 +7763,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const index_manager_vopr_step = b.step("index-manager-vopr-test", "Run index manager modeled-storage VOPR smoke tests");
     index_manager_vopr_step.dependOn(&run_index_manager_vopr_tests.step);
 
-    const db_test_mod = makeLmdbModule(b, "pkg/antfly/src/db_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const db_test_mod = makeStorageModule(b, "pkg/antfly/src/db_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
     const tables_test_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/document_tables_test_root.zig"),
         .target = target,
@@ -7745,7 +7772,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     antfly_imports.configureEmbedded(b, tables_test_module, true);
     const tabular_tests = b.addTest(.{
         .root_module = tables_test_module,
-        .filters = &.{ "document extraction extracts xlsx", "document table publication", "ordered artifact inventory typed unit payload", "retained OCR backfill", "OCR sampling persisted v5", "page repair" },
+        .filters = &.{ "document extraction extracts xlsx", "document table publication", "ordered artifact inventory typed unit payload", "retained OCR backfill", "OCR sampling persisted v5", "page repair", "partial PDF review", "partial generation grounds", "recovery model requires immutable reader pins" },
     });
     b.step("antfly-document-tables-test", "Verify native structured tables and authenticated unit publication")
         .dependOn(&b.addRunArtifact(tabular_tests).step);
@@ -7867,9 +7894,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     storage_workload_test_step.dependOn(&run_index_manager_workload_tests.step);
 
     const storage_vopr_step = b.step("storage-vopr-test", "Run deterministic storage modeled-time/model-I/O VOPR checks");
-    storage_vopr_step.dependOn(&run_storage_vopr_runtime_tests.step);
+    storage_vopr_step.dependOn(storage_vopr_runtime_test_step);
     storage_vopr_step.dependOn(&run_lib_lsm_vopr_tests.step);
-    storage_vopr_step.dependOn(&run_lmdb_vopr_tests.step);
     storage_vopr_step.dependOn(&run_wal_vopr_tests.step);
     storage_vopr_step.dependOn(&run_persistent_vopr_tests.step);
     storage_vopr_step.dependOn(&run_index_manager_vopr_tests.step);
@@ -8052,7 +8078,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "distributed graph adjacency cache surrenders optional memory",
         "distributed graph adjacency cache reclaims backing budgets and declines opaque owners",
         "distributed graph adjacency cache parent reclamation respects pins and coordinator accounting",
-        "api query contract legacy graph node filters use retrieval validation",
+
         "api query contract graph permission filters stop denied roots and intermediates",
         "public graph metric borrowed wire",
         "public index contract exposes runtime status metadata",
@@ -8230,6 +8256,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("document-collector-test", "Verify synchronous document collector ownership and allocation failures")
         .dependOn(&b.addRunArtifact(document_collector_tests).step);
 
+    const dense_replay_recovery_tests = b.addTest(.{
+        .root_module = db_test_mod,
+        .filters = &.{
+            "db replay skips a missing dense artifact after its source document was deleted",
+            "db dense checksum failure on reopen preserves primary reads and journal debt",
+            "db replay blocks and preserves corrupt dense embedding artifacts",
+        },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("dense-replay-recovery-test", "Verify dense replay isolation retains journal debt and primary reads")
+        .dependOn(&b.addRunArtifact(dense_replay_recovery_tests).step);
+
     const replay_document_integration_filters = [_][]const u8{
         "document collectors release",
         "collectDocumentWrites batches sorted document reads",
@@ -8273,6 +8311,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "native datetime sort",
             "text doc values sort",
             "text field sort",
+            "text ordered query rejects unresolved stored pattern filters",
             "match_all native",
             "schema keyword doc values",
             "schema numeric",
@@ -8425,7 +8464,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&run_index_publication_progress_tests.step);
     db_test_step.dependOn(&run_index_publication_progress_tests.step);
     unit_test_step.dependOn(&run_index_publication_progress_tests.step);
-    const native_index_candidate_mod = makeLmdbModule(b, "pkg/antfly-embedded/src/relational_index_candidate_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const native_index_candidate_mod = makeStorageModule(b, "pkg/antfly-embedded/src/relational_index_candidate_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
     antfly_imports.configureEmbedded(b, native_index_candidate_mod, true);
     antfly_imports.storage_boundary.configureSources(native_index_candidate_mod, false, false);
     const native_index_candidate_tests = b.addTest(.{
@@ -8490,7 +8529,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     antfly_imports.configureEmbedded(b, sql_revision_codec_mod, true);
     antfly_imports.storage_boundary.configureSources(sql_revision_codec_mod, false, false);
-    const sql_revision_codec_filters: []const []const u8 = &.{ "document revision reservation", "public batch rejects every privileged command field", "row policy publication Raft codec", "SQL domain internal preparation handoffs", "time series document revision wire", "time series merge revision floor", "time series staged timestamp wire", "range tracking activation codec", "ordered artifact inventory private batch roundtrip", "artifact publication upload control", "internal batch topology control", "SQL relation lifetime frozen native lock controls" };
+    const sql_revision_codec_filters: []const []const u8 = &.{ "atomic owner batch with a local seed report", "document revision reservation", "public batch rejects every privileged command field", "row policy publication Raft codec", "SQL domain internal preparation handoffs", "time series document revision wire", "time series merge revision floor", "time series staged timestamp wire", "range tracking activation codec", "ordered artifact inventory private batch roundtrip", "artifact publication upload control", "internal batch topology control", "SQL relation lifetime frozen native lock controls" };
     const sql_revision_codec_tests = b.addTest(.{
         .root_module = sql_revision_codec_mod,
         .filters = sql_revision_codec_filters,
@@ -8558,6 +8597,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "ordered artifact inventory legacy direct sparse writes fence the source and model generation",
             "ordered artifact inventory direct producers carry unchanged input across unrelated row changes",
             "ordered artifact inventory chunk vectors carry unchanged text across unrelated row changes",
+            "ordered chunk vectors carry externally stored payloads across unrelated row changes",
+            "OCR proof-only chunk revisions reuse the text vector and fence its exact payload",
             "ordered artifact inventory chunk vector callback publishes and retires without reinference after acceptance",
             "templated dense artifact reuse follows the resolved model revision",
             "source vector table rejects delayed enrichment",
@@ -8613,20 +8654,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-graph-replacement-producer-test", "Verify replacement producer replay, bounded pages and upstream dependencies")
         .dependOn(&addFilteredTestRunArtifact(b, graph_producer_tests).step);
-    const v02_upgrade_tests = b.addTest(.{
+    const storage_fixture_tests = b.addTest(.{
         .root_module = db_test_mod,
         .filters = &.{ "schema v02", "schema format-only", "schema epochs", "portable backup", "portable AFB2", "native v02", "native generation manifest", "db v02", "same-version publication", "db restore repair does not complete before regenerated chunk embeddings" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    const v02_marker_tests = b.addTest(.{
+    const storage_marker_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{"ensureCompatible"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    const v02_upgrade_step = b.step("antfly-v02-upgrade-test", "Verify released v0.2.1+ schema/backup fixtures and directory admission");
-    v02_upgrade_step.dependOn(&addFilteredTestRunArtifact(b, v02_upgrade_tests).step);
-    v02_upgrade_step.dependOn(&addFilteredTestRunArtifact(b, v02_marker_tests).step);
-    lib_storage_test_step.dependOn(v02_upgrade_step);
+    const storage_fixture_step = b.step("antfly-storage-format-fixtures-test", "Verify persisted schema and backup readers and data directory admission");
+    storage_fixture_step.dependOn(&addFilteredTestRunArtifact(b, storage_fixture_tests).step);
+    storage_fixture_step.dependOn(&addFilteredTestRunArtifact(b, storage_marker_tests).step);
+    lib_storage_test_step.dependOn(storage_fixture_step);
 
     const relational_index_lifecycle_tests = b.addTest(.{
         .root_module = db_test_mod,
@@ -8813,7 +8854,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const local_maintenance_tests = b.addTest(.{
         .name = "local-maintenance-contract-tests",
         .root_module = antfly_test_mod,
-        .filters = &.{ "storage.source_authority.", "storage.db.promotion_runtime.", "storage.db.artifact_publication_transport.", "storage.db.artifact_producer_scheduler.", "storage.db.publication_outbox_recovery.", "storage.db.document_child_range_manifest.", "storage.db.document_child_range_effects.", "storage.db.document_child_range_outbox.", "storage.db.quarantine_recovery.", "storage.db.independent_maintenance.", "storage.db.index_repair_scheduler.", "storage.db.graph_cleanup_owner.", "storage.db.native_projection_owner.", "storage.db.runtime_restart_owner.", "storage.db.cleanup_job_owner.", "storage.db.query_visibility.", "storage.db.source_pin_cleanup_owner.", "storage.db.applied_sequence_coalescer.", "storage.db.bulk_ingest_session.", "storage.db.target_advance_tracker.", "storage.db.schema_reconcile_owner.", "storage.db.dense_catch_up_session_owner.", "storage.db.enrichment_runtime_owner.", "storage.db.coalesced_job_admission.", "storage.db.dense_publication_admission.", "storage.db.local_runtime_owner.", "storage.db.embedding_activity_cache.", "storage.db.managed_admission_owner.", "storage.db.result_collectors.", "storage.db.materialized_sources.", "storage.db.graph_restore_materialization.", "storage.db.status_projection.", "storage.db.document_collectors.", "storage.db.graph_field_plan.", "storage.db.owned_keys.", "storage.db.read_projection.", "storage.db.replay_vector_collectors.", "storage.db.publication_recovery_owner.", "ownership init releases", "generator config ownership" },
+        .filters = &.{ "storage.source_authority.", "storage.db.promotion_runtime.", "storage.db.artifact_publication_transport.", "storage.db.artifact_producer_scheduler.", "storage.db.publication_outbox_recovery.", "storage.db.document_child_range_manifest.", "storage.db.document_child_range_effects.", "storage.db.document_child_range_outbox.", "storage.db.quarantine_recovery.", "storage.db.independent_maintenance.", "storage.db.native_query_warming.", "storage.db.index_repair_scheduler.", "storage.db.graph_cleanup_owner.", "storage.db.native_projection_owner.", "storage.db.runtime_restart_owner.", "storage.db.cleanup_job_owner.", "storage.db.query_visibility.", "storage.db.source_pin_cleanup_owner.", "storage.db.applied_sequence_coalescer.", "storage.db.bulk_ingest_session.", "storage.db.target_advance_tracker.", "storage.db.schema_reconcile_owner.", "storage.db.dense_catch_up_session_owner.", "storage.db.enrichment_runtime_owner.", "storage.db.coalesced_job_admission.", "storage.db.dense_publication_admission.", "storage.db.local_runtime_owner.", "storage.db.embedding_activity_cache.", "storage.db.managed_admission_owner.", "storage.db.result_collectors.", "storage.db.materialized_sources.", "storage.db.graph_restore_materialization.", "storage.db.status_projection.", "storage.db.document_collectors.", "storage.db.graph_field_plan.", "storage.db.owned_keys.", "storage.db.read_projection.", "storage.db.replay_vector_collectors.", "storage.db.publication_recovery_owner.", "ownership init releases", "generator config ownership" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_local_maintenance_tests = addCuratedTestRunArtifact(b, local_maintenance_tests, local_maintenance_tests.filters);
@@ -9026,7 +9067,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const db_split_replay_step = b.step("db-split-replay-fixtures", "Run only the DB split replay fixture tests");
     db_split_replay_step.dependOn(&run_db_split_replay_tests.step);
 
-    const sparse_test_mod = makeLmdbModule(b, "pkg/antfly/src/sparse_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const sparse_test_mod = makeStorageModule(b, "pkg/antfly/src/sparse_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
     antfly_imports.configureRuntimeContracts(sparse_test_mod);
     antfly_imports.storage_boundary.configureSources(sparse_test_mod, false, false);
     sparse_test_mod.addImport("bloom", bloom_mod);
@@ -9072,12 +9113,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, sparse_incarnation_tests).step);
     const run_sparse_unit_tests = addCuratedTestRunArtifact(b, sparse_unit_tests, &.{"sparse."});
     const run_sparse_dependency_tests = addCuratedTestRunArtifact(b, sparse_unit_tests, &sparse_dependency_filters);
-    b.step("storage-foundation-test", "Run common worker, storage runtime, and LMDB lifecycle fixtures").dependOn(&run_sparse_dependency_tests.step);
+    b.step("storage-foundation-test", "Run common worker and storage runtime fixtures").dependOn(&run_sparse_dependency_tests.step);
     unit_test_step.dependOn(&run_sparse_dependency_tests.step);
     const sparse_test_step = b.step("sparse-test", "Run sparse index unit tests");
     sparse_test_step.dependOn(&run_sparse_unit_tests.step);
 
-    const derived_log_test_mod = makeLmdbModule(b, "pkg/antfly/src/derived_log_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const derived_log_test_mod = makeStorageModule(b, "pkg/antfly/src/derived_log_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
     antfly_imports.configureRuntimeContracts(derived_log_test_mod);
     derived_log_test_mod.addImport("bloom", bloom_mod);
     const derived_log_unit_tests = b.addTest(.{
@@ -9107,6 +9148,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         &.{
             "storage.db.aggregations.",
             "storage.db.aggregations_contract.",
+            "storage.db.core.",
             "storage.db.apply_rw_lock.",
             "storage.db.artifact_ids.",
             "storage.db.artifact_activation_boundary.",
@@ -9372,6 +9414,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.lsm_vopr.",
         },
         &.{
+            "storage.backend_scan.",
             "storage.backend_adapter.",
             "storage.transaction_cohort_proof.",
             "storage.document_revision_control.",
@@ -9472,10 +9515,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.internal_keys.",
             "storage.kernel_owner_client.",
             "storage.kernel_wal_wire.",
-            "storage.lmdb.",
             "storage.write.",
-            "storage.lmdb_backend.",
-            "storage.lmdb_vopr.",
             "storage.maintenance.",
             "storage.mem_backend.",
             "storage.mem_ordered.",
@@ -9500,6 +9540,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.rowsource.",
             "storage.schema.",
             "storage.shard.",
+            "storage.sim_fixture.",
             "storage.sim_runtime.",
             "storage.transactions.",
             "storage.transaction_vopr.",

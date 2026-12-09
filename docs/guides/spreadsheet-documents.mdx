@@ -32,13 +32,13 @@ client.put_artifact_enrichment(files, artifact, {
     "kind": "asset",
     "field": "url",
     "content_type": "application/json",
-    "producer_json": json.dumps({
+    "producer": {
         "type": "document_extraction",
         "config": {"source": {
             "filename_field": "filename",
             "content_type_field": "mime_type",
         }},
-    }),
+    },
 })
 
 def source(filename, mime, data):

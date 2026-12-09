@@ -111,6 +111,38 @@ fn parseHeader(alloc: std.mem.Allocator, manifest: []const u8) !std.json.Parsed(
     };
 }
 
+/// An unchanged source may reuse a fully published diagnostic. Keep this
+/// separate from completion: the caller must still publish terminal coverage.
+pub fn reusableForUnchangedSource(alloc: std.mem.Allocator, manifest: []const u8, fingerprint: []const u8, terminal_execution: ?[]const u8) !bool {
+    var parsed = try parseHeader(alloc, manifest);
+    defer parsed.deinit();
+    const h = parsed.value;
+    const coverage = h.coverage();
+    if (!coverage.failed) return h.state() != .failed;
+    if (terminal_execution == null or coverage.retryable or h.last_error != null or h.unsupported_reason != null or
+        !std.mem.eql(u8, h.route_type orelse "", "pdf") or h.generation == 0 or
+        h.incomplete_unit_count == 0 or h.ocr_failed_count != h.incomplete_unit_count or
+        h.ocr_failure_details.len != h.ocr_failed_count) return false;
+    // A bounded diagnostic sample alone cannot prove that every failure is terminal.
+    for (h.ocr_failure_details) |detail| {
+        if (!std.mem.eql(u8, detail.error_code orelse "", "ReadOutputTruncated")) return false;
+    }
+    const merge = h.merge_plan orelse h.merge;
+    if (merge) |m| if (!std.mem.eql(u8, m.status orelse "", "converged")) return false;
+    if (h.merge_status) |status| if (!std.mem.eql(u8, status, "converged")) return false;
+    if (merge == null and h.merge_status == null) return false;
+    // Source and execution evidence are only needed on this uncommon path.
+    const Binding = struct { source_fingerprint: []const u8 = "", execution: ?std.json.Value = null };
+    var binding = try std.json.parseFromSlice(Binding, alloc, manifest, .{ .ignore_unknown_fields = true });
+    defer binding.deinit();
+    if (!std.mem.eql(u8, binding.value.source_fingerprint, fingerprint)) return false;
+    const stored = binding.value.execution orelse return terminal_execution.?.len == 0;
+    if (terminal_execution.?.len == 0) return false;
+    var requested = try std.json.parseFromSlice(std.json.Value, alloc, terminal_execution.?, .{});
+    defer requested.deinit();
+    return @import("../../../api/json_helpers.zig").jsonValuesEqual(stored, requested.value);
+}
+
 pub fn inspect(alloc: std.mem.Allocator, manifest: []const u8) !Coverage {
     var parsed = try parseHeader(alloc, manifest);
     defer parsed.deinit();
@@ -345,4 +377,28 @@ test "retry reporting preserves the selected retryable failure independently of 
     try std.testing.expectEqual(error.RemoteCapabilitySelectorAbsent, unsampled.retry_error);
     try std.testing.expectEqualStrings("ReadOutputTruncated", unitFailureCode("ocr_text failed: ReadOutputTruncated; detail: retry"));
     try std.testing.expectEqual(error.ReadTransientFailure, retryErrorForName("OutOfMemory"));
+}
+
+test "terminal PDF truncation reuse requires a complete failure inventory and unchanged policy" {
+    const a = std.testing.allocator;
+    const base =
+        \\{"generation":3,"source_fingerprint":"paper","route_type":"pdf","merge_status":"converged","incomplete_unit_count":1,"ocr_failed_count":1,"ocr_failure_details":[{"error_code":"ReadOutputTruncated","retryable":false}],"execution":{"regions":2,"tokens":4000}}
+    ;
+    const same = "{\"tokens\":4000,\"regions\":2}";
+    try std.testing.expect(try reusableForUnchangedSource(a, base, "paper", same));
+    try std.testing.expect(!try reusableForUnchangedSource(a, base, "new-paper", same));
+    try std.testing.expect(!try reusableForUnchangedSource(a, base, "paper", "{}"));
+    try std.testing.expect(!try reusableForUnchangedSource(a, base, "paper", null));
+    try std.testing.expect(!try reusableForUnchangedSource(a, "{\"route_type\":\"error\",\"last_error\":\"fetch failed\"}", "paper", same));
+    try std.testing.expect(!try reusableForUnchangedSource(a, "{\"route_type\":\"pdf\",\"merge_status\":\"failed\"}", "paper", same));
+    for ([_][2][]const u8{
+        .{ "converged", "pending" },
+        .{ "false", "true" },
+        .{ "ReadOutputTruncated", "ReadTransientFailure" },
+        .{ "\"ocr_failed_count\":1", "\"ocr_failed_count\":33" },
+    }) |case| {
+        const changed = try std.mem.replaceOwned(u8, a, base, case[0], case[1]);
+        defer a.free(changed);
+        try std.testing.expect(!try reusableForUnchangedSource(a, changed, "paper", same));
+    }
 }

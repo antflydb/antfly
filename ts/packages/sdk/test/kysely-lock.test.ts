@@ -16,6 +16,7 @@ function fixture() {
     insert: vi.fn(async (_db, value) => {
       if (claim) throw { code: "23505" };
       claim = value;
+      return true;
     }),
     remove: vi.fn(async (_db, token) => {
       if (claim?.ownerToken !== token) return false;
@@ -36,14 +37,13 @@ describe("persistent migration ownership", () => {
       await owner.acquire(db);
       const waiting = contender.acquire(db);
       await vi.advanceTimersByTimeAsync(500);
-      // One owner INSERT and one definitively rejected contender INSERT.
-      // Repeated waiting must not compete with the owner's DDL for a writer.
-      expect(store.insert).toHaveBeenCalledTimes(2);
+      // An occupied claim needs only reads until its owner releases it.
+      expect(store.insert).toHaveBeenCalledTimes(1);
       expect(vi.mocked(store.read).mock.calls.length).toBeGreaterThan(3);
       await owner.release(db);
       await vi.advanceTimersByTimeAsync(200);
       await waiting;
-      expect(store.insert).toHaveBeenCalledTimes(3);
+      expect(store.insert).toHaveBeenCalledTimes(2);
       await contender.release(db);
     } finally {
       vi.useRealTimers();
@@ -86,9 +86,7 @@ describe("persistent migration ownership", () => {
   });
   it("preserves a claim when ownership read fails", async () => {
     const { store, db, claim } = fixture();
-    store.read = vi.fn(async () => {
-      throw new Error("network");
-    });
+    vi.mocked(store.read).mockResolvedValueOnce(null).mockRejectedValue(new Error("network"));
     const lock = persistentMigrationLock(store);
     await expect(lock.acquire(db)).rejects.toMatchObject({ code: "ANTFLY_MIGRATION_LOCK_UNKNOWN" });
     await lock.release(db);
@@ -138,7 +136,7 @@ it("retries a definitely rejected serialization conflict after reading ownership
   });
   const lock = persistentMigrationLock(store, { waitTimeoutMs: 1000 });
   await lock.acquire(db);
-  expect(store.read).toHaveBeenCalledTimes(2);
+  expect(store.read).toHaveBeenCalledTimes(3);
   expect(store.insert).toHaveBeenCalledTimes(2);
   await lock.release(db);
 });
@@ -154,7 +152,7 @@ it.each([
     if (attempts++ === 0) throw { code };
     return remove(...args);
   });
-  const lock = persistentMigrationLock(store, { waitTimeoutMs: 1000 });
+  const lock = persistentMigrationLock(store, { waitTimeoutMs: 0 });
   await lock.acquire(db);
   await lock.release(db);
   expect(store.remove).toHaveBeenCalledTimes(2);
@@ -162,13 +160,21 @@ it.each([
 });
 
 it("stops release retries at its deadline and preserves recoverable ownership", async () => {
-  const { store, db, claim } = fixture();
-  const lock = persistentMigrationLock(store, { waitTimeoutMs: 0 });
-  await lock.acquire(db);
-  store.remove = vi.fn(async () => {
-    throw { code: "40001" };
-  });
-  await expect(lock.release(db)).rejects.toMatchObject({ code: "ANTFLY_MIGRATION_LOCK_UNKNOWN" });
-  expect(store.remove).toHaveBeenCalledTimes(1);
-  expect(claim()).not.toBeNull();
+  vi.useFakeTimers();
+  try {
+    const { store, db, claim } = fixture();
+    const lock = persistentMigrationLock(store, { waitTimeoutMs: 0 });
+    await lock.acquire(db);
+    store.remove = vi.fn(async () => {
+      throw { code: "40001" };
+    });
+    const result = expect(lock.release(db)).rejects.toMatchObject({
+      code: "ANTFLY_MIGRATION_LOCK_UNKNOWN",
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await result;
+    expect(claim()).not.toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });

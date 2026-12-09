@@ -261,7 +261,7 @@ pub fn aggregationDomainPlan(
         .paging = control_contract.pagingPlanInput(original),
         .vector_components = requestVectorComponentCount(original),
         .legacy_knn = original.query == .dense_knn or original.query == .sparse_knn,
-        .expands = original.expand_strategy != null or original.hierarchy_children != null,
+        .expands = original.hierarchy_children != null,
         .unit_hierarchy = original.return_mode == .unit or original.return_mode == .unit_with_chunks,
     };
     const decision = paging_plan.aggregationDomain(input, budget) catch |err| {

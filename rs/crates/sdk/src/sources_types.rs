@@ -171,8 +171,6 @@ pub struct SearchStream {
     pub retrieval: Option<RetrievalBindings>,
 }
 
-pub type TextStream = SearchStream;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrievalBindings {
     #[serde(default, skip_serializing_if = "Option::is_none")]

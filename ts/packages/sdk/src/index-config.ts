@@ -60,28 +60,8 @@ export function validateCreateIndexRequestRelationships(
       }
     }
   }
-  if (
-    relationshipFieldActive(object.source_artifact_name) &&
-    !relationshipFieldActive(object.embedding_name)
-  ) {
-    throw new TypeError("Embedding source_artifact_name requires a non-empty embedding_name.");
-  }
-  if (
-    typeof object.embedding_name === "string" &&
-    typeof object.source_artifact_name === "string" &&
-    Array.isArray(object.enrichments)
-  ) {
-    const enrichment = object.enrichments.find(
-      (candidate) =>
-        isRecord(candidate) &&
-        candidate.kind === "embedding" &&
-        candidate.name === object.embedding_name
-    );
-    if (isRecord(enrichment) && enrichment.source_artifact_name !== object.source_artifact_name) {
-      throw new TypeError(
-        "Embedding source_artifact_name must match the authoritative embedding enrichment."
-      );
-    }
+  if ("source_artifact_name" in object || "embedding_name" in object) {
+    throw new TypeError("Use sources on the index and source_artifact_name on its enrichment.");
   }
 }
 

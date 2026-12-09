@@ -67,17 +67,15 @@ def test_document_table_units_retrieve_native_csv_and_workbook(stateful_api):
             "kind": "asset",
             "field": "url",
             "content_type": "application/json",
-            "producer_json": json.dumps(
-                {
-                    "type": "document_extraction",
-                    "config": {
-                        "source": {
-                            "filename_field": "filename",
-                            "content_type_field": "mime_type",
-                        }
-                    },
-                }
-            ),
+            "producer": {
+                "type": "document_extraction",
+                "config": {
+                    "source": {
+                        "filename_field": "filename",
+                        "content_type_field": "mime_type",
+                    }
+                },
+            },
         },
     )
     fixtures = Path(__file__).resolve().parents[2] / "lib/documents/src/testdata"
@@ -149,9 +147,10 @@ def test_stored_ocr_table_matches_live_reader(stateful_api):
             "kind": "asset",
             "field": "url",
             "content_type": "application/json",
-            "producer_json": json.dumps(
-                {"type": "document_extraction", "config": {"ocr": {"reader": reader}}}
-            ),
+            "producer": {
+                "type": "document_extraction",
+                "config": {"ocr": {"reader": reader}},
+            },
         },
     )
     image = (
@@ -270,12 +269,10 @@ def test_hosted_deployment_alias_matches_stored_ocr(tmp_path):
                 "kind": "asset",
                 "field": "url",
                 "content_type": "application/json",
-                "producer_json": json.dumps(
-                    {
-                        "type": "document_extraction",
-                        "config": {"ocr": {"reader": reader}},
-                    }
-                ),
+                "producer": {
+                    "type": "document_extraction",
+                    "config": {"ocr": {"reader": reader}},
+                },
             },
         )
         call(

@@ -72,10 +72,7 @@ move: when its hot-standby flags point into a `standby/` directory that does
 not exist yet and a sibling `ha/` directory does, it renames `ha/` to
 `standby/` once at startup (everything inside moves with it) and then renames
 `standby.wal` to `log.wal` and `standby-progress.wal` to `progress.wal`. The
-Kubernetes operator switches a cluster's default pod paths from
-`/antflydb/ha/` to `/antflydb/standby/` once it has seen the cluster's nodes
-run a server with this migration (`status.haStatus.dataLayout`); new clusters
-start on `standby/` directly.
+Kubernetes operator uses `/antflydb/standby/` for v0.3.x and v0.4, and preserves explicit path overrides.
 
 Table database snapshots are a lower-level DB artifact and remain adjacent to
 the database path as `<db_path>.snapshots/<snapshot-id>/...`.

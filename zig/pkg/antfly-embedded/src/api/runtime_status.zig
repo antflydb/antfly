@@ -866,9 +866,13 @@ pub const TableRuntimeSnapshotCache = struct {
         alloc: std.mem.Allocator,
         topology_revision: u64,
         complete_catalog: bool,
+        invalidation_epoch: u64,
         observation_generation: u64,
         target_observation_revision: u64,
-        table_epochs: std.StringHashMapUnmanaged(TableEpoch) = .empty,
+        table_epochs: std.StringHashMapUnmanaged(struct {
+            epoch: TableEpoch,
+            removal_candidate: bool,
+        }) = .empty,
 
         pub fn deinit(self: *@This()) void {
             var it = self.table_epochs.keyIterator();
@@ -1656,10 +1660,21 @@ pub const TableRuntimeSnapshotCache = struct {
         table_names: []const []const u8,
         complete_catalog: bool,
     ) !CatalogToken {
+        return self.captureCatalogEpochs(alloc, table_names, complete_catalog, true);
+    }
+
+    /// Capture deletion and publication authority before reading the catalog.
+    /// A filtered retry only observes the requested existing table lifetimes.
+    pub fn beginCatalogRead(self: *@This(), alloc: std.mem.Allocator, filter: ?[]const []const u8) !CatalogToken {
+        return self.captureCatalogEpochs(alloc, filter orelse &.{}, filter == null, false);
+    }
+
+    fn captureCatalogEpochs(self: *@This(), alloc: std.mem.Allocator, table_names: []const []const u8, complete_catalog: bool, initialize_missing: bool) !CatalogToken {
         var token: CatalogToken = .{
             .alloc = alloc,
             .topology_revision = 0,
             .complete_catalog = complete_catalog,
+            .invalidation_epoch = 0,
             .observation_generation = 0,
             .target_observation_revision = 0,
         };
@@ -1669,6 +1684,7 @@ pub const TableRuntimeSnapshotCache = struct {
         defer self.mutation_barrier.unlockShared(std.Options.debug_io);
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
+        token.invalidation_epoch = self.next_invalidation_epoch;
         token.topology_revision = self.topology_revision;
         token.observation_generation = self.takeObservationGenerationLocked();
         token.target_observation_revision = self.target_observation_revision;
@@ -1682,16 +1698,33 @@ pub const TableRuntimeSnapshotCache = struct {
             var cached_it = self.tables.iterator();
             while (cached_it.next()) |entry| {
                 const owned_name = try alloc.dupe(u8, entry.key_ptr.*);
-                token.table_epochs.putAssumeCapacityNoClobber(owned_name, entry.value_ptr.*.epoch);
+                token.table_epochs.putAssumeCapacityNoClobber(owned_name, .{ .epoch = entry.value_ptr.*.epoch, .removal_candidate = true });
             }
         }
         for (table_names) |table_name| {
-            const state = try self.ensureTableLocked(table_name);
             if (token.table_epochs.contains(table_name)) continue;
+            const state = self.tables.get(table_name) orelse if (initialize_missing) try self.ensureTableLocked(table_name) else continue;
             const owned_name = try alloc.dupe(u8, table_name);
-            token.table_epochs.putAssumeCapacityNoClobber(owned_name, state.epoch);
+            token.table_epochs.putAssumeCapacityNoClobber(owned_name, .{ .epoch = state.epoch, .removal_candidate = complete_catalog });
         }
         return token;
+    }
+
+    /// An initially cold table can join the observation only while its lifetime
+    /// has no competing publication or invalidation. Otherwise publishRefresh
+    /// rejects its row and the collector takes a fresh observation.
+    pub fn observeCatalogTable(self: *@This(), token: *CatalogToken, name: []const u8) !void {
+        if (token.table_epochs.contains(name)) return;
+        self.mutation_barrier.lockSharedUncancelable(std.Options.debug_io);
+        defer self.mutation_barrier.unlockShared(std.Options.debug_io);
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.tables.contains(name) or self.next_invalidation_epoch != token.invalidation_epoch) return;
+        try token.table_epochs.ensureUnusedCapacity(token.alloc, 1);
+        const owned = try token.alloc.dupe(u8, name);
+        errdefer token.alloc.free(owned);
+        const state = try self.ensureTableLocked(name);
+        token.table_epochs.putAssumeCapacityNoClobber(owned, .{ .epoch = state.epoch, .removal_candidate = false });
     }
 
     /// Publishes one owned observation in O(indexes in that group), independent
@@ -2374,7 +2407,7 @@ pub const TableRuntimeSnapshotCache = struct {
 
         const now_ns = platform_time.monotonicNs();
         for (snapshots) |*snapshot_entry| {
-            const expected_epoch = catalog_token.table_epochs.get(snapshot_entry.table_name);
+            const expected_epoch = if (catalog_token.table_epochs.get(snapshot_entry.table_name)) |captured| captured.epoch else null;
             const state = self.lockExistingTableMutation(snapshot_entry.table_name);
             if (expected_epoch == null or state == null or !std.meta.eql(expected_epoch.?, state.?.epoch)) {
                 if (state) |value| self.unlockTableMutation(value);
@@ -2436,7 +2469,9 @@ pub const TableRuntimeSnapshotCache = struct {
         var it = self.tables.iterator();
         while (it.next()) |entry| {
             if (seen_tables.contains(entry.key_ptr.*)) continue;
-            const expected_epoch = catalog_token.table_epochs.get(entry.key_ptr.*) orelse continue;
+            const captured = catalog_token.table_epochs.get(entry.key_ptr.*) orelse continue;
+            if (!captured.removal_candidate) continue;
+            const expected_epoch = captured.epoch;
             const retired_state = entry.value_ptr.*;
             if (!std.meta.eql(expected_epoch, retired_state.epoch)) continue;
             if (!advanced_invalidation_epoch) {
@@ -6048,6 +6083,43 @@ fn consumerTests() type {
             var logs = (try cache.snapshot(alloc, "logs")).?;
             defer logs.deinit(alloc);
             try std.testing.expectEqual(@as(u64, 9), logs.items[0].stats.doc_count);
+        }
+
+        test "catalog read preserves newer publications and expires observed absences" {
+            const a = std.testing.allocator;
+            var cache = TableRuntimeSnapshotCache.init(a);
+            defer cache.deinit();
+            _ = try cache.capturePublicationToken("gone");
+            var observed = try cache.beginCatalogRead(a, null);
+            defer observed.deinit();
+            try cache.observeCatalogTable(&observed, "cold");
+            try std.testing.expect(observed.table_epochs.contains("cold"));
+
+            const token = try cache.capturePublicationToken("new");
+            _ = try cache.publishGroup(token, "new", .{ .group_id = 7, .stats = .{} });
+            try cache.observeCatalogTable(&observed, "new");
+
+            try std.testing.expect(!observed.table_epochs.contains("new"));
+
+            var result = try cache.publishRefresh(&observed, &.{});
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.removed_tables);
+            var preserved = (try cache.snapshot(a, "new")).?;
+            defer preserved.deinit(a);
+
+            var stale = try cache.beginCatalogRead(a, null);
+            defer stale.deinit();
+            cache.invalidateTable("new");
+            const new = try cache.capturePublicationToken("new");
+            _ = try cache.publishGroup(new, "new", .{ .group_id = 7, .stats = .{} });
+            try cache.observeCatalogTable(&stale, "possibly-recreated");
+            try std.testing.expect(!stale.table_epochs.contains("possibly-recreated"));
+            var deferred = try cache.publishRefresh(&stale, &.{});
+            defer deferred.deinit();
+            try std.testing.expect(deferred.removals_deferred);
+            var snapshot = (try cache.snapshot(a, "new")).?;
+            defer snapshot.deinit(a);
+            try std.testing.expectEqual(@as(u64, 7), snapshot.items[0].group_id);
         }
 
         test "runtime status cache stable absence removal retires the old table epoch" {

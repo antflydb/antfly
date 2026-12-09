@@ -1,0 +1,8 @@
+{"messages": [{"role": "user", "content": "One plus one?"}, {"role": "assistant", "content": "Two"}]}
+{"messages": [{"role": "user", "content": "What color is snow?"}, {"role": "assistant", "content": "White."}]}
+{"messages": [{"role": "user", "content": "Which direction does the sun rise?"}, {"role": "assistant", "content": "The sun rises in the east."}]}
+{"messages": [{"role": "user", "content": "What comes after Thursday?"}, {"role": "assistant", "content": "Friday."}]}
+{"messages": [{"role": "user", "content": "Translate blue into Spanish."}, {"role": "assistant", "content": "Azul."}]}
+{"messages": [{"role": "user", "content": "List two prime numbers."}, {"role": "assistant", "content": "Two and three."}]}
+{"messages": [{"role": "user", "content": "A triangle has how many sides?"}, {"role": "assistant", "content": "Three."}]}
+{"messages": [{"role": "user", "content": "Give a synonym for quick."}, {"role": "assistant", "content": "Fast."}]}

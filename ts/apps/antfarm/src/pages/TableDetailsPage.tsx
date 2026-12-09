@@ -781,7 +781,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
         version: 0, // Default version to 0 if not specified
         ...schema,
       };
-      await client.tables.updateSchema(tableName, schemaWithVersion);
+      await client.tables.replaceSchema(tableName, schemaWithVersion);
       fetchTableSchema();
       setIsEditingSchema(false);
     } catch (error) {
@@ -1523,7 +1523,11 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
                   <CardTitle>Query Results</CardTitle>
                 </CardHeader>
                 <CardContent>
-                  <QueryResultsList result={queryResult} searchText={resultSearchText} />
+                  <QueryResultsList
+                    result={queryResult}
+                    searchText={resultSearchText}
+                    tableName={tableName}
+                  />
                 </CardContent>
               </Card>
             )}

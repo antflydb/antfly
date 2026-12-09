@@ -18,6 +18,7 @@
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 import pytest
 import requests
@@ -404,7 +405,11 @@ def test_transaction_fault_requires_observed_durable_coordinator_decision():
             "_fault_path": f"/internal/v1/groups/{group}/tables/parent/txn-{phase}",
         }
 
-    fault.observe_request(control(11, "begin"))
+    begin = control(11, "begin")
+    envelope = json.dumps(["producer-begin-v1", "ordinary", {"txn_id": "target"}])
+    fault.observe_request(
+        merge_faults.parse_owner_control(envelope, begin["_fault_path"])
+    )
     fault.observe_request(control(12, "begin"))
     assert not fault.block(0, control(11, "resolve"))
     assert not fault.block(1, control(12, "resolve"))
@@ -465,9 +470,24 @@ def _schema(parent=None):
 
 
 @pytest.mark.parametrize(
-    "owner_link_fault,crash",
-    [("transaction_resolve", "owner"), ("transaction_resolve", "reply_loss")],
-    indirect=["owner_link_fault"],
+    "owner_link_fault,crash,three_by_three_backup_cluster",
+    [
+        ("transaction_resolve", "owner", None),
+        ("transaction_resolve", "reply_loss", None),
+        pytest.param(
+            "transaction_resolve",
+            "reply_loss",
+            {
+                "pgwire": {
+                    "max_transactions": 1,
+                    "max_transaction_waiters": 0,
+                    "idle_transaction_timeout_ms": 180000,
+                }
+            },
+            id="reply-loss-with-full-pgwire-pools",
+        ),
+    ],
+    indirect=["owner_link_fault", "three_by_three_backup_cluster"],
 )
 def test_fk_cascade_recovers_claims_references_and_rows(
     integrity_cluster, owner_link_fault, crash
@@ -475,7 +495,10 @@ def test_fk_cascade_recovers_claims_references_and_rows(
     cluster, fault = integrity_cluster, owner_link_fault
     fault.heal()  # Only the test mutation, not activation/seed, is faulted.
     parent, child = (f"integrity_{kind}_{time.time_ns()}" for kind in ("p", "c"))
-    with requests.Session() as session:
+    with requests.Session() as session, ExitStack() as pressure:
+        holders = []
+        if isinstance(cluster, backups.PgwireBackupCluster):
+            session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
         session.headers.update({"Connection": "close"})
         for table, schema in ((parent, _schema()), (child, _schema(parent))):
             backups._create_cluster_table_when_admitted(
@@ -502,6 +525,30 @@ def test_fk_cascade_recovers_claims_references_and_rows(
         )
         children = {f"{prefix}:child": {"id": 17} for prefix in ("0", "8", "z")}
         backups._seed_cluster_docs_when_writable(cluster, session, child, children)
+
+        if isinstance(cluster, backups.PgwireBackupCluster):
+            psycopg = pytest.importorskip("psycopg")
+
+            def connect(port):
+                return psycopg.connect(
+                    host=cluster.host,
+                    port=port,
+                    dbname="default",
+                    user="admin",
+                    password=backups.AUTH_BOOTSTRAP_PASSWORD,
+                    sslmode="disable",
+                    autocommit=True,
+                    connect_timeout=5,
+                )
+
+            for port in cluster.pgwire_ports:
+                owner = pressure.enter_context(connect(port))
+                peer = pressure.enter_context(connect(port))
+                owner.execute("BEGIN")
+                with pytest.raises(psycopg.Error) as refused:
+                    peer.execute("BEGIN")
+                assert refused.value.sqlstate == "53300"
+                holders.append((owner, peer))
 
         with fault.lock:
             fault.healed = False
@@ -620,6 +667,12 @@ def test_fk_cascade_recovers_claims_references_and_rows(
         )
         parent_keys.append("z:replacement")
         assert wait_until(all_absent, timeout_s=60), cluster.debug_logs()
+        for owner, peer in holders:
+            with pytest.raises(psycopg.Error) as refused:
+                peer.execute("BEGIN")
+            assert refused.value.sqlstate == "53300"
+            owner.execute("ROLLBACK")
+            assert peer.execute("SELECT 1").fetchone() == (1,)
 
 
 @pytest.mark.parametrize(

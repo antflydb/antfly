@@ -880,9 +880,6 @@ type SubstringSchemaPlan struct {
 	Schema                    map[string]interface{} `json:"schema,omitempty,omitzero"`
 }
 
-// TextStream defines model for TextStream.
-type TextStream = SearchStream
-
 // VectorSpace defines model for VectorSpace.
 type VectorSpace struct {
 	Dimension             int                         `json:"dimension"`

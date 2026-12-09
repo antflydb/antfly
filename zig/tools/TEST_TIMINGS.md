@@ -224,7 +224,7 @@ test-body timing cannot diagnose an artifact that never starts execution.
 
 ### Large workspace CLI fixtures
 
-The grep black-box suites use `antfly-grep-cli-test`, which calls the same CLI
+The grep black-box suites use `grepaf-cli-test`, which calls the same CLI
 entry point with Debug safety checks and an explicitly checked SafeAllocator.
 Successful allocation traces are disabled unless
 `ANTFLY_TEST_ALLOCATOR_TRACES=1`; leak, mismatch, double-free and

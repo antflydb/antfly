@@ -542,7 +542,9 @@ pub const TableCut = struct {
             for (checks) |check| try appendMembership(owned, scratch.allocator(), &memberships, &constraint_names, definition, schema.version, digest, check.name);
             for (foreign_keys) |foreign| try appendMembership(owned, scratch.allocator(), &memberships, &constraint_names, definition, schema.version, digest, foreign.name);
         }
-        return .{ .arena = arena, .claims = try claims.toOwnedSlice(owned), .constraint_memberships = try memberships.toOwnedSlice(owned), .membership_projection = with_memberships };
+        const owned_claims = try claims.toOwnedSlice(owned);
+        const owned_memberships = try memberships.toOwnedSlice(owned);
+        return .{ .arena = arena, .claims = owned_claims, .constraint_memberships = owned_memberships, .membership_projection = with_memberships };
     }
     fn appendMembership(a: A, scratch: A, memberships: *std.ArrayList(ConstraintMembership), names: *std.StringHashMapUnmanaged(void), definition: Definition, version: u32, digest: [32]u8, name: []const u8) !void {
         const key: Key = .{ .namespace_id = definition.namespace_id, .name = name };

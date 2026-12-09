@@ -107,7 +107,7 @@ class EmbeddedBoundaryTest(unittest.TestCase):
                 "storage/db/owned_keys.zig",
                 "storage/db/graph_field_plan.zig",
                 "storage/db/replay_vector_collectors.zig",
-                "storage/db/relational_read_session.zig",
+                "storage/db/relational/rows/read_session.zig",
                 "storage/db/read_projection.zig",
                 "storage/db/local_mutation.zig",
                 "storage/db/execution_resources.zig",
@@ -283,7 +283,7 @@ fn lazy() void { _ = @import("local.zig"); }
     def test_test_only_owner_and_nonempty_fallback(self):
         source = (
             'const fixture = if (builtin.is_test) @import("raft/fixture.zig") else struct {};\n'
-            'const oracle = if (builtin.is_test) @import("lmdb_engine") else struct { const local = @import("fallback.zig"); };\n'
+            'const oracle = if (builtin.is_test) @import("test_oracle") else struct { const local = @import("fallback.zig"); };\n'
             'const Harness = if (builtin.is_test) struct { const runtime = @import("vopr"); } else struct {};'
         )
         self.assertEqual(

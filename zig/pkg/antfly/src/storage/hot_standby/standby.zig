@@ -67,7 +67,7 @@ pub fn validateIdentity(identity: Identity) !void {
 
 /// Returns the identity recorded by the newest durable progress record, or
 /// `null` when the progress WAL holds no records yet. This lets a caller that
-/// only knows the data directory (for example `antfly ha --data-dir`) recover
+/// only knows the data directory (for example `antfly standby --data-dir`) recover
 /// the identity a standby was opened with instead of typing it. It does not
 /// validate progress monotonicity; `Standby.open` still does that.
 pub fn readPersistedIdentity(alloc: Allocator, progress_wal_path: [*:0]const u8, options: OpenOptions) !?Identity {

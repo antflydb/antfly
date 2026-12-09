@@ -1251,7 +1251,10 @@ pub const TranscriptSpan = struct {
 /// One unit of a rich document extraction seed (`{"units": [...]}`): a page,
 /// a transcript or any other unit with the layout data the caller has.
 /// Nothing absent is fabricated.
+const page_review = @import("enrichment/pdf_page_review.zig");
 pub const ExtractionUnit = struct {
+    review: ?page_review.Review = null,
+    review_generation: u64 = 0,
     reader_model: ?[]const u8 = null,
     reader_revision: ?[]const u8 = null,
     text: []const u8,
@@ -1354,6 +1357,7 @@ pub fn freeExtractionUnits(alloc: Allocator, units: []ExtractionUnit) void {
 }
 
 fn freeExtractionUnitParts(alloc: Allocator, unit: ExtractionUnit) void {
+    if (unit.review) |review| alloc.free(review.fragments);
     if (unit.spans.len > 0) alloc.free(unit.spans);
     if (unit.text_regions.len > 0) alloc.free(unit.text_regions);
     if (unit.text_blocks.len > 0) alloc.free(unit.text_blocks);
@@ -1392,6 +1396,36 @@ pub fn extractionRepair(value: std.json.Value) !?ExtractionRepair {
 /// A partial seed's units must all be pages, each page at most once.
 /// Strings borrow from `value`.
 pub fn decodeExtractionUnitsAlloc(alloc: Allocator, value: std.json.Value) ![]ExtractionUnit {
+    return decodeUnits(alloc, value, false);
+}
+
+pub fn decodeStoredRepairUnitsAlloc(alloc: Allocator, value: std.json.Value) ![]ExtractionUnit {
+    return decodeUnits(alloc, value, true);
+}
+
+/// Strings borrow the parsed seed. Bound the only owned array before allocation.
+fn decodePageReview(alloc: Allocator, value: std.json.Value) !page_review.Review {
+    if (value != .object or value.object.count() != 3) return error.InvalidArtifactSeed;
+    const digest = value.object.get("pdf_sha256") orelse return error.InvalidArtifactSeed;
+    const reviewer = value.object.get("reviewer") orelse return error.InvalidArtifactSeed;
+    const items = value.object.get("fragments") orelse return error.InvalidArtifactSeed;
+    if (digest != .string or reviewer != .string or items != .array or items.array.items.len > page_review.max_fragments) return error.InvalidArtifactSeed;
+    const fragments = try alloc.alloc(page_review.Fragment, items.array.items.len);
+    errdefer alloc.free(fragments);
+    for (fragments, items.array.items) |*fragment, item| {
+        if (item != .object or item.object.count() != 2) return error.InvalidArtifactSeed;
+        const text = item.object.get("text") orelse return error.InvalidArtifactSeed;
+        const box = item.object.get("bbox") orelse return error.InvalidArtifactSeed;
+        if (text != .string or box != .array or box.array.items.len != 4) return error.InvalidArtifactSeed;
+        fragment.text = text.string;
+        for (&fragment.bbox, box.array.items) |*dst, coordinate| dst.* = try jsonF64(coordinate);
+    }
+    const review = page_review.Review{ .pdf_sha256 = digest.string, .reviewer = reviewer.string, .fragments = fragments };
+    try page_review.validate(review);
+    return review;
+}
+
+fn decodeUnits(alloc: Allocator, value: std.json.Value, stored: bool) ![]ExtractionUnit {
     if (value == .string) return &.{};
     if (value != .object) return error.InvalidArtifactSeed;
     if (value.object.get("text") != null) {
@@ -1412,6 +1446,17 @@ pub fn decodeExtractionUnitsAlloc(alloc: Allocator, value: std.json.Value) ![]Ex
     }
     for (units_value.array.items, out) |item, *unit| {
         if (item != .object) return error.InvalidArtifactSeed;
+        if (item.object.get("review")) |review_value| {
+            const guard = repair orelse return error.InvalidArtifactSeed;
+            if (item.object.count() != @as(usize, if (stored) 3 else 2)) return error.InvalidArtifactSeed;
+            const number = try pageNumber(item);
+            const generation = if (stored) try jsonU64(item.object.get("_review_generation") orelse return error.InvalidArtifactSeed) else guard.generation;
+            if (number == 0 or generation == 0 or generation > guard.generation) return error.InvalidArtifactSeed;
+            const review = try decodePageReview(alloc, review_value);
+            unit.* = .{ .page_number = number, .text = "", .unit_type = "page", .review = review, .review_generation = generation };
+            initialized += 1;
+            continue;
+        }
         var text: ?[]const u8 = null;
         var unit_type: ?[]const u8 = null;
         var parsed: ExtractionUnit = .{ .text = "", .unit_type = "" };
@@ -1518,7 +1563,7 @@ pub fn decodeExtractionUnitsAlloc(alloc: Allocator, value: std.json.Value) ![]Ex
         defer numbers.deinit(alloc);
         for (out) |unit| {
             const page = unit.page_number orelse return error.InvalidArtifactSeed;
-            if (repair != null and (unit.reader_model == null or unit.reader_revision == null or std.mem.trim(u8, unit.text, " \r\n\t").len == 0 or unit.spans.len != 0)) return error.InvalidArtifactSeed;
+            if (repair != null and unit.review == null and (unit.reader_model == null or unit.reader_revision == null or std.mem.trim(u8, unit.text, " \r\n\t").len == 0 or unit.spans.len != 0)) return error.InvalidArtifactSeed;
             if (page == 0 or !std.mem.eql(u8, unit.unit_type, "page")) return error.InvalidArtifactSeed;
             if ((try numbers.getOrPut(alloc, page)).found_existing) return error.InvalidArtifactSeed;
         }
@@ -1545,6 +1590,65 @@ fn jsonU64(value: std.json.Value) !u64 {
 pub fn assetBytesAlloc(alloc: Allocator, value: std.json.Value, json_content: bool) ![]u8 {
     if (json_content) return try std.json.Stringify.valueAlloc(alloc, value, .{});
     return try alloc.dupe(u8, try assetText(value));
+}
+
+/// Imported extractor output carries caller-declared model evidence. Preserve
+/// the result and its identity fields while replacing the claimed trust level.
+pub fn extractorAssetBytesAlloc(alloc: Allocator, value: std.json.Value) ![]u8 {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const row = try declaredExtractionRow(a, value);
+    const result = row orelse value;
+    if (result != .object) return assetBytesAlloc(alloc, result, true);
+    const kind = result.object.get("object") orelse .null;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "extraction")) return assetBytesAlloc(alloc, result, true);
+
+    const attribution = try declaredExtractor(a, result.object.get("model_attribution") orelse .null);
+    var data = result.object.get("data") orelse .null;
+    var rows: ?[]std.json.Value = null;
+    if (data == .array) for (data.array.items, 0..) |item, index| {
+        const declared = (try declaredExtractionRow(a, item)) orelse continue;
+        if (rows == null) rows = try a.dupe(std.json.Value, data.array.items);
+        rows.?[index] = declared;
+    };
+    if (attribution == null and rows == null) return assetBytesAlloc(alloc, result, true);
+    var envelope = if (row != null) result.object else try result.object.clone(a);
+    if (attribution) |declared| try envelope.put(a, "model_attribution", declared);
+    if (rows) |items| {
+        data = .{ .array = .fromOwnedSlice(a, items) };
+        try envelope.put(a, "data", data);
+    }
+    return assetBytesAlloc(alloc, .{ .object = envelope }, true);
+}
+
+fn declaredExtractionRow(alloc: Allocator, value: std.json.Value) !?std.json.Value {
+    if (value != .object) return null;
+    const supplied = value.object.get("extraction_provenance") orelse return null;
+    if (supplied != .object) return null;
+    var proof = try supplied.object.clone(alloc);
+    if (try declaredExtractor(alloc, proof.get("producer") orelse .null)) |producer|
+        try proof.put(alloc, "producer", producer);
+    if (proof.get("verifiers")) |verifiers| if (verifiers == .array) {
+        const items = try alloc.dupe(std.json.Value, verifiers.array.items);
+        for (items) |*verifier| {
+            if (try declaredExtractor(alloc, verifier.*)) |attribution| verifier.* = attribution;
+        }
+        try proof.put(alloc, "verifiers", .{ .array = .fromOwnedSlice(alloc, items) });
+    };
+    var row = try value.object.clone(alloc);
+    try row.put(alloc, "extraction_provenance", .{ .object = proof });
+    return .{ .object = row };
+}
+
+fn declaredExtractor(alloc: Allocator, value: std.json.Value) !?std.json.Value {
+    if (value != .object) return null;
+    if (!value.object.contains("revision_source") and
+        (value.object.get("revision") orelse .null) == .null and
+        (value.object.get("identity") orelse .null) == .null) return null;
+    var model = try value.object.clone(alloc);
+    try model.put(alloc, "revision_source", .{ .string = "user_declared" });
+    return .{ .object = model };
 }
 
 pub fn assetText(value: std.json.Value) ![]const u8 {
@@ -1730,6 +1834,30 @@ test "artifact seed asset values follow the content type" {
     try std.testing.expectError(error.InvalidArtifactSeed, assetBytesAlloc(alloc, parsed.value.object.get("json").?, false));
     try std.testing.expectEqual(@as(?u64, 0xabc), parseSourceHash("xxh64:abc"));
     try std.testing.expectEqual(@as(?u64, null), parseSourceHash("sha:abc"));
+}
+
+test "artifact seed extractor evidence is declared for row and envelope imports" {
+    const a = std.testing.allocator;
+    var supplied = try parseForTest(a,
+        \\{"object":"extraction","model_attribution":{"model":"pin","identity":"digest","revision_source":"verified_installation"},"data":[{"entities":[{"revision_source":"literal input field"}],"extraction_provenance":{"version":1,"producer":{"model":"leaf","revision":"rev"},"verifiers":[{"model":"check","revision_source":"configured"}]}},{"entities":[]}]}
+    );
+    defer supplied.deinit();
+    const rows = supplied.value.object.get("data").?.array.items;
+    const row = try extractorAssetBytesAlloc(a, rows[0]);
+    defer a.free(row);
+    try std.testing.expectEqualStrings(
+        \\{"entities":[{"revision_source":"literal input field"}],"extraction_provenance":{"version":1,"producer":{"model":"leaf","revision":"rev","revision_source":"user_declared"},"verifiers":[{"model":"check","revision_source":"user_declared"}]}}
+    , row);
+    const envelope = try extractorAssetBytesAlloc(a, supplied.value);
+    defer a.free(envelope);
+    const expected = try std.fmt.allocPrint(a, "{{\"object\":\"extraction\",\"model_attribution\":{{\"model\":\"pin\",\"identity\":\"digest\",\"revision_source\":\"user_declared\"}},\"data\":[{s},{{\"entities\":[]}}]}}", .{row});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, envelope);
+    // Serialization must not mutate values borrowed from the input batch.
+    try std.testing.expectEqualStrings("verified_installation", supplied.value.object.get("model_attribution").?.object.get("revision_source").?.string);
+    const legacy = try extractorAssetBytesAlloc(a, rows[1]);
+    defer a.free(legacy);
+    try std.testing.expectEqualStrings("{\"entities\":[]}", legacy);
 }
 
 test "artifact seed conflict policy travels with the seeds" {

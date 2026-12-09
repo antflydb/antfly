@@ -46,18 +46,18 @@ func CompatibleVectorSpace(expected, supplied VectorSpace) bool {
 
 // LegacyStream is a borrowed text-consumer adapter. Semantic-only streams are
 // deliberately excluded, rather than becoming fabricated empty text matches.
-func LegacyStream(stream SearchStream) (TextStream, bool) {
+func LegacyStream(stream SearchStream) (SearchStream, bool) {
 	if stream.Retrieval == nil {
 		return stream, stream.Field != ""
 	}
 	r := stream.Retrieval
 	if r.Exact == nil {
-		return TextStream{}, false
+		return SearchStream{}, false
 	}
 	stream.Default = r.Exact.Default
 	if stream.Artifact != "" {
 		if r.FullText == nil {
-			return TextStream{}, false
+			return SearchStream{}, false
 		}
 		stream.Index = r.FullText.Index
 	}

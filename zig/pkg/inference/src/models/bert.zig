@@ -20,7 +20,7 @@
 
 const std = @import("std");
 const gguf_metadata = @import("../gguf/metadata.zig");
-const WeightMapping = @import("weight_source.zig").WeightMapping;
+const WeightMapping = @import("dense_weight.zig").WeightMapping;
 
 pub const ModelType = enum {
     bert,

@@ -1,0 +1,1253 @@
+{
+  "hardware": "DGX Spark GB10",
+  "driver": "580.178.04",
+  "pytorch": "2.14.1+cu130",
+  "scope": "Supervised text decisions, final feed-forward projections. Native FP32 adapter weights and AdamW moments with FP64 optimizer hyperparameters.",
+  "gradient_weight_rtol": 0.0002,
+  "gradient_weight_atol": 2e-05,
+  "decision_loss_rtol": 2e-05,
+  "decision_loss_atol": 2e-05,
+  "publisher_gradient_relative_l2_limit": 0.05,
+  "serving_max_dlogit": 0.05,
+  "serving_max_dprob": 0.01,
+  "release_executable_sha256": "7a0da623eeb09aa42fa62682066633efd0d7e6bc6fef7a7bf7a73ff13807f149",
+  "reference_optimizer": "torch.optim.AdamW with default execution and zero weight decay",
+  "controls": {
+    "routing_2B_0.001": {
+      "lora": {
+        "previous_fp32_optimizer_48": {
+          "gradient": {
+            "total": 4718592,
+            "outside": 108,
+            "max_abs": 0.00023949146270751953,
+            "max_relative_l2": 0.0007484649479999311,
+            "first_failure": {
+              "step": 40,
+              "parameter": "model.language_model.layers.23.mlp.up_proj.weight.lora_A"
+            }
+          },
+          "weight": {
+            "total": 4718592,
+            "outside": 0,
+            "max_abs": 2.34898179769516e-05,
+            "max_relative_l2": 1.9807270899202998e-05,
+            "first_failure": null
+          }
+        },
+        "descending_rows_original_optimizer_first_outside_48": 40,
+        "fused_optimizer_ascending_rows_first_outside_96": 87,
+        "pytorch_cpu_vs_pytorch_cuda_48": {
+          "gradient": {
+            "elements": 4718592,
+            "outside": 29,
+            "max_abs": 0.0003077387809753418,
+            "max_matrix_relative_l2": 0.0004095487669656067,
+            "first_outside": [
+              41,
+              "model.language_model.layers.23.mlp.down_proj.weight.lora_A"
+            ],
+            "disjoint_tolerance_intervals": 6,
+            "first_disjoint": {
+              "step": 47,
+              "parameter": "model.language_model.layers.23.mlp.down_proj.weight.lora_A",
+              "index": [
+                2,
+                367
+              ],
+              "cpu": -0.008998061530292034,
+              "cuda": -0.009053944610059261
+            }
+          },
+          "weight": {
+            "elements": 4718592,
+            "outside": 16,
+            "max_abs": 3.905780613422394e-05,
+            "max_matrix_relative_l2": 6.023994899375519e-05,
+            "first_outside": [
+              33,
+              "model.language_model.layers.23.mlp.up_proj.weight.lora_B"
+            ],
+            "disjoint_tolerance_intervals": 0,
+            "first_disjoint": null
+          }
+        }
+      },
+      "qlora": {
+        "previous_fp32_optimizer_48": {
+          "gradient": {
+            "total": 4718592,
+            "outside": 34,
+            "max_abs": 0.0002415180206298828,
+            "max_relative_l2": 0.00032172388798966243,
+            "first_failure": {
+              "step": 43,
+              "parameter": "model.language_model.layers.23.mlp.up_proj.weight.lora_A"
+            }
+          },
+          "weight": {
+            "total": 4718592,
+            "outside": 0,
+            "max_abs": 2.983957529067993e-06,
+            "max_relative_l2": 2.2266991319580463e-05,
+            "first_failure": null
+          }
+        },
+        "descending_rows_original_optimizer_first_outside_48": 43,
+        "fused_optimizer_ascending_rows_first_outside_96": 72,
+        "pytorch_cpu_vs_pytorch_cuda_48": {
+          "gradient": {
+            "elements": 4718592,
+            "outside": 25,
+            "max_abs": 0.00017786026000976562,
+            "max_matrix_relative_l2": 0.0003842389121661335,
+            "first_outside": [
+              43,
+              "model.language_model.layers.23.mlp.down_proj.weight.lora_A"
+            ],
+            "disjoint_tolerance_intervals": 2,
+            "first_disjoint": {
+              "step": 45,
+              "parameter": "model.language_model.layers.23.mlp.down_proj.weight.lora_A",
+              "index": [
+                0,
+                367
+              ],
+              "cpu": -0.029042476788163185,
+              "cuda": -0.028981518000364304
+            }
+          },
+          "weight": {
+            "elements": 4718592,
+            "outside": 0,
+            "max_abs": 1.1064927093684673e-05,
+            "max_matrix_relative_l2": 0.00012618062676594995,
+            "first_outside": null,
+            "disjoint_tolerance_intervals": 0,
+            "first_disjoint": null
+          }
+        }
+      }
+    },
+    "cuBLAS": "Using the PyTorch cuBLAS library or a 32 MiB cuBLAS workspace with the old optimizer reproduced both previous failure steps.",
+    "reduction": {
+      "bitwise_cases": 32,
+      "cases_fields": [
+        "rows",
+        "width",
+        "squared_input",
+        "mean"
+      ],
+      "cases": [
+        [
+          1,
+          1024,
+          false,
+          false
+        ],
+        [
+          1,
+          1024,
+          false,
+          true
+        ],
+        [
+          1,
+          1024,
+          true,
+          false
+        ],
+        [
+          1,
+          1024,
+          true,
+          true
+        ],
+        [
+          3,
+          1024,
+          false,
+          false
+        ],
+        [
+          3,
+          1024,
+          false,
+          true
+        ],
+        [
+          3,
+          1024,
+          true,
+          false
+        ],
+        [
+          3,
+          1024,
+          true,
+          true
+        ],
+        [
+          6,
+          1024,
+          false,
+          false
+        ],
+        [
+          6,
+          1024,
+          false,
+          true
+        ],
+        [
+          6,
+          1024,
+          true,
+          false
+        ],
+        [
+          6,
+          1024,
+          true,
+          true
+        ],
+        [
+          6,
+          2048,
+          false,
+          false
+        ],
+        [
+          6,
+          2048,
+          false,
+          true
+        ],
+        [
+          6,
+          2048,
+          true,
+          false
+        ],
+        [
+          6,
+          2048,
+          true,
+          true
+        ],
+        [
+          24,
+          2048,
+          false,
+          false
+        ],
+        [
+          24,
+          2048,
+          false,
+          true
+        ],
+        [
+          24,
+          2048,
+          true,
+          false
+        ],
+        [
+          24,
+          2048,
+          true,
+          true
+        ],
+        [
+          6,
+          6144,
+          false,
+          false
+        ],
+        [
+          6,
+          6144,
+          false,
+          true
+        ],
+        [
+          6,
+          6144,
+          true,
+          false
+        ],
+        [
+          6,
+          6144,
+          true,
+          true
+        ],
+        [
+          3,
+          129,
+          false,
+          false
+        ],
+        [
+          3,
+          129,
+          false,
+          true
+        ],
+        [
+          3,
+          129,
+          true,
+          false
+        ],
+        [
+          3,
+          129,
+          true,
+          true
+        ],
+        [
+          3,
+          1025,
+          false,
+          false
+        ],
+        [
+          3,
+          1025,
+          false,
+          true
+        ],
+        [
+          3,
+          1025,
+          true,
+          false
+        ],
+        [
+          3,
+          1025,
+          true,
+          true
+        ]
+      ],
+      "reference": "PyTorch CUDA FP32 sums and means",
+      "legacy_ptx_sha256": "a5a44a8cb012c39dfcb801038043f31b93b3376cd2c2442821636e07b56c76ac",
+      "resource_and_timing_order": [
+        "original_ascending",
+        "release_ascending",
+        "release_descending"
+      ],
+      "resources": [
+        {
+          "regs": 48,
+          "static_shared": 2048,
+          "local_bytes": 288
+        },
+        {
+          "regs": 48,
+          "static_shared": 2048,
+          "local_bytes": 288
+        },
+        {
+          "regs": 30,
+          "static_shared": 2048,
+          "local_bytes": 0
+        }
+      ],
+      "median_microseconds": {
+        "6x2048": [
+          5.067,
+          5.134,
+          2.385
+        ],
+        "24x2048": [
+          6.114,
+          6.127,
+          4.515
+        ]
+      },
+      "timing_method": "25 CUDA event samples, 128 graph-replayed launches per sample on the GB10"
+    }
+  },
+  "runs": [
+    {
+      "model": "GLiDE-0.4B",
+      "method": "lora",
+      "fixture": "readout",
+      "model_revision": "6bda7ab91aeb36dcad6d27828a8871e548c7fc71",
+      "rank": 8,
+      "alpha": 16,
+      "optimizer_steps": 6,
+      "learning_rate": 0.0002,
+      "batch_size": 3,
+      "epochs": 3,
+      "targets": [
+        "model.layers.27.mlp.Wi.weight",
+        "model.layers.27.mlp.Wo.weight"
+      ],
+      "nf4_projections": 0,
+      "nf4_host_bytes": 0,
+      "cuda_autograd": {
+        "strict_pass": true,
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "gradient_checks": 24,
+        "max_absolute_error": {
+          "loss": 9.224237672300628e-09,
+          "gradient": 9.313225746154785e-10,
+          "weight": 4.889443516731262e-08
+        }
+      },
+      "cpu_autograd": {
+        "strict_pass": true,
+        "reference_device": "cpu",
+        "replay": "independent_trajectory",
+        "gradient_checks": 24,
+        "max_absolute_error": {
+          "loss": 5.509267395065187e-08,
+          "gradient": 1.4901161193847656e-08,
+          "weight": 1.304724719375372e-07
+        }
+      },
+      "publisher_gradient": {
+        "step": 6,
+        "matrices": 4,
+        "max_relative_gradient_l2": 0.0008561630395763773
+      },
+      "merged_cuda": {
+        "decisions": 3,
+        "flips": 0,
+        "max_abs_logit": 6e-05,
+        "max_abs_probability": 4e-06
+      },
+      "train_before": {
+        "nll": 0.06745540339677467,
+        "correct": 5,
+        "rows": 5
+      },
+      "train_after": {
+        "nll": 0.06676563815471018,
+        "correct": 5,
+        "rows": 5
+      },
+      "heldout_before": {
+        "nll": 0.023573769776699005,
+        "correct": 3,
+        "rows": 3
+      },
+      "heldout_after": {
+        "nll": 0.023682718447503956,
+        "correct": 3,
+        "rows": 3
+      }
+    },
+    {
+      "model": "GLiDE-0.8B",
+      "method": "lora",
+      "fixture": "readout",
+      "model_revision": "9eacdeec79fa48ec52a8d6f54b331376b4bbfaf0",
+      "rank": 8,
+      "alpha": 16,
+      "optimizer_steps": 6,
+      "learning_rate": 0.0002,
+      "batch_size": 3,
+      "epochs": 3,
+      "targets": [
+        "model.language_model.layers.23.mlp.gate_proj.weight",
+        "model.language_model.layers.23.mlp.up_proj.weight",
+        "model.language_model.layers.23.mlp.down_proj.weight"
+      ],
+      "nf4_projections": 0,
+      "nf4_host_bytes": 0,
+      "cuda_autograd": {
+        "strict_pass": true,
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "gradient_checks": 36,
+        "max_absolute_error": {
+          "loss": 9.416710189391608e-09,
+          "gradient": 3.725290298461914e-08,
+          "weight": 9.522773325443268e-08
+        }
+      },
+      "cpu_autograd": {
+        "strict_pass": true,
+        "reference_device": "cpu",
+        "replay": "independent_trajectory",
+        "gradient_checks": 36,
+        "max_absolute_error": {
+          "loss": 1.5360153180973835e-07,
+          "gradient": 6.92903995513916e-07,
+          "weight": 1.123175024986267e-06
+        }
+      },
+      "publisher_gradient": {
+        "step": 6,
+        "matrices": 6,
+        "max_relative_gradient_l2": 0.0009422260922189427
+      },
+      "merged_cuda": {
+        "decisions": 3,
+        "flips": 0,
+        "max_abs_logit": 0.00051,
+        "max_abs_probability": 5e-06
+      },
+      "train_before": {
+        "nll": 0.009996766603859505,
+        "correct": 5,
+        "rows": 5
+      },
+      "train_after": {
+        "nll": 0.00670898139232175,
+        "correct": 5,
+        "rows": 5
+      },
+      "heldout_before": {
+        "nll": 0.009014236884338202,
+        "correct": 3,
+        "rows": 3
+      },
+      "heldout_after": {
+        "nll": 0.011174123661263002,
+        "correct": 3,
+        "rows": 3
+      }
+    },
+    {
+      "model": "GLiDE-2B",
+      "method": "lora",
+      "fixture": "readout",
+      "model_revision": "00f122c120cdeed82284106cb77d9bab5a50ad16",
+      "rank": 8,
+      "alpha": 16,
+      "optimizer_steps": 6,
+      "learning_rate": 0.0002,
+      "batch_size": 3,
+      "epochs": 3,
+      "targets": [
+        "model.language_model.layers.23.mlp.gate_proj.weight",
+        "model.language_model.layers.23.mlp.up_proj.weight",
+        "model.language_model.layers.23.mlp.down_proj.weight"
+      ],
+      "nf4_projections": 0,
+      "nf4_host_bytes": 0,
+      "cuda_autograd": {
+        "strict_pass": true,
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "gradient_checks": 36,
+        "max_absolute_error": {
+          "loss": 8.355603466070338e-10,
+          "gradient": 6.51925802230835e-09,
+          "weight": 2.986053004860878e-08
+        }
+      },
+      "cpu_autograd": {
+        "strict_pass": true,
+        "reference_device": "cpu",
+        "replay": "independent_trajectory",
+        "gradient_checks": 36,
+        "max_absolute_error": {
+          "loss": 3.756170492870414e-08,
+          "gradient": 1.0244548320770264e-07,
+          "weight": 2.08528945222497e-06
+        }
+      },
+      "publisher_gradient": {
+        "step": 6,
+        "matrices": 6,
+        "max_relative_gradient_l2": 0.0014475761308019976
+      },
+      "merged_cuda": {
+        "decisions": 3,
+        "flips": 0,
+        "max_abs_logit": 0.00014,
+        "max_abs_probability": 1e-06
+      },
+      "train_before": {
+        "nll": 0.004703481709892763,
+        "correct": 5,
+        "rows": 5
+      },
+      "train_after": {
+        "nll": 0.0037618057243208256,
+        "correct": 5,
+        "rows": 5
+      },
+      "heldout_before": {
+        "nll": 0.005558878943809604,
+        "correct": 3,
+        "rows": 3
+      },
+      "heldout_after": {
+        "nll": 0.0050276387420204564,
+        "correct": 3,
+        "rows": 3
+      }
+    },
+    {
+      "model": "GLiDE-0.4B",
+      "method": "qlora",
+      "fixture": "readout",
+      "model_revision": "6bda7ab91aeb36dcad6d27828a8871e548c7fc71",
+      "rank": 8,
+      "alpha": 16,
+      "optimizer_steps": 6,
+      "learning_rate": 0.0002,
+      "batch_size": 3,
+      "epochs": 3,
+      "targets": [
+        "model.layers.27.mlp.Wi.weight",
+        "model.layers.27.mlp.Wo.weight"
+      ],
+      "nf4_projections": 112,
+      "nf4_host_bytes": 193019904,
+      "cuda_autograd": {
+        "strict_pass": true,
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "gradient_checks": 24,
+        "max_absolute_error": {
+          "loss": 5.98144733743311e-09,
+          "gradient": 1.1641532182693481e-09,
+          "weight": 2.5454210117459297e-07
+        }
+      },
+      "cpu_autograd": {
+        "strict_pass": true,
+        "reference_device": "cpu",
+        "replay": "independent_trajectory",
+        "gradient_checks": 24,
+        "max_absolute_error": {
+          "loss": 1.8331013837413757e-07,
+          "gradient": 9.778887033462524e-09,
+          "weight": 2.1531013771891594e-07
+        }
+      },
+      "publisher_gradient": {
+        "step": 6,
+        "matrices": 4,
+        "max_relative_gradient_l2": 0.000565241685778499
+      },
+      "merged_cuda": {
+        "decisions": 3,
+        "flips": 0,
+        "max_abs_logit": 3e-05,
+        "max_abs_probability": 1e-06
+      },
+      "train_before": {
+        "nll": 0.07827787384165281,
+        "correct": 5,
+        "rows": 5
+      },
+      "train_after": {
+        "nll": 0.07749071751394399,
+        "correct": 5,
+        "rows": 5
+      },
+      "heldout_before": {
+        "nll": 0.01847458296827483,
+        "correct": 3,
+        "rows": 3
+      },
+      "heldout_after": {
+        "nll": 0.018560956973302265,
+        "correct": 3,
+        "rows": 3
+      }
+    },
+    {
+      "model": "GLiDE-0.8B",
+      "method": "qlora",
+      "fixture": "readout",
+      "model_revision": "9eacdeec79fa48ec52a8d6f54b331376b4bbfaf0",
+      "rank": 8,
+      "alpha": 16,
+      "optimizer_steps": 6,
+      "learning_rate": 0.0002,
+      "batch_size": 3,
+      "epochs": 3,
+      "targets": [
+        "model.language_model.layers.23.mlp.gate_proj.weight",
+        "model.language_model.layers.23.mlp.up_proj.weight",
+        "model.language_model.layers.23.mlp.down_proj.weight"
+      ],
+      "nf4_projections": 186,
+      "nf4_host_bytes": 279908352,
+      "cuda_autograd": {
+        "strict_pass": true,
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "gradient_checks": 36,
+        "max_absolute_error": {
+          "loss": 9.938867562286902e-09,
+          "gradient": 5.960464477539063e-08,
+          "weight": 2.1167215891182423e-07
+        }
+      },
+      "cpu_autograd": {
+        "strict_pass": true,
+        "reference_device": "cpu",
+        "replay": "independent_trajectory",
+        "gradient_checks": 36,
+        "max_absolute_error": {
+          "loss": 8.484331847496973e-08,
+          "gradient": 4.842877388000488e-07,
+          "weight": 8.419156074523926e-07
+        }
+      },
+      "publisher_gradient": {
+        "step": 6,
+        "matrices": 6,
+        "max_relative_gradient_l2": 0.0009899125597272371
+      },
+      "merged_cuda": {
+        "decisions": 3,
+        "flips": 0,
+        "max_abs_logit": 0.001,
+        "max_abs_probability": 4e-06
+      },
+      "train_before": {
+        "nll": 0.012910764954417573,
+        "correct": 5,
+        "rows": 5
+      },
+      "train_after": {
+        "nll": 0.008423260449283343,
+        "correct": 5,
+        "rows": 5
+      },
+      "heldout_before": {
+        "nll": 0.01101867614408148,
+        "correct": 3,
+        "rows": 3
+      },
+      "heldout_after": {
+        "nll": 0.014275207768403861,
+        "correct": 3,
+        "rows": 3
+      }
+    },
+    {
+      "model": "GLiDE-2B",
+      "method": "qlora",
+      "fixture": "readout",
+      "model_revision": "00f122c120cdeed82284106cb77d9bab5a50ad16",
+      "rank": 8,
+      "alpha": 16,
+      "optimizer_steps": 6,
+      "learning_rate": 0.0002,
+      "batch_size": 3,
+      "epochs": 3,
+      "targets": [
+        "model.language_model.layers.23.mlp.gate_proj.weight",
+        "model.language_model.layers.23.mlp.up_proj.weight",
+        "model.language_model.layers.23.mlp.down_proj.weight"
+      ],
+      "nf4_projections": 186,
+      "nf4_host_bytes": 772153344,
+      "cuda_autograd": {
+        "strict_pass": true,
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "gradient_checks": 36,
+        "max_absolute_error": {
+          "loss": 3.230746212223856e-09,
+          "gradient": 8.381903171539307e-09,
+          "weight": 6.909249350428581e-08
+        }
+      },
+      "cpu_autograd": {
+        "strict_pass": true,
+        "reference_device": "cpu",
+        "replay": "independent_trajectory",
+        "gradient_checks": 36,
+        "max_absolute_error": {
+          "loss": 1.6959515233144762e-08,
+          "gradient": 9.918585419654846e-08,
+          "weight": 1.0957010090351105e-06
+        }
+      },
+      "publisher_gradient": {
+        "step": 6,
+        "matrices": 6,
+        "max_relative_gradient_l2": 0.0016227008857906773
+      },
+      "merged_cuda": {
+        "decisions": 3,
+        "flips": 0,
+        "max_abs_logit": 0.00058,
+        "max_abs_probability": 4e-06
+      },
+      "train_before": {
+        "nll": 0.005135550560479705,
+        "correct": 5,
+        "rows": 5
+      },
+      "train_after": {
+        "nll": 0.004053282168867005,
+        "correct": 5,
+        "rows": 5
+      },
+      "heldout_before": {
+        "nll": 0.0036874677898591,
+        "correct": 3,
+        "rows": 3
+      },
+      "heldout_after": {
+        "nll": 0.003342342995487311,
+        "correct": 3,
+        "rows": 3
+      }
+    },
+    {
+      "model": "GLiDE-2B",
+      "method": "lora",
+      "fixture": "routing",
+      "model_revision": "00f122c120cdeed82284106cb77d9bab5a50ad16",
+      "rank": 4,
+      "alpha": 3,
+      "optimizer_steps": 96,
+      "learning_rate": 0.001,
+      "batch_size": 6,
+      "epochs": 24,
+      "targets": [
+        "model.language_model.layers.23.mlp.gate_proj.weight",
+        "model.language_model.layers.23.mlp.up_proj.weight",
+        "model.language_model.layers.23.mlp.down_proj.weight"
+      ],
+      "nf4_projections": 0,
+      "nf4_host_bytes": 0,
+      "cuda_autograd": {
+        "strict_pass": true,
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "gradient_checks": 576,
+        "max_absolute_error": {
+          "loss": 2.6608104040093394e-06,
+          "gradient": 4.57763671875e-05,
+          "weight": 1.1175870895385742e-05
+        }
+      },
+      "cpu_autograd": {
+        "strict_pass": true,
+        "reference_device": "cpu",
+        "replay": "local_vjp_and_adam",
+        "gradient_checks": 576,
+        "max_absolute_error": {
+          "loss": 2.059922414698878e-06,
+          "gradient": 4.1961669921875e-05,
+          "weight": 1.4901161193847656e-08
+        }
+      },
+      "publisher_gradient": {
+        "step": 96,
+        "matrices": 6,
+        "max_relative_gradient_l2": 0.0053283018425127095
+      },
+      "merged_cuda": {
+        "decisions": 12,
+        "flips": 0,
+        "max_abs_logit": 0.00345,
+        "max_abs_probability": 0.000379
+      },
+      "train_before": {
+        "nll": 1.1402473162144025,
+        "correct": 10,
+        "rows": 24
+      },
+      "train_after": {
+        "nll": 0.008169133815134866,
+        "correct": 24,
+        "rows": 24
+      },
+      "heldout_before": {
+        "nll": 1.1333937820907254,
+        "correct": 2,
+        "rows": 12
+      },
+      "heldout_after": {
+        "nll": 0.2281270759279713,
+        "correct": 11,
+        "rows": 12
+      }
+    },
+    {
+      "model": "GLiDE-2B",
+      "method": "qlora",
+      "fixture": "routing",
+      "model_revision": "00f122c120cdeed82284106cb77d9bab5a50ad16",
+      "rank": 4,
+      "alpha": 3,
+      "optimizer_steps": 96,
+      "learning_rate": 0.001,
+      "batch_size": 6,
+      "epochs": 24,
+      "targets": [
+        "model.language_model.layers.23.mlp.gate_proj.weight",
+        "model.language_model.layers.23.mlp.up_proj.weight",
+        "model.language_model.layers.23.mlp.down_proj.weight"
+      ],
+      "nf4_projections": 186,
+      "nf4_host_bytes": 772153344,
+      "cuda_autograd": {
+        "strict_pass": true,
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "gradient_checks": 576,
+        "max_absolute_error": {
+          "loss": 2.3473158239917247e-06,
+          "gradient": 7.790327072143555e-05,
+          "weight": 4.804693162441254e-06
+        }
+      },
+      "cpu_autograd": {
+        "strict_pass": true,
+        "reference_device": "cpu",
+        "replay": "local_vjp_and_adam",
+        "gradient_checks": 576,
+        "max_absolute_error": {
+          "loss": 1.6797159525516747e-06,
+          "gradient": 3.62396240234375e-05,
+          "weight": 1.4901161193847656e-08
+        }
+      },
+      "publisher_gradient": {
+        "step": 96,
+        "matrices": 6,
+        "max_relative_gradient_l2": 0.008113373568248325
+      },
+      "merged_cuda": {
+        "decisions": 12,
+        "flips": 0,
+        "max_abs_logit": 0.00183,
+        "max_abs_probability": 0.0006
+      },
+      "train_before": {
+        "nll": 1.1906158232426145,
+        "correct": 7,
+        "rows": 24
+      },
+      "train_after": {
+        "nll": 0.009070858970877983,
+        "correct": 24,
+        "rows": 24
+      },
+      "heldout_before": {
+        "nll": 1.1413531744963483,
+        "correct": 4,
+        "rows": 12
+      },
+      "heldout_after": {
+        "nll": 0.2843931557623252,
+        "correct": 11,
+        "rows": 12
+      }
+    },
+    {
+      "model": "GLiDE-2B",
+      "method": "lora",
+      "fixture": "routing",
+      "model_revision": "00f122c120cdeed82284106cb77d9bab5a50ad16",
+      "rank": 4,
+      "alpha": 3,
+      "optimizer_steps": 48,
+      "learning_rate": 0.0001,
+      "batch_size": 6,
+      "epochs": 12,
+      "targets": [
+        "model.language_model.layers.23.mlp.gate_proj.weight",
+        "model.language_model.layers.23.mlp.up_proj.weight",
+        "model.language_model.layers.23.mlp.down_proj.weight"
+      ],
+      "nf4_projections": 0,
+      "nf4_host_bytes": 0,
+      "cuda_autograd": {
+        "strict_pass": true,
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "gradient_checks": 288,
+        "max_absolute_error": {
+          "loss": 1.7606799951330743e-07,
+          "gradient": 2.3300526663661003e-07,
+          "weight": 1.1653173714876175e-07
+        }
+      },
+      "cpu_autograd": {
+        "strict_pass": true,
+        "reference_device": "cpu",
+        "replay": "independent_trajectory",
+        "gradient_checks": 288,
+        "max_absolute_error": {
+          "loss": 1.381241037767822e-06,
+          "gradient": 1.8775463104248047e-06,
+          "weight": 7.562339305877686e-07
+        }
+      },
+      "publisher_gradient": {
+        "step": 48,
+        "matrices": 6,
+        "max_relative_gradient_l2": 0.008564496688649463
+      },
+      "merged_cuda": {
+        "decisions": 12,
+        "flips": 0,
+        "max_abs_logit": 0.00065,
+        "max_abs_probability": 5.4e-05
+      },
+      "train_before": {
+        "nll": 1.1402473162144025,
+        "correct": 10,
+        "rows": 24
+      },
+      "train_after": {
+        "nll": 1.1131942258148502,
+        "correct": 9,
+        "rows": 24
+      },
+      "heldout_before": {
+        "nll": 1.1333937820907254,
+        "correct": 2,
+        "rows": 12
+      },
+      "heldout_after": {
+        "nll": 1.1174387432600559,
+        "correct": 6,
+        "rows": 12
+      }
+    },
+    {
+      "model": "GLiDE-2B",
+      "method": "qlora",
+      "fixture": "routing",
+      "model_revision": "00f122c120cdeed82284106cb77d9bab5a50ad16",
+      "rank": 4,
+      "alpha": 3,
+      "optimizer_steps": 48,
+      "learning_rate": 0.0001,
+      "batch_size": 6,
+      "epochs": 12,
+      "targets": [
+        "model.language_model.layers.23.mlp.gate_proj.weight",
+        "model.language_model.layers.23.mlp.up_proj.weight",
+        "model.language_model.layers.23.mlp.down_proj.weight"
+      ],
+      "nf4_projections": 186,
+      "nf4_host_bytes": 772153344,
+      "cuda_autograd": {
+        "strict_pass": true,
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "gradient_checks": 288,
+        "max_absolute_error": {
+          "loss": 1.5359996963226763e-07,
+          "gradient": 2.1606683731079102e-07,
+          "weight": 2.949964255094528e-07
+        }
+      },
+      "cpu_autograd": {
+        "strict_pass": true,
+        "reference_device": "cpu",
+        "replay": "independent_trajectory",
+        "gradient_checks": 288,
+        "max_absolute_error": {
+          "loss": 1.1596516762413245e-06,
+          "gradient": 2.4884939193725586e-06,
+          "weight": 1.1124357115477324e-06
+        }
+      },
+      "publisher_gradient": {
+        "step": 48,
+        "matrices": 6,
+        "max_relative_gradient_l2": 0.0035916738679385414
+      },
+      "merged_cuda": {
+        "decisions": 12,
+        "flips": 0,
+        "max_abs_logit": 0.00097,
+        "max_abs_probability": 0.000206
+      },
+      "train_before": {
+        "nll": 1.1906158232426145,
+        "correct": 7,
+        "rows": 24
+      },
+      "train_after": {
+        "nll": 1.1149410390626515,
+        "correct": 10,
+        "rows": 24
+      },
+      "heldout_before": {
+        "nll": 1.1413531744963483,
+        "correct": 4,
+        "rows": 12
+      },
+      "heldout_after": {
+        "nll": 1.0859957025843874,
+        "correct": 5,
+        "rows": 12
+      }
+    },
+    {
+      "model": "GLiDE-2B",
+      "method": "lora",
+      "fixture": "routing",
+      "model_revision": "00f122c120cdeed82284106cb77d9bab5a50ad16",
+      "rank": 4,
+      "alpha": 3,
+      "optimizer_steps": 48,
+      "learning_rate": 0.001,
+      "batch_size": 6,
+      "epochs": 12,
+      "targets": [
+        "model.language_model.layers.23.mlp.gate_proj.weight",
+        "model.language_model.layers.23.mlp.up_proj.weight",
+        "model.language_model.layers.23.mlp.down_proj.weight"
+      ],
+      "nf4_projections": 0,
+      "nf4_host_bytes": 0,
+      "cuda_autograd": {
+        "strict_pass": true,
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "gradient_checks": 288,
+        "max_absolute_error": {
+          "loss": 3.4832537210149894e-07,
+          "gradient": 8.821487426757812e-06,
+          "weight": 1.1175870895385742e-05
+        }
+      },
+      "cpu_autograd": {
+        "strict_pass": true,
+        "reference_device": "cpu",
+        "replay": "local_vjp_and_adam",
+        "gradient_checks": 288,
+        "max_absolute_error": {
+          "loss": 1.5679999935125366e-06,
+          "gradient": 1.71661376953125e-05,
+          "weight": 7.450580596923828e-09
+        }
+      },
+      "independent_cpu": {
+        "strict_pass": false,
+        "first_outside": {
+          "step": 31,
+          "parameter": "model.language_model.layers.23.mlp.up_proj.weight.lora_B",
+          "kind": "weight"
+        }
+      },
+      "publisher_gradient": {
+        "step": 48,
+        "matrices": 6,
+        "max_relative_gradient_l2": 0.0005266796818828726
+      },
+      "merged_cuda": {
+        "decisions": 12,
+        "flips": 0,
+        "max_abs_logit": 0.00114,
+        "max_abs_probability": 0.00026
+      },
+      "train_before": {
+        "nll": 1.1402473162144025,
+        "correct": 10,
+        "rows": 24
+      },
+      "train_after": {
+        "nll": 0.40323470649312104,
+        "correct": 17,
+        "rows": 24
+      },
+      "heldout_before": {
+        "nll": 1.1333937820907254,
+        "correct": 2,
+        "rows": 12
+      },
+      "heldout_after": {
+        "nll": 0.4407002200336961,
+        "correct": 9,
+        "rows": 12
+      }
+    },
+    {
+      "model": "GLiDE-2B",
+      "method": "qlora",
+      "fixture": "routing",
+      "model_revision": "00f122c120cdeed82284106cb77d9bab5a50ad16",
+      "rank": 4,
+      "alpha": 3,
+      "optimizer_steps": 48,
+      "learning_rate": 0.001,
+      "batch_size": 6,
+      "epochs": 12,
+      "targets": [
+        "model.language_model.layers.23.mlp.gate_proj.weight",
+        "model.language_model.layers.23.mlp.up_proj.weight",
+        "model.language_model.layers.23.mlp.down_proj.weight"
+      ],
+      "nf4_projections": 186,
+      "nf4_host_bytes": 772153344,
+      "cuda_autograd": {
+        "strict_pass": true,
+        "reference_device": "cuda",
+        "replay": "independent_trajectory",
+        "gradient_checks": 288,
+        "max_absolute_error": {
+          "loss": 3.400882789827975e-07,
+          "gradient": 9.298324584960938e-06,
+          "weight": 2.99699604511261e-06
+        }
+      },
+      "cpu_autograd": {
+        "strict_pass": true,
+        "reference_device": "cpu",
+        "replay": "local_vjp_and_adam",
+        "gradient_checks": 288,
+        "max_absolute_error": {
+          "loss": 1.3554547440008946e-06,
+          "gradient": 1.9311904907226562e-05,
+          "weight": 7.450580596923828e-09
+        }
+      },
+      "independent_cpu": {
+        "strict_pass": false,
+        "first_outside": {
+          "step": 43,
+          "parameter": "model.language_model.layers.23.mlp.down_proj.weight.lora_A",
+          "kind": "gradient"
+        }
+      },
+      "publisher_gradient": {
+        "step": 48,
+        "matrices": 6,
+        "max_relative_gradient_l2": 0.00222027251920238
+      },
+      "merged_cuda": {
+        "decisions": 12,
+        "flips": 0,
+        "max_abs_logit": 0.00146,
+        "max_abs_probability": 0.000332
+      },
+      "train_before": {
+        "nll": 1.1906158232426145,
+        "correct": 7,
+        "rows": 24
+      },
+      "train_after": {
+        "nll": 0.5296629828445515,
+        "correct": 21,
+        "rows": 24
+      },
+      "heldout_before": {
+        "nll": 1.1413531744963483,
+        "correct": 4,
+        "rows": 12
+      },
+      "heldout_after": {
+        "nll": 0.5898581030712912,
+        "correct": 9,
+        "rows": 12
+      }
+    }
+  ]
+}

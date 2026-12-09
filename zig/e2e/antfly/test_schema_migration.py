@@ -180,7 +180,7 @@ def _document_extraction_units_enrichment() -> dict:
         "kind": "asset",
         "field": "src",
         "content_type": "application/json",
-        "producer_json": json.dumps(producer, separators=(",", ":")),
+        "producer": producer,
     }
 
 

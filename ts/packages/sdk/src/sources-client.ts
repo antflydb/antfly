@@ -243,7 +243,6 @@ export type {
   SearchStream,
   Source,
   SourcePage,
-  TextStream,
   VectorSpace,
 } from "./sources-types.js";
 
@@ -268,7 +267,6 @@ import type {
   SearchStream,
   Source,
   SourcePage,
-  TextStream,
   VectorSpace,
 } from "./sources-types.js";
 

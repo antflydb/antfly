@@ -31,7 +31,7 @@ const DType = tensor_mod.DType;
 const Tensor = tensor_mod.Tensor;
 
 const tensor_access = @import("../../models/tensor_access.zig");
-const weight_source = @import("../../models/weight_source.zig");
+const dense_weight = @import("../../models/dense_weight.zig");
 const c_file = @import("../../util/c_file.zig");
 
 pub const artifact_family_version = "gemma4_lora/v1alpha1";
@@ -1931,7 +1931,7 @@ fn loadTensorAsF32(allocator: std.mem.Allocator, access: tensor_access.TensorAcc
     defer record.deinit();
     var tensor = (try record.materializeDense(allocator)) orelse return error.UnsupportedTensorEncoding;
     if (tensor.dtype == .f16 or tensor.dtype == .bf16) {
-        const converted = try weight_source.convertToF32(allocator, &tensor);
+        const converted = try dense_weight.convertToF32(allocator, &tensor);
         tensor.deinit();
         return converted;
     }

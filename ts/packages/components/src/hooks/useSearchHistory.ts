@@ -99,9 +99,6 @@ export function useSearchHistory(maxResults = 10) {
     [maxResults]
   );
 
-  // Backward-compatible alias
-  const saveSearch = upsertSearch;
-
   // Clear history
   const clearHistory = useCallback(() => {
     setHistory([]);
@@ -115,5 +112,5 @@ export function useSearchHistory(maxResults = 10) {
     }
   }, []);
 
-  return { history, isReady, saveSearch, upsertSearch, clearHistory };
+  return { history, isReady, upsertSearch, clearHistory };
 }

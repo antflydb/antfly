@@ -51,10 +51,10 @@ client.put_artifact_enrichment("inventory_files", "units", {
     "kind": "asset",
     "field": "url",
     "content_type": "application/json",
-    "producer_json": json.dumps({
+    "producer": {
         "type": "document_extraction",
         "config": {"source": {"content_type_field": "mime_type"}},
-    }),
+    },
 })
 
 data = base64.b64encode(b"SKU,Qty\r\n0012,4\r\n").decode("ascii")

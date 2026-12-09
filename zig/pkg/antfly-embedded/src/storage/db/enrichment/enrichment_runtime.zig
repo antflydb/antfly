@@ -10020,6 +10020,7 @@ const PlatformEnrichmentRuntime = struct {
     owns_store: bool,
     artifact_store: ?*docstore_mod.DocStore = null,
     artifact_publication_dispatcher: ?ordered_publication.Dispatcher = null,
+    next_reader_provenance_proposal_ms: std.atomic.Value(u64) = .init(0),
     artifact_unit_turn_commit: ?ArtifactUnitTurnCommit = null,
     change_journal: *change_journal_mod.Journal,
     replay_source: replay_source_mod.Source,
@@ -14342,13 +14343,16 @@ const SharedPdfWindowScheduler = struct {
         const source_url = try extractEnrichmentSource(self.runtime, extractAssetSourceValue, alloc, raw, request) orelse return;
         defer alloc.free(source_url);
         consumer.source_identity = PreparedDocumentSourceCache.sourceIdentity(source_url);
-        if (try self.textConsumerIsComplete(request, source_url, outer.config_json, consumer.config)) {
-            // Match the ordinary completed-state path's recovery obligation,
-            // then reuse this decision instead of rereading/rehashing the PDF
-            // when the ordered request loop reaches this consumer.
-            try clearRuntimeDocumentUnitSpoolAttempts(self.runtime, request.doc_key, requestArtifactName(request));
-            consumer.completed = true;
-            return;
+        switch (try self.textConsumerReuse(request, source_url, outer.config_json, consumer.config)) {
+            .complete => {
+                try clearRuntimeDocumentUnitSpoolAttempts(self.runtime, request.doc_key, requestArtifactName(request));
+                consumer.completed = true;
+                return;
+            },
+            // The ordered request still checks pending repairs, reconciles
+            // navigation, and records incomplete coverage.
+            .terminal => return,
+            .none => {},
         }
         const producer = self.runtime.config.asset_producer orelse return;
         var cancellation: AssetInvocationCancellation = undefined;
@@ -14382,24 +14386,26 @@ const SharedPdfWindowScheduler = struct {
         consumer.enabled = true;
     }
 
-    fn textConsumerIsComplete(self: *@This(), request: enrichment_types.GeneratedEnrichmentRequest, source_url: []const u8, config_json: []const u8, config: document_extraction_mod.Config) !bool {
+    const TextReuse = enum { none, complete, terminal };
+
+    fn textConsumerReuse(self: *@This(), request: enrichment_types.GeneratedEnrichmentRequest, source_url: []const u8, config_json: []const u8, config: document_extraction_mod.Config) !TextReuse {
         // The ordinary precommit path owns force-reprocess and unchanged-source
         // checks. Speculation must not clean replay attempts or skip that path.
-        if (self.precommit != null) return false;
+        if (self.precommit != null) return .none;
         const alloc = self.runtime.alloc;
         const artifact = requestArtifactName(request);
         const state_key = try assetStateKeyAlloc(alloc, request.doc_key, artifact);
         defer alloc.free(state_key);
-        const state = try storeGetOptionalAllocWithRetry(self.runtime, state_key) orelse return false;
+        const state = try storeGetOptionalAllocWithRetry(self.runtime, state_key) orelse return .none;
         defer alloc.free(state);
         const manifest_key = try internal_keys.artifactNamedPrefixAlloc(alloc, request.doc_key, "asset", artifact);
         defer alloc.free(manifest_key);
-        const manifest = try storeGetOptionalAllocWithRetry(self.runtime, manifest_key) orelse return false;
+        const manifest = try storeGetOptionalAllocWithRetry(self.runtime, manifest_key) orelse return .none;
         defer alloc.free(manifest);
         const fingerprint = try document_extraction_mod.metadataFingerprintAlloc(alloc, source_url, config_json, config) orelse blk: {
             // Borrow an already downloaded source, never fetch speculatively.
-            const cache = self.prepared_sources orelse return false;
-            var borrowed = try cache.lookup(source_url, if (config.credentials.len > 0) config.credentials else null) orelse return false;
+            const cache = self.prepared_sources orelse return .none;
+            var borrowed = try cache.lookup(source_url, if (config.credentials.len > 0) config.credentials else null) orelse return .none;
             defer borrowed.deinit();
             const downloaded = borrowed.entry().content;
             try document_extraction_mod.verifyChecksumDigest(config, &borrowed.entry().content_sha256);
@@ -14407,8 +14413,11 @@ const SharedPdfWindowScheduler = struct {
         };
         defer alloc.free(fingerprint);
         const published = try @import("document_extraction_completion.zig").snapshot(alloc, manifest);
-        if ((try runtimeDocumentExtractionReprocess(self.runtime, request.doc_key, artifact, request.producer_json, published)).pending) return false;
-        return skipRuntimeDocumentExtractionByFingerprint(self.runtime, request.doc_key, artifact, fingerprint, state, manifest, published.generation);
+        if ((try runtimeDocumentExtractionReprocess(self.runtime, request.doc_key, artifact, request.producer_json, published)).pending) return .none;
+        if (published.state == .failed) {
+            return if (try @import("document_extraction_completion.zig").reusableForUnchangedSource(alloc, manifest, fingerprint, request.execution_json)) .terminal else .none;
+        }
+        return if (try skipRuntimeDocumentExtractionByFingerprint(self.runtime, request.doc_key, artifact, fingerprint, state, manifest, published.generation, null)) .complete else .none;
     }
 
     fn ensureSpool(self: *@This()) !void {
@@ -15307,6 +15316,23 @@ test "shared PDF enrollment skips completed metadata and byte fingerprints befor
         defer if (completed.owned_config) completed.config.deinit(alloc);
         try scheduler.prepareConsumer(&completed, request, "{\"url\":\"https://example.test/source.pdf\"}");
         try std.testing.expect(completed.prepared and completed.completed and !completed.enabled);
+        try std.testing.expectEqual(calls_before, harness.capability_calls);
+
+        const terminal_manifest = try std.json.Stringify.valueAlloc(alloc, .{
+            .generation = 1,
+            .route_type = "pdf",
+            .source_fingerprint = fingerprint,
+            .merge_status = "converged",
+            .incomplete_unit_count = 1,
+            .ocr_failed_count = 1,
+            .ocr_failure_details = .{.{ .error_code = "ReadOutputTruncated" }},
+        }, .{});
+        defer alloc.free(terminal_manifest);
+        try storePutPrivateBatchWithRetry(&runtime, &runtime.store, &.{.{ .key = manifest_key, .value = terminal_manifest }}, &.{});
+        var terminal = SharedPdfWindowScheduler.Consumer{};
+        defer if (terminal.owned_config) terminal.config.deinit(alloc);
+        try scheduler.prepareConsumer(&terminal, request, "{\"url\":\"https://example.test/source.pdf\"}");
+        try std.testing.expect(terminal.prepared and !terminal.completed and !terminal.enabled);
         try std.testing.expectEqual(calls_before, harness.capability_calls);
 
         // Neither top-level failure nor partial failed OCR coverage is a
@@ -19746,6 +19772,12 @@ fn processAsset(
             const output_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", artifact);
             defer runtime.alloc.free(output_key);
             try enqueueAssetProducerOutput(runtime, request, value, output_key, null, scope);
+        } else if (@import("../group_source_identity.zig").isAnchor(request.doc_key)) {
+            // A retired group unit has no primary row whose deletion cascades
+            // to its outputs. A local owner, without publication receipts,
+            // retires them here; an orphaned output would otherwise let graph
+            // repair rebuild the retired unit's edges.
+            try retireAbsentLocalAssetOutput(runtime, request, window, scope);
         }
         return;
     };
@@ -19820,7 +19852,7 @@ fn processAsset(
             retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_absent = consumes_upstream }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         }
-        try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+        try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
         try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
         // A null source is intentional no-output: settle graph/full_text
         // consumer coverage as skipped instead of leaving it pending.
@@ -19863,7 +19895,7 @@ fn processAsset(
             defer runtime.alloc.free(state_key);
             retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
-            try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+            try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
             try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
             return;
         }
@@ -19891,7 +19923,7 @@ fn processAsset(
             retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         }
-        try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+        try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
         try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
         try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
         return;
@@ -22505,13 +22537,14 @@ fn skipRuntimeDocumentExtractionByFingerprint(
     existing_state: ?[]const u8,
     existing_manifest: ?[]const u8,
     generation: u64,
+    terminal_execution: ?[]const u8,
 ) !bool {
     const state = existing_state orelse return false;
     if (!documentExtractionStateFingerprintMatches(runtime.alloc, state, fingerprint) or
         !documentExtractionStateHasChunkUnitFingerprints(runtime.alloc, state)) return false;
     const manifest = existing_manifest orelse return false;
     if (try documentExtractionManifestHasLastError(runtime.alloc, manifest)) return false;
-    if ((try @import("document_extraction_completion.zig").inspect(runtime.alloc, manifest)).failed) return false;
+    if (!try @import("document_extraction_completion.zig").reusableForUnchangedSource(runtime.alloc, manifest, fingerprint, terminal_execution)) return false;
     const navigation_ready = ensureRuntimeDocumentExtractionNavigationIndex(
         runtime,
         doc_key,
@@ -22624,6 +22657,7 @@ fn processDocumentExtractionAsset(
             existing_state,
             existing_manifest,
             from_generation,
+            request.execution_json,
         )) return;
     }
 
@@ -22645,6 +22679,7 @@ fn processDocumentExtractionAsset(
                 existing_state,
                 existing_manifest,
                 from_generation,
+                request.execution_json,
             )) return;
         }
     }
@@ -22826,6 +22861,7 @@ fn processDocumentExtractionAsset(
         existing_state,
         existing_manifest,
         from_generation,
+        request.execution_json,
     )) return;
     // Retained collection state grows independently from the fixed PDF
     // invocation peak. Keeping separate ledgers prevents completed OCR text
@@ -22999,6 +23035,7 @@ fn processDocumentExtractionAsset(
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
         .unit_seeds = &unit_seeds,
         .retain_published_units = repair_retained,
+        .fresh_pdf_sha256 = if (source_is_pdf and retained_route == null) std.fmt.bytesToHex(prepared_source.content_sha256, .lower) else null,
         .runtime = runtime,
         .alloc = collection_alloc,
         .config = config,
@@ -23021,11 +23058,19 @@ fn processDocumentExtractionAsset(
     };
     defer collect_ctx.deinit();
     const page_seeds = @import("../artifact_seeds.zig");
-    const repair_pages: []page_seeds.ExtractionUnit = if (repair_matches) try page_seeds.decodeExtractionUnitsAlloc(collection_alloc, repair_parsed.?.value) else &.{};
+    const repair_pages: []page_seeds.ExtractionUnit = if (repair_matches) try page_seeds.decodeStoredRepairUnitsAlloc(collection_alloc, repair_parsed.?.value) else &.{};
     defer page_seeds.freeExtractionUnits(collection_alloc, repair_pages);
+    const pdf_sha256 = std.fmt.bytesToHex(prepared_source.content_sha256, .lower);
     var repaired_pages = @import("seeded_extraction_units.zig").RepairPagesSink{ .alloc = collection_alloc, .inner = collect_ctx.sink() };
     defer repaired_pages.pages.deinit(collection_alloc);
-    for (repair_pages) |*page| try repaired_pages.pages.put(collection_alloc, page.page_number.?, page);
+    for (repair_pages) |*page| {
+        if (page.review) |review| {
+            // Older reviews already live in the retained unit. Fresh OCR can supersede them.
+            if (!repair_retained or page.review_generation != from_generation) continue;
+            if (!std.mem.eql(u8, review.pdf_sha256, &pdf_sha256)) return error.ArtifactSeedNotAccepted;
+        }
+        try repaired_pages.pages.put(collection_alloc, page.page_number.?, page);
+    }
     const repaired_sink = if (repair_pages.len > 0) repaired_pages.sink() else collect_ctx.sink();
     var seeded_pages = @import("seeded_extraction_units.zig").SeededPagesSink{ .alloc = document_extraction_alloc, .pages = partial_pages, .inner = repaired_sink };
     const unit_sink = if (partial_pages.len != 0) seeded_pages.sink() else repaired_sink;
@@ -25482,24 +25527,32 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
         return err;
     };
     if (pdf_coordinator) |coordinator| if (config.max_ocr_recovery_regions) |limit| {
-        if (!config.pinned_ocr_reader) return;
         for (units) |*unit| {
             if (!std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr") or
-                !std.mem.eql(u8, extraction_completion.unitFailureCode(unit.extraction_warning orelse ""), "ReadOutputTruncated") or
-                unit.page_bbox == null or (unit.page_rotation orelse 0) != 0 or
-                !document_extraction_mod.hasMeaningfulOcrContent(unit.text)) continue;
+                !std.mem.eql(u8, extraction_completion.unitFailureCode(unit.extraction_warning orelse ""), "ReadOutputTruncated")) continue;
             const denials = if (budgeted_allocator) |*budgeted| budgeted.denialGeneration() else 0;
-            recoverTruncatedPdfPage(runtime, alloc, working_alloc, producer, coordinator, config, batch_policy, source_bytes, source_fingerprint, source_content_type, unit, limit) catch |err| {
-                try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
-                const cause = if (err == error.OutOfMemory) cause: {
-                    if (budgeted_allocator) |*budgeted| if (budgeted.denialGeneration() != denials)
-                        break :cause documentExtractionBudgetDenialError(budgeted);
-                    break :cause coordinator.allocationDeniedError() orelse err;
-                } else err;
-                if (shouldYieldRequestError(runtime, cause)) return cause;
-                // A terminal crop failure leaves the original unit and its
-                // attributable truncation intact.
+            var calls: u8 = 0;
+            const outcome: RegionRecoveryOutcome = if (!config.pinned_ocr_reader) .unpinned_reader else if (unit.page_bbox == null or (unit.page_rotation orelse 0) != 0) .unsupported_geometry else if (!document_extraction_mod.hasMeaningfulOcrContent(unit.text)) .missing_reference else outcome: {
+                break :outcome recoverTruncatedPdfPage(runtime, alloc, working_alloc, producer, coordinator, config, batch_policy, source_bytes, source_fingerprint, source_content_type, unit, limit, &calls) catch |err| {
+                    try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
+                    const cause = if (err == error.OutOfMemory) cause: {
+                        if (budgeted_allocator) |*budgeted| if (budgeted.denialGeneration() != denials)
+                            break :cause documentExtractionBudgetDenialError(budgeted);
+                        break :cause coordinator.allocationDeniedError() orelse err;
+                    } else err;
+                    if (shouldYieldRequestError(runtime, cause)) return cause;
+                    break :outcome .{ .failed = cause };
+                };
             };
+            if (outcome != .recovered) {
+                const warning = unit.extraction_warning.?;
+                const annotated = try std.fmt.allocPrint(alloc, "{s}; region_recovery={s}; region_calls={d}", .{ warning, switch (outcome) {
+                    .failed => |cause| @errorName(cause),
+                    else => @tagName(outcome),
+                }, calls });
+                alloc.free(warning);
+                unit.extraction_warning = annotated;
+            }
         }
     };
 }
@@ -25527,6 +25580,24 @@ fn produceRuntimeOcrCrop(
     return result;
 }
 
+const RegionRecoveryOutcome = union(enum) {
+    recovered,
+    partial,
+    unpinned_reader,
+    unsupported_geometry,
+    missing_reference,
+    unsupported_reader_media,
+    no_supported_layout,
+    insufficient_band_reference,
+    empty_band_result,
+    attachment_limit,
+    output_limit,
+    reader_warning,
+    prompt_echo,
+    reference_mismatch,
+    failed: anyerror,
+};
+
 /// The original render wave has released its leases before recovery starts.
 /// Hold one admitted page, run its bounded crops serially, and commit the
 /// replacement only after the complete set corroborates the retained text.
@@ -25543,9 +25614,12 @@ fn recoverTruncatedPdfPage(
     content_type: []const u8,
     unit: *document_extraction_mod.Unit,
     limit: u8,
-) !void {
+    calls: *u8,
+) !RegionRecoveryOutcome {
     const recovery = @import("ocr_region_recovery.zig");
-    const recipe = document_extraction_mod.effectiveOcrConfigJson(config);
+    const alternate = try document_extraction_mod.recoveryReaderConfigAlloc(work, config);
+    defer if (alternate) |owned| work.free(owned);
+    const recipe = alternate orelse document_extraction_mod.effectiveOcrConfigJson(config);
     var cancellation: AssetInvocationCancellation = undefined;
     var retry_after_ms: ?u64 = null;
     var context = producer.invocation_context;
@@ -25558,19 +25632,34 @@ fn recoverTruncatedPdfPage(
     // The planning raster stays local. Keep small pages at their natural
     // size even when they are below the full-page reader transport floor.
     policy.min_pdf_output_dimension = 1;
+    var recovery_config = config;
+    recovery_config.ocr_config_json = recipe;
+    if (alternate != null) recovery_config.ocr_model = config.ocr_recovery_model;
+    if (config.ocr_recovery_generator_json.len != 0) {
+        recovery_config.ocr_executor = .generator;
+        recovery_config.ocr_prompt_policy = .generic;
+        recovery_config.ocr_prompt = "";
+    }
+    const producer_type = document_extraction_mod.ocrProducerType(recovery_config);
+    const output_mode = runtimeGeneratedTextOutputMode(.ocr, producer_type);
+    const prompt = document_extraction_mod.effectiveOcrPrompt(recovery_config);
+    if (recovery_config.ocr_render_sampling == .auto) recovery_config.ocr_render_sampling = .pdf;
     var req = asset_producer_mod.Request{
-        .producer_type = .reader,
+        .producer_type = producer_type,
         .config_json = recipe,
         .source_text = "",
-        .content_type = runtimeGeneratedTextContentType(.ocr, .reader),
+        .content_type = runtimeGeneratedTextContentType(.ocr, producer_type),
         .inline_media_trusted = true,
         .source_fingerprint = fingerprint,
         .page_number = unit.page_number,
         .max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment,
     };
-    const borrowed = try assetProducerBorrowedRasterBatchAvailableGuarded(runtime, scoped, work, &.{req});
+    req.require_complete_generation = producer_type == .generator;
+    // Place generator discovery on a vision-capable route before rendering.
+    if (req.require_complete_generation) req.media = &.{.{ .bytes = "x", .mime_type = "image/png" }};
+    const borrowed = producer_type == .reader and try assetProducerBorrowedRasterBatchAvailableGuarded(runtime, scoped, work, &.{req});
     if (try assetProviderCapabilities(runtime, scoped, work, &.{req})) |caps| {
-        if (!caps.supports(.{ .image = true }) or (!borrowed and !caps.acceptsMimeType("image/png"))) return;
+        if (!caps.supports(.{ .image = true }) or (!borrowed and !caps.acceptsMimeType("image/png"))) return .unsupported_reader_media;
         policy.max_pixels = @min(policy.max_pixels, caps.renderPixelLimit(borrowed));
         if (!borrowed) if (caps.batch.max_encoded_media_bytes) |cap| {
             policy.max_bytes = @min(policy.max_bytes, cap);
@@ -25579,15 +25668,13 @@ fn recoverTruncatedPdfPage(
             policy.preferred_image_width = transform.target_width;
             policy.preferred_image_height = transform.target_height;
         }
-    }
+    } else if (producer_type == .generator) return .unsupported_reader_media;
     const page_box = unit.page_bbox.?;
     var pending = unit.*;
     pending.extraction_status = @constCast("pending_ocr");
     var stop = std.atomic.Value(bool).init(false);
     // Respect explicit sampling. On an automatic retry use PDF interpolation
     // so smoothing cannot manufacture marks between a rule and its cells.
-    var recovery_config = config;
-    if (recovery_config.ocr_render_sampling == .auto) recovery_config.ocr_render_sampling = .pdf;
     const preparer = RuntimePdfRenderWindowPreparer{
         .runtime = runtime,
         .guard = runtime.active_provider_guard,
@@ -25596,7 +25683,7 @@ fn recoverTruncatedPdfPage(
         .coordinator = coordinator,
         .config = recovery_config,
         .batch_policy = policy,
-        .producer_type = .reader,
+        .producer_type = producer_type,
         .producer_config_json = recipe,
         .route_type = "pdf",
         .source_content_type = content_type,
@@ -25612,12 +25699,19 @@ fn recoverTruncatedPdfPage(
     defer window.deinit();
     const rendered = window.batch.raster.results[0];
     const page = rendered.rendered orelse return rendered.failure orelse error.MissingRenderedPdfPage;
-    if (page.quality == .compatibility_backend and page.compatibility_transform == null) return;
+    if (page.quality == .compatibility_backend and page.compatibility_transform == null) return .unsupported_geometry;
     const owner = scoped.invocation_context;
     const stride = page.stride;
     const ruled = @import("ocr_ruled_layout.zig");
-    const plan = (try ruled.plan(work, page.bytes, page.width, page.height, stride, limit, owner)) orelse
-        (try recovery.plan(page.bytes, page.width, page.height, stride, limit, owner)) orelse return;
+    const form = try ruled.plan(work, page.bytes, page.width, page.height, stride, limit, owner);
+    const plan = form orelse
+        (try recovery.plan(page.bytes, page.width, page.height, stride, limit, owner)) orelse return .no_supported_layout;
+    const generator = producer_type == .generator;
+    var whole = plan.hasReferenceForBands(unit.text);
+    var truncated_crop = false;
+    if (!generator and !whole) return .insufficient_band_reference;
+    var fragments: std.ArrayList(document_extraction_mod.TextRegion) = .empty;
+    defer fragments.deinit(work);
     req.source_parts_json = window.planned_parts_json[0];
     // Size the reader transport independently of the full planning raster.
     // The crop buffer is charged to work. Its provider borrows the idle
@@ -25627,16 +25721,21 @@ fn recoverTruncatedPdfPage(
     const encoded_cap = if (borrowed) 0 else @min(policy.pdfAttachmentLimit(), try memory.attachment_transport.maxRawBytesForLimits("image/png".len, 1, policy.max_bytes, std.math.maxInt(usize)));
     var text = std.ArrayList(u8).empty;
     defer text.deinit(work);
+    var attribution_arena = std.heap.ArenaAllocator.init(work);
+    defer attribution_arena.deinit();
+    var attribution: RuntimeReaderProofAssembly = .{};
+    const generator_pin = if (generator) configuredRuntimeReader(recovery_config.ocr_model) else null;
     var evidence: [recovery.max_regions]document_extraction_mod.TextRegion = undefined;
     var corroboration = recovery.Corroboration.init(unit.text);
     var evidence_count: usize = 0;
-    for (plan.boxes[0..plan.count]) |box| {
+    for (plan.boxes[0..plan.count], 0..) |evidence_box, index| {
+        const box = if (alternate != null and form != null) plan.readerContext(index, page.width, page.height) else evidence_box;
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
         const source_box = page.bboxToPagePoints(
             .{ .min_x = page_box[0], .min_y = page_box[1], .max_x = page_box[2], .max_y = page_box[3] },
             unit.page_rotation,
-            box.rasterBbox(),
-        ) orelse return;
+            evidence_box.rasterBbox(),
+        ) orelse return .unsupported_geometry;
         const width = box.right - box.left;
         const height = box.bottom - box.top;
         const start = @as(usize, box.top) * stride + @as(usize, box.left) * 4;
@@ -25660,20 +25759,27 @@ fn recoverTruncatedPdfPage(
             raster[0] = .{ .bytes = tight, .width = width, .height = height, .stride_bytes = row_len, .item_id = id, .source_fingerprint = fingerprint, .page_number = unit.page_number };
         } else {
             encoded = antfly_image.png.encodeRgbaViewWithOptions(work, work, .{ .data = bytes, .width = width, .height = height, .row_stride_bytes = stride, .format = .rgba8 }, .{ .max_output_bytes = encoded_cap, .cancellation = .{ .context = &owner, .is_cancelled_fn = regionEncodeCancelled } }) catch |err| switch (err) {
-                error.ImageTooLarge => return,
+                error.ImageTooLarge => return .attachment_limit,
                 else => return err,
             };
             media[0] = .{ .bytes = encoded.?, .mime_type = "image/png" };
             req.media = &media;
         }
-        validateRuntimeGeneratedTextRequest(policy, req, if (borrowed) raster[0].bytes.len else 0, @as(u64, width) * height) catch return;
+        validateRuntimeGeneratedTextRequest(policy, req, if (borrowed) raster[0].bytes.len else 0, @as(u64, width) * height) catch |err| return .{ .failed = err };
         const extra_wire = if (borrowed) 0 else (try memory.attachment_transport.batchPeakResidentSize(encoded.?.len, "image/png".len, 1)) - encoded.?.len;
         const required = std.math.add(usize, memory.allocator_limit_bytes, extra_wire) catch return error.DocumentExtractionWorkingSetTooLarge;
         var invocation = try PdfWindowConsumerLease.init(window.lease.backing_alloc, window.lease.manager, window.lease, required);
         defer invocation.deinit();
         const invocation_alloc = invocation.allocator();
         retry_after_ms = null;
+        calls.* += 1;
         const result = produceRuntimeOcrCrop(runtime, scoped, invocation_alloc, req, if (borrowed) &raster[0] else null) catch |err| {
+            if (generator and err == error.InferenceOutputIncomplete) {
+                try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
+                truncated_crop = true;
+                whole = false;
+                continue;
+            }
             if (readerHasRetryAfter(err)) noteExtractionRetry(runtime, policy.retry_fingerprint, .ocr, err, retry_after_ms);
             return invocation.mapError(err);
         };
@@ -25681,30 +25787,60 @@ fn recoverTruncatedPdfPage(
             .value => |v| v,
             .item_error => |e| {
                 const cause = assetProviderFailure(runtime, scoped, e.cause);
-                if (!e.retryable and !isEnrichmentControlError(cause) and cause != error.ProviderInvocationCanceled and enrichmentErrorDisposition(cause) != .fatal_worker) return;
+                if (!e.retryable and !isEnrichmentControlError(cause) and cause != error.ProviderInvocationCanceled and enrichmentErrorDisposition(cause) != .fatal_worker) return .{ .failed = cause };
                 if (readerHasRetryAfter(cause)) noteExtractionRetry(runtime, policy.retry_fingerprint, .ocr, cause, e.retry_after_ms orelse retry_after_ms);
                 return cause;
             },
         };
         defer invocation_alloc.free(value);
-        var output = parseStructuredReaderUnitTextOutputAlloc(work, value) catch |err| switch (err) {
-            error.InvalidReaderResponseIdentity => return,
+        // The completion envelope has already been checked. A generator may
+        // transcribe literal JSON printed on the page, including a "text" key.
+        var reader_output = if (generator) null else parseStructuredReaderUnitTextOutputAlloc(work, value) catch |err| switch (err) {
+            error.InvalidReaderResponseIdentity => return .{ .failed = err },
             else => return err,
         };
-        defer output.deinit(work);
-        const line = std.mem.trim(u8, output.text, &std.ascii.whitespace);
-        if (output.warning != null or document_extraction_mod.isOcrPromptEcho(line, document_extraction_mod.effectiveOcrPrompt(config))) return;
-        if (!corroboration.accept(line)) return;
+        defer if (reader_output) |*output| output.deinit(work);
+        if (reader_output) |output| if (output.warning != null) return .reader_warning;
+        const crop_text = if (reader_output) |output| output.text else value;
+        const line = std.mem.trim(u8, crop_text, &std.ascii.whitespace);
+        if (document_extraction_mod.isOcrPromptEcho(line, prompt)) return .prompt_echo;
+        if (plan.require_text_per_band and !document_extraction_mod.hasMeaningfulOcrContent(line)) {
+            if (!generator) return .empty_band_result;
+            whole = false;
+            continue;
+        }
+        if (generator and document_extraction_mod.hasMeaningfulOcrContent(line)) {
+            if (try recovery.uniqueSourceSpan(work, unit.text, line)) |span| {
+                const candidate = document_extraction_mod.TextRegion{ .span = span, .bbox = source_box };
+                for (unit.text_regions) |prior| {
+                    if (recovery.conflictsWithRegion(candidate, prior)) {
+                        whole = false;
+                        break;
+                    }
+                } else try fragments.append(work, candidate);
+            }
+        }
+        if (!corroboration.accept(line)) {
+            if (!generator) return .reference_mismatch;
+            whole = false;
+        }
+        if (!whole) continue;
         if (line.len == 0) continue;
-        if (text.items.len +| line.len > 1024 +| (unit.text.len *| 2)) return;
+        if (text.items.len +| line.len +| @as(usize, @intFromBool(evidence_count != 0)) > 1024 +| (unit.text.len *| 2)) return .output_limit;
         if (evidence_count != 0) try text.append(work, '\n');
         const from = text.items.len;
         try text.appendSlice(work, line);
-        evidence[evidence_count] = .{ .span = .{ std.math.cast(u32, from) orelse return, std.math.cast(u32, text.items.len) orelse return }, .bbox = source_box };
+        const trim_start = @intFromPtr(line.ptr) - @intFromPtr(crop_text.ptr);
+        try attribution.append(attribution_arena.allocator(), if (reader_output) |*output| output else null, .{ trim_start, trim_start + line.len }, from, generator_pin);
+        evidence[evidence_count] = .{ .span = .{ std.math.cast(u32, from) orelse return .output_limit, std.math.cast(u32, text.items.len) orelse return .output_limit }, .bbox = source_box };
         evidence_count += 1;
     }
-    if (!corroboration.complete()) return;
     try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
+    if (!whole or !corroboration.complete()) {
+        if (!generator or fragments.items.len == 0) return if (truncated_crop) .output_limit else .reference_mismatch;
+        if (!try retainPartialRecoveryRegions(alloc, unit, fragments.items)) return .reference_mismatch;
+        return .partial;
+    }
     var replacement = try cloneDocumentExtractionUnit(alloc, unit.*);
     errdefer replacement.deinit(alloc);
     if (replacement.extraction_warning) |msg| alloc.free(msg);
@@ -25713,12 +25849,110 @@ fn recoverTruncatedPdfPage(
     try recordRuntimePdfOcrPage(alloc, &replacement, page);
     var validated = RuntimeParsedGeneratedUnitText{ .text = try alloc.dupe(u8, text.items) };
     defer validated.deinit(alloc);
-    try applyParsedRuntimeGeneratedUnitText(alloc, &replacement, &validated, "ocr_text_regions", "completed", .ocr, .structured_reader, config.ocr_quality, document_extraction_mod.effectiveOcrPrompt(config), .corroborated);
+    try attribution.finish(alloc, &validated, text.items.len);
+    try applyParsedRuntimeGeneratedUnitText(alloc, &replacement, &validated, "ocr_text_regions", "completed", .ocr, output_mode, config.ocr_quality, prompt, .corroborated);
     const regions = try alloc.dupe(document_extraction_mod.TextRegion, evidence[0..evidence_count]);
     if (replacement.text_regions.len > 0) alloc.free(replacement.text_regions);
     replacement.text_regions = regions;
     unit.deinit(alloc);
     unit.* = replacement;
+    return .recovered;
+}
+
+/// A partial recovery corroborates spans in the text that was already
+/// retained. Only a replacement of the actual text changes its producer.
+fn retainPartialRecoveryRegions(alloc: Allocator, unit: *document_extraction_mod.Unit, fragments: []const document_extraction_mod.TextRegion) !bool {
+    const recovery = @import("ocr_region_recovery.zig");
+    var merged: std.ArrayList(document_extraction_mod.TextRegion) = .empty;
+    defer merged.deinit(alloc);
+    try merged.appendSlice(alloc, unit.text_regions);
+    for (fragments, 0..) |region, n| {
+        for (fragments, 0..) |other, m| {
+            if (n != m and (std.meta.eql(region.span, other.span) or recovery.conflictsWithRegion(region, other))) break;
+        } else {
+            for (unit.text_regions) |prior| {
+                if (std.meta.eql(region.span, prior.span)) break;
+            } else try merged.append(alloc, region);
+        }
+    }
+    if (merged.items.len == unit.text_regions.len) return false;
+    const Order = struct {
+        fn less(_: void, a: document_extraction_mod.TextRegion, b: document_extraction_mod.TextRegion) bool {
+            return a.span[0] < b.span[0] or (a.span[0] == b.span[0] and a.span[1] < b.span[1]);
+        }
+    };
+    std.mem.sort(document_extraction_mod.TextRegion, merged.items, {}, Order.less);
+    const regions = try merged.toOwnedSlice(alloc);
+    if (unit.text_regions.len > 0) alloc.free(unit.text_regions);
+    unit.text_regions = regions;
+    return true;
+}
+
+test "whole OCR recovery attributes the accepted bytes of each crop" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const work = arena.allocator();
+    const first = configuredRuntimeReader("acme/first:safetensors@0123456789abcdef0123456789abcdef01234567").?;
+    const second = configuredRuntimeReader("acme/second:safetensors@1123456789abcdef0123456789abcdef01234567").?;
+    const second_json = try std.json.Stringify.valueAlloc(a, RuntimeReaderProof{
+        .text_bytes = " two end ".len,
+        .base_reader = second,
+        .overrides = &.{.{ .start = 5, .end = 9, .reader = null, .evidence = &.{.{ .kind = .native_text }} }},
+    }, .{});
+    var proof: RuntimeReaderProofAssembly = .{};
+    try proof.append(work, null, .{ 1, 4 }, 0, first);
+    {
+        var crop = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, " two end "), .reader_provenance_json = second_json };
+        defer crop.deinit(a);
+        try proof.append(work, &crop, .{ 1, 8 }, 4, null);
+    }
+    var assembled = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, "one\ntwo end") };
+    defer assembled.deinit(a);
+    try proof.finish(a, &assembled, assembled.text.len);
+    try std.testing.expect(assembled.reader_model == null and assembled.reader_revision == null);
+    const parsed = try std.json.parseFromSliceLeaky(RuntimeReaderProof, work, assembled.reader_provenance_json.?, .{});
+    try std.testing.expect(parsed.base_reader == null);
+    try std.testing.expectEqual(assembled.text.len, parsed.text_bytes);
+    try std.testing.expectEqual(@as(usize, 3), parsed.overrides.len);
+    try std.testing.expectEqualStrings(first.model, parsed.overrides[0].reader.?.model);
+    try std.testing.expectEqualStrings(second.model, parsed.overrides[1].reader.?.model);
+    const tail = parsed.overrides[2];
+    try std.testing.expect(tail.reader == null);
+    try std.testing.expectEqualStrings("end", assembled.text[tail.start..tail.end]);
+    try std.testing.expectEqual(.native_text, tail.evidence[0].kind);
+
+    var uniform: RuntimeReaderProofAssembly = .{};
+    try uniform.append(work, null, .{ 0, 3 }, 0, first);
+    try uniform.append(work, null, .{ 0, 3 }, 4, first);
+    var same = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, "one\ntwo") };
+    defer same.deinit(a);
+    try uniform.finish(a, &same, same.text.len);
+    try std.testing.expectEqualStrings(first.model, same.reader_model.?);
+    try std.testing.expect(same.reader_provenance_json == null);
+}
+
+test "partial OCR recovery keeps the producer of retained text" {
+    const a = std.testing.allocator;
+    const revision = "0123456789abcdef0123456789abcdef01234567";
+    var unit: document_extraction_mod.Unit = .{
+        .unit_id = @constCast("page:1"),
+        .unit_type = @constCast("page"),
+        .text = @constCast("original retained text"),
+        .method = @constCast("pdf_text"),
+        .reader_model = @constCast("acme/original:safetensors"),
+        .reader_revision = @constCast(revision),
+        .reader_provenance_json = @constCast("{\"version\":1}"),
+    };
+    defer if (unit.text_regions.len != 0) a.free(unit.text_regions);
+    try std.testing.expect(try retainPartialRecoveryRegions(a, &unit, &.{
+        .{ .span = .{ 9, 17 }, .bbox = .{ 4, 8, 24, 20 } },
+    }));
+    try std.testing.expectEqual(@as(usize, 1), unit.text_regions.len);
+    try std.testing.expectEqualStrings("original retained text", unit.text);
+    try std.testing.expectEqualStrings("acme/original:safetensors", unit.reader_model.?);
+    try std.testing.expectEqualStrings(revision, unit.reader_revision.?);
+    try std.testing.expectEqualStrings("{\"version\":1}", unit.reader_provenance_json.?);
 }
 
 fn regionEncodeCancelled(context: ?*const anyopaque) bool {
@@ -27323,7 +27557,7 @@ fn renderRuntimePdfWindow(
         )) orelse max_inflight_bytes;
         try requests.append(alloc, .{
             .codecs = batch_policy.pdf_codecs,
-            .codec_hint = if (batch_policy.pdf_codecs == .adaptive and hints != null) &hints.?[(hint_base +% (unit.page_number orelse 1)) % hints.?.len] else null,
+            .codec_hint = if (batch_policy.pdf_codecs == .adaptive and hints != null) &hints.?[@intCast((hint_base +% (unit.page_number orelse 1)) % hints.?.len)] else null,
             .page_number = unit.page_number orelse 1,
             .requested_dpi = config.ocr_render_dpi,
             .sampling = config.ocr_render_sampling,
@@ -28917,6 +29151,7 @@ fn applyParsedRuntimeGeneratedUnitText(
             alloc.free(unit.method);
             unit.method = owned_method;
             unit.ocr_used = false;
+            clearRuntimeReaderAttribution(alloc, unit);
             return;
         }
         // Selection and quality are independent: useful short OCR is better
@@ -28933,19 +29168,25 @@ fn applyParsedRuntimeGeneratedUnitText(
             const source_ocr_text = parsed.text;
             const exact_prefix = std.mem.trimEnd(u8, source_ocr_text, &std.ascii.whitespace);
             const merged = try document_extraction_mod.mergeOcrWithEmbeddedNumericRowsAlloc(alloc, unit.text, source_ocr_text);
-            grounded_ocr_text_len = if (merged.len >= exact_prefix.len and
-                std.mem.eql(u8, merged[0..exact_prefix.len], exact_prefix))
-                exact_prefix.len
-            else
-                0;
-            alloc.free(source_ocr_text);
-            parsed.text = merged;
+            errdefer alloc.free(merged);
+            grounded_ocr_text_len = if (std.mem.startsWith(u8, merged, exact_prefix)) exact_prefix.len else 0;
+            var proof_arena = std.heap.ArenaAllocator.init(alloc);
+            defer proof_arena.deinit();
+            var proof: RuntimeReaderProofAssembly = .{};
+            if (grounded_ocr_text_len != 0)
+                try proof.append(proof_arena.allocator(), parsed, .{ 0, grounded_ocr_text_len }, 0, null);
+            // The native suffix has no reader. Preserve the OCR proof only
+            // for the retained prefix, even when that reader was uniform.
+            parsed.clearReaderAttribution(alloc);
+            try proof.finish(alloc, parsed, merged.len);
             const hybrid_warning = if (parsed.warning) |warning|
                 try std.fmt.allocPrint(alloc, "{s};ocr_numeric_table_hybrid", .{warning})
             else
                 try alloc.dupe(u8, "ocr_numeric_table_hybrid");
             if (parsed.warning) |warning| alloc.free(warning);
             parsed.warning = hybrid_warning;
+            alloc.free(source_ocr_text);
+            parsed.text = merged;
         }
     }
     var mapped_regions: []document_extraction_mod.TextRegion = &.{};
@@ -28989,6 +29230,15 @@ fn applyParsedRuntimeGeneratedUnitText(
             unit.ocr_used = !reader_no_text;
             unit.ocr_confidence = parsed.confidence;
             unit.ocr_bbox = parsed.bbox;
+            clearRuntimeReaderAttribution(alloc, unit);
+            if (!reader_no_text) {
+                unit.reader_model = parsed.reader_model;
+                unit.reader_revision = parsed.reader_revision;
+                parsed.reader_model = null;
+                parsed.reader_revision = null;
+                unit.reader_provenance_json = parsed.reader_provenance_json;
+                parsed.reader_provenance_json = null;
+            }
             if (unit.text_regions.len > 0) alloc.free(unit.text_regions);
             unit.text_regions = mapped_regions;
             if (unit.text_blocks.len > 0) alloc.free(unit.text_blocks);
@@ -29011,6 +29261,15 @@ fn applyParsedRuntimeGeneratedUnitText(
     const start = unit.char_start orelse 0;
     unit.char_start = start;
     unit.char_end = std.math.cast(u32, @as(usize, @intCast(start)) + unit.text.len);
+}
+
+fn clearRuntimeReaderAttribution(alloc: Allocator, unit: *document_extraction_mod.Unit) void {
+    if (unit.reader_model) |value| alloc.free(value);
+    if (unit.reader_revision) |value| alloc.free(value);
+    unit.reader_model = null;
+    unit.reader_revision = null;
+    if (unit.reader_provenance_json) |value| alloc.free(value);
+    unit.reader_provenance_json = null;
 }
 
 fn isDocumentWideOcrFailure(err: anyerror) bool {
@@ -29106,6 +29365,7 @@ fn markRuntimeGeneratedUnitTextFailureNamed(
             if (std.mem.eql(u8, unit.unit_type, "image")) {
                 alloc.free(unit.text);
                 unit.text = try alloc.dupe(u8, "");
+                clearRuntimeReaderAttribution(alloc, unit);
                 if (unit.text_regions.len > 0) alloc.free(unit.text_regions);
                 unit.text_regions = &.{};
                 if (unit.text_blocks.len > 0) alloc.free(unit.text_blocks);
@@ -29143,6 +29403,9 @@ fn runtimeGeneratedTextFailureStage(err: anyerror) []const u8 {
 
 const RuntimeParsedGeneratedUnitText = struct {
     text: []u8,
+    reader_model: ?[]u8 = null,
+    reader_revision: ?[]u8 = null,
+    reader_provenance_json: ?[]u8 = null,
     confidence: ?f64 = null,
     bbox: ?[4]f64 = null,
     warning: ?[]u8 = null,
@@ -29158,7 +29421,17 @@ const RuntimeParsedGeneratedUnitText = struct {
         }
         if (self.regions.len > 0) alloc.free(self.regions);
         if (self.spans.len > 0) alloc.free(self.spans);
+        self.clearReaderAttribution(alloc);
         self.* = undefined;
+    }
+
+    fn clearReaderAttribution(self: *RuntimeParsedGeneratedUnitText, alloc: Allocator) void {
+        if (self.reader_model) |value| alloc.free(value);
+        if (self.reader_revision) |value| alloc.free(value);
+        self.reader_model = null;
+        self.reader_revision = null;
+        if (self.reader_provenance_json) |value| alloc.free(value);
+        self.reader_provenance_json = null;
     }
 };
 
@@ -29267,7 +29540,242 @@ fn parseStructuredReaderUnitTextOutputAlloc(
     if (runtimeGeneratedTextJsonStringField(result.object, "regions_json")) |regions_json| {
         out.regions = try parseRuntimeReaderRegionsAlloc(alloc, regions_json);
     }
+    if (runtimeGeneratedTextJsonStringField(result.object, "document_json")) |document_json| {
+        try readRuntimeReaderAttribution(alloc, document_json, &out);
+    }
     return out;
+}
+
+const RuntimeReaderAttribution = struct {
+    model: []const u8,
+    revision: []const u8,
+    revision_source: []const u8,
+
+    fn valid(self: RuntimeReaderAttribution) bool {
+        if ((!std.mem.eql(u8, self.revision_source, "configured") and
+            !std.mem.eql(u8, self.revision_source, "verified_installation")) or
+            self.model.len == 0 or self.model.len > 512 or
+            (self.revision.len != 40 and self.revision.len != 64)) return false;
+        for (self.revision) |byte| if (!std.ascii.isHex(byte)) return false;
+        for (self.model) |byte| if (byte <= ' ' or byte == 0x7f or byte == '@') return false;
+        return true;
+    }
+};
+
+const RuntimeReaderRegion = struct {
+    text: []const u8,
+    text_start: ?usize = null,
+    text_end: ?usize = null,
+    validated: bool = false,
+    reader_attribution: ?RuntimeReaderAttribution = null,
+    reader_evidence: []const RuntimeReaderEvidence = &.{},
+    children: []const std.json.Value = &.{},
+};
+
+const RuntimeReaderSpan = struct {
+    start: usize,
+    end: usize,
+    reader: ?RuntimeReaderAttribution,
+    evidence: []const RuntimeReaderEvidence,
+};
+
+const RuntimeReaderEvidence = struct {
+    kind: enum { native_text, independent_reader },
+    reader_alias: ?[]const u8 = null,
+    reader_attribution: ?RuntimeReaderAttribution = null,
+
+    fn validates(entries: []const RuntimeReaderEvidence) bool {
+        if (entries.len > 16) return false;
+        for (entries) |entry| {
+            if (entry.kind == .native_text and (entry.reader_alias != null or entry.reader_attribution != null)) return false;
+            if (entry.reader_alias) |alias| {
+                if (alias.len == 0 or alias.len > 512) return false;
+                for (alias) |byte| if (byte <= ' ' or byte == 0x7f) return false;
+            } else if (entry.kind == .independent_reader) return false;
+            if (entry.reader_attribution) |ref| if (!ref.valid()) return false;
+        }
+        return true;
+    }
+};
+
+const runtime_reader_proof_span_limit = 1024;
+
+const RuntimeReaderProof = struct {
+    version: u8 = 1,
+    text_bytes: usize,
+    base_reader: ?RuntimeReaderAttribution,
+    base_evidence: []const RuntimeReaderEvidence = &.{},
+    overrides: []const RuntimeReaderSpan,
+};
+
+fn configuredRuntimeReader(reference: []const u8) ?RuntimeReaderAttribution {
+    const model = if (std.mem.startsWith(u8, reference, "hf:")) reference[3..] else reference;
+    const split = std.mem.lastIndexOfScalar(u8, model, '@') orelse return null;
+    const reader: RuntimeReaderAttribution = .{ .model = model[0..split], .revision = model[split + 1 ..], .revision_source = "configured" };
+    return if (reader.valid()) reader else null;
+}
+
+/// The caller owns the assembly arena until the completed text is selected.
+/// Offsets are UTF-8 byte ranges in the assembled output, including separators.
+const RuntimeReaderProofAssembly = struct {
+    spans: std.ArrayList(RuntimeReaderSpan) = .empty,
+    exceeded: bool = false,
+
+    fn append(self: *@This(), a: Allocator, supplied: ?*const RuntimeParsedGeneratedUnitText, range: [2]usize, dest: usize, configured: ?RuntimeReaderAttribution) !void {
+        if (self.exceeded or range[0] == range[1]) return;
+        // Configured attribution is only supplied for a pinned generator.
+        // Structured reader responses own their actual contributor map.
+        var scope: RuntimeReaderSpan = .{ .start = dest, .end = dest + (range[1] - range[0]), .reader = configured, .evidence = &.{} };
+        var overrides: []const RuntimeReaderSpan = &.{};
+        if (supplied) |part| {
+            if (part.reader_provenance_json) |json| {
+                const proof = std.json.parseFromSliceLeaky(RuntimeReaderProof, a, json, .{ .allocate = .alloc_always }) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    return self.add(a, scope);
+                };
+                if (proof.version == 1 and proof.text_bytes == part.text.len) {
+                    scope.reader = proof.base_reader;
+                    scope.evidence = proof.base_evidence;
+                    overrides = proof.overrides;
+                }
+            } else if (part.reader_model) |model| {
+                if (part.reader_revision) |revision| scope.reader = .{
+                    .model = try a.dupe(u8, model),
+                    .revision = try a.dupe(u8, revision),
+                    .revision_source = "configured",
+                };
+            }
+        }
+        try self.add(a, scope);
+        for (overrides) |span| {
+            const start = @max(range[0], span.start);
+            const end = @min(range[1], span.end);
+            if (start >= end) continue;
+            try self.add(a, .{ .start = dest + (start - range[0]), .end = dest + (end - range[0]), .reader = span.reader, .evidence = span.evidence });
+        }
+    }
+
+    fn add(self: *@This(), a: Allocator, span: RuntimeReaderSpan) !void {
+        if (self.exceeded) return;
+        if (self.spans.items.len == runtime_reader_proof_span_limit) {
+            self.exceeded = true;
+            return;
+        }
+        try self.spans.append(a, span);
+    }
+
+    fn finish(self: @This(), alloc: Allocator, out: *RuntimeParsedGeneratedUnitText, text_bytes: usize) !void {
+        if (self.exceeded or self.spans.items.len == 0) return;
+        const spans = self.spans.items;
+        var uniform = spans[0].reader;
+        // Recovery joins evidenced bands with a newline. A trailing suffix
+        // such as PDF-native numeric rows is deliberately outside the proof.
+        var end: usize = 0;
+        var has_evidence = false;
+        var has_reader = false;
+        for (spans) |span| {
+            if (span.start > end +| 1) uniform = null;
+            has_evidence = has_evidence or span.evidence.len != 0;
+            if (span.reader) |reader| {
+                has_reader = true;
+                if (uniform) |ref| if (!std.mem.eql(u8, reader.model, ref.model) or
+                    !std.mem.eql(u8, reader.revision, ref.revision) or
+                    !std.mem.eql(u8, reader.revision_source, ref.revision_source))
+                {
+                    uniform = null;
+                };
+            } else uniform = null;
+            end = @max(end, span.end);
+        }
+        if (spans[0].start == 0 and end == text_bytes) {
+            if (uniform) |ref| {
+                out.reader_model = try alloc.dupe(u8, ref.model);
+                out.reader_revision = try alloc.dupe(u8, ref.revision);
+                if (!has_evidence and std.mem.eql(u8, ref.revision_source, "configured")) return;
+            }
+        }
+        if (!has_evidence and !has_reader) return;
+        out.reader_provenance_json = try std.json.Stringify.valueAlloc(alloc, RuntimeReaderProof{
+            .text_bytes = text_bytes,
+            .base_reader = null,
+            .overrides = spans,
+        }, .{});
+    }
+};
+
+/// Collect ordered overrides. A verified replacement with unknown identity
+/// masks the default reader for its range.
+fn collectRuntimeReaderSpans(alloc: Allocator, scratch: Allocator, spans: *std.ArrayList(RuntimeReaderSpan), text: []const u8, regions: []const RuntimeReaderRegion, bounds: [2]usize, depth: usize) !bool {
+    if (depth > 16 or regions.len > 1024) return false;
+    var previous = bounds[0];
+    for (regions) |region| {
+        const contributes = region.validated or region.reader_attribution != null or region.reader_evidence.len != 0;
+        if (!contributes and region.children.len == 0) continue;
+        const start = region.text_start orelse return false;
+        const end = region.text_end orelse return false;
+        if (start < previous or end <= start or end > bounds[1] or
+            !std.mem.eql(u8, region.text, text[start..end]) or !std.unicode.utf8ValidateSlice(region.text)) return false;
+        previous = end;
+        if (region.reader_attribution) |reader| if (!reader.valid()) return false;
+        if (contributes) {
+            if (spans.items.len >= runtime_reader_proof_span_limit) return false;
+            if (!RuntimeReaderEvidence.validates(region.reader_evidence)) return false;
+            try spans.append(alloc, .{ .start = start, .end = end, .reader = region.reader_attribution, .evidence = region.reader_evidence });
+        }
+        if (region.children.len > 0) {
+            if (depth >= 16 or region.children.len > 1024) return false;
+            const child_regions = try scratch.alloc(RuntimeReaderRegion, region.children.len);
+            for (region.children, child_regions) |value, *child| {
+                child.* = std.json.parseFromValueLeaky(RuntimeReaderRegion, scratch, value, .{ .ignore_unknown_fields = true }) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    return false;
+                };
+            }
+            if (!try collectRuntimeReaderSpans(alloc, scratch, spans, text, child_regions, .{ start, end }, depth + 1)) return false;
+        }
+    }
+    return true;
+}
+
+fn readRuntimeReaderAttribution(alloc: Allocator, document_json: []const u8, out: *RuntimeParsedGeneratedUnitText) !void {
+    const Metadata = struct {
+        text: ?[]const u8 = null,
+        status: ?[]const u8 = null,
+        reader_attribution: ?RuntimeReaderAttribution = null,
+        base_reader_attribution: ?RuntimeReaderAttribution = null,
+        reader_evidence: []const RuntimeReaderEvidence = &.{},
+        regions: []const RuntimeReaderRegion = &.{},
+    };
+    const decoded = std.json.parseFromSlice(Metadata, alloc, document_json, .{ .ignore_unknown_fields = true }) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return;
+    };
+    defer decoded.deinit();
+    const metadata = decoded.value;
+    const text = metadata.text orelse return;
+    if (!std.mem.eql(u8, metadata.status orelse "", "complete") or !std.mem.eql(u8, text, out.text)) return;
+    if (!RuntimeReaderEvidence.validates(metadata.reader_evidence)) return;
+    const base = metadata.reader_attribution orelse metadata.base_reader_attribution;
+    if (base) |ref| if (!ref.valid()) return;
+    var spans: std.ArrayList(RuntimeReaderSpan) = .empty;
+    defer spans.deinit(alloc);
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    if (!try collectRuntimeReaderSpans(alloc, scratch.allocator(), &spans, text, metadata.regions, .{ 0, text.len }, 0)) return;
+    if (spans.items.len == 0) if (metadata.reader_attribution) |attribution| {
+        out.reader_model = try alloc.dupe(u8, attribution.model);
+        out.reader_revision = try alloc.dupe(u8, attribution.revision);
+    };
+    if (spans.items.len == 0 and metadata.reader_evidence.len == 0) {
+        const ref = base orelse return;
+        if (std.mem.eql(u8, ref.revision_source, "configured")) return;
+    }
+    out.reader_provenance_json = try std.json.Stringify.valueAlloc(alloc, RuntimeReaderProof{
+        .text_bytes = text.len,
+        .base_reader = base,
+        .base_evidence = metadata.reader_evidence,
+        .overrides = spans.items,
+    }, .{});
 }
 
 fn parseRuntimeReaderRegionsAlloc(
@@ -29563,6 +30071,8 @@ fn runtimeDocumentExtractionUnitOwnedBytes(unit: document_extraction_mod.Unit) u
     total = addUsizeSaturating(total, unit.transcript_spans.len * @sizeOf(document_extraction_mod.TranscriptSpan));
     if (unit.reader_model) |v| total = addUsizeSaturating(total, v.len);
     if (unit.reader_revision) |v| total = addUsizeSaturating(total, v.len);
+    if (unit.reader_provenance_json) |v| total = addUsizeSaturating(total, v.len);
+    if (unit.page_review) |review| total = addUsizeSaturating(total, review.reviewer.len);
     if (unit.tables_json) |v| total = addUsizeSaturating(total, v.len);
     total = addUsizeSaturating(total, unit.text_regions.len * @sizeOf(document_extraction_mod.TextRegion));
     total = addUsizeSaturating(total, unit.text_blocks.len * @sizeOf(document_extraction_mod.TextBlock));
@@ -29600,8 +30110,12 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
     errdefer if (reader_model) |value| alloc.free(value);
     const reader_revision = try cloneOptionalBytes(alloc, unit.reader_revision);
     errdefer if (reader_revision) |value| alloc.free(value);
+    const reader_provenance_json = try cloneOptionalBytes(alloc, unit.reader_provenance_json);
+    errdefer if (reader_provenance_json) |value| alloc.free(value);
     var ocr_failure_stage = try cloneOptionalBytes(alloc, unit.ocr_failure_stage);
     errdefer if (ocr_failure_stage) |value| alloc.free(value);
+    const page_review = if (unit.page_review) |review| try review.clone(alloc) else null;
+    errdefer if (page_review) |review| alloc.free(review.reviewer);
     const tables_json = try cloneOptionalBytes(alloc, unit.tables_json);
     errdefer if (tables_json) |value| alloc.free(value);
     var page_label = try cloneOptionalBytes(alloc, unit.page_label);
@@ -29614,6 +30128,7 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
     errdefer if (transcript_spans.len > 0) alloc.free(transcript_spans);
 
     const cloned = document_extraction_mod.Unit{
+        .page_review = page_review,
         .tables_json = tables_json,
         .unit_id = unit_id.?,
         .unit_type = unit_type.?,
@@ -29636,6 +30151,7 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
         .ocr_failure_stage = ocr_failure_stage,
         .reader_model = reader_model,
         .reader_revision = reader_revision,
+        .reader_provenance_json = reader_provenance_json,
         .ocr_failure_retryable = unit.ocr_failure_retryable,
         .ocr_trigger_reasons = ocr_trigger_reasons,
         .ocr_embedded_quality = ocr_embedded_quality,
@@ -29694,6 +30210,7 @@ fn runtimeGeneratedTextKind(config: document_extraction_mod.Config, route_type: 
 
 const RuntimeDocumentExtractionCollectContext = struct {
     retain_published_units: bool = false,
+    fresh_pdf_sha256: ?[64]u8 = null,
     runtime: *EnrichmentRuntime,
     unit_seeds: *const ExtractionUnitSeeds,
     /// Owns every retained collection allocation and charges its actual
@@ -29724,6 +30241,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
     /// Borrowed PDF units are already backed by the bounded inspection
     /// allocator whose complete ceiling is atomically reserved.
     pdf_inspection_reserved: bool = false,
+    reader_provenance_ready: ?bool = null,
     pending_generated_units: std.ArrayListUnmanaged(document_extraction_mod.Unit) = .empty,
     /// True for slots that require model-generated text. Non-generated slots
     /// may remain between candidates so a mixed born-digital/scanned window
@@ -29833,9 +30351,30 @@ const RuntimeDocumentExtractionCollectContext = struct {
         self.resolved_char_cursor = std.math.add(usize, self.resolved_char_cursor, unit.text.len) catch
             return error.DocumentExtractionOffsetOverflow;
         unit.char_end = std.math.cast(u32, self.resolved_char_cursor) orelse return error.DocumentExtractionOffsetOverflow;
-        try self.recordOcrSummary(unit.*);
-        if (generated and self.unit_spool == null) try self.generated_units.putClone(self.alloc, unit.*);
-        try self.collectUnit(unit.*, generated);
+        var resolved = unit.*;
+        if (resolved.reader_provenance_json != null and self.runtime.artifact_publication_dispatcher != null) {
+            if (self.reader_provenance_ready == null) {
+                self.reader_provenance_ready = ready: {
+                    var read = try self.runtime.store.beginProbe();
+                    defer read.abort();
+                    const authority = (try ordered_publication.authority(&read)) orelse break :ready false;
+                    break :ready try @import("../artifact_catalog_activation.zig").readerProvenanceFenced(&read, authority);
+                };
+                if (!self.reader_provenance_ready.?) try proposeReaderProvenanceFloor(self.runtime);
+            }
+            // This is a borrowed copy. Keep available legacy whole-page
+            // attribution and publish on the installed floor during rollout.
+            if (!self.reader_provenance_ready.?) {
+                if (self.retain_published_units) return error.ArtifactPublicationPending;
+                resolved.reader_provenance_json = null;
+            }
+        }
+        if (self.fresh_pdf_sha256) |*digest| {
+            if (std.mem.eql(u8, resolved.extraction_status orelse "", "failed_ocr")) resolved.source_sha256 = digest;
+        }
+        try self.recordOcrSummary(resolved);
+        if (generated and self.unit_spool == null) try self.generated_units.putClone(self.alloc, resolved);
+        try self.collectUnit(resolved, generated);
     }
 
     fn onEnd(ptr: *anyopaque) anyerror!void {
@@ -32110,25 +32649,7 @@ fn buildDocumentUnitChunkPayloadAlloc(
             .trimmed_len = quality.trimmed_len,
             .non_whitespace_chars = quality.non_whitespace_chars,
         } else null,
-        .native_text_diagnostics = if (unit.native_text_diagnostics) |diagnostics| .{
-            .policy = @tagName(diagnostics.policy),
-            .extraction_complete = diagnostics.extraction_complete,
-            .semantic_coverage = @tagName(diagnostics.semantic_coverage),
-            .actual_text_replacements = diagnostics.actual_text_replacements,
-            .outside_page_runs = diagnostics.outside_page_runs,
-            .invisible_runs = diagnostics.invisible_runs,
-            .unaligned_runs = diagnostics.unaligned_runs,
-            .unsupported_ordering_runs = diagnostics.unsupported_ordering_runs,
-            .source_run_count = diagnostics.source_run_count,
-            .emitted_run_count = diagnostics.emitted_run_count,
-            .outside_page_spans = diagnostics.outside_page_spans,
-            .invisible_spans = diagnostics.invisible_spans,
-            .unpositioned_spans = diagnostics.unpositioned_spans,
-            .actual_text_incomplete = diagnostics.actual_text_incomplete,
-            .outline_fallback = diagnostics.outline_fallback,
-            .has_nontext_visual = diagnostics.has_nontext_visual,
-            .has_unrendered_annotations = diagnostics.has_unrendered_annotations,
-        } else null,
+        .native_text_diagnostics = chunk_artifact_mod.NativeTextDiagnosticsProvenance.from(unit.native_text_diagnostics),
         .ocr_used = unit.ocr_used,
         .ocr_attempted = unit.ocr_attempted,
         .ocr_render_dpi = unit.ocr_render_dpi,
@@ -32152,6 +32673,27 @@ fn buildDocumentUnitChunkPayloadAlloc(
     return try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = obj }, .{});
 }
 
+test "document unit chunk publication preserves observed glyph mappings" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const bytes = try buildDocumentUnitChunkPayloadAlloc(a, "doc", "unit", "hash", "chunks", "units", "text", .{
+        .unit_id = @constCast("page-1"),
+        .unit_type = @constCast("page"),
+        .text = @constCast("text"),
+        .method = @constCast("pdf_text"),
+        .native_text_diagnostics = .{ .glyph_mappings = .{ .direct = 3, .fallback = 1 } },
+    }, .{ .chunk_id = 0, .text = @constCast("text") }, true, .{ .range_id = "r" });
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    const provenance = root.object.get("provenance").?.object;
+    for ([_]std.json.ObjectMap{ provenance, provenance.get("format_provenance").?.object }) |view| {
+        const counts = view.get("native_text_diagnostics").?.object.get("glyph_mappings").?.object;
+        try std.testing.expectEqual(@as(i64, 3), counts.get("direct").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), counts.get("fallback").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), counts.get("unresolved").?.integer);
+    }
+}
+
 const GraphAssetExpectation = union(enum) {
     current,
     observed: ?[]const u8,
@@ -32162,7 +32704,17 @@ const PreparedGraphPublication = struct {
     flight: PublicationFlights.Flight,
 };
 
+/// The browser has only the local publication path. Do not mistake an ordered
+/// store for local authority when it requires the hosted publication owner.
+fn freestandingOrderedUnavailable(runtime: *EnrichmentRuntime) !bool {
+    var read = try runtime.store.beginProbe();
+    defer read.abort();
+    if (try ordered_publication.authority(&read) != null) return error.OnlineMergeArtifactTailsUnsupported;
+    return false;
+}
+
 fn publishOrderedGraphForRuntime(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, expected_asset: GraphAssetExpectation, failure_scope: ?*FailureScope) !bool {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return freestandingOrderedUnavailable(runtime);
     const owner = logicalRequestFingerprint(request);
     // A prior dispatch owns the replay cut until its outcome is visible.
     // Avoid planning and encoding the same graph effects while it applies.
@@ -34440,6 +34992,26 @@ fn ensureMediaWindowOutputsAt(runtime: *EnrichmentRuntime, a: Allocator, input: 
 /// Only real window work raises the catalog floor. Publish the normal
 /// catalog proposal so the server enforces the all-member Raft barrier.
 fn requestMediaWindowProtocol(runtime: *EnrichmentRuntime, receipt_pending: ?*bool) !void {
+    if (try requestArtifactEffectProtocol(runtime, @import("../artifact_inventory.zig").scalar_window_retirement_protocol)) {
+        if (receipt_pending) |pending| pending.* = true;
+    }
+}
+
+fn proposeReaderProvenanceFloor(runtime: *EnrichmentRuntime) !void {
+    // Older replicas may hold the floor throughout a rolling upgrade. Keep
+    // proposals bounded across documents and avoid retrying their OCR.
+    const now = runtime.deadline_clock.nowRealtimeMs();
+    const next = runtime.next_reader_provenance_proposal_ms.load(.monotonic);
+    if (now < next or runtime.next_reader_provenance_proposal_ms.cmpxchgStrong(next, now +| 1000, .monotonic, .monotonic) != null) return;
+    _ = requestArtifactEffectProtocol(runtime, @import("../artifact_inventory.zig").document_reader_provenance_protocol) catch |err| switch (err) {
+        error.ArtifactPublicationPending => return,
+        else => return err,
+    };
+}
+
+/// Propose a floor through the normal catalog path so that opaque effect
+/// payloads are admitted only after the entire shard can interpret them.
+fn requestArtifactEffectProtocol(runtime: *EnrichmentRuntime, floor: u16) !bool {
     const inventory = @import("../artifact_inventory.zig");
     const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
     const a = runtime.alloc;
@@ -34448,19 +35020,26 @@ fn requestMediaWindowProtocol(runtime: *EnrichmentRuntime, receipt_pending: ?*bo
     {
         var read = try runtime.store.beginProbe();
         defer read.abort();
-        const authority = (try ordered_publication.authority(&read)) orelse return;
-        namespace = authority.namespace;
+        const authority = try ordered_publication.authority(&read);
+        namespace = if (authority) |active| active.namespace else legacy: {
+            // Protocol 15 may have an ordered catalog without producer
+            // authority. Its namespace still owns the upgrade proposal.
+            const installed = (try inventory.load(a, &read)) orelse return false;
+            defer installed.deinit();
+            break :legacy installed.value.command.namespace;
+        };
         const observed = try inventory.status(a, &read, namespace);
-        const binding = observed.ordered orelse return;
-        if (!observed.ready or binding.epoch != authority.epoch or binding.effect_protocol >= inventory.scalar_window_retirement_protocol) return;
+        const binding = observed.ordered orelse return false;
+        if (!observed.ready or binding.effect_protocol >= floor) return false;
+        if (authority) |active| if (active.epoch != binding.epoch) return false;
         var catalogs = try inventory.copyCatalogs(a, &read);
         defer catalogs.deinit(a);
-        const command = try inventory.desiredCommand(a, &read, namespace, catalogs, observed, inventory.scalar_window_retirement_protocol);
+        const command = try inventory.desiredCommand(a, &read, namespace, catalogs, observed, floor);
         encoded = try @import("../artifact_catalog_proposal.zig").encode(a, command);
     }
     defer a.free(encoded);
     try dispatcher.submit(namespace, encoded);
-    if (receipt_pending) |pending| pending.* = true;
+    return true;
 }
 
 fn scalarWindowRetirementPending(input: *const @import("../artifact_chunk_vector_publication.zig").Input) bool {
@@ -35030,13 +35609,16 @@ fn retainedTextVectorCurrent(a: Allocator, provider: embedder_mod.DenseEmbedder,
 // A row can change without changing what its producer reads. The stored output
 // is then still this input's output, so it is republished under the new row's
 // receipt without calling the provider. Anything short of proof re-embeds.
-fn embeddingOutputCarriesForward(a: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, encoded: []const u8, source_hash: u64) !bool {
-    // The source hash already includes the durable reprocess generation. A
-    // matching hash proves this generation ran; rejecting all nonzero values
-    // would disable reuse forever after the first explicit reprocess.
+fn permitsEmbeddingCarry(request: enrichment_types.GeneratedEnrichmentRequest) bool {
     const privacy = @import("../../../privacy/document.zig");
     const name = requestEmbeddingName(request);
-    if (privacy.isManagedArtifactName(name) or privacy.consumerPolicyVersion(name) != null or std.mem.eql(u8, request.source_field, privacy.source_field)) return false;
+    return !privacy.isManagedArtifactName(name) and privacy.consumerPolicyVersion(name) == null and !std.mem.eql(u8, request.source_field, privacy.source_field);
+}
+
+fn embeddingOutputCarriesForward(a: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, encoded: []const u8, source_hash: u64) !bool {
+    // The source hash includes the durable reprocess generation, so a match
+    // can safely carry a vector produced by an earlier successful reprocess.
+    if (!permitsEmbeddingCarry(request)) return false;
     const metadata = @import("../../artifact_payload.zig").Metadata.decode(encoded) catch return false;
     if (metadata.reference != null or metadata.header.flags.vector_elided or metadata.sourceHash() != source_hash) return false;
     switch (request.kind) {
@@ -35062,14 +35644,52 @@ fn carryProducerArtifact(runtime: *EnrichmentRuntime, token: *const producer_inp
     const encoded = (try storeGetOptionalAllocWithRetry(runtime, key)) orelse return false;
     defer runtime.alloc.free(encoded);
     if (!std.mem.eql(u8, &sourceRecordDigest(encoded), &observed)) return false;
-    if (!try embeddingOutputCarriesForward(runtime.alloc, request, encoded, source_hash)) return false;
+    const reference = retainedDenseReference(request, encoded, source_hash);
+    const resolved = resolve: {
+        const value = reference orelse break :resolve null;
+        const store = runtime.artifact_store orelse break :resolve null;
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        break :resolve try resolveCarriedDenseReference(&read, runtime.alloc, key, value);
+    };
+    defer if (resolved) |bytes| runtime.alloc.free(bytes);
+    if (!try embeddingOutputCarriesForward(runtime.alloc, request, resolved orelse encoded, source_hash)) return false;
     runtime.skip_by_hash_count += 1;
-    try enqueueProducerArtifact(runtime, token, key, encoded);
+    try enqueueProducerArtifact(runtime, token, key, resolved orelse encoded);
     return true;
 }
 
+const DenseArtifactReference = @import("../../artifact_payload.zig").Reference;
+
+fn retainedDenseReference(request: enrichment_types.GeneratedEnrichmentRequest, encoded: []const u8, source_hash: u64) ?DenseArtifactReference {
+    if (!@import("../../artifact_payload.zig").isReference(encoded)) return null;
+    const metadata = @import("../../artifact_payload.zig").Metadata.decode(encoded) catch return null;
+    if (request.kind != .dense_embedding or metadata.header.flags.vector_elided or metadata.dense_dimensions != request.expected_dims or metadata.sourceHash() != source_hash) return null;
+    if (!permitsEmbeddingCarry(request)) return null;
+    return metadata.reference;
+}
+
+fn resolveCarriedDenseReference(read: *docstore_mod.DocStore.Txn, a: Allocator, key: []const u8, reference: DenseArtifactReference) ![]u8 {
+    const exact = read.getOwnedScoped(a, key) catch |err| switch (err) {
+        error.NotFound => return error.EnrichmentSourceChanged,
+        else => return err,
+    };
+    errdefer a.free(exact);
+    // Resolve outside the capture snapshot. Verify the bytes selected by the
+    // newer read are exactly the bytes observed by the publication guard.
+    try requireCarriedDenseReference(key, exact, reference);
+    return exact;
+}
+
+fn requireCarriedDenseReference(key: []const u8, exact: []const u8, reference: DenseArtifactReference) !void {
+    const selected = DenseArtifactReference.forArtifact(key, exact) catch return error.EnrichmentSourceChanged;
+    if (!std.mem.eql(u8, &selected.digest, &reference.digest)) return error.EnrichmentSourceChanged;
+}
+
+const CarriedChunkVector = union(enum) { inline_bytes: []const u8, reference: DenseArtifactReference };
+
 // Each member's token already observed its output, so apply fences this read.
-fn carriedChunkVectorAlloc(a: Allocator, read: anytype, request: enrichment_types.GeneratedEnrichmentRequest, revision: ?[32]u8, payload: []const u8, output_key: []const u8, text: []const u8) !?[]const u8 {
+fn captureCarriedChunkVector(a: Allocator, read: anytype, request: enrichment_types.GeneratedEnrichmentRequest, revision: ?[32]u8, payload: []const u8, output_key: []const u8, text: []const u8) !?CarriedChunkVector {
     if (try @import("../../../chunking/chunk.zig").modelMetadataAlloc(a, payload)) |metadata| {
         metadata.deinit(a);
         return null;
@@ -35079,8 +35699,57 @@ fn carriedChunkVectorAlloc(a: Allocator, read: anytype, request: enrichment_type
         else => return err,
     };
     const source_hash = retainedTextEmbeddingHashAtRevision(request, text, revision);
+    if (retainedDenseReference(request, encoded, source_hash)) |reference| return .{ .reference = reference };
     if (!try embeddingOutputCarriesForward(a, request, encoded, source_hash)) return null;
-    return try a.dupe(u8, encoded);
+    return .{ .inline_bytes = try a.dupe(u8, encoded) };
+}
+
+test "OCR proof-only chunk revisions reuse the text vector and fence its exact payload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const request: enrichment_types.GeneratedEnrichmentRequest = .{
+        .kind = .dense_embedding,
+        .index_name = "vectors",
+        .doc_key = "doc",
+        .source_field = "text",
+        .expected_dims = 2,
+    };
+    var unit: document_extraction_mod.Unit = .{
+        .unit_id = @constCast("page-1"),
+        .unit_type = @constCast("page"),
+        .text = @constCast("same text"),
+        .method = @constCast("ocr"),
+    };
+    const chunk: chunker_mod.Chunk = .{ .chunk_id = 0, .text = unit.text };
+    const before = try document_unit_fingerprint.fingerprintAlloc(a, unit);
+    unit.reader_provenance_json = @constCast("{\"version\":1,\"text_bytes\":9,\"base_reader\":null,\"base_evidence\":[{\"kind\":\"native_text\"}],\"overrides\":[]}");
+    const after = try document_unit_fingerprint.fingerprintAlloc(a, unit);
+    try std.testing.expect(!std.mem.eql(u8, before, after));
+
+    const key = "vector";
+    const revision: [32]u8 = @splat(1);
+    const source_hash = retainedTextEmbeddingHashAtRevision(request, unit.text, revision);
+    const original = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, source_hash, &.{ 1, 2 });
+    const changed = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, source_hash, &.{ 2, 1 });
+    const reference = try DenseArtifactReference.forArtifact(key, original);
+    const Probe = struct {
+        bytes: [@import("../../artifact_payload.zig").reference_len]u8,
+        fn get(self: *@This(), _: []const u8) ![]const u8 {
+            return &self.bytes;
+        }
+    };
+    var probe: Probe = .{ .bytes = reference.encode() };
+    for ([_][]const u8{ before, after }) |fingerprint| {
+        const payload = try buildDocumentUnitChunkPayloadAlloc(a, "doc", "unit", fingerprint, "chunks", "units", "text", unit, chunk, true, .{ .range_id = "r" });
+        const text = (try chunkPayloadTextAlloc(a, payload, request.source_field)).?;
+        const selection = (try captureCarriedChunkVector(a, &probe, request, revision, payload, key, text)).?;
+        try std.testing.expectEqualDeep(reference, selection.reference);
+        try std.testing.expect((try captureCarriedChunkVector(a, &probe, request, @splat(2), payload, key, text)) == null);
+        try std.testing.expect((try captureCarriedChunkVector(a, &probe, request, revision, payload, key, "edited text")) == null);
+    }
+    try requireCarriedDenseReference(key, original, reference);
+    try std.testing.expectError(error.EnrichmentSourceChanged, requireCarriedDenseReference(key, changed, reference));
 }
 
 // Multimodal inputs without an unfetched URL are fully determined by their
@@ -35273,6 +35942,7 @@ const OrderedDenseTextBatch = struct {
     fn flush(self: *@This(), runtime: *EnrichmentRuntime, provider: embedder_mod.DenseEmbedder, consumers: []const []const u8) !void {
         if (self.items.items.len == 0) return;
         defer self.clear();
+        if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.OnlineMergeArtifactTailsUnsupported;
         // Every item's request already waits on publication. Items past the
         // dispatch bound are collected again once earlier ones are accepted,
         // instead of running the provider for output that cannot be sent.
@@ -35458,6 +36128,7 @@ const OrderedDenseTextBatch = struct {
 };
 
 fn processOrderedChunkVectorWithAllocator(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, dense: ?embedder_mod.DenseEmbedder, sparse: ?embedder_mod.SparseEmbedder, consumers: []const []const u8) !bool {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return freestandingOrderedUnavailable(runtime);
     const budget = resource_manager_mod.BudgetedAllocator.fromAllocator(alloc);
     const before = if (budget) |tracked| tracked.denialGeneration() else 0;
     return processOrderedChunkVectorTracked(runtime, alloc, request, dense, sparse, consumers, null) catch |err| {
@@ -35475,6 +36146,7 @@ fn processOrderedChunkVectorWithAllocator(runtime: *EnrichmentRuntime, alloc: Al
 }
 
 fn processOrderedChunkVectorTracked(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, dense: ?embedder_mod.DenseEmbedder, sparse: ?embedder_mod.SparseEmbedder, consumers: []const []const u8, shared: ?*OrderedDenseTextBatch) !bool {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return freestandingOrderedUnavailable(runtime);
     const owner = logicalRequestFingerprint(request);
     const submission: ProducerPublicationOptions = .{
         .budget_error = error.PublicationEncoderAdmissionDenied,
@@ -35488,6 +36160,7 @@ fn processOrderedChunkVectorTracked(runtime: *EnrichmentRuntime, alloc: Allocato
 }
 
 fn publicationAdmissionOutcome(runtime: *EnrichmentRuntime, owner: ?u64) anyerror {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.ResourceTemporarilyUnavailable;
     // An admission ticket lets the scanner continue to the next source.
     // An unresolved dispatch still owns this cut, including across passes.
     const pending = runtime.publication_flights.reconcileAdmissionDenial(runtime, owner) catch |err| return err;
@@ -35510,7 +36183,7 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
     const publication = @import("../artifact_chunk_vector_publication.zig");
     const logical = @import("../artifact_chunk_cursor.zig");
     const Candidates = @import("../artifact_chunk_vector_cursor.zig").Cursor(logical.BorrowedRead);
-    const Item = struct { input: publication.Input, text: ?[]const u8, carried: ?[]const u8 = null, precomputed: ?[]const f32 = null, model_hash: ?u64 = null, failed: bool = false, owns_input: bool = true };
+    const Item = struct { input: publication.Input, text: ?[]const u8, carried: ?[]const u8 = null, carried_reference: ?DenseArtifactReference = null, precomputed: ?[]const f32 = null, model_hash: ?u64 = null, failed: bool = false, owns_input: bool = true };
     const Observation = @import("../artifact_stream_observation.zig").Observation;
     const checkpoints = @import("../artifact_stream_checkpoint.zig");
     var observation: ?Observation = null;
@@ -35533,7 +36206,10 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
     while (true) {
         var items: std.ArrayList(Item) = .empty;
         defer {
-            for (items.items) |*item| if (item.owns_input) item.input.deinit();
+            for (items.items) |*item| {
+                if (item.carried_reference != null) if (item.carried) |value| alloc.free(value);
+                if (item.owns_input) item.input.deinit();
+            }
             items.deinit(alloc);
         }
         var exhausted = false;
@@ -35695,9 +36371,17 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
                 publishing = true;
                 if (dense != null and !cursor.member_has_windows) input.old_window_outputs = &.{};
                 const text = if (input.value) |value| try chunkPayloadTextAlloc(input.token.arena.allocator(), value, request.source_field) else null;
-                const carried = if (text) |value| try carriedChunkVectorAlloc(input.token.arena.allocator(), &read, request, execution_revision, input.value.?, input.output_key, value) else null;
-                if (carried == null) bytes +|= if (text) |value| value.len else 0;
-                try items.append(alloc, .{ .input = input, .text = text, .carried = carried });
+                const carried = if (text) |value| try captureCarriedChunkVector(input.token.arena.allocator(), &read, request, execution_revision, input.value.?, input.output_key, value) else null;
+                var item: Item = .{ .input = input, .text = text };
+                if (carried) |selected| switch (selected) {
+                    .inline_bytes => |value| item.carried = value,
+                    .reference => |reference| item.carried_reference = reference,
+                };
+                if (item.carried == null) {
+                    const reference_bytes = if (item.carried_reference) |reference| @as(usize, reference.dims) *| @sizeOf(f32) +| enrichment_artifact_codec.header_len +| @sizeOf(u32) else 0;
+                    bytes +|= @max(reference_bytes, if (text) |value| value.len else 0);
+                }
+                try items.append(alloc, item);
                 input_owned = false;
                 // Let a potentially large child scan finish and publish
                 // before another candidate can yield this logical page.
@@ -35736,6 +36420,15 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
             // resume from member OR ignored-tail progress without holding an
             // LSM snapshot or monopolizing the replay worker for a full scan.
             if (!exhausted) return error.ArtifactPublicationPending;
+        }
+        if (runtime.artifact_store) |store| {
+            var payload_read: ?docstore_mod.DocStore.Txn = null;
+            defer if (payload_read) |*read| read.abort();
+            for (items.items) |*item| {
+                const reference = item.carried_reference orelse continue;
+                if (payload_read == null) payload_read = try store.beginReadTxn();
+                item.carried = try resolveCarriedDenseReference(&payload_read.?, alloc, item.input.output_key, reference);
+            }
         }
         if (dense) |provider| for (items.items) |*item| {
             ensureMediaWindowOutputs(runtime, alloc, &item.input) catch |err| switch (err) {
@@ -35847,7 +36540,7 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
         var vector_index: usize = 0;
         for (items.items) |*item| {
             if (item.failed) continue;
-            const value = if (item.carried) |carried| try alloc.dupe(u8, carried) else if (item.precomputed) |vector| try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, item.model_hash.?, vector) else if (item.text) |text| blk: {
+            const computed = if (item.carried != null) null else if (item.precomputed) |vector| try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, item.model_hash.?, vector) else if (item.text) |text| blk: {
                 const hash = retainedTextEmbeddingHashAtRevision(request, text, if (dense != null) text_generation.revision else sparse_revision);
                 const encoded = if (dense_vectors) |values|
                     try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, hash, values[vector_index])
@@ -35856,7 +36549,8 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
                 vector_index += 1;
                 break :blk encoded;
             } else null;
-            defer if (value) |bytes| alloc.free(bytes);
+            defer if (computed) |bytes| alloc.free(bytes);
+            const value: ?[]const u8 = item.carried orelse computed;
             enqueueScalarChunkVector(runtime, &item.input, value, .{ .retire_windows = dense != null, .publication = submission }) catch |err| switch (err) {
                 error.ArtifactPublicationPending => {},
                 else => return err,
@@ -36688,6 +37382,7 @@ const ProducerPublication = union(enum) {
 };
 
 fn submitProducerCommand(runtime: *EnrichmentRuntime, token: *@import("../artifact_producer_context.zig").Token, publication: ProducerPublication, failure_scope: ?*FailureScope, options: ProducerPublicationOptions) !void {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.ArtifactCatalogDrift;
     const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
     // Use the replay allocator that already accounts for the inputs and
     // payloads. The codec measures the full wire buffer before allocating.
@@ -36731,6 +37426,10 @@ fn producerEncodingOutcome(runtime: *EnrichmentRuntime, alloc: Allocator, denial
 }
 
 fn captureProducerInput(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, source_key: []const u8, logical_input: []const u8) !?producer_input.Token {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) {
+        _ = try freestandingOrderedUnavailable(runtime);
+        return null;
+    }
     var token = capture: {
         if (runtime.coverage_apply_mutex) |mutex| mutex.lockShared();
         defer if (runtime.coverage_apply_mutex) |mutex| mutex.unlockShared();
@@ -36758,7 +37457,8 @@ fn baseVectorFlightOwner(token: *const producer_input.Token) u64 {
     return std.hash.Wyhash.hash(0, &ordered_publication.receiptKey(token.command(&.{}), token.source));
 }
 
-fn producerInputAccepted(runtime: *EnrichmentRuntime, token: *const producer_input.Token) !bool {
+fn producerInputAccepted(runtime: *EnrichmentRuntime, token: *const producer_input.Token) anyerror!bool {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.OnlineMergeArtifactTailsUnsupported;
     {
         var read = try runtime.store.beginProbe();
         defer read.abort();
@@ -36769,7 +37469,8 @@ fn producerInputAccepted(runtime: *EnrichmentRuntime, token: *const producer_inp
     return true;
 }
 
-fn enqueueProducerArtifact(runtime: *EnrichmentRuntime, token: *const producer_input.Token, key: []const u8, payload: ?[]const u8) !void {
+fn enqueueProducerArtifact(runtime: *EnrichmentRuntime, token: *const producer_input.Token, key: []const u8, payload: ?[]const u8) anyerror!void {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.OnlineMergeArtifactTailsUnsupported;
     {
         const fence = try requiredRuntimeStoreWriteFence(runtime, replayWriteGeneration(runtime));
         var read = try runtime.store.beginProbe();
@@ -37523,7 +38224,7 @@ fn processChunkedDenseWindow(
     }
     if (deferred_retry_error) |err| {
         try flushGeneratedReplayWindowWithIdentity(runtime, window, scope.completedFingerprint());
-        if (isRetryableEnrichmentError(err) and !isEnrichmentControlError(err)) {
+        if (EnrichmentRuntime != UnsupportedEnrichmentRuntime and isRetryableEnrichmentError(err) and !isEnrichmentControlError(err)) {
             for (requests) |request| {
                 if (try runtime.publication_flights.reconcile(runtime, logicalRequestFingerprint(request))) return error.ArtifactPublicationPending;
             }
@@ -37775,28 +38476,49 @@ fn appendInlineFullTextDocumentToWindow(
 }
 
 fn appendFullTextDeleteDocumentToWindow(
-    runtime: *EnrichmentRuntime,
     window: *GeneratedReplayWindow,
     key: []const u8,
     text_indexes: []const []const u8,
 ) !void {
     if (text_indexes.len == 0) return;
-    const targets = try runtime.alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
+    const alloc = window.alloc;
+    const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
+    var initialized: usize = 0;
     errdefer {
-        for (targets) |target| runtime.alloc.free(@constCast(target.index_name));
-        runtime.alloc.free(targets);
+        for (targets[0..initialized]) |target| alloc.free(target.index_name);
+        alloc.free(targets);
     }
-    for (text_indexes, 0..) |index_name, i| {
-        targets[i] = .{
+    for (targets, text_indexes) |*target, index_name| {
+        target.* = .{
             .kind = .full_text,
-            .index_name = try runtime.alloc.dupe(u8, index_name),
+            .index_name = try alloc.dupe(u8, index_name),
         };
+        initialized += 1;
     }
-    try window.documents.append(runtime.alloc, .{
-        .key = try runtime.alloc.dupe(u8, key),
+    const owned_key = try alloc.dupe(u8, key);
+    errdefer alloc.free(owned_key);
+    try window.documents.append(alloc, .{
+        .key = owned_key,
         .action = .delete,
         .targets = targets,
     });
+}
+
+test "storage.db.db.test.grouped retirement full text deletion owns partial allocations transactionally" {
+    const Test = struct {
+        fn run(alloc: Allocator) !void {
+            var window = GeneratedReplayWindow{ .alloc = alloc };
+            defer window.deinit();
+            appendFullTextDeleteDocumentToWindow(&window, "artifact", &.{ "body", "title" }) catch |err| {
+                try std.testing.expectEqual(@as(usize, 0), window.documents.items.len);
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 1), window.documents.items.len);
+            try std.testing.expectEqual(.delete, window.documents.items[0].action);
+            try std.testing.expectEqual(@as(usize, 2), window.documents.items[0].targets.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Test.run, .{});
 }
 
 const pdf_page_embedding_identity_version = "antfly-pdf-page-embedding-v4";
@@ -38337,6 +39059,7 @@ const PdfEmbeddingWindowPrefetch = struct {
 /// Returns false only for the legacy authority. Ordered producers never fall
 /// back to owner-local artifact writes when inventory or admission is pending.
 fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, cache: *std.ArrayListUnmanaged(WorkerChunkCacheEntry), prepared_sources: ?*PreparedDocumentSourceCache) !bool {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return freestandingOrderedUnavailable(runtime);
     const inventory = @import("../artifact_chunk_manifest.zig");
     const Captured = struct {
         token: @import("../artifact_producer_context.zig").Token,
@@ -38586,6 +39309,7 @@ fn driveOrderedChunkInventory(runtime: *EnrichmentRuntime, request: enrichment_t
 }
 
 fn driveOrderedChunkInventoryScoped(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, unit: ?[]const u8) !void {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.OnlineMergeArtifactTailsUnsupported;
     // Reconstruction hashes the physical stream. Logical cursor wrappers may
     // hydrate an unrelated vector on lookahead and pollute the query cache.
     const store = runtime.artifact_store orelse return error.OnlineMergeArtifactTailsUnsupported;
@@ -38718,7 +39442,7 @@ fn processChunkText(
         try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         // The chunk producer owns text and graph cleanup. Embedding consumers
         // retire their own stale artifacts only after replacements succeed.
-        try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+        try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
     }
     const seed_records = @import("../artifact_seed_chunks.zig");
     const render_key = if (chunk_source.seed_record_digest != null and seed_records.needsRenderReceipt(request))
@@ -45765,6 +46489,26 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
     }
 }
 
+/// The local no-output transition for a producer whose source row is gone,
+/// fenced on the source staying absent.
+fn retireAbsentLocalAssetOutput(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, window: *GeneratedReplayWindow, scope: *FailureScope) !void {
+    const artifact_name = requestArtifactName(request);
+    const key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", artifact_name);
+    defer runtime.alloc.free(key);
+    const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
+    defer runtime.alloc.free(state_key);
+    const text_indexes = try runtime.index_manager.textIndexesForChunk(runtime.alloc, artifact_name, request.full_text_index);
+    defer {
+        for (text_indexes) |name| runtime.alloc.free(name);
+        runtime.alloc.free(text_indexes);
+    }
+    retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
+    try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
+    try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
+    try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
+}
+
 fn retireLocalAssetOutput(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, key: []const u8, state_key: []const u8, source: LocalSourceFence) !void {
     const local = @import("../artifact_local_publication.zig");
     const receipt_key = try local.key(runtime.alloc, key);
@@ -45823,7 +46567,10 @@ fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, del
     for (writes) |write| {
         try batch.put(write.key, write.value);
         if (try assetSourceIndexKeyForArtifactAlloc(runtime.alloc, write.key)) |marker_key| {
-            try marker_keys.append(runtime.alloc, marker_key);
+            marker_keys.append(runtime.alloc, marker_key) catch |err| {
+                runtime.alloc.free(marker_key);
+                return err;
+            };
             try batch.put(marker_key, write.key);
         }
     }
@@ -45833,7 +46580,10 @@ fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, del
             else => return err,
         };
         if (try assetSourceIndexKeyForArtifactAlloc(runtime.alloc, key)) |marker_key| {
-            try marker_keys.append(runtime.alloc, marker_key);
+            marker_keys.append(runtime.alloc, marker_key) catch |err| {
+                runtime.alloc.free(marker_key);
+                return err;
+            };
             batch.delete(marker_key) catch |err| switch (err) {
                 error.NotFound => {},
                 else => return err,
@@ -46545,6 +47295,93 @@ test "structured Reader output enforces singleton identity without guessing plai
     try std.testing.expectEqualStrings("[{\"text\":\"plain clients keep their wire contract\"}]", explicit_plain.text);
 }
 
+test "structured Reader stores attribution only for its matching complete text" {
+    const a = std.testing.allocator;
+    const revision = "4b4a2c1d584be7264f87aac328a1bc739ce81b6c";
+    const Model = struct { model: []const u8, revision: []const u8, revision_source: []const u8 };
+    for ([_]struct { text: []const u8, status: []const u8, source: []const u8, expected: bool }{
+        .{ .text = "Invoice total USD 42.50", .status = "complete", .source = "configured", .expected = true },
+        .{ .text = "Invoice total USD 42.50", .status = "complete", .source = "verified_installation", .expected = true },
+        .{ .text = "Different text", .status = "complete", .source = "verified_installation", .expected = false },
+        .{ .text = "Invoice total USD 42.50", .status = "truncated", .source = "verified_installation", .expected = false },
+    }) |fixture| {
+        const document = try std.json.Stringify.valueAlloc(a, .{
+            .text = fixture.text,
+            .status = fixture.status,
+            .reader_attribution = Model{ .model = "google/gemma:gguf:Q4_0", .revision = revision, .revision_source = fixture.source },
+        }, .{});
+        defer a.free(document);
+        const produced = try std.json.Stringify.valueAlloc(a, .{.{ .text = "Invoice total USD 42.50", .document_json = document }}, .{});
+        var unit: document_extraction_mod.Unit = .{
+            .unit_id = try a.dupe(u8, "page:000001"),
+            .unit_type = try a.dupe(u8, "page"),
+            .method = try a.dupe(u8, "pdf_text"),
+            .text = try a.dupe(u8, ""),
+        };
+        defer unit.deinit(a);
+        try applyRuntimeGeneratedUnitText(a, a, &unit, produced, "ocr_text", "completed", .ocr, .structured_reader, .{}, "");
+        try std.testing.expectEqual(fixture.expected, unit.reader_model != null);
+        if (fixture.expected) {
+            try std.testing.expectEqualStrings("google/gemma:gguf:Q4_0", unit.reader_model.?);
+            try std.testing.expectEqualStrings(revision, unit.reader_revision.?);
+            if (std.mem.eql(u8, fixture.source, "verified_installation")) {
+                const proof = try std.json.parseFromSlice(RuntimeReaderProof, a, unit.reader_provenance_json.?, .{});
+                defer proof.deinit();
+                try std.testing.expectEqualStrings(fixture.source, proof.value.base_reader.?.revision_source);
+            } else try std.testing.expect(unit.reader_provenance_json == null);
+        } else {
+            try std.testing.expect(unit.reader_revision == null);
+            try std.testing.expect(unit.reader_provenance_json == null);
+        }
+    }
+}
+
+test "structured Reader persists mixed attribution with authenticated text spans" {
+    const a = std.testing.allocator;
+    const revision = "4b4a2c1d584be7264f87aac328a1bc739ce81b6c";
+    const text = "Invoice total USD 42.50";
+    const fast = RuntimeReaderAttribution{ .model = "lighton/fast:safetensors", .revision = revision, .revision_source = "configured" };
+    const fallback = RuntimeReaderAttribution{ .model = "google/gemma:gguf:Q4_0", .revision = revision, .revision_source = "configured" };
+    const document = try std.json.Stringify.valueAlloc(a, .{
+        .text = text,
+        .status = "complete",
+        .base_reader_attribution = fast,
+        .regions = &[_]RuntimeReaderRegion{
+            .{ .text = "42.50", .text_start = 18, .text_end = 23, .validated = true, .reader_attribution = fallback, .reader_evidence = &.{.{ .kind = .native_text }} },
+        },
+    }, .{});
+    defer a.free(document);
+    const produced = try std.json.Stringify.valueAlloc(a, .{.{ .text = text, .document_json = document }}, .{});
+    var unit: document_extraction_mod.Unit = .{
+        .unit_id = try a.dupe(u8, "page:000001"),
+        .unit_type = try a.dupe(u8, "page"),
+        .method = try a.dupe(u8, "pdf_text"),
+        .text = try a.dupe(u8, ""),
+    };
+    defer unit.deinit(a);
+    try applyRuntimeGeneratedUnitText(a, a, &unit, produced, "ocr_text", "completed", .ocr, .structured_reader, .{}, "");
+    try std.testing.expect(unit.reader_model == null and unit.reader_revision == null);
+    const provenance = unit.reader_provenance_json orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, provenance, "\"start\":18,\"end\":23") != null);
+    try std.testing.expect(std.mem.indexOf(u8, provenance, fast.model) != null);
+    try std.testing.expect(std.mem.indexOf(u8, provenance, fallback.model) != null);
+    try std.testing.expect(std.mem.indexOf(u8, provenance, "\"evidence\":[{\"kind\":\"native_text\"") != null);
+    const digest = try document_unit_fingerprint.fingerprintAlloc(a, unit);
+    defer a.free(digest);
+    try std.testing.expectEqual(.v10, document_unit_fingerprint.persistedVersion(digest).?);
+    const payload = try documentUnitPayloadAlloc(a, "doc", "units", unit, digest, "source.pdf", "application/pdf", .{ .range_id = "units-0" });
+    defer a.free(payload);
+    var decoded = try @import("document_unit_payload.zig").decodeAlloc(a, payload, .{ .document = "doc", .producer = "units", .unit = unit.unit_id });
+    defer decoded.deinit();
+    try std.testing.expectEqualStrings(provenance, decoded.unit.reader_provenance_json.?);
+    try std.testing.expect(!try document_unit_fingerprint.matchesPersistedFingerprint(a, .{
+        .unit_id = unit.unit_id,
+        .unit_type = unit.unit_type,
+        .text = unit.text,
+        .method = unit.method,
+    }, digest));
+}
+
 test "structured Reader regions survive OCR application and allocation failures" {
     const Runner = struct {
         fn run(alloc: Allocator) !void {
@@ -46643,9 +47480,14 @@ test "OCR text selection retains only exactly mapped region spans" {
     const regions_json =
         "[{\"text\":\"Quarterly revenue and margins improved throughout the year. This transcription contains fluent explanatory prose but omits the individual table cells.\",\"bbox\":[5,5,95,35],\"coordinate_space\":\"image_pixels_top_left\"}," ++
         "{\"text\":\"Q1 101 81 20\",\"bbox\":[5,40,50,50],\"coordinate_space\":\"image_pixels_top_left\"}]";
-    const Response = struct { text: []const u8, regions_json: []const u8 };
-    const response_items = [_]Response{.{ .text = ocr_text, .regions_json = regions_json }};
-    const produced = try std.json.Stringify.valueAlloc(alloc, response_items[0..], .{});
+    const document_json = try std.json.Stringify.valueAlloc(alloc, .{
+        .text = ocr_text,
+        .status = "complete",
+        .reader_attribution = configuredRuntimeReader("acme/reader:safetensors@0123456789abcdef0123456789abcdef01234567").?,
+    }, .{});
+    defer alloc.free(document_json);
+    const response_items = .{.{ .text = ocr_text, .regions_json = regions_json, .document_json = document_json }};
+    const produced = try std.json.Stringify.valueAlloc(alloc, response_items, .{});
     var produced_owned = true;
     defer if (produced_owned) alloc.free(produced);
     var hybrid = try cloneDocumentExtractionUnit(alloc, .{
@@ -46668,6 +47510,14 @@ test "OCR text selection retains only exactly mapped region spans" {
     try std.testing.expect(std.mem.indexOf(u8, hybrid.text, "Q1 101 81 20") != null);
     try std.testing.expectEqual(@as(usize, 1), hybrid.text_regions.len);
     try std.testing.expectEqual([2]u32{ 0, ocr_text.len }, hybrid.text_regions[0].span);
+    try std.testing.expect(hybrid.reader_model == null and hybrid.reader_revision == null);
+    const hybrid_proof = try std.json.parseFromSlice(RuntimeReaderProof, alloc, hybrid.reader_provenance_json.?, .{});
+    defer hybrid_proof.deinit();
+    try std.testing.expect(hybrid_proof.value.base_reader == null);
+    try std.testing.expectEqual(hybrid.text.len, hybrid_proof.value.text_bytes);
+    const prefix = hybrid_proof.value.overrides[0];
+    try std.testing.expectEqualStrings(ocr_text, hybrid.text[prefix.start..prefix.end]);
+    try std.testing.expectEqualStrings("acme/reader:safetensors", prefix.reader.?.model);
 
     const original_regions = [_]document_extraction_mod.TextRegion{.{
         .span = .{ 0, 4 },
@@ -48361,6 +49211,10 @@ test "ordered artifact inventory chunk vectors carry unchanged text across unrel
     try testOrderedChunkVectorCarry(false, .carry);
 }
 
+test "ordered chunk vectors carry externally stored payloads across unrelated row changes" {
+    try testOrderedChunkVectorCarryWithStorage(true, .carry, true);
+}
+
 test "ordered materialized chunk embeddings batch across documents and preserve acceptance" {
     try testOrderedChunkVectorCarry(true, .items);
 }
@@ -48491,6 +49345,10 @@ test "ordered materialized chunk embeddings retain owners across planning failur
 const ChunkVectorBatchTest = enum { carry, items, bytes, revision, legacy, legacy_bytes, terminal, metadata_retry, metadata_tail_retry, relational_retry, legacy_budget, legacy_boundary_terminal, legacy_metadata_retry, legacy_metadata_terminal, parallel, parallel_bytes, legacy_preparation_retry, legacy_preparation_retry_cached, mixed_publication_pending, parallel_oversize, parallel_terminal, parallel_retry, collection_pressure, collection_too_large, parallel_cancel, cancel_first, cancel_second, cancel_global, source_first, source_second, abort_first, abort_second, mixed_retry_first, mixed_retry_second, memo_serial, memo_parallel, memo_unused, parallel_capacity, parallel_capacity_cancel, planning_terminal, planning_retry, collection_multi, collection_contention, legacy_cleanup_terminal, legacy_cleanup_terminal_empty, legacy_cleanup_terminal_current, transport_pressure, transport_barrier, local_transport_barrier, standalone_transport_barrier };
 
 fn testOrderedChunkVectorCarry(dense: bool, batching: ChunkVectorBatchTest) !void {
+    try testOrderedChunkVectorCarryWithStorage(dense, batching, false);
+}
+
+fn testOrderedChunkVectorCarryWithStorage(dense: bool, batching: ChunkVectorBatchTest, vector_store: bool) !void {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
     const inventory = @import("../artifact_chunk_manifest.zig");
     var checked_allocator = try @import("antfly_platform").allocator.CheckedTestAllocator.init();
@@ -48751,7 +49609,15 @@ fn testOrderedChunkVectorCarry(dense: bool, batching: ChunkVectorBatchTest) !voi
     budgets[@backingInt(resource_manager_mod.Slice.relational_preparation_working_set)] = .{ .soft_limit_bytes = pressure_limit, .hard_limit_bytes = pressure_limit };
     var pressure_manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
     defer pressure_manager.deinit(alloc);
-    var db = try db_mod.DB.open(alloc, path, .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false, .artifact_publication_dispatcher = .{ .ptr = &harness, .enqueue = Harness.enqueue } });
+    var db = try db_mod.DB.open(alloc, path, .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 },
+        .online_source_authority = .raft,
+        .primary_backend = .{ .lsm = .{} },
+        .table_storage = .{ .dense_embeddings = if (vector_store) .vector_store else .primary_lsm },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .artifact_publication_dispatcher = .{ .ptr = &harness, .enqueue = Harness.enqueue },
+    });
     defer db.close();
     try db.setSchemaJson(alloc, if (batching == .relational_retry)
         "{\"version\":1,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"body\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"}},\"additionalProperties\":false}}}}"
@@ -49861,6 +50727,10 @@ fn testOrderedChunkVectorCarry(dense: bool, batching: ChunkVectorBatchTest) !voi
         var decoded = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
         defer decoded.deinit();
         first = try alloc.dupe(u8, decoded.command.mutations[0].value.?);
+        if (vector_store) {
+            const stored = try db.core.store.getArtifactMetadata(decoded.command.mutations[0].key);
+            try std.testing.expect(stored.reference != null);
+        }
     }
 
     // The chunk text is unchanged, so the receipt miss republishes those bytes.
@@ -58556,7 +59426,7 @@ test "OCR sampling reuse gate requires current state before skipping extraction"
     for (0..2) |_| {
         const state = try storeGetAllocWithRetry(&runtime, state_key);
         defer a.free(state);
-        if (try skipRuntimeDocumentExtractionByFingerprint(&runtime, "doc", "units", "source-version", state, "{}", 1)) continue;
+        if (try skipRuntimeDocumentExtractionByFingerprint(&runtime, "doc", "units", "source-version", state, "{}", 1, null)) continue;
         extractions += 1;
         var extracted = try document_extraction_mod.extractDownloadedAlloc(a, .{ .data = source, .content_type = "text/plain" }, "source.txt", .{});
         defer extracted.deinit(a);

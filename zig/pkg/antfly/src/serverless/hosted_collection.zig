@@ -276,7 +276,7 @@ pub const Context = struct {
 fn appendArtifacts(a: A, children: *std.ArrayListUnmanaged(Task), refs: []const manifests_mod.ArtifactRef) !void {
     for (refs) |artifact| switch (artifact.kind) {
         .document_facts => {
-            if (artifact.metadata_version < 3 or artifact.metadata_version > facts.Root.metadata_version) return error.CollectionArtifactUnsupported;
+            if (artifact.metadata_version < facts.Root.min_metadata_version or artifact.metadata_version > facts.Root.metadata_version) return error.CollectionArtifactUnsupported;
             try children.append(a, .{ .kind = .facts_root, .artifact = .{ .artifact_id = artifact.artifact_id, .byte_len = artifact.byte_len, .checksum = artifact.checksum, .metadata_version = artifact.metadata_version } });
         },
         .text_segment => try children.append(a, .{ .kind = if (artifact.metadata_version == @import("text_segment/paged.zig").metadata_version) .text_root else .blob, .artifact = .{ .artifact_id = artifact.artifact_id, .byte_len = artifact.byte_len, .checksum = artifact.checksum, .metadata_version = artifact.metadata_version } }),

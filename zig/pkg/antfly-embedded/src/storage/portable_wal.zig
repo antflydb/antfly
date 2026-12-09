@@ -59,7 +59,6 @@ pub const CommitBackend = enum {
 };
 
 pub const StorageBackend = enum {
-    lmdb,
     lsm,
     lsm_memory,
 };
@@ -140,7 +139,7 @@ pub const WAL = struct {
     storage: storage_io.Storage,
     root_path: []u8,
     log_path: []u8,
-    next_lsn: u64,
+    next_lsn: @import("antfly_platform").atomic.Value(u64),
     log_bytes: []u8,
     mutex: std.atomic.Mutex = .unlocked,
     stats: WalStats = .{},
@@ -167,7 +166,7 @@ pub const WAL = struct {
             .storage = storage,
             .root_path = root_path,
             .log_path = log_path,
-            .next_lsn = computeNextLsn(log_bytes),
+            .next_lsn = .init(computeNextLsn(log_bytes)),
             .log_bytes = log_bytes,
         };
     }
@@ -192,13 +191,13 @@ pub const WAL = struct {
     pub fn appendBatch(self: *WAL, entries: []const []const u8) !BatchAppendResult {
         if (self.read_only) return error.ReadOnly;
         if (entries.len == 0) {
-            return .{ .first_lsn = self.next_lsn, .count = 0 };
+            return .{ .first_lsn = self.next_lsn.load(.acquire), .count = 0 };
         }
 
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
 
-        const first_lsn = self.next_lsn;
+        const first_lsn = self.next_lsn.load(.monotonic);
 
         var bytes: std.ArrayListUnmanaged(u8) = .empty;
         defer bytes.deinit(self.alloc);
@@ -215,7 +214,7 @@ pub const WAL = struct {
 
         self.alloc.free(self.log_bytes);
         self.log_bytes = owned;
-        self.next_lsn = first_lsn + @as(u64, @intCast(entries.len));
+        self.next_lsn.store(first_lsn + @as(u64, @intCast(entries.len)), .release);
 
         if (entries.len == 1) {
             self.stats.append_calls += 1;
@@ -274,7 +273,7 @@ pub const WAL = struct {
 
         self.alloc.free(self.log_bytes);
         self.log_bytes = owned;
-        self.next_lsn = computeNextLsn(self.log_bytes);
+        self.next_lsn.store(computeNextLsn(self.log_bytes), .release);
     }
 
     pub fn iterateFrom(self: *WAL, alloc: Allocator, from_lsn: u64) ![]WalEntry {
@@ -290,7 +289,8 @@ pub const WAL = struct {
         var it = EntryIterator.init(self.log_bytes);
         while (try it.next()) |entry| {
             if (entry.lsn < from_lsn) continue;
-            try results.append(alloc, .{
+            try results.ensureUnusedCapacity(alloc, 1);
+            results.appendAssumeCapacity(.{
                 .lsn = entry.lsn,
                 .data = try alloc.dupe(u8, entry.data),
             });
@@ -319,8 +319,7 @@ pub const WAL = struct {
     }
 
     pub fn lastLsn(self: *const WAL) u64 {
-        if (self.next_lsn <= 1) return 0;
-        return self.next_lsn - 1;
+        return self.next_lsn.load(.acquire) -| 1;
     }
 
     pub fn sync(_: *WAL, _: bool) !void {}
@@ -399,4 +398,72 @@ fn computeNextLsn(bytes: []const u8) u64 {
 
 fn lockAtomic(mutex: *std.atomic.Mutex) void {
     platform_sync.lockYielding(mutex);
+}
+
+test "portable WAL owned reads unwind and progress follows the retained timeline" {
+    const alloc = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var wal = try WAL.open("/wal", .{ .storage = memory.storage() });
+    defer wal.close();
+    _ = try wal.appendBatch(&.{ "one", "two" });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, struct {
+        fn read(a: Allocator, log: *WAL) !void {
+            const entries = try log.iterateFrom(a, 1);
+            defer {
+                for (entries) |entry| a.free(entry.data);
+                a.free(entries);
+            }
+            try std.testing.expectEqual(@as(usize, 2), entries.len);
+            try std.testing.expectEqualStrings("two", entries[1].data);
+        }
+    }.read, .{&wal});
+    try std.testing.expectEqual(@as(u64, 2), wal.lastLsn());
+    try std.testing.expectEqual(@as(u64, 3), (try wal.appendBatch(&.{})).first_lsn);
+    try wal.truncate(2);
+    try std.testing.expectEqual(@as(u64, 0), wal.lastLsn());
+    try std.testing.expectEqual(@as(u64, 1), (try wal.appendBatch(&.{})).first_lsn);
+}
+
+test "portable WAL progress stays consistent for concurrent readers" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const io = std.testing.io;
+    var memory = storage_io.MemoryStorage.init(std.testing.allocator);
+    defer memory.deinit();
+    var wal = try WAL.open("/wal", .{ .storage = memory.storage() });
+    defer wal.close();
+
+    const Observer = struct {
+        wal: *WAL,
+        sampled: std.Io.Event = .unset,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) !void {
+            var previous: u64 = 0;
+            while (true) {
+                const last = self.wal.lastLsn();
+                const next = (try self.wal.appendBatch(&.{})).first_lsn;
+                self.sampled.set(std.testing.io);
+                try std.testing.expect(last >= previous and next > last);
+                previous = next - 1;
+                if (self.done.load(.acquire)) return;
+                std.Thread.yield() catch {};
+            }
+        }
+    };
+    var observer: Observer = .{ .wal = &wal };
+    var reader = try io.concurrent(Observer.run, .{&observer});
+    {
+        errdefer {
+            observer.done.store(true, .release);
+            _ = reader.await(io) catch {};
+        }
+        observer.sampled.waitUncancelable(io);
+        for (1..33) |i| try std.testing.expectEqual(@as(u64, i), try wal.append("row"));
+    }
+    observer.done.store(true, .release);
+    try reader.await(io);
+    try std.testing.expectEqual(@as(u64, 32), wal.lastLsn());
+    try wal.truncate(32);
+    try std.testing.expectEqual(@as(u64, 1), try wal.append("new timeline"));
 }

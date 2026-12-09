@@ -916,7 +916,7 @@ test "hosted shard operation adapter rediscovers leader across placed replicas" 
     var executor = FakeExecutor{};
     var hosted = HostedShardOperationAdapter.init(
         std.testing.allocator,
-        undefined,
+        api_table_catalog.emptyCatalogSource(),
         router.iface(),
         executor.executor(),
         undefined,
@@ -1240,7 +1240,7 @@ test "hosted shard db adapter rediscovers median key after stale leader route" {
         var executor = FakeExecutor{ .stale_status = stale_status };
         var hosted = HostedShardDbAdapter.init(
             std.testing.allocator,
-            undefined,
+            api_table_catalog.emptyCatalogSource(),
             router.iface(),
             executor.executor(),
             null,

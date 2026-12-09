@@ -18,7 +18,7 @@ library tags remain independent release triggers. Go modules carry their
 versions in tags rather than a package manifest. Native CLI and embedded
 packaging still stamps the selected server release version into its package
 snapshots, so RC, nightly, and maintenance artifacts retain their exact release
-identity. `antfly-grep` keeps its independent release/version mechanism.
+identity. `grepaf` keeps its independent release/version mechanism.
 
 ## SDK releases
 
@@ -45,20 +45,20 @@ versions are skipped only when their checksums match; conflicts fail closed.
 Configure `antfly-sdk`'s crates.io trusted publisher for `antflydb/antfly`,
 workflow `rust-sdk-release.yml`, environment `crates-io` before publication.
 
-## Independent grep releases
+## Independent grepaf releases
 
-`antfly-grep` uses its own tags, versions and GitHub Releases:
-`antfly-grep/vX.Y.Z` for stable versions and
-`antfly-grep/vX.Y.Z-{alpha,beta,rc}.N` for prereleases. It is not built or bundled
-by Antfly server or embedded-library releases. Historical source commits retain
-their original packaging behavior.
+`grepaf` uses its own tags, versions and GitHub Releases:
+`grepaf/vX.Y.Z` for stable versions and
+`grepaf/vX.Y.Z-{alpha,beta,rc}.N` for prereleases. These tags publish the
+standalone CLI independently of the Antfly server and embedded library.
+Previously published prereleases keep their original tags and archive names.
 
 To request a release after these workflows have merged to `main`:
 
 ```sh
 git fetch origin main
-git tag -a antfly-grep/v0.1.0-rc.1 origin/main -m 'Antfly Grep 0.1.0-rc.1'
-git push origin refs/tags/antfly-grep/v0.1.0-rc.1
+git tag -a grepaf/v0.1.0-rc.1 origin/main -m 'grepaf 0.1.0-rc.1'
+git push origin refs/tags/grepaf/v0.1.0-rc.1
 ```
 
 The read-only `grep-release-request.yml` workflow emits a tag request. The
@@ -70,14 +70,14 @@ Only the final publication job has repository write permission, behind the
 existing `release-promotion` environment approval.
 
 Each release builds five standalone archives, named
-`antfly-grep_<version>_<OS>_<arch>[_gnu].tar.gz`: Linux x86-64/ARM64 in portable
+`grepaf_<version>_<OS>_<arch>[_gnu].tar.gz`: Linux x86-64/ARM64 in portable
 musl and glibc 2.28+ variants, plus macOS 15+ ARM64. Every archive is installed
 and executed on its native architecture before publication. Qualification checks
 its independent version, help output, a matching search, a nonmatching search's
 exit status, and installed manpage/completion/schema files. GNU builds support
 optional dynamically loaded local inference; portable musl builds do not.
 
-A complete release contains those five archives, `grep-release.json` (source,
+A complete release contains those five archives, `grepaf-release.json` (source,
 controller, build identity and per-platform digests), and `SHA256SUMS`. Publication
 requires the exact platform set and verified checksums. Existing release assets
 are verified and never overwritten. Publication reconciles server state after
@@ -598,14 +598,13 @@ logs, memory summaries, and linker maps are uploaded on failure as separate
 diagnostic artifacts, without compiler caches. macOS cross builds resolve the
 versioned LLVM linker directory and check linker/nm availability before compiling.
 
-The immutable 0.3, 0.4, and nightly build also runs the released v0.2.5 writer and
-`scripts/ci/qualify-v02-server-upgrade.py` against the newly built Darwin server
-archive. This gates publication on in-place data reopen, updates/deletes, crash
-recovery, the rollback gate, and portable/native restore. It is separate from
-the Homebrew package upgrade check. The old archive has a pinned SHA-256, and
-the fixture directories and server logs are retained as release artifacts.
-This gate covers v0.2.5; other 0.2 patches and the harness's optional managed,
-swarm, HA, and schema suites still require separate qualification.
+The immutable 0.3, 0.4 and nightly build runs the released v0.3.0 writer and
+`scripts/ci/qualify-v03-server-upgrade.py` against the newly built Darwin server
+archive. The v0.4 upgrade floor is v0.3.x. The gate checks in-place reopen,
+updates and deletes, crash recovery and portable and native backup restores.
+It downloads the writer using a pinned SHA-256 and retains its fixtures and
+logs as release artifacts. The [server upgrade guide](docs/reference/v03-server-upgrade.md)
+covers additional patch releases, standby seed activation and managed indexes.
 
 All archive targets use the bounded runner's detected memory budget (80% of the
 container limit by default), including Linux on the larger release builders.

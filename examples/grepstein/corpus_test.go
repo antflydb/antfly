@@ -442,7 +442,7 @@ func TestCorpusExtractorModelUsesRegisteredIdentifier(t *testing.T) {
 		if err = json.Unmarshal(raw, &graph); err != nil {
 			t.Fatal(err)
 		}
-		producer := graph["artifact"].(map[string]any)["producer_json"].(map[string]any)
+		producer := graph["artifact"].(map[string]any)["producer"].(map[string]any)
 		if got := producer["config"].(map[string]any)["model"]; got != model {
 			t.Fatalf("model=%v want=%s", got, model)
 		}
@@ -876,10 +876,7 @@ func TestCorpusReaderBudgetUsesExecutionPolicy(t *testing.T) {
 	if corpusDescription(indexes, 25) != before {
 		t.Fatal("execution-only change invalidated resume identity")
 	}
-	var producer map[string]any
-	if err := json.Unmarshal([]byte(asset["producer_json"].(string)), &producer); err != nil {
-		t.Fatal(err)
-	}
+	producer := asset["producer"].(map[string]any)
 	reader := producer["config"].(map[string]any)["ocr"].(map[string]any)["reader"].(map[string]any)
 	if _, ok := reader["max_tokens"]; ok {
 		t.Fatal("execution budget leaked into recipe")

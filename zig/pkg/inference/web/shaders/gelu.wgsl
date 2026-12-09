@@ -40,9 +40,9 @@ fn erf_approx(x: f32) -> f32 {
 
 @compute @workgroup_size(256)
 fn gelu(
-    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
 ) {
-    let i = gid.x;
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     let x = input[i];
     output[i] = 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865475));

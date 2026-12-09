@@ -37,6 +37,7 @@ const Allocator = std.mem.Allocator;
 const minimum_direct_render_dpi: u16 = 1;
 const minimum_requested_render_dpi: u16 = 72;
 
+pub const isFatalTextExtractionError = @import("pdf_values").isFatalTextExtractionError;
 pub const RenderedPageImage = @import("pdf_values").RenderedPageImage;
 pub const RenderedPagePng = @import("pdf_values").RenderedPagePng;
 
@@ -160,7 +161,7 @@ const native_backend: u8 = 0;
 fn extractTextNative(_: *const anyopaque, alloc: Allocator, pdf_bytes: []const u8) ![]u8 {
     var parsed = try reader.Reader.init(alloc, pdf_bytes);
     defer parsed.deinit();
-    return try parsed.extractPlainTextAlloc();
+    return try parsed.extractCompleteTextAlloc();
 }
 
 fn renderFirstPagePngNative(_: *const anyopaque, alloc: Allocator, pdf_bytes: []const u8) ![]u8 {
@@ -5831,4 +5832,25 @@ test "OCR sampling page overrides survive prepared batch rendering" {
     const smooth = batch.results[2].rendered.?;
     try std.testing.expect(!std.mem.eql(u8, exact.encoded, automatic.encoded));
     try std.testing.expectEqualSlices(u8, automatic.encoded, smooth.encoded);
+}
+
+test "table stream hybrid and incremental xrefs resolve identical current text and pixels" {
+    const alloc = std.testing.allocator;
+    var expected: ?[]u8 = null;
+    defer if (expected) |bytes| alloc.free(bytes);
+    inline for (.{ "table", "stream", "hybrid", "incremental" }) |kind| {
+        var parsed = try reader.Reader.init(alloc, @embedFile("../testdata/xref-" ++ kind ++ ".pdf"));
+        defer parsed.deinit();
+        var analysis = try parsed.extractPageTextAnalysisAlloc(1);
+        defer analysis.deinit(alloc);
+        try std.testing.expectEqualStrings("CURRENT", std.mem.trim(u8, analysis.text, " \r\n"));
+        try std.testing.expectEqual(reader.GlyphMappings{ .fallback = 7 }, analysis.diagnostics.glyph_mappings.?);
+        var page = try renderParsedPagePngAdaptiveWithProfileAlloc(alloc, &parsed, 1, 72, 1_000_000, 1024, .exact);
+        defer page.deinit(alloc);
+        if (expected) |bytes| try std.testing.expectEqualSlices(u8, bytes, page.png) else expected = try alloc.dupe(u8, page.png);
+        if (comptime std.mem.eql(u8, kind, "incremental")) {
+            try std.testing.expectError(error.ObjectNotFound, parsed.readIndirectObject(.{ .id = 10, .gen = 0 }));
+            try std.testing.expectError(error.ObjectNotInUse, parsed.readIndirectObject(.{ .id = 10, .gen = 1 }));
+        }
+    }
 }

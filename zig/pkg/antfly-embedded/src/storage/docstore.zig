@@ -1863,7 +1863,9 @@ pub const DocStore = struct {
             if (payload_session) |session| try session.stageReferenceEpoch(self);
             if (payload_session) |session| try session.prepareCommit();
             if (payload_session) |session| session.primary_commit_attempted = true;
+            @import("db/write_stall_trace.zig").sourcePhase("primary_backend_submit");
             const ticket = if (self.runtime) |*runtime| try runtime.commitStaged() else backend_erased.Ticket.alreadyDurable();
+            @import("db/write_stall_trace.zig").sourcePhase("primary_backend_staged");
             return .{
                 .alloc = self.alloc,
                 .batch = self,
@@ -4635,7 +4637,20 @@ pub const DocStore = struct {
         after_key: ?[]const u8,
         limit: usize,
     ) ![]OwnedKVPair {
-        if (limit == 0) return try alloc.dupe(OwnedKVPair, &.{});
+        return (try self.scanPrefixPageBytes(alloc, prefix, after_key, limit, std.math.maxInt(usize))).entries;
+    }
+
+    /// Copy complete records up to a combined key/value byte budget. A single
+    /// oversized first record still advances the cursor.
+    pub fn scanPrefixPageBytes(
+        self: *DocStore,
+        alloc: Allocator,
+        prefix: []const u8,
+        after_key: ?[]const u8,
+        limit: usize,
+        max_bytes: usize,
+    ) !struct { entries: []OwnedKVPair, byte_limited: bool } {
+        if (limit == 0) return .{ .entries = &.{}, .byte_limited = false };
 
         var txn = try self.beginReadTxn();
         defer txn.abort();
@@ -4654,19 +4669,31 @@ pub const DocStore = struct {
 
         const bounded_after_key = if (after_key) |key| if (std.mem.startsWith(u8, key, prefix)) key else null else null;
         const seek_key = bounded_after_key orelse prefix;
-        var entry = (try cur.seekAtOrAfter(seek_key)) orelse return try alloc.dupe(OwnedKVPair, results.items);
+        var remaining = max_bytes;
+        var byte_limited = false;
+        var entry = (try cur.seekAtOrAfter(seek_key)) orelse return .{ .entries = &.{}, .byte_limited = false };
         while (true) {
             if (!std.mem.startsWith(u8, entry.key, prefix)) break;
             if (bounded_after_key == null or std.mem.order(u8, entry.key, bounded_after_key.?) == .gt) {
+                const size = entry.key.len +| entry.value.len;
+                if (results.items.len != 0 and size > remaining) {
+                    byte_limited = true;
+                    break;
+                }
                 try appendOwnedKVPairCopy(alloc, &results, entry.key, entry.value);
+                remaining -|= size;
                 if (results.items.len >= limit) break;
+                if (remaining == 0) {
+                    byte_limited = true;
+                    break;
+                }
             }
             entry = (try cur.next()) orelse break;
         }
 
         const owned = try alloc.dupe(OwnedKVPair, results.items);
         results.deinit(alloc);
-        return owned;
+        return .{ .entries = owned, .byte_limited = byte_limited };
     }
 
     /// Scan only keys with the given prefix after `after_key`. Unlike
@@ -4685,7 +4712,12 @@ pub const DocStore = struct {
         var txn = try self.beginReadTxn();
         defer txn.abort();
 
-        var cur = try txn.openPhysicalCursorAdapter();
+        return scanPrefixKeysPageTxn(alloc, &txn, prefix, after_key, limit);
+    }
+
+    pub fn scanPrefixKeysPageTxn(alloc: Allocator, txn: *Txn, prefix: []const u8, after_key: ?[]const u8, limit: usize) ![][]u8 {
+        if (limit == 0) return try alloc.dupe([]u8, &.{});
+        var cur = try txn.openPhysicalKeyCursorAdapter();
         defer cur.close();
 
         var results = std.ArrayListUnmanaged([]u8).empty;
@@ -4700,7 +4732,8 @@ pub const DocStore = struct {
         while (true) {
             if (!std.mem.startsWith(u8, entry.key, prefix)) break;
             if (bounded_after_key == null or std.mem.order(u8, entry.key, bounded_after_key.?) == .gt) {
-                try results.append(alloc, try alloc.dupe(u8, entry.key));
+                try results.ensureUnusedCapacity(alloc, 1);
+                results.appendAssumeCapacity(try alloc.dupe(u8, entry.key));
                 if (results.items.len >= limit) break;
             }
             entry = (try cur.next()) orelse break;
@@ -9780,4 +9813,60 @@ test "docstore row heap LSM restart keeps physical order atomic progress and log
         }
         try store.sync(true);
     }
+}
+
+test "docstore key pages avoid row heap reads and own copied keys through allocation failure" {
+    const allocator = std.testing.allocator;
+    var backend = mem_backend.Backend.init(allocator, .{});
+    defer backend.close();
+    var store = try DocStore.openRuntime(allocator, try backend.runtimeStore(allocator, .{}));
+    defer store.close();
+    const first = try internal_keys.documentKeyAlloc(allocator, "a");
+    defer allocator.free(first);
+    const second = try internal_keys.documentKeyAlloc(allocator, "b");
+    defer allocator.free(second);
+    try store.put(first, "first");
+    try store.put(second, "second");
+    {
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        _ = try write.relocatePhysicalRow(second, @splat(1), 0);
+        try write.commit();
+    }
+    // The full keyspace includes the physical row and heap metadata underneath this cursor.
+    {
+        const keys = try store.scanPrefixKeysPage(allocator, "", null, 64);
+        defer {
+            for (keys) |key| allocator.free(key);
+            allocator.free(keys);
+        }
+        var logical_count: usize = 0;
+        for (keys) |key| {
+            try std.testing.expect(!row_heap.isPhysicalKey(key) and !row_heap.isPhysicalMetadata(key));
+            if (std.mem.eql(u8, key, first) or std.mem.eql(u8, key, second)) logical_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), logical_count);
+    }
+    // Make a body fetch observable. Key enumeration can still advance past
+    // the first row and return the second row's logical key.
+    const reference = try row_heap.location(second, "second", @splat(1), 0);
+    {
+        var write = try store.runtime_store.beginWrite();
+        errdefer write.abort();
+        try write.delete(&reference.physicalKey());
+        try write.commit();
+    }
+    try std.testing.expectError(error.DanglingRowHeapReference, store.get(allocator, second));
+    const Check = struct {
+        fn run(alloc: Allocator, input: *DocStore, after: []const u8, expected: []const u8) !void {
+            const page = try input.scanPrefixKeysPage(alloc, expected[0 .. expected.len - 1], after, 16);
+            defer {
+                for (page) |key| alloc.free(key);
+                alloc.free(page);
+            }
+            try std.testing.expectEqual(@as(usize, 1), page.len);
+            try std.testing.expectEqualStrings(expected, page[0]);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(allocator, Check.run, .{ &store, first, second });
 }

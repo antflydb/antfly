@@ -60,9 +60,9 @@ func TestCatalogRejectsIdentityFilterMismatchAndUncommittedBatch(t *testing.T) {
 	}
 }
 func TestNativeCatalogPaginationIsCompleteAndSnapshotBound(t *testing.T) {
-	binary := os.Getenv("ANTFLY_GREP_TEST_BINARY")
+	binary := os.Getenv("GREPAF_TEST_BINARY")
 	if binary == "" {
-		t.Skip("set ANTFLY_GREP_TEST_BINARY")
+		t.Skip("set GREPAF_TEST_BINARY")
 	}
 	runner, _, backend := runnerFixture(t)
 	if err := runner.Sync(t.Context()); err != nil {
@@ -117,11 +117,11 @@ func TestNativeCatalogPaginationIsCompleteAndSnapshotBound(t *testing.T) {
 			defer server.Close()
 			command := exec.CommandContext(t.Context(), binary, "--source-endpoint", server.URL+"/api/v1", "--source-principal", "user:self", "--source", "manuals", "retry budget")
 			for _, entry := range os.Environ() {
-				if !strings.HasPrefix(entry, "ANTFLY_GREP_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
+				if !strings.HasPrefix(entry, "GREPAF_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
 					command.Env = append(command.Env, entry)
 				}
 			}
-			command.Env = append(command.Env, "ANTFLY_GREP_CONFIG_PATH=", "RIPGREP_CONFIG_PATH=", "ANTFLY_GREP_TABLE_TOKEN=database-test-token", "PATH="+t.TempDir())
+			command.Env = append(command.Env, "GREPAF_CONFIG_PATH=", "RIPGREP_CONFIG_PATH=", "GREPAF_TABLE_TOKEN=database-test-token", "PATH="+t.TempDir())
 			output, err := command.CombinedOutput()
 			if scenario == "complete" {
 				if err != nil || !strings.Contains(string(output), "retry budget") {

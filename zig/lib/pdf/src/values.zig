@@ -97,10 +97,78 @@ pub const CancellationProbe = struct {
     }
 };
 
+/// One-based page provenance. Offsets are UTF-8 byte offsets into the report's text.
+pub const PlainTextPage = struct {
+    number: usize,
+    start: usize,
+    end: usize,
+    failure: ?anyerror,
+};
+
+pub const PlainTextReport = struct {
+    text: []u8,
+    pages: []PlainTextPage,
+
+    pub fn deinit(self: *PlainTextReport, alloc: std.mem.Allocator) void {
+        alloc.free(self.text);
+        alloc.free(self.pages);
+        self.* = undefined;
+    }
+};
+
+pub const PlainTextPolicy = enum { strict, best_effort, report };
+
+/// These errors apply to the extraction operation, even in best-effort mode.
+pub fn isFatalTextExtractionError(err: anyerror) bool {
+    return switch (err) {
+        error.Canceled,
+        error.Cancelled,
+        error.OutOfMemory,
+        error.DecodedStreamTooLarge,
+        error.ToUnicodeMapTooLarge,
+        error.PdfMetadataWorkLimit,
+        error.PdfDecodeWorkingSetTooLarge,
+        => true,
+        else => false,
+    };
+}
+
+/// A string-only strict consumer must never accept an incomplete document.
+/// Best effort and reporting preserve successful pages without hiding resource
+/// exhaustion or loss of authority. Only reporting allocates the page directory.
+pub fn collectPlainText(doc: anytype, comptime policy: PlainTextPolicy) !if (policy == .report) PlainTextReport else []u8 {
+    const alloc = doc.alloc;
+    const cancellation = doc.cancellationProbe();
+    try cancellation.check();
+    const count = try doc.pageCount();
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+    const pages = if (policy == .report) try alloc.alloc(PlainTextPage, count) else {};
+    errdefer if (policy == .report) alloc.free(pages);
+    for (0..count) |i| {
+        try cancellation.check();
+        const start = out.items.len;
+        const text = doc.extractPageTextAlloc(i + 1) catch |err| {
+            if (policy == .strict or isFatalTextExtractionError(err)) return err;
+            if (policy == .report) pages[i] = .{ .number = i + 1, .start = start, .end = start, .failure = err };
+            continue;
+        };
+        defer alloc.free(text);
+        try out.appendSlice(alloc, text);
+        if (policy == .report) pages[i] = .{ .number = i + 1, .start = start, .end = out.items.len, .failure = null };
+    }
+    try cancellation.check();
+    const text = try out.toOwnedSlice(alloc);
+    if (policy == .report) return .{ .text = text, .pages = pages };
+    return text;
+}
+
 pub const TextRun = struct {
     text: []const u8,
     raw_text: ?[]const u8 = null,
     font_index: ?u16 = null,
+    /// Page-local extraction font identity. Zero means overpaint is ambiguous.
+    overpaint_font: usize = 0,
     /// Render-time font resource for text nested inside a Form XObject. Form
     /// font indices are local to their resource dictionary and cannot be
     /// interpreted against the page font slice. This borrow is consumed and
@@ -960,6 +1028,7 @@ const Self = @This();
 pub const reader = struct {
     pub const TextExtractionPolicy = Self.TextExtractionPolicy;
     pub const NativeTextDiagnostics = Self.NativeTextDiagnostics;
+    pub const GlyphMappings = Self.GlyphMappings;
     pub const SemanticTextSpan = Self.SemanticTextSpan;
     pub const default_max_decoded_stream_bytes = Self.default_max_decoded_stream_bytes;
     pub const default_max_decode_working_set_bytes = Self.default_max_decode_working_set_bytes;
@@ -1093,7 +1162,15 @@ pub const TextExtractionPolicy = enum {
     visible,
 };
 
+pub const GlyphMappings = struct {
+    direct: usize = 0,
+    fallback: usize = 0,
+    unresolved: usize = 0,
+};
+
 pub const NativeTextDiagnostics = struct {
+    startxref_corrected: bool = false,
+    glyph_mappings: ?GlyphMappings = null,
     actual_text_incomplete: bool = false,
     actual_text_replacements: usize = 0,
     outside_page_runs: usize = 0,

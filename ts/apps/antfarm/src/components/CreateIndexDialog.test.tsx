@@ -109,13 +109,7 @@ describe("CreateIndexDialog", () => {
     const artifactBacked = [
       { name: "text", type: "full_text", sources: [{ artifact: "chunks" }] },
       { name: "text", type: "full_text", artifact_name: "chunks" },
-      { name: "dense", type: "embeddings", dimension: 3, embedding_name: "dense_v1" },
-      {
-        name: "dense",
-        type: "embeddings",
-        dimension: 3,
-        source_artifact_name: "chunks_v1",
-      },
+      { name: "dense", type: "embeddings", dimension: 3, sources: [{ artifact: "dense_v1" }] },
       { name: "graph", type: "graph", source: { artifact: "relations" } },
     ] satisfies IndexConfig[];
     for (const config of artifactBacked) {
@@ -307,7 +301,7 @@ describe("CreateIndexDialog", () => {
           source_artifact_name: "document_chunks_v1",
         })
       )
-    ).toThrow("requires a non-empty embedding_name");
+    ).toThrow("Use sources on the index and source_artifact_name on its enrichment");
     expect(() =>
       parseAdvancedIndexConfig(
         JSON.stringify({
@@ -316,7 +310,7 @@ describe("CreateIndexDialog", () => {
           embedding_name: " ",
         })
       )
-    ).toThrow("embedding_name must be a non-empty string");
+    ).toThrow("Use sources on the index and source_artifact_name on its enrichment");
     expect(() =>
       parseAdvancedIndexConfig(
         JSON.stringify({

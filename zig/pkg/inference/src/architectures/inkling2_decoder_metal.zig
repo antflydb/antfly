@@ -80,7 +80,7 @@ fn loadGgufExperts(a: std.mem.Allocator, runtime: *Runtime, source: *const GgufM
     return moe.Layer.fromWeights(a, runtime, router, gate.weights(), down.weights());
 }
 
-const Layer = struct {
+pub const Layer = struct {
     attention: attention.Layer,
     experts: moe.Layer,
     weights: [8]?Tensor = @splat(null),
@@ -90,17 +90,17 @@ const Layer = struct {
 
     const Weight = checkpoint.ResidualWeight;
 
-    fn weight(self: *const Layer, key: Weight) *const Tensor {
+    pub fn weight(self: *const Layer, key: Weight) *const Tensor {
         return if (self.weights[@backingInt(key)]) |*value| value else unreachable;
     }
 
-    fn load(a: std.mem.Allocator, runtime: *Runtime, source: Source, layer: usize) !Layer {
+    fn load(a: std.mem.Allocator, runtime: *Runtime, source: Source, layer: usize, map_experts: bool) !Layer {
         var at = try switch (source) {
             .safetensors => |weights| attention.Layer.load(a, runtime, weights, layer),
             .gguf => |weights| attention.Layer.loadGguf(a, runtime, weights, layer),
         };
         const experts = switch (source) {
-            .safetensors => |weights| moe.Layer.load(a, runtime, weights, layer),
+            .safetensors => |weights| if (map_experts) moe.Layer.loadFileBacked(a, runtime, weights, layer) else moe.Layer.load(a, runtime, weights, layer),
             .gguf => |weights| loadGgufExperts(a, runtime, weights, layer),
         } catch |err| {
             at.deinit();
@@ -164,16 +164,42 @@ pub const Decoder = struct {
     layers: [checkpoint.layer_count]Layer,
     schedule: [checkpoint.visit_count]checkpoint.Visit,
     controller_queries: [2]Tensor,
+    visits_per_frame: usize = checkpoint.visit_count,
 
     pub fn load(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint) !Decoder {
-        return loadFrom(a, runtime, .{ .safetensors = source });
+        return loadFrom(a, runtime, .{ .safetensors = source }, false);
+    }
+
+    pub fn loadForTraining(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint) !Decoder {
+        var result = try loadFrom(a, runtime, .{ .safetensors = source }, true);
+        result.useAdapterNumerics();
+        return result;
     }
 
     pub fn loadGguf(a: std.mem.Allocator, runtime: *Runtime, source: *const GgufModel) !Decoder {
-        return loadFrom(a, runtime, .{ .gguf = source });
+        var result = try loadFrom(a, runtime, .{ .gguf = source }, false);
+        var gpu_name: [64]u8 = undefined;
+        const length = metal.antfly_metal_copy_device_name(&gpu_name, gpu_name.len);
+        const tuned = length <= gpu_name.len and std.mem.eql(u8, gpu_name[0..length], "Apple M4 Pro");
+        for (&result.layers) |*layer| {
+            layer.experts.tuned_packed = tuned;
+            layer.attention.prefer_matrix = tuned;
+            for (&layer.controllers) |*slot| if (slot.*) |*controller| {
+                controller.prefer_matrix = tuned;
+            };
+        }
+        var device: metal.MetalDeviceInfo = .{};
+        if (metal.antfly_metal_device_info_get(&device) == 0) {
+            // A command buffer can pin all the expert buffers it references.
+            // Leave room for KV, scratch and driver allocations on small GPUs.
+            const budget = device.recommended_max_working_set_size;
+            if (budget != 0 and result.residentBytes() > budget - budget / 8)
+                result.visits_per_frame = checkpoint.visit_count / 2;
+        }
+        return result;
     }
 
-    fn loadFrom(a: std.mem.Allocator, runtime: *Runtime, source: Source) !Decoder {
+    fn loadFrom(a: std.mem.Allocator, runtime: *Runtime, source: Source, map_experts: bool) !Decoder {
         var text = source.textConfig();
         text.model_type = "inkling2_loop_text";
         var result: Decoder = .{
@@ -197,11 +223,23 @@ pub const Decoder = struct {
         var count: usize = 0;
         errdefer for (result.layers[0..count]) |*layer| layer.deinit();
         for (&result.layers, 0..) |*layer, index| {
-            layer.* = try Layer.load(a, runtime, source, index);
+            layer.* = try Layer.load(a, runtime, source, index, map_experts);
             count += 1;
             try layer.bindQueryRows(text, &result.controller_queries, index);
         }
         return result;
+    }
+
+    /// The unadapted checkpoint retains its batch-invariant inference schedule.
+    /// Training and its exported adapters share the shape-aware eager schedule.
+    pub fn useAdapterNumerics(self: *Decoder) void {
+        self.endpoints.adapter_numerics = true;
+        const short_dot_rows = moe.expertShortDotRows();
+        for (&self.layers) |*layer| {
+            layer.attention.adapter_numerics = true;
+            layer.experts.adapter_numerics = true;
+            layer.experts.short_dot_rows = short_dot_rows;
+        }
     }
 
     pub fn deinit(self: *Decoder) void {
@@ -211,7 +249,7 @@ pub const Decoder = struct {
     }
 
     pub fn residentBytes(self: *const Decoder) usize {
-        var bytes: usize = 0;
+        var bytes: usize = if (self.endpoints.adapter) |*f| f.bytes() else 0;
         for (&self.endpoints.weights) |*value| bytes += value.allocatedDeviceBytes() orelse value.deviceByteLen();
         for (&self.controller_queries) |*value| bytes += value.allocatedDeviceBytes() orelse value.deviceByteLen();
         for (&self.layers) |*layer| {
@@ -323,11 +361,14 @@ const WorkPlan = struct {
     attention: attention.RequestWorkspace.Plan,
     group_elements: usize,
     temps: TempArena,
+    adapter_elements: usize = 0,
+    adapter_offset: usize = 0,
 
-    fn init(text: checkpoint.TextConfig, format: checkpoint.ExpertFormat, rows: u32, max_tokens: u32, reduction_rows: u32) !WorkPlan {
+    fn init(text: checkpoint.TextConfig, format: checkpoint.ExpertFormat, rows: u32, max_tokens: u32, reduction_rows: u32, adapter_numerics: bool, tuned_packed: bool) !WorkPlan {
         const width: usize = text.hidden_size;
         const count = @as(usize, rows) * width;
-        const experts = moe.geometryForShape(text, format, rows);
+        var experts = moe.geometryForShape(text, format, rows, adapter_numerics);
+        experts.tuned_packed = tuned_packed;
         const shape = try experts.scratchShape();
         const elements = std.EnumArray(Temp, usize).init(.{
             .key = count,
@@ -337,7 +378,10 @@ const WorkPlan = struct {
             .convolved_expert = count,
             .normalized = count,
             .mix = count,
-            .message = count,
+            .message = if (rows == 1 and !adapter_numerics)
+                count * 4 * (text.loop_config.core_end - text.loop_config.core_start)
+            else
+                count,
             .pair = count * 2,
             .rank = @as(usize, rows) * text.loop_config.gate_rank,
             .gates = count * 2,
@@ -349,7 +393,7 @@ const WorkPlan = struct {
             .projected = @intCast(shape.projected),
             .logits = if (rows == 1) text.unpadded_vocab_size else 0,
         });
-        const groups = if (rows > 1 and groupedPrefillEnabled()) try experts.groupElements() else 0;
+        const groups = if (experts.ordered_dot or (rows > 1 and groupedPrefillEnabled())) try experts.groupElements() else 0;
         const attention_plan = try attention.RequestWorkspace.Plan.init(text, rows, max_tokens, reduction_rows);
         return .{
             .rows = rows,
@@ -359,6 +403,28 @@ const WorkPlan = struct {
             .group_elements = groups,
             .temps = try .init(elements.values, groups, @intCast(attention_plan.reduction_elements)),
         };
+    }
+
+    fn reserveAdapterScratch(self: *WorkPlan, model: *const Decoder) !void {
+        if (!model.endpoints.adapter_numerics) return;
+        const layout = @import("inkling2_attention_weights.zig");
+        var elements: usize = 0;
+        for (&model.layers) |*layer| {
+            for (&layer.attention.adapters, layout.lora_projection_weights) |*slot, key| {
+                if (slot.*) |*f| {
+                    const input = if (key == .out) layout.projectionWidth(model.text, .q) else model.text.hidden_size;
+                    elements = @max(elements, try f.scratchElements(input, self.rows));
+                }
+            }
+        }
+        // Every vocabulary projection uses the single-row decode workspace.
+        if (self.rows == 1) {
+            if (model.endpoints.adapter) |*f| elements = @max(elements, try f.scratchElements(model.text.hidden_size, 1));
+        }
+        if (elements != 0) {
+            self.adapter_offset = try self.temps.reserve(elements, .f32);
+            self.adapter_elements = elements;
+        }
     }
 
     const Storage = struct {
@@ -412,11 +478,14 @@ pub const RequestPlan = struct {
     }
 
     pub fn initWithReductionRows(model: *const Decoder, max_tokens: u32, prefill_rows: u32, reduction_rows: u32, format: kv.PlaneFormat) !RequestPlan {
-        return initForGeometry(model.text, model.layers[0].experts.format, max_tokens, prefill_rows, reduction_rows, format);
+        var plan = try initForGeometry(model.text, model.layers[0].experts.format, max_tokens, prefill_rows, reduction_rows, format, model.endpoints.adapter_numerics, model.layers[0].experts.tuned_packed);
+        try plan.decode.reserveAdapterScratch(model);
+        if (plan.prefill) |*prefill| try prefill.reserveAdapterScratch(model);
+        return plan;
     }
 
     /// Admission depends only on checkpoint geometry and representation.
-    fn initForGeometry(text: checkpoint.TextConfig, experts: checkpoint.ExpertFormat, max_tokens: u32, prefill_rows: u32, reduction_rows: u32, format: kv.PlaneFormat) !RequestPlan {
+    fn initForGeometry(text: checkpoint.TextConfig, experts: checkpoint.ExpertFormat, max_tokens: u32, prefill_rows: u32, reduction_rows: u32, format: kv.PlaneFormat, adapter_numerics: bool, tuned_packed: bool) !RequestPlan {
         if (max_tokens == 0 or max_tokens > text.model_max_length or prefill_rows == 0 or
             reduction_rows == 0 or reduction_rows > prefill_rows or
             prefill_rows > @min(attention.RequestWorkspace.max_rows, max_tokens)) return error.InvalidInkling2Context;
@@ -431,8 +500,8 @@ pub const RequestPlan = struct {
                 .head_dim = text.head_dim,
                 .full_format = format,
             },
-            .decode = try .init(text, experts, 1, max_tokens, 1),
-            .prefill = if (prefill_rows == 1) null else try .init(text, experts, prefill_rows, max_tokens, reduction_rows),
+            .decode = try .init(text, experts, 1, max_tokens, 1, adapter_numerics, tuned_packed),
+            .prefill = if (prefill_rows == 1) null else try .init(text, experts, prefill_rows, max_tokens, reduction_rows, adapter_numerics, tuned_packed),
         };
     }
 
@@ -441,7 +510,8 @@ pub const RequestPlan = struct {
         const main = self.prefill orelse return error.InvalidShape;
         if (tail_rows >= main.rows) return error.InvalidShape;
         var result = self;
-        result.prefill_tail = try .init(model.text, model.layers[0].experts.format, tail_rows, @intCast(self.bank.layout.max_tokens), @min(tail_rows, main.reduction_rows));
+        result.prefill_tail = try .init(model.text, model.layers[0].experts.format, tail_rows, @intCast(self.bank.layout.max_tokens), @min(tail_rows, main.reduction_rows), model.endpoints.adapter_numerics, model.layers[0].experts.tuned_packed);
+        try result.prefill_tail.?.reserveAdapterScratch(model);
         return result;
     }
 
@@ -467,6 +537,7 @@ pub const RequestPlan = struct {
 };
 
 const Work = struct {
+    adapter_scratch: ?Tensor,
     storage: Tensor,
     stack: Stack,
     attention: attention.RequestWorkspace,
@@ -500,6 +571,11 @@ const Work = struct {
                 try result.storage.retainedTypedView(layout.temp_offset + plan.temps.offsets[index], &.{std.math.cast(i32, elements) orelse return error.InvalidShape}, dtype);
             initialized += 1;
         }
+        result.adapter_scratch = if (plan.adapter_elements != 0)
+            try result.storage.retainedTypedView(layout.temp_offset + plan.adapter_offset, &.{std.math.cast(i32, plan.adapter_elements) orelse return error.InvalidShape}, .f32)
+        else
+            null;
+        errdefer if (result.adapter_scratch) |*scratch| scratch.deinit();
         result.groups = if (plan.group_elements > 0)
             try result.storage.retainedTypedView(layout.temp_offset + plan.temps.groups_offset, &.{std.math.cast(i32, plan.group_elements) orelse return error.InvalidShape}, .i32)
         else
@@ -508,6 +584,7 @@ const Work = struct {
     }
 
     fn deinit(self: *Work) void {
+        if (self.adapter_scratch) |*scratch| scratch.deinit();
         if (self.groups) |*groups| groups.deinit();
         const count = if (self.stack.rows == 1) self.temps.len else @backingInt(Temp.logits);
         for (self.temps[0..count]) |*tensor| tensor.deinit();
@@ -545,7 +622,15 @@ pub const PrefixPart = union(enum) {
     }
 };
 
+pub const ExpertState = @import("../finetune/sequence_metal_tape.zig").ExpertState;
+
 pub const Request = struct {
+    /// Preserve the training reduction schedule when its reference sequence is tiled.
+    teacher_forced: bool = false,
+    expert_trace: ?[]ExpertState = null,
+    visit_trace: ?[]Tensor = null,
+    first_layer_trace: ?*[21]Tensor = null,
+    trace_start: u32 = 0,
     model: *const Decoder,
     state: State,
     decode: Work,
@@ -579,20 +664,53 @@ pub const Request = struct {
         if (self.host_logits) |logits| self.allocator.free(logits);
     }
 
-    fn control(self: *Request, work: *Work, layer: *const Layer, stream: checkpoint.ControllerStream, dest: *const Tensor, gamma: *const Tensor, output: *Tensor) !void {
+    fn prepareBankMessages(self: *Request, work: *Work) !void {
+        const text = self.model.text;
+        const queries: u32 = 2 * @as(u32, text.loop_config.core_end - text.loop_config.core_start);
+        for (&self.model.controller_queries, 0..) |*bank, index| {
+            var messages = try row(work.get(.message), index, @as(usize, queries) * text.hidden_size);
+            defer messages.deinit();
+            try work.stack.mixBankQueries(self.model.runtime, text.rms_norm_eps, queries, bank, &messages);
+        }
+    }
+
+    fn control(self: *Request, work: *Work, layer_index: usize, stream: checkpoint.ControllerStream, dest: *const Tensor, gamma: *const Tensor, output: *Tensor) !void {
         const runtime = self.model.runtime;
         const eps = self.model.text.rms_norm_eps;
-        const query = if (layer.controller_query_rows[@backingInt(stream)]) |*value| value else return error.InvalidInkling2Schedule;
-        try work.stack.mixBank(runtime, eps, query, work.get(.message));
+        const layer = &self.model.layers[layer_index];
+        var message_view: ?Tensor = null;
+        defer if (message_view) |*view| view.deinit();
+        const message = if (work.stack.rows == 1 and !work.stack.adapter_numerics) block: {
+            const loop = self.model.text.loop_config;
+            const bank: usize = @intFromBool(stream == .k or stream == .v);
+            const lane: usize = @intFromBool(stream == .v or stream == .mlp);
+            const index = bank * 2 * (loop.core_end - loop.core_start) + 2 * (layer_index - loop.core_start) + lane;
+            message_view = try row(work.get(.message), index, self.model.text.hidden_size);
+            break :block &message_view.?;
+        } else block: {
+            const query = if (layer.controller_query_rows[@backingInt(stream)]) |*value| value else return error.InvalidInkling2Schedule;
+            try work.stack.mixBank(runtime, eps, query, work.get(.message));
+            break :block work.get(.message);
+        };
         const ctrl = if (layer.controllers[@backingInt(stream)]) |*value| value else return error.InvalidInkling2Schedule;
-        try ctrl.encode(runtime, work.stack.rows, eps, dest, work.get(.message), gamma, .{
+        try ctrl.encode(runtime, work.stack.rows, work.stack.adapter_numerics, eps, dest, message, gamma, .{
             .pair = work.get(.pair),
             .rank = work.get(.rank),
             .gates = work.get(.gates),
         }, output);
     }
 
-    fn visit(self: *Request, work: *Work, pending: *kv.Append, op: checkpoint.Visit, boundary: bool) !void {
+    fn traceRows(self: *Request, src: *const Tensor, dst: *Tensor, rows: u32) !void {
+        const width: u32 = @intCast(src.elemCount() / rows);
+        const elements: u32 = rows * width;
+        var view = try dst.retainedView(@as(usize, self.trace_start) * width * 4, @as(usize, elements) * 4, &.{@intCast(elements)});
+        defer view.deinit();
+        var t = @import("../finetune/sequence_metal_tape.zig").Tape.init(self.model.runtime, false);
+        defer t.deinit();
+        try t.copy(false, src, &view, rows, width, width, 0, false, false);
+    }
+
+    fn visit(self: *Request, work: *Work, pending: *kv.Append, op: checkpoint.Visit, boundary: bool, visit_index: usize) !void {
         const text = self.model.text;
         const runtime = self.model.runtime;
         const eps = text.rms_norm_eps;
@@ -606,7 +724,7 @@ pub const Request = struct {
             if (local and !looped and index != 0) break;
             const gamma = layer.weight(if (local) .q_norm else norm);
             if (op.weight_layer == 0) {
-                try metal.rowRmsBf16(runtime, work.stack.rows, text.hidden_size, eps, work.stack.current(), gamma, dest);
+                try metal.rowRmsBf16(runtime, work.stack.rows, text.hidden_size, eps, work.stack.current(), gamma, dest, work.stack.adapter_numerics);
                 continue;
             }
             if (!looped or !local or index == 0) {
@@ -615,30 +733,90 @@ pub const Request = struct {
                     try work.stack.mix(runtime, eps, query, null, work.get(.mix));
                 } else try work.stack.mix(runtime, eps, query, gamma, dest);
             }
-            if (looped) try self.control(work, layer, stream, work.get(.mix), gamma, dest);
+            if (looped) try self.control(work, op.weight_layer, stream, work.get(.mix), gamma, dest);
+        }
+        const first_trace = if (op.weight_layer == 0 and op.pass == 0) self.first_layer_trace else null;
+        if (first_trace) |trace| {
+            try self.traceRows(work.stack.current(), &trace[0], work.stack.rows);
+            try self.traceRows(destinations[0], &trace[1], work.stack.rows);
         }
         const binding = try self.state.binding(pending, .{ .group = op.group, .slot = op.slot });
+        var attention_work = work.attention.bind(local);
+        attention_work.full_relative_logits = first_trace != null;
+        const projection_rows = if (self.teacher_forced) @as(u32, @intCast(pending.sequence.committed_tokens)) + work.stack.rows else work.stack.rows;
         try layer.attention.encode(runtime, text, pending, .{
+            .logical_rows = projection_rows,
+            .adapter_scratch = if (work.adapter_scratch) |*scratch| scratch else null,
             .query = destinations[0],
             .key = if (local and !looped) destinations[0] else destinations[1],
             .value = if (local and !looped) destinations[0] else destinations[2],
-        }, binding.page_ids, binding.planes, binding.history, work.attention.bind(local), work.get(.raw));
-        try self.state.convolveResidual(pending, text.hidden_size, work.get(.raw), layer.weight(.attn_taps), binding.attention_residual, work.get(.convolved_attention));
+        }, binding.page_ids, binding.planes, binding.history, attention_work, work.get(.raw));
+        try self.state.convolveResidual(pending, text.hidden_size, work.get(.raw), layer.weight(.attn_taps), binding.attention_residual, work.stack.adapter_numerics, work.get(.convolved_attention));
 
+        if (first_trace) |trace| {
+            const attn = work.attention.bind(local);
+            try self.traceRows(attn.heads, &trace[2], work.stack.rows);
+            try self.traceRows(attn.normalized_query, &trace[7], work.stack.rows);
+            try self.traceRows(attn.relative_logits, &trace[10], work.stack.rows);
+            try self.traceRows(attn.projected.sink, &trace[11], work.stack.rows);
+            try self.traceRows(attn.projected.gate, &trace[12], work.stack.rows);
+            try self.traceRows(attn.projected.key, &trace[13], work.stack.rows);
+            try self.traceRows(attn.projected.value, &trace[14], work.stack.rows);
+            try self.traceRows(attn.projected.query, &trace[15], work.stack.rows);
+            if (binding.planes.format != .bf16) return error.UnsupportedTrainingCacheFormat;
+            const kv_width: usize = @as(usize, text.num_key_value_heads) * text.head_dim;
+            const page_tokens = pending.sequence.layout.page_tokens;
+            var t = @import("../finetune/sequence_metal_tape.zig").Tape.init(runtime, false);
+            defer t.deinit();
+            for (0..work.stack.rows) |r| {
+                const position = pending.sequence.committed_tokens + r;
+                const page = pending.pageId(op.group, position / page_tokens) orelse return error.InvalidKvRange;
+                const source = (@as(usize, page) * page_tokens + position % page_tokens) * kv_width * 2;
+                for ([_]*const Tensor{ binding.planes.key, binding.planes.value }, 8..) |plane, index| {
+                    var stored_row = try plane.retainedView(source, kv_width * 2, &.{@intCast(kv_width)});
+                    defer stored_row.deinit();
+                    var dst = try trace[index].retainedView((self.trace_start + r) * kv_width * 4, kv_width * 4, &.{@intCast(kv_width)});
+                    defer dst.deinit();
+                    try t.copy(false, &stored_row, &dst, 1, @intCast(kv_width), @intCast(kv_width), 0, false, false);
+                }
+            }
+            try self.traceRows(work.get(.raw), &trace[3], work.stack.rows);
+            try self.traceRows(work.get(.convolved_attention), &trace[4], work.stack.rows);
+        }
         const completed = work.stack.depth + @intFromBool(boundary);
         const previous = if (boundary) null else work.stack.current();
         const gamma = layer.weight(.mlp_norm);
         try work.stack.mixPartial(runtime, eps, completed, work.get(.convolved_attention), previous, layer.weight(.mlp_query), if (looped) null else gamma, work.get(if (looped) .mix else .normalized));
-        if (looped) try self.control(work, layer, .mlp, work.get(.mix), gamma, work.get(.normalized));
-        try layer.experts.encode(runtime, text, work.stack.rows, work.get(.normalized), work.get(.router), .{
+        if (looped) try self.control(work, op.weight_layer, .mlp, work.get(.mix), gamma, work.get(.normalized));
+        if (first_trace) |trace| try self.traceRows(work.get(.normalized), &trace[5], work.stack.rows);
+        // Normally the down projection reuses the gate/up scratch. Keep the
+        // first expert's gate values alive until a diagnostic trace reads them.
+        var saved_gate = if (first_trace != null) try Tensor.deviceAllocateTyped(self.allocator, runtime, .i16, .private, &.{@intCast(work.get(.gate_up).elemCount())}) else null;
+        defer if (saved_gate) |*gate| gate.deinit();
+        const gate_up = if (saved_gate) |*gate| gate else work.get(.gate_up);
+        try layer.experts.encode(runtime, text, work.stack.rows, projection_rows, work.get(.normalized), work.get(.router), .{
             .selected = work.get(.selected),
             .weights = work.get(.route_weights),
-            .gate_up = work.get(.gate_up),
+            .gate_up = gate_up,
             .activated = work.get(.activated),
             .projected = work.get(.projected),
             .groups = if (work.groups) |*groups| groups else null,
         }, work.get(.raw));
-        try self.state.convolveResidual(pending, text.hidden_size, work.get(.raw), layer.weight(.mlp_taps), binding.expert_residual, work.get(.convolved_expert));
+        if (self.expert_trace) |states| {
+            const s = &states[visit_index];
+            for ([_]*const Tensor{ work.get(.normalized), work.get(.selected), work.get(.route_weights) }, [_]*Tensor{ &s.input, &s.ids, &s.weights }) |src, target| {
+                const bytes = src.deviceByteLen();
+                var dst = try target.retainedView((bytes / work.stack.rows) * self.trace_start, bytes, &.{@intCast(src.elemCount())});
+                defer dst.deinit();
+                try src.copyInto(&dst);
+            }
+        }
+        if (first_trace) |trace| {
+            try self.traceRows(work.get(.raw), &trace[6], work.stack.rows);
+            for ([_]*Tensor{ work.get(.router), work.get(.route_weights), gate_up, work.get(.activated), work.get(.projected) }, trace[16..]) |src, *dest|
+                try self.traceRows(src, dest, work.stack.rows);
+        }
+        try self.state.convolveResidual(pending, text.hidden_size, work.get(.raw), layer.weight(.mlp_taps), binding.expert_residual, work.stack.adapter_numerics, work.get(.convolved_expert));
         try work.stack.finish(runtime, boundary, work.get(.convolved_attention), work.get(.convolved_expert));
     }
 
@@ -647,7 +825,7 @@ pub const Request = struct {
         prefix: []const PrefixPart,
     };
 
-    const Output = enum { none, logits, greedy };
+    const Output = union(enum) { none, logits, greedy, features: *Tensor };
 
     fn run(self: *Request, work: *Work, input: Input, output: Output) !void {
         const runtime = self.model.runtime;
@@ -655,6 +833,7 @@ pub const Request = struct {
         defer pending.abort();
         try metal.beginFrame(runtime);
         errdefer metal.cancelFrame(runtime) catch {};
+        work.stack.adapter_numerics = self.model.endpoints.adapter_numerics;
         const hidden = work.stack.reset();
         switch (input) {
             .token => |token| try self.model.endpoints.embed(runtime, token, hidden),
@@ -664,22 +843,46 @@ pub const Request = struct {
         // Keep the scope outside prefix blits and the final scalar readback.
         const text = self.model.text;
         const core_start = text.loop_config.core_start;
-        // The backend still inserts barriers if the encoder is concurrent.
-        try metal.pushPlannedComputeBarrierSuppression(runtime);
-        try metal.beginPlannedComputeScope(runtime, @backingInt(metal.ComputeSource.layer), .layer);
-        for (self.model.schedule) |op| {
-            const boundary = op.weight_layer % text.n_layers_per_attn_res_block == 0;
-            try work.stack.advance(op, core_start, boundary);
-            try self.visit(work, &pending, op, boundary);
+        var predecessor = false;
+        errdefer if (predecessor) metal.waitFrame(runtime) catch {};
+        const overlap = self.model.visits_per_frame < self.model.schedule.len and metal.pipelinedDecodeFrameEnabled();
+        var start: usize = 0;
+        while (start < self.model.schedule.len) {
+            const end = @min(start + self.model.visits_per_frame, self.model.schedule.len);
+            try metal.pushPlannedComputeBarrierSuppression(runtime);
+            try metal.beginPlannedComputeScope(runtime, @backingInt(metal.ComputeSource.layer), .layer);
+            for (self.model.schedule[start..end], start..) |op, i| {
+                const boundary = op.weight_layer % text.n_layers_per_attn_res_block == 0;
+                try work.stack.advance(op, core_start, boundary);
+                // The two completed blocks stay immutable until the next pass.
+                if (work.stack.rows == 1 and !work.stack.adapter_numerics and op.preludeAction(core_start) == .restore)
+                    try self.prepareBankMessages(work);
+                try self.visit(work, &pending, op, boundary, i);
+                if (self.visit_trace) |capture| {
+                    try self.traceRows(work.stack.current(), &capture[i], work.stack.rows);
+                }
+            }
+            try metal.endPlannedComputeScope(runtime);
+            try metal.popPlannedComputeBarrierSuppression(runtime);
+            start = end;
+            if (end < self.model.schedule.len) {
+                if (predecessor) {
+                    predecessor = false;
+                    try metal.waitFrame(runtime);
+                }
+                try metal.submitFrame(runtime);
+                if (overlap) predecessor = true else try metal.waitFrame(runtime);
+                try metal.beginFrame(runtime);
+            }
         }
-        try metal.endPlannedComputeScope(runtime);
-        try metal.popPlannedComputeBarrierSuppression(runtime);
         if (output != .none) {
             const logits = self.decode.get(.logits);
             const stack = &work.stack;
             const sources: u32 = @intCast(stack.depth + 1);
-            if (stack.rows == 1) {
-                try self.model.endpoints.logits(runtime, &stack.backing, stack.current(), sources, 1, stack.indices, self.decode.get(.normalized), logits);
+            if (output == .features) {
+                try self.model.endpoints.features(runtime, stack.rows, &stack.backing, stack.current(), sources, stack.rows, stack.indices, output.features);
+            } else if (stack.rows == 1) {
+                try self.model.endpoints.logits(runtime, &stack.backing, stack.current(), sources, 1, stack.indices, self.decode.get(.normalized), logits, if (self.decode.adapter_scratch) |*scratch| scratch else null);
             } else {
                 const bytes = @as(usize, stack.width) * @sizeOf(u16);
                 const offset = @as(usize, stack.rows - 1) * bytes;
@@ -688,14 +891,18 @@ pub const Request = struct {
                 defer blocks.deinit();
                 var last = try stack.current().retainedView(offset, bytes, &.{extent});
                 defer last.deinit();
-                try self.model.endpoints.logits(runtime, &blocks, &last, sources, stack.rows, stack.indices, self.decode.get(.normalized), logits);
+                try self.model.endpoints.logits(runtime, &blocks, &last, sources, stack.rows, stack.indices, self.decode.get(.normalized), logits, if (self.decode.adapter_scratch) |*scratch| scratch else null);
             }
-            if (output == .greedy and metal.termite_metal_decode_runtime_encode_argmax_from_logits_device(
+            if (output == .greedy and metal.antfly_metal_decode_runtime_encode_argmax_from_logits_device(
                 runtime,
                 logits.deviceHandle(),
                 logits.deviceByteOffset(),
                 self.model.text.unpadded_vocab_size,
             ) != 0) return error.MetalKernelDispatchFailed;
+        }
+        if (predecessor) {
+            predecessor = false;
+            try metal.waitFrame(runtime);
         }
         try metal.submitFrame(runtime);
         try self.state.publish(&pending);
@@ -789,6 +996,12 @@ pub const Request = struct {
         self.prefill_tail = null;
     }
 
+    /// Capture the frozen readout before vocabulary projection and softcapping.
+    pub fn appendTrainingFeatures(self: *Request, tokens: []const i32, destination: *Tensor) !void {
+        if (destination.dtype != .i16 or destination.elemCount() != tokens.len * self.model.text.hidden_size) return error.InvalidShape;
+        try self.runPrefix(&.{.{ .tokens = tokens }}, .{ .features = destination });
+    }
+
     pub fn step(self: *Request, token: u32) ![]const f32 {
         const logits = self.host_logits orelse return error.HostLogitsNotAdmitted;
         try self.run(&self.decode, .{ .token = token }, .logits);
@@ -865,12 +1078,14 @@ test "Inkling Metal resident decoder runs the released text checkpoint" {
         const words = try a.alloc(u32, table.deviceByteLen() / @sizeOf(u32));
         defer a.free(words);
         try table.downloadBytesInto(std.mem.sliceAsBytes(words));
+        const routes = prefix.len * decoder.text.num_experts_per_tok;
+        const stride = words.len / routes;
         var grouped_rows: usize = 0;
-        var offset: usize = 0;
-        while (offset < words.len) : (offset += 9) {
-            if (words[offset] >= 4 and words[offset] <= 8) grouped_rows += words[offset];
+        for (0..routes) |i| {
+            const count = words[i * stride];
+            if (count > 1 and count < stride) grouped_rows += count;
         }
-        std.debug.print("Inkling Metal grouped expert rows {d}/{d} in the last prefill visit\n", .{ grouped_rows, words.len / 9 });
+        std.debug.print("Inkling Metal grouped expert rows {d}/{d} in the last prefill visit\n", .{ grouped_rows, routes });
     }
     const candidate = try batched.step(last);
     try std.testing.expectEqual(prefix.len + 1, batched.state.sequence.committed_tokens);
@@ -1123,7 +1338,7 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
     const schedule = try config.visits();
     // Quote released geometry while the model is still absent. The same
     // plan feeds the physical allocations exercised below at fixture sizes.
-    const full = (try RequestPlan.initForGeometry(text, .nvfp4, text.model_max_length, 256, 32, .q4_head128)).withDeviceSelection();
+    const full = (try RequestPlan.initForGeometry(text, .nvfp4, text.model_max_length, 256, 32, .q4_head128, false, false)).withDeviceSelection();
     const physical = try full.deviceBytes();
     try std.testing.expectEqual(@as(usize, 256), full.bank.layout.max_append_tokens);
     try std.testing.expectEqual(@as(u32, 32), full.prefill.?.reduction_rows);
@@ -1146,7 +1361,7 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
         .combined_limit_bytes = combined_limit,
         .kv_limit_bytes = retained - 1,
     }));
-    const exact = try RequestPlan.initForGeometry(text, .nvfp4, text.model_max_length, 256, 32, .bf16);
+    const exact = try RequestPlan.initForGeometry(text, .nvfp4, text.model_max_length, 256, 32, .bf16, false, false);
     try std.testing.expect(resident_bytes + try exact.deviceBytes() > combined_limit);
     const width = 128;
     const intermediate = 32;
@@ -1306,6 +1521,17 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
     var batched: Request = undefined;
     const batch_plan = try RequestPlan.initPrefill(&model, 3, 2);
     try std.testing.expectEqual(@as(usize, 2 * @sizeOf(f32)), batch_plan.hostLogitBytes());
+    {
+        var training_request: Request = undefined;
+        try training_request.initWithPlan(a, &model, batch_plan);
+        defer training_request.deinit();
+        var features = try allocate(a, runtime, .i16, 2 * width, .shared);
+        defer features.deinit();
+        try training_request.appendTrainingFeatures(&.{ 0, 1 }, &features);
+        var actual: [2 * width]u16 = undefined;
+        try features.downloadBytesInto(std.mem.asBytes(&actual));
+        try std.testing.expectEqualSlices(u16, &embeddings, &actual);
+    }
     const greedy_plan = batch_plan.withDeviceSelection();
     try std.testing.expectEqual(@as(usize, 0), greedy_plan.hostLogitBytes());
     try std.testing.expectEqual(try batch_plan.deviceBytes(), try greedy_plan.deviceBytes());
@@ -1382,6 +1608,8 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
     defer pipeline.deinit();
     var diagnostics = @import("../execution/diagnostics.zig").Diagnostics{};
     diagnostics.configure(true);
+    // Exercise the same greedy continuation with bounded GPU submissions.
+    model.visits_per_frame = checkpoint.visit_count / 2;
     var generated = try pipeline.generate(&model, 1, .{ .max_tokens = 2, .ignore_eos = true }, .{}, .{ .diagnostics = &diagnostics });
     defer generated.deinit();
     try std.testing.expectEqualSlices(i32, &.{ 0, 1 }, generated.token_ids.?);
@@ -1395,6 +1623,27 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
     try std.testing.expectEqual(@as(u64, @sizeOf(u32)), measured.runtime.transfers.?.download_bytes);
     try std.testing.expectEqual(.unavailable, measured.context_runtime_scope);
     try std.testing.expectEqual(weights_before, model.residentBytes());
+
+    model.useAdapterNumerics();
+    const rank = 2;
+    model.layers[7].attention.adapters[0] = .{
+        .a = try upload(a, runtime, .f32, Fixture.zero[0 .. rank * width * 4]),
+        .b = try upload(a, runtime, .f32, Fixture.zero[0 .. rank * width * 4]),
+        .scale = 1,
+    };
+    const adapted_plan = try (try RequestPlan.initPrefill(&model, 6, 3)).withPrefillTail(&model, 2);
+    try std.testing.expectEqual(rank + width, adapted_plan.decode.adapter_elements);
+    try std.testing.expectEqual(3 * (rank + width), adapted_plan.prefill.?.adapter_elements);
+    try std.testing.expectEqual(2 * (rank + width), adapted_plan.prefill_tail.?.adapter_elements);
+    var adapted: Request = undefined;
+    try adapted.initWithPlan(a, &model, adapted_plan);
+    defer adapted.deinit();
+    const before_adapter = @import("../backends/metal_tensor.zig").memoryStatsSnapshot();
+    try adapted.appendTokens(&.{ 0, 1, 0 });
+    try adapted.appendTokens(&.{ 1, 0 });
+    adapted.releasePrefill();
+    try std.testing.expectEqual(@as(u32, 0), try adapted.stepGreedy(1));
+    try std.testing.expectEqual(before_adapter.device_owned_buffers_created, @import("../backends/metal_tensor.zig").memoryStatsSnapshot().device_owned_buffers_created);
 }
 
 test {

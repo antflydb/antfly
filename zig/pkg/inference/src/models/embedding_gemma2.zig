@@ -254,8 +254,10 @@ fn parseRopeTheta(rope: std.json.ObjectMap, kind: []const u8) !f32 {
 /// Parse the complete upstream config.json. Unknown fields remain forward
 /// compatible, while every execution-relevant text field is required.
 pub fn parseConfig(allocator: std.mem.Allocator, bytes: []const u8) !Config {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch
-        return error.InvalidEmbeddingGemma2Config;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidEmbeddingGemma2Config,
+    };
     defer parsed.deinit();
     const root = try requireObject(parsed.value);
     const model_type = root.get("model_type") orelse return error.InvalidEmbeddingGemma2Config;

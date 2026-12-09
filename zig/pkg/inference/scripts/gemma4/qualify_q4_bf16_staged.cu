@@ -22,7 +22,17 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include <string>
 #include "../../src/graph/templates/cuda_q4_0_bf16_staged.cuh"
+
+// Images built before the rename export termite_ entry points. Resolve the
+// spelling separately for each module.
+static CUresult getFunction(CUfunction* function, CUmodule module, const char* name) {
+    const CUresult current = cuModuleGetFunction(function, module, name);
+    if (current != CUDA_ERROR_NOT_FOUND || std::strncmp(name, "antfly_", 7) != 0) return current;
+    const std::string legacy = std::string("termite_") + (name + 7);
+    return cuModuleGetFunction(function, module, legacy.c_str());
+}
 
 static void check(cudaError_t e) { if (e != cudaSuccess) { std::fprintf(stderr, "%s\n", cudaGetErrorString(e)); std::exit(2); } }
 static void check(CUresult e) { if (e != CUDA_SUCCESS) { const char* s = nullptr; cuGetErrorString(e, &s); std::fprintf(stderr, "%s\n", s); std::exit(2); } }
@@ -100,11 +110,11 @@ int main(int argc, char** argv) {
     check(cudaSetDevice(0)); check(cudaFree(nullptr));
     CUmodule module; CUfunction baseline;
     check(cuModuleLoad(&module, argv[1]));
-    check(cuModuleGetFunction(&baseline, module, "termite_linear_q4_0_f32_tc_hmma_bf16"));
+    check(getFunction(&baseline, module, "antfly_linear_q4_0_f32_tc_hmma_bf16"));
     CUmodule candidate_module = nullptr; CUfunction packaged = nullptr;
     if (candidate_path) {
         check(cuModuleLoad(&candidate_module, candidate_path));
-        check(cuModuleGetFunction(&packaged, candidate_module, "antfly_linear_q4_0_bf16_staged"));
+        check(getFunction(&packaged, candidate_module, "antfly_linear_q4_0_bf16_staged"));
     }
     bool passed = true;
     // Output tails, K-stage tails, row/tile boundaries, E4B projection shapes.

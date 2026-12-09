@@ -1496,6 +1496,11 @@ pub fn storageSystemStoreBeginCurrentScan(
     return .ok;
 }
 
+pub fn storageSystemStoreWritesSerialized(store_ptr: ?*anyopaque) callconv(.c) u8 {
+    const handle = asSystemStore(store_ptr) orelse return 0;
+    return @intFromBool(handle.store.writeSerialization() == .intrinsic);
+}
+
 pub fn storageSystemStoreBeginWrite(
     store_ptr: ?*anyopaque,
     out_txn: *?*anyopaque,
@@ -2190,7 +2195,8 @@ pub fn metadataApplyStoreProjection(
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
         .provisioning_catalog => blk: {
-            var value = handle.store.captureProvisioningCatalog(alloc, request.group_id) catch |err| break :blk storageOwnerStatusFromError(err);
+            if (request.arg0 > 1) break :blk .invalid_argument;
+            var value = handle.store.captureProvisioningCatalogWithScope(alloc, request.group_id, if (request.arg0 == 0) .all else .private) catch |err| break :blk storageOwnerStatusFromError(err);
             defer value.deinit(alloc);
             break :blk metadataProjectionJson(alloc, out_json, value);
         },
@@ -3330,6 +3336,11 @@ pub fn metadataApplyStoreProjection(
                 break :blk metadataProjectionStatusFromError(err);
             defer handle.store.freeRanges(alloc, value);
             break :blk metadataProjectionJson(alloc, out_json, value);
+        },
+        .verify_query_catalog_indexes => blk: {
+            handle.store.ensureQueryCatalogIndexes(request.group_id) catch |err|
+                break :blk storageOwnerStatusFromError(err);
+            break :blk metadataProjectionJson(alloc, out_json, true);
         },
         .ensure_derived_catalog_indexes => blk: {
             handle.store.ensureDerivedCatalogIndexes(request.group_id) catch |err|
@@ -5154,6 +5165,7 @@ pub fn storageOwnerReconcile(
         .repair_terminal = @intCast(reconciled.repair_terminal),
         .repair_paused = @intCast(reconciled.repair_paused),
         .repair_busy = @intCast(reconciled.repair_busy),
+        .repair_continuation = @intFromBool(reconciled.repair_continuation),
         .repair_disk_waits = @intCast(reconciled.repair_disk_waits),
         .next_retry_at_ms = reconciled.next_retry_at_ms,
         .restore_repair_attempted = @intCast(reconciled.restore_repair_attempted),

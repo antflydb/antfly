@@ -23,7 +23,7 @@
 // Each workgroup computes one output row for one (batch, head, query_position).
 // Dispatch: (num_heads, batch, dec_seq) workgroups.
 //
-// Max enc_seq: 512 (limited by workgroup shared memory).
+// Max enc_seq: 2048 (limited by workgroup shared memory).
 
 struct Params {
     dec_seq: u32,
@@ -42,7 +42,7 @@ struct Params {
 @group(0) @binding(5) var<uniform> params: Params;
 
 const WG: u32 = 256u;
-const MAX_SEQ: u32 = 512u;
+const MAX_SEQ: u32 = 2048u;
 
 var<workgroup> scores: array<f32, MAX_SEQ>;
 var<workgroup> reduce_buf: array<f32, WG>;
@@ -95,6 +95,7 @@ fn cross_attention(
         workgroupBarrier();
     }
     let row_max = reduce_buf[0];
+    workgroupBarrier();
 
     // ---- Step 3: exp(score - max) and partial sum ----
     var local_sum: f32 = 0.0;

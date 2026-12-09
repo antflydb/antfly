@@ -112,6 +112,7 @@ fn callbackResult(status: http.CallbackStatus) !void {
         .timeout => error.Timeout,
         .body_too_large => error.BodyTooLarge,
         .body_capacity_exceeded => error.BodyCapacityExceeded,
+        .body_buffer_allocation_failed => error.BodyBufferAllocationFailed,
         .end_of_stream => error.EndOfStream,
         .failed => error.InferenceTransportFailed,
     };

@@ -696,6 +696,8 @@ pub const AggregationRange = struct {
 
 pub const AggregationRequest = struct {
     type: AggregationType,
+    /// Relation a top-level aggregation reads, like a CTE name: `$matches` (default for field aggregations), every document the request matches; `$candidates` (default and only choice for `_computed.<name>` aggregations), the candidate window the rerank stages and `post_filter` see; `$fused`, the fused window before reranking; `$hits`, the returned page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the nodes a graph operation returned in this table. Every aggregation type works over every relation.
+    from: ?[]const u8 = null,
     /// Field to aggregate on. Required unless `fields` is supplied for a multi-field terms aggregation.
     field: ?[]const u8 = null,
     /// Selection mode for a cardinality aggregation. `auto` (default) uses a materialized HyperLogLog sketch when one applies and is current, else falls back to an exact distinct scan. `exact` always scans. `approximate` requires a sketch and errors if none applies. Ignored for other types.
@@ -742,6 +744,7 @@ pub const AggregationRequest = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "type", "type", false },
+        .{ "from", "from", true },
         .{ "field", "field", true },
         .{ "mode", "mode", true },
         .{ "fields", "fields", true },
@@ -777,6 +780,10 @@ pub const AggregationRequest = struct {
         try jw.beginObject();
         try jw.objectField("type");
         try jw.write(self.type);
+        if (self.from) |value| {
+            try jw.objectField("from");
+            try jw.write(value);
+        }
         if (self.field) |value| {
             try jw.objectField("field");
             try jw.write(value);
@@ -1077,258 +1084,6 @@ pub const AlgebraicAggregationJoin = struct {
         try jw.write(self.measure_side);
         try jw.endObject();
     }
-};
-
-pub const Analyses = struct {
-    pca: ?bool = null,
-    tsne: ?bool = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "pca", "pca", true },
-        .{ "tsne", "tsne", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.pca) |value| {
-            try jw.objectField("pca");
-            try jw.write(value);
-        }
-        if (self.tsne) |value| {
-            try jw.objectField("tsne");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-pub const AnalysesResult = struct {
-    pca: ?[]const f32 = null,
-    tsne: ?[]const f32 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "pca", "pca", true },
-        .{ "tsne", "tsne", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.pca) |value| {
-            try jw.objectField("pca");
-            try jw.write(value);
-        }
-        if (self.tsne) |value| {
-            try jw.objectField("tsne");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// DEPRECATED: Use RetrievalAgentRequest instead. Request for the answer agent. Accepts the old request format and internally delegates to the retrieval agent.
-pub const AnswerAgentRequest = struct {
-    /// User's natural language query
-    query: []const u8,
-    /// Queries to execute. Each query specifies its own table.
-    queries: []const QueryRequest,
-    /// DEPRECATED: Use stream on RetrievalAgentRequest instead. Enable SSE streaming vs JSON response.
-    with_streaming: ?bool = null,
-    /// Generator for LLM calls
-    generator: ?antfly_generating_openapi.GeneratorConfig = null,
-    /// Chain of generators
-    chain: ?[]const antfly_generating_openapi.ChainLink = null,
-    /// Domain-specific knowledge for the agent
-    agent_knowledge: ?[]const u8 = null,
-    /// Maximum tokens for document context
-    max_context_tokens: ?i64 = null,
-    /// Tokens to reserve for overhead
-    reserve_tokens: ?i64 = null,
-    /// Step configuration
-    steps: ?AnswerAgentSteps = null,
-    /// DEPRECATED: Use steps.eval on RetrievalAgentRequest instead. Evaluation configuration (moved to steps.eval in new API).
-    eval: ?antfly_eval_openapi.EvalConfig = null,
-    /// DEPRECATED: Omit steps.generation on RetrievalAgentRequest instead. If true, skip the generation step.
-    without_generation: ?bool = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "query", "query", false },
-        .{ "queries", "queries", false },
-        .{ "with_streaming", "with_streaming", true },
-        .{ "generator", "generator", false },
-        .{ "chain", "chain", true },
-        .{ "agent_knowledge", "agent_knowledge", true },
-        .{ "max_context_tokens", "max_context_tokens", true },
-        .{ "reserve_tokens", "reserve_tokens", true },
-        .{ "steps", "steps", true },
-        .{ "eval", "eval", false },
-        .{ "without_generation", "without_generation", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("query");
-        try jw.write(self.query);
-        try jw.objectField("queries");
-        try jw.write(self.queries);
-        if (self.with_streaming) |value| {
-            try jw.objectField("with_streaming");
-            try jw.write(value);
-        }
-        if (self.generator) |value| {
-            try jw.objectField("generator");
-            try jw.write(value);
-        } else if (jw.options.emit_null_optional_fields) {
-            try jw.objectField("generator");
-            try jw.write(@as(?u8, null));
-        }
-        if (self.chain) |value| {
-            try jw.objectField("chain");
-            try jw.write(value);
-        }
-        if (self.agent_knowledge) |value| {
-            try jw.objectField("agent_knowledge");
-            try jw.write(value);
-        }
-        if (self.max_context_tokens) |value| {
-            try jw.objectField("max_context_tokens");
-            try jw.write(value);
-        }
-        if (self.reserve_tokens) |value| {
-            try jw.objectField("reserve_tokens");
-            try jw.write(value);
-        }
-        if (self.steps) |value| {
-            try jw.objectField("steps");
-            try jw.write(value);
-        }
-        if (self.eval) |value| {
-            try jw.objectField("eval");
-            try jw.write(value);
-        } else if (jw.options.emit_null_optional_fields) {
-            try jw.objectField("eval");
-            try jw.write(@as(?u8, null));
-        }
-        if (self.without_generation) |value| {
-            try jw.objectField("without_generation");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// DEPRECATED: Use RetrievalAgentResult instead. Result from the answer agent.
-pub const AnswerAgentResult = struct {
-    /// DEPRECATED: Use generation on RetrievalAgentResult instead. Generated answer in markdown format.
-    answer: ?[]const u8 = null,
-    /// DEPRECATED: Use generation_confidence on RetrievalAgentResult instead. Confidence in the generated answer.
-    answer_confidence: ?f32 = null,
-    /// Relevance of retrieved documents to the query
-    context_relevance: ?f32 = null,
-    /// DEPRECATED: Use classification on RetrievalAgentResult instead. Query classification and transformation result.
-    classification_transformation: ?antfly_generating_api_openapi.ClassificationTransformationResult = null,
-    /// DEPRECATED: Use hits on RetrievalAgentResult instead. Query results grouped by table.
-    query_results: ?[]const QueryResult = null,
-    /// Suggested follow-up questions
-    followup_questions: ?[]const []const u8 = null,
-    /// Evaluation results
-    eval_result: ?antfly_eval_openapi.EvalResult = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "answer", "answer", true },
-        .{ "answer_confidence", "answer_confidence", true },
-        .{ "context_relevance", "context_relevance", true },
-        .{ "classification_transformation", "classification_transformation", false },
-        .{ "query_results", "query_results", true },
-        .{ "followup_questions", "followup_questions", true },
-        .{ "eval_result", "eval_result", false },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.answer) |value| {
-            try jw.objectField("answer");
-            try jw.write(value);
-        }
-        if (self.answer_confidence) |value| {
-            try jw.objectField("answer_confidence");
-            try jw.write(value);
-        }
-        if (self.context_relevance) |value| {
-            try jw.objectField("context_relevance");
-            try jw.write(value);
-        }
-        if (self.classification_transformation) |value| {
-            try jw.objectField("classification_transformation");
-            try jw.write(value);
-        } else if (jw.options.emit_null_optional_fields) {
-            try jw.objectField("classification_transformation");
-            try jw.write(@as(?u8, null));
-        }
-        if (self.query_results) |value| {
-            try jw.objectField("query_results");
-            try jw.write(value);
-        }
-        if (self.followup_questions) |value| {
-            try jw.objectField("followup_questions");
-            try jw.write(value);
-        }
-        if (self.eval_result) |value| {
-            try jw.objectField("eval_result");
-            try jw.write(value);
-        } else if (jw.options.emit_null_optional_fields) {
-            try jw.objectField("eval_result");
-            try jw.write(@as(?u8, null));
-        }
-        try jw.endObject();
-    }
-};
-
-/// DEPRECATED: Use RetrievalAgentSteps instead. Configuration for the answer agent's pipeline steps.
-pub const AnswerAgentSteps = struct {
-    /// Configuration for query classification and transformation.
-    classification: ?antfly_generating_api_openapi.ClassificationStepConfig = null,
-    /// DEPRECATED: Use steps.generation on RetrievalAgentRequest instead. Configuration for answer generation from retrieved documents.
-    answer: ?antfly_generating_api_openapi.GenerationStepConfig = null,
-    /// Configuration for generating follow-up questions.
-    followup: ?antfly_generating_api_openapi.FollowupStepConfig = null,
-    /// Configuration for confidence assessment.
-    confidence: ?antfly_generating_api_openapi.ConfidenceStepConfig = null,
 };
 
 pub const AntflyType = antfly_indexes_openapi.AntflyType;
@@ -5758,7 +5513,7 @@ pub const ExternalIoProtocol = enum {
 
 /// One unit of a rich document extraction seed. Only data the caller has is recorded; nothing absent (coordinates, timing) is fabricated. Unit ids are `<unit_type>:<ordinal>`, numbered from 000001 in order. A page repair retains the published unit id and original page geometry. Its additional string fields `reader_model` and `reader_revision` name the reader that produced the replacement text.
 pub const ExtractionUnitSeed = struct {
-    text: []const u8,
+    text: ?[]const u8 = null,
     /// Defaults to `page` with a page number, `transcript` with spans, else `document` (the plain text route's unit).
     unit_type: ?[]const u8 = null,
     page_number: ?i64 = null,
@@ -5775,10 +5530,11 @@ pub const ExtractionUnitSeed = struct {
     reader_model: ?[]const u8 = null,
     /// Required only for page repair. Caller-asserted immutable reader revision.
     reader_revision: ?[]const u8 = null,
+    review: ?PdfPageFragmentReview = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "text", "text", false },
+        .{ "text", "text", true },
         .{ "unit_type", "unit_type", true },
         .{ "page_number", "page_number", true },
         .{ "page_label", "page_label", true },
@@ -5789,6 +5545,7 @@ pub const ExtractionUnitSeed = struct {
         .{ "text_blocks", "text_blocks", true },
         .{ "reader_model", "reader_model", true },
         .{ "reader_revision", "reader_revision", true },
+        .{ "review", "review", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -5801,8 +5558,10 @@ pub const ExtractionUnitSeed = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
-        try jw.objectField("text");
-        try jw.write(self.text);
+        if (self.text) |value| {
+            try jw.objectField("text");
+            try jw.write(value);
+        }
         if (self.unit_type) |value| {
             try jw.objectField("unit_type");
             try jw.write(value);
@@ -5841,6 +5600,10 @@ pub const ExtractionUnitSeed = struct {
         }
         if (self.reader_revision) |value| {
             try jw.objectField("reader_revision");
+            try jw.write(value);
+        }
+        if (self.review) |value| {
+            try jw.objectField("review");
             try jw.write(value);
         }
         try jw.endObject();
@@ -6227,6 +5990,17 @@ pub const GlobalStatefulQueryRequest = struct {
     table: ?[]const u8 = null,
     /// Canonical public query AST. Prefer this field for new clients. Boolean clauses are normalized before planning: - `bool.must` is scoring query input. - `bool.filter` is non-scoring query input. - `bool.must_not` is non-scoring exclusion query input. Filter branches accept the same query variants as `filter_query` and `exclusion_query`. Structured clauses use the native document-value path; text clauses are resolved through the text index before scoring.
     query: ?std.json.Value = null,
+    /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
+    retrievers: ?std.json.ArrayHashMap(QueryRetriever) = null,
+    fusion: ?QueryFusion = null,
+    /// Ordered stages over the fused candidates, each at most once, run in the order given: a `graph_metric` blend, a `model` cross-encoder and an `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
+    rerank: ?[]const QueryRerankStage = null,
+    /// Named computed values returned in `_computed`, in the `select` grammar (ProjectionExpression). Pure expressions run after paging. Inference calls (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional arguments of the SQL functions, for example `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"}, {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values that `post_filter`, `order_by` or an aggregation reference run over the candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path `_computed.<name>`. Replaces `select` and `evaluate.compute`.
+    computed: ?std.json.Value = null,
+    /// Predicate over computed values, applied after ranking and after aggregations, as in Elasticsearch: hits are filtered, facet counts are not. Requires an `evaluate` rerank stage. Uses the `evaluate.where` grammar.
+    post_filter: ?std.json.Value = null,
+    /// Named graph operations; replaces `graph_queries`. Start selectors may reference `$hits` (the final page), `$fused` (fused candidates before reranking), `$retrievers.<name>` and `$graph.<name>`.
+    graph: ?antfly_indexes_openapi.GraphQueries = null,
     /// Antfly query for full-text search. Supports all Antfly query types. See specs/openapi/antfly/query.yaml for complete type definitions. Examples: - Simple: `{"query": "computer"}` - Field-specific: `{"query": "body:computer"}` - Boolean: `{"query": "+artificial +intelligence"}` - Range: `{"query": "year:>2020"}` - Phrase: `{"query": "\"exact phrase\""}`
     full_text_search: ?RawQuery = null,
     /// Full-text index used by `full_text_search` and by scoring text clauses in `query`. Use this to query a named document- or artifact-backed full-text index. The selected index must exist and have type `full_text`. Omit this field to use the table's active schema full-text index, preserving v0.2 behavior. Structured document filters continue to use the active schema index even when retrieval uses a named artifact index. This selector is invalid without `full_text_search` or a scoring text clause in `query` and receives HTTP 422. This semantic relationship is enforced after the recursive query AST is normalized; OpenAPI presence checks cannot accurately distinguish scoring clauses from filter-only or exclusion-only trees.
@@ -6237,7 +6011,7 @@ pub const GlobalStatefulQueryRequest = struct {
     embedding_template: ?[]const u8 = null,
     /// Embedding index names selected for `semantic_search` or explicit `embeddings`. Dense and sparse indexes are supported when the corresponding query representation is supplied. Provisioned deployments require at least one index for `semantic_search`; serverless may infer its single published dense index when this field is omitted. When `embeddings` is supplied without this field, the embedding map keys select the indexes. Provisioned results from multiple indexes are merged using RRF. Serverless currently executes at most one dense and one sparse index per request; it rejects multiple same-kind selectors and omitted selectors when more than one corresponding index is published rather than choosing an index by catalog order.
     indexes: ?[]const []const u8 = null,
-    /// Filter results by key prefix. Only returns documents whose keys start with this string. Applied before scoring to improve performance. Common use cases: - Multi-tenant filtering: `"tenant:acme:"` - User-specific data: `"user:123:"` - Document type filtering: `"article:"`
+    /// Filter results by key prefix. Only returns documents whose keys start with this string. Applied before scoring to improve performance. The prefix is the literal key text, not base64. Prefer `{"prefix": {"field": "_id", "value": "tenant:acme:"}}` inside `query`, which lowers to this field. Common use cases: - Multi-tenant filtering: `"tenant:acme:"` - User-specific data: `"user:123:"` - Document type filtering: `"article:"`
     filter_prefix: ?[]const u8 = null,
     /// Antfly query applied as an AND condition. Documents must match both the main query and this filter. Applied before scoring for better performance. See specs/openapi/antfly/query.yaml for complete type definitions. Use for: - Status filtering: `"status:published"` - Date ranges: `"created_at:>2023-01-01"` - Category filtering: `"+category:technology +language:en"` - Geo bounding boxes: `{"geo_bbox":{"field":"location","min_lat":-1,"min_lon":179.5,"max_lat":1,"max_lon":-179.5}}` For structured `geo_bbox`, `min_lon > max_lon` intentionally represents a bounding box that crosses the antimeridian.
     filter_query: ?RawQuery = null,
@@ -6279,27 +6053,20 @@ pub const GlobalStatefulQueryRequest = struct {
     count: ?bool = null,
     /// If true, includes detailed execution profiling in the response. Adds a `profile` object with per-phase timing breakdowns, shard statistics, join metadata, reranker stats, and merge details. Has minor performance overhead — not recommended for production traffic.
     profile: ?bool = null,
-    /// Optional reranker configuration to improve result relevance. Rerankers use cross-encoder models that score query-document pairs directly, providing more accurate relevance scores than embedding similarity alone. **When to use:** - Results need high precision (e.g., RAG, question answering) - You have semantic or hybrid search results to refine - Latency trade-off is acceptable (reranking adds 100-500ms typically) **Best practice:** Set `candidate_count` to the bounded retrieval window (often 50-100) and use the query `limit` for the final page size. Antfly retrieves and globally merges that window, calls the reranker once, then applies pruning, offset, and limit at the coordinator. Example: ```json { "provider": "antfly", "model": "cross-encoder/ms-marco-MiniLM-L-6-v2", "field": "content" } ```
+    /// Optional reranker configuration to improve result relevance. Rerankers use cross-encoder models that score query-document pairs directly, providing more accurate relevance scores than embedding similarity alone. **When to use:** - Results need high precision (e.g., RAG, question answering) - You have semantic or hybrid search results to refine - Latency trade-off is acceptable (reranking adds 100-500ms typically) **Best practice:** Set `candidate_count` to the bounded retrieval window (often 50-100) and use the query `limit` for the final page size. Antfly retrieves and globally merges that window, calls the reranker once, then applies pruning, offset, and limit at the coordinator. Embedded storage queries (Antfly Lite and the C API) have no coordinator and reject `reranker`. Example: ```json { "provider": "antfly", "model": "cross-encoder/ms-marco-MiniLM-L-6-v2", "field": "content" } ```
     reranker: ?antfly_reranking_openapi.RerankerConfig = null,
     /// Direct top-k read from a published graph metric generation. Results are returned in graph_metric_results under the requested name or the metric name when no explicit name is supplied. Supplying seed_nodes switches a pagerank metric to query-seeded personalized PageRank computed at query time; that form requires metric_freshness=fresh because published generations are global-only.
     graph_metric: ?antfly_indexes_openapi.GraphMetricQuery = null,
     /// Blend a published graph metric feature into ordinary search hit scores. Requests may require either any published generation or a generation that is fresh with respect to graph writes. Supplying seed_nodes switches a pagerank metric to a query-seeded personalized PageRank blend computed at query time; that form requires metric_freshness=fresh. Retrieval-agent queries may opt in to automatic seeding with auto_seed=true, which seeds the blend from the query's literal graph-search start keys; only valid for pagerank metrics with metric_freshness=fresh. Caller-supplied seed_nodes always take precedence and are never overwritten.
     graph_metric_rerank: ?antfly_indexes_openapi.GraphMetricRerank = null,
-    analyses: ?Analyses = null,
     /// Declarative graph matching, traversal, and path queries. A nested node `filter` is a typed, non-scoring stored-document predicate. It shares familiar scalar syntax with document queries but deliberately excludes analyzer-backed and index-only clauses. A request may contain at most 64 named graph operations, of which at most 8 may be named `match` operations. Each operation key is a GraphIdentifier under the versioned policy published in the GraphIdentifier schema. Put multiple counts over one pattern in the same `match` return object so they share one complete anchor scan.
     graph_queries: ?antfly_indexes_openapi.GraphQueries = null,
-    /// Not supported on queries, which do not generate text; requests that set it are rejected. Set `document_renderer` on a retrieval agent request to control how documents appear in the generation prompt.
-    document_renderer: ?[]const u8 = null,
-    /// Optional result pruning configuration to filter low-relevance results. Pruning helps detect "elbows" in score distributions and removes results that are significantly worse than top matches. It runs once on globally merged results, after optional reranking and before the final offset/limit page is selected. **Common patterns:** - RAG queries: Use `max_score_gap_percent: 30` to stop at quality drop-offs - Strict matching: Use `min_score_ratio: 0.7` for high-quality results only - Combine both for best results Example: ```json { "min_score_ratio": 0.5, "max_score_gap_percent": 25.0, "min_absolute_score": 0.3 } ```
+    /// Optional result pruning configuration to filter low-relevance results. Pruning helps detect "elbows" in score distributions and removes results that are significantly worse than top matches. It runs once on globally merged results, after optional reranking and before the final offset/limit page is selected. Embedded storage queries (Antfly Lite and the C API) reject `pruner`. **Common patterns:** - RAG queries: Use `max_score_gap_percent: 30` to stop at quality drop-offs - Strict matching: Use `min_score_ratio: 0.7` for high-quality results only - Combine both for best results Example: ```json { "min_score_ratio": 0.5, "max_score_gap_percent": 25.0, "min_absolute_score": 0.3 } ```
     pruner: ?antfly_indexes_openapi.Pruner = null,
     /// Cross-table join configuration for combining results from multiple tables. Joins allow you to enrich query results with data from related tables, similar to SQL JOINs but optimized for distributed execution. **Join Types:** - `inner`: Only return rows that have matches in both tables - `left`: Return all rows from the primary table, with NULL for non-matching right rows - `right`: Return all rows from the joined table, with NULL for non-matching left rows **Join Strategies** (auto-selected based on table sizes): - `broadcast`: Small table broadcast to all shards (best for dimension tables < 10MB) - `index_lookup`: Batch key lookups using indexes (best for selective joins) - `shuffle`: Hash-partition both tables (best for large-large joins) **Example - Enrich orders with customer data:** ```json { "table": "orders", "full_text_search": {"query": "status:pending"}, "join": { "right_table": "customers", "join_type": "inner", "on": { "left_field": "customer_id", "right_field": "id" }, "right_filters": { "filter_query": {"query": "tier:premium"} } }, "fields": ["order_id", "amount", "customers.name", "customers.email"] } ``` **Multi-way joins** (nested): ```json { "table": "orders", "join": { "right_table": "customers", "on": {"left_field": "customer_id", "right_field": "id"}, "nested_join": { "right_table": "addresses", "on": {"left_field": "customers.address_id", "right_field": "id"} } } } ``` **Performance Tips:** - Filter the driving table first to reduce join input size - Put the smaller table on the right side for broadcast joins - Use indexed fields in join conditions for index_lookup strategy - Limit result fields to reduce data transfer
     join: ?JoinClause = null,
     /// Map of table name to foreign data source configuration for query-time federated access. When a table name referenced in this query (or in a join's `right_table`) appears as a key here, the query is routed to the external database instead of Antfly shards. This enables joining Antfly search results with structured relational data (customer records, product catalogs, etc.) without ingesting that data into Antfly. **Supported operations on foreign tables:** filter_query, filter_prefix, field selection, order_by, limit/offset, joins (including nested joins and joins between two foreign tables), and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422. **Not supported when the foreign table drives the query:** full_text_search, semantic_search, graph_queries, reranker, search_after. **Example - Join Antfly products with Postgres customers:** ```json { "table": "products", "full_text_search": {"query": "category:electronics"}, "join": { "right_table": "pg_customers", "on": {"left_field": "customer_id", "right_field": "id"} }, "foreign_sources": { "pg_customers": { "type": "postgres", "dsn": "${secret:pg_dsn}", "postgres_table": "customers" } } } ```
     foreign_sources: ?std.json.ArrayHashMap(ForeignSource) = null,
-    /// Deprecated compatibility alias for the v0.2 graph query contract. Use `graph_queries`; requests containing both fields are rejected. Legacy operation names remain opaque and byte-for-byte compatible; canonical GraphIdentifier rules apply only to `graph_queries`. The request-wide limit of 64 operations also applies here to bound execution work during the compatibility window.
-    graph_searches: ?std.json.ArrayHashMap(antfly_indexes_openapi.LegacyGraphQuery) = null,
-    /// Deprecated compatibility behavior for `graph_searches`. Canonical `graph_queries` return independently typed, potentially table-qualified identities and cannot be combined with this field. Strategy for merging legacy graph results with search results: - union: Include nodes from both search and graph results - intersection: Only include nodes appearing in both
-    expand_strategy: ?[]const u8 = null,
     source: ?ComposedQuerySource = null,
     /// Explicit reciprocal rank scoring across source lists after visibility resolution. Required for score ordering; shared corpus BM25 is not implemented. Constant 60, equal source weights.
     source_ranking: ?[]const u8 = null,
@@ -6315,6 +6082,12 @@ pub const GlobalStatefulQueryRequest = struct {
         .{ "table_target", "table_target", true },
         .{ "table", "table", true },
         .{ "query", "query", true },
+        .{ "retrievers", "retrievers", true },
+        .{ "fusion", "fusion", true },
+        .{ "rerank", "rerank", true },
+        .{ "computed", "computed", true },
+        .{ "post_filter", "post_filter", true },
+        .{ "graph", "graph", false },
         .{ "full_text_search", "full_text_search", true },
         .{ "full_text_index", "full_text_index", true },
         .{ "semantic_search", "semantic_search", true },
@@ -6345,14 +6118,10 @@ pub const GlobalStatefulQueryRequest = struct {
         .{ "reranker", "reranker", false },
         .{ "graph_metric", "graph_metric", false },
         .{ "graph_metric_rerank", "graph_metric_rerank", false },
-        .{ "analyses", "analyses", true },
         .{ "graph_queries", "graph_queries", false },
-        .{ "document_renderer", "document_renderer", true },
         .{ "pruner", "pruner", false },
         .{ "join", "join", true },
         .{ "foreign_sources", "foreign_sources", true },
-        .{ "graph_searches", "graph_searches", true },
-        .{ "expand_strategy", "expand_strategy", true },
         .{ "source", "source", true },
         .{ "source_ranking", "source_ranking", true },
         .{ "source_cursor", "source_cursor", true },
@@ -6395,6 +6164,33 @@ pub const GlobalStatefulQueryRequest = struct {
         if (self.query) |value| {
             try jw.objectField("query");
             try jw.write(value);
+        }
+        if (self.retrievers) |value| {
+            try jw.objectField("retrievers");
+            try jw.write(value);
+        }
+        if (self.fusion) |value| {
+            try jw.objectField("fusion");
+            try jw.write(value);
+        }
+        if (self.rerank) |value| {
+            try jw.objectField("rerank");
+            try jw.write(value);
+        }
+        if (self.computed) |value| {
+            try jw.objectField("computed");
+            try jw.write(value);
+        }
+        if (self.post_filter) |value| {
+            try jw.objectField("post_filter");
+            try jw.write(value);
+        }
+        if (self.graph) |value| {
+            try jw.objectField("graph");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("graph");
+            try jw.write(@as(?u8, null));
         }
         if (self.full_text_search) |value| {
             try jw.objectField("full_text_search");
@@ -6528,20 +6324,12 @@ pub const GlobalStatefulQueryRequest = struct {
             try jw.objectField("graph_metric_rerank");
             try jw.write(@as(?u8, null));
         }
-        if (self.analyses) |value| {
-            try jw.objectField("analyses");
-            try jw.write(value);
-        }
         if (self.graph_queries) |value| {
             try jw.objectField("graph_queries");
             try jw.write(value);
         } else if (jw.options.emit_null_optional_fields) {
             try jw.objectField("graph_queries");
             try jw.write(@as(?u8, null));
-        }
-        if (self.document_renderer) |value| {
-            try jw.objectField("document_renderer");
-            try jw.write(value);
         }
         if (self.pruner) |value| {
             try jw.objectField("pruner");
@@ -6556,14 +6344,6 @@ pub const GlobalStatefulQueryRequest = struct {
         }
         if (self.foreign_sources) |value| {
             try jw.objectField("foreign_sources");
-            try jw.write(value);
-        }
-        if (self.graph_searches) |value| {
-            try jw.objectField("graph_searches");
-            try jw.write(value);
-        }
-        if (self.expand_strategy) |value| {
-            try jw.objectField("expand_strategy");
             try jw.write(value);
         }
         if (self.source) |value| {
@@ -7721,14 +7501,18 @@ pub const HierarchyEvidence = struct {
     }
 };
 
+/// Specify exactly one of `field` or `level`.
 pub const HierarchyGroupBy = struct {
+    /// Collapse matches on this hierarchy column; replaces `level`.
+    field: ?[]const u8 = null,
     /// Hierarchy level used to group the records matched by the targeted index. Unit groups are relevance-ranked and do not accept `order_by`, `search_after`, or `search_before`; use `hierarchy.children` for sequential, cursor-paginated unit traversal.
-    level: []const u8,
+    level: ?[]const u8 = null,
     matches: ?HierarchyMatches = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "level", "level", false },
+        .{ "field", "field", true },
+        .{ "level", "level", true },
         .{ "matches", "matches", true },
     };
 
@@ -7742,8 +7526,14 @@ pub const HierarchyGroupBy = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
-        try jw.objectField("level");
-        try jw.write(self.level);
+        if (self.field) |value| {
+            try jw.objectField("field");
+            try jw.write(value);
+        }
+        if (self.level) |value| {
+            try jw.objectField("level");
+            try jw.write(value);
+        }
         if (self.matches) |value| {
             try jw.objectField("matches");
             try jw.write(value);
@@ -8257,7 +8047,7 @@ pub const JoinCondition = struct {
 pub const JoinFilters = struct {
     /// Antfly query to filter rows before joining.
     filter_query: ?RawQuery = null,
-    /// Key prefix filter for the table.
+    /// Key prefix filter for the table, as literal key text.
     filter_prefix: ?[]const u8 = null,
     /// Maximum number of rows to include from this table.
     limit: ?i64 = null,
@@ -9553,15 +9343,19 @@ pub const NamespaceCatalogRecord = struct {
     }
 };
 
-pub const Path = antfly_indexes_openapi.Path;
+/// A partial page repair seed. Its unit contains only page_number and review. Keeps the original OCR status. Empty fragments withdraw previously reviewed text.
+pub const PdfPageFragmentReview = struct {
+    pdf_sha256: []const u8,
+    reviewer: []const u8,
+    fragments: []const PdfPageReviewFragment,
+};
 
-pub const PathEdge = antfly_indexes_openapi.PathEdge;
-
-pub const PathFindRequest = antfly_indexes_openapi.PathFindRequest;
-
-pub const PathFindResult = antfly_indexes_openapi.PathFindResult;
-
-pub const PathFindWeightMode = antfly_indexes_openapi.PathFindWeightMode;
+pub const PdfPageReviewFragment = struct {
+    /// One legible line. Combined review text including separators is limited to 64 KiB.
+    text: []const u8,
+    /// Normalized left, top, right and bottom on the displayed, composited page.
+    bbox: []const f64,
+};
 
 /// Specify exactly one of a legacy literal resource or a structured table_target; table_target requires resource_type table.
 pub const Permission = struct {
@@ -9662,7 +9456,7 @@ pub const PrivacyScanRequest = antfly_privacy_openapi.PrivacyScanRequest;
 
 pub const PrivacyStatus = antfly_privacy_openapi.PrivacyStatus;
 
-/// Exactly one expression node: literal, field, ref, param, call with args, case with optional else, cast, or a binary operator. Pure expressions lower to the same typed scalar IR as SQL SELECT and CASE. AI/provider calls remain in evaluate, never execute implicitly in select. value_identity(field) returns an opaque identity for a present logical value (including JSON null); missing has no identity. is_missing(field) distinguishes missing from present null. Identity reads require the same authorization and retained source revision as value reads. Metadata may accelerate them; unsupported/old metadata falls back to ordinary reads. Untaken CASE branches do not load fields or evaluate erroring calls. Supported binary nodes include eq, neq, lt, lte, gt, gte, is_distinct_from, is_not_distinct_from, and, or, add, subtract, multiply, divide and concat. Expressions are limited to depth 64 including referenced aliases, and 8192 nodes per request. Alias dependencies are acyclic; each alias is a requested output and is evaluated once per row.
+/// Exactly one expression node: literal, field, ref, param, call with args, case with optional else, cast, or a binary operator. Pure expressions lower to the same typed scalar IR as SQL SELECT and CASE. AI/provider calls remain in evaluate, never execute implicitly in select. value_identity(field) returns an opaque identity for a present logical value (including JSON null); missing has no identity. is_missing(field) distinguishes missing from present null. Identity reads require the same authorization and retained source revision as value reads. Metadata may accelerate them; unsupported/old metadata falls back to ordinary reads. Untaken CASE branches do not load fields or evaluate erroring calls. Supported binary nodes are eq, neq, lt, lte, gt, gte, is_distinct_from, is_not_distinct_from, and, or, add, subtract, multiply, divide, modulo, concat, like, ilike, json_get and json_text. like and ilike follow SQL LIKE and ILIKE; json_get and json_text follow the SQL -> and ->> operators. Expressions are limited to depth 64 including referenced aliases, and 8192 nodes per request. Alias dependencies are acyclic; each alias is a requested output and is evaluated once per row.
 pub const ProjectionExpression = std.json.Value;
 
 /// Statistics from token-based document pruning
@@ -10061,20 +9855,22 @@ pub const QueryConflictError = union(enum) {
 /// A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies.
 pub const QueryDependencyError = struct {
     code: []const u8,
-    /// Legacy alias of code. Use code for programmatic handling.
-    @"error": []const u8,
     message: []const u8,
     retryable: bool,
 };
 
-/// Evaluate expressions after global retrieval merging, before final offset/limit. Candidates require candidate_count; matches require max_rows and fail if the full qualifying population exceeds that budget. Cursor pagination, reranking, pruning, and ordinary aggregations cannot be combined with evaluation. NULL inputs skip inference; errors fail.
+/// Evaluate expressions after global retrieval merging, before final offset/limit. Candidates require candidate_count; matches require max_rows and fail if the full qualifying population exceeds that budget. Cursor pagination, pruning, and ordinary aggregations cannot be combined with evaluation. A reranker may order the candidates first (candidates scope only). NULL inputs skip inference; errors fail. Evaluation working memory is bounded at 64 MiB per request; exceeding it fails with a decision limit error instead of returning partial results. Embedded storage queries reject evaluation.
 pub const QueryEvaluation = struct {
     /// Evaluate completed bindings of this named graph MATCH instead of retrieval hits. Fields use alias.document.path or alias.key. Existing graph aggregates cannot be combined with this stage.
     graph_query: ?[]const u8 = null,
     scope: []const u8,
+    /// Rows evaluation aggregations count. `accepted` (default) counts rows `where` accepts; `evaluated` counts every evaluated row, so `where` narrows hits but not facets.
+    aggregation_scope: ?[]const u8 = null,
     candidate_count: ?i64 = null,
     max_rows: ?i64 = null,
-    compute: std.json.ArrayHashMap(QueryExpression),
+    compute: ?std.json.ArrayHashMap(QueryExpression) = null,
+    /// Pure named values in the `select` grammar, computed on the SQL scalar engine before `compute`. `compute`, `where`, `order_by` and `aggregations` may reference them. Requires `compute` or `projection`; not valid with `graph_query`.
+    projection: ?std.json.ArrayHashMap(ProjectionExpression) = null,
     /// Exactly one of eq, neq, lt, lte, gt, gte (two expressions), is_null (expression), not (predicate), and, or (predicate arrays). Comparisons propagate NULL.
     where: ?std.json.ArrayHashMap(std.json.Value) = null,
     order_by: ?[]const std.json.Value = null,
@@ -10084,9 +9880,11 @@ pub const QueryEvaluation = struct {
     pub const openApiFieldMetadata = .{
         .{ "graph_query", "graph_query", true },
         .{ "scope", "scope", false },
+        .{ "aggregation_scope", "aggregation_scope", true },
         .{ "candidate_count", "candidate_count", true },
         .{ "max_rows", "max_rows", true },
-        .{ "compute", "compute", false },
+        .{ "compute", "compute", true },
+        .{ "projection", "projection", true },
         .{ "where", "where", true },
         .{ "order_by", "order_by", true },
         .{ "aggregations", "aggregations", true },
@@ -10108,6 +9906,10 @@ pub const QueryEvaluation = struct {
         }
         try jw.objectField("scope");
         try jw.write(self.scope);
+        if (self.aggregation_scope) |value| {
+            try jw.objectField("aggregation_scope");
+            try jw.write(value);
+        }
         if (self.candidate_count) |value| {
             try jw.objectField("candidate_count");
             try jw.write(value);
@@ -10116,8 +9918,14 @@ pub const QueryEvaluation = struct {
             try jw.objectField("max_rows");
             try jw.write(value);
         }
-        try jw.objectField("compute");
-        try jw.write(self.compute);
+        if (self.compute) |value| {
+            try jw.objectField("compute");
+            try jw.write(value);
+        }
+        if (self.projection) |value| {
+            try jw.objectField("projection");
+            try jw.write(value);
+        }
         if (self.where) |value| {
             try jw.objectField("where");
             try jw.write(value);
@@ -10134,12 +9942,62 @@ pub const QueryEvaluation = struct {
     }
 };
 
+/// Inference over the candidates. Computed values that need it come from `computed`; `post_filter` and `_computed` orders and aggregations apply here.
+pub const QueryEvaluationStage = struct {
+    scope: []const u8,
+    candidate_count: ?i64 = null,
+    max_rows: ?i64 = null,
+    /// Evaluate completed bindings of this named graph MATCH instead of hits.
+    graph_query: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "scope", "scope", false },
+        .{ "candidate_count", "candidate_count", true },
+        .{ "max_rows", "max_rows", true },
+        .{ "graph_query", "graph_query", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("scope");
+        try jw.write(self.scope);
+        if (self.candidate_count) |value| {
+            try jw.objectField("candidate_count");
+            try jw.write(value);
+        }
+        if (self.max_rows) |value| {
+            try jw.objectField("max_rows");
+            try jw.write(value);
+        }
+        if (self.graph_query) |value| {
+            try jw.objectField("graph_query");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Execution controls; these affect admitted work, never predicate meaning or read freshness.
 pub const QueryExecution = struct {
+    /// Query deadline in milliseconds; replaces top-level `timeout_ms`.
+    timeout_ms: ?i64 = null,
+    /// Include per-phase execution profiling; replaces top-level `profile`.
+    profile: ?bool = null,
     value_verification: ?ValueVerification = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "timeout_ms", "timeout_ms", true },
+        .{ "profile", "profile", true },
         .{ "value_verification", "value_verification", true },
     };
 
@@ -10153,6 +10011,14 @@ pub const QueryExecution = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.timeout_ms) |value| {
+            try jw.objectField("timeout_ms");
+            try jw.write(value);
+        }
+        if (self.profile) |value| {
+            try jw.objectField("profile");
+            try jw.write(value);
+        }
         if (self.value_verification) |value| {
             try jw.objectField("value_verification");
             try jw.write(value);
@@ -10175,7 +10041,58 @@ pub const QueryFilterError = struct {
     retryable: bool,
 };
 
-/// Returns direct index matches with optional projected ancestor context, or groups those matches at a hierarchy level through `group_by`. A group's nested `matches` projection is independently bounded and defaults to three hits while the top-level `limit` continues to control the number of groups. `children` is a separate sequential-browsing operation. It enumerates every unit in the selected source revision, including units with no searchable chunk, and uses the top-level `_sort`/`search_after` cursor contract. For member traversal, `filter_query` applies to source parents before any artifact enumeration; it never filters member payloads or changes the member pagination order. Ancestor and nested-match field projections are always explicit to keep response size predictable. The presence of this object selects the canonical contract: without `group_by` or `children`, including when the object is empty, direct index matches are returned. `ancestors` only controls projected context and never changes result cardinality. Omit `hierarchy` entirely to retain the v0.2-compatible implicit source-grouped result shape.
+/// Combines retriever lists; replaces `merge_config`.
+pub const QueryFusion = struct {
+    method: ?antfly_indexes_openapi.MergeStrategy = null,
+    /// RRF rank constant (1/(k+rank)); defaults to 60.
+    k: ?f64 = null,
+    /// RSF normalization window; defaults to `limit`.
+    window_size: ?i64 = null,
+    /// Weights keyed by retriever name; unspecified retrievers weigh 1.0.
+    weights: ?std.json.ArrayHashMap(f64) = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "method", "method", false },
+        .{ "k", "k", true },
+        .{ "window_size", "window_size", true },
+        .{ "weights", "weights", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.method) |value| {
+            try jw.objectField("method");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("method");
+            try jw.write(@as(?u8, null));
+        }
+        if (self.k) |value| {
+            try jw.objectField("k");
+            try jw.write(value);
+        }
+        if (self.window_size) |value| {
+            try jw.objectField("window_size");
+            try jw.write(value);
+        }
+        if (self.weights) |value| {
+            try jw.objectField("weights");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Returns direct index matches with optional projected ancestor context, or groups those matches at a hierarchy level through `group_by`. A group's nested `matches` projection is independently bounded and defaults to three hits while the top-level `limit` continues to control the number of groups. `children` is a separate sequential-browsing operation. It enumerates every unit in the selected source revision, including units with no searchable chunk, and uses the top-level `_sort`/`search_after` cursor contract. For member traversal, `filter_query` applies to source parents before any artifact enumeration; it never filters member payloads or changes the member pagination order. Ancestor and nested-match field projections are always explicit to keep response size predictable. The presence of this object selects the canonical contract: without `group_by` or `children`, including when the object is empty, direct index matches are returned. `ancestors` only controls projected context and never changes result cardinality. Omitting `hierarchy` also returns direct index matches.
 pub const QueryHierarchy = struct {
     group_by: ?HierarchyGroupBy = null,
     ancestors: ?HierarchyAncestors = null,
@@ -10273,7 +10190,7 @@ pub const QueryHit = struct {
     /// Optional score provenance for ranking features applied to this hit.
     _score_details: ?QueryScoreDetails = null,
     _source: ?std.json.ArrayHashMap(std.json.Value) = null,
-    /// Stable ancestry envelope for derived document hierarchy hits. Present when the hit is a derived unit/chunk/embedding artifact or when a source-level group includes nested matches. Standard fields include `level`, `parent_doc_key`, optional `parent_unit_id`, `artifact` or `matched_artifact`, `matches`, and `ancestors` with response-local or requested DB-backed source/unit context when available. V0.2-compatible implicit rollup requests continue to use the deprecated `chunks` field instead of `matches`.
+    /// Stable ancestry envelope for derived document hierarchy hits. Present when the hit is a derived unit/chunk/embedding artifact or when a source-level group includes nested matches. Standard fields include `level`, `parent_doc_key`, optional `parent_unit_id`, `artifact` or `matched_artifact`, `matches`, and `ancestors` with response-local or requested DB-backed source/unit context when available.
     hierarchy: ?QueryHitHierarchy = null,
     /// Sort key values for this hit. Pass as search_after or search_before to paginate to the next/previous page. Values preserve their JSON types. Present for ordered result pages, including cursor-only requests whose effective order is `_id` ascending.
     _sort: ?[]const std.json.Value = null,
@@ -10367,8 +10284,6 @@ pub const QueryHitHierarchy = struct {
     position: ?[]const u8 = null,
     /// Composite source hierarchy revision to which the position and cursor are bound.
     revision: ?[]const u8 = null,
-    /// Deprecated child chunk hits included by the v0.2-compatible implicit source rollup.
-    chunks: ?[]const HierarchyMatchHit = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -10382,7 +10297,6 @@ pub const QueryHitHierarchy = struct {
         .{ "matches", "matches", true },
         .{ "position", "position", true },
         .{ "revision", "revision", true },
-        .{ "chunks", "chunks", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -10433,10 +10347,6 @@ pub const QueryHitHierarchy = struct {
         }
         if (self.revision) |value| {
             try jw.objectField("revision");
-            try jw.write(value);
-        }
-        if (self.chunks) |value| {
-            try jw.objectField("chunks");
             try jw.write(value);
         }
         try jw.endObject();
@@ -10647,6 +10557,17 @@ pub const QueryRequest = struct {
     table: ?[]const u8 = null,
     /// Canonical public query AST. Prefer this field for new clients. Boolean clauses are normalized before planning: - `bool.must` is scoring query input. - `bool.filter` is non-scoring query input. - `bool.must_not` is non-scoring exclusion query input. Filter branches accept the same query variants as `filter_query` and `exclusion_query`. Structured clauses use the native document-value path; text clauses are resolved through the text index before scoring.
     query: ?std.json.Value = null,
+    /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
+    retrievers: ?std.json.ArrayHashMap(QueryRetriever) = null,
+    fusion: ?QueryFusion = null,
+    /// Ordered stages over the fused candidates, each at most once, run in the order given: a `graph_metric` blend, a `model` cross-encoder and an `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
+    rerank: ?[]const QueryRerankStage = null,
+    /// Named computed values returned in `_computed`, in the `select` grammar (ProjectionExpression). Pure expressions run after paging. Inference calls (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional arguments of the SQL functions, for example `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"}, {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values that `post_filter`, `order_by` or an aggregation reference run over the candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path `_computed.<name>`. Replaces `select` and `evaluate.compute`.
+    computed: ?std.json.Value = null,
+    /// Predicate over computed values, applied after ranking and after aggregations, as in Elasticsearch: hits are filtered, facet counts are not. Requires an `evaluate` rerank stage. Uses the `evaluate.where` grammar.
+    post_filter: ?std.json.Value = null,
+    /// Named graph operations; replaces `graph_queries`. Start selectors may reference `$hits` (the final page), `$fused` (fused candidates before reranking), `$retrievers.<name>` and `$graph.<name>`.
+    graph: ?antfly_indexes_openapi.GraphQueries = null,
     /// Antfly query for full-text search. Supports all Antfly query types. See specs/openapi/antfly/query.yaml for complete type definitions. Examples: - Simple: `{"query": "computer"}` - Field-specific: `{"query": "body:computer"}` - Boolean: `{"query": "+artificial +intelligence"}` - Range: `{"query": "year:>2020"}` - Phrase: `{"query": "\"exact phrase\""}`
     full_text_search: ?RawQuery = null,
     /// Full-text index used by `full_text_search` and by scoring text clauses in `query`. Use this to query a named document- or artifact-backed full-text index. The selected index must exist and have type `full_text`. Omit this field to use the table's active schema full-text index, preserving v0.2 behavior. Structured document filters continue to use the active schema index even when retrieval uses a named artifact index. This selector is invalid without `full_text_search` or a scoring text clause in `query` and receives HTTP 422. This semantic relationship is enforced after the recursive query AST is normalized; OpenAPI presence checks cannot accurately distinguish scoring clauses from filter-only or exclusion-only trees.
@@ -10657,7 +10578,7 @@ pub const QueryRequest = struct {
     embedding_template: ?[]const u8 = null,
     /// Embedding index names selected for `semantic_search` or explicit `embeddings`. Dense and sparse indexes are supported when the corresponding query representation is supplied. Provisioned deployments require at least one index for `semantic_search`; serverless may infer its single published dense index when this field is omitted. When `embeddings` is supplied without this field, the embedding map keys select the indexes. Provisioned results from multiple indexes are merged using RRF. Serverless currently executes at most one dense and one sparse index per request; it rejects multiple same-kind selectors and omitted selectors when more than one corresponding index is published rather than choosing an index by catalog order.
     indexes: ?[]const []const u8 = null,
-    /// Filter results by key prefix. Only returns documents whose keys start with this string. Applied before scoring to improve performance. Common use cases: - Multi-tenant filtering: `"tenant:acme:"` - User-specific data: `"user:123:"` - Document type filtering: `"article:"`
+    /// Filter results by key prefix. Only returns documents whose keys start with this string. Applied before scoring to improve performance. The prefix is the literal key text, not base64. Prefer `{"prefix": {"field": "_id", "value": "tenant:acme:"}}` inside `query`, which lowers to this field. Common use cases: - Multi-tenant filtering: `"tenant:acme:"` - User-specific data: `"user:123:"` - Document type filtering: `"article:"`
     filter_prefix: ?[]const u8 = null,
     /// Antfly query applied as an AND condition. Documents must match both the main query and this filter. Applied before scoring for better performance. See specs/openapi/antfly/query.yaml for complete type definitions. Use for: - Status filtering: `"status:published"` - Date ranges: `"created_at:>2023-01-01"` - Category filtering: `"+category:technology +language:en"` - Geo bounding boxes: `{"geo_bbox":{"field":"location","min_lat":-1,"min_lon":179.5,"max_lat":1,"max_lon":-179.5}}` For structured `geo_bbox`, `min_lon > max_lon` intentionally represents a bounding box that crosses the antimeridian.
     filter_query: ?RawQuery = null,
@@ -10699,18 +10620,15 @@ pub const QueryRequest = struct {
     count: ?bool = null,
     /// If true, includes detailed execution profiling in the response. Adds a `profile` object with per-phase timing breakdowns, shard statistics, join metadata, reranker stats, and merge details. Has minor performance overhead — not recommended for production traffic.
     profile: ?bool = null,
-    /// Optional reranker configuration to improve result relevance. Rerankers use cross-encoder models that score query-document pairs directly, providing more accurate relevance scores than embedding similarity alone. **When to use:** - Results need high precision (e.g., RAG, question answering) - You have semantic or hybrid search results to refine - Latency trade-off is acceptable (reranking adds 100-500ms typically) **Best practice:** Set `candidate_count` to the bounded retrieval window (often 50-100) and use the query `limit` for the final page size. Antfly retrieves and globally merges that window, calls the reranker once, then applies pruning, offset, and limit at the coordinator. Example: ```json { "provider": "antfly", "model": "cross-encoder/ms-marco-MiniLM-L-6-v2", "field": "content" } ```
+    /// Optional reranker configuration to improve result relevance. Rerankers use cross-encoder models that score query-document pairs directly, providing more accurate relevance scores than embedding similarity alone. **When to use:** - Results need high precision (e.g., RAG, question answering) - You have semantic or hybrid search results to refine - Latency trade-off is acceptable (reranking adds 100-500ms typically) **Best practice:** Set `candidate_count` to the bounded retrieval window (often 50-100) and use the query `limit` for the final page size. Antfly retrieves and globally merges that window, calls the reranker once, then applies pruning, offset, and limit at the coordinator. Embedded storage queries (Antfly Lite and the C API) have no coordinator and reject `reranker`. Example: ```json { "provider": "antfly", "model": "cross-encoder/ms-marco-MiniLM-L-6-v2", "field": "content" } ```
     reranker: ?antfly_reranking_openapi.RerankerConfig = null,
     /// Direct top-k read from a published graph metric generation. Results are returned in graph_metric_results under the requested name or the metric name when no explicit name is supplied. Supplying seed_nodes switches a pagerank metric to query-seeded personalized PageRank computed at query time; that form requires metric_freshness=fresh because published generations are global-only.
     graph_metric: ?antfly_indexes_openapi.GraphMetricQuery = null,
     /// Blend a published graph metric feature into ordinary search hit scores. Requests may require either any published generation or a generation that is fresh with respect to graph writes. Supplying seed_nodes switches a pagerank metric to a query-seeded personalized PageRank blend computed at query time; that form requires metric_freshness=fresh. Retrieval-agent queries may opt in to automatic seeding with auto_seed=true, which seeds the blend from the query's literal graph-search start keys; only valid for pagerank metrics with metric_freshness=fresh. Caller-supplied seed_nodes always take precedence and are never overwritten.
     graph_metric_rerank: ?antfly_indexes_openapi.GraphMetricRerank = null,
-    analyses: ?Analyses = null,
     /// Declarative graph matching, traversal, and path queries. A nested node `filter` is a typed, non-scoring stored-document predicate. It shares familiar scalar syntax with document queries but deliberately excludes analyzer-backed and index-only clauses. A request may contain at most 64 named graph operations, of which at most 8 may be named `match` operations. Each operation key is a GraphIdentifier under the versioned policy published in the GraphIdentifier schema. Put multiple counts over one pattern in the same `match` return object so they share one complete anchor scan.
     graph_queries: ?antfly_indexes_openapi.GraphQueries = null,
-    /// Not supported on queries, which do not generate text; requests that set it are rejected. Set `document_renderer` on a retrieval agent request to control how documents appear in the generation prompt.
-    document_renderer: ?[]const u8 = null,
-    /// Optional result pruning configuration to filter low-relevance results. Pruning helps detect "elbows" in score distributions and removes results that are significantly worse than top matches. It runs once on globally merged results, after optional reranking and before the final offset/limit page is selected. **Common patterns:** - RAG queries: Use `max_score_gap_percent: 30` to stop at quality drop-offs - Strict matching: Use `min_score_ratio: 0.7` for high-quality results only - Combine both for best results Example: ```json { "min_score_ratio": 0.5, "max_score_gap_percent": 25.0, "min_absolute_score": 0.3 } ```
+    /// Optional result pruning configuration to filter low-relevance results. Pruning helps detect "elbows" in score distributions and removes results that are significantly worse than top matches. It runs once on globally merged results, after optional reranking and before the final offset/limit page is selected. Embedded storage queries (Antfly Lite and the C API) reject `pruner`. **Common patterns:** - RAG queries: Use `max_score_gap_percent: 30` to stop at quality drop-offs - Strict matching: Use `min_score_ratio: 0.7` for high-quality results only - Combine both for best results Example: ```json { "min_score_ratio": 0.5, "max_score_gap_percent": 25.0, "min_absolute_score": 0.3 } ```
     pruner: ?antfly_indexes_openapi.Pruner = null,
     /// Cross-table join configuration for combining results from multiple tables. Joins allow you to enrich query results with data from related tables, similar to SQL JOINs but optimized for distributed execution. **Join Types:** - `inner`: Only return rows that have matches in both tables - `left`: Return all rows from the primary table, with NULL for non-matching right rows - `right`: Return all rows from the joined table, with NULL for non-matching left rows **Join Strategies** (auto-selected based on table sizes): - `broadcast`: Small table broadcast to all shards (best for dimension tables < 10MB) - `index_lookup`: Batch key lookups using indexes (best for selective joins) - `shuffle`: Hash-partition both tables (best for large-large joins) **Example - Enrich orders with customer data:** ```json { "table": "orders", "full_text_search": {"query": "status:pending"}, "join": { "right_table": "customers", "join_type": "inner", "on": { "left_field": "customer_id", "right_field": "id" }, "right_filters": { "filter_query": {"query": "tier:premium"} } }, "fields": ["order_id", "amount", "customers.name", "customers.email"] } ``` **Multi-way joins** (nested): ```json { "table": "orders", "join": { "right_table": "customers", "on": {"left_field": "customer_id", "right_field": "id"}, "nested_join": { "right_table": "addresses", "on": {"left_field": "customers.address_id", "right_field": "id"} } } } ``` **Performance Tips:** - Filter the driving table first to reduce join input size - Put the smaller table on the right side for broadcast joins - Use indexed fields in join conditions for index_lookup strategy - Limit result fields to reduce data transfer
     join: ?JoinClause = null,
@@ -10726,6 +10644,12 @@ pub const QueryRequest = struct {
         .{ "table_target", "table_target", true },
         .{ "table", "table", true },
         .{ "query", "query", true },
+        .{ "retrievers", "retrievers", true },
+        .{ "fusion", "fusion", true },
+        .{ "rerank", "rerank", true },
+        .{ "computed", "computed", true },
+        .{ "post_filter", "post_filter", true },
+        .{ "graph", "graph", false },
         .{ "full_text_search", "full_text_search", true },
         .{ "full_text_index", "full_text_index", true },
         .{ "semantic_search", "semantic_search", true },
@@ -10756,9 +10680,7 @@ pub const QueryRequest = struct {
         .{ "reranker", "reranker", false },
         .{ "graph_metric", "graph_metric", false },
         .{ "graph_metric_rerank", "graph_metric_rerank", false },
-        .{ "analyses", "analyses", true },
         .{ "graph_queries", "graph_queries", false },
-        .{ "document_renderer", "document_renderer", true },
         .{ "pruner", "pruner", false },
         .{ "join", "join", true },
         .{ "foreign_sources", "foreign_sources", true },
@@ -10801,6 +10723,33 @@ pub const QueryRequest = struct {
         if (self.query) |value| {
             try jw.objectField("query");
             try jw.write(value);
+        }
+        if (self.retrievers) |value| {
+            try jw.objectField("retrievers");
+            try jw.write(value);
+        }
+        if (self.fusion) |value| {
+            try jw.objectField("fusion");
+            try jw.write(value);
+        }
+        if (self.rerank) |value| {
+            try jw.objectField("rerank");
+            try jw.write(value);
+        }
+        if (self.computed) |value| {
+            try jw.objectField("computed");
+            try jw.write(value);
+        }
+        if (self.post_filter) |value| {
+            try jw.objectField("post_filter");
+            try jw.write(value);
+        }
+        if (self.graph) |value| {
+            try jw.objectField("graph");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("graph");
+            try jw.write(@as(?u8, null));
         }
         if (self.full_text_search) |value| {
             try jw.objectField("full_text_search");
@@ -10934,20 +10883,12 @@ pub const QueryRequest = struct {
             try jw.objectField("graph_metric_rerank");
             try jw.write(@as(?u8, null));
         }
-        if (self.analyses) |value| {
-            try jw.objectField("analyses");
-            try jw.write(value);
-        }
         if (self.graph_queries) |value| {
             try jw.objectField("graph_queries");
             try jw.write(value);
         } else if (jw.options.emit_null_optional_fields) {
             try jw.objectField("graph_queries");
             try jw.write(@as(?u8, null));
-        }
-        if (self.document_renderer) |value| {
-            try jw.objectField("document_renderer");
-            try jw.write(value);
         }
         if (self.pruner) |value| {
             try jw.objectField("pruner");
@@ -10962,6 +10903,51 @@ pub const QueryRequest = struct {
         }
         if (self.foreign_sources) |value| {
             try jw.objectField("foreign_sources");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Exactly one of `graph_metric`, `model` or `evaluate`.
+pub const QueryRerankStage = struct {
+    graph_metric: ?antfly_indexes_openapi.GraphMetricRerank = null,
+    model: ?antfly_reranking_openapi.RerankerConfig = null,
+    evaluate: ?QueryEvaluationStage = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "graph_metric", "graph_metric", false },
+        .{ "model", "model", false },
+        .{ "evaluate", "evaluate", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.graph_metric) |value| {
+            try jw.objectField("graph_metric");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("graph_metric");
+            try jw.write(@as(?u8, null));
+        }
+        if (self.model) |value| {
+            try jw.objectField("model");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("model");
+            try jw.write(@as(?u8, null));
+        }
+        if (self.evaluate) |value| {
+            try jw.objectField("evaluate");
             try jw.write(value);
         }
         try jw.endObject();
@@ -11012,8 +10998,6 @@ pub const QueryResult = struct {
     hits: ?QueryHits = null,
     /// Aggregation results keyed by the user-defined aggregation names from the request. Contains computed metrics or buckets depending on the aggregation type.
     aggregations: ?std.json.ArrayHashMap(AggregationResult) = null,
-    /// Analysis results like PCA and t-SNE per index embeddings.
-    analyses: ?std.json.ArrayHashMap(AnalysesResult) = null,
     /// Results from direct graph metric reads.
     graph_metric_results: ?std.json.ArrayHashMap(antfly_indexes_openapi.GraphMetricResult) = null,
     /// Detailed execution profile (present when `profile: true` in request).
@@ -11038,7 +11022,6 @@ pub const QueryResult = struct {
         .{ "evaluation", "evaluation", true },
         .{ "hits", "hits", true },
         .{ "aggregations", "aggregations", true },
-        .{ "analyses", "analyses", true },
         .{ "graph_metric_results", "graph_metric_results", true },
         .{ "profile", "profile", true },
         .{ "took", "took", false },
@@ -11090,10 +11073,6 @@ pub const QueryResult = struct {
             try jw.objectField("aggregations");
             try jw.write(value);
         }
-        if (self.analyses) |value| {
-            try jw.objectField("analyses");
-            try jw.write(value);
-        }
         if (self.graph_metric_results) |value| {
             try jw.objectField("graph_metric_results");
             try jw.write(value);
@@ -11125,7 +11104,7 @@ pub const QueryResult = struct {
     }
 };
 
-/// Fields shared by canonical and stateful query result envelopes.
+/// Fields returned by a query operation.
 pub const QueryResultBase = struct {
     /// Concrete index names selected for this query before embedding and execution.
     resolved_indexes: ?[]const []const u8 = null,
@@ -11142,8 +11121,6 @@ pub const QueryResultBase = struct {
     hits: ?QueryHits = null,
     /// Aggregation results keyed by the user-defined aggregation names from the request. Contains computed metrics or buckets depending on the aggregation type.
     aggregations: ?std.json.ArrayHashMap(AggregationResult) = null,
-    /// Analysis results like PCA and t-SNE per index embeddings.
-    analyses: ?std.json.ArrayHashMap(AnalysesResult) = null,
     /// Results from direct graph metric reads.
     graph_metric_results: ?std.json.ArrayHashMap(antfly_indexes_openapi.GraphMetricResult) = null,
     /// Detailed execution profile (present when `profile: true` in request).
@@ -11167,7 +11144,6 @@ pub const QueryResultBase = struct {
         .{ "evaluation", "evaluation", true },
         .{ "hits", "hits", true },
         .{ "aggregations", "aggregations", true },
-        .{ "analyses", "analyses", true },
         .{ "graph_metric_results", "graph_metric_results", true },
         .{ "profile", "profile", true },
         .{ "took", "took", false },
@@ -11218,10 +11194,6 @@ pub const QueryResultBase = struct {
             try jw.objectField("aggregations");
             try jw.write(value);
         }
-        if (self.analyses) |value| {
-            try jw.objectField("analyses");
-            try jw.write(value);
-        }
         if (self.graph_metric_results) |value| {
             try jw.objectField("graph_metric_results");
             try jw.write(value);
@@ -11240,6 +11212,62 @@ pub const QueryResultBase = struct {
         }
         if (self.table) |value| {
             try jw.objectField("table");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter` on text and semantic retrievers.
+pub const QueryRetriever = struct {
+    text: ?TextRetriever = null,
+    semantic: ?SemanticRetriever = null,
+    graph_metric: ?antfly_indexes_openapi.GraphMetricQuery = null,
+    /// Ranked traversal: GraphTraversal fields plus `index`. `start` must be `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever, including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop count for unweighted traversals, and the list fuses with the others. Nodes keep the request's `query` membership filter; nodes in other tables are dropped. On a multi-shard table the coordinator runs it across every shard from the global list and fuses once.
+    traverse: ?std.json.Value = null,
+    /// Structured predicate that restricts this retriever's list only, on top of `query`. Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses that need a text index (`match`, `query_string`) are rejected.
+    filter: ?std.json.Value = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "text", "text", true },
+        .{ "semantic", "semantic", true },
+        .{ "graph_metric", "graph_metric", false },
+        .{ "traverse", "traverse", true },
+        .{ "filter", "filter", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.text) |value| {
+            try jw.objectField("text");
+            try jw.write(value);
+        }
+        if (self.semantic) |value| {
+            try jw.objectField("semantic");
+            try jw.write(value);
+        }
+        if (self.graph_metric) |value| {
+            try jw.objectField("graph_metric");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("graph_metric");
+            try jw.write(@as(?u8, null));
+        }
+        if (self.traverse) |value| {
+            try jw.objectField("traverse");
+            try jw.write(value);
+        }
+        if (self.filter) |value| {
+            try jw.objectField("filter");
             try jw.write(value);
         }
         try jw.endObject();
@@ -11481,7 +11509,6 @@ pub const QueryUnprocessableError = union(enum) {
         }
         if (objectHasAnyKey(source.object, &.{
             "code",
-            "error",
             "message",
             "retryable",
         })) {
@@ -17324,6 +17351,80 @@ pub const SeedPlanResponse = struct {
     seeds: []const SeedOutcome,
 };
 
+/// Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same template, effort and distance bounds.
+pub const SemanticRetriever = struct {
+    index: []const u8,
+    /// Query text embedded with the index's embedder.
+    text: ?[]const u8 = null,
+    /// Precomputed query vector.
+    vector: ?[]const f32 = null,
+    /// Nearest neighbors this list contributes; defaults to the candidate window.
+    k: ?i64 = null,
+    /// Handlebars template for multimodal query embedding; replaces `embedding_template`.
+    template: ?[]const u8 = null,
+    /// Recall and latency tradeoff; replaces `search_effort`.
+    effort: ?f32 = null,
+    /// Exclude results farther than this; replaces `distance_under`.
+    max_distance: ?f32 = null,
+    /// Exclude results closer than this; replaces `distance_over`.
+    min_distance: ?f32 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "index", "index", false },
+        .{ "text", "text", true },
+        .{ "vector", "vector", true },
+        .{ "k", "k", true },
+        .{ "template", "template", true },
+        .{ "effort", "effort", true },
+        .{ "max_distance", "max_distance", true },
+        .{ "min_distance", "min_distance", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("index");
+        try jw.write(self.index);
+        if (self.text) |value| {
+            try jw.objectField("text");
+            try jw.write(value);
+        }
+        if (self.vector) |value| {
+            try jw.objectField("vector");
+            try jw.write(value);
+        }
+        if (self.k) |value| {
+            try jw.objectField("k");
+            try jw.write(value);
+        }
+        if (self.template) |value| {
+            try jw.objectField("template");
+            try jw.write(value);
+        }
+        if (self.effort) |value| {
+            try jw.objectField("effort");
+            try jw.write(value);
+        }
+        if (self.max_distance) |value| {
+            try jw.objectField("max_distance");
+            try jw.write(value);
+        }
+        if (self.min_distance) |value| {
+            try jw.objectField("min_distance");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 pub const ShardConfig = struct {
     byte_range: ByteRange,
 };
@@ -17762,510 +17863,6 @@ pub const SqlSettingRoleDefault = struct {
 
 /// One typed setting value, matching the declared kind.
 pub const SqlSettingValue = std.json.Value;
-
-/// Stateful Antfly query request. Canonical clients use graph_queries; deprecated graph_searches is retained only at the stateful public transport boundary for the v0.2 transition window.
-pub const StatefulQueryRequest = struct {
-    execution: ?QueryExecution = null,
-    read_requirements: ?ReadRequirements = null,
-    /// Opaque retained snapshot token returned by an ordered native or external-table query. Echo with search_after or search_before. Native and lake cuts expire within the configured retention period (default five minutes; maximum one hour); missing, expired or incompatible generations return 409. Also supported when resuming hierarchy.children; its revision-bound ascending position cursor remains required.
-    remote_snapshot: ?[]const u8 = null,
-    evaluate: ?QueryEvaluation = null,
-    table_target: ?CatalogTableTarget = null,
-    /// Literal table name in default.public. Global queries require exactly one of table or table_target.
-    table: ?[]const u8 = null,
-    /// Canonical public query AST. Prefer this field for new clients. Boolean clauses are normalized before planning: - `bool.must` is scoring query input. - `bool.filter` is non-scoring query input. - `bool.must_not` is non-scoring exclusion query input. Filter branches accept the same query variants as `filter_query` and `exclusion_query`. Structured clauses use the native document-value path; text clauses are resolved through the text index before scoring.
-    query: ?std.json.Value = null,
-    /// Antfly query for full-text search. Supports all Antfly query types. See specs/openapi/antfly/query.yaml for complete type definitions. Examples: - Simple: `{"query": "computer"}` - Field-specific: `{"query": "body:computer"}` - Boolean: `{"query": "+artificial +intelligence"}` - Range: `{"query": "year:>2020"}` - Phrase: `{"query": "\"exact phrase\""}`
-    full_text_search: ?RawQuery = null,
-    /// Full-text index used by `full_text_search` and by scoring text clauses in `query`. Use this to query a named document- or artifact-backed full-text index. The selected index must exist and have type `full_text`. Omit this field to use the table's active schema full-text index, preserving v0.2 behavior. Structured document filters continue to use the active schema index even when retrieval uses a named artifact index. This selector is invalid without `full_text_search` or a scoring text clause in `query` and receives HTTP 422. This semantic relationship is enforced after the recursive query AST is normalized; OpenAPI presence checks cannot accurately distinguish scoring clauses from filter-only or exclusion-only trees.
-    full_text_index: ?[]const u8 = null,
-    /// Natural language query for vector similarity search. Results are ranked by semantic similarity to the query and can be combined with full_text_search using Reciprocal Rank Fusion (RRF). The semantic_search string is automatically embedded using the configured embedding model for the specified indexes. UTF-8 input is limited to 1 MiB. Use `embedding_template` for multimodal queries.
-    semantic_search: ?[]const u8 = null,
-    /// Optional Handlebars template for multimodal embedding of the semantic_search query. The template has access to `this` which contains the semantic_search string value. UTF-8 template input is limited to 64 KiB. Use this when you want to embed template-time multimodal content instead of just text. The template is rendered using dotprompt with access to remote content helpers. **Available Helpers**: - `remoteMedia url=<url>` - Fetches and embeds remote images/media - `remotePDF url=<url>` - **Deprecated.** Fetches and extracts text from born-digital PDFs - `remoteText url=<url>` - Fetches and includes remote text content Use a `document_extraction` asset producer when PDF pages and chunks must be persisted and reprocessed. `remoteMedia` and the other helpers only prepare template-time inference input. **Examples**: - Legacy PDF search: `{{remotePDF url=this}}` - Image search: `{{remoteMedia url=this}}` - Mixed: `Search for: {{this}} {{#if this}}{{remoteMedia url=this}}{{/if}}` When not specified, the semantic_search string is embedded as plain text.
-    embedding_template: ?[]const u8 = null,
-    /// Embedding index names selected for `semantic_search` or explicit `embeddings`. Dense and sparse indexes are supported when the corresponding query representation is supplied. Provisioned deployments require at least one index for `semantic_search`; serverless may infer its single published dense index when this field is omitted. When `embeddings` is supplied without this field, the embedding map keys select the indexes. Provisioned results from multiple indexes are merged using RRF. Serverless currently executes at most one dense and one sparse index per request; it rejects multiple same-kind selectors and omitted selectors when more than one corresponding index is published rather than choosing an index by catalog order.
-    indexes: ?[]const []const u8 = null,
-    /// Filter results by key prefix. Only returns documents whose keys start with this string. Applied before scoring to improve performance. Common use cases: - Multi-tenant filtering: `"tenant:acme:"` - User-specific data: `"user:123:"` - Document type filtering: `"article:"`
-    filter_prefix: ?[]const u8 = null,
-    /// Antfly query applied as an AND condition. Documents must match both the main query and this filter. Applied before scoring for better performance. See specs/openapi/antfly/query.yaml for complete type definitions. Use for: - Status filtering: `"status:published"` - Date ranges: `"created_at:>2023-01-01"` - Category filtering: `"+category:technology +language:en"` - Geo bounding boxes: `{"geo_bbox":{"field":"location","min_lat":-1,"min_lon":179.5,"max_lat":1,"max_lon":-179.5}}` For structured `geo_bbox`, `min_lon > max_lon` intentionally represents a bounding box that crosses the antimeridian.
-    filter_query: ?RawQuery = null,
-    /// Antfly query applied as a NOT condition. Documents matching this query are excluded from results. Applied before scoring. See specs/openapi/antfly/query.yaml for complete type definitions. Use for: - Excluding drafts: `"status:draft"` - Removing deprecated content: `"deprecated:true"` - Filtering out archived items: `"status:archived"`
-    exclusion_query: ?RawQuery = null,
-    /// Aggregation requests for computing metrics and bucketing results. Each key is a user-defined name for the aggregation, and the value specifies the aggregation configuration. When `hierarchy.group_by` is present, aggregations operate on the complete set of top-level grouped source or unit records. Nested `group_by.matches` are bounded evidence projections and are not counted as aggregation rows. Supports metric aggregations (sum, avg, min, max, count, stats, cardinality), bucketing aggregations (terms, range, date_range, histogram, date_histogram), geo aggregations (geohash_grid, geo_distance), and analytics (significant_terms). Example: ```json { "price_stats": { "type": "stats", "field": "price" }, "categories": { "type": "terms", "field": "category", "size": 10 } } ```
-    aggregations: ?std.json.ArrayHashMap(AggregationRequest) = null,
-    /// Pre-computed embeddings to use for semantic searches instead of embedding the semantic_search string. The keys are the index names. Values can be either: - **Dense (array)**: an array of floats, e.g. `[0.1, 0.2, 0.3]` - **Dense (packed)**: a base64 string of little-endian float32 bytes (~4x more compact) - **Sparse**: an object with `indices` (array of ints) and `values` (array of floats), e.g. `{"indices": [1, 5, 100], "values": [0.3, 0.7, 0.1]}` - **Sparse (packed)**: an object with `packed_indices` (base64 uint32 LE) and `packed_values` (base64 float32 LE) Use when you've already generated embeddings on the client side to avoid redundant embedding calls.
-    embeddings: ?std.json.ArrayHashMap(Embedding) = null,
-    /// Controls the vector search recall/latency tradeoff for semantic searches. - `0.0` = fastest, lowest recall - `0.5` = balanced default - `1.0` = exact dense top-k over the eligible indexed vectors Full effort on dense HBC indexes establishes exactness using certified bounds and authoritative scoring. It may examine every eligible vector; latency scales with corpus size and can be substantially higher than approximate search at values below `1.0`. When omitted, Antfly uses the balanced default effort (`0.5`) unless lower-level vector search overrides are provided internally.
-    search_effort: ?f32 = null,
-    /// Pure named output expressions evaluated after final filtering, ranking and pagination; returned in _computed. Compatible with fields, which selects stored _source. Uses the SQL scalar engine and lazy CASE branches. Aliases may reference other select aliases with ref; cycles and collisions with evaluate.compute are rejected. Does not change hit membership or paging.
-    select: ?std.json.Value = null,
-    /// Request-local values bound by select expressions through param. Parameters are data, never executable expressions or read grants. The serialized parameter object is limited to 1 MiB and 1024 named parameters.
-    params: ?std.json.Value = null,
-    /// List of fields to include in the results. If not specified, all fields are returned. Use to reduce response size and improve performance. This field is required when hierarchy.group_by is present so a grouped query cannot accidentally hydrate an entire grouped document. Use an empty array for identity-only groups. This projection is also required for hierarchy.children traversal.
-    fields: ?[]const []const u8 = null,
-    hierarchy: ?QueryHierarchy = null,
-    highlight: ?QueryHighlight = null,
-    /// Maximum number of top-level results to return. For semantic_search, this is the topk parameter. This does not limit nested matches attached through hierarchy.group_by.matches; use hierarchy.group_by.matches.limit for that. Default varies by query type (typically 10). Queries using hierarchy.group_by.matches are limited to 100 top-level groups and a groups-times-matches execution budget of 1,000.
-    limit: ?i64 = null,
-    /// Number of results to skip for pagination. Supported for text-backed, match_all, and filter-only requests. Approximate semantic requests do not support offset on their own. Semantic and hybrid requests support it when a reranker is configured: Antfly retrieves a bounded candidate window and applies offset after coordinator-owned reranking.
-    offset: ?i64 = null,
-    /// Optional query execution deadline in milliseconds. The server applies this as a cooperative deadline across query planning, search execution, aggregation reruns, sorting, and response post-processing. If the deadline expires before the query completes, the HTTP API returns 504. When omitted, semantic query embedding planning and provider I/O use a 30-second default deadline.
-    timeout_ms: ?i64 = null,
-    /// Sort order for results. Array of sort fields with direction. Antfly appends `_id` ascending as a stable tie-breaker when it is omitted. Hierarchy child traversal requires `_hierarchy.position` ascending; its opaque, sortable value is bound to the complete source hierarchy revision. Supported for exact text-backed, match_all, and filter-only requests when each non-`_id` field is a mapped exact scalar field with sortable native doc-value coverage. Sortable mapping types are keyword, numeric/number/integer, boolean/bool, datetime/date/timestamp, and link. Declare the field with `x-antfly-field` and `sortable: true`; `x-antfly-types` shorthand declarations alone are not sortable. Analyzed `text` fields and `search_as_you_type`, geo, embedding, blob, html, object, and array fields are not directly sortable; sort on an exact scalar mapping such as `title.keyword` instead. Requests that cannot be executed through an exact native sort path return 422 rather than falling back to stored JSON sorting. Semantic searches are always sorted by similarity score. Not supported when `count` is true.
-    order_by: ?[]const SortField = null,
-    /// Cursor for forward pagination. Pass the `_sort` values from the last hit of the previous page exactly, including the appended `_id` tie-breaker. Values preserve their JSON types; for example numbers remain numbers, booleans remain booleans, and strings remain strings. Cursor values must be replayable JSON scalars; nulls, arrays, objects, and non-finite numbers are rejected. Mutually exclusive with `offset`. When `order_by` is omitted, Antfly uses `_id` ascending as the effective order and the cursor tuple must contain exactly one `_id` string. Supported for exact text-backed, match_all, and filter-only requests; not supported for semantic_search or count-only requests. For hierarchy child traversal, a cursor whose source-artifact revision changed returns `409 hierarchy_cursor_stale`; restart the same traversal without `search_after` rather than retrying the stale tuple.
-    search_after: ?[]const std.json.Value = null,
-    /// Cursor for backward pagination. Pass the `_sort` values from the first hit of the current page exactly, including the appended `_id` tie-breaker. Values preserve their JSON types; for example numbers remain numbers, booleans remain booleans, and strings remain strings. Cursor values must be replayable JSON scalars; nulls, arrays, objects, and non-finite numbers are rejected. Mutually exclusive with `offset`. When `order_by` is omitted, Antfly uses `_id` ascending as the effective order and the cursor tuple must contain exactly one `_id` string. Supported for exact text-backed, match_all, and filter-only requests; not supported for semantic_search or count-only requests.
-    search_before: ?[]const std.json.Value = null,
-    /// Maximum distance threshold for semantic similarity search. Results with distance greater than this value are excluded. Lower distances indicate higher similarity. Useful for filtering out low-confidence matches.
-    distance_under: ?f32 = null,
-    /// Minimum distance threshold for semantic similarity search. Results with distance less than this value are excluded. Useful for excluding near-exact duplicates or finding dissimilar documents.
-    distance_over: ?f32 = null,
-    /// Configuration for merging full-text and semantic search results. Only applies when both `full_text_search` and `semantic_search` are specified.
-    merge_config: ?antfly_indexes_openapi.MergeConfig = null,
-    /// If true, returns only the total count of matching documents without retrieving the actual documents. Useful for pagination and displaying result counts. Count-only requests do not return an ordered result page, so `order_by`, `search_after`, and `search_before` are not supported when this is true.
-    count: ?bool = null,
-    /// If true, includes detailed execution profiling in the response. Adds a `profile` object with per-phase timing breakdowns, shard statistics, join metadata, reranker stats, and merge details. Has minor performance overhead — not recommended for production traffic.
-    profile: ?bool = null,
-    /// Optional reranker configuration to improve result relevance. Rerankers use cross-encoder models that score query-document pairs directly, providing more accurate relevance scores than embedding similarity alone. **When to use:** - Results need high precision (e.g., RAG, question answering) - You have semantic or hybrid search results to refine - Latency trade-off is acceptable (reranking adds 100-500ms typically) **Best practice:** Set `candidate_count` to the bounded retrieval window (often 50-100) and use the query `limit` for the final page size. Antfly retrieves and globally merges that window, calls the reranker once, then applies pruning, offset, and limit at the coordinator. Example: ```json { "provider": "antfly", "model": "cross-encoder/ms-marco-MiniLM-L-6-v2", "field": "content" } ```
-    reranker: ?antfly_reranking_openapi.RerankerConfig = null,
-    /// Direct top-k read from a published graph metric generation. Results are returned in graph_metric_results under the requested name or the metric name when no explicit name is supplied. Supplying seed_nodes switches a pagerank metric to query-seeded personalized PageRank computed at query time; that form requires metric_freshness=fresh because published generations are global-only.
-    graph_metric: ?antfly_indexes_openapi.GraphMetricQuery = null,
-    /// Blend a published graph metric feature into ordinary search hit scores. Requests may require either any published generation or a generation that is fresh with respect to graph writes. Supplying seed_nodes switches a pagerank metric to a query-seeded personalized PageRank blend computed at query time; that form requires metric_freshness=fresh. Retrieval-agent queries may opt in to automatic seeding with auto_seed=true, which seeds the blend from the query's literal graph-search start keys; only valid for pagerank metrics with metric_freshness=fresh. Caller-supplied seed_nodes always take precedence and are never overwritten.
-    graph_metric_rerank: ?antfly_indexes_openapi.GraphMetricRerank = null,
-    analyses: ?Analyses = null,
-    /// Declarative graph matching, traversal, and path queries. A nested node `filter` is a typed, non-scoring stored-document predicate. It shares familiar scalar syntax with document queries but deliberately excludes analyzer-backed and index-only clauses. A request may contain at most 64 named graph operations, of which at most 8 may be named `match` operations. Each operation key is a GraphIdentifier under the versioned policy published in the GraphIdentifier schema. Put multiple counts over one pattern in the same `match` return object so they share one complete anchor scan.
-    graph_queries: ?antfly_indexes_openapi.GraphQueries = null,
-    /// Not supported on queries, which do not generate text; requests that set it are rejected. Set `document_renderer` on a retrieval agent request to control how documents appear in the generation prompt.
-    document_renderer: ?[]const u8 = null,
-    /// Optional result pruning configuration to filter low-relevance results. Pruning helps detect "elbows" in score distributions and removes results that are significantly worse than top matches. It runs once on globally merged results, after optional reranking and before the final offset/limit page is selected. **Common patterns:** - RAG queries: Use `max_score_gap_percent: 30` to stop at quality drop-offs - Strict matching: Use `min_score_ratio: 0.7` for high-quality results only - Combine both for best results Example: ```json { "min_score_ratio": 0.5, "max_score_gap_percent": 25.0, "min_absolute_score": 0.3 } ```
-    pruner: ?antfly_indexes_openapi.Pruner = null,
-    /// Cross-table join configuration for combining results from multiple tables. Joins allow you to enrich query results with data from related tables, similar to SQL JOINs but optimized for distributed execution. **Join Types:** - `inner`: Only return rows that have matches in both tables - `left`: Return all rows from the primary table, with NULL for non-matching right rows - `right`: Return all rows from the joined table, with NULL for non-matching left rows **Join Strategies** (auto-selected based on table sizes): - `broadcast`: Small table broadcast to all shards (best for dimension tables < 10MB) - `index_lookup`: Batch key lookups using indexes (best for selective joins) - `shuffle`: Hash-partition both tables (best for large-large joins) **Example - Enrich orders with customer data:** ```json { "table": "orders", "full_text_search": {"query": "status:pending"}, "join": { "right_table": "customers", "join_type": "inner", "on": { "left_field": "customer_id", "right_field": "id" }, "right_filters": { "filter_query": {"query": "tier:premium"} } }, "fields": ["order_id", "amount", "customers.name", "customers.email"] } ``` **Multi-way joins** (nested): ```json { "table": "orders", "join": { "right_table": "customers", "on": {"left_field": "customer_id", "right_field": "id"}, "nested_join": { "right_table": "addresses", "on": {"left_field": "customers.address_id", "right_field": "id"} } } } ``` **Performance Tips:** - Filter the driving table first to reduce join input size - Put the smaller table on the right side for broadcast joins - Use indexed fields in join conditions for index_lookup strategy - Limit result fields to reduce data transfer
-    join: ?JoinClause = null,
-    /// Map of table name to foreign data source configuration for query-time federated access. When a table name referenced in this query (or in a join's `right_table`) appears as a key here, the query is routed to the external database instead of Antfly shards. This enables joining Antfly search results with structured relational data (customer records, product catalogs, etc.) without ingesting that data into Antfly. **Supported operations on foreign tables:** filter_query, filter_prefix, field selection, order_by, limit/offset, joins (including nested joins and joins between two foreign tables), and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422. **Not supported when the foreign table drives the query:** full_text_search, semantic_search, graph_queries, reranker, search_after. **Example - Join Antfly products with Postgres customers:** ```json { "table": "products", "full_text_search": {"query": "category:electronics"}, "join": { "right_table": "pg_customers", "on": {"left_field": "customer_id", "right_field": "id"} }, "foreign_sources": { "pg_customers": { "type": "postgres", "dsn": "${secret:pg_dsn}", "postgres_table": "customers" } } } ```
-    foreign_sources: ?std.json.ArrayHashMap(ForeignSource) = null,
-    /// Deprecated compatibility alias for the v0.2 graph query contract. Use `graph_queries`; requests containing both fields are rejected. Legacy operation names remain opaque and byte-for-byte compatible; canonical GraphIdentifier rules apply only to `graph_queries`. The request-wide limit of 64 operations also applies here to bound execution work during the compatibility window.
-    graph_searches: ?std.json.ArrayHashMap(antfly_indexes_openapi.LegacyGraphQuery) = null,
-    /// Deprecated compatibility behavior for `graph_searches`. Canonical `graph_queries` return independently typed, potentially table-qualified identities and cannot be combined with this field. Strategy for merging legacy graph results with search results: - union: Include nodes from both search and graph results - intersection: Only include nodes appearing in both
-    expand_strategy: ?[]const u8 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "execution", "execution", true },
-        .{ "read_requirements", "read_requirements", true },
-        .{ "remote_snapshot", "remote_snapshot", true },
-        .{ "evaluate", "evaluate", true },
-        .{ "table_target", "table_target", true },
-        .{ "table", "table", true },
-        .{ "query", "query", true },
-        .{ "full_text_search", "full_text_search", true },
-        .{ "full_text_index", "full_text_index", true },
-        .{ "semantic_search", "semantic_search", true },
-        .{ "embedding_template", "embedding_template", true },
-        .{ "indexes", "indexes", true },
-        .{ "filter_prefix", "filter_prefix", true },
-        .{ "filter_query", "filter_query", true },
-        .{ "exclusion_query", "exclusion_query", true },
-        .{ "aggregations", "aggregations", true },
-        .{ "embeddings", "embeddings", true },
-        .{ "search_effort", "search_effort", true },
-        .{ "select", "select", true },
-        .{ "params", "params", true },
-        .{ "fields", "fields", true },
-        .{ "hierarchy", "hierarchy", true },
-        .{ "highlight", "highlight", true },
-        .{ "limit", "limit", true },
-        .{ "offset", "offset", true },
-        .{ "timeout_ms", "timeout_ms", true },
-        .{ "order_by", "order_by", true },
-        .{ "search_after", "search_after", true },
-        .{ "search_before", "search_before", true },
-        .{ "distance_under", "distance_under", true },
-        .{ "distance_over", "distance_over", true },
-        .{ "merge_config", "merge_config", false },
-        .{ "count", "count", true },
-        .{ "profile", "profile", true },
-        .{ "reranker", "reranker", false },
-        .{ "graph_metric", "graph_metric", false },
-        .{ "graph_metric_rerank", "graph_metric_rerank", false },
-        .{ "analyses", "analyses", true },
-        .{ "graph_queries", "graph_queries", false },
-        .{ "document_renderer", "document_renderer", true },
-        .{ "pruner", "pruner", false },
-        .{ "join", "join", true },
-        .{ "foreign_sources", "foreign_sources", true },
-        .{ "graph_searches", "graph_searches", true },
-        .{ "expand_strategy", "expand_strategy", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.execution) |value| {
-            try jw.objectField("execution");
-            try jw.write(value);
-        }
-        if (self.read_requirements) |value| {
-            try jw.objectField("read_requirements");
-            try jw.write(value);
-        }
-        if (self.remote_snapshot) |value| {
-            try jw.objectField("remote_snapshot");
-            try jw.write(value);
-        }
-        if (self.evaluate) |value| {
-            try jw.objectField("evaluate");
-            try jw.write(value);
-        }
-        if (self.table_target) |value| {
-            try jw.objectField("table_target");
-            try jw.write(value);
-        }
-        if (self.table) |value| {
-            try jw.objectField("table");
-            try jw.write(value);
-        }
-        if (self.query) |value| {
-            try jw.objectField("query");
-            try jw.write(value);
-        }
-        if (self.full_text_search) |value| {
-            try jw.objectField("full_text_search");
-            try jw.write(value);
-        }
-        if (self.full_text_index) |value| {
-            try jw.objectField("full_text_index");
-            try jw.write(value);
-        }
-        if (self.semantic_search) |value| {
-            try jw.objectField("semantic_search");
-            try jw.write(value);
-        }
-        if (self.embedding_template) |value| {
-            try jw.objectField("embedding_template");
-            try jw.write(value);
-        }
-        if (self.indexes) |value| {
-            try jw.objectField("indexes");
-            try jw.write(value);
-        }
-        if (self.filter_prefix) |value| {
-            try jw.objectField("filter_prefix");
-            try jw.write(value);
-        }
-        if (self.filter_query) |value| {
-            try jw.objectField("filter_query");
-            try jw.write(value);
-        }
-        if (self.exclusion_query) |value| {
-            try jw.objectField("exclusion_query");
-            try jw.write(value);
-        }
-        if (self.aggregations) |value| {
-            try jw.objectField("aggregations");
-            try jw.write(value);
-        }
-        if (self.embeddings) |value| {
-            try jw.objectField("embeddings");
-            try jw.write(value);
-        }
-        if (self.search_effort) |value| {
-            try jw.objectField("search_effort");
-            try jw.write(value);
-        }
-        if (self.select) |value| {
-            try jw.objectField("select");
-            try jw.write(value);
-        }
-        if (self.params) |value| {
-            try jw.objectField("params");
-            try jw.write(value);
-        }
-        if (self.fields) |value| {
-            try jw.objectField("fields");
-            try jw.write(value);
-        }
-        if (self.hierarchy) |value| {
-            try jw.objectField("hierarchy");
-            try jw.write(value);
-        }
-        if (self.highlight) |value| {
-            try jw.objectField("highlight");
-            try jw.write(value);
-        }
-        if (self.limit) |value| {
-            try jw.objectField("limit");
-            try jw.write(value);
-        }
-        if (self.offset) |value| {
-            try jw.objectField("offset");
-            try jw.write(value);
-        }
-        if (self.timeout_ms) |value| {
-            try jw.objectField("timeout_ms");
-            try jw.write(value);
-        }
-        if (self.order_by) |value| {
-            try jw.objectField("order_by");
-            try jw.write(value);
-        }
-        if (self.search_after) |value| {
-            try jw.objectField("search_after");
-            try jw.write(value);
-        }
-        if (self.search_before) |value| {
-            try jw.objectField("search_before");
-            try jw.write(value);
-        }
-        if (self.distance_under) |value| {
-            try jw.objectField("distance_under");
-            try jw.write(value);
-        }
-        if (self.distance_over) |value| {
-            try jw.objectField("distance_over");
-            try jw.write(value);
-        }
-        if (self.merge_config) |value| {
-            try jw.objectField("merge_config");
-            try jw.write(value);
-        } else if (jw.options.emit_null_optional_fields) {
-            try jw.objectField("merge_config");
-            try jw.write(@as(?u8, null));
-        }
-        if (self.count) |value| {
-            try jw.objectField("count");
-            try jw.write(value);
-        }
-        if (self.profile) |value| {
-            try jw.objectField("profile");
-            try jw.write(value);
-        }
-        if (self.reranker) |value| {
-            try jw.objectField("reranker");
-            try jw.write(value);
-        } else if (jw.options.emit_null_optional_fields) {
-            try jw.objectField("reranker");
-            try jw.write(@as(?u8, null));
-        }
-        if (self.graph_metric) |value| {
-            try jw.objectField("graph_metric");
-            try jw.write(value);
-        } else if (jw.options.emit_null_optional_fields) {
-            try jw.objectField("graph_metric");
-            try jw.write(@as(?u8, null));
-        }
-        if (self.graph_metric_rerank) |value| {
-            try jw.objectField("graph_metric_rerank");
-            try jw.write(value);
-        } else if (jw.options.emit_null_optional_fields) {
-            try jw.objectField("graph_metric_rerank");
-            try jw.write(@as(?u8, null));
-        }
-        if (self.analyses) |value| {
-            try jw.objectField("analyses");
-            try jw.write(value);
-        }
-        if (self.graph_queries) |value| {
-            try jw.objectField("graph_queries");
-            try jw.write(value);
-        } else if (jw.options.emit_null_optional_fields) {
-            try jw.objectField("graph_queries");
-            try jw.write(@as(?u8, null));
-        }
-        if (self.document_renderer) |value| {
-            try jw.objectField("document_renderer");
-            try jw.write(value);
-        }
-        if (self.pruner) |value| {
-            try jw.objectField("pruner");
-            try jw.write(value);
-        } else if (jw.options.emit_null_optional_fields) {
-            try jw.objectField("pruner");
-            try jw.write(@as(?u8, null));
-        }
-        if (self.join) |value| {
-            try jw.objectField("join");
-            try jw.write(value);
-        }
-        if (self.foreign_sources) |value| {
-            try jw.objectField("foreign_sources");
-            try jw.write(value);
-        }
-        if (self.graph_searches) |value| {
-            try jw.objectField("graph_searches");
-            try jw.write(value);
-        }
-        if (self.expand_strategy) |value| {
-            try jw.objectField("expand_strategy");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// Responses from the stateful compatibility transport. Canonical requests still produce canonical graph result variants; deprecated graph_searches may produce LegacyGraphSearchResult values during the transition window.
-pub const StatefulQueryResponses = struct {
-    responses: ?[]const StatefulQueryResult = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "responses", "responses", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.responses) |value| {
-            try jw.objectField("responses");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// Result emitted by the stateful compatibility transport.
-pub const StatefulQueryResult = struct {
-    /// Concrete index names selected for this query before embedding and execution.
-    resolved_indexes: ?[]const []const u8 = null,
-    /// Ranking contract for a composed result.
-    source_ranking: ?[]const u8 = null,
-    /// Opaque continuation for composed queries. Pass as source_cursor with the same query; valid until the earliest retained leaf cut expires (default five minutes; maximum one hour). Publication and restart preserve it; authorization and incarnation fences remain enforced.
-    next_source_cursor: ?[]const u8 = null,
-    /// Opaque snapshot to echo with ordered pagination. Native tokens retain the complete physical generation; lake tokens retain the archive publication, metadata and accepted WAL cut, for the configured retention period (default five minutes; maximum one hour). Every use rechecks access, incarnation and recipe. Unavailable retained generations return 409.
-    remote_snapshot: ?[]const u8 = null,
-    /// True when an ordered query read live state because this deployment's storage (Lite) cannot retain a snapshot. No remote_snapshot is returned, so the page cannot be continued with search_after or search_before.
-    live_read: ?bool = null,
-    /// Function evaluation scope, population, usage, and scoped aggregations.
-    evaluation: ?std.json.ArrayHashMap(std.json.Value) = null,
-    hits: ?QueryHits = null,
-    /// Aggregation results keyed by the user-defined aggregation names from the request. Contains computed metrics or buckets depending on the aggregation type.
-    aggregations: ?std.json.ArrayHashMap(AggregationResult) = null,
-    /// Analysis results like PCA and t-SNE per index embeddings.
-    analyses: ?std.json.ArrayHashMap(AnalysesResult) = null,
-    /// Results from direct graph metric reads.
-    graph_metric_results: ?std.json.ArrayHashMap(antfly_indexes_openapi.GraphMetricResult) = null,
-    /// Detailed execution profile (present when `profile: true` in request).
-    profile: ?std.json.Value = null,
-    /// Duration of the query in milliseconds.
-    took: i64,
-    /// HTTP status code of the query operation.
-    status: i32,
-    /// Error message if the query failed.
-    @"error": ?[]const u8 = null,
-    /// Which table this result came from
-    table: ?[]const u8 = null,
-    graph_results: ?antfly_indexes_openapi.StatefulGraphQueryResults = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "resolved_indexes", "resolved_indexes", true },
-        .{ "source_ranking", "source_ranking", true },
-        .{ "next_source_cursor", "next_source_cursor", true },
-        .{ "remote_snapshot", "remote_snapshot", true },
-        .{ "live_read", "live_read", true },
-        .{ "evaluation", "evaluation", true },
-        .{ "hits", "hits", true },
-        .{ "aggregations", "aggregations", true },
-        .{ "analyses", "analyses", true },
-        .{ "graph_metric_results", "graph_metric_results", true },
-        .{ "profile", "profile", true },
-        .{ "took", "took", false },
-        .{ "status", "status", false },
-        .{ "error", "error", true },
-        .{ "table", "table", true },
-        .{ "graph_results", "graph_results", false },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.resolved_indexes) |value| {
-            try jw.objectField("resolved_indexes");
-            try jw.write(value);
-        }
-        if (self.source_ranking) |value| {
-            try jw.objectField("source_ranking");
-            try jw.write(value);
-        }
-        if (self.next_source_cursor) |value| {
-            try jw.objectField("next_source_cursor");
-            try jw.write(value);
-        }
-        if (self.remote_snapshot) |value| {
-            try jw.objectField("remote_snapshot");
-            try jw.write(value);
-        }
-        if (self.live_read) |value| {
-            try jw.objectField("live_read");
-            try jw.write(value);
-        }
-        if (self.evaluation) |value| {
-            try jw.objectField("evaluation");
-            try jw.write(value);
-        }
-        if (self.hits) |value| {
-            try jw.objectField("hits");
-            try jw.write(value);
-        }
-        if (self.aggregations) |value| {
-            try jw.objectField("aggregations");
-            try jw.write(value);
-        }
-        if (self.analyses) |value| {
-            try jw.objectField("analyses");
-            try jw.write(value);
-        }
-        if (self.graph_metric_results) |value| {
-            try jw.objectField("graph_metric_results");
-            try jw.write(value);
-        }
-        if (self.profile) |value| {
-            try jw.objectField("profile");
-            try jw.write(value);
-        }
-        try jw.objectField("took");
-        try jw.write(self.took);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        if (self.@"error") |value| {
-            try jw.objectField("error");
-            try jw.write(value);
-        }
-        if (self.table) |value| {
-            try jw.objectField("table");
-            try jw.write(value);
-        }
-        if (self.graph_results) |value| {
-            try jw.objectField("graph_results");
-            try jw.write(value);
-        } else if (jw.options.emit_null_optional_fields) {
-            try jw.objectField("graph_results");
-            try jw.write(@as(?u8, null));
-        }
-        try jw.endObject();
-    }
-};
 
 pub const StorageMaintenanceCapabilities = struct {
     check: bool,
@@ -19617,6 +19214,38 @@ pub const TextBoxSeed = struct {
     }
 };
 
+pub const TextRetriever = struct {
+    /// Scoring query tree (`match`, `match_phrase`, `multi_match`, `fuzzy`, `autocomplete`, `query_string`, `bool` with `should` and boosts). BM25 scores within one list add.
+    query: std.json.Value,
+    /// Full-text index; defaults to the table's active full-text index.
+    index: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "query", "query", false },
+        .{ "index", "index", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("query");
+        try jw.write(self.query);
+        if (self.index) |value| {
+            try jw.objectField("index");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// The table topology changed while a query was running after Antfly's bounded internal retry.
 pub const TopologyChangedError = struct {
     status: i32,
@@ -20590,39 +20219,6 @@ pub const TransformOpType = enum {
 pub const TraversalResult = antfly_indexes_openapi.TraversalResult;
 
 pub const TraversalRules = antfly_indexes_openapi.TraversalRules;
-
-pub const TraverseResponse = struct {
-    results: ?[]const TraversalResult = null,
-    /// Total number of results
-    count: ?i64 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "results", "results", true },
-        .{ "count", "count", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.results) |value| {
-            try jw.objectField("results");
-            try jw.write(value);
-        }
-        if (self.count) |value| {
-            try jw.objectField("count");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
 
 /// A requested hierarchy grouping level cannot represent every member because at least one selected source lacks durable document-unit identity.
 pub const UnsupportedHierarchyGroupingError = struct {

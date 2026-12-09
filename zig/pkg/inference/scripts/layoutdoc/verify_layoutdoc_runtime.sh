@@ -26,7 +26,7 @@ import json
 from math import isclose
 from pathlib import Path
 
-base = Path("/tmp/layoutdoc_termite_parity")
+base = Path("/tmp/layoutdoc_antfly_parity")
 summary = json.load(open(base / "parity_summary.json"))
 seq_req = json.load(open(base / "sequence_request.json"))
 tok_req = json.load(open(base / "token_request.json"))

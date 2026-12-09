@@ -107,6 +107,11 @@ antfly inference finetune workflow recursive-lora-smoke /models/gemma4 /tmp/recu
 antfly inference finetune workflow gliner2-entity-cleanup-smoke /models/gliner2 /tmp/adapter train.jsonl eval.jsonl /tmp/out
 ```
 
+Inkling 2 Mini has a standalone Zig/Metal LoRA trainer for Apple Silicon.
+The trainer uses full-sequence PyTorch for training qualification and matched cached PyTorch input chunks for deployed scoring. [Trainer commands and hardware qualification](../METAL.md#inkling-2-mini-adapter-training)
+
+The CUDA text decision trainer is available as `antfly inference finetune train glide job.json`. [GLiDE job format and hardware qualification](../scripts/glide/CUDA.md#cuda-decision-readout-fine-tuning)
+
 ## Production Support Matrix
 
 Use this matrix as the PR gate for declaring the unified CLI production ready.

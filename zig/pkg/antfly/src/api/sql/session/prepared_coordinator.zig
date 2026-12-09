@@ -1602,6 +1602,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     if (context.sql_completion) |completion| try completion.prepare_transaction(completion.ptr, id);
     var plan = (try server.txn_sessions.sealExternalEncodedExecutionPlan(server.alloc, id, seal, encoded)) orelse return error.SqlTransactionNotActive;
     defer plan.deinit();
+    const bytes = plan.external_seal;
     // A zero-row transaction can still own transaction locks. It traverses the
     // same durable decision and release barriers, without requiring a fictitious
     // table participant or constructing a transport that will never be called.
@@ -1627,6 +1628,11 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         else
             cohort.prepare(a, transport.worker(), source.authority(), identity, .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = context.deadline_ns }) catch |err| {
                 diagnoseScopedFailure(.prepare, err, @errorReturnTrace());
+                // Deliver a voted abort through the same native participants
+                // before observing the session seal. Recovery rereads the
+                // durable decision, including after a raced or lost reply.
+                if (err == error.VersionConflict)
+                    _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), operation_id, now, .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = context.deadline_ns }) catch break :deliver;
                 break :deliver;
             };
         if (cohort.manifest.len == 0) {
@@ -1641,8 +1647,6 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
             _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), operation_id, now, .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = context.deadline_ns }) catch break :deliver;
         }
     }
-    const bytes = (server.txn_sessions.externalPreparationSeal(server.alloc, id) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
-    defer server.alloc.free(bytes);
     // Exact native receipt adoption persists the terminal result before ACK.
     // Lost admission/reply and incomplete lock cleanup are owned by maintenance.
     drainSealedSessionCompletion(server, id, bytes, context) catch |err| {
@@ -1660,10 +1664,11 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     // A terminal decision is durable before native lock retirement. Keep the
     // SQL command loan until its exact completion is acknowledged: otherwise a
     // successful ROLLBACK/COMMIT can leave locks visible to the next command.
-    drainSessionCompletion(server, id, context) catch return .{
+    if (!observed.external_receipt_acknowledged) drainSessionCompletion(server, id, context) catch return .{
         // A namespace change must be visible before SQL emits COMMIT. The
         // sealed decision remains authoritative and can be reconciled by ID.
-        .outcome = if (terminal == .aborted or generation_cohort != null) .unknown else .committed_pending,
+        .outcome = if (terminal == .aborted) .aborted else if (generation_cohort != null) .unknown else .committed_pending,
+        .pending_abort_cleanup = terminal == .aborted,
         .reconciliation_id = id,
     };
     if (generation_cohort != null and terminal == .committed_pending)

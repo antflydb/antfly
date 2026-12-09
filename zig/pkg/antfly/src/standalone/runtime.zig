@@ -818,6 +818,7 @@ const LocalStandaloneMetadata = struct {
 
     system_catalog_state: ?system_catalog.MutableState = null,
     routing_generation: ?*antfly.public_api.table_catalog.RoutingGeneration = null,
+    routing_build: std.atomic.Mutex = .unlocked,
     // Replicated catalog replacement can reuse a locally initialized revision.
     // Fence out-of-lock cache builders independently of that durable revision.
     projection_incarnation: u64 = 0,
@@ -1156,6 +1157,7 @@ const LocalStandaloneMetadata = struct {
                 .sql_relation_boot = catalogSqlRelationBoot,
                 .graph_preparation_read = catalogGraphPreparationRead,
                 .admin_snapshot = catalogAdminSnapshot,
+                .admin_snapshot_with_budget = catalogAdminSnapshotWithBudget,
                 .catalog_identity = catalogIdentity,
                 .export_catalog = exportCatalog,
                 .free_admin_snapshot = catalogFreeAdminSnapshot,
@@ -1163,6 +1165,7 @@ const LocalStandaloneMetadata = struct {
                 .routing_snapshot = catalogRoutingSnapshot,
                 .linearizable_routing_snapshot = catalogRoutingSnapshot,
                 .table_routing_snapshot = catalogTableRoutingSnapshot,
+                .table_routing_snapshot_with_budget = catalogTableRoutingWithBudget,
                 .linearizable_table_routing_snapshot = catalogTableRoutingSnapshot,
                 .owner_readiness = catalogOwnerReadiness,
                 .decision_admission = catalogDecisionAdmission,
@@ -1568,9 +1571,14 @@ const LocalStandaloneMetadata = struct {
     fn getBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, id: u64, request: LifecycleRequest) !?[]u8 {
         try request.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        try lockAtomicForRequest(&self.mutex, request);
-        defer self.mutex.unlock();
-        return (self.lifecycle_store orelse return error.UnsupportedOperation).getBackupCohort(alloc, group_ids.main_metadata_group_id, id);
+        const value = read: {
+            try lockAtomicForRequest(&self.mutex, request);
+            defer self.mutex.unlock();
+            break :read try (self.lifecycle_store orelse return error.UnsupportedOperation).getBackupCohort(alloc, group_ids.main_metadata_group_id, id);
+        };
+        errdefer if (value) |bytes| alloc.free(bytes);
+        try request.ensureActive();
+        return value;
     }
 
     const RestorePersistence = antfly.public_api.restore_jobs.ReplicatedPersistence;
@@ -1766,9 +1774,14 @@ const LocalStandaloneMetadata = struct {
     fn listBackupCohorts(ptr: *anyopaque, alloc: std.mem.Allocator, after: ?[]const u8, limit: usize, request: LifecycleRequest) ![]@import("antfly_local_sources").storage_docstore.OwnedKVPair {
         try request.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        lockAtomic(&self.mutex);
-        defer self.mutex.unlock();
-        return (self.lifecycle_store orelse return error.UnsupportedOperation).listBackupCohorts(alloc, group_ids.main_metadata_group_id, after, limit);
+        const value = read: {
+            try lockAtomicForRequest(&self.mutex, request);
+            defer self.mutex.unlock();
+            break :read try (self.lifecycle_store orelse return error.UnsupportedOperation).listBackupCohorts(alloc, group_ids.main_metadata_group_id, after, limit);
+        };
+        errdefer @import("antfly_local_sources").storage_docstore.DocStore.freeResults(alloc, value);
+        try request.ensureActive();
+        return value;
     }
 
     fn compareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite, request: LifecycleRequest) !void {
@@ -1804,35 +1817,54 @@ const LocalStandaloneMetadata = struct {
     fn getRestoreStaging(ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, request: LifecycleRequest) !?[]u8 {
         try request.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        lockAtomic(&self.mutex);
-        defer self.mutex.unlock();
-        var loaded = (try (self.lifecycle_store orelse return error.UnsupportedOperation).loadRestoreStaging(alloc, group_ids.main_metadata_group_id, id)) orelse return null;
-        defer loaded.deinit();
-        return try std.json.Stringify.valueAlloc(alloc, loaded.value, .{});
+        var snapshot = read: {
+            try lockAtomicForRequest(&self.mutex, request);
+            defer self.mutex.unlock();
+            break :read try (self.lifecycle_store orelse return error.UnsupportedOperation).loadRestoreStaging(alloc, group_ids.main_metadata_group_id, id);
+        };
+        defer if (snapshot) |*loaded| loaded.deinit();
+        try request.ensureActive();
+        const loaded = snapshot orelse return null;
+        const bytes = try std.json.Stringify.valueAlloc(alloc, loaded.value, .{});
+        errdefer alloc.free(bytes);
+        try request.ensureActive();
+        return bytes;
     }
 
     fn getRestoreStagingProgress(ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, request: LifecycleRequest) !?Staging.Progress {
         try request.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        lockAtomic(&self.mutex);
-        defer self.mutex.unlock();
-        return (self.lifecycle_store orelse return error.UnsupportedOperation).loadRestoreStagingProgress(alloc, group_ids.main_metadata_group_id, id);
+        const value = read: {
+            try lockAtomicForRequest(&self.mutex, request);
+            defer self.mutex.unlock();
+            break :read try (self.lifecycle_store orelse return error.UnsupportedOperation).loadRestoreStagingProgress(alloc, group_ids.main_metadata_group_id, id);
+        };
+
+        try request.ensureActive();
+        return value;
     }
 
     fn getRestoreStagingAuthority(ptr: *anyopaque, alloc: std.mem.Allocator, input: Staging.AuthorityRequest, request: LifecycleRequest) !Staging.AuthorityResponse {
         try request.ensureActive();
         try input.validate();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        var result = try self.getRestoreStagingAuthorityLocked(alloc, input);
-        errdefer result.deinit(alloc);
-        // Cancellation may check the current metadata term, acquiring mutex.
-        // Never invoke a caller callback while holding that same mutex.
+        var captured = try self.getRestoreStagingAuthorityLocked(alloc, input, request);
+        defer captured.job.deinit();
+        errdefer captured.response.deinit(alloc);
         try request.ensureActive();
-        return result;
+        if (input.include_plan) captured.response.job_json = try std.json.Stringify.valueAlloc(alloc, captured.job.value, .{});
+        try captured.response.validate(input);
+        try request.ensureActive();
+        return captured.response;
     }
 
-    fn getRestoreStagingAuthorityLocked(self: *LocalStandaloneMetadata, alloc: std.mem.Allocator, input: Staging.AuthorityRequest) !Staging.AuthorityResponse {
-        lockAtomic(&self.mutex);
+    const RestoreAuthoritySnapshot = struct {
+        job: std.json.Parsed(Staging.Job),
+        response: Staging.AuthorityResponse,
+    };
+
+    fn getRestoreStagingAuthorityLocked(self: *LocalStandaloneMetadata, alloc: std.mem.Allocator, input: Staging.AuthorityRequest, request: LifecycleRequest) !RestoreAuthoritySnapshot {
+        try lockAtomicForRequest(&self.mutex, request);
         defer self.mutex.unlock();
         // Native metadata owns a single local placement projection. This is
         // a direct synchronized authority read, not a forwarded bearer proof.
@@ -1841,7 +1873,7 @@ const LocalStandaloneMetadata = struct {
         const group = input.owner_group orelse return error.RestoreStagingScopeChanged;
         const store = self.lifecycle_store orelse return error.UnsupportedOperation;
         var job = (try store.loadRestoreStaging(alloc, group_ids.main_metadata_group_id, input.plan_id)) orelse return error.RestoreStagingScopeChanged;
-        defer job.deinit();
+        errdefer job.deinit();
         var authorized = false;
         for (job.value.plan.external_fk_parents) |parent| for (parent.ranges) |range| {
             if (range.group_id != group) continue;
@@ -1864,22 +1896,25 @@ const LocalStandaloneMetadata = struct {
             .progress = try store.loadRestoreStagingProgress(alloc, group_ids.main_metadata_group_id, input.plan_id),
         };
         errdefer result.deinit(alloc);
-        if (input.include_plan) result.job_json = try std.json.Stringify.valueAlloc(alloc, job.value, .{});
         if (input.receipt) |receipt| if (try store.loadRestoreStagingReceipt(alloc, group_ids.main_metadata_group_id, input.plan_id, receipt.state, receipt.owner_group)) |bytes| {
             defer alloc.free(bytes);
             if (bytes.len != 32) return error.InvalidRestoreStaging;
             result.receipt = bytes[0..32].*;
         };
-        try result.validate(input);
-        return result;
+        return .{ .job = job, .response = result };
     }
 
     fn getRestoreStagingReceipt(ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, state: Staging.State, owner: u64, request: LifecycleRequest) !?[]u8 {
         try request.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        lockAtomic(&self.mutex);
-        defer self.mutex.unlock();
-        return (self.lifecycle_store orelse return error.UnsupportedOperation).loadRestoreStagingReceipt(alloc, group_ids.main_metadata_group_id, id, state, owner);
+        const value = read: {
+            try lockAtomicForRequest(&self.mutex, request);
+            defer self.mutex.unlock();
+            break :read try (self.lifecycle_store orelse return error.UnsupportedOperation).loadRestoreStagingReceipt(alloc, group_ids.main_metadata_group_id, id, state, owner);
+        };
+        errdefer if (value) |bytes| alloc.free(bytes);
+        try request.ensureActive();
+        return value;
     }
 
     fn applyRestoreStaging(ptr: *anyopaque, alloc: std.mem.Allocator, bytes: []const u8, request: LifecycleRequest) ![]u8 {
@@ -2092,6 +2127,9 @@ const LocalStandaloneMetadata = struct {
     fn catalogAdminSnapshot(ptr: *anyopaque) !antfly.metadata_api.AdminSnapshot {
         return catalogAdminSnapshotWithRequest(ptr, .{});
     }
+    fn catalogAdminSnapshotWithBudget(ptr: *anyopaque, budget: antfly.public_api.table_catalog.RoutingBudget) !antfly.metadata_api.AdminSnapshot {
+        return catalogAdminSnapshotWithRequest(ptr, .{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation });
+    }
     fn catalogAdminSnapshotWithRequest(ptr: *anyopaque, request: LifecycleRequest) !antfly.metadata_api.AdminSnapshot {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         try lockAtomicForRequest(&self.mutex, request);
@@ -2190,25 +2228,35 @@ const LocalStandaloneMetadata = struct {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         var budget: antfly.public_api.table_catalog.RoutingBudget = .{ .cancellation = input_budget.cancellation };
         budget.deadline_ns = budget.deadlineFrom(input_budget);
-        try lockRoutingBudget(&self.mutex, budget);
-        if (self.catalog_durability_failed) {
-            self.mutex.unlock();
-            return error.MetadataMutationOutcomeUnknown;
-        }
-        // Lifecycle writers can commit outside this facade. Confirm the
-        // persisted head before handing out an authoritative cached cut.
-        if (authoritative or self.durable_revision == 0) self.refreshLifecycleProjectionLocked() catch |err| {
-            self.mutex.unlock();
-            return err;
-        };
-        // The metadata mutex is the standalone linearizable-read barrier.
-        if (self.routing_generation) |generation| {
-            if (generation.indexed.snapshot.value.catalog_revision == self.epoch) {
-                generation.retain();
+        // Many workers can miss the same generation at startup or after DDL.
+        // Build it once. Waiters keep their own deadlines and recheck the
+        // authoritative head and cached generation before starting a build.
+        while (true) {
+            try lockRoutingBudget(&self.mutex, budget);
+            if (self.catalog_durability_failed) {
                 self.mutex.unlock();
-                return generation;
+                return error.MetadataMutationOutcomeUnknown;
             }
+            // Lifecycle writers can commit outside this facade. Confirm the
+            // persisted head before handing out an authoritative cached cut.
+            if (authoritative or self.durable_revision == 0) self.refreshLifecycleProjectionLocked() catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
+            // The metadata mutex is the standalone linearizable-read barrier.
+            if (self.routing_generation) |generation| {
+                if (generation.indexed.snapshot.value.catalog_revision == self.epoch) {
+                    generation.retain();
+                    self.mutex.unlock();
+                    return generation;
+                }
+            }
+            if (self.routing_build.tryLock()) break;
+            self.mutex.unlock();
+            try lockRoutingBudget(&self.routing_build, budget);
+            self.routing_build.unlock();
         }
+        defer self.routing_build.unlock();
         const projection_incarnation = self.projection_incarnation;
         var snapshot = self.routingSnapshotLocked(budget.deadline_ns) catch |err| {
             self.mutex.unlock();
@@ -2357,13 +2405,18 @@ const LocalStandaloneMetadata = struct {
     }
 
     fn catalogTableRoutingSnapshot(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
+        return catalogTableRoutingWithBudget(ptr, table_name, .{ .deadline_ns = deadline_ns }, true);
+    }
+
+    fn catalogTableRoutingWithBudget(ptr: *anyopaque, table_name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget, _: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        const budget = antfly.public_api.table_catalog.RoutingBudget{ .deadline_ns = deadline_ns };
+        var locked_budget = budget;
+        locked_budget.cancellation = .none;
         while (true) {
             try budget.checkpoint();
-            const generation = try acquireRoutingGeneration(ptr, .{ .deadline_ns = deadline_ns }, true);
+            const generation = try acquireRoutingGeneration(ptr, budget, true);
             defer generation.release();
-            if (!lockAtomicUntil(&self.mutex, deadline_ns)) return error.CatalogRoutingSnapshotTimeout;
+            try lockRoutingBudget(&self.mutex, budget);
             defer self.mutex.unlock();
             if (self.catalog_durability_failed) return error.MetadataMutationOutcomeUnknown;
             if (generation.indexed.snapshot.value.catalog_revision != self.epoch or self.routing_generation != generation) continue;
@@ -2379,7 +2432,7 @@ const LocalStandaloneMetadata = struct {
                 copied_table = true;
                 if (std.mem.indexOf(u8, value.indexes_json, "\"projection_only\"") != null) {
                     const store = self.lifecycle_store orelse return error.MissingMetadataStore;
-                    const indexes = try @import("../metadata/resolver_catalog_read.zig").executionIndexesAlloc(store, self.alloc, group_ids.main_metadata_group_id, value.name, self.durable_revision, true);
+                    const indexes = try @import("../metadata/resolver_catalog_read.zig").executionIndexesAlloc(store, self.alloc, group_ids.main_metadata_group_id, value.name, self.epoch, true);
                     self.alloc.free(tables[0].indexes_json);
                     tables[0].indexes_json = indexes;
                 }
@@ -2392,11 +2445,12 @@ const LocalStandaloneMetadata = struct {
                 self.alloc.free(ranges);
             }
             for (refs, 0..) |range, i| {
-                try budget.checkpointIndex(i);
-                ranges[i] = try antfly.metadata.table_manager.cloneRoutingRange(self.alloc, range.*);
+                try locked_budget.checkpointIndex(i);
+                const current = self.manager.ranges.get(range.group_id) orelse return error.InvalidCatalogRecord;
+                ranges[i] = try antfly.metadata.table_manager.cloneRange(self.alloc, current);
                 copied_ranges += 1;
             }
-            try budget.checkpoint();
+            try locked_budget.checkpoint();
             return .{
                 .metadata_group_id = group_ids.main_metadata_group_id,
                 .catalog_revision = self.epoch,
@@ -2963,6 +3017,49 @@ const LocalStandaloneMetadata = struct {
         }
         try context.ensureActive();
         return std.json.Stringify.valueAlloc(alloc, system_catalog.ResolvedMany{ .revision = revision, .tables = &.{}, .relations = relations, .relation_epoch = epoch, .relation_names_only = true }, .{});
+    }
+
+    /// Connectionless HA CREATE holds the catalog mutation lock through name
+    /// selection and publication. Every name in the cut comes from that same
+    /// projection, including nonexclusive CHECK and foreign-key memberships.
+    fn allocateHaConstraintNamesLocked(self: *LocalStandaloneMetadata, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, ns: u64, logical: []const u8, schema: []const u8, generated: []const []const u8) ![]const u8 {
+        const names = @import("antfly_local_sources").system_catalog_relation_names;
+        const Namespace = struct {
+            context: antfly.public_api.operation.RequestContext,
+            constraints: std.StringHashMapUnmanaged(void) = .empty,
+            relations: std.StringHashMapUnmanaged(void) = .empty,
+            pub fn checkpoint(reader: *@This()) !void {
+                try reader.context.ensureActive();
+            }
+            pub fn occupied(reader: *@This(), label: []const u8, kind: names.constraint_naming.Kind) !bool {
+                return reader.constraints.contains(label) or (kind.includesRelationNames() and reader.relations.contains(label));
+            }
+            pub fn relationOccupied(reader: *@This(), label: []const u8) !bool {
+                return reader.relations.contains(label);
+            }
+        };
+        var reader: Namespace = .{ .context = context };
+        const empty: system_catalog.StateIndex = .{};
+        const index = if (self.system_catalog_state) |*state| &state.index else &empty;
+        var tables = self.manager.tables.valueIterator();
+        while (tables.next()) |table| {
+            try reader.checkpoint();
+            const binding = index.storage_names.get(table.name);
+            if ((if (binding) |b| b.parent_id else system_catalog.default_namespace_id) != ns) continue;
+            var cut = try names.TableCut.initWithConstraintMemberships(a, .{
+                .table_id = table.table_id,
+                .namespace_id = ns,
+                .name = if (binding) |b| b.name else table.name,
+                .schema_json = table.schema_json,
+                .native_indexes = .{ .encoded = .{ .names = table.sql_native_indexes_json, .configs = table.indexes_json } },
+            });
+            defer cut.deinit();
+            for (cut.claims) |entry| try reader.relations.put(a, try a.dupe(u8, entry.key.name), {});
+            for (cut.constraint_memberships) |entry| try reader.constraints.put(a, try a.dupe(u8, entry.key.name), {});
+        }
+        var selection = try names.constraint_naming.Plan.prepare(a, logical, ns, schema, generated, &reader, 8192);
+        defer selection.deinit();
+        return a.dupe(u8, selection.schema_json);
     }
 
     fn exportCatalog(ptr: *anyopaque, alloc: std.mem.Allocator) ![]u8 {
@@ -4171,6 +4268,10 @@ const LocalStandaloneMetadata = struct {
                 return std.json.Stringify.valueAlloc(alloc, @import("../system_catalog/server_call.zig").GraphAuthorityResult{ .present = record != null and record.?.id == request.graph_id }, .{});
             },
             .read => |request| {
+                if (request.type_page != null) {
+                    const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
+                    return store.systemCatalogRead(alloc, group_ids.main_metadata_group_id, request);
+                }
                 var empty = try system_catalog.StateIndex.init(alloc, .{});
                 defer empty.deinit(alloc);
                 const index = if (self.system_catalog_state) |*state| &state.index else &empty;
@@ -4917,6 +5018,11 @@ const LocalStandaloneMetadata = struct {
                     errdefer alloc.free(encoded);
                     if (encoded.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
                     return encoded;
+                }
+                if (request.generated_constraint_names.len != 0) {
+                    if (self.standaloneRelationPublicationSupported() or context.sql_command_fence != null or table == null or request.creation_sources.len != 0 or request.column_sequences.len != 0) return error.UnsupportedSqlExecution;
+                    const ns = try state.namespaceFor(command.database, command.namespace);
+                    table.?.schema_json = try self.allocateHaConstraintNamesLocked(a, context, ns.id, command.name, table.?.schema_json, request.generated_constraint_names);
                 }
                 const empty: system_catalog.StateIndex = .{};
                 const reader: CatalogReader = .{ .owner = self, .alloc = a, .index = if (self.system_catalog_state) |*catalog| &catalog.index else &empty };
@@ -5835,7 +5941,13 @@ const LocalStandaloneMetadata = struct {
             switch (try self.reconcileRelationsRound(.startup)) {
                 .published => {
                     const work = try store.relationReconciliationWork(group_ids.main_metadata_group_id);
-                    if (RelationCoordinator.startupPublicationReady(work)) return;
+                    if (RelationCoordinator.startupPublicationReady(work)) {
+                        // The first query on a reopened store verifies its derived
+                        // indexes against all physical tables. Finish that work
+                        // before a client starts its pgwire handshake deadline.
+                        try store.ensureQueryCatalogIndexes(group_ids.main_metadata_group_id);
+                        return;
+                    }
                     try io.sleep(.fromMilliseconds(20), .awake);
                 },
                 .applied, .scanning => continue,
@@ -6002,7 +6114,7 @@ const LocalStandaloneMetadata = struct {
                 }
             }
             self.empty_provisioning_cut = null;
-            var cut = try store.captureProvisioningCatalog(self.alloc, group_ids.main_metadata_group_id);
+            var cut = try store.capturePrivateProvisioningCatalog(self.alloc, group_ids.main_metadata_group_id);
             errdefer cut.deinit(self.alloc);
             // The revision brackets capture: a concurrent publication must
             // force another capture even when this particular cut was empty.
@@ -7267,7 +7379,7 @@ pub fn runFromIterator(
     defer if (loaded_config) |*cfg| cfg.deinit();
     if (loaded_config) |*cfg| try applyHotStandbyConfigDefaults(alloc, &cli, cfg);
 
-    antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.tls else null) catch |err| {
+    antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.server_tls_configured else false) catch |err| {
         std.log.err("standalone startup rejected configured tls: built-in server TLS is unsupported; terminate TLS at a trusted reverse proxy", .{});
         return err;
     };
@@ -9686,14 +9798,6 @@ fn parsePreloadModelFlag(value: []const u8) !inference_bridge.WarmModel {
     };
 }
 
-/// Matches a parsed argument against a flag's canonical spelling or its
-/// deprecated `--ha-*` alias. The `--ha-*` spellings predate the `ha` ->
-/// `standby` rename (see HOT_STANDBY.md "Naming") and are kept working for
-/// one minor release because the Kubernetes operator still generates them.
-fn flagMatches(arg: []const u8, canonical: []const u8, legacy_alias: []const u8) bool {
-    return std.mem.eql(u8, arg, canonical) or std.mem.eql(u8, arg, legacy_alias);
-}
-
 fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConfig {
     var cfg = CliConfig{};
     errdefer cfg.deinit(alloc);
@@ -9797,9 +9901,7 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
             cfg.inference_scratch_budget_mb = try std.fmt.parseInt(usize, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (std.mem.eql(u8, arg, "--process-memory-budget-mb") or
-            std.mem.eql(u8, arg, "--inference-process-memory-budget-mb"))
-        {
+        if (std.mem.eql(u8, arg, "--process-memory-budget-mb")) {
             cfg.inference_process_memory_budget_mb = try std.fmt.parseInt(usize, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
@@ -9862,27 +9964,27 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
             try cfg.secret_store_paths.append(alloc, args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-primary-log", "--ha-primary-log")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-primary-log")) {
             cfg.hot_standby_primary_log = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-primary-slots", "--ha-primary-slots")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-primary-slots")) {
             cfg.hot_standby_primary_slots = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-primary-node-id", "--ha-primary-node-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-primary-node-id")) {
             cfg.hot_standby_primary_node_id = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-seed-capture-root", "--ha-seed-capture-root")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-seed-capture-root")) {
             cfg.hot_standby_seed_capture_root = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-fence-wal", "--ha-fence-wal")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-fence-wal")) {
             cfg.hot_standby_fence_wal = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-former-primary-log", "--ha-former-primary-log")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-former-primary-log")) {
             cfg.hot_standby_former_primary_log = args.next() orelse return error.InvalidArguments;
             continue;
         }
@@ -9890,143 +9992,143 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
             cfg.admin_token_env = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-retention-max-lag-lsn", "--ha-retention-max-lag-lsn")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-retention-max-lag-lsn")) {
             cfg.hot_standby_retention_max_lag_lsn = try parsePositiveU64(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-retention-max-retained-bytes", "--ha-retention-max-retained-bytes")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-retention-max-retained-bytes")) {
             cfg.hot_standby_retention_max_retained_bytes = try parsePositiveU64(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-retention-max-retained-age-ns", "--ha-retention-max-retained-age-ns")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-retention-max-retained-age-ns")) {
             cfg.hot_standby_retention_max_retained_age_ns = try parsePositiveU64(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-sync-mode", "--ha-sync-mode")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-sync-mode")) {
             cfg.hot_standby_sync_mode = try parseHotStandbySyncDurabilityMode(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-sync-selection", "--ha-sync-selection")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-sync-selection")) {
             cfg.hot_standby_sync_selection = try parseHotStandbySyncStandbySelection(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-sync-required", "--ha-sync-required")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-sync-required")) {
             cfg.hot_standby_sync_required = try parsePositiveUsize(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-sync-standby", "--ha-sync-standby")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-sync-standby")) {
             try cfg.hot_standby_sync_standby_names.append(alloc, args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-sync-failure", "--ha-sync-failure")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-sync-failure")) {
             cfg.hot_standby_sync_failure_policy = try parseHotStandbySyncFailurePolicy(args.next() orelse return error.InvalidArguments);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-log", "--ha-standby-log")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-log")) {
             cfg.hot_standby_standby_log = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-progress", "--ha-standby-progress")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-progress")) {
             cfg.hot_standby_standby_progress = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-node-id", "--ha-standby-node-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-node-id")) {
             cfg.hot_standby_standby_node_id = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-upstream-url", "--ha-standby-upstream-url")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-upstream-url")) {
             cfg.hot_standby_standby_upstream_url = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-slot", "--ha-standby-slot")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-slot")) {
             cfg.hot_standby_standby_slot = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-target-root", "--ha-startup-target-root")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-target-root")) {
             cfg.hot_standby_startup_target_root = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-topology-id", "--ha-startup-topology-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-topology-id")) {
             cfg.hot_standby_startup_topology_id = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-topology-generation", "--ha-startup-topology-generation")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-topology-generation")) {
             cfg.hot_standby_startup_topology_generation = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-generation", "--ha-startup-generation")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-generation")) {
             cfg.hot_standby_startup_generation = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-slot-name", "--ha-startup-slot-name")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-slot-name")) {
             cfg.hot_standby_startup_slot_name = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-timeline-id", "--ha-startup-timeline-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-timeline-id")) {
             cfg.hot_standby_startup_timeline_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-epoch", "--ha-startup-epoch")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-epoch")) {
             cfg.hot_standby_startup_epoch = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-target-pvc-name", "--ha-startup-target-pvc-name")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-target-pvc-name")) {
             cfg.hot_standby_startup_target_pvc_name = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-target-pvc-uid", "--ha-startup-target-pvc-uid")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-target-pvc-uid")) {
             cfg.hot_standby_startup_target_pvc_uid = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-manifest-sha256", "--ha-startup-manifest-sha256")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-manifest-sha256")) {
             cfg.hot_standby_startup_manifest_sha256 = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-aggregate-sha256", "--ha-startup-aggregate-sha256")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-aggregate-sha256")) {
             cfg.hot_standby_startup_aggregate_sha256 = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-seed-receipt-sha256", "--ha-startup-seed-receipt-sha256")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-seed-receipt-sha256")) {
             cfg.hot_standby_startup_seed_receipt_sha256 = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-capture-receipt-sha256", "--ha-startup-capture-receipt-sha256")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-capture-receipt-sha256")) {
             cfg.hot_standby_startup_capture_receipt_sha256 = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-materialized-receipt-sha256", "--ha-startup-materialized-receipt-sha256")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-materialized-receipt-sha256")) {
             cfg.hot_standby_startup_materialized_receipt_sha256 = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-materialized-aggregate-sha256", "--ha-startup-materialized-aggregate-sha256")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-materialized-aggregate-sha256")) {
             cfg.hot_standby_startup_materialized_aggregate_sha256 = args.next() orelse return error.InvalidArguments;
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-target-local-node-id", "--ha-startup-target-local-node-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-target-local-node-id")) {
             cfg.hot_standby_startup_target_local_node_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-startup-target-replica-id", "--ha-startup-target-replica-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-startup-target-replica-id")) {
             cfg.hot_standby_startup_target_replica_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-cluster-id", "--ha-cluster-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-cluster-id")) {
             cfg.hot_standby_cluster_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-shard-id", "--ha-shard-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-shard-id")) {
             cfg.hot_standby_shard_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-table-id", "--ha-table-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-table-id")) {
             cfg.hot_standby_table_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-timeline-id", "--ha-timeline-id")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-timeline-id")) {
             cfg.hot_standby_timeline_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
-        if (flagMatches(arg, "--hot-standby-epoch", "--ha-epoch")) {
+        if (std.mem.eql(u8, arg, "--hot-standby-epoch")) {
             cfg.hot_standby_epoch = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
             continue;
         }
@@ -11562,7 +11664,6 @@ fn printUsage() void {
         \\  --process-memory-budget-mb <n>        Whole-process host-memory envelope (0: auto-detect)
         \\  --inference-kv-budget-mb <n>          Embedded inference native generation KV cache budget override
         \\  --inference-scratch-budget-mb <n>     Embedded inference native generation scratch budget override
-        \\  --inference-process-memory-budget-mb <n> Compatibility alias for --process-memory-budget-mb
         \\  --kernel-jit-mode <off|shadow|on|required> Embedded inference runtime JIT mode override
         \\  --preload-model <kind:name|kind:backend:name> Preload and warm an embedded model before serving
         \\  --data-dir <path>                     Local Antfly data directory root
@@ -11613,7 +11714,6 @@ fn printUsage() void {
         \\  --hot-standby-table-id <id>           Hot-standby replicated table id (default: 0)
         \\  --hot-standby-timeline-id <id>        Hot-standby primary timeline id
         \\  --hot-standby-epoch <id>              Hot-standby primary epoch
-        \\  --ha-* spellings of the flags above    Deprecated aliases for --hot-standby-*; kept for one minor release
         \\  -h, --help                            Show this help
         \\
     , .{});
@@ -12997,7 +13097,7 @@ test "parse cli accepts HA primary runtime flags" {
         "--hot-standby-former-primary-log",
         "/tmp/ha-primary.log",
         "--admin-token-env",
-        "ANTFLY_HA_ADMIN_TOKEN",
+        "ANTFLY_STANDBY_ADMIN_TOKEN",
         "--hot-standby-retention-max-lag-lsn",
         "500",
         "--hot-standby-retention-max-retained-bytes",
@@ -13025,7 +13125,7 @@ test "parse cli accepts HA primary runtime flags" {
     try std.testing.expectEqualStrings("/tmp/ha-seed-captures", cfg.hot_standby_seed_capture_root.?);
     try std.testing.expectEqualStrings("/tmp/ha-fence.wal", cfg.hot_standby_fence_wal.?);
     try std.testing.expectEqualStrings("/tmp/ha-primary.log", cfg.hot_standby_former_primary_log.?);
-    try std.testing.expectEqualStrings("ANTFLY_HA_ADMIN_TOKEN", cfg.admin_token_env.?);
+    try std.testing.expectEqualStrings("ANTFLY_STANDBY_ADMIN_TOKEN", cfg.admin_token_env.?);
     try std.testing.expectEqual(@as(u64, 500), cfg.hot_standby_retention_max_lag_lsn.?);
     try std.testing.expectEqual(@as(u64, 8192), cfg.hot_standby_retention_max_retained_bytes.?);
     try std.testing.expectEqual(@as(u64, 1000000), cfg.hot_standby_retention_max_retained_age_ns.?);
@@ -13329,94 +13429,6 @@ test "parse cli accepts HA standby runtime flags" {
     try std.testing.expectError(error.HAStartupTargetReplicaIDMismatch, hotStandbyStartupExpectationFromCli(wrong_target_replica));
 }
 
-test "deprecated --ha-* flags remain aliases for --hot-standby-* flags" {
-    // HOT_STANDBY.md "Naming": the role segment collapses for --ha-standby-*
-    // (`--hot-standby-log` etc.), --ha-primary-* keeps its role segment
-    // (`--hot-standby-primary-*`), and every other --ha-* just swaps its
-    // prefix. Every pair below must parse to the identical field value
-    // regardless of which spelling is used, proving flagMatches keeps the
-    // legacy alias working.
-    const Pair = struct {
-        canonical: [:0]const u8,
-        legacy: [:0]const u8,
-        value: [:0]const u8,
-        field: []const u8,
-    };
-    const pairs = [_]Pair{
-        .{ .canonical = "--hot-standby-primary-log", .legacy = "--ha-primary-log", .value = "/tmp/primary.log", .field = "hot_standby_primary_log" },
-        .{ .canonical = "--hot-standby-primary-slots", .legacy = "--ha-primary-slots", .value = "/tmp/slots.wal", .field = "hot_standby_primary_slots" },
-        .{ .canonical = "--hot-standby-primary-node-id", .legacy = "--ha-primary-node-id", .value = "primary-a", .field = "hot_standby_primary_node_id" },
-        .{ .canonical = "--hot-standby-seed-capture-root", .legacy = "--ha-seed-capture-root", .value = "/tmp/seed-captures", .field = "hot_standby_seed_capture_root" },
-        .{ .canonical = "--hot-standby-fence-wal", .legacy = "--ha-fence-wal", .value = "/tmp/fence.wal", .field = "hot_standby_fence_wal" },
-        .{ .canonical = "--hot-standby-former-primary-log", .legacy = "--ha-former-primary-log", .value = "/tmp/former-primary.log", .field = "hot_standby_former_primary_log" },
-        .{ .canonical = "--hot-standby-retention-max-lag-lsn", .legacy = "--ha-retention-max-lag-lsn", .value = "500", .field = "hot_standby_retention_max_lag_lsn" },
-        .{ .canonical = "--hot-standby-retention-max-retained-bytes", .legacy = "--ha-retention-max-retained-bytes", .value = "8192", .field = "hot_standby_retention_max_retained_bytes" },
-        .{ .canonical = "--hot-standby-retention-max-retained-age-ns", .legacy = "--ha-retention-max-retained-age-ns", .value = "1000000", .field = "hot_standby_retention_max_retained_age_ns" },
-        .{ .canonical = "--hot-standby-sync-mode", .legacy = "--ha-sync-mode", .value = "remote-apply", .field = "hot_standby_sync_mode" },
-        .{ .canonical = "--hot-standby-sync-selection", .legacy = "--ha-sync-selection", .value = "first", .field = "hot_standby_sync_selection" },
-        .{ .canonical = "--hot-standby-sync-required", .legacy = "--ha-sync-required", .value = "2", .field = "hot_standby_sync_required" },
-        .{ .canonical = "--hot-standby-sync-failure", .legacy = "--ha-sync-failure", .value = "fail-closed", .field = "hot_standby_sync_failure_policy" },
-        .{ .canonical = "--hot-standby-log", .legacy = "--ha-standby-log", .value = "/tmp/standby.log", .field = "hot_standby_standby_log" },
-        .{ .canonical = "--hot-standby-progress", .legacy = "--ha-standby-progress", .value = "/tmp/standby-progress.wal", .field = "hot_standby_standby_progress" },
-        .{ .canonical = "--hot-standby-node-id", .legacy = "--ha-standby-node-id", .value = "standby-a", .field = "hot_standby_standby_node_id" },
-        .{ .canonical = "--hot-standby-upstream-url", .legacy = "--ha-standby-upstream-url", .value = "http://primary.antfly.svc:8080", .field = "hot_standby_standby_upstream_url" },
-        .{ .canonical = "--hot-standby-slot", .legacy = "--ha-standby-slot", .value = "standby-a", .field = "hot_standby_standby_slot" },
-        .{ .canonical = "--hot-standby-startup-target-root", .legacy = "--ha-startup-target-root", .value = "/tmp/active", .field = "hot_standby_startup_target_root" },
-        .{ .canonical = "--hot-standby-startup-topology-id", .legacy = "--ha-startup-topology-id", .value = "topology-a", .field = "hot_standby_startup_topology_id" },
-        .{ .canonical = "--hot-standby-startup-topology-generation", .legacy = "--ha-startup-topology-generation", .value = "3", .field = "hot_standby_startup_topology_generation" },
-        .{ .canonical = "--hot-standby-startup-generation", .legacy = "--ha-startup-generation", .value = "generation-a", .field = "hot_standby_startup_generation" },
-        .{ .canonical = "--hot-standby-startup-slot-name", .legacy = "--ha-startup-slot-name", .value = "standby-a", .field = "hot_standby_startup_slot_name" },
-        .{ .canonical = "--hot-standby-startup-timeline-id", .legacy = "--ha-startup-timeline-id", .value = "1", .field = "hot_standby_startup_timeline_id" },
-        .{ .canonical = "--hot-standby-startup-epoch", .legacy = "--ha-startup-epoch", .value = "1", .field = "hot_standby_startup_epoch" },
-        .{ .canonical = "--hot-standby-startup-target-pvc-name", .legacy = "--ha-startup-target-pvc-name", .value = "standby-a-data", .field = "hot_standby_startup_target_pvc_name" },
-        .{ .canonical = "--hot-standby-startup-target-pvc-uid", .legacy = "--ha-startup-target-pvc-uid", .value = "pvc-uid-1", .field = "hot_standby_startup_target_pvc_uid" },
-        .{ .canonical = "--hot-standby-startup-manifest-sha256", .legacy = "--ha-startup-manifest-sha256", .value = "sha-manifest", .field = "hot_standby_startup_manifest_sha256" },
-        .{ .canonical = "--hot-standby-startup-aggregate-sha256", .legacy = "--ha-startup-aggregate-sha256", .value = "sha-aggregate", .field = "hot_standby_startup_aggregate_sha256" },
-        .{ .canonical = "--hot-standby-startup-seed-receipt-sha256", .legacy = "--ha-startup-seed-receipt-sha256", .value = "sha-seed-receipt", .field = "hot_standby_startup_seed_receipt_sha256" },
-        .{ .canonical = "--hot-standby-startup-capture-receipt-sha256", .legacy = "--ha-startup-capture-receipt-sha256", .value = "sha-capture-receipt", .field = "hot_standby_startup_capture_receipt_sha256" },
-        .{ .canonical = "--hot-standby-startup-materialized-receipt-sha256", .legacy = "--ha-startup-materialized-receipt-sha256", .value = "sha-materialized-receipt", .field = "hot_standby_startup_materialized_receipt_sha256" },
-        .{ .canonical = "--hot-standby-startup-materialized-aggregate-sha256", .legacy = "--ha-startup-materialized-aggregate-sha256", .value = "sha-materialized-aggregate", .field = "hot_standby_startup_materialized_aggregate_sha256" },
-        .{ .canonical = "--hot-standby-startup-target-local-node-id", .legacy = "--ha-startup-target-local-node-id", .value = "7", .field = "hot_standby_startup_target_local_node_id" },
-        .{ .canonical = "--hot-standby-startup-target-replica-id", .legacy = "--ha-startup-target-replica-id", .value = "1", .field = "hot_standby_startup_target_replica_id" },
-        .{ .canonical = "--hot-standby-cluster-id", .legacy = "--ha-cluster-id", .value = "100", .field = "hot_standby_cluster_id" },
-        .{ .canonical = "--hot-standby-shard-id", .legacy = "--ha-shard-id", .value = "10", .field = "hot_standby_shard_id" },
-        .{ .canonical = "--hot-standby-table-id", .legacy = "--ha-table-id", .value = "20", .field = "hot_standby_table_id" },
-        .{ .canonical = "--hot-standby-timeline-id", .legacy = "--ha-timeline-id", .value = "3", .field = "hot_standby_timeline_id" },
-        .{ .canonical = "--hot-standby-epoch", .legacy = "--ha-epoch", .value = "4", .field = "hot_standby_epoch" },
-    };
-
-    inline for (pairs) |pair| {
-        var canonical_argv = [_][*:0]const u8{ pair.canonical, pair.value };
-        var canonical_iter = std.process.Args.Iterator.init(.{ .vector = canonical_argv[0..] });
-        var canonical_cfg = try parseCli(std.testing.allocator, &canonical_iter);
-        defer canonical_cfg.deinit(std.testing.allocator);
-
-        var legacy_argv = [_][*:0]const u8{ pair.legacy, pair.value };
-        var legacy_iter = std.process.Args.Iterator.init(.{ .vector = legacy_argv[0..] });
-        var legacy_cfg = try parseCli(std.testing.allocator, &legacy_iter);
-        defer legacy_cfg.deinit(std.testing.allocator);
-
-        try std.testing.expectEqualDeep(@field(canonical_cfg, pair.field), @field(legacy_cfg, pair.field));
-    }
-
-    // hot_standby_sync_standby_names is list-appended rather than assigned, so it is
-    // checked separately from the scalar/string table above.
-    var canonical_sync_standby_argv = [_][*:0]const u8{ "--hot-standby-sync-standby", "standby-a" };
-    var canonical_sync_standby_iter = std.process.Args.Iterator.init(.{ .vector = canonical_sync_standby_argv[0..] });
-    var canonical_sync_standby_cfg = try parseCli(std.testing.allocator, &canonical_sync_standby_iter);
-    defer canonical_sync_standby_cfg.deinit(std.testing.allocator);
-
-    var legacy_sync_standby_argv = [_][*:0]const u8{ "--ha-sync-standby", "standby-a" };
-    var legacy_sync_standby_iter = std.process.Args.Iterator.init(.{ .vector = legacy_sync_standby_argv[0..] });
-    var legacy_sync_standby_cfg = try parseCli(std.testing.allocator, &legacy_sync_standby_iter);
-    defer legacy_sync_standby_cfg.deinit(std.testing.allocator);
-
-    try std.testing.expectEqualDeep(
-        canonical_sync_standby_cfg.hot_standby_sync_standby_names.items,
-        legacy_sync_standby_cfg.hot_standby_sync_standby_names.items,
-    );
-}
-
 test "standalone HA standby replication flags require upstream and slot" {
     try std.testing.expectError(error.HAStandbySlotMissing, hotStandbyStandbyReplicationConfigFromCli(.{
         .hot_standby_standby_upstream_url = "http://primary.antfly.svc:8080",
@@ -13531,7 +13543,7 @@ test "standalone HA runtime rejects ambiguous role flags" {
         .hot_standby_former_primary_log = "/tmp/former-primary.wal",
     }));
     try validateHotStandbyRole(.{
-        .admin_token_env = "ANTFLY_HA_ADMIN_TOKEN",
+        .admin_token_env = "ANTFLY_STANDBY_ADMIN_TOKEN",
     });
     try std.testing.expectError(error.AdminTokenEnvMissing, validateHotStandbyRole(.{
         .hot_standby_primary_log = "/tmp/primary.log",
@@ -13541,7 +13553,7 @@ test "standalone HA runtime rejects ambiguous role flags" {
     try std.testing.expectError(error.AdminTokenEnvInvalid, validateHotStandbyRole(.{
         .hot_standby_primary_log = "/tmp/primary.log",
         .hot_standby_fence_wal = "/tmp/fence.wal",
-        .admin_token_env = " ANTFLY_HA_ADMIN_TOKEN ",
+        .admin_token_env = " ANTFLY_STANDBY_ADMIN_TOKEN ",
     }));
     try std.testing.expectError(error.AdminTokenEnvInvalid, validateHotStandbyRole(.{
         .hot_standby_primary_log = "/tmp/primary.log",
@@ -14051,7 +14063,7 @@ test "standalone HA runtime validates bearer token env name before lookup" {
         extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern fn unsetenv(name: [*:0]const u8) c_int;
     };
-    const env_name = "ANTFLY_HA_ADMIN_TOKEN_TEST_VALUE";
+    const env_name = "ANTFLY_STANDBY_ADMIN_TOKEN_TEST_VALUE";
 
     try std.testing.expect((try resolveAdminBearerTokenFromCli(alloc, .{})) == null);
     try std.testing.expectError(error.AdminTokenEnvMissing, resolveAdminBearerTokenFromCli(alloc, .{
@@ -14064,7 +14076,7 @@ test "standalone HA runtime validates bearer token env name before lookup" {
         .admin_token_env = "9TOKEN",
     }));
     try std.testing.expectError(error.AdminTokenMissing, resolveAdminBearerTokenFromCli(alloc, .{
-        .admin_token_env = "ANTFLY_HA_ADMIN_TOKEN_SHOULD_NOT_EXIST",
+        .admin_token_env = "ANTFLY_STANDBY_ADMIN_TOKEN_SHOULD_NOT_EXIST",
     }));
 
     try std.testing.expectEqual(@as(c_int, 0), c.setenv(env_name, " secret-token\n", 1));
@@ -14116,8 +14128,8 @@ test "standalone public HTTP server is restart-safe and uses public API request 
 }
 
 test "standalone rejects configured server TLS instead of serving plaintext" {
-    try antfly.common.config.Config.validateServerTlsConfig(null);
-    try std.testing.expectError(error.ServerTlsUnsupported, antfly.common.config.Config.validateServerTlsConfig(.{}));
+    try antfly.common.config.Config.validateServerTlsConfig(false);
+    try std.testing.expectError(error.ServerTlsUnsupported, antfly.common.config.Config.validateServerTlsConfig(true));
 }
 
 test "standalone Lite transaction sessions survive file reopen" {
@@ -19568,7 +19580,7 @@ test "system catalog standalone replacement invalidates same-revision routing an
     const replacement = try std.json.Stringify.valueAlloc(alloc, LocalStandaloneMetadata.PersistedCatalog{
         .epoch = epoch,
         .tables = &.{.{ .table_id = 77, .name = "replicated" }},
-        .ranges = &.{.{ .table_id = 77, .group_id = 7001, .start_key = "" }},
+        .ranges = &.{.{ .table_id = 77, .group_id = 7001, .start_key = "", .restore_backup_id = "retained-backup" }},
     }, .{});
     defer alloc.free(replacement);
     try metadata.loadCatalogBytes(replacement);
@@ -19585,6 +19597,7 @@ test "system catalog standalone replacement invalidates same-revision routing an
     var table_cut = try LocalStandaloneMetadata.catalogTableRoutingSnapshot(&metadata, "replicated", null);
     defer LocalStandaloneMetadata.catalogFreeRoutingSnapshot(&metadata, &table_cut);
     try std.testing.expectEqual(@as(usize, 1), table_cut.ranges.len);
+    try std.testing.expectEqualStrings("retained-backup", table_cut.ranges[0].restore_backup_id);
 }
 
 test "system catalog standalone imports main checkpoints and current logical seeds atomically" {
@@ -19732,8 +19745,8 @@ test "standalone fills ha flags from the config ha section without overriding fl
     const alloc = std.testing.allocator;
     var cfg = try antfly.common.config.Config.parseFromSlice(alloc,
         \\{
-        \\  "ha": {
-        \\    "admin": { "token_env": "ANTFLY_HA_ADMIN_TOKEN" },
+        \\  "hot_standby": {
+        \\    "admin": { "token_env": "ANTFLY_STANDBY_ADMIN_TOKEN" },
         \\    "identity": { "cluster_id": 7, "shard_id": 1, "timeline_id": 3, "epoch": 2 },
         \\    "primary": { "log": "/data/ha/primary.wal", "slots": "/data/ha/slots", "node_id": "primary-a" },
         \\    "sync": { "mode": "remote-apply", "selection": "all", "standbys": ["standby-a"], "failure": "degrade-to-async" },
@@ -19748,7 +19761,7 @@ test "standalone fills ha flags from the config ha section without overriding fl
     defer cli.deinit(alloc);
     try applyHotStandbyConfigDefaults(alloc, &cli, &cfg);
 
-    try std.testing.expectEqualStrings("ANTFLY_HA_ADMIN_TOKEN", cli.admin_token_env.?);
+    try std.testing.expectEqualStrings("ANTFLY_STANDBY_ADMIN_TOKEN", cli.admin_token_env.?);
     try std.testing.expectEqual(@as(u64, 7), cli.hot_standby_cluster_id.?);
     try std.testing.expectEqual(@as(u64, 1), cli.hot_standby_shard_id.?);
     try std.testing.expectEqual(@as(u64, 3), cli.hot_standby_timeline_id.?);
@@ -20806,6 +20819,25 @@ test "privacy standalone progress retains routing and join planning generations"
     try std.testing.expectEqualStrings(replacement.indexes_json, metadata.findTableByNameLocked("private").?.indexes_json);
 }
 
+test "standalone lifecycle read cancels while waiting for the metadata lock" {
+    const Cancel = struct {
+        checks: usize = 0,
+        fn canceled(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            return self.checks == 3;
+        }
+    };
+    var owner: LocalStandaloneMetadata = undefined;
+    owner.mutex = .unlocked;
+    try std.testing.expect(owner.mutex.tryLock());
+    defer owner.mutex.unlock();
+    var cancel: Cancel = .{};
+    const request = LocalStandaloneMetadata.LifecycleRequest{ .cancellation = .{ .ptr = &cancel, .is_cancelled_fn = Cancel.canceled } };
+    try std.testing.expectError(error.Canceled, LocalStandaloneMetadata.getRestoreStagingProgress(&owner, std.testing.allocator, @splat(0), request));
+    try std.testing.expectEqual(3, cancel.checks);
+}
+
 test "standalone metadata admission observes cancellation while queued and after grant" {
     const Control = struct {
         checks: usize = 0,
@@ -21108,4 +21140,57 @@ test "index alias standalone protected migration commits authored DDL through de
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, table.indexes_json, .{});
     try std.testing.expect(!parsed.object.contains("a"));
     try std.testing.expectEqualStrings("b", try aliases.resolve(parsed, "live"));
+}
+
+test "standalone inference response cancellation retires host ownership" {
+    const Consumer = struct {
+        fn invoke(handle: *anyopaque, cancellation: runtime_http_abi.CancellationView) !void {
+            var lifetime = EmbeddedInferenceProviderLifetime{ .handle = handle };
+            defer std.debug.assert(lifetime.activeCallCount() == 0);
+            const response = try inference_provider.invokeEmbeddedInferenceRoute(&lifetime, std.testing.allocator, .post, "generate", "{}", 0, cancellation, .{});
+            defer std.testing.allocator.free(response.body);
+        }
+    };
+    try inference_host.testCanceledHttpResponseConsumer(Consumer.invoke);
+}
+
+test "standalone provider adapters carry caller progress and document storage" {
+    const adapter = @import("antfly_local_sources").storage_inference_provider;
+    const Observer = struct {
+        updates: usize = 0,
+        deadline: u64,
+        fn update(raw: ?*anyopaque, progress: antfly.inference.request_context.Progress) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (progress.phase == .serializing and progress.deadline_ns == self.deadline) self.updates += 1;
+        }
+        fn inspect(ctx: *const inference_bridge.ProviderInvokeContext) anyerror {
+            const self: *@This() = @ptrCast(@alignCast(ctx.document_store.context orelse return error.MissingDocumentStore));
+            try std.testing.expectEqual(self.deadline, ctx.deadline_ns);
+            ctx.progress.update(@backingInt(antfly.inference.request_context.Phase.serializing), 1, 1, "", "");
+            return error.ContextObserved;
+        }
+    };
+    var observer: Observer = .{ .deadline = std.math.maxInt(u64) };
+    var lifetime = EmbeddedInferenceProviderLifetime{ .handle = &observer, .test_dispatch = Observer.inspect };
+    const context: antfly.inference.RequestContext = .{
+        .io = std.testing.io,
+        .deadline_ns = observer.deadline,
+        .progress = .{ .ptr = &observer, .update_fn = Observer.update },
+        .document_store = .{ .context = &observer },
+    };
+    const alloc = std.testing.allocator;
+    const embedding: antfly.inference.managed_embedder.EmbeddingRequestContext = .{ .request = context };
+    const parts = [_]antfly.template.ContentPart{.{ .binary = .{ .mime_type = "image/png", .data = &.{1} } }};
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderEmbedDenseTextsWithContext(&lifetime, alloc, "model", &.{"text"}, embedding));
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderEmbedDensePartsWithContext(&lifetime, alloc, "model", &parts, embedding));
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderEmbedDenseGroupWithContext(&lifetime, alloc, "model", &parts, embedding));
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderRerankTextsWithContext(&lifetime, alloc, "model", "q", &.{"text"}, context));
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderRerankDocumentsWithContext(&lifetime, alloc, "model", "q", &.{&parts}, context));
+    const rasters = [_]antfly.readers.RasterImage{.{ .bytes = &.{ 1, 2, 3, 255 }, .width = 1, .height = 1, .stride_bytes = 4, .item_id = "page:1" }};
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderEmbedDenseRasters(&lifetime, alloc, "model", &rasters, embedding));
+    const config = chunking_types.Config{ .provider = .antfly };
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderChunkInputWithContext(&lifetime, alloc, "model", .{ .text = "text" }, config, context));
+    try std.testing.expectError(error.ContextObserved, adapter.inferenceProviderChunkPageWithContext(&lifetime, alloc, "model", .{ .binary = .{ .data = &.{1}, .mime_type = "audio/wav" } }, config, context));
+    try std.testing.expectEqual(@as(usize, 8), observer.updates);
+    try std.testing.expectEqual(@as(usize, 0), lifetime.activeCallCount());
 }

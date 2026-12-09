@@ -183,11 +183,11 @@ const Position = struct {
     raw_count: usize = 0,
     visible_count: usize = 0,
     total: ?usize = null,
-    identity_pinned: bool = false,
+    identity_pinned: bool,
     remote_snapshot: ?[]const u8 = null,
     identity: []const u8 = "null",
 };
-const Continuation = struct { version: u16 = 3, fingerprint: []const u8, sources: []const Position, total: ?usize = null, aggregations: ?V = null };
+const Continuation = struct { version: u16, fingerprint: []const u8, sources: []const Position, total: ?usize = null, aggregations: ?V = null };
 fn clone(a: A, value: anytype, comptime T: type) !T {
     const bytes = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(bytes);
@@ -474,7 +474,10 @@ fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []
         if (offset != 0 or count or value != .string) return error.InvalidQueryRequest;
         const bytes = if (executor.load_cursor) |load| try load(executor.ptr, scratch, value.string) else value.string;
         restored = std.json.parseFromSliceLeaky(Continuation, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidQueryRequest;
-        if ((restored.?.version != 2 and restored.?.version != 3) or restored.?.sources.len != leaves.len or !std.mem.eql(u8, restored.?.fingerprint, &fingerprint)) return error.CatalogGenerationChanged;
+        if (restored.?.version != 3) return error.InvalidQueryRequest;
+        // The cursor pins the saved-source incarnation and query expression.
+        // Retrying it against a replacement source cannot restore that cut.
+        if (restored.?.sources.len != leaves.len or !std.mem.eql(u8, restored.?.fingerprint, &fingerprint)) return error.RetainedQuerySnapshotUnavailable;
     }
     const initial_rows = if (count or aggregations != null or graph_spec != null) batch_size else @max(1, @min(batch_size, offset +| limit +| 1));
     const streams = try scratch.alloc(Stream, leaves.len);
@@ -490,10 +493,8 @@ fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []
         const name = leaf.object.get("table") orelse return error.InvalidQueryRequest;
         if (name != .string or name.string.len == 0) return error.InvalidQueryRequest;
         if ((try names.getOrPut(scratch, name.string)).found_existing) return error.InvalidQueryRequest;
-        stream.* = .{ .page_rows = initial_rows, .position = if (restored) |state| state.sources[i] else .{ .table = name.string }, .arena = std.heap.ArenaAllocator.init(budget.allocator()), .position_arena = std.heap.ArenaAllocator.init(budget.allocator()) };
+        stream.* = .{ .page_rows = initial_rows, .position = if (restored) |state| state.sources[i] else .{ .table = name.string, .identity_pinned = false }, .arena = std.heap.ArenaAllocator.init(budget.allocator()), .position_arena = std.heap.ArenaAllocator.init(budget.allocator()) };
         initialized += 1;
-        // Version 2 only admitted exact counts, which also marked first binding.
-        if (restored != null and restored.?.version == 2) stream.position.identity_pinned = stream.position.total != null;
         if (!std.mem.eql(u8, stream.position.table, name.string) or stream.position.raw_count < stream.position.visible_count or (stream.position.total != null and stream.position.raw_count > stream.position.total.?)) return error.InvalidQueryRequest;
     }
     // Reauthorize even exhausted leaves. A previous page cannot freeze grants.
@@ -659,7 +660,7 @@ fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []
         // Retained pagination needs an actual immutable serving token. Native
         // mutable tables without snapshot support cannot pretend to be pinned.
         if (executor.save_cursor != null) for (positions) |position| if (position.remote_snapshot == null) return error.UnsupportedQueryRequest;
-        const bytes = try std.json.Stringify.valueAlloc(scratch, Continuation{ .fingerprint = &fingerprint, .sources = positions, .total = exact_total, .aggregations = computed_aggregations }, .{});
+        const bytes = try std.json.Stringify.valueAlloc(scratch, Continuation{ .version = 3, .fingerprint = &fingerprint, .sources = positions, .total = exact_total, .aggregations = computed_aggregations }, .{});
         break :next if (executor.save_cursor) |save| try save(executor.ptr, scratch, bytes) else bytes;
     } else null;
     const graph_results: ?V = if (graph_spec) |specification| graph: {
@@ -801,12 +802,15 @@ test "external lake composed query paginates a global result and expires changed
     try std.testing.expectEqualStrings("current", result.object.get("hits").?.object.get("hits").?.array.items[0].object.get("_table").?.string);
     var request = try std.json.parseFromSliceLeaky(V, scratch, first_body, .{});
     try request.object.put(scratch, "source_cursor", result.object.get("next_source_cursor").?);
-    // Keep old retained cursors readable after the independent binding marker.
+    const next_body = try std.json.Stringify.valueAlloc(scratch, request, .{});
     var legacy = try std.json.parseFromSliceLeaky(V, scratch, result.object.get("next_source_cursor").?.string, .{});
     try legacy.object.put(scratch, "version", .{ .integer = 2 });
-    for (legacy.object.getPtr("sources").?.array.items) |*position| _ = position.object.orderedRemove("identity_pinned");
     try request.object.put(scratch, "source_cursor", .{ .string = try std.json.Stringify.valueAlloc(scratch, legacy, .{}) });
-    const next_body = try std.json.Stringify.valueAlloc(scratch, request, .{});
+    try std.testing.expectError(error.InvalidQueryRequest, execute(a, try std.json.Stringify.valueAlloc(scratch, request, .{}), fixture.executor()));
+    try legacy.object.put(scratch, "version", .{ .integer = 3 });
+    _ = legacy.object.getPtr("sources").?.array.items[0].object.orderedRemove("identity_pinned");
+    try request.object.put(scratch, "source_cursor", .{ .string = try std.json.Stringify.valueAlloc(scratch, legacy, .{}) });
+    try std.testing.expectError(error.InvalidQueryRequest, execute(a, try std.json.Stringify.valueAlloc(scratch, request, .{}), fixture.executor()));
     var next = try execute(a, next_body, fixture.executor());
     defer next.deinit(a);
     const next_result = (try std.json.parseFromSliceLeaky(V, scratch, next.body, .{})).object.get("responses").?.array.items[0];
@@ -1150,10 +1154,10 @@ test "external lake composition probes buffered changes to reject duplicate repl
     const one = try std.json.parseFromSliceLeaky(V, pa, "{\"_source\":{\"id\":1}}", .{});
     var rows = [_]Hit{.{ .value = one, .table = "history", .id = "h1", .score = 0, .keys = &.{} }};
     var hidden = [_]bool{false};
-    var base: Stream = .{ .position = .{ .table = "history" }, .arena = .init(a), .position_arena = .init(a), .hits = &rows, .hidden = &hidden };
+    var base: Stream = .{ .position = .{ .table = "history", .identity_pinned = false }, .arena = .init(a), .position_arena = .init(a), .hits = &rows, .hidden = &hidden };
     defer base.arena.deinit();
     defer base.position_arena.deinit();
-    var changes: Stream = .{ .position = .{ .table = "current" }, .arena = .init(a), .position_arena = .init(a), .hits = &rows };
+    var changes: Stream = .{ .position = .{ .table = "current", .identity_pinned = false }, .arena = .init(a), .position_arena = .init(a), .hits = &rows };
     defer changes.arena.deinit();
     defer changes.position_arena.deinit();
     var fixture: Fixture = .{};

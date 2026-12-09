@@ -1005,11 +1005,6 @@
           }
         }
       },
-      "TextStream": {
-        "$ref": "#/components/schemas/SearchStream",
-        "deprecated": true,
-        "description": "Compatibility alias; new declarations use SearchStream."
-      },
       "RetrievalBindings": {
         "type": "object",
         "additionalProperties": false,

@@ -18,7 +18,7 @@ FILES = {
 # Keep this post-generation check tied to the endpoint body contract rather
 # than the canonical model's historical name.
 REQUIRED_BODY = re.compile(
-    r"(body:\s+(?:GlobalStatefulQueryRequest|StatefulQueryRequest|InferenceDictateRequest)\s+\|\s+File)"
+    r"(body:\s+(?:GlobalStatefulQueryRequest|QueryRequest|InferenceDictateRequest)\s+\|\s+File)"
     r"\s+\|\s+Unset\s*=\s*UNSET"
 )
 SCOPED_MERGE = Path("api/data_operations/linear_merge.py")
@@ -48,6 +48,16 @@ SQL_OPERATIONS = [
 ]
 EMBED_REQUEST = Path("models/inference_embed_request.py")
 NDJSON_RESPONSE = "response_200 = cast(str, response.content)"
+# New optional fields must not shift the existing positional parameters of
+# these public models when the generator follows the schema's field order.
+KEYWORD_ONLY_FIELDS = {
+    "aggregation_request": ("from_",),
+    "extraction_object": ("extraction_provenance",),
+    "extraction_response": ("model_attribution",),
+    "inference_read_object": ("model", "reader_attribution", "base_reader_attribution", "reader_evidence"),
+    "inference_read_result": ("model", "reader_attribution", "base_reader_attribution", "reader_evidence"),
+    "inference_text_region": ("reader_attribution", "reader_evidence"),
+}
 
 
 def _fix_embedding_input_union(source: str) -> str:
@@ -249,6 +259,19 @@ def fix_generated_client(root: Path) -> None:
 
     path = root / EMBED_REQUEST
     updates[path] = _fix_embedding_input_union(path.read_text(encoding="utf-8"))
+
+    for model, fields in KEYWORD_ONLY_FIELDS.items():
+        path = root / f"models/{model}.py"
+        source = path.read_text(encoding="utf-8")
+        for name in fields:
+            source, count = re.subn(
+                rf"(?m)^(    {name}: [^\n]+) = UNSET$",
+                r"\1 = _attrs_field(default=UNSET, kw_only=True)",
+                source,
+            )
+            if count != 1:
+                raise RuntimeError(f"unexpected generated field in {model}: {name}")
+        updates[path] = source
 
     for path, source in updates.items():
         path.write_text(source, encoding="utf-8")

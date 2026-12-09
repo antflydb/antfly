@@ -1,0 +1,22 @@
+{
+  "name": "Docs and design approval events",
+  "enforcement": "active",
+  "conditions": {
+    "workflow_path": {
+      "include": [
+        ".github/workflows/docs-design-approval.yml"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "restrict_action_events",
+      "parameters": {
+        "allowed_events": [
+          "pull_request_target"
+        ]
+      }
+    }
+  ]
+}

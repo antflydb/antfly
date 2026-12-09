@@ -29,7 +29,9 @@
 // GRAPH_TABLE adds one existing optional table-function alias IDENT shift/reduce
 // shape. The shift preserves bare aliases; contextual PGQ terminals introduce
 // no pattern conflicts and do not alter PostgreSQL keyword categories.
-%expect 10833
+// Custom operator terminals follow the same expression and diagnostic-tail
+// shift rules as the built-in comparison operators.
+%expect 10890
 
 // PostgreSQL keyword categories are derived from kwlist.h at the pinned
 // postgres_commit above. The duplicated reference intentionally makes a
@@ -44,7 +46,7 @@
 %token IDENT STRING NUMBER PLACEHOLDER PGQ_GRAPH_TABLE PGQ_COLUMNS
 %token COMMA DOT STAR SEMICOLON LPAREN RPAREN LBRACKET RBRACKET
 %token EQ NEQ LT LTE GT GTE PLUS MINUS SLASH PERCENT PIPE_CONCAT COLON COLON_COLON
-%token AT_CONTAINS RANGE_OVERLAP QUESTION QUESTION_ANY QUESTION_ALL
+%token CUSTOM_OPERATOR AT_CONTAINS RANGE_OVERLAP QUESTION QUESTION_ANY QUESTION_ALL
 %token ARROW_JSON ARROW_TEXT PATH_ARROW_JSON PATH_ARROW_TEXT
 %token REGEX_MATCH REGEX_IMATCH REGEX_NOT_MATCH REGEX_NOT_IMATCH
 %token ACCESS ADD AGGREGATE ALL ALTER ANALYZE AND ANY ARRAY AS ASC ASYMMETRIC AUTHORIZATION BACKUP BEGIN BETWEEN BY CASCADE CALL CASE CAST CHECK CHECKPOINT CLOSE CLUSTER COLLATE COLLATION COMMIT COMMENT CONCURRENTLY CONFLICT CONSTRAINT CONTINUE CURRENT CURRENT_DATE CURRENT_TIMESTAMP
@@ -408,6 +410,7 @@ operator_symbol:
   | PERCENT
   | PIPE_CONCAT
   | AT_CONTAINS
+  | CUSTOM_OPERATOR
   | RANGE_OVERLAP
   | QUESTION
   | QUESTION_ANY
@@ -1026,6 +1029,7 @@ graph_match_token:
   | PATH_ARROW_TEXT
   | PIPE_CONCAT
   | AT_CONTAINS
+  | CUSTOM_OPERATOR
   | RANGE_OVERLAP
   | QUESTION
   | QUESTION_ANY
@@ -1905,6 +1909,7 @@ comparison_expression:
   | concat_expression LTE concat_expression
   | concat_expression GT concat_expression
   | concat_expression GTE concat_expression
+  | concat_expression CUSTOM_OPERATOR concat_expression
   | concat_expression AT_CONTAINS concat_expression
   | concat_expression RANGE_OVERLAP concat_expression
   | concat_expression QUESTION concat_expression
@@ -2246,6 +2251,7 @@ diagnostic_token:
   | PATH_ARROW_TEXT
   | PIPE_CONCAT
   | AT_CONTAINS
+  | CUSTOM_OPERATOR
   | RANGE_OVERLAP
   | QUESTION
   | QUESTION_ANY

@@ -797,6 +797,8 @@ pub const BatchProfile = struct {
     identity_upsert_keys: u64 = 0,
     identity_delete_keys: u64 = 0,
     store_write_ns: u64 = 0,
+    store_prepare_ns: u64 = 0,
+    primary_submit_ns: u64 = 0,
     store_write_count: u64 = 0,
     store_delete_count: u64 = 0,
     split_delta_ns: u64 = 0,
@@ -848,6 +850,7 @@ pub const BatchProfile = struct {
     hbc_split_leaf_input_overflow_members_total: u64 = 0,
     hbc_save_node_calls: u64 = 0,
     hbc_split_leaf_calls: u64 = 0,
+    hbc_nonroot_split_leaf_calls: u64 = 0,
     hbc_split_internal_calls: u64 = 0,
     hbc_range_put_calls: u64 = 0,
     hbc_range_delete_calls: u64 = 0,
@@ -1106,7 +1109,9 @@ pub const CheckedNativeAtomic = struct {
 pub const WriterLaneReleaseHook = struct {
     ptr: *anyopaque,
     release: *const fn (ptr: *anyopaque) void,
-    release_for_indexed_wait: ?*const fn (ptr: *anyopaque) bool = null,
+    /// A successful local handoff retains the kernel lease until the caller
+    /// finishes installing its durable index publication or unwinds.
+    release_for_indexed_wait: ?*const fn (ptr: *anyopaque) ?FinishIndexedWait = null,
     /// Takes the lane back after an indexed wait. False when it came back on
     /// a newer runtime than the write ran on, which `allow_new_runtime`
     /// permits only for a write with nothing left to do on its own runtime.
@@ -1114,6 +1119,8 @@ pub const WriterLaneReleaseHook = struct {
     /// can finish it (`ReplacementContinuation`, borrowed for the call);
     /// null when it cannot.
     resume_after_indexed_wait: ?*const fn (ptr: *anyopaque, allow_new_runtime: bool, continuation: ?*const ReplacementContinuation) anyerror!bool = null,
+
+    pub const FinishIndexedWait = *const fn (ptr: *anyopaque) void;
 };
 
 /// Test hook: runs on a writer just before it takes the lane back after an
@@ -1514,6 +1521,7 @@ pub const LocalExecutionState = struct {
     vector_migration_reopen_required: std.atomic.Value(bool) = .init(false),
     graph_merge_import_recovery_pending: std.atomic.Value(bool) = .init(false),
     source_vectors: std.atomic.Value(?*vector_payload_store_mod.Store) = .init(null),
+    source_checkpoint_owner: std.atomic.Value(?*@import("independent_maintenance.zig").Owner) = .init(null),
     replication_async_effect_mirror: ?ReplicationAsyncEffectMirror = null,
     replication_async_batch_mirror: ?ReplicationAsyncBatchMirror = null,
     replication_async_metadata_mirror: ?ReplicationAsyncMetadataMirror = null,

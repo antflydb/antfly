@@ -274,7 +274,9 @@
       "lighton_attention_chunks128",
       "lighton_graph_advance",
       "lighton_attention_grouped_chunks32",
-      "lighton_attention_grouped_chunks128"
+      "lighton_attention_grouped_chunks128",
+      "antfly_paged_gqa_pair_chunks32_d256",
+      "antfly_paged_kv_write_pair_f32_f16"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -316,7 +318,9 @@
       "lighton_ragged_recurrent_prefix_only",
       "lighton_ragged_prefix_gated_norm",
       "lighton_decode_fused_p2",
-      "antfly_gdn_decode_p2_device_pages"
+      "antfly_gdn_decode_p2_device_pages",
+      "antfly_gdn_verify_proposal_p2",
+      "antfly_gdn_commit_matching_pair_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -375,10 +379,11 @@
     "family": "row_selection_stats_f32",
     "file": "row_selection_stats_f32.ptx",
     "entry": "antfly_tile_whisper_logits_partials",
-    "producer": "../generated/tile_whisper_logits.cu",
+    "producer": "row_selection_f32.cu",
     "exports": [
       "antfly_tile_whisper_logits_partials",
-      "antfly_tile_whisper_logits_partials_combine"
+      "antfly_tile_whisper_logits_partials_combine",
+      "antfly_argmax_rows_f32_partials"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -386,6 +391,53 @@
     ],
     "target": 75,
     "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "gated_residual_streams_f32",
+    "file": "gated_residual_streams_f32.ptx",
+    "entry": "antfly_stream_gated_mean_f32",
+    "producer": "gated_residual_streams_f32.cu",
+    "exports": [
+      "antfly_stream_gated_mean_f32",
+      "antfly_stream_gated_add_f32",
+      "antfly_stream_gated_add_strided_f32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 75,
+    "threads": 128,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "pooled_key_selection",
+    "file": "pooled_key_selection.ptx",
+    "entry": "antfly_indexed_block_mean_f32",
+    "producer": "pooled_key_selection.cu",
+    "exports": [
+      "antfly_indexed_block_mean_f32",
+      "antfly_pooled_relu_dot_f32_warp32",
+      "antfly_top_block_tail_mask_f16_block128",
+      "antfly_pool_score_histogram_radix256",
+      "antfly_pool_score_cutoff_radix256",
+      "antfly_top_block_tail_scatter_f16_block128"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17",
+      "-Xcicc",
+      "--orig_src_path_name,pooled_key_selection.cu"
+    ],
+    "target": 75,
+    "threads": 128,
     "shared": 0,
     "hidden": 0,
     "wide": 0,

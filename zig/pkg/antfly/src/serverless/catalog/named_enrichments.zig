@@ -28,6 +28,18 @@ pub const EnrichmentConfig = local.storage_db_types.EnrichmentConfig;
 /// The reserved `indexes_json` member that holds the declarations.
 pub const reserved_key = "enrichments";
 
+/// Resolve a single document embedding source from a current or stored v0.3 recipe.
+pub fn singleEmbeddingSource(config: std.json.Value) ?[]const u8 {
+    if (config != .object or config.object.contains("source_artifact_name")) return null;
+    const name = if (config.object.get("sources")) |sources| blk: {
+        if (sources != .array or sources.array.items.len != 1) return null;
+        const source = sources.array.items[0];
+        if (source != .object) return null;
+        break :blk source.object.get("artifact") orelse return null;
+    } else config.object.get("embedding_name") orelse return null;
+    return if (name == .string) name.string else null;
+}
+
 /// Entries of `indexes_json` that are not index declarations.
 pub fn isReservedEntry(name: []const u8) bool {
     return local.api_index_metadata.isReservedEntry(name);

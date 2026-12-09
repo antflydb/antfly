@@ -29,7 +29,7 @@ const operation = local.api_operation;
 const A = std.mem.Allocator;
 const Table = local.common_topology_records.TableRecord;
 
-pub const CapturePhase = enum(u5) { resolve, authority, alignment, access, needed_definition, capture_definition, broker_create, capture_table, graph_prepare, prepare_rows, method_create, select_integrity, finish, sign, commit, authorize_integrity, integrity_preparation };
+pub const CapturePhase = enum(u5) { resolve, access, needed_definition, capture_definition, broker_create, capture_table, graph_prepare, prepare_rows, method_create, select_integrity, finish, sign, commit, authorize_integrity, integrity_preparation };
 var capture_failure_phases: std.atomic.Value(u32) = .init(0);
 pub fn captureFailure(comptime phase: CapturePhase, err: anyerror) anyerror {
     if (comptime @import("builtin").mode == .debug) {
@@ -50,6 +50,34 @@ pub fn requireNullFieldReferences(value: std.json.Value, fields: []const []const
     if (fields.len == 0) return;
     if (value != .object) return error.InvalidResponse;
     for (fields) |field| if ((value.object.get(field) orelse return error.InvalidResponse) != .null) return error.InvalidResponse;
+}
+
+fn readBindings(source: anytype, arena: A, request: operation.RequestContext, lookup: domain.ResolveMany) !domain.ResolvedMany {
+    const bytes = try source.systemCatalog(arena, request, .{ .resolve_many = lookup });
+    return std.json.parseFromSliceLeaky(domain.ResolvedMany, arena, bytes, .{ .allocate = .alloc_always });
+}
+
+pub fn resolvePhysicalBindings(source: anytype, arena: A, request: operation.RequestContext, names: []const []const u8) !domain.ResolvedMany {
+    const lookup: domain.ResolveMany = .{ .storage_names = names, .include_storage_bindings = true, .include_query_definitions = true };
+    const resolved = readBindings(source, arena, request, lookup) catch |err| released: {
+        if (err != error.InvalidCatalogName) return err;
+        // Released metadata rejects the physical-binding selector. Resolve the
+        // same names at one catalog revision, retaining the full access and
+        // trigger checks on the resulting bindings.
+        const reverse = try readBindings(source, arena, request, .{ .storage_names = names });
+        if (reverse.logical_names.len != names.len) return error.InvalidSqlBackendResponse;
+        const targets = try arena.alloc(domain.Target, names.len);
+        // Unbound default.public tables retain their literal storage name.
+        for (reverse.logical_names, names, targets) |logical, physical, *target|
+            target.* = if (logical) |key| try domain.Target.parse(key) else try domain.Target.literal(physical);
+        var forward = try readBindings(source, arena, request, .{ .targets = targets, .expected_revision = reverse.revision, .include_query_definitions = true });
+        if (forward.revision != reverse.revision) return error.CatalogGenerationChanged;
+        forward.storage_tables = forward.tables;
+        break :released forward;
+    };
+    // Validate alignment and physical names even when the two reads succeeded.
+    try resolved.validateAuthority(arena, lookup);
+    return resolved;
 }
 
 pub const Owner = struct {
@@ -97,11 +125,7 @@ pub const Owner = struct {
         const a = self.arena.allocator();
         const names = try a.alloc([]const u8, input.len);
         for (input, names) |table, *name| name.* = table.table_name;
-        const lookup: domain.ResolveMany = .{ .storage_names = names, .include_storage_bindings = true, .include_query_definitions = true };
-        const bytes = server.source.systemCatalog(a, request, .{ .resolve_many = lookup }) catch |err| return captureFailure(.resolve, err);
-        const resolved = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
-        resolved.validateAuthority(a, lookup) catch |err| return captureFailure(.authority, err);
-        if (resolved.storage_tables.len != input.len) return captureFailure(.alignment, error.InvalidSqlBackendResponse);
+        const resolved = resolvePhysicalBindings(server.source, a, request, names) catch |err| return captureFailure(.resolve, err);
         var needed = false;
         for (resolved.storage_tables, input) |maybe, table| {
             const binding = maybe orelse return error.TableNotFound;
@@ -262,14 +286,18 @@ pub const Owner = struct {
             const graph_admission = if (graph_names.len != 0) try self.broker.?.ensureGraphPreparation(record, graph_names) else null;
             var effective_owner_keys: std.StringHashMapUnmanaged(void) = .empty;
             for (effective.writes) |write| try effective_owner_keys.put(a, write.key, {});
-            for (table.graph_writes) |write| if (!effective_owner_keys.contains(write.producingDocument())) return error.InvalidPreparedGraphEffects;
-            for (table.graph_deletes) |remove| if (!effective_owner_keys.contains(remove.producingDocument())) return error.InvalidPreparedGraphEffects;
+            if (!table.normalized_graph_rows) {
+                for (table.graph_writes) |write| if (!effective_owner_keys.contains(write.producingDocument())) return error.InvalidPreparedGraphEffects;
+                for (table.graph_deletes) |remove| if (!effective_owner_keys.contains(remove.producingDocument())) return error.InvalidPreparedGraphEffects;
+            }
             var writes: std.ArrayList(types.TransactionWrite) = .empty;
             var deletes: std.ArrayList([]const u8) = .empty;
             var predicates: std.ArrayList(types.TransactionVersionPredicate) = .empty;
             try predicates.appendSlice(a, table.predicates);
             var insert_event = false;
-            var update_event = false;
+            // A relationship-only mutation updates the table's graph index. It
+            // participates in statement preparation without inventing row writes.
+            var update_event = table.normalized_graph_rows and (table.graph_writes.len != 0 or table.graph_deletes.len != 0) and effective.writes.len == 0 and effective.deletes.len == 0;
             const delete_event = effective.deletes.len != 0;
             var updated: std.StringHashMapUnmanaged(void) = .empty;
             var provenance: std.StringHashMapUnmanaged(?types.DocumentTransform) = .empty;
@@ -314,7 +342,9 @@ pub const Owner = struct {
             for (writes.items) |write| try accepted.put(a, write.key, {});
             var graph_writes: std.ArrayList(types.GraphEdgeWrite) = .empty;
             var graph_deletes: std.ArrayList(types.GraphEdgeDelete) = .empty;
-            for (table.graph_writes) |write| if (accepted.contains(write.producingDocument())) {
+            for (table.graph_writes) |write| if (accepted.contains(write.producingDocument()) or
+                (table.normalized_graph_rows and !effective_owner_keys.contains(write.producingDocument())))
+            {
                 try self.charge(write.retainedBytes());
                 try graph_writes.append(a, write);
             };
@@ -322,7 +352,9 @@ pub const Owner = struct {
                 try self.charge(write.retainedBytes());
                 try graph_writes.append(a, write);
             };
-            for (table.graph_deletes) |remove| if (accepted.contains(remove.producingDocument())) {
+            for (table.graph_deletes) |remove| if (accepted.contains(remove.producingDocument()) or
+                (table.normalized_graph_rows and !effective_owner_keys.contains(remove.producingDocument())))
+            {
                 try self.charge(remove.retainedBytes());
                 try graph_deletes.append(a, remove);
             };
@@ -416,21 +448,38 @@ pub const Owner = struct {
         try broker.finish();
         const receipts = try broker.receipts(a);
         const output = try a.dupe(contract.TableCommitRequest, tables);
+        var producer: ?@FieldType(contract.TableCommitRequest, "source_producer") = null;
+        var requirement: ?types.CommitRequires = null;
+        for (self.tables) |input| requirement = types.CommitRequires.strongest(requirement, input.default_commit_requires);
         for (output) |*table| {
             const captured_id = broker.capturedTableId(table.table_name);
             const opaque_receipt = if (captured_id) |id| if (self.schema_absent.get(id)) |capsule| capsule.receipt else null else null;
             // Check the original participant before graph filtering can erase
             // any supplied projection. FK-only parent owners carry no VM event.
-            table.trigger_receipts = try selectParticipantReceipts(a, table.*, captured_id, receipts, opaque_receipt);
+            const receipt_input = if (captured_id == null) blk: {
+                if (producer == null) producer = try contract.transactionProducer(self.tables);
+                break :blk try integrityReceiptInput(table.*, producer.?, requirement);
+            } else table.*;
+            table.trigger_receipts = try selectParticipantReceipts(a, receipt_input, captured_id, receipts, opaque_receipt);
             // Integrity/FK expansion may have removed a previously selected
             // primary owner. Keep its graph projections in that same outcome.
             if (table.graph_writes.len != 0 or table.graph_deletes.len != 0) {
                 var owners: std.StringHashMapUnmanaged(void) = .empty;
                 for (table.writes) |write| try owners.put(a, write.key, {});
+                // Normalized Cypher edges have independent guarded intents. Only
+                // effects attached to a removed row replacement follow that row.
+                var prior_writes: std.StringHashMapUnmanaged(void) = .empty;
+                if (table.normalized_graph_rows) {
+                    for (self.tables) |prior| {
+                        if (!std.mem.eql(u8, prior.table_name, table.table_name)) continue;
+                        for (prior.writes) |write| try prior_writes.put(a, write.key, {});
+                        break;
+                    }
+                }
                 var graph_writes: std.ArrayList(types.GraphEdgeWrite) = .empty;
                 var graph_deletes: std.ArrayList(types.GraphEdgeDelete) = .empty;
-                for (table.graph_writes) |write| if (owners.contains(write.producingDocument())) try graph_writes.append(a, write);
-                for (table.graph_deletes) |remove| if (owners.contains(remove.producingDocument())) try graph_deletes.append(a, remove);
+                for (table.graph_writes) |write| if (owners.contains(write.producingDocument()) or (table.normalized_graph_rows and !prior_writes.contains(write.producingDocument()))) try graph_writes.append(a, write);
+                for (table.graph_deletes) |remove| if (owners.contains(remove.producingDocument()) or (table.normalized_graph_rows and !prior_writes.contains(remove.producingDocument()))) try graph_deletes.append(a, remove);
                 table.graph_writes = try graph_writes.toOwnedSlice(a);
                 table.graph_deletes = try graph_deletes.toOwnedSlice(a);
             }
@@ -468,6 +517,19 @@ pub fn finishPreparation(owner: *?*Owner, prepared: *local.api_relational_integr
         raw.detach(prepared);
         owner.* = null;
     }
+}
+
+/// FK expansion copies transaction-wide provenance and prerequisites to new
+/// parent participants. Verify these against the original request before
+/// classifying the remaining fields as integrity effects.
+fn integrityReceiptInput(table: contract.TableCommitRequest, producer: @FieldType(contract.TableCommitRequest, "source_producer"), requirement: ?types.CommitRequires) !contract.TableCommitRequest {
+    if (table.source_producer != producer or table.commit_requires != requirement or table.default_commit_requires != requirement)
+        return error.CatalogGenerationChanged;
+    var effects = table;
+    effects.source_producer = .unlabelled;
+    effects.commit_requires = null;
+    effects.default_commit_requires = null;
+    return effects;
 }
 
 /// This is receipt routing, not effect admission. Native integrity generation,
@@ -526,6 +588,13 @@ pub fn checkIntegrityReceiptSelection(alloc: A) !void {
     const integrity = local.storage_db_relational_integrity_contract;
     const command: integrity.Command = .{ .address = try integrity.Address.init(@splat(1), "parent_n:10"), .operation = .{ .attach = .{ .child_table = "children", .child_key = "a", .constraint_name = "children_parent_n_fkey", .constraint_generation = @splat(2) } } };
     const parent: contract.TableCommitRequest = .{ .table_name = "parents", .relational_schema_version = 1, .relational_integrity_generation_set = @splat(3), .integrity_commands = &.{command}, .predicates = &.{.{ .key = "p", .expected_version = 4, .expected_content_digest = @splat(5) }} };
+    var inherited = parent;
+    inherited.source_producer = .ordinary;
+    inherited.commit_requires = .direct_enrichments;
+    inherited.default_commit_requires = .direct_enrichments;
+    try requireIntegrityOnlyParticipant(try integrityReceiptInput(inherited, .ordinary, .direct_enrichments));
+    try std.testing.expectError(error.CatalogGenerationChanged, integrityReceiptInput(inherited, .legacy_cdc, .direct_enrichments));
+    try std.testing.expectError(error.CatalogGenerationChanged, integrityReceiptInput(inherited, .ordinary, null));
     // The child receipt must not be donated to the genuine parent-index
     // participant, including when a changed FK appends a new parent attach.
     try std.testing.expectEqual(@as(usize, 0), (try selectParticipantReceipts(a, parent, null, receipts, null)).len);

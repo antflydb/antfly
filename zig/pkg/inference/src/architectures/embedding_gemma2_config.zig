@@ -65,7 +65,10 @@ pub fn parseConfig(allocator: std.mem.Allocator, bytes: []const u8) !Config {
     if (text != .object) return error.InvalidEmbeddingGemma2Config;
     const obj = text.object;
     var cfg = Config{};
-    cfg.resident = @import("../models/embedding_gemma2.zig").parseConfig(allocator, bytes) catch null;
+    cfg.resident = @import("../models/embedding_gemma2.zig").parseConfig(allocator, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
     const expected = .{ .hidden_size = 512, .embedding_dim = 768, .intermediate_size = 2048, .num_hidden_layers = 24, .num_attention_heads = 4, .vocab_size = 262144, .hidden_size_per_layer_input = 512, .head_dim = 256, .num_key_value_heads = 2, .sliding_window = 512 };
     inline for (@typeInfo(@TypeOf(expected)).@"struct".field_names) |field| {
         const value = obj.get(field) orelse return error.InvalidEmbeddingGemma2Config;
@@ -162,4 +165,14 @@ fn requireNumber(obj: std.json.ObjectMap, key: []const u8, expected: f64) !void 
 fn requireString(obj: std.json.ObjectMap, key: []const u8, expected: []const u8) !void {
     const v = obj.get(key) orelse return error.InvalidEmbeddingGemma2Config;
     if (v != .string or !std.mem.eql(u8, v.string, expected)) return error.UnsupportedEmbeddingGemma2Geometry;
+}
+
+test "resident config propagates allocation failures from the nested model parser" {
+    const Case = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const cfg = try parseConfig(a, @embedFile("embedding_gemma2_config.json"));
+            try std.testing.expect(cfg.resident != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

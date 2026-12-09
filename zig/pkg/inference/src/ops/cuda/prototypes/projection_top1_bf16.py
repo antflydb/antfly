@@ -23,8 +23,19 @@ import triton.language as tl
 
 @triton.jit
 def _projection_top1_partial(
-    x, w, partial, indices, suppress, rows, suppress_count, K,
-    N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, MASK_K: tl.constexpr,
+    x,
+    w,
+    partial,
+    indices,
+    suppress,
+    rows,
+    suppress_count,
+    K,
+    N: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    MASK_K: tl.constexpr,
 ):
     m = tl.program_id(0) * BM + tl.arange(0, BM)
     n = tl.program_id(1) * BN + tl.arange(0, BN)
@@ -151,11 +162,14 @@ def generate(output):
                 divisible = {7: 32}
             aligned = range(1, 4)
             options = dict(num_stages=2)
-        data = compile_program(fn, signature, constants, aligned, spec, options, divisible=divisible)
+        data = compile_program(
+            fn, signature, constants, aligned, spec, options, divisible=divisible
+        )
         if divisible:
             entry = re.search(
                 rb"\.visible\s+\.entry\s+" + spec["entry"].encode() + rb"\s*\((.*?)\)",
-                data, re.S,
+                data,
+                re.S,
             )
             params = re.findall(rb"\.param\s+\.(\w+)", entry.group(1)) if entry else []
             if params != [b"u64"] * 5 + [b"u32"] * 3 + [b"u64"] * 2:

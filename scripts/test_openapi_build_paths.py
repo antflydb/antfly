@@ -61,10 +61,13 @@ class OpenApiBuildPathsTest(unittest.TestCase):
             "#/components/schemas/InferenceContextToolResultOutcome",
         )
 
-    def test_decisions_have_one_public_endpoint_and_no_extraction_aliases(self):
+    def test_decision_alias_matches_canonical_contract(self):
         joined = join_public_openapi.join_specs()
-        self.assertIn("/ai/v1/decisions", joined["paths"])
-        self.assertNotIn("/ai/v1/decide", joined["paths"])
+        canonical = joined["paths"]["/ai/v1/decisions"]["post"]
+        alias = joined["paths"]["/ai/v1/decide"]["post"]
+        for key in ("requestBody", "responses", "security"):
+            self.assertEqual(alias.get(key), canonical.get(key))
+        self.assertNotEqual(alias["operationId"], canonical["operationId"])
         schemas = joined["components"]["schemas"]
         request = schemas["InferenceDecideRequest"]
         self.assertEqual(request["properties"]["questions"]["type"], "array")

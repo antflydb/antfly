@@ -13,14 +13,21 @@ import JsonViewer from "../JsonViewer";
 import FieldValueDisplay from "./FieldValueDisplay";
 import QueryResultItem from "./QueryResultItem";
 import ResultsToolbar, { type SortMode, type ViewMode } from "./ResultsToolbar";
+import SourceStatusWarnings from "./SourceStatusWarnings";
 
 interface QueryResultsListProps {
   result: QueryResult;
   className?: string;
   searchText?: string;
+  tableName?: string;
 }
 
-const QueryResultsList: React.FC<QueryResultsListProps> = ({ result, className, searchText }) => {
+const QueryResultsList: React.FC<QueryResultsListProps> = ({
+  result,
+  className,
+  searchText,
+  tableName,
+}) => {
   const [viewMode, setViewMode] = useState<ViewMode>("cards");
   const [sortMode, setSortMode] = useState<SortMode>("relevance");
   const [expandedItems, setExpandedItems] = useState<Set<number>>(new Set());
@@ -165,6 +172,7 @@ const QueryResultsList: React.FC<QueryResultsListProps> = ({ result, className, 
   if (!result.hits?.hits || result.hits.hits.length === 0) {
     return (
       <div className={className}>
+        {tableName && <SourceStatusWarnings table={tableName} />}
         <div className="text-center py-12 text-muted-foreground">
           <p>No results found</p>
         </div>
@@ -189,6 +197,8 @@ const QueryResultsList: React.FC<QueryResultsListProps> = ({ result, className, 
         totalHits={queryResultHitsTotal(result)}
         queryTime={result.took}
       />
+
+      {tableName && <SourceStatusWarnings table={tableName} />}
 
       {/* Content */}
       <div className="mt-4">

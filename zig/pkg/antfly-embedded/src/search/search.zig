@@ -150,7 +150,6 @@ pub const SearchRequest = struct {
     search_after: ?SearchCursor = null,
     hbc_indexes: []const HBCIndexRef = &.{},
     graph_queries: []const NamedGraphQuery = &.{},
-    expand_strategy: graph_query.ExpandStrategy = .@"union",
     distributed_text_stats: []const distributed_stats_mod.TextFieldStats = &.{},
     filter_doc_bitmap: ?*const roaring.RoaringBitmap = null,
     exclude_doc_bitmap: ?*const roaring.RoaringBitmap = null,

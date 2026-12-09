@@ -1,0 +1,51 @@
+--- a/examples/diffusion/diffusion.cpp
++++ b/examples/diffusion/diffusion.cpp
+@@ -8,6 +8,8 @@
+ #include <cstddef>
+ #include <cmath>
+ #include <cstring>
++#include <cstdlib>
++#include <fstream>
+ #include <numeric>
+ #include <random>
+ #include <thread>
+@@ -452,6 +454,25 @@
+     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+     const int32_t C       = params.max_length - n_input;            // canvas length
+     const int32_t S       = std::max(1, params.max_denoising_steps);
++
++    // Decoder-only, single-block control. The file contains the unscaled
++    // FP32 rows for exactly this expanded prompt, including its text tokens.
++    std::vector<float> prompt_rows;
++    const int32_t width = llama_model_n_embd_inp(model);
++    if (const char * path = std::getenv("DG_PREFILL_ROWS_F32")) {
++        std::ifstream file(path, std::ios::binary | std::ios::ate);
++        const size_t elements = size_t(n_input) * size_t(width);
++        if (!params.kv_cache || !file || file.tellg() != std::streamoff(elements * sizeof(float))) {
++            LOG_ERR("%s: invalid prompt embedding file or inactive prompt KV cache\n", __func__);
++            return;
++        }
++        prompt_rows.resize(elements);
++        file.seekg(0);
++        if (!file.read(reinterpret_cast<char *>(prompt_rows.data()), elements * sizeof(float))) {
++            LOG_ERR("%s: could not read prompt embeddings\n", __func__);
++            return;
++        }
++    }
+
+     // device-resident SC: source self-conditioning from a persistent device buffer (written in-graph from
+     // the prev step's logits) instead of the 268 MB host upload each step. Exact: SC values/math unchanged.
+@@ -508,7 +529,12 @@
+                 // PREFILL logits are unused; flag one row per chunk so a capped n_outputs_max reserves one row.
+                 batch.logits[i]    = (i == u - 1) ? 1 : 0;
+             }
+-            if (llama_decode(ctx, batch) != 0) {
++            llama_batch prompt_batch = batch;
++            if (!prompt_rows.empty()) {
++                prompt_batch.token = nullptr;
++                prompt_batch.embd = prompt_rows.data() + size_t(s) * width;
++            }
++            if (llama_decode(ctx, prompt_batch) != 0) {
+                 LOG_ERR("%s: PREFILL chunk [%d,%d) decode failed\n", __func__, s, s + u);
+                 prefill_ok = false;
+             }

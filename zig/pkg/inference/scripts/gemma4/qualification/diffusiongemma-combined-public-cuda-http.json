@@ -1,0 +1,97 @@
+{
+  "entrypoint": "antfly inference run",
+  "gpu": "NVIDIA GB10",
+  "executable_sha256": "3b741c3f6ea4efd8cc3df157a3b3a2614666eec3d8d3c6ca377cd573574dcce9",
+  "requests": [
+    {
+      "case": "complete",
+      "text": "Paris",
+      "usage": {
+        "prompt_tokens": 22,
+        "completion_tokens": 5,
+        "total_tokens": 27
+      },
+      "total_s": 40.39631004794501,
+      "first_visible_s": null
+    },
+    {
+      "case": "stream",
+      "text": "Paris",
+      "usage": {
+        "prompt_tokens": 22,
+        "completion_tokens": 5,
+        "total_tokens": 27
+      },
+      "total_s": 17.4360236718785,
+      "first_visible_s": 17.416492895921692
+    },
+    {
+      "case": "retry",
+      "text": "Paris",
+      "usage": {
+        "prompt_tokens": 22,
+        "completion_tokens": 5,
+        "total_tokens": 27
+      },
+      "total_s": 16.82502635405399,
+      "first_visible_s": null
+    },
+    {
+      "case": "limited",
+      "text": "",
+      "usage": {
+        "prompt_tokens": 22,
+        "completion_tokens": 1,
+        "total_tokens": 23
+      },
+      "total_s": 16.812875121133402,
+      "first_visible_s": null
+    },
+    {
+      "case": "invoice",
+      "text": "The invoice number is 12345.",
+      "usage": {
+        "prompt_tokens": 287,
+        "completion_tokens": 15,
+        "total_tokens": 302
+      },
+      "total_s": 30.099395005963743,
+      "first_visible_s": null
+    },
+    {
+      "case": "forward",
+      "text": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+      "usage": {
+        "prompt_tokens": 307,
+        "completion_tokens": 27,
+        "total_tokens": 334
+      },
+      "total_s": 37.86283249896951,
+      "first_visible_s": 37.84899698407389
+    },
+    {
+      "case": "reverse",
+      "text": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "usage": {
+        "prompt_tokens": 307,
+        "completion_tokens": 27,
+        "total_tokens": 334
+      },
+      "total_s": 38.135769608896226,
+      "first_visible_s": null
+    }
+  ],
+  "disconnect": {
+    "elapsed_at_first_content_disconnect_s": 215.06414907216094,
+    "elapsed_at_first_idle_sample_s": 245.206,
+    "gauges_before": {
+      "antfly_admission_inference_in_flight_requests": 1,
+      "antfly_inference_generation_active_requests": 1
+    },
+    "gauges_after": {
+      "antfly_admission_inference_in_flight_requests": 0,
+      "antfly_inference_generation_active_requests": 0
+    }
+  },
+  "worker_peak_rss_kib": 7005932
+}

@@ -37,10 +37,7 @@ from run_posting_locality_ab import digest
 
 def check_identity(payload, incarnation):
     status = payload.get("status", {})
-    if (
-        status.get("readiness", {}).get("incarnation") != incarnation
-        or status.get("doc_count") != 50000
-    ):
+    if status.get("incarnation") != incarnation or status.get("doc_count") != 50000:
         raise RuntimeError("wrong cloned index identity or restored document count")
 
 
@@ -108,7 +105,7 @@ def main():
         original_status = json.loads(
             (source.parent / "index-after-restart.json").read_text()
         )
-        incarnation = original_status["status"]["readiness"]["incarnation"]
+        incarnation = original_status["status"]["incarnation"]
         check_identity(original_status, incarnation)
         binary = Path(arm["environment"]["ANTFLY_BIN"])
         if digest(binary) != arm["inputs_sha256"][str(binary)]:

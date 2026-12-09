@@ -729,7 +729,7 @@ pub const Primary = struct {
 /// replication log, or `null` when the log is empty. Every replication record
 /// embeds the cluster, shard, table, timeline, and epoch it was written under,
 /// so the last record is the current identity of the log. Used by
-/// `antfly ha --data-dir` to avoid typing identity flags.
+/// `antfly standby --data-dir` to avoid typing identity flags.
 pub fn readPersistedIdentity(alloc: Allocator, log_path: [*:0]const u8, options: OpenOptions) !?Identity {
     var log = try replication_log.ReplicationLog.open(log_path, options.replication_log_options);
     defer log.close();

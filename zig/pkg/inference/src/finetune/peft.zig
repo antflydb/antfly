@@ -17,7 +17,7 @@ const std = @import("std");
 const compat = @import("../io/compat.zig");
 const c_file = @import("../util/c_file.zig");
 const safetensors = @import("../models/safetensors.zig");
-const weight_source = @import("../models/weight_source.zig");
+const dense_weight = @import("../models/dense_weight.zig");
 
 pub const trainable_token_adapter_config_file_name = "trainable_token_adapter_config.json";
 pub const trainable_token_adapter_checkpoint_file_name = "trainable_token_adapter.safetensors";
@@ -532,7 +532,7 @@ fn loadAdapterTensors(allocator: std.mem.Allocator, path: []const u8) ![]Adapter
         if (meta.dtype != .f32 and meta.dtype != .f16 and meta.dtype != .bf16) return error.UnsupportedAdapterDType;
         var raw = try reader.readTensor(name);
         defer raw.deinit();
-        var tensor = if (raw.dtype == .f32) raw else try weight_source.convertToF32(allocator, &raw);
+        var tensor = if (raw.dtype == .f32) raw else try dense_weight.convertToF32(allocator, &raw);
         defer if (raw.dtype != .f32) tensor.deinit();
 
         const values = try copyF32TensorData(allocator, tensor.data);
@@ -593,7 +593,7 @@ pub fn composeAdapterSafetensors(
             if (meta.dtype != .f32 and meta.dtype != .f16 and meta.dtype != .bf16) return error.UnsupportedAdapterDType;
             var raw = try reader.readTensor(name);
             defer raw.deinit();
-            var tensor = if (raw.dtype == .f32) raw else try weight_source.convertToF32(allocator, &raw);
+            var tensor = if (raw.dtype == .f32) raw else try dense_weight.convertToF32(allocator, &raw);
             defer if (raw.dtype != .f32) tensor.deinit();
 
             const values = try copyF32TensorData(allocator, tensor.data);
@@ -792,7 +792,7 @@ test "parse target presets" {
 
 test "runtime adapter registry selects disables and weighted-combines adapters" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_peft_runtime_registry_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_peft_runtime_registry_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     try std.Io.Dir.cwd().createDirPath(compat.testingIo(), root);
@@ -858,7 +858,7 @@ test "runtime adapter registry selects disables and weighted-combines adapters" 
 
 test "trainable token adapter saves loads inspects and applies embedding deltas" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_trainable_token_adapter_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_trainable_token_adapter_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     defer std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
@@ -911,7 +911,7 @@ test "trainable token adapter saves loads inspects and applies embedding deltas"
 
 test "trainable token adapter rejects out-of-range token indices" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_trainable_token_adapter_oob_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_trainable_token_adapter_oob_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     defer std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
@@ -940,7 +940,7 @@ test "trainable token adapter rejects out-of-range token indices" {
 
 test "trainable token adapter rejects duplicate token indices" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_trainable_token_adapter_duplicate_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_trainable_token_adapter_duplicate_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     defer std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};

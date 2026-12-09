@@ -34,6 +34,17 @@ import {
 } from "../../ts/packages/sdk/dist/kysely.js";
 
 const workers = new Set();
+let phaseTimer;
+function startPhase(name) {
+  clearTimeout(phaseTimer);
+  console.log(`Kysely conformance: ${name}`);
+  phaseTimer = setTimeout(() => {
+    console.error(`Kysely conformance stalled in ${name}`);
+    for (const worker of workers) worker.kill("SIGKILL");
+    process.exit(1);
+  }, 120_000);
+  phaseTimer.unref();
+}
 const connectionString = process.env.ANTFLY_PGWIRE_URL;
 const url = new URL(connectionString);
 const client = new AntflyClient({
@@ -58,9 +69,10 @@ const standard = new Kysely({
   dialect: new PostgresDialect({ pool: new pg.Pool({ connectionString }) }),
 });
 try {
+  startPhase("CRUD and transaction visibility");
   // The standard dialect is sufficient for SQL execution.
   assert.deepEqual((await sql`SELECT 1 AS n`.execute(standard)).rows, [{ n: 1 }]);
-  await assert.rejects(standard.introspection.getTables());
+  assert.ok((await standard.introspection.getSchemas()).some((s) => s.name === "public"));
   await db.schema
     .createTable("kysely_people")
     .addColumn("id", "text", (col) => col.primaryKey())
@@ -68,6 +80,51 @@ try {
     .addColumn("n", "bigint")
     .addColumn("payload", "jsonb")
     .execute();
+  await sql`COMMENT ON COLUMN kysely_people.name IS 'Display name'`.execute(standard);
+  await sql.raw("CREATE TYPE kysely_stage AS ENUM ('draft', 'live')").execute(standard);
+  await sql.raw("CREATE DOMAIN kysely_label AS TEXT").execute(standard);
+  await sql.raw("CREATE TABLE kysely_catalog_types (id TEXT PRIMARY KEY, token BIGSERIAL, stage kysely_stage, label kysely_label)").execute(standard);
+  const stockTables = await standard.introspection.getTables();
+  const catalogTypes = stockTables.find((table) => table.name === "kysely_catalog_types");
+  for (const [name, type] of [["stage", "kysely_stage"], ["label", "kysely_label"]]) {
+    const column = catalogTypes?.columns.find((column) => column.name === name);
+    assert.equal(column?.dataType, type);
+    assert.equal(column.dataTypeSchema, "public");
+  }
+  assert.equal(catalogTypes.columns.find((column) => column.name === "token").isAutoIncrementing, true);
+  const people = stockTables.find(
+    (table) => table.schema === "public" && table.name === "kysely_people"
+  );
+  assert.ok(people);
+  assert.equal(people.columns.find((column) => column.name === "name").comment, "Display name");
+  assert.equal(people.columns.find((column) => column.name === "n").dataType, "int8");
+  // A controlled transaction retains its Kysely connection when rollback fails.
+  // Make the first rollback lose its reply and queue real work on a size-one pool.
+  let signalRollback;
+  const rollbackStarted = new Promise((resolve) => { signalRollback = resolve; });
+  class StalledRollbackClient extends pg.Client {
+    query(statement, ...args) {
+      if (statement === "rollback") {
+        signalRollback();
+        return new Promise(() => {});
+      }
+      return super.query(statement, ...args);
+    }
+  }
+  const cleanupDb = new Kysely({ dialect: new AntflyPostgresDialect({
+    pool: new pg.Pool({ connectionString, max: 1, Client: StalledRollbackClient }),
+  }) });
+  try {
+    const transaction = await cleanupDb.startTransaction().execute();
+    await transaction.insertInto("kysely_people").values({ id: "uncommitted" }).execute();
+    const failed = assert.rejects(transaction.rollback().execute(), /Timed out/);
+    await rollbackStarted;
+    const waiting = cleanupDb.selectFrom("kysely_people").select("id").where("id", "=", "uncommitted").execute();
+    await failed;
+    assert.deepEqual(await waiting, []);
+  } finally {
+    await cleanupDb.destroy();
+  }
   const hostile = "Ada'); DROP TABLE kysely_people; --";
   await db
     .insertInto("kysely_people")
@@ -120,6 +177,22 @@ try {
     .execute(async (tx) => {
       assert.equal((await tx.selectFrom("kysely_people").select("id").execute()).length, 2);
     });
+  // A retained cut must survive a different connection publishing a new row.
+  const endSnapshot = new Error("roll back the snapshot reader");
+  await assert.rejects(
+    db.transaction().setIsolationLevel("serializable").execute(async (tx) => {
+      const rows = () => tx.selectFrom("kysely_people").select("id").orderBy("id").execute();
+      const before = await rows();
+      await second.insertInto("kysely_people").values({ id: "after_snapshot" }).execute();
+      assert.deepEqual(await rows(), before);
+      throw endSnapshot;
+    }),
+    (error) => error === endSnapshot
+  );
+  assert.equal(
+    (await db.deleteFrom("kysely_people").where("id", "=", "after_snapshot").executeTakeFirst()).numDeletedRows,
+    1n
+  );
   await assert.rejects(
     db
       .transaction()
@@ -127,6 +200,7 @@ try {
       .execute(async () => {})
   );
 
+  startPhase("streaming and type round trips");
   await db.schema.createTable("kysely_numbers").addColumn("n", "bigint").execute();
   // Keep writes within native per-statement bounds; the read still crosses pages.
   for (let offset = 0; offset < 300; offset += 100) {
@@ -254,6 +328,7 @@ try {
     ]
   );
 
+  startPhase("introspection and generated types");
   const metadata = await introspector.getTables({ withInternalKyselyTables: true });
   assert.ok(metadata.find((table) => table.name === "kysely_people"));
   assert.match(generateKyselyTypes(metadata, { integerMode: "string" }), /"n": string \| null;/);
@@ -296,6 +371,7 @@ try {
     const streamed = [];
     for await (const row of query.stream(1)) streamed.push(row);
     assert.deepEqual(streamed, [expectedDecimal]);
+    startPhase("migration lock contention and crash recovery");
     const spawnWorker = (mode) => {
       const child = fork(
         new URL("./kysely-lock-worker.mjs", import.meta.url),
@@ -373,6 +449,7 @@ try {
     await second.destroy();
     await owner.release(runtime.db);
     assert.equal(await runtime.inspectMigrationLock(), null);
+    startPhase("custom migration tables");
     const result = await runtime.migrateToLatest({
       migrationTableName: "runtime_migrations",
       migrationLockTableName: "runtime_lock",
@@ -411,6 +488,7 @@ try {
       table: "kysely_custom_migrated",
     },
   ]) {
+    startPhase(`migration directions for ${table}`);
     const provider = {
       async getMigrations() {
         return {
@@ -450,6 +528,7 @@ try {
       2
     );
   }
+  startPhase("database and search path isolation");
   await sql`CREATE DATABASE kysely_tenant`.execute(db);
   const tenantUrl = new URL(connectionString);
   tenantUrl.pathname = "/kysely_tenant";
@@ -517,6 +596,7 @@ try {
     }));
     assert.ok(!(await tenant.db.introspection.getTables()).some((table) => table.name === "transactional_ddl"));
   } finally { await Promise.all([tenant.close(), tenantPublic.close()]); }
+  startPhase("final catalog visibility");
   const visible = (await introspector.getTables()).map((table) => table.name);
   assert.ok(visible.includes("kysely_people"));
   assert.ok(!visible.includes("kysely_migration"));
@@ -532,4 +612,5 @@ try {
 } finally {
   for (const worker of workers) worker.kill("SIGKILL");
   await Promise.all([db.destroy(), second.destroy(), standard.destroy()]);
+  clearTimeout(phaseTimer);
 }

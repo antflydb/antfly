@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { InferenceClient, RUNTIME_COMPATIBILITY } from "../dist/index.js";
+import { Inference, RUNTIME_COMPATIBILITY } from "../dist/index.js";
 
 globalThis.location = new URL("http://localhost:3101/");
 const assets = new URL("./fixtures/", import.meta.url).href;
@@ -30,7 +30,7 @@ function gpuAvailable() {
 }
 
 test("client rejects missing models, concurrent operations and use after disposal", async () => {
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   await assert.rejects(client.run(request), code("MODEL_NOT_LOADED"));
   client.busy = true;
   await assert.rejects(client.loadModel([]), code("BUSY"));
@@ -42,7 +42,7 @@ test("client rejects missing models, concurrent operations and use after disposa
 test("hard cancellation releases the runtime/device once and exposes recovery", async () => {
   gpuAvailable();
   inferenceFixture.initGpu = async () => true;
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   await client.loadModel(bundle());
   client.cancel();
   client.cancel();
@@ -54,7 +54,7 @@ test("hard cancellation releases the runtime/device once and exposes recovery", 
   assert.equal(client.state.recovery, "reload-on-next-run");
 });
 test("request errors preserve a loaded model; fatal errors tear it down", async () => {
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   await client.loadModel(bundle());
   const model = client.model;
   let calls = 0;
@@ -75,7 +75,7 @@ test("request errors preserve a loaded model; fatal errors tear it down", async 
   assert.equal(client.state.recovery, "reload-on-next-run");
 });
 test("a failed explicit model switch cannot silently reload the old model", async () => {
-  const client = new InferenceClient(assets),
+  const client = new Inference(assets),
     a = bundle(),
     b = bundle();
   await client.loadModel(a);
@@ -91,7 +91,7 @@ test("a failed explicit model switch cannot silently reload the old model", asyn
   assert.equal(inferenceFixture.runtimes[1].destroyed, 1);
 });
 test("even inspection failure or an already aborted switch clears the reload recipe", async () => {
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   await client.loadModel(bundle());
   inferenceFixture.inspect = async () => {
     throw new Error("Invalid bundle");
@@ -125,7 +125,7 @@ for (const action of ["cancel", "abort", "unload", "dispose"]) {
       };
       return true;
     };
-    const client = new InferenceClient(assets);
+    const client = new Inference(assets);
     const loading = client.loadModel(bundle(), { signal: controller.signal });
     const rejected = assert.rejects(loading, code("CANCELLED"));
     await entered.promise;
@@ -157,7 +157,7 @@ test("GPU initialization exceptions release any partially created device", async
     };
     throw new Error("init failed");
   };
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   await assert.rejects(client.loadModel(bundle()), code("MODEL_LOAD_FAILED"));
   assert.equal(destroyed, 1);
   assert.equal(client.state.error.message, "init failed");
@@ -168,7 +168,7 @@ test("GPU initialization returning false destroys local ownership and reports CP
     gpu.lastInitError = "GPU unavailable";
     return false;
   };
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   const model = await client.loadModel(bundle());
   assert.equal(inferenceFixture.gpus[0].destroyed, 1);
   assert.equal(model.backend, "wasm");
@@ -185,7 +185,7 @@ test("device loss is observable, rejects pending inference and reloads visibly",
     gpu.device = { lost: lost.promise, destroy() {}, addEventListener() {} };
     return true;
   };
-  const client = new InferenceClient(assets),
+  const client = new Inference(assets),
     states = [],
     progress = [];
   client.subscribe((state) => states.push(state));
@@ -212,7 +212,7 @@ test("device loss is observable, rejects pending inference and reloads visibly",
   assert.equal(client.state.error, null);
 });
 test("failed automatic reloads retain only their own recovery configuration", async () => {
-  const client = new InferenceClient(assets),
+  const client = new Inference(assets),
     files = bundle();
   await client.loadModel(files);
   client.cancel();
@@ -226,7 +226,7 @@ test("failed automatic reloads retain only their own recovery configuration", as
   assert.deepEqual(inferenceFixture.loads, [files, files, files]);
 });
 test("snapshots, model and errors are readonly, notifications can unsubscribe", async () => {
-  const client = new InferenceClient(assets),
+  const client = new Inference(assets),
     states = [];
   const unsubscribe = client.subscribe((state) => states.push(state));
   const initial = client.state;
@@ -246,7 +246,7 @@ test("snapshots, model and errors are readonly, notifications can unsubscribe", 
   assert.equal(states.length, count);
 });
 test("validation has its own result and observable operation", async () => {
-  const client = new InferenceClient(assets),
+  const client = new Inference(assets),
     states = [];
   await client.loadModel(bundle());
   client.subscribe((state) => states.push(state));
@@ -262,7 +262,7 @@ test("mismatched client/runtime manifests fail before allocating a GPU or worker
       ...RUNTIME_COMPATIBILITY,
       protocolVersion: RUNTIME_COMPATIBILITY.protocolVersion + 1,
     });
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   await assert.rejects(client.loadModel(bundle()), code("RUNTIME_INCOMPATIBLE"));
   assert.equal(inferenceFixture.runtimes.length, 0);
   assert.equal(inferenceFixture.gpus.length, 0);
@@ -270,7 +270,7 @@ test("mismatched client/runtime manifests fail before allocating a GPU or worker
 });
 
 test("a stale runtime module fails even if its manifest advertises the matching version", async () => {
-  const client = new InferenceClient(new URL("./fixtures/incompatible/", import.meta.url).href);
+  const client = new Inference(new URL("./fixtures/incompatible/", import.meta.url).href);
   await assert.rejects(client.loadModel(bundle()), code("RUNTIME_INCOMPATIBLE"));
   assert.equal(inferenceFixture.runtimes.length, 0);
 });
@@ -281,13 +281,13 @@ test("worker compatibility errors retain their stable public error code", async 
       fatal: true,
     });
   };
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   await assert.rejects(client.loadModel(bundle()), code("RUNTIME_INCOMPATIBLE"));
   assert.equal(inferenceFixture.runtimes[0].destroyed, 1);
 });
 
 test("ready notifications permit the next operation without clearing its concurrency lock", async () => {
-  const client = new InferenceClient(assets),
+  const client = new Inference(assets),
     entered = deferred(),
     finish = deferred();
   inferenceFixture.run = async () => {
@@ -315,7 +315,7 @@ test("cancellation aborts a stalled manifest fetch and releases the operation lo
       signal = options.signal;
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
     });
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   const loading = client.loadModel(bundle());
   client.cancel();
   await assert.rejects(loading, code("CANCELLED"));
@@ -382,7 +382,7 @@ test("cancellation during configuration probing releases load and permits retry"
   };
   inferenceFixture.inspect = (files, precision, signal) =>
     configurationReason(files, {}, {}, precision, signal);
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   const loading = client.loadModel(bundle());
   const rejected = assert.rejects(loading, code("CANCELLED"));
   await entered.promise;
@@ -394,4 +394,113 @@ test("cancellation during configuration probing releases load and permits retry"
   await client.loadModel(bundle());
   assert.equal(client.state.status, "ready");
   client.dispose();
+});
+
+function whisperInfo() {
+  inferenceFixture.info = {
+    family: "whisper",
+    architecture: "whisper",
+    runtimeArchitecture: "whisper",
+    tasks: ["transcribe"],
+    capabilities: ["transcription"],
+    execution: {
+      tasks: ["transcribe"],
+      capabilities: ["transcription"],
+      decisionKinds: [],
+      limits: { maxInputs: 1, maxTextBytes: 0, maxRequestBytes: 0, maxSchemaBytes: 0 },
+    },
+  };
+}
+
+test("transcription selects the Whisper loader and preserves binary audio and empty text", async () => {
+  whisperInfo();
+  inferenceFixture.load = () => assert.fail("Whisper must not enter the extraction loader");
+  inferenceFixture.run = () => assert.fail("Binary audio must not enter extraction JSON");
+  const client = new InferenceClient(assets);
+  const states = [];
+  client.subscribe((state) => states.push(state.operation));
+  const model = await client.loadModel(bundle(), { backend: "wasm" });
+  assert.equal(model.family, "whisper");
+  assert.deepEqual(model.execution.tasks, ["transcribe"]);
+  const audio = new Uint8Array([1, 2, 3]);
+  inferenceFixture.transcribe = async (request) => {
+    assert.equal(request.audio, audio);
+    assert.equal(request.max_tokens, 8);
+    return { text: "" }; // EOS before the first text token is a valid transcript.
+  };
+  assert.deepEqual((await client.transcribe({ audio, max_tokens: 8 })).value, { text: "" });
+  assert(states.includes("transcribe"));
+  await assert.rejects(client.extract(request), code("UNSUPPORTED_TASK"));
+  assert.equal(client.state.status, "ready");
+  client.dispose();
+});
+
+test("non-Whisper models reject transcription without losing the loaded model", async () => {
+  const client = new InferenceClient(assets);
+  const model = await client.loadModel(bundle());
+  await assert.rejects(client.transcribe({ audio: new Blob(["audio"]) }), code("UNSUPPORTED_TASK"));
+  assert.equal(client.model, model);
+  assert.deepEqual((await client.extract(request)).value.entities, []);
+  client.dispose();
+});
+
+test("transcription shares concurrency, abort and automatic reload lifecycle", async () => {
+  whisperInfo();
+  const client = new InferenceClient(assets);
+  const files = bundle();
+  await client.loadModel(files, { backend: "wasm" });
+  const entered = deferred(), finish = deferred();
+  inferenceFixture.transcribe = async () => {
+    entered.resolve();
+    await finish.promise;
+    return { text: "interrupted" };
+  };
+  const controller = new AbortController();
+  const pending = client.transcribe({ audio: new ArrayBuffer(8) }, { signal: controller.signal });
+  const rejected = assert.rejects(pending, code("CANCELLED"));
+  await entered.promise;
+  await assert.rejects(client.transcribe({ audio: new Blob() }), code("BUSY"));
+  controller.abort();
+  finish.resolve();
+  await rejected;
+  assert.equal(inferenceFixture.runtimes[0].destroyed, 1);
+  assert.equal(client.state.recovery, "reload-on-next-run");
+  inferenceFixture.transcribe = async () => ({ text: "reloaded" });
+  assert.equal((await client.transcribe({ audio: new ArrayBuffer(8) })).value.text, "reloaded");
+  assert.deepEqual(inferenceFixture.loads, [files, files]);
+  client.dispose();
+  await assert.rejects(client.transcribe({ audio: new Blob() }), code("DISPOSED"));
+});
+
+test("transcription request errors retain the model and traps invalidate it with their cause", async () => {
+  whisperInfo();
+  const client = new InferenceClient(assets);
+  await client.loadModel(bundle(), { backend: "wasm" });
+  const model = client.model;
+  const invalid = new Error("Audio could not be decoded");
+  inferenceFixture.transcribe = async () => { throw invalid; };
+  await assert.rejects(client.transcribe({ audio: new Blob(["bad"]) }), (error) => {
+    assert.equal(error.code, "INVALID_REQUEST");
+    assert.equal(error.cause, invalid);
+    return true;
+  });
+  assert.equal(client.model, model);
+  const trap = new WebAssembly.RuntimeError("unreachable");
+  inferenceFixture.transcribe = async () => { throw trap; };
+  await assert.rejects(client.transcribe({ audio: new Blob(["audio"]) }), (error) => {
+    assert.equal(error.code, "RUNTIME_FAILED");
+    assert.equal(error.cause, trap);
+    return true;
+  });
+  assert.equal(client.model, null);
+  assert.equal(client.state.recovery, "reload-on-next-run");
+  client.dispose();
+});
+
+test("Whisper uses the last decoder row and accepts EOS on the first token", async () => {
+  const { selectWhisperToken } = await import("../dist/runtime-assets/runtime/whisper-session.js");
+  const controls = { suppressed: new Set([2]), beginSuppressed: new Set([3]), eos: new Set([1]), timestampStart: 4 };
+  const logits = Float32Array.of(100, 0, 0, 0, 0, 1, 2, 4, 3, 200);
+  assert.equal(selectWhisperToken(logits, 5, controls, true), null);
+  assert.equal(selectWhisperToken(logits, 5, controls, false), 3);
 });

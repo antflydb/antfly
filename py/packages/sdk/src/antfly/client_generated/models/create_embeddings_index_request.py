@@ -67,15 +67,8 @@ class CreateEmbeddingsIndexRequest:
         field (str | Unset): Field to extract embeddings from (managed indexes only; not allowed when external=true)
         sources (list[ArtifactIndexSource] | Unset): Embedding artifact streams indexed together. Each artifact record
             is an independent vector member identified by (artifact name, source key). All sources must use the same dense
-            vector space or sparse token space. Not allowed with external, field, template, chunker, embedding_name, or
-            source_artifact_name. Requires index_capabilities.artifact_sources=true and is rejected by serverless
-            deployments.
-        embedding_name (str | Unset): Released v0.2 single-source alternative request form. Mutually exclusive with
-            sources. Required when source_artifact_name is set. Responses also expose canonical sources while preserving
-            these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
-        source_artifact_name (str | Unset): Deprecated v0.2 descriptive field. When supplied for compatibility,
-            embedding_name is required and this value must exactly match the source_artifact_name on the authoritative
-            embedding enrichment. New clients should declare the relationship only on that enrichment.
+            vector space or sparse token space. Not allowed with external, field, template, or chunker. Requires
+            index_capabilities.artifact_sources=true and is rejected by serverless deployments.
         template (str | Unset): Handlebars template for generating prompts (managed indexes only; not allowed when
             external=true). See https://handlebarsjs.com/guide/ for more information. Example: Hello, {{#if (eq Name
             "John")}}Johnathan{{else}}{{Name}}{{/if}}! You are {{Age}} years old..
@@ -132,8 +125,6 @@ class CreateEmbeddingsIndexRequest:
     dimension: int | Unset = UNSET
     field: str | Unset = UNSET
     sources: list[ArtifactIndexSource] | Unset = UNSET
-    embedding_name: str | Unset = UNSET
-    source_artifact_name: str | Unset = UNSET
     template: str | Unset = UNSET
     distance_metric: DistanceMetric | Unset = UNSET
     algorithm: DenseIndexAlgorithm | Unset = UNSET
@@ -213,10 +204,6 @@ class CreateEmbeddingsIndexRequest:
             for sources_item_data in self.sources:
                 sources_item = sources_item_data.to_dict()
                 sources.append(sources_item)
-
-        embedding_name = self.embedding_name
-
-        source_artifact_name = self.source_artifact_name
 
         template = self.template
 
@@ -309,10 +296,6 @@ class CreateEmbeddingsIndexRequest:
             field_dict["field"] = field
         if sources is not UNSET:
             field_dict["sources"] = sources
-        if embedding_name is not UNSET:
-            field_dict["embedding_name"] = embedding_name
-        if source_artifact_name is not UNSET:
-            field_dict["source_artifact_name"] = source_artifact_name
         if template is not UNSET:
             field_dict["template"] = template
         if distance_metric is not UNSET:
@@ -416,10 +399,6 @@ class CreateEmbeddingsIndexRequest:
                 sources_item = ArtifactIndexSource.from_dict(sources_item_data)
 
                 sources.append(sources_item)
-
-        embedding_name = d.pop("embedding_name", UNSET)
-
-        source_artifact_name = d.pop("source_artifact_name", UNSET)
 
         template = d.pop("template", UNSET)
 
@@ -578,8 +557,6 @@ class CreateEmbeddingsIndexRequest:
             dimension=dimension,
             field=field,
             sources=sources,
-            embedding_name=embedding_name,
-            source_artifact_name=source_artifact_name,
             template=template,
             distance_metric=distance_metric,
             algorithm=algorithm,

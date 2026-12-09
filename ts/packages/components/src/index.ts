@@ -21,7 +21,6 @@ import ChatInput from "./ChatInput";
 import ChatMessages from "./ChatMessages";
 import CustomWidget from "./CustomWidget";
 import {
-  getCitedDocumentIds,
   getCitedResourceIds,
   parseCitations,
   renderAsMarkdownLinks,
@@ -115,7 +114,6 @@ export {
   Facet,
   fromUrlQueryString,
   getAntflyClient,
-  getCitedDocumentIds,
   getCitedResourceIds,
   hitToSourceProps,
   initializeAntflyClient,

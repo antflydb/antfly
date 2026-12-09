@@ -72,6 +72,29 @@ ANTFLY_BOOTSTRAP_ADMIN_PASSWORD="$ANTFLY_ADMIN_PASSWORD" antfly standalone --con
 
 Startup fails if the port is taken, if auth is not configured, or if `bind_host` is not a loopback address and the config lacks `"externally_protected_transport": true`. The listener has no native TLS, so that flag is your statement that a TLS proxy or an authenticated private network sits in front of it. Setting it does not add TLS. When running several nodes on one host, give each its own `bind_port`.
 
+#### Built-in transaction pooling
+
+Each enabled pgwire listener accepts up to `max_connections` authenticated clients (default 32). By default, those clients share eight SQL transaction slots. With one slot, a client can keep its connection open after `COMMIT` while the next client runs. Session settings and named prepared statements stay with their client. A transaction paused between statements, including one awaiting `ROLLBACK` after an error, keeps its slot. In the extended protocol, `Sync` finishes an implicit transaction.
+
+Tune these fields under `pgwire`:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `max_transactions` | 8 | Concurrent SQL slots on this listener, capped by `max_connections`. |
+| `max_session_bytes` | 268435456 | Shared budget for session structures from startup onward, read/write buffers and allocator-managed protocol and backend response state. Includes cleanup headroom. |
+| `max_retained_bytes` | 134217728 | Portion of the shared budget available to prepared statements, portals and cursor storage. |
+| `max_transaction_waiters` | 32 | Maximum queued clients. At depths from 8 through 32, one authenticated principal can occupy at most this value minus two. Set to 0 to reject immediately when all slots are busy. |
+| `transaction_wait_timeout_ms` | 5000 | Maximum queue time in milliseconds, also bounded by the statement timeout. |
+| `idle_transaction_timeout_ms` | 60000 | Disconnect a client paused in an open or failed transaction, including an implicit extended-query cycle holding a slot before `Sync`, after this many milliseconds. Cleanup releases its slot. The ordinary 60-second connection idle limit also applies. |
+
+Hitting the global or per-principal queue limit returns SQLSTATE `53300`. A queue timeout returns `57014`. Both errors identify the pgwire listener transaction limit. The health listener’s `/metrics` endpoint exposes `antfly_pgwire_connected_clients`, `antfly_pgwire_transaction_slots_in_use`, `antfly_pgwire_open_transactions`, and `antfly_pgwire_transaction_waiters` alongside the configured limits and rejection and timeout counters. Rejections at the per-principal limit are included in `antfly_pgwire_transaction_rejections_total` and counted separately in `antfly_pgwire_transaction_principal_rejections_total`.
+
+A client can set a shorter SQL `statement_timeout`. A cooperative backend returns `57014` and the client can submit another query on the same connection (after `ROLLBACK` inside a failed transaction). The listener keeps a separate execution deadline for a backend or socket that stalls.
+
+Read `antfly_pgwire_session_bytes` for total charged bytes and `antfly_pgwire_retained_bytes` for its retained subset. Worker stacks, kernel socket memory and storage-engine caches have independent lifetimes. The listener reserves up to 64 KiB for protocol cleanup when it admits each connection. It returns that reservation after disconnect cleanup finishes. Closing statements or portals and ending transactions releases memory for other clients. `antfly_pgwire_transaction_wait_nanoseconds_total` divided by `antfly_pgwire_transaction_waits_total` over the same interval gives mean queue residence. The `antfly_pgwire_expired_*_total` counters distinguish startup, execution, idle and idle-transaction watchdogs.
+
+The limits apply to each Antfly pgwire listener across its databases and users. Multiple application instances, including serverless clients, share the slots on the listener they connect to. With several Antfly listeners, each enforces its own limit. In a native serverless SQL deployment, clients connect to the pgwire-enabled API gateway. Query workers retain their own task limits, and adding a gateway adds another listener pool. Underlying engines retain their query and write admission limits. Logical replication connections count toward the connection limit and use their replication owner's stream limits.
+
 ### 2. Connect and Create a Table
 
 Connect with `psql`. Use `sslmode=disable`: the listener answers TLS negotiation with "no", so `sslmode=require` fails.
@@ -91,7 +114,7 @@ INSERT INTO orders (id, customer, total) VALUES ('o-1', 'acme', 1500)
   RETURNING id, total;
 ```
 
-Run the window query from [The Result](#the-result) to see the ranks. psql backslash commands such as `\d` query PostgreSQL system catalogs that Antfly does not serve; use `antfly schema --table orders` to inspect a table.
+Run the window query from [The Result](#the-result) to see the ranks. Use `antfly schema --table orders` to inspect a table. Antfly serves a subset of PostgreSQL system catalogs over pgwire.
 
 ### 3. Use Transactions and Prepared Statements
 
@@ -242,15 +265,26 @@ let rows = sqlx::query::<Antfly>("SELECT id, total FROM orders WHERE customer = 
 Embedded databases (Lite, and the Go, Python, Rust, and TypeScript embedded bindings) expose search as a table function, so ranked hits join, filter, and sort like any other relation:
 
 ```sql
-SELECT t.id, s._id, s.score
+SELECT t.id, s._id, s._score
 FROM antfly_search('history_items', $1, 50) s
 JOIN threads t ON t.id = s.thread_id
 WHERE t.project_id = $2 AND NOT t.archived
-ORDER BY s.score DESC, s._id
+ORDER BY s._score DESC, s._id
 LIMIT 20;
 ```
 
-The first argument is a literal table name. The second is query-string text or the JSON body of a search request (full-text, vector, or hybrid). The third caps the candidate window (1 to 10,000) before the outer filters run, so a selective `WHERE` can return fewer rows than `LIMIT`. The relation carries the table's columns plus `_id`, `score`, and `_highlights`.
+The first argument is a literal table name. The second is query-string text or the JSON body of a search request (full-text, vector, or hybrid). The third caps the candidate window (1 to 10,000) before the outer filters run, so a selective `WHERE` can return fewer rows than `LIMIT`. The relation carries the table's columns plus `_id`, `_score`, and `_highlights`. `score` is the pre-v0.5 spelling of `_score` and carries the same value.
+
+The relation also carries the document hierarchy as columns: `_hierarchy_level` (`source`, `unit`, `member`, `chunk`, `artifact`, or `embedding`), `_hierarchy_parent`, `_hierarchy_artifact`, and `_hierarchy_position`. Equality on the parent, level, and artifact reads a document's units or artifact members in order, with the same cursor the query API uses:
+
+```sql
+SELECT s._id, s.text
+FROM antfly_search('reports', '{}') s
+WHERE s._hierarchy_parent = 'report-2026' AND s._hierarchy_level = 'unit'
+ORDER BY s._hierarchy_position
+```
+
+Pass `'{}'` rather than search text: a hierarchy read takes no retrievers.
 
 Server SQL, over pgwire and HTTP, rejects `antfly_search` with SQLSTATE `0A000` today. On a server, run search through the [query API](/docs/guides/hybrid-search) and use SQL for the relational side.
 
@@ -266,7 +300,7 @@ Pgwire is a stateful connection. It streams large reads page by page with backpr
 
 HTTP is a request per statement. It rides the same port, auth, and TLS termination as the rest of the API, and is the easier choice from serverless functions, scripts, and agents. It materializes each result up to the 4,096-row admission cap, and a transaction is a `session_id` you carry between requests.
 
-Either way, the wire protocol is not a promise of full PostgreSQL compatibility. Tools that depend on `pg_catalog`, advisory locks, extensions, or transactional DDL need the Antfly-specific path (the Kysely dialect replaces catalog introspection and migration locking for this reason). An ambiguous commit returns SQLSTATE `40003` with a transaction receipt and `retryable: false`; reconcile it by transaction ID instead of replaying the write.
+Either way, the wire protocol is not a promise of full PostgreSQL compatibility. Kysely reads table and column metadata through `pg_catalog`. The Antfly dialect supplies migration locking and declares which DDL operations can run inside transactions. An ambiguous commit returns SQLSTATE `40003` with a transaction receipt and `retryable: false`; reconcile it by transaction ID instead of replaying the write.
 
 ## Prepared completion for HTTP transactions
 

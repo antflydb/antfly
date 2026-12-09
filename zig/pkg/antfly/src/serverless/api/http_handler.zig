@@ -1093,9 +1093,7 @@ pub const HttpHandler = struct {
         const req = parseIngestBatchRequest(self.alloc, namespace, body) catch return try textResponse(self.alloc, 400, "invalid ingest request");
         defer freeDocumentMutations(self.alloc, req.mutations);
 
-        var result = self.api.ingestBatch(req) catch return try textResponse(self.alloc, 500, "ingest failed");
-        defer result.deinit(self.alloc);
-        return try jsonResponse(self.alloc, 202, result);
+        return ingestResponse(self.alloc, self.api, req, null);
     }
 
     fn handleIngestTableBatch(self: *HttpHandler, table_name: []const u8, body: []const u8) !HttpResponse {
@@ -1129,21 +1127,11 @@ pub const HttpHandler = struct {
         const namespace = self.catalog.resolveTableNamespaceAlloc(table_name) catch return try textResponse(self.alloc, 404, "not found");
         defer self.alloc.free(namespace);
 
-        var result = self.api.ingestBatch(.{
+        return ingestResponse(self.alloc, self.api, .{
             .namespace = namespace,
             .timestamp_ns = parsed.value.timestamp_ns,
             .mutations = mutations,
-        }) catch return try textResponse(self.alloc, 500, "ingest failed");
-        defer result.deinit(self.alloc);
-
-        var table_result = api_types.TableIngestBatchResult{
-            .table_name = try self.alloc.dupe(u8, table_name),
-            .mutation_count = result.mutation_count,
-            .start_lsn = result.start_lsn,
-            .end_lsn = result.end_lsn,
-        };
-        defer table_result.deinit(self.alloc);
-        return try jsonResponse(self.alloc, 202, table_result);
+        }, table_name);
     }
 
     fn handleTableBatch(self: *HttpHandler, table_name: []const u8, body: []const u8, request: api_operation.RequestContext) !HttpResponse {
@@ -1597,6 +1585,11 @@ pub const HttpHandler = struct {
         defer raw_request.deinit();
         if (raw_request.value != .object) return error.InvalidQueryRequest;
         try query_contract.validatePublicQueryEnvelopeValueAlloc(self.alloc, raw_request.value);
+        // Published search does not expose the managed coordinator's named
+        // relation windows. Refuse them before probing a foreign or native
+        // source, since either branch could otherwise drop the lowered field.
+        if (public_search_request.hasNonNullField(raw_request.value.object, "_relation_aggregations"))
+            return error.UnsupportedQueryRequest;
 
         // Serverless exposes only the current graph contract. Preserve the
         // OpenAPI distinction between omission and explicit null before feature
@@ -1664,7 +1657,7 @@ pub const HttpHandler = struct {
         defer foreign_sources.deinit(self.alloc);
 
         const foreign_source = foreign_sources.get(table_name) orelse return null;
-        try validateSupportedForeignPublicQueryRequest(request);
+        try foreign_sources_api.validateSupportedPublicQuery(self.alloc, body, request);
 
         if (request.join != null) {
             const join_value = raw_request.object.get("join") orelse return error.InvalidQueryRequest;
@@ -1680,12 +1673,13 @@ pub const HttpHandler = struct {
             );
         }
 
-        return try self.encodeForeignPublicTableQueryResponseJsonAlloc(table_name, request, foreign_source, cancellation);
+        return try self.encodeForeignPublicTableQueryResponseJsonAlloc(table_name, body, request, foreign_source, cancellation);
     }
 
     fn encodeForeignPublicTableQueryResponseJsonAlloc(
         self: *HttpHandler,
         table_name: []const u8,
+        body: []const u8,
         request: metadata_openapi.QueryRequest,
         foreign_source: foreign_mod.PostgresConfig,
         cancellation: CancellationToken,
@@ -1706,16 +1700,7 @@ pub const HttpHandler = struct {
             &.{};
         defer query_api.freeAggregationRequests(self.alloc, aggregation_requests);
 
-        const raw_filter_query_json = if (request.filter_query) |query|
-            query.bytes
-        else
-            null;
-        const filter_query_json = try foreign_sources_api.buildEffectiveFilterQueryJsonAlloc(
-            self.alloc,
-            foreign_source,
-            raw_filter_query_json,
-            request.filter_prefix,
-        );
+        const filter_query_json = try foreign_sources_api.buildPublicQueryFilterJsonAlloc(self.alloc, foreign_source, body, request);
         defer if (filter_query_json) |query| self.alloc.free(query);
 
         const foreign_order_by = try cloneForeignSortFieldsAlloc(self.alloc, request.order_by);
@@ -1808,7 +1793,7 @@ pub const HttpHandler = struct {
             .allocate = .alloc_always,
         }) catch return error.InvalidQueryRequest;
         defer primary_request.deinit();
-        const primary_json = try self.encodeForeignPublicTableQueryResponseJsonAlloc(table_name, primary_request.value, foreign_source, cancellation);
+        const primary_json = try self.encodeForeignPublicTableQueryResponseJsonAlloc(table_name, primary_body, primary_request.value, foreign_source, cancellation);
         errdefer self.alloc.free(primary_json);
 
         var owned_response = parseOwnedJsonValueAlloc(self.alloc, primary_json) catch return error.InternalQueryFailure;
@@ -1895,25 +1880,6 @@ pub const HttpHandler = struct {
 
         self.alloc.free(primary_json);
         return stringifyJsonValueAlloc(self.alloc, owned_response) catch error.InternalQueryFailure;
-    }
-
-    fn validateSupportedForeignPublicQueryRequest(request: metadata_openapi.QueryRequest) !void {
-        if (request.full_text_search != null) return error.UnsupportedQueryRequest;
-        if (request.semantic_search != null) return error.UnsupportedQueryRequest;
-        if (request.embedding_template != null) return error.UnsupportedQueryRequest;
-        if (request.indexes != null) return error.UnsupportedQueryRequest;
-        if (request.exclusion_query != null) return error.UnsupportedQueryRequest;
-        if (request.embeddings != null) return error.UnsupportedQueryRequest;
-        if (request.distance_under != null) return error.UnsupportedQueryRequest;
-        if (request.distance_over != null) return error.UnsupportedQueryRequest;
-        if (request.merge_config != null) return error.UnsupportedQueryRequest;
-        if (request.reranker != null) return error.UnsupportedQueryRequest;
-        if (request.analyses != null) return error.UnsupportedQueryRequest;
-        if (request.graph_queries != null) return error.UnsupportedQueryRequest;
-        if (request.document_renderer != null) return error.UnsupportedQueryRequest;
-        if (request.pruner != null) return error.UnsupportedQueryRequest;
-        if (request.search_after != null) return error.UnsupportedQueryRequest;
-        if (request.search_before != null) return error.UnsupportedQueryRequest;
     }
 
     fn foreignQueryLimit(limit: ?i64) !?usize {
@@ -9790,22 +9756,26 @@ fn appendServerlessIndexStatusJson(
     status: ServerlessIndexStatus,
     graph_metric_statuses: []const ServerlessGraphMetricStatus,
 ) !void {
-    try out.appendSlice(alloc, "{\"readiness\":{\"state\":");
+    const milestone = .{
+        .reached = status.readiness_ready,
+        .blockers = @as([]const []const u8, if (status.readiness_ready) &.{} else if (status.materialization_blocked) &.{ "runtime_observation", "publication" } else &.{"publication"}),
+    };
+    const milestones = try std.json.Stringify.valueAlloc(alloc, .{ .queryable = milestone, .complete = milestone }, .{});
+    defer alloc.free(milestones);
+    try out.appendSlice(alloc, "{\"milestones\":");
+    try out.appendSlice(alloc, milestones);
+    try out.appendSlice(alloc, ",\"readiness_state\":");
     try out.appendSlice(alloc, if (status.readiness_ready) "\"ready\"" else "\"pending\"");
-    try out.appendSlice(alloc, ",\"queryable\":");
-    try out.appendSlice(alloc, if (status.readiness_ready) "true" else "false");
-    try out.appendSlice(alloc, ",\"complete\":");
-    try out.appendSlice(alloc, if (status.readiness_ready) "true" else "false");
     if (status.readiness_incarnation) |incarnation| {
         try out.print(alloc, ",\"incarnation\":\"g-{x:0>16}\"", .{incarnation});
     }
     try out.appendSlice(alloc, ",\"pending_reasons\":");
     if (status.readiness_ready) {
-        try out.appendSlice(alloc, "[]}");
+        try out.appendSlice(alloc, "[]");
     } else if (status.materialization_blocked) {
-        try out.appendSlice(alloc, "[\"runtime_unavailable\",\"publication\"]}");
+        try out.appendSlice(alloc, "[\"runtime_unavailable\",\"publication\"]");
     } else {
-        try out.appendSlice(alloc, "[\"publication\"]}");
+        try out.appendSlice(alloc, "[\"publication\"]");
     }
     try out.appendSlice(alloc, ",\"rebuilding\":");
     try out.appendSlice(alloc, if (status.rebuilding) "true" else "false");
@@ -10180,7 +10150,7 @@ test "serverless readiness serializes durable incarnation as an opaque token" {
     }, &.{});
     try ant_json.testing.expectSubsetJsonText(
         alloc,
-        "{\"readiness\":{\"state\":\"ready\",\"queryable\":true,\"complete\":true,\"pending_reasons\":[]}}",
+        "{\"readiness_state\":\"ready\",\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":true}},\"pending_reasons\":[]}",
         encoded.items,
     );
     try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"incarnation\":\"g-000000000000002a\"") != null);
@@ -10201,7 +10171,7 @@ test "serverless pending readiness is explicitly non-queryable and incomplete" {
     }, &.{});
     try ant_json.testing.expectSubsetJsonText(
         alloc,
-        "{\"readiness\":{\"state\":\"pending\",\"queryable\":false,\"complete\":false,\"pending_reasons\":[\"publication\"]}}",
+        "{\"readiness_state\":\"pending\",\"milestones\":{\"queryable\":{\"reached\":false},\"complete\":{\"reached\":false}},\"pending_reasons\":[\"publication\"]}",
         encoded.items,
     );
 }
@@ -10272,15 +10242,12 @@ fn validateServerlessIndexCatalog(alloc: Allocator, indexes_json: []const u8) !v
     }
 }
 
-/// An embeddings index consumes a named embedding enrichment's document
-/// vectors (`_artifacts.<name>`) when its `embedding_name` is its own name
-/// and a declared embedding enrichment (#1791).
+/// The serverless document projection can consume one same-named embedding enrichment.
 fn consumesNamedEmbedding(declarations: catalog_mod.named_enrichments.Declarations, kind: []const u8, index_name: []const u8, config: std.json.Value) bool {
     if (!std.mem.eql(u8, kind, "embeddings") or config != .object) return false;
-    if (config.object.get("sources") != null or config.object.get("source_artifact_name") != null) return false;
-    const name = config.object.get("embedding_name") orelse return false;
-    if (name != .string or !std.mem.eql(u8, name.string, index_name)) return false;
-    const declared = declarations.find(name.string) orelse return false;
+    const name = catalog_mod.named_enrichments.singleEmbeddingSource(config) orelse return false;
+    if (!std.mem.eql(u8, name, index_name)) return false;
+    const declared = declarations.find(name) orelse return false;
     return declared.kind == .embedding;
 }
 
@@ -10622,6 +10589,114 @@ fn updateJoinedResponseMetadata(
     });
 }
 
+// Keep the original JSON field order. The end of the buffer has room for
+// both u64 LSNs, so the WAL result can be written without allocating.
+const IngestAcknowledgement = struct {
+    response: HttpResponse,
+    const end_field = ",\"end_lsn\":";
+    const digits = std.fmt.count("{d}", .{std.math.maxInt(u64)});
+    const reserved: [digits * 2 + end_field.len]u8 = @splat(' ');
+
+    fn init(alloc: Allocator, req: api_types.IngestBatchRequest, table: ?[]const u8) !IngestAcknowledgement {
+        const content_type = try alloc.dupe(u8, "application/json");
+        errdefer alloc.free(content_type);
+        const body = try std.fmt.allocPrint(alloc, "{{\"{s}\":{f},\"mutation_count\":{d},\"start_lsn\":" ++ reserved ++ "}}", .{
+            if (table != null) "table_name" else "namespace",
+            std.json.fmt(table orelse req.namespace, .{}),
+            req.mutations.len,
+        });
+        return .{ .response = .{ .status = 202, .content_type = content_type, .body = body } };
+    }
+
+    fn finish(self: IngestAcknowledgement, start: u64, end: u64) HttpResponse {
+        const body = self.response.body;
+        const fields = body[body.len - 1 - reserved.len .. body.len - 1];
+        // Unused reserved bytes remain valid JSON whitespace before the brace.
+        _ = std.fmt.bufPrint(fields, "{d}" ++ end_field ++ "{d}", .{ start, end }) catch unreachable;
+        return self.response;
+    }
+};
+
+fn ingestResponse(alloc: Allocator, api: *api_service.Service, req: api_types.IngestBatchRequest, table: ?[]const u8) !HttpResponse {
+    var ack = try IngestAcknowledgement.init(alloc, req, table);
+    var result = api.ingestBatch(req) catch {
+        ack.response.deinit(alloc);
+        return textResponse(alloc, 500, "ingest failed");
+    };
+    defer result.deinit(api.alloc);
+    return ack.finish(result.start_lsn, result.end_lsn);
+}
+
+test "serverless ingest acknowledges an accepted WAL batch after allocation stops" {
+    const a = std.testing.allocator;
+    const Stop = struct {
+        original: *wal_mod.WalStore,
+        failing: *std.testing.FailingAllocator,
+        remaining: usize,
+
+        fn append(raw: *anyopaque, ns: []const u8, ts: u64, payload: []const u8) !u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const result = try self.original.append(ns, ts, payload);
+            self.remaining -= 1;
+            if (self.remaining == 0) self.failing.fail_index = self.failing.alloc_index;
+            return result;
+        }
+    };
+    var path_buf: [256]u8 = undefined;
+    const root = tmpPath(&path_buf, "ack");
+    defer cleanupTmp(root);
+    var fs = try wal_mod.FsStore.init(a, std.mem.span(root));
+    var original = fs.walStore();
+    defer original.deinit();
+    const req: api_types.IngestBatchRequest = .{
+        .namespace = "docs",
+        .timestamp_ns = 7,
+        .mutations = &.{ .{ .kind = .upsert, .doc_id = "one", .body = "{}" }, .{ .kind = .delete, .doc_id = "two" } },
+    };
+
+    for ([_]?[]const u8{ null, "quoted\"\\\nname" }, 0..) |table, index| {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var stop: Stop = .{ .original = &original, .failing = &failing, .remaining = req.mutations.len };
+        var vtable = original.vtable.*;
+        vtable.append = Stop.append;
+        var wal: wal_mod.WalStore = .{ .allocator = a, .ptr = &stop, .vtable = &vtable };
+        var api = api_service.Service.init(failing.allocator(), &wal, undefined);
+        for (0..2) |fail_index| {
+            var denied = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+            try std.testing.expectError(error.OutOfMemory, ingestResponse(denied.allocator(), &api, req, table));
+        }
+        const before = try original.latestLsn(req.namespace);
+        try std.testing.expectEqual(index * 2, before);
+        var response = try ingestResponse(failing.allocator(), &api, req, table);
+        defer response.deinit(failing.allocator());
+        try std.testing.expect(!failing.has_induced_failure);
+        try std.testing.expectEqual(@as(u16, 202), response.status);
+        try std.testing.expectEqualStrings("application/json", response.content_type);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, response.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings(table orelse req.namespace, obj.get(if (table != null) "table_name" else "namespace").?.string);
+        try std.testing.expectEqual(@as(i64, 2), obj.get("mutation_count").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(before + 1)), obj.get("start_lsn").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(before + 2)), obj.get("end_lsn").?.integer);
+        try std.testing.expectEqual(before + 2, try original.latestLsn(req.namespace));
+    }
+}
+
+test "serverless ingest acknowledgement fits zero and full-width LSNs" {
+    const a = std.testing.allocator;
+    for ([_]u64{ 0, std.math.maxInt(u64) }) |lsn| {
+        const ack = try IngestAcknowledgement.init(a, .{ .namespace = "docs", .timestamp_ns = 0, .mutations = &.{} }, null);
+        var response = ack.finish(lsn, lsn);
+        defer response.deinit(a);
+        var parsed = try std.json.parseFromSlice(api_types.IngestBatchResult, a, response.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(lsn, parsed.value.start_lsn);
+        try std.testing.expectEqual(lsn, parsed.value.end_lsn);
+        try std.testing.expectEqual(@as(usize, 0), parsed.value.mutation_count);
+    }
+}
+
 fn jsonResponse(alloc: Allocator, status: u16, value: anytype) !HttpResponse {
     const content_type = try alloc.dupe(u8, "application/json");
     errdefer alloc.free(content_type);
@@ -10785,11 +10860,9 @@ fn testJoinProfileFieldValue(response: anytype, field: []const u8) ?std.json.Val
 
 const ServerlessIndexStatusTestResponse = struct {
     const Status = struct {
-        readiness: ?struct {
-            state: []const u8,
-            incarnation: ?[]const u8 = null,
-            pending_reasons: []const []const u8,
-        } = null,
+        readiness_state: []const u8,
+        incarnation: ?[]const u8 = null,
+        pending_reasons: []const []const u8,
         rebuilding: ?bool = null,
         backfill_active: ?bool = null,
         doc_count: ?u64 = null,
@@ -12792,11 +12865,11 @@ test "serverless http handler index status exposes graph publication actions" {
     // The new name binds the already published default graph root; declaring
     // an alias requires publication, but no adjacency reconstruction.
     try std.testing.expectEqualStrings("reuse", parsed_planned.value.status.planned_publication_action.?);
-    try std.testing.expectEqualStrings("pending", parsed_planned.value.status.readiness.?.state);
-    try std.testing.expect(parsed_planned.value.status.readiness.?.pending_reasons.len > 0);
+    try std.testing.expectEqualStrings("pending", parsed_planned.value.status.readiness_state);
+    try std.testing.expect(parsed_planned.value.status.pending_reasons.len > 0);
     // Graph indexes do not yet persist a private incarnation. Omitting the
     // optional token is safer than deriving one from redacted response JSON.
-    try std.testing.expectEqual(@as(?[]const u8, null), parsed_planned.value.status.readiness.?.incarnation);
+    try std.testing.expectEqual(@as(?[]const u8, null), parsed_planned.value.status.incarnation);
     try std.testing.expect(std.mem.indexOf(u8, planned.body, "target_revision") == null);
     try std.testing.expect(std.mem.indexOf(u8, planned.body, "published_revision") == null);
 
@@ -12813,9 +12886,9 @@ test "serverless http handler index status exposes graph publication actions" {
     var parsed_head = try parseServerlessIndexStatusTestResponse(alloc, head.body, "graph_idx");
     defer parsed_head.deinit();
     try std.testing.expectEqualStrings("reuse", parsed_head.value.status.head_publication_action.?);
-    try std.testing.expectEqualStrings("ready", parsed_head.value.status.readiness.?.state);
-    try std.testing.expectEqual(@as(usize, 0), parsed_head.value.status.readiness.?.pending_reasons.len);
-    try std.testing.expectEqual(@as(?[]const u8, null), parsed_head.value.status.readiness.?.incarnation);
+    try std.testing.expectEqualStrings("ready", parsed_head.value.status.readiness_state);
+    try std.testing.expectEqual(@as(usize, 0), parsed_head.value.status.pending_reasons.len);
+    try std.testing.expectEqual(@as(?[]const u8, null), parsed_head.value.status.incarnation);
     try std.testing.expect(std.mem.indexOf(u8, head.body, "target_revision") == null);
     try std.testing.expect(std.mem.indexOf(u8, head.body, "published_revision") == null);
 }
@@ -13026,8 +13099,8 @@ test "serverless http handler create index expands schema-derived algebraic conf
     var parsed_detail = try parseServerlessIndexStatusTestResponse(alloc, detail.body, "sales_rollup");
     defer parsed_detail.deinit();
     try std.testing.expectEqualStrings("rebuild", parsed_detail.value.status.planned_publication_action.?);
-    try std.testing.expectEqualStrings("pending", parsed_detail.value.status.readiness.?.state);
-    const planned_incarnation = parsed_detail.value.status.readiness.?.incarnation.?;
+    try std.testing.expectEqualStrings("pending", parsed_detail.value.status.readiness_state);
+    const planned_incarnation = parsed_detail.value.status.incarnation.?;
     try std.testing.expect(std.mem.startsWith(u8, planned_incarnation, "g-"));
     try std.testing.expect(std.mem.indexOf(u8, detail.body, "target_revision") == null);
     try std.testing.expect(std.mem.indexOf(u8, detail.body, "published_revision") == null);
@@ -13044,8 +13117,8 @@ test "serverless http handler create index expands schema-derived algebraic conf
     try std.testing.expectEqual(@as(u16, 200), published_detail.status);
     var parsed_published = try parseServerlessIndexStatusTestResponse(alloc, published_detail.body, "sales_rollup");
     defer parsed_published.deinit();
-    try std.testing.expectEqualStrings("ready", parsed_published.value.status.readiness.?.state);
-    try std.testing.expectEqualStrings(planned_incarnation, parsed_published.value.status.readiness.?.incarnation.?);
+    try std.testing.expectEqualStrings("ready", parsed_published.value.status.readiness_state);
+    try std.testing.expectEqualStrings(planned_incarnation, parsed_published.value.status.incarnation.?);
     try std.testing.expect(std.mem.indexOf(u8, published_detail.body, "target_revision") == null);
     try std.testing.expect(std.mem.indexOf(u8, published_detail.body, "published_revision") == null);
 }
@@ -13142,10 +13215,10 @@ test "serverless index catalog validation admits named enrichment declarations" 
     try @import("../catalog/storage_capabilities.zig").requireDefinition(alloc, "", "{}", "{\"enrichments\":[{\"name\":\"notes\",\"kind\":\"asset\"}]}");
     // An embeddings index consumes a declared embedding of its own name.
     try validateServerlessIndexCatalog(alloc,
-        \\{"body_vec":{"type":"embeddings","dimension":3,"embedding_name":"body_vec"},"enrichments":[{"name":"body_vec","kind":"embedding","field":"body","expected_dims":3}]}
+        \\{"body_vec":{"type":"embeddings","dimension":3,"sources":[{"artifact":"body_vec"}]},"enrichments":[{"name":"body_vec","kind":"embedding","field":"body","expected_dims":3}]}
     );
     try std.testing.expectError(error.UnsupportedServerlessArtifactIndexSources, validateServerlessIndexCatalog(alloc,
-        \\{"other":{"type":"embeddings","dimension":3,"embedding_name":"body_vec"},"enrichments":[{"name":"body_vec","kind":"embedding","field":"body","expected_dims":3}]}
+        \\{"other":{"type":"embeddings","dimension":3,"sources":[{"artifact":"body_vec"}]},"enrichments":[{"name":"body_vec","kind":"embedding","field":"body","expected_dims":3}]}
     ));
 }
 

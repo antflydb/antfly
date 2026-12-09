@@ -20,6 +20,10 @@ const build_info = @import("build_info");
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 
+comptime {
+    build_info.embedMacosBundleIdentity("com.antflydb.antfly.inference");
+}
+
 pub const std_options: std.Options = .{
     .logFn = structlog.logFn,
 };
@@ -73,7 +77,6 @@ const InferenceSettings = struct {
     keep_alive: ?[]const u8 = null,
     max_loaded_models: ?usize = null,
     http_max_body_mb: ?usize = null,
-    pool_size: ?usize = null,
     generation_batching: ?platform.inference_settings.GenerationBatching = null,
     cooperative_execution: ?platform.inference_settings.CooperativeExecution = null,
     kernel_jit: ?inference.graph.kernel_jit.Config = null,
@@ -684,7 +687,6 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         }
         if (cfg.inference.keep_alive) |value| node_cfg.keep_alive_ms = try platform.inference_settings.parseKeepAliveMs(value);
         if (cfg.inference.max_loaded_models) |value| node_cfg.max_loaded_models = value;
-        if (cfg.inference.pool_size) |value| node_cfg.pool_size = value;
         if (cfg.inference.http_max_body_mb) |value| node_cfg.http_max_body_bytes = try inference.server.httpBodyLimitBytesFromMib(value);
         if (cfg.inference.cooperative_execution) |value| node_cfg.cooperative_execution = inference.server.CooperativeExecutionConfig.fromSettings(value);
         if (cfg.inference.generation_batching) |value| node_cfg.generation_batching = inference.server.GenerationBatchingConfig.fromSettings(value);
@@ -952,7 +954,6 @@ test "run config parses shared scraping fields and ignores canonical client sett
         \\      }
         \\    ],
         \\    "max_loaded_models": 8,
-        \\    "pool_size": 4,
         \\    "generation_batching": {
         \\      "mode": "on",
         \\      "max_step_items": 8,
@@ -992,7 +993,6 @@ test "run config parses shared scraping fields and ignores canonical client sett
     try std.testing.expectEqualStrings("gguf", parsed.value.inference.preload[0].format.?);
     try std.testing.expectEqualStrings("q4_k", parsed.value.inference.preload[0].quantization.?);
     try std.testing.expectEqual(@as(?usize, 8), parsed.value.inference.max_loaded_models);
-    try std.testing.expectEqual(@as(?usize, 4), parsed.value.inference.pool_size);
     try std.testing.expectEqual(.on, parsed.value.inference.generation_batching.?.mode);
     try std.testing.expectEqual(@as(usize, 8), parsed.value.inference.generation_batching.?.max_step_items);
     try std.testing.expectEqual(@as(usize, 256), parsed.value.inference.generation_batching.?.max_step_query_tokens);

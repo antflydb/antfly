@@ -175,6 +175,8 @@ pub const SourceProjectionEpilogue = struct {
     silu: bool = false,
 };
 pub const Bf16SourceOperation = union(enum) {
+    /// Dense head-major batches with BF16 operands and BF16 publication.
+    batched_matmul: struct { lhs: CT, rhs: CT, transpose_rhs: bool },
     clamp: struct {
         input: CT,
         min: ?f32 = null,
@@ -201,12 +203,19 @@ pub const Bf16SourceOperation = union(enum) {
         source_rows: ?usize = null,
         /// Preserve each logical matrix's GEMM geometry in a shared bank.
         segments: []const usize = &.{},
+        /// A contiguous BF16 weight matrix per entry. Zero rows skip that
+        /// matrix. Each nonempty entry retains its individual GEMM geometry.
+        weight_bank_rows: []const usize = &.{},
+        /// Permit the ordinary backend scratch pool to retain the temporary
+        /// packed operands and vendor workspace between eager submissions.
+        cache_workspace: bool = false,
         width: usize,
         columns: usize,
         /// Largest packed projection geometry expected in a shared scratch
         /// scope with the same row count. Individual workspace stays exact.
         reuse_projection: ?struct { width: usize, columns: usize } = null,
         reference_input_layout: SourceMatrixLayout = .row_major,
+        reference_weight_layout: SourceMatrixLayout = .row_major,
     },
     rms_norm: struct {
         input: CT,
@@ -468,7 +477,10 @@ pub const SpatialPoolParams = struct {
     publication: enum { full_f32, bf16_mean_scaled } = .full_f32,
     /// Physical source token extent; zero keeps the dense logical grid.
     physical_rows: u32 = 0,
+    /// Keep the reference FP32 strided-batched reduction across source video frames.
+    batched_source_gemm: bool = false,
     pub fn validate(p: @This()) !void {
+        if (p.batched_source_gemm and p.publication != .bf16_mean_scaled) return error.InvalidTensorShape;
         if (p.batch == 0 or p.grid_x == 0 or p.grid_y == 0 or p.merge == 0 or p.dim == 0 or p.grid_x % p.merge != 0 or p.grid_y % p.merge != 0) return error.InvalidTensorShape;
         const logical = @as(u64, p.grid_x) * p.grid_y;
         if (p.physical_rows != 0 and (p.publication != .bf16_mean_scaled or p.physical_rows < logical or @as(u64, p.physical_rows) % (@as(u64, p.merge) * p.merge) != 0)) return error.InvalidTensorShape;
@@ -2912,6 +2924,7 @@ pub const ComputeBackend = struct {
     };
 
     pub const VisionRegion = struct {
+        splitRotaryQkv: ?*const fn (ctx: *anyopaque, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) anyerror!?SplitLastDim3Result = null,
         setWorkspace: ?*const fn (ctx: *anyopaque, spec: ?VisionWorkspaceSpec) anyerror!bool = null,
         requireWorkspace: ?*const fn (ctx: *anyopaque, required: bool) bool = null,
         /// Optional model-scoped vision-attention routes. They have the same unmasked,
@@ -2924,6 +2937,8 @@ pub const ComputeBackend = struct {
         /// Explicit permission for a qualified reduced-storage schedule;
         /// providers may retain full precision when the plan is ineligible.
         unmaskedReduced: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
+        /// Subsequent projected batches in a long video can amortize a wider score tile.
+        unmaskedVideoBatch: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT = null,
         tryUnmaskedRetrieval: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
         /// Complete official EmbeddingGemma2 HF vision encoder. The input and
         /// output are token-major F32 `[sequence, 768]`. A backend may decline
@@ -4135,7 +4150,7 @@ pub const ComputeBackend = struct {
         /// GPU-accelerated LoRA gradient accumulation. Writes into grad_a/grad_b (overwrites, not +=).
         /// If null, caller falls back to CPU accumulateLinearLoRAGrads.
         ///
-        /// Shapes (termite-zig convention):
+        /// Shapes (inference convention):
         ///   lora_a: [rank, in_features]
         ///   lora_b: [out_features, rank]
         ///   grad_a: [rank, in_features]  — overwritten on return
@@ -5578,6 +5593,12 @@ pub const ComputeBackend = struct {
         return self.scaledDotProductAttentionUnmaskedF32(Q, K, V, batch, seq_len, num_heads, head_dim);
     }
 
+    pub fn scaledDotProductAttentionUnmaskedVideoBatch(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
+        if (self.vtable.regions.vision.unmaskedVideoBatch) |f|
+            return self.observeBackendEntry(.encoder_attention, f, .{ self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim });
+        return self.scaledDotProductAttentionUnmaskedReduced(Q, K, V, batch, seq_len, num_heads, head_dim);
+    }
+
     /// EmbeddingGemma 2's Gemma4-shaped vision tower requires F32 inputs and
     /// probabilities throughout attention to preserve pretrained retrieval.
     pub fn scaledDotProductAttentionEmbeddingGemma2Vision(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
@@ -6259,6 +6280,13 @@ pub const ComputeBackend = struct {
     pub fn visionNormRope(self: *const ComputeBackend, input: CT, weight: CT, params: VisionNormRopeParams) !?CT {
         const op = self.vtable.visionNormRope orelse return null;
         return op(self.ptr, input, weight, params);
+    }
+
+    /// Split packed QKV and apply two-axis rotation to Q and K in resident storage.
+    /// Null means the backend declined the layout before encoding any work.
+    pub fn splitRotaryQkv(self: *const ComputeBackend, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) !?SplitLastDim3Result {
+        const op = self.vtable.regions.vision.splitRotaryQkv orelse return null;
+        return op(self.ptr, input, rows, hidden, head_dim, theta, positions);
     }
 
     pub fn visionRope(self: *const ComputeBackend, input: CT, token_count: usize, head_dim: usize, theta: f32, positions: []const u32) !?CT {

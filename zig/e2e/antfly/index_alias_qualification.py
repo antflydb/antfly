@@ -128,7 +128,7 @@ def wait_for_target(session, base, table, target, timeout=60):
         response = session.get(f"{base}/tables/{table}/indexes/{target}", timeout=10)
         if response.ok:
             status = response.json().get("status", {})
-            if status.get("readiness", {}).get("queryable") is True:
+            if status.get("milestones", {}).get("queryable", {}).get("reached") is True:
                 return
         else:
             assert response.status_code in (409, 503), response.text

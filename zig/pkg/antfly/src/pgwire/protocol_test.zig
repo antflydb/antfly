@@ -139,6 +139,7 @@ const Mock = struct {
     namespace_checks: usize = 0,
     track_sql_connection_start: bool = false,
     sql_connection_starts: usize = 0,
+    sql_connection_start_delay_ms: u32 = 0,
     saw_distinct_owner_namespace: bool = false,
     expected_cursor_namespace: ?[]const u8 = null,
     setting_generation: u64 = 1,
@@ -202,8 +203,10 @@ const Mock = struct {
         if (self.guarded_select_stream) return .{ .context = self, .vtable = &guarded_source };
         return .{ .context = self, .vtable = &source_tables[@intFromBool(self.native_parameters)][@intFromBool(self.replication_enabled)] };
     }
-    fn startConnection(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, _: backend.Request) !void {
+    fn startConnection(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, request: backend.Request) !void {
         const self: *Mock = @ptrCast(@alignCast(raw));
+        if (self.sql_connection_start_delay_ms != 0) try request.io.sleep(.fromMilliseconds(self.sql_connection_start_delay_ms), .awake);
+        try request.check();
         self.sql_connection_starts += 1;
     }
     fn openReplication(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, request: backend.Request) !backend.ReplicationSession {
@@ -668,6 +671,9 @@ const Mock = struct {
         }
         if (self.expected_result_tag) |tag| return .{ .command_tag = tag, .mutation_outcome = .committed };
         if (self.nested_owned_results) {
+            // The native adapter can keep its independently owned results
+            // out of the envelope arena and still charge the retained budget.
+            try std.testing.expect(request.retained_result_allocator != null);
             const owner = try alloc.create(NestedResult);
             owner.* = .{ .arena = std.heap.ArenaAllocator.init(alloc), .mock = self };
             const a = owner.arena.allocator();
@@ -3182,6 +3188,9 @@ fn allocationFailureTranscript(alloc: std.mem.Allocator, input: []const u8) !voi
     var session = protocol.Session{ .alloc = alloc, .io = std.testing.io, .source = mock.source(), .reader = &reader, .writer = &writer };
     defer session.deinit();
     try session.run();
+    // A recoverable allocation failure is reported on the wire. Surface it
+    // to the injector so it can continue checking later allocation sites.
+    if (std.mem.indexOf(u8, writer.buffered(), "C53200\x00") != null) return error.OutOfMemory;
 }
 
 test "pgwire allocation failures release prepared portal and result owners" {
@@ -3242,6 +3251,566 @@ fn sendQuery(stream: std.Io.net.Stream) !void {
     try writer.interface.flush();
 }
 
+test "pgwire shared deadlines expire incomplete startups while an authenticated client stays usable" {
+    const io = std.testing.io;
+    var mock: Mock = .{ .track_sql_connection_start = true, .sql_connection_start_delay_ms = 600 };
+    var listener = try @import("server.zig").start(std.testing.allocator, .{
+        .io = io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .max_connections = 1,
+        .limits = .{ .startup_timeout_ms = 300, .idle_timeout_ms = 10000 },
+    });
+    defer listener.deinit();
+    const address = listener.address();
+    const client = try address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var client_buffer: [1024]u8 = undefined;
+    var reader = client.reader(io, &client_buffer);
+    _ = try clientStartup(client, &reader.interface);
+
+    var stalled: [4]std.Io.net.Stream = undefined;
+    var opened: usize = 0;
+    defer for (stalled[0..opened]) |stream| stream.close(io);
+    for (&stalled) |*stream| {
+        stream.* = try address.connect(io, .{ .mode = .stream });
+        opened += 1;
+    }
+    for (stalled) |stream| {
+        var buffer: [16]u8 = undefined;
+        var stalled_reader = stream.reader(io, &buffer);
+        // A canceled startup read can surface as a transport error. The
+        // handshake may send one ErrorResponse before closing the socket.
+        if (stalled_reader.interface.peekByte()) |_| {
+            var response = try replicationRead(&stalled_reader.interface);
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u8, 'E'), response.tag);
+        } else |err| switch (err) {
+            error.EndOfStream => {},
+            else => return err,
+        }
+        try std.testing.expectError(error.EndOfStream, stalled_reader.interface.takeByte());
+    }
+    var writer = client.writer(io, &.{});
+    try frame(&writer.interface, 'Q', "BEGIN\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&reader.interface, 'T', null);
+}
+
+test "pgwire authentication memory exhaustion preserves its SQLSTATE" {
+    var mock: Mock = .{};
+    var source = mock.source();
+    var vtable = source.vtable.*;
+    vtable.authenticate = struct {
+        fn authenticate(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) !backend.Identity {
+            return error.OutOfMemory;
+        }
+    }.authenticate;
+    source.vtable = &vtable;
+    var input = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer input.deinit();
+    try startup(&input.writer);
+    var reader = std.Io.Reader.fixed(input.written());
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var session = protocol.Session{ .alloc = std.testing.allocator, .io = std.testing.io, .source = source, .reader = &reader, .writer = &writer };
+    defer session.deinit();
+    try std.testing.expectError(error.OutOfMemory, session.run());
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "C53200\x00") != null);
+}
+
+test "pgwire charges incomplete startup and rejects login at saturation" {
+    const io = std.testing.io;
+    var mock: Mock = .{};
+    var listener = try @import("server.zig").start(std.testing.allocator, .{ .io = io, .backend = mock.source(), .bind_port = 0 });
+    defer listener.deinit();
+    {
+        const pending = try listener.address().connect(io, .{ .mode = .stream });
+        defer pending.close(io);
+        var writer = pending.writer(io, &.{});
+        try writer.interface.writeInt(u32, 8, .big);
+        try writer.interface.writeInt(u32, 80877103, .big);
+        try writer.interface.flush();
+        var buf: [8]u8 = undefined;
+        var reader = pending.reader(io, &buf);
+        try std.testing.expectEqual(@as(u8, 'N'), try reader.interface.takeByte());
+        const stats = listener.stats();
+        try std.testing.expectEqual(@as(u32, 0), stats.connected);
+        try std.testing.expect(stats.session_bytes >= @sizeOf(protocol.Session));
+
+        const memory = &listener.state.?.memory;
+        const available = memory.limit - memory.used.load(.acquire);
+        try std.testing.expect(memory.reserve(available));
+        defer memory.release(available);
+        const rejected = try listener.address().connect(io, .{ .mode = .stream });
+        defer rejected.close(io);
+        var rejected_writer = rejected.writer(io, &.{});
+        try rejected_writer.interface.writeInt(u32, 9, .big);
+        try rejected_writer.interface.writeInt(u32, 196608, .big);
+        try rejected_writer.interface.writeByte(0);
+        try rejected_writer.interface.flush();
+        var rejected_reader = rejected.reader(io, &buf);
+        var reply = try replicationRead(&rejected_reader.interface);
+        defer reply.deinit();
+        try std.testing.expectEqual(@as(u8, 'E'), reply.tag);
+        try std.testing.expect(std.mem.indexOf(u8, reply.bytes, "C53200\x00") != null);
+        try std.testing.expectEqual(@as(usize, 0), mock.authentications);
+    }
+    const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(3));
+    while (listener.stats().session_bytes != 0) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return error.StartupChargeNotReleased;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+test "pgwire statement timeout returns 57014 and the same connection remains usable" {
+    const io = std.testing.io;
+    var mock: Mock = .{ .blocked = true };
+    var listener = try @import("server.zig").start(std.testing.allocator, .{
+        .io = io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .limits = .{ .statement_timeout_ms = 2000 },
+    });
+    defer listener.deinit();
+    const client = try listener.address().connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var buf: [1024]u8 = undefined;
+    var reader = client.reader(io, &buf);
+    _ = try clientStartup(client, &reader.interface);
+    var writer = client.writer(io, &.{});
+    try frame(&writer.interface, 'Q', "SET statement_timeout = 40\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&reader.interface, 'I', null);
+    try sendQuery(client);
+    try expectPoolReady(&reader.interface, 'I', "57014");
+    try std.testing.expect(mock.canceled.load(.acquire));
+    try frame(&writer.interface, 'Q', "SHOW statement_timeout\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&reader.interface, 'I', null);
+    try std.testing.expectEqual(@as(u64, 0), listener.stats().expired_execution_total);
+}
+
+test "pgwire retained saturation permits Close Sync and rollback and credits the peer" {
+    const io = std.testing.io;
+    var mock: Mock = .{};
+    var listener = try @import("server.zig").start(std.testing.allocator, .{
+        .io = io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .max_connections = 65535,
+        .max_session_bytes = 512 << 10,
+        .max_retained_bytes = 48 << 10,
+    });
+    defer listener.deinit();
+    const owner = try listener.address().connect(io, .{ .mode = .stream });
+    defer owner.close(io);
+    const peer = try listener.address().connect(io, .{ .mode = .stream });
+    defer peer.close(io);
+    var a: [1024]u8 = undefined;
+    var b: [1024]u8 = undefined;
+    var reader = owner.reader(io, &a);
+    var peer_reader = peer.reader(io, &b);
+    _ = try clientStartup(owner, &reader.interface);
+    _ = try clientStartup(peer, &peer_reader.interface);
+    var writer = owner.writer(io, &.{});
+    var peer_writer = peer.writer(io, &.{});
+    // Give both sessions the same map capacity before exercising contention.
+    try parse(&peer_writer.interface, "warm", "SELECT n FROM t", false);
+    try frame(&peer_writer.interface, 'C', "Swarm\x00");
+    try frame(&peer_writer.interface, 'S', "");
+    try peer_writer.interface.flush();
+    try expectPoolReady(&peer_reader.interface, 'I', null);
+    var sql: [8192]u8 = @splat(' ');
+    @memcpy(sql[0.."SELECT n FROM t".len], "SELECT n FROM t");
+    for (0..16) |i| {
+        const name = [1]u8{@intCast('a' + i)};
+        try parse(&writer.interface, &name, &sql, false);
+        try frame(&writer.interface, 'S', "");
+        try writer.interface.flush();
+        var reply = try replicationRead(&reader.interface);
+        defer reply.deinit();
+        if (reply.tag == 'E') {
+            try std.testing.expect(i > 0);
+            try std.testing.expect(std.mem.indexOf(u8, reply.bytes, "53200") != null);
+            try expectPoolReady(&reader.interface, 'I', null);
+            break;
+        }
+        try std.testing.expectEqual(@as(u8, '1'), reply.tag);
+        try expectPoolReady(&reader.interface, 'I', null);
+    } else return error.ExpectedRetainedLimit;
+
+    try parse(&peer_writer.interface, "p", &sql, false);
+    try frame(&peer_writer.interface, 'S', "");
+    try peer_writer.interface.flush();
+    try expectPoolReady(&peer_reader.interface, 'I', "53200");
+    const before = listener.stats();
+    try std.testing.expect(before.retained_bytes <= before.retained_limit_bytes);
+    try std.testing.expect(before.session_bytes >= before.retained_bytes);
+    try frame(&writer.interface, 'Q', "BEGIN\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&reader.interface, 'T', null);
+    // Hold all remaining ordinary heap credit across the cleanup frames.
+    // This models another connection with an in-flight response arena.
+    {
+        const memory = &listener.state.?.memory;
+        const occupied = memory.limit - memory.used.load(.monotonic);
+        try std.testing.expect(memory.reserve(occupied));
+        defer memory.release(occupied);
+        try parse(&writer.interface, "rejected", &sql, false);
+        try frame(&writer.interface, 'S', "");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'E', "53200");
+        try frame(&writer.interface, 'Q', "ROLLBACK\x00");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'I', null);
+        try frame(&writer.interface, 'C', "Sa\x00");
+        try frame(&writer.interface, 'S', "");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'I', null);
+    }
+    try std.testing.expect(listener.stats().retained_bytes < before.retained_bytes);
+    try parse(&peer_writer.interface, "p", &sql, false);
+    try frame(&peer_writer.interface, 'S', "");
+    try peer_writer.interface.flush();
+    try expectPoolReady(&peer_reader.interface, 'I', null);
+}
+
+test "pgwire CancelRequest interrupts plan preparation on cache misses and hits" {
+    const plans = @import("../sql/plan_cache.zig");
+    const Fixture = struct {
+        mock: Mock = .{},
+        cache: plans.Cache,
+        entered: std.Io.Event = .unset,
+        warm: bool,
+
+        const Check = struct {
+            owner: *FixtureType,
+            request: *const backend.Request,
+            stopped: bool = false,
+
+            fn checkpoint(raw: *anyopaque) error{ QueryCanceled, Canceled }!void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                try self.request.check();
+                if (self.stopped) return;
+                const compiling = self.owner.cache.stats(self.request.io).compiling;
+                if (!self.owner.warm and compiling == 0) return;
+                // Align the real CancelRequest with hashing on a hit or lexing
+                // after a miss. The following checkpoint observes cancellation.
+                self.stopped = true;
+                self.owner.entered.set(self.request.io);
+                while (!self.request.cancel_requested.load(.acquire)) {
+                    try self.request.io.sleep(.fromMilliseconds(1), .awake);
+                    if (self.request.deadline.raw.nanoseconds <= self.request.deadline.clock.now(self.request.io).nanoseconds) return error.QueryCanceled;
+                }
+            }
+        };
+        const FixtureType = @This();
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, identity: backend.Identity, request: backend.Request) !backend.Result {
+            if (request.statement.len < 16384) return Mock.execute(raw, alloc, identity, request);
+            const mock: *Mock = @ptrCast(@alignCast(raw));
+            const self: *@This() = @fieldParentPtr("mock", mock);
+            var diagnostic: @import("antfly_local_sources").sql_compiler.Diagnostic = .{};
+            var check: Check = .{ .owner = self, .request = &request };
+            var result = try self.cache.acquireControlled(request.io, .{ .statement = request.statement }, &diagnostic, .{ .ptr = &check, .checkpoint = Check.checkpoint });
+            result.release(request.io);
+            return error.ExpectedPreparationCancellation;
+        }
+    };
+    const io = std.testing.io;
+    const comment: [40_000]u8 = @splat('a');
+    const sql = "SELECT name FROM t /*" ++ comment ++ "*/";
+    for ([_]bool{ false, true }) |warm| {
+        var fixture: Fixture = .{ .cache = plans.Cache.init(std.testing.allocator, .{}), .warm = warm };
+        defer fixture.cache.deinit(io);
+        if (warm) {
+            var diagnostic: @import("antfly_local_sources").sql_compiler.Diagnostic = .{};
+            var lease = try fixture.cache.acquire(io, .{ .statement = sql }, &diagnostic);
+            lease.release(io);
+        }
+        const warm_bytes = fixture.cache.stats(io).bytes;
+        var source = fixture.mock.source();
+        var vtable = source.vtable.*;
+        vtable.execute = Fixture.execute;
+        source.vtable = &vtable;
+        var listener = try @import("server.zig").start(std.testing.allocator, .{ .io = io, .backend = source, .bind_port = 0 });
+        defer listener.deinit();
+        const client = try listener.address().connect(io, .{ .mode = .stream });
+        defer client.close(io);
+        var buf: [1024]u8 = undefined;
+        var reader = client.reader(io, &buf);
+        const credentials = try clientStartup(client, &reader.interface);
+        var writer = client.writer(io, &.{});
+        try frame(&writer.interface, 'Q', sql ++ "\x00");
+        try writer.interface.flush();
+        try fixture.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+        const start = std.Io.Timestamp.now(io, .awake);
+        try sendCancel(listener.address(), credentials.pid, credentials.key);
+        try expectPoolReady(&reader.interface, 'I', "57014");
+        const elapsed = start.durationTo(std.Io.Timestamp.now(io, .awake));
+        try std.testing.expect(elapsed.toMilliseconds() < 1500);
+        const state = fixture.cache.stats(io);
+        try std.testing.expectEqual(@as(usize, @intFromBool(warm)), state.entries);
+        try std.testing.expectEqual(if (warm) warm_bytes else fixture.cache.buckets.len * @sizeOf(usize), state.bytes);
+        try std.testing.expectEqual(@as(usize, 0), state.compiling);
+        try std.testing.expectEqual(@as(usize, 0), state.leases);
+        try frame(&writer.interface, 'Q', "SELECT 1\x00");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'I', null);
+    }
+}
+
+test "pgwire CancelRequest interrupts a parallel SQL output wait and reuses the socket" {
+    const types = @import("antfly_local_sources");
+    const Fixture = struct {
+        const Pipe = types.sql_parallel_output.Pipe;
+        fn check(raw: *anyopaque) !void {
+            const request: *const backend.Request = @ptrCast(@alignCast(raw));
+            try request.check();
+        }
+        fn delayed(io: std.Io, pipe: *Pipe) void {
+            io.sleep(.fromSeconds(2), .awake) catch return;
+            pipe.finish(null);
+        }
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, identity: backend.Identity, request: backend.Request) !backend.Result {
+            if (!std.ascii.eqlIgnoreCase(request.statement, "SELECT wait")) return Mock.execute(raw, alloc, identity, request);
+            const mock: *Mock = @ptrCast(@alignCast(raw));
+            var manager: types.sql_spill.Manager = .{ .alloc = std.testing.allocator, .io = request.io, .context = @constCast(&request), .checkpoint = check };
+            defer manager.deinit();
+            const pipe = try Pipe.create(&manager, 8192);
+            defer pipe.close();
+            try pipe.append(.{ .values = &.{types.sql_scalar.Datum.json(.{ .string = "pending block" })}, .keys = &.{}, .ordinal = 0 });
+            var producer = try request.io.concurrent(delayed, .{ request.io, pipe });
+            defer producer.cancel(request.io);
+            mock.entered.?.set(request.io);
+            if (try pipe.nextBatch(1)) |view| view.deinit();
+            return error.UnexpectedSqlOutput;
+        }
+    };
+    const io = std.testing.io;
+    var entered: std.Io.Event = .unset;
+    var mock: Mock = .{ .entered = &entered };
+    var source = mock.source();
+    var vtable = source.vtable.*;
+    vtable.execute = Fixture.execute;
+    source.vtable = &vtable;
+    var listener = try @import("server.zig").start(std.testing.allocator, .{ .io = io, .backend = source, .bind_port = 0 });
+    defer listener.deinit();
+    const client = try listener.address().connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var buf: [1024]u8 = undefined;
+    var reader = client.reader(io, &buf);
+    const credentials = try clientStartup(client, &reader.interface);
+    var writer = client.writer(io, &.{});
+    try frame(&writer.interface, 'Q', "SELECT wait\x00");
+    try writer.interface.flush();
+    try entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+    const start = std.Io.Timestamp.now(io, .awake);
+    try sendCancel(listener.address(), credentials.pid, credentials.key);
+    try expectPoolReady(&reader.interface, 'I', "57014");
+    const duration = start.durationTo(std.Io.Timestamp.now(io, .awake));
+    try std.testing.expect(duration.toMilliseconds() < 1500);
+    std.debug.print("pgwire parallel output cancel to ReadyForQuery {d} us\n", .{@divTrunc(duration.toNanoseconds(), 1000)});
+    try frame(&writer.interface, 'Q', "SELECT 1\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&reader.interface, 'I', null);
+}
+
+test "pgwire backend cancellation returns 57014 and keeps the same connection usable" {
+    const io = std.testing.io;
+    inline for (.{ error.Canceled, error.Cancelled }) |failure| {
+        var mock: Mock = .{};
+        var source = mock.source();
+        var vtable = source.vtable.*;
+        vtable.execute = struct {
+            fn execute(raw: *anyopaque, a: std.mem.Allocator, identity: backend.Identity, request: backend.Request) !backend.Result {
+                if (std.ascii.eqlIgnoreCase(request.statement, "SELECT wait")) {
+                    try request.check();
+                    return failure;
+                }
+                return Mock.execute(raw, a, identity, request);
+            }
+        }.execute;
+        source.vtable = &vtable;
+        var listener = try @import("server.zig").start(std.testing.allocator, .{
+            .io = io,
+            .backend = source,
+            .bind_port = 0,
+        });
+        defer listener.deinit();
+        const client = try listener.address().connect(io, .{ .mode = .stream });
+        defer client.close(io);
+        var buf: [1024]u8 = undefined;
+        var reader = client.reader(io, &buf);
+        _ = try clientStartup(client, &reader.interface);
+        var writer = client.writer(io, &.{});
+        try frame(&writer.interface, 'Q', "BEGIN\x00");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'T', null);
+        try sendQuery(client);
+        try expectPoolReady(&reader.interface, 'E', "57014");
+        try frame(&writer.interface, 'Q', "ROLLBACK\x00");
+        try frame(&writer.interface, 'Q', "SHOW statement_timeout\x00");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'I', null);
+        try expectPoolReady(&reader.interface, 'I', null);
+    }
+}
+
+test "pgwire expiry joins a backend that translates task cancellation to a query error" {
+    const io = std.testing.io;
+    var entered: std.Io.Event = .unset;
+    var mock: Mock = .{ .entered = &entered };
+    var source = mock.source();
+    var vtable = source.vtable.*;
+    vtable.execute = struct {
+        fn execute(raw: *anyopaque, _: std.mem.Allocator, _: backend.Identity, request: backend.Request) !backend.Result {
+            const m: *Mock = @ptrCast(@alignCast(raw));
+            m.entered.?.set(request.io);
+            request.io.sleep(.fromSeconds(10), .awake) catch return error.QueryCanceled;
+            return error.UnexpectedBackendTimeout;
+        }
+    }.execute;
+    source.vtable = &vtable;
+    var listener = try @import("server.zig").start(std.testing.allocator, .{
+        .io = io,
+        .backend = source,
+        .bind_port = 0,
+        .limits = .{ .statement_timeout_ms = 200 },
+    });
+    defer listener.deinit();
+    const client = try listener.address().connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var buf: [1024]u8 = undefined;
+    var reader = client.reader(io, &buf);
+    _ = try clientStartup(client, &reader.interface);
+    try sendQuery(client);
+    try entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    const limit = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(3));
+    while (listener.stats().connected != 0 or listener.stats().in_use != 0) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= limit.nanoseconds) return error.ConnectionDidNotRetire;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+test "pgwire idle transaction expiry hands off an unsynced extended cycle" {
+    const io = std.testing.io;
+    var mock: Mock = .{};
+    var listener = try @import("server.zig").start(std.testing.allocator, .{
+        .io = io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .max_transactions = 1,
+        .transaction_wait_timeout_ms = 3000,
+        .limits = .{ .idle_transaction_timeout_ms = 500 },
+    });
+    defer listener.deinit();
+    const owner = try listener.address().connect(io, .{ .mode = .stream });
+    defer owner.close(io);
+    const peer = try listener.address().connect(io, .{ .mode = .stream });
+    defer peer.close(io);
+    var a: [1024]u8 = undefined;
+    var b: [1024]u8 = undefined;
+    var owner_reader = owner.reader(io, &a);
+    var peer_reader = peer.reader(io, &b);
+    _ = try clientStartup(owner, &owner_reader.interface);
+    _ = try clientStartup(peer, &peer_reader.interface);
+    var owner_writer = owner.writer(io, &.{});
+    try parse(&owner_writer.interface, "p", "SELECT n FROM t", false);
+    try frame(&owner_writer.interface, 'H', "");
+    try owner_writer.interface.flush();
+    var parsed = try replicationRead(&owner_reader.interface);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u8, '1'), parsed.tag);
+    var peer_writer = peer.writer(io, &.{});
+    try frame(&peer_writer.interface, 'Q', "BEGIN\x00");
+    try peer_writer.interface.flush();
+    try waitForPoolWaiter(listener);
+    try expectPoolReady(&peer_reader.interface, 'T', null);
+    try std.testing.expectEqual(@as(u32, 1), listener.stats().connected);
+}
+
+fn expectAdminShutdown(reader: *std.Io.Reader) !void {
+    var response = try replicationRead(reader);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u8, 'E'), response.tag);
+    try std.testing.expect(std.mem.indexOf(u8, response.bytes, "SFATAL\x00C57P01\x00") != null);
+    try std.testing.expectError(error.EndOfStream, reader.takeByte());
+}
+
+test "pgwire planned drain refuses idle and queued work while a transaction finishes" {
+    const server = @import("server.zig");
+    const io = std.testing.io;
+    var mock: Mock = .{};
+    var listener = try server.start(std.testing.allocator, .{ .io = io, .backend = mock.source(), .bind_port = 0, .max_transactions = 1 });
+    defer listener.deinit();
+    const address = listener.address();
+    var clients: [3]std.Io.net.Stream = undefined;
+    var buffers: [3][1024]u8 = undefined;
+    var readers: [3]std.Io.net.Stream.Reader = undefined;
+    var opened: usize = 0;
+    defer for (clients[0..opened]) |client| client.close(io);
+    for (&clients, &buffers, &readers) |*client, *buffer, *reader| {
+        client.* = try address.connect(io, .{ .mode = .stream });
+        opened += 1;
+        reader.* = client.reader(io, buffer);
+        _ = try clientStartup(client.*, &reader.interface);
+    }
+    var writer = clients[0].writer(io, &.{});
+    try frame(&writer.interface, 'Q', "BEGIN\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&readers[0].interface, 'T', null);
+    try sendQuery(clients[1]);
+    try waitForPoolWaiter(listener);
+    var draining = try io.concurrent(server.Server.drain, .{ &listener, 5000 });
+    defer draining.cancel(io);
+    try expectAdminShutdown(&readers[2].interface);
+    try expectAdminShutdown(&readers[1].interface);
+    try frame(&writer.interface, 'Q', "COMMIT\x00");
+    try frame(&writer.interface, 'Q', "BEGIN\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&readers[0].interface, 'I', null);
+    try expectAdminShutdown(&readers[0].interface);
+    draining.await(io);
+    try std.testing.expectEqual(@as(u16, 0), listener.stats().in_use);
+}
+
+test "pgwire planned drain permits an unsynced extended cycle to finish" {
+    const io = std.testing.io;
+    const server = @import("server.zig");
+    var mock: Mock = .{};
+    var listener = try server.start(std.testing.allocator, .{ .io = io, .backend = mock.source(), .bind_port = 0 });
+    defer listener.deinit();
+    const client = try listener.address().connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const idle = try listener.address().connect(io, .{ .mode = .stream });
+    defer idle.close(io);
+    var a: [1024]u8 = undefined;
+    var b: [1024]u8 = undefined;
+    var reader = client.reader(io, &a);
+    var idle_reader = idle.reader(io, &b);
+    _ = try clientStartup(client, &reader.interface);
+    _ = try clientStartup(idle, &idle_reader.interface);
+    var writer = client.writer(io, &.{});
+    try parse(&writer.interface, "p", "SELECT n FROM t", false);
+    try frame(&writer.interface, 'H', "");
+    try writer.interface.flush();
+    var parsed = try replicationRead(&reader.interface);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u8, '1'), parsed.tag);
+    var draining = try io.concurrent(server.Server.drain, .{ &listener, 5000 });
+    defer draining.cancel(io);
+    try expectAdminShutdown(&idle_reader.interface);
+    try bind(&writer.interface, "portal", "p", null);
+    try execute(&writer.interface, "portal", 0);
+    try frame(&writer.interface, 'S', "");
+    try writer.interface.flush();
+    try expectPoolReady(&reader.interface, 'I', null);
+    try expectAdminShutdown(&reader.interface);
+    draining.await(io);
+}
+
 test "pgwire structured shutdown cancels and joins active backend before releasing identity" {
     const server = @import("server.zig");
     var entered: std.Io.Event = .unset;
@@ -3255,6 +3824,7 @@ test "pgwire structured shutdown cancels and joins active backend before releasi
     _ = try clientStartup(stream, &reader.interface);
     try sendQuery(stream);
     try entered.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    listener.drain(20);
     listener.deinit();
     try std.testing.expectEqual(@as(usize, 1), mock.disconnects);
     try std.testing.expectEqual(@as(usize, 1), mock.releases);
@@ -3271,6 +3841,164 @@ fn sendCancel(address: std.Io.net.IpAddress, pid: i32, secret: i32) !void {
     try writer.interface.flush();
 }
 
+fn expectPoolReady(reader: *std.Io.Reader, status: u8, sql_state: ?[]const u8) !void {
+    var saw_error = false;
+    while (true) {
+        var response = try replicationRead(reader);
+        defer response.deinit();
+        switch (response.tag) {
+            'E' => {
+                try std.testing.expect(!saw_error);
+                const code = sql_state orelse return error.UnexpectedSqlError;
+                try std.testing.expect(std.mem.indexOf(u8, response.bytes, code) != null);
+                saw_error = true;
+            },
+            'Z' => {
+                try std.testing.expectEqual(sql_state != null, saw_error);
+                try std.testing.expectEqualSlices(u8, &.{status}, response.bytes);
+                return;
+            },
+            else => {},
+        }
+    }
+}
+
+fn waitForPoolWaiter(listener: @import("server.zig").Server) !void {
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).addDuration(.fromSeconds(2));
+    while (listener.stats().waiting != 1) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return error.MissingPoolWaiter;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+test "pgwire transaction pool retires suspended readers on simple query error" {
+    var input = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer input.deinit();
+    try startup(&input.writer);
+    try parse(&input.writer, "plan", "SELECT n FROM t", false);
+    try bind(&input.writer, "suspended", "plan", null);
+    try execute(&input.writer, "suspended", 1);
+    try frame(&input.writer, 'H', "");
+    try frame(&input.writer, 'Q', "EXECUTE missing_plan\x00");
+    try execute(&input.writer, "suspended", 1);
+    try frame(&input.writer, 'S', "");
+    try frame(&input.writer, 'X', "");
+    var mock: Mock = .{ .stream_rows = 3 };
+    var output = try run(&mock, input.written(), .{});
+    defer output.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "26000\x00") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "34000\x00") != null);
+    const messages = try tags(std.testing.allocator, output.written());
+    defer std.testing.allocator.free(messages);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, messages, "s"));
+    try std.testing.expectEqual(@as(usize, 1), mock.stream_closes);
+}
+
+test "pgwire transaction pool retains extended cycles and transfers after commit rollback and disconnect" {
+    const io = std.testing.io;
+    var mock: Mock = .{};
+    var listener = try @import("server.zig").start(std.testing.allocator, .{
+        .io = io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .max_transactions = 1,
+        .max_transaction_waiters = 1,
+    });
+    defer listener.deinit();
+    const owner = try listener.address().connect(io, .{ .mode = .stream });
+    var owner_closed = false;
+    defer if (!owner_closed) owner.close(io);
+    const second = try listener.address().connect(io, .{ .mode = .stream });
+    defer second.close(io);
+    var owner_buffer: [1024]u8 = undefined;
+    var owner_reader = owner.reader(io, &owner_buffer);
+    var ow = owner.writer(io, &.{});
+    var second_buffer: [1024]u8 = undefined;
+    var second_reader = second.reader(io, &second_buffer);
+    var sw = second.writer(io, &.{});
+    _ = try clientStartup(owner, &owner_reader.interface);
+    const key = try clientStartup(second, &second_reader.interface);
+    try std.testing.expectEqual(@as(u32, 2), listener.stats().connected);
+    try std.testing.expectEqual(@as(u16, 0), listener.stats().in_use);
+    // A Flush lets the client inspect the prepared statement before Sync.
+    try parse(&ow.interface, "plan", "SELECT n FROM t", false);
+    try frame(&ow.interface, 'H', "");
+    try ow.interface.flush();
+    var parsed = try replicationRead(&owner_reader.interface);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(u8, '1'), parsed.tag);
+    try frame(&sw.interface, 'Q', "BEGIN\x00");
+    try sw.interface.flush();
+    try waitForPoolWaiter(listener);
+    try sendCancel(listener.address(), key.pid, key.key);
+    try expectPoolReady(&second_reader.interface, 'I', "57014");
+    try std.testing.expectEqual(@as(u16, 1), listener.stats().in_use);
+    try frame(&ow.interface, 'S', "");
+    try ow.interface.flush();
+    try expectPoolReady(&owner_reader.interface, 'I', null);
+    for ([_][]const u8{ "COMMIT\x00", "ROLLBACK\x00", "" }) |boundary| {
+        try frame(&ow.interface, 'Q', "BEGIN\x00");
+        try ow.interface.flush();
+        try expectPoolReady(&owner_reader.interface, 'T', null);
+        try frame(&sw.interface, 'Q', "BEGIN\x00");
+        try sw.interface.flush();
+        try waitForPoolWaiter(listener);
+        try std.testing.expectEqual(@as(u16, 1), listener.stats().open_transactions);
+        if (boundary.len != 0) {
+            try frame(&ow.interface, 'Q', boundary);
+            try ow.interface.flush();
+            try expectPoolReady(&owner_reader.interface, 'I', null);
+        } else {
+            owner.close(io);
+            owner_closed = true;
+        }
+        try expectPoolReady(&second_reader.interface, 'T', null);
+        try frame(&sw.interface, 'Q', "ROLLBACK\x00");
+        try sw.interface.flush();
+        try expectPoolReady(&second_reader.interface, 'I', null);
+    }
+    try std.testing.expectEqual(@as(u16, 0), listener.stats().in_use);
+}
+
+test "pgwire slot owner disconnect hands off while idle cleanup capacity is occupied" {
+    const io = std.testing.io;
+    var mock: Mock = .{};
+    var listener = try @import("server.zig").start(std.testing.allocator, .{
+        .io = io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .max_transactions = 1,
+    });
+    defer listener.deinit();
+    const owner = try listener.address().connect(io, .{ .mode = .stream });
+    defer owner.close(io);
+    const peer = try listener.address().connect(io, .{ .mode = .stream });
+    defer peer.close(io);
+    var owner_buffer: [1024]u8 = undefined;
+    var peer_buffer: [1024]u8 = undefined;
+    var owner_reader = owner.reader(io, &owner_buffer);
+    var peer_reader = peer.reader(io, &peer_buffer);
+    var ow = owner.writer(io, &.{});
+    var pw = peer.writer(io, &.{});
+    _ = try clientStartup(owner, &owner_reader.interface);
+    _ = try clientStartup(peer, &peer_reader.interface);
+    try frame(&ow.interface, 'Q', "BEGIN\x00");
+    try ow.interface.flush();
+    try expectPoolReady(&owner_reader.interface, 'T', null);
+    try frame(&pw.interface, 'Q', "BEGIN\x00");
+    try pw.interface.flush();
+    try waitForPoolWaiter(listener);
+
+    // Reserve the only idle cleanup permit until the waiting client has
+    // received the slot. The owner's disconnect must bypass this queue.
+    try listener.state.?.idle_cleanup.wait(io);
+    defer listener.state.?.idle_cleanup.post(io);
+    try frame(&ow.interface, 'X', "");
+    try ow.interface.flush();
+    try expectPoolReady(&peer_reader.interface, 'T', null);
+}
+
 test "pgwire separate cancel authenticates secret and works at connection capacity" {
     const server = @import("server.zig");
     var entered: std.Io.Event = .unset;
@@ -3284,6 +4012,10 @@ test "pgwire separate cancel authenticates secret and works at connection capaci
     const key = try clientStartup(stream, &reader.interface);
     try sendQuery(stream);
     try entered.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    const memory = &listener.state.?.memory;
+    const occupied = memory.limit - memory.used.load(.acquire);
+    try std.testing.expect(memory.reserve(occupied));
+    defer memory.release(occupied);
     try sendCancel(listener.address(), key.pid, key.key ^ 1);
     try std.testing.io.sleep(.fromMilliseconds(10), .awake);
     try std.testing.expect(!mock.canceled.load(.acquire));
@@ -3939,6 +4671,38 @@ test "pgwire COPY FREEZE requires generation admission before the handshake" {
     }
 }
 
+test "pgwire rejects a COPY frame at saturation and can read the next query" {
+    const io = std.testing.io;
+    var mock: Mock = .{ .copy_in = .{} };
+    var listener = try @import("server.zig").start(std.testing.allocator, .{ .io = io, .backend = mock.source(), .bind_port = 0 });
+    defer listener.deinit();
+    const client = try listener.address().connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var buf: [1024]u8 = undefined;
+    var reader = client.reader(io, &buf);
+    _ = try clientStartup(client, &reader.interface);
+    var writer = client.writer(io, &.{});
+    try frame(&writer.interface, 'Q', "COPY t FROM STDIN\x00");
+    try writer.interface.flush();
+    var ready_for_copy = try replicationRead(&reader.interface);
+    defer ready_for_copy.deinit();
+    try std.testing.expectEqual(@as(u8, 'G'), ready_for_copy.tag);
+    {
+        const memory = &listener.state.?.memory;
+        const available = memory.limit - memory.used.load(.acquire);
+        try std.testing.expect(memory.reserve(available));
+        defer memory.release(available);
+        const rejected: [2048]u8 = @splat('1');
+        try frame(&writer.interface, 'd', &rejected);
+        try frame(&writer.interface, 'c', "");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'I', "53200");
+    }
+    try frame(&writer.interface, 'Q', "SELECT 1\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&reader.interface, 'I', null);
+}
+
 test "pgwire COPY input aborts an implicit transaction after a staged batch and drains queued data" {
     const a = std.testing.allocator;
     for ([_]bool{ true, false }) |copy_fail| {
@@ -4285,6 +5049,55 @@ test "pgwire trusted renewal is private silent and preserves prepared portals" {
     var basic: Mock = .{};
     try std.testing.expectError(error.Unauthorized, run(&basic, input.written(), .{}));
     try std.testing.expectEqual(@as(usize, 0), basic.renewals);
+}
+
+test "pgwire trusted client receives its disconnect receipt after TCP write shutdown or planned listener drain" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |planned| {
+        var mock: Mock = .{ .renewable_auth = true, .ddl_pending = planned };
+        var source = mock.source();
+        var vtable = source.vtable.*;
+        vtable.completion_safe = struct {
+            fn safe(_: *anyopaque, _: backend.Identity) bool {
+                return true;
+            }
+        }.safe;
+        vtable.pin_completion = pinMockCompletion;
+        vtable.completion_ready = mockCompletionReady;
+        source.vtable = &vtable;
+        var listener = try @import("server.zig").start(a, .{ .io = io, .backend = source, .bind_port = 0 });
+        defer listener.deinit();
+        const stream = try listener.address().connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var buffer: [1024]u8 = undefined;
+        var reader = stream.reader(io, &buffer);
+        _ = try clientStartup(stream, &reader.interface);
+        if (planned) {
+            var writer = stream.writer(io, &.{});
+            try frame(&writer.interface, 'Q', "CREATE INDEX i ON t (id)\x00");
+            try writer.interface.flush();
+            while (true) {
+                var reply = try replicationRead(&reader.interface);
+                defer reply.deinit();
+                if (reply.tag == 'Z') break;
+            }
+            listener.drain(3000);
+            var fatal = try replicationRead(&reader.interface);
+            defer fatal.deinit();
+            try std.testing.expectEqual(@as(u8, 'E'), fatal.tag);
+            try std.testing.expect(std.mem.indexOf(u8, fatal.bytes, "C57P01\x00") != null);
+        } else try stream.shutdown(io, .send);
+        var response = try replicationRead(&reader.interface);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u8, 'y'), response.tag);
+        const receipt = try std.json.parseFromSlice(@import("completion.zig").Receipt, a, response.bytes, .{});
+        defer receipt.deinit();
+        try std.testing.expect(!receipt.value.unknown);
+        try std.testing.expectEqual(@as(usize, @intFromBool(planned)), receipt.value.outcomes.len);
+        if (planned) try std.testing.expect(receipt.value.outcomes[0].ddl_receipt_json != null and receipt.value.outcomes[0].reference_id != null);
+        try std.testing.expectError(error.EndOfStream, reader.interface.takeByte());
+    }
 }
 
 test "pgwire pending work completion witness retains durable DDL owner" {
@@ -5076,4 +5889,14 @@ test "pgwire logical walsender authenticates before CopyBoth and serializes feed
     const messages = try tags(a, output.written());
     defer a.free(messages);
     try std.testing.expect(std.mem.indexOf(u8, messages, "WcCZ") != null);
+}
+
+test "pgwire rejects a session budget too small for one authenticated connection" {
+    var mock: Mock = .{};
+    try std.testing.expectError(error.InvalidPgwireConfig, @import("server.zig").start(std.testing.allocator, .{
+        .io = std.testing.io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .max_session_bytes = 1,
+    }));
 }

@@ -50,7 +50,7 @@ def verify(directory: Path, platform: dict, products: list[str]) -> None:
                 for member in archive.getmembers()
             }
             library = "lib/libantfly.dylib" if darwin else "lib/libantfly.so"
-            binaries = ["antfly", "antfly-grep"] if product == "server" else []
+            binaries = ["antfly", "grepaf"] if product == "server" else []
             apple_bridge = (
                 ["lib/libantfly-apple.dylib"]
                 if darwin and platform.get("apple_providers", False)
@@ -59,7 +59,7 @@ def verify(directory: Path, platform: dict, products: list[str]) -> None:
             if product == "embedded":
                 for name in (
                     "antfly",
-                    "antfly-grep",
+                    "grepaf",
                     "antfly-lite",
                     "antfly-inference",
                     "antfly-inference-worker",

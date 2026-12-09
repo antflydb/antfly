@@ -2408,11 +2408,20 @@ pub const Read = struct {
     kind: Kind,
     database: []const u8 = default_database_name,
     name: ?[]const u8 = null,
+    /// Bounded namespace directory for PostgreSQL type discovery.
+    type_page: ?struct { namespace: []const u8, after: ?[]const u8 = null } = null,
+    pub const type_page_size = 16;
+
+    pub fn jsonStringify(self: Read, writer: anytype) !void {
+        if (self.type_page) |page| return writer.write(.{ .kind = self.kind, .database = self.database, .name = self.name, .type_page = page });
+        return writer.write(.{ .kind = self.kind, .database = self.database, .name = self.name });
+    }
 };
 
 /// Selected resources plus the related records needed to render their labels.
 /// Values borrow the index; the caller owns only the returned slice.
 pub fn projectRead(alloc: std.mem.Allocator, index: *const StateIndex, request: Read) ![]Resource {
+    if (request.type_page != null) return error.UnsupportedSqlExecution;
     if (namespaceRelation(request.kind) or logicalReplicationResource(request.kind)) return error.InvalidCatalogMutation;
     const parent = if (parentScope(request.kind) == .database) (index.find(.database, 0, request.database) orelse return error.DatabaseNotFound).id else 0;
     var out: std.ArrayListUnmanaged(Resource) = .empty;

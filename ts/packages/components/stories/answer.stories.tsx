@@ -8,7 +8,7 @@ import {
   AutosuggestFacets,
   AutosuggestResults,
   type GeneratorConfig,
-  getCitedDocumentIds,
+  getCitedResourceIds,
   QueryBox,
   renderAsMarkdownLinks,
   renderThumbsUpDown,
@@ -849,7 +849,7 @@ export const StyledExample = () => {
                     hits.length > 0 &&
                     (() => {
                       // Filter hits to only show cited documents
-                      const citedIds = getCitedDocumentIds(answer);
+                      const citedIds = getCitedResourceIds(answer);
                       const citedHits =
                         citedIds.length > 0
                           ? hits.filter((hit) => citedIds.includes(hit._id))

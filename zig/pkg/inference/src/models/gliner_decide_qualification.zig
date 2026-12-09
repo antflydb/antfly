@@ -18,7 +18,7 @@
 //! alias, manifest capability, or geometry match never substitutes for the
 //! weight and sidecar bytes held by the live session.
 const std = @import("std");
-const bundle = @import("gliner_boundary_bundle.zig");
+const bundle = @import("gliner_boundary_receipt.zig");
 
 pub const Digest = bundle.Digest;
 pub const FilePin = bundle.FilePin;

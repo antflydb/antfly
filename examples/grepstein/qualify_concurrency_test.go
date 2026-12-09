@@ -56,7 +56,7 @@ func qualificationConcurrencyFixture(t *testing.T, count int, document func(http
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/indexes/"):
-			fmt.Fprint(w, `{"status":{"readiness":{"complete":true,"queryable":true}},"shard_status":{"one":{"readiness":{"complete":true,"queryable":true}}}}`)
+			fmt.Fprint(w, `{"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"one":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}}}}`)
 		case strings.Contains(r.URL.Path, "/artifacts/"):
 			json.NewEncoder(w).Encode(map[string]any{"source_url": source, "generation": 1, "unit_count": 1, "route_type": "pdf", "merge_status": "converged", "manifest_json": `{"ocr_attempted_count":0,"ocr_failed_count":0,"incomplete_unit_count":0,"retryable_incomplete_unit_count":0}`})
 		default:

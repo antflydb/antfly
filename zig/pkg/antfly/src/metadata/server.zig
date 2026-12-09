@@ -392,7 +392,7 @@ pub const MetadataServer = struct {
                 _ = owner_source.withRemoteContent(cfg.api_server_cfg.remote_content);
                 owned_kernel_owner_source = owner_source;
                 _ = public_read_source.withLocalReadSource(owner_source.readSource());
-                _ = public_write_source.withLocalWriteSource(owner_source.writeSource());
+                _ = public_write_source.withLocalWriteSource(owner_source.pairedWriteSource());
                 _ = owner_source.withDocumentChildRangeDispatchSource(public_write_source.source());
             }
             // The hosted cleanup owner also needs the process scheduler when
@@ -670,6 +670,15 @@ pub const MetadataServer = struct {
         self.stopIndexSupervisor();
         self.stopRestoreSupervisor();
         self.svc.stop();
+    }
+
+    pub fn drainSqlConnections(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
+        const api = self.owned_public_http_server orelse return;
+        if (api.pgwireStats() == null) return;
+        if (self.owned_admin_listener) |listener| listener.stopWithDeadline(deadline);
+        api.drainSqlConnections(deadline) catch |err| {
+            std.log.warn("metadata SQL shutdown incomplete err={s}", .{@errorName(err)});
+        };
     }
 
     pub fn adminListenerFailure(self: *const MetadataServer) ?anyerror {
@@ -2112,7 +2121,10 @@ test "metadata server can expose admin listener endpoints" {
         .bootstrap_mode = .empty,
     });
     try server.svc.campaignMetadataGroup();
-    try server.runRound();
+    for (0..32) |_| {
+        if (try server.svc.metadataIncarnation() != null) break;
+        try server.runRound();
+    } else return error.MetadataIncarnationUnavailable;
     const api = server.owned_public_http_server.?;
     const durable_session = try api.txn_sessions.begin(std.heap.page_allocator, .{}, public_cfg.session_router.?.localNodeId());
     var persisted = (try api.txn_sessions.durable.?.load(durable_session.txn_id)).?;

@@ -1516,7 +1516,10 @@ const Builder = struct {
                 for (columns, arm.columns) |*column, other| {
                     if (self.shape_only) {
                         column.type = .string;
-                    } else if (column.type != other.type or column.element_type != other.element_type) return error.SqlTypeMismatch;
+                    } else {
+                        if (column.type != other.type or scalar.columnElementType(column.type, column.element_type) != scalar.columnElementType(other.type, other.element_type)) return error.SqlTypeMismatch;
+                        column.element_type = scalar.columnElementType(column.type, column.element_type);
+                    }
                     column.nullable = column.nullable or other.nullable;
                     column.untyped_null = column.untyped_null and other.untyped_null;
                 }
@@ -1564,7 +1567,8 @@ const Builder = struct {
                     column.temporal_kind = common.temporal_kind;
                     try self.constraints.append(self.alloc, .{ .expression = column.origin.? });
                 } else {
-                    if (column.type != other.type or column.element_type != other.element_type) return error.SqlSetTypeMismatch;
+                    if (column.type != other.type or scalar.columnElementType(column.type, column.element_type) != scalar.columnElementType(other.type, other.element_type)) return error.SqlSetTypeMismatch;
+                    column.element_type = scalar.columnElementType(column.type, column.element_type);
                     if (!scalar.NumericModifier.eql(column.numeric_modifier, other.numeric_modifier)) column.numeric_modifier = null;
                 }
                 column.internal = try self.internal();
@@ -2019,8 +2023,19 @@ const Builder = struct {
                     if (!self.backend.supports_search_relations) return error.SqlSearchUnavailable;
                     if (reference.mutation_target) return error.UnsupportedSqlShape;
                     const extra = [_]catalog.Column{
+                        .{ .name = "_score", .path = "_score", .type = .number },
+                        // `score` is the pre-v0.5 spelling of `_score`.
                         .{ .name = "score", .path = "score", .type = .number },
                         .{ .name = "_highlights", .path = "_highlights", .type = .json },
+                        // `docs/design/query-api.md` "Hierarchy" column view,
+                        // filled from each hit's `artifact_ref`/`sort_values`.
+                        // Always nullable: an ordinary hit outside the
+                        // containment tree, or one with no navigation
+                        // position, simply carries SQL NULL here.
+                        .{ .name = "_hierarchy_level", .path = "_hierarchy_level", .type = .string },
+                        .{ .name = "_hierarchy_parent", .path = "_hierarchy_parent", .type = .string },
+                        .{ .name = "_hierarchy_artifact", .path = "_hierarchy_artifact", .type = .string },
+                        .{ .name = "_hierarchy_position", .path = "_hierarchy_position", .type = .string },
                     };
                     const augmented = try self.alloc.alloc(catalog.Column, table.columns.len + extra.len);
                     @memcpy(augmented[0..table.columns.len], table.columns);
@@ -2604,8 +2619,10 @@ fn graphBoolean(alloc: Allocator, root: *const Node, source: *const Node, progra
 /// preserved filtering semantics and direct derived column forwarding are
 /// transparent. Apply, materialization and set operators retain their boundaries.
 pub fn attachGraphConditions(alloc: Allocator, root: *const Node, program: scalar.Program, scans: []catalog.StatementScan) !void {
+    // Search relations take the same row-local conjuncts: the search filters
+    // its candidates with them, so WHERE no longer shortens the ranked window.
     const has_graph = for (scans) |scan| {
-        if (scan.table.graph != null and !scan.request.graph_source_ordinals) break true;
+        if ((scan.table.graph != null or scan.request.search != null) and !scan.request.graph_source_ordinals) break true;
     } else false;
     if (!has_graph) return;
     try attachGraphConditionsAt(alloc, root, root, program, scans);
@@ -2614,7 +2631,7 @@ fn attachGraphConditionsAt(alloc: Allocator, root: *const Node, node: *const Nod
     switch (node.operation) {
         .scan => |scan| {
             const source = &scans[scan.index];
-            if (source.table.graph == null or source.request.graph_source_ordinals) return;
+            if ((source.table.graph == null and source.request.search == null) or source.request.graph_source_ordinals) return;
             var conditions: std.ArrayList(catalog.Scan.GraphCondition) = .empty;
             try conditions.appendSlice(alloc, source.request.graph_conditions);
             var predicates: std.ArrayList(catalog.Scan.GraphPredicate) = .empty;
@@ -2686,8 +2703,9 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             const request = &builder.scans.items[scan.index];
             // Graph row IDs are source ordinals. An observable ID must keep
             // the unfiltered stream, even when another WHERE term is seekable.
+            // Search relations return document keys, which filters preserve.
             for (node.columns, scan.source_columns) |column, name| {
-                if (needed.contains(column.internal) and std.mem.eql(u8, name, "_id")) {
+                if (request.table.graph != null and needed.contains(column.internal) and std.mem.eql(u8, name, "_id")) {
                     request.request.graph_conditions = &.{};
                     request.request.graph_predicates = &.{};
                     request.request.graph_source_ordinals = true;
@@ -3660,4 +3678,8 @@ test "SQL outer join reduction proves null rejection without moving policies or 
             try std.testing.expectEqual(&original, try JoinPlanning.reduceOuter(a, &original, predicate));
         }
     }
+}
+
+test {
+    _ = @import("native_set_types_test.zig");
 }

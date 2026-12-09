@@ -578,12 +578,8 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 		extraction["credentials"] = options.SourceConnection
 	}
 	producer := map[string]any{"type": "document_extraction", "config": extraction}
-	producerJSON, err := json.Marshal(producer)
-	if err != nil {
-		return nil, err
-	}
 	indexes := map[string]any{corpusUnitsIndex: map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": corpusUnits, "field": "text"}}}, corpusTextIndex: map[string]any{"type": "full_text", "field": "text", "artifact_name": corpusChunks, "enrichments": []any{
-		map[string]any{"name": corpusUnits, "kind": "asset", "field": "url", "content_type": "application/json", "producer_json": string(producerJSON)},
+		map[string]any{"name": corpusUnits, "kind": "asset", "field": "url", "content_type": "application/json", "producer": producer},
 		map[string]any{"name": corpusChunks, "kind": "chunk", "field": "text", "source_artifact_name": corpusUnits, "chunk_size": 512, "chunk_overlap": 50},
 	}}}
 	if execution != nil {
@@ -623,7 +619,7 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 			return nil, err
 		}
 		dimensions := corpusEmbeddingDimensions(embedder)
-		indexes[DefaultEmbeddingIndex] = map[string]any{"type": "embeddings", "field": "embedding", "dimension": dimensions, "distance_metric": "cosine", "embedding_name": "document_dense_v1", "source_artifact_name": corpusChunks, "embedder": embedder, "enrichments": []any{map[string]any{"name": "document_dense_v1", "kind": "embedding", "field": "text", "source_artifact_name": corpusChunks, "expected_dims": dimensions}}}
+		indexes[DefaultEmbeddingIndex] = map[string]any{"type": "embeddings", "sources": []any{map[string]any{"artifact": "document_dense_v1"}}, "dimension": dimensions, "distance_metric": "cosine", "embedder": embedder, "enrichments": []any{map[string]any{"name": "document_dense_v1", "kind": "embedding", "field": "text", "source_artifact_name": corpusChunks, "expected_dims": dimensions}}}
 		// Graph units and revision markers intentionally have no document
 		// extraction input. Settle those skips, while keeping provider failures
 		// and unfinished extraction visible as incomplete coverage.
@@ -1098,7 +1094,7 @@ func corpusStatsCmd(args []string) error {
 // Graph unit content is indexed by the ordinary row index for graph seed search.
 func corpusTableSchema() map[string]any {
 	properties := map[string]any{}
-	for _, name := range []string{"url", "original_url", "filename", "mime_type", "version", "metadata"} {
+	for _, name := range []string{"url", "original_url", "filename", "mime_type", "version", "metadata", "ocr_reviews"} {
 		properties[name] = map[string]any{"x-antfly-index": false}
 	}
 	properties["title"] = map[string]any{"type": "string"}
@@ -1120,6 +1116,12 @@ func corpusDescription(indexes map[string]any, pagesPerRecord int) string {
 		copies := make([]any, len(enrichments))
 		for i, item := range enrichments {
 			copy := maps.Clone(item.(map[string]any))
+			// Preserve the released fingerprint across the public field rename.
+			if producer, ok := copy["producer"]; ok {
+				encoded, _ := json.Marshal(producer)
+				copy["producer_json"] = string(encoded)
+				delete(copy, "producer")
+			}
 			delete(copy, "execution")
 			copies[i] = copy
 		}

@@ -305,55 +305,66 @@ describeWithLibrary("Inference", () => {
   });
 
   describe.skipIf(!hasGemmaGenerateModel())("with the local Gemma generate model installed", () => {
-    it("streams more than two chat.completion.chunk chunks", async () => {
-      const inf = await Inference.open();
-      try {
-        const chunks: Array<{ object?: string }> = [];
-        await inf.generateStream(
-          {
-            model: GEMMA_MODEL,
-            messages: [{ role: "user", content: "Count from one to twenty in words." }],
-            max_tokens: 48,
-          },
-          (chunk) => {
-            chunks.push(chunk as { object?: string });
-          }
-        );
-        expect(chunks.length).toBeGreaterThan(2);
-        for (const chunk of chunks) {
-          expect(chunk.object).toBe("chat.completion.chunk");
-        }
-      } finally {
-        await inf.close();
-      }
-    });
+    // Cold model loading and token generation share the integration test budget.
+    const timeoutMs = 120_000;
 
-    it("returning false after 2 chunks rejects CancelledError with exactly 2 callbacks", async () => {
-      const inf = await Inference.open();
-      try {
-        let count = 0;
-        let caught: unknown;
+    it(
+      "streams more than two chat.completion.chunk chunks",
+      async () => {
+        const inf = await Inference.open();
         try {
+          const chunks: Array<{ object?: string }> = [];
           await inf.generateStream(
             {
               model: GEMMA_MODEL,
               messages: [{ role: "user", content: "Count from one to twenty in words." }],
-              max_tokens: 48,
+              max_tokens: 8,
             },
-            () => {
-              count++;
-              return count < 2;
+            (chunk) => {
+              chunks.push(chunk as { object?: string });
             }
           );
-        } catch (err) {
-          caught = err;
+          expect(chunks.length).toBeGreaterThan(2);
+          for (const chunk of chunks) {
+            expect(chunk.object).toBe("chat.completion.chunk");
+          }
+        } finally {
+          await inf.close();
         }
-        expect(caught).toBeInstanceOf(CancelledError);
-        expect(count).toBe(2);
-      } finally {
-        await inf.close();
-      }
-    });
+      },
+      timeoutMs
+    );
+
+    it(
+      "returning false after 2 chunks rejects CancelledError with exactly 2 callbacks",
+      async () => {
+        const inf = await Inference.open();
+        try {
+          let count = 0;
+          let caught: unknown;
+          try {
+            await inf.generateStream(
+              {
+                model: GEMMA_MODEL,
+                messages: [{ role: "user", content: "Count from one to twenty in words." }],
+                max_tokens: 48,
+              },
+              () => {
+                count++;
+                return count < 2;
+              }
+            );
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(CancelledError);
+          expect(count).toBe(2);
+        } finally {
+          await inf.close();
+        }
+      },
+      timeoutMs
+    );
   });
 
   describe.skipIf(!PULL_TEST_MODEL)(

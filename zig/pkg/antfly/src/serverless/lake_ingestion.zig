@@ -1638,33 +1638,21 @@ test "external lake filesystem WAL group commit folds pending transactions into 
         },
     };
     const changes = @import("../api/lake_committed_changes.zig");
-    const initial_images = try changes.read(a, historical, last, null, read_table, .{}, options);
-    try std.testing.expectEqual(@as(usize, 1), initial_images.len);
-    try std.testing.expect(initial_images[0].before == null);
-    try std.testing.expectEqual(@as(i64, 2), initial_images[0].after.?.object.get("id").?.integer);
-    try std.testing.expectEqualStrings("c", initial_images[0].after.?.object.get("body").?.string);
     const schemas = struct {
         table: local.sql_catalog.Table,
         pub fn tableAt(self: @This(), _: A, _: i64, _: catalog.types.Table, _: local.api_operation.RequestContext) !local.sql_catalog.Table {
             return self.table;
         }
     }{ .table = read_table };
-    const next_delivery = (try changes.readNext(a, binding, options, last, first_position, schemas, .{})).?;
-    try std.testing.expectEqual(@as(?i64, last_id), next_delivery.position.snapshot);
-    try std.testing.expectEqual(@as(u64, 5), next_delivery.position.through);
     const feed_scope: [32]u8 = @splat(7);
-    const receipt_position = try changes.encodePosition(a, feed_scope, 9, next_delivery.position);
+    const receipt_position = try changes.encodePosition(a, feed_scope, 9, current_position);
     try std.testing.expect(@import("../metadata/changefeed_control.zig").validProviderContext(receipt_position));
     const resumed_position = try changes.decodePosition(a, feed_scope, 9, receipt_position);
     try std.testing.expectEqualStrings(uuid, resumed_position.table_uuid);
-    try std.testing.expectEqual(next_delivery.position.snapshot, resumed_position.snapshot);
-    try std.testing.expectEqual(next_delivery.position.through, resumed_position.through);
+    try std.testing.expectEqual(current_position.snapshot, resumed_position.snapshot);
+    try std.testing.expectEqual(current_position.through, resumed_position.through);
     try std.testing.expectError(error.ChangefeedResynchronizationRequired, changes.decodePosition(a, @splat(8), 9, receipt_position));
     try std.testing.expectError(error.ChangefeedResynchronizationRequired, changes.decodePosition(a, feed_scope, 10, receipt_position));
-    const next_images = next_delivery.images;
-    try std.testing.expectEqual(@as(usize, 2), next_images.len);
-    try std.testing.expect(next_images[0].before == null);
-    try std.testing.expectEqual(@as(i64, 3), next_images[0].after.?.object.get("id").?.integer);
     var protected: std.ArrayList([]const u8) = .empty;
     try protectRetainedWalSnapshots(a, root, 3, &protected);
     try std.testing.expectEqual(@as(usize, 2), protected.items.len);
@@ -1699,7 +1687,7 @@ test "external lake filesystem WAL group commit folds pending transactions into 
     try rewrite_only.object.put(a, "current-snapshot-id", .{ .integer = rewrite_id });
     var rewrite_only_table = last;
     rewrite_only_table.metadata_json = try std.json.Stringify.valueAlloc(a, rewrite_only, .{});
-    try std.testing.expect(try changes.readNext(a, binding, options, rewrite_only_table, resumed_position, schemas, .{}) == null);
+    try std.testing.expect(try nextCommittedWalInterval(a, rewrite_only_table, resumed_position) == null);
 
     var rolled_back = try catalog.metadata.parse(a, last.metadata_json);
     try rolled_back.object.put(a, "current-snapshot-id", .{ .integer = first_id });
@@ -1778,20 +1766,6 @@ test "external lake filesystem WAL group commit folds pending transactions into 
     try std.testing.expectEqual(committed, try applyBatch(a, binding, options, .{}, captured));
     try std.testing.expectEqual(@as(u64, 10), try watermark(a, binding, options, .{}));
     const moved = try managed.load(a);
-    const moved_root = try catalog.metadata.parse(a, moved.metadata_json);
-    const moved_id = try catalog.metadata.int(try catalog.metadata.get(moved_root, "current-snapshot-id"));
-    const moved_group = try readCommittedWalGroup(a, binding, options, .{}, moved, moved_id);
-    const moved_images = try changes.read(a, moved_group, moved, read_table, read_table, .{}, options);
-    try std.testing.expectEqual(@as(usize, 2), moved_images.len);
-    try std.testing.expectEqual(@as(i64, 4), moved_images[0].before.?.object.get("id").?.integer);
-    try std.testing.expect(moved_images[0].after == null);
-    try std.testing.expect(moved_images[1].before == null);
-    try std.testing.expectEqualStrings("after", moved_images[1].after.?.object.get("body").?.string);
-    const Selector = struct {
-        table_id: u64 = 9,
-        fields: []const []const u8 = &.{"id"},
-        predicates: []const struct { field: []const u8, value: V } = &.{},
-    };
     const visibility = struct {
         pub fn snapshotImageFor(_: @This(), _: A, _: @import("../metadata/changefeed_control.zig").State, _: u64, _: []const u8, row: ?V, _: local.api_operation.RequestContext) !local.api_local_table_writes.table_write_source.changefeed_projection.Image {
             return .{ .row = row };
@@ -1801,25 +1775,6 @@ test "external lake filesystem WAL group commit folds pending transactions into 
             return .{ .before = .{ .row = before_image, .readable = false }, .after = .{ .row = after_image } };
         }
     }{};
-    const projected = try changes.project(a, Selector{}, .rows, moved_images, visibility, .{});
-    try std.testing.expectEqual(@as(usize, 1), projected.len);
-    try std.testing.expectEqual(.insert, projected[0].change.operation);
-    try std.testing.expectEqual(@as(usize, 1), projected[0].change.after.?.object.count());
-    try std.testing.expectEqual(@as(i64, 6), projected[0].change.after.?.object.get("id").?.integer);
-    const effects = [_]changes.Effect{
-        .{ .key = moved_images[0].key, .change = .{ .operation = .delete, .before = moved_images[0].before } },
-        projected[0],
-    };
-    const moved_position = try captureCommittedWalPosition(a, moved);
-    const page_one = try changes.encodePage(a, feed_scope, 9, moved_position, &effects, 0, null, .{ .events = 1 });
-    try std.testing.expectEqual(@as(u32, 1), page_one.next_ordinal);
-    try std.testing.expect(!page_one.complete);
-    const retry_page = try changes.encodePage(a, feed_scope, 9, moved_position, &effects, 0, page_one.next_ordinal, .{ .events = 10 });
-    try std.testing.expectEqualStrings(page_one.body, retry_page.body);
-    try std.testing.expectEqual(page_one.proof, retry_page.proof);
-    const page_two = try changes.encodePage(a, feed_scope, 9, moved_position, &effects, page_one.next_ordinal, null, .{});
-    try std.testing.expect(page_two.complete);
-    try std.testing.expectEqual(@as(u32, 2), page_two.next_ordinal);
     const feed_control = @import("../metadata/changefeed_control.zig");
     const definition: feed_control.Definition = .{
         .owner = @splat(1),
@@ -1829,12 +1784,18 @@ test "external lake filesystem WAL group commit folds pending transactions into 
     };
     const namespace = feed_control.catalogRootNamespace(definition.tables[0]);
     const authority: feed_control.Digest = @splat(2);
-    var feed_state = try (feed_control.Mutation{ .create = .{ .id = @splat(1), .definition = definition, .now = 100, .expires_at = 800, .bootstrap_expires_at = 0 } }).apply(a, .{}, .{ .incarnation = authority, .sequence = 1 });
-    feed_state = try (feed_control.Mutation{ .plan_roots = &.{.{ .namespace = namespace, .ownership_epoch = 1 }} }).apply(a, feed_state, .{ .incarnation = authority, .sequence = 2 });
-
-    const provider_context = try changes.encodePosition(a, changes.feedScope(feed_state), 9, first_position);
-    feed_state = try (feed_control.Mutation{ .stage_catalog_start = provider_context }).apply(a, feed_state, .{ .incarnation = authority, .sequence = 3 });
-    feed_state = try (feed_control.Mutation{ .seal = .{ .cut = @splat(7), .provider_context = provider_context, .catalog_starts = &.{.{ .namespace = namespace, .through = first_position.through }} } }).apply(a, feed_state, .{ .incarnation = authority, .sequence = 4 });
+    const Fixture = struct {
+        fn streaming(arena_alloc: A, feed: feed_control.Definition, position: CommittedWalPosition) !feed_control.State {
+            const root_namespace = feed_control.catalogRootNamespace(feed.tables[0]);
+            const writer: feed_control.Digest = @splat(2);
+            var state = try (feed_control.Mutation{ .create = .{ .id = @splat(1), .definition = feed, .now = 100, .expires_at = 800, .bootstrap_expires_at = 0 } }).apply(arena_alloc, .{}, .{ .incarnation = writer, .sequence = 1 });
+            state = try (feed_control.Mutation{ .plan_roots = &.{.{ .namespace = root_namespace, .ownership_epoch = 1 }} }).apply(arena_alloc, state, .{ .incarnation = writer, .sequence = 2 });
+            const saved = try changes.encodePosition(arena_alloc, changes.feedScope(state), feed.tables[0].table_id, position);
+            state = try (feed_control.Mutation{ .stage_catalog_start = saved }).apply(arena_alloc, state, .{ .incarnation = writer, .sequence = 3 });
+            return (feed_control.Mutation{ .seal = .{ .cut = @splat(7), .provider_context = saved, .catalog_starts = &.{.{ .namespace = root_namespace, .through = position.through }} } }).apply(arena_alloc, state, .{ .incarnation = writer, .sequence = 4 });
+        }
+    };
+    var feed_state = try Fixture.streaming(a, definition, first_position);
     const initial = feed_state.acknowledged_cursor;
     var policy = visibility;
     var group_cache: changes.GroupCache = .{};
@@ -1862,6 +1823,24 @@ test "external lake filesystem WAL group commit folds pending transactions into 
     try std.testing.expectEqual(@as(u32, 0), resumed_page.advances[0].position.event);
     const complete_position = try changes.decodePosition(a, changes.feedScope(feed_state), 9, resumed_page.provider_context);
     try std.testing.expectEqual(@as(?i64, last_id), complete_position.snapshot);
+
+    // A primary-key update deletes the old key and inserts the new one. The
+    // feed hides the unreadable before image and projects only the selected ID.
+    var moved_selector = definition.tables[0];
+    moved_selector.fields = &.{"id"};
+    var moved_definition = definition;
+    moved_definition.tables = &.{moved_selector};
+    const moved_feed = try Fixture.streaming(a, moved_definition, try captureCommittedWalPosition(a, polled));
+    var moved_provider = provider;
+    moved_provider.metadata = moved;
+    const moved_page = try moved_provider.prepare(a, moved_feed, moved_feed.acknowledged_cursor, .{}, .{});
+    try std.testing.expectEqual(@as(u32, 1), moved_page.events);
+    const moved_body = try catalog.metadata.parse(a, moved_page.body);
+    const event = (try catalog.metadata.get(moved_body, "events")).array.items[0];
+    try std.testing.expectEqualStrings("insert", (try catalog.metadata.get(event, "operation")).string);
+    const projected = (try catalog.metadata.get(event, "after")).object;
+    try std.testing.expectEqual(@as(usize, 1), projected.count());
+    try std.testing.expectEqual(@as(i64, 6), projected.get("id").?.integer);
 
     var bootstrap_definition = definition;
     bootstrap_definition.start = .snapshot_then_changes;

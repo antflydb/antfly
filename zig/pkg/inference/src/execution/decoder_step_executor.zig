@@ -50,11 +50,11 @@ fn cudaReplayLastLogitsEnabled() bool {
 }
 
 fn debugStage(comptime format: []const u8, args: anytype) void {
-    if (platform.env.getenvBool("TERMITE_GEN_STAGE_DEBUG")) std.debug.print("gen_debug: " ++ format ++ "\n", args);
+    if (platform.env.getenvBool("ANTFLY_GEN_STAGE_DEBUG")) std.debug.print("gen_debug: " ++ format ++ "\n", args);
 }
 
 pub fn singletonScheduledGemmaPrefillFrameEnabled() bool {
-    return !platform.env.getenvBool("TERMITE_METAL_DISABLE_SINGLETON_SCHEDULED_PREFILL_FRAME");
+    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_SINGLETON_SCHEDULED_PREFILL_FRAME");
 }
 
 pub fn shouldUseSingletonScheduledGemmaPrefillFrame(
@@ -178,6 +178,7 @@ pub const Executor = struct {
     prepared_lighton_decode: bool = false,
     single_frame_lighton_decode: bool = false,
     gpu_token_burst_lighton_decode: bool = false,
+    verify_greedy_pair: bool = false,
     gpu_token_burst_width: u8 = 2,
     gpu_greedy_stream_lighton_decode: bool = false,
     lighton_cuda_execution_id: u64 = 0,
@@ -271,7 +272,7 @@ pub const Executor = struct {
         }
         if (comptime build_options.enable_metal) {
             if (self.context.cb.kind() == .metal and self.context.gpt_config.hasQwen35VisionArchitectureContract() and
-                !platform.env.getenvBool("TERMITE_METAL_DISABLE_QWEN35_STEP_POOL"))
+                !platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN35_STEP_POOL"))
             {
                 const Scope = struct {
                     executor: *Executor,
@@ -283,7 +284,7 @@ pub const Executor = struct {
                     }
                 };
                 var scope = Scope{ .executor = self, .claimed = claimed, .publication = publication };
-                @import("../backends/metal_runtime.zig").termite_metal_with_autorelease_pool(&scope, Scope.run);
+                @import("../backends/metal_runtime.zig").antfly_metal_with_autorelease_pool(&scope, Scope.run);
                 return;
             }
         }
@@ -306,7 +307,7 @@ pub const Executor = struct {
             var prefill_items: usize = 0;
             for (claimed) |item| prefill_items += @intFromBool(item.phase == .prefill);
             std.log.info("CUDA reader scheduled step epoch={d} prefill_items={d} decode_items={d} paired_tokens={} forward_and_drain_host_ns={d}", .{
-                self.lighton_cuda_execution_id, prefill_items, claimed.len - prefill_items, result.second_greedy_tokens != null, elapsed,
+                self.lighton_cuda_execution_id, prefill_items, claimed.len - prefill_items, result.second_greedy_tokens != null or result.verified_greedy != null, elapsed,
             });
         }
         publication.publish(claimed, result, current);
@@ -364,6 +365,7 @@ pub const Executor = struct {
         greedy_tokens: ?[]u32 = null,
         packed_greedy_tokens: ?[]u32 = null,
         prefix_logits_layout: PrefixLogitsLayout = .all_host_rows,
+        verified_greedy: ?[]work_mod.VerifiedGreedy = null,
         // Additional outputs, step-major: (steps - 1) * cohort rows.
         second_greedy_tokens: ?[]u32 = null,
         logits: ?[]f32,
@@ -377,6 +379,8 @@ pub const Executor = struct {
         }
         pub fn deinitWithCleanup(self: *StepForwardResult, allocator: std.mem.Allocator, current: @import("cleanup_context.zig").Context) !void {
             if (self.host_loan) |*loan| try loan.validateCleanup(current);
+            if (self.verified_greedy) |values| allocator.free(values);
+            self.verified_greedy = null;
             if (self.second_greedy_tokens) |values| allocator.free(values);
             self.second_greedy_tokens = null;
             if (self.packed_greedy_tokens) |values| allocator.free(values);
@@ -570,6 +574,165 @@ pub const Executor = struct {
             steps = if (work.continuation_context == null) 1 else @min(steps, work.remaining_tokens);
         }
         return steps;
+    }
+
+    /// Pair a trusted input with a request-local proposal. Each lane owns a
+    /// tentative second KV slot. Publication consumes that reservation even
+    /// when the first winner differs: the next input rewrites its private KV.
+    fn tryVerifiedGreedyPair(
+        self: *Executor,
+        claimed: []const runtime.scheduler.native_generate.StepItem,
+        items: []const MixedBatchDecodeItem,
+        input_ids: []const i64,
+    ) !?StepForwardResult {
+        if (comptime !build_options.enable_cuda) return null;
+        const capacity = @import("../ops/cuda/paged_attention_bf16.zig").max_verified_pair_pages;
+        const cfg = self.context.gpt_config.*;
+        if (!self.gpu_token_burst_lighton_decode or self.access.mutex == null or
+            self.claimed_execution_scope == null or self.lighton_cuda_execution_id == 0 or
+            claimed.len == 0 or claimed.len > capacity or greedyDecodeSteps(claimed, 2) != 2) return null;
+        const cb = self.context.cb;
+        const C = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
+        const storage = items[0].state.kv_storage orelse return null;
+        const manager = items[0].state.kv_manager orelse return null;
+        const kv_lock = items[0].state.kv_lock orelse return null;
+        if (!C.verifiedPairAttentionAvailable(cb, storage)) return null;
+        var proposals: [capacity]?u32 = undefined;
+        var proposal_count: usize = 0;
+        var ids: [capacity * 2]i64 = undefined;
+        var positions: [3 * capacity * 2]u32 = undefined;
+        var rows: [capacity]MixedBatchDecodeItem = undefined;
+        const lengths: [capacity]usize = @splat(2);
+        const total = 2 * claimed.len;
+        for (items, claimed, input_ids, 0..) |item, claim, input, i| {
+            const state = item.state;
+            if (state.kv_lock != kv_lock or state.kv_manager != manager or state.kv_storage != storage or state.sequence_id == null or
+                state.force_full_recompute or state.kv_compacted or state.allow_swa_ring or state.selection_capture_enabled or
+                state.qwen35_linear_cache == null or item.kv_position_offset != 0 or item.kv_sequence_len == 0 or
+                item.total_sequence_len != state.total_tokens or item.kv_sequence_len != item.total_sequence_len or
+                item.total_sequence_len >= cfg.max_position_embeddings) return null;
+            for (items[0..i]) |prior| if (prior.state.sequence_id == state.sequence_id) return null;
+            const work: *const PendingDecodeBatchWork = @ptrCast(@alignCast(claim.work_ptr));
+            if (!work.wants_greedy) return null;
+            proposals[i] = work.suffixProposal();
+            proposal_count += @intFromBool(proposals[i] != null);
+            ids[2 * i] = input;
+            ids[2 * i + 1] = if (proposals[i]) |token| token else input;
+            const context = state.gptDecodeContext(item.total_sequence_len, 1);
+            const axes = context.mrope_positions orelse return null;
+            for (0..3) |axis| {
+                const start = axis * total + 2 * i;
+                positions[start] = axes[axis];
+                positions[start + 1] = try std.math.add(u32, axes[axis], 1);
+            }
+            rows[i] = .{ .state = state, .attention_mode = .paged_prefill, .query_sequence_len = 2, .total_sequence_len = item.total_sequence_len + 1, .kv_sequence_len = item.kv_sequence_len + 1, .kv_position_offset = 0 };
+        }
+        if (proposal_count == 0) return null;
+        // A speculative append must be reversible. Both KV owners must retain
+        // the entire prefix through the proposed position, even on rejection.
+        {
+            platform.sync.lockYielding(kv_lock);
+            defer kv_lock.unlock();
+            for (rows[0..claimed.len]) |row| {
+                const sequence = manager.sequenceMut(row.state.sequence_id.?) catch return null;
+                const pool = manager.getPool(sequence.pool_id) orelse return null;
+                if (pool.config.page_size_tokens != storage.storage.config.page_size_tokens or
+                    !pool.config.retainsFullPrefix(row.kv_sequence_len) or
+                    !storage.storage.config.retainsFullPrefix(row.kv_sequence_len)) return null;
+            }
+        }
+        var recurrent_layers: usize = 0;
+        var attention_layers: [64]usize = undefined;
+        var attention_count: usize = 0;
+        for (0..cfg.num_hidden_layers) |layer| {
+            if (cfg.layerUsesQwen35LinearAttention(layer)) {
+                recurrent_layers += 1;
+            } else {
+                if (attention_count == attention_layers.len) return null;
+                attention_layers[attention_count] = cfg.compactQwen35KvStorageLayerIndex(layer) orelse return null;
+                attention_count += 1;
+            }
+        }
+        var transaction = (try C.beginVerifiedPair(cb, claimed.len, recurrent_layers, cfg.qwen35_linear_num_value_heads)) orelse return null;
+        defer transaction.deinit();
+        const a = self.context.allocator;
+        const results = try a.alloc(work_mod.VerifiedGreedy, claimed.len);
+        var published = false;
+        defer if (!published) a.free(results);
+        const embedding = try gpt_arch.getEmbeddingWeight(cb, cfg);
+        defer cb.free(embedding);
+        const head = try gpt_arch.getLmHeadWeight(cb, cfg);
+        defer cb.free(head);
+        var choices = (try C.beginLightOnTokenBurst(cb, embedding, total, 1, cfg.hidden_size, cfg.vocab_size, cfg.suppressTokenIds())) orelse return null;
+        defer choices.deinit();
+        var reserved: usize = 0;
+        defer if (!published) {
+            for (items[0..reserved]) |item| {
+                item.state.truncateTokensWithCleanup(1, .{ .boundary = self.context.cleanupEpoch(), .operation = cb.operationToken() }) catch
+                    platform.inference_process_supervisor.restartWorker();
+            }
+        };
+        for (items) |item| {
+            const before = item.state.total_tokens;
+            defer reserved += @intFromBool(item.state.total_tokens > before);
+            try item.state.appendGeneratedTokenWithCleanup(.{ .boundary = self.context.cleanupEpoch(), .operation = cb.operationToken() });
+        }
+        // Sibling requests may attach or retire page tables even while this
+        // claim owns the model lane. Pin both managers through numerical submission.
+        platform.sync.lockYielding(kv_lock);
+        var kv_held = true;
+        defer if (kv_held) kv_lock.unlock();
+        for (items) |item| {
+            const seq = try manager.sequenceMut(item.state.sequence_id.?);
+            const pool = manager.getPoolMut(seq.pool_id) orelse return null;
+            const first_block = (item.kv_sequence_len - 1) / 16;
+            const last_block = item.kv_sequence_len / 16;
+            if (first_block < seq.block_table.shared_prefix_blocks or last_block >= seq.block_table.blocks.items.len) return null;
+            for (seq.block_table.blocks.items[first_block .. last_block + 1]) |id| {
+                if ((pool.blockInfo(id) orelse return null).refcount != 1) return null;
+            }
+        }
+        var owned = try buildOwnedMixedBatchDecodeContextLayout(a, rows[0..claimed.len], positions[0 .. 3 * total], lengths[0..claimed.len]);
+        defer owned.deinit();
+        try self.context.bindDecoderCleanup(&owned.context);
+        const cuda = @import("../ops/cuda/cuda_compute.zig");
+        var pages: cuda.VerifiedPairPages = undefined;
+        if (!try cuda.prepareVerifiedPairAttention(&pages, cb, owned.context.kv_batch orelse return null, attention_layers[0..attention_count])) return null;
+        {
+            defer cuda.releaseVerifiedPairAttention(&pages);
+            try C.invalidateLightOnDecodeGraphWithCleanup(cb, .{ .boundary = self.context.cleanupEpoch(), .operation = cb.operationToken() }, .eager_decode);
+            // Failed work may still reference private KV. Drain it before the
+            // rollback defer can return a physical page to either manager.
+            errdefer cb.synchronize() catch platform.inference_process_supervisor.restartWorker();
+            transaction.attention = &pages;
+            defer transaction.attention = null;
+            owned.context.verified_greedy_transaction = @ptrCast(&transaction);
+            try cb.checkExecutionControl();
+            try C.prepareLightOnMatmulFrame(cb);
+            const embedded = try gpt_arch.lookupScaledTokenEmbeddings(cb, a, cfg, embedding, ids[0..total], total, cfg.hidden_size);
+            const result = try gpt_arch.forwardFinalHiddenTensorFromEmbeddingsWithLayer0Overrides(cb, a, cfg, embedded, .{}, 1, total, &owned.context, null);
+            defer cb.free(result.hidden);
+            if (result.total_rows != total) return error.InvalidExecutionPlan;
+            if (pages.next_layer != attention_count) return error.InvalidExecutionPlan;
+            try choices.projectArgmax(result.hidden, head, 0);
+        }
+        kv_lock.unlock();
+        kv_held = false;
+        errdefer cb.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        try transaction.submitCommit(&choices, proposals[0..claimed.len]);
+        var winners: [capacity * 2]u32 = undefined;
+        try self.readLightOnCudaBurst(&choices, winners[0..total]);
+        try cb.checkExecutionControl();
+        try transaction.finishAfterRead(&choices, winners[0..total]);
+        var count: usize = 0;
+        for (results, 0..) |*row, i| {
+            row.* = work_mod.VerifiedGreedy.pair(proposals[i], winners[2 * i], winners[2 * i + 1]);
+            count += @intFromBool(row.second != null);
+        }
+        if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+            std.debug.print("verified_greedy_pair rows={d} proposed={d} accepted={d}\n", .{ claimed.len, proposal_count, count });
+        published = true;
+        return .{ .logits = null, .verified_greedy = results, .max_query_seq_len = 1 };
     }
 
     fn tryLightOnCudaTokenBurst(
@@ -938,8 +1101,7 @@ pub const Executor = struct {
                 if (packets == null) return decline(decline_code, .context_or_page_capacity);
             }
             for (items, 0..) |mixed, i| {
-                if (storage.storage.config.sliding_window_size) |window|
-                    if (future[i] > window) return decline(decline_code, .context_or_page_capacity);
+                if (!storage.storage.config.retainsFullPrefix(future[i])) return decline(decline_code, .context_or_page_capacity);
                 const sequence = mixed.state.sequence_id.?;
                 const owned = pageBindings(manager, storage, sequence, decline_code) orelse return null;
                 if (owned.device_capacity_limit_tokens != 0 and future[i] > owned.device_capacity_limit_tokens)
@@ -1819,6 +1981,12 @@ pub const Executor = struct {
             }
         }
 
+        // A declined verification may have grown or truncated the page tables.
+        // Borrow ordinary decode views only after all tentative slots retire.
+        if (comptime build_options.enable_cuda) {
+            if (self.verify_greedy_pair and cuda_lighton and max_query_seq_len == 1)
+                if (try self.tryVerifiedGreedyPair(claimed, items, input_ids)) |result| return result;
+        }
         const metadata_bytes = 64 * (@sizeOf(gpt_arch.DecodeContext.KvBatchView) + @sizeOf(?*gpt_arch.Qwen35LinearCache) + 3 * @sizeOf(u32)) + 128;
         var metadata: [metadata_bytes]u8 align(@alignOf(gpt_arch.DecodeContext.KvBatchView)) = undefined;
         var metadata_allocator = std.heap.FixedBufferAllocator.init(&metadata);
@@ -1915,7 +2083,7 @@ pub const Executor = struct {
                             M.noteLightOnGpuGreedyStream(self.context.cb, frames, on_frame)
                         else
                             M.noteLightOnSingleFrame(self.context.cb, frames, on_frame);
-                        if (platform.env.getenvBool("TERMITE_METAL_STAGE_TIMING_LOG_FRAMES"))
+                        if (platform.env.getenvBool("ANTFLY_METAL_STAGE_TIMING_LOG_FRAMES"))
                             std.debug.print("LIGHTONOCR3 profile_decode_rows={d}\n", .{claimed.len});
                         try self.context.cb.checkExecutionControl();
                         return .{ .logits = null, .greedy_tokens = tokens, .max_query_seq_len = 1 };

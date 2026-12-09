@@ -1,0 +1,180 @@
+[
+  {
+    "arm": "profile",
+    "flags": {
+      "TERMITE_METAL_TRACE_ENCODER_TIMING": "1",
+      "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1",
+      "TERMITE_METAL_DISABLE_PLANNED_ENCODER_COALESCING": "1"
+    },
+    "chunk": null,
+    "wall": 13.342929749982432,
+    "prefill": 5.638,
+    "decode": 7.345,
+    "stable_prefix": 512,
+    "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+    "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+    "sliding_hd256_calls": 125,
+    "global_hd512_calls": 25,
+    "direct_calls": 0,
+    "paged_calls": 150,
+    "encoder_totals": [
+      {
+        "rank": 1,
+        "gpu_ms": 1423.745,
+        "encoders": 476,
+        "label": "termite_q4_0_linear_mm_sg_aligned"
+      },
+      {
+        "rank": 2,
+        "gpu_ms": 1286.684,
+        "encoders": 300,
+        "label": "q4_0_f32_grouped_projection_32x64"
+      },
+      {
+        "rank": 3,
+        "gpu_ms": 839.062,
+        "encoders": 38400,
+        "label": "termite_q4_0_linear_1x_reduce_nr4_nsg4"
+      },
+      {
+        "rank": 4,
+        "gpu_ms": 835.747,
+        "encoders": 125,
+        "label": "antfly_paged_attention_prefill_flash_generated_msl_v1"
+      },
+      {
+        "rank": 5,
+        "gpu_ms": 747.275,
+        "encoders": 7680,
+        "label": "termite_q4_0_linear_id_a4b_gate_up"
+      },
+      {
+        "rank": 6,
+        "gpu_ms": 557.099,
+        "encoders": 7680,
+        "label": "termite_paged_attention_kv_decode_gqa_split_stage"
+      },
+      {
+        "rank": 7,
+        "gpu_ms": 419.293,
+        "encoders": 900,
+        "label": "termite_apply_rms_norm_rows"
+      },
+      {
+        "rank": 8,
+        "gpu_ms": 322.281,
+        "encoders": 25,
+        "label": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1"
+      },
+      {
+        "rank": 9,
+        "gpu_ms": 241.001,
+        "encoders": 7680,
+        "label": "termite_q4_0_pair_activation_1x_reduce_nr4_nsg2"
+      },
+      {
+        "rank": 10,
+        "gpu_ms": 239.385,
+        "encoders": 7680,
+        "label": "termite_apply_linear_1x_reduce"
+      },
+      {
+        "rank": 11,
+        "gpu_ms": 192.971,
+        "encoders": 15660,
+        "label": "termite_apply_head_rms_rope"
+      },
+      {
+        "rank": 12,
+        "gpu_ms": 172.348,
+        "encoders": 150,
+        "label": "termite_moe_route_select"
+      },
+      {
+        "rank": 13,
+        "gpu_ms": 170.354,
+        "encoders": 7680,
+        "label": "termite_moe_route_select_tg_register"
+      },
+      {
+        "rank": 14,
+        "gpu_ms": 131.143,
+        "encoders": 150,
+        "label": "termite_apply_linear_multi_row_tiled32_m16_f32"
+      },
+      {
+        "rank": 15,
+        "gpu_ms": 77.635,
+        "encoders": 7680,
+        "label": "termite_apply_parallel_ffn_post_residual_simd4"
+      },
+      {
+        "rank": 16,
+        "gpu_ms": 73.409,
+        "encoders": 120,
+        "label": "termite_q4_0_linear_mm_sg_aligned_tail"
+      },
+      {
+        "rank": 17,
+        "gpu_ms": 46.405,
+        "encoders": 7680,
+        "label": "termite_apply_rms_norm_add_scale_simd4"
+      },
+      {
+        "rank": 18,
+        "gpu_ms": 43.72,
+        "encoders": 7680,
+        "label": "termite_apply_rms_norm_rows_triple_simd4_reduce"
+      },
+      {
+        "rank": 19,
+        "gpu_ms": 43.007,
+        "encoders": 150,
+        "label": "termite_gather_axis0_f32_2d"
+      },
+      {
+        "rank": 20,
+        "gpu_ms": 40.111,
+        "encoders": 7830,
+        "label": "termite_paged_f16_kv_seed"
+      },
+      {
+        "rank": 21,
+        "gpu_ms": 31.934,
+        "encoders": 150,
+        "label": "termite_moe_scatter_add"
+      },
+      {
+        "rank": 22,
+        "gpu_ms": 25.584,
+        "encoders": 7680,
+        "label": "termite_apply_rms_norm_rows_simd4_reduce"
+      },
+      {
+        "rank": 23,
+        "gpu_ms": 20.173,
+        "encoders": 7680,
+        "label": "termite_apply_scale_1x"
+      },
+      {
+        "rank": 24,
+        "gpu_ms": 20.008,
+        "encoders": 150,
+        "label": "termite_apply_rms_norm_add_scale_rows"
+      },
+      {
+        "rank": 25,
+        "gpu_ms": 19.7,
+        "encoders": 4,
+        "label": "termite_q4_0_linear_mm_sg"
+      },
+      {
+        "rank": 26,
+        "gpu_ms": 10.871,
+        "encoders": 150,
+        "label": "termite_apply_activation_multiply_1x"
+      }
+    ],
+    "note": "Each sampled encoder is tagged by its first kernel; a label can cover additional dispatches."
+  }
+]

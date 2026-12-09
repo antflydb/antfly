@@ -200,9 +200,9 @@ pub const MmapRegion = struct {
         advise(@constCast(bytes.ptr), bytes.len, .sequential);
     }
 
-    /// A consumer-scoped hint, never a prefetch or an allocation. The mapping
-    /// owner must outlive the scope. Reject unrelated/owned buffers so advice
-    /// cannot alter allocator pages. Call only after workspace admission.
+    /// Select a bounded span of a live mapping after workspace admission.
+    /// begin() sets sequential advice. Consumers preparing a device transfer
+    /// can also populate that span explicitly. Unrelated buffers are ignored.
     pub const SequentialRead = struct {
         bytes: []const u8 = &.{},
 
@@ -215,6 +215,15 @@ pub const MmapRegion = struct {
             if (offset > source.len or bytes.len > source.len - offset) return .{};
             adviseBytesSequential(bytes);
             return .{ .bytes = bytes };
+        }
+
+        /// Fault the selected source pages on the CPU before a bulk device
+        /// transfer. Linux can populate a readable mapping much faster than
+        /// the CUDA driver can service individual faults during pageable DMA.
+        /// The transfer works normally if the kernel declines this advice.
+        pub fn populateForRead(self: SequentialRead) void {
+            if (comptime !supports_posix_file_advice) return;
+            if (self.bytes.len != 0) advise(@constCast(self.bytes.ptr), self.bytes.len, .populate_read);
         }
 
         pub fn deinit(self: *SequentialRead) void {
@@ -359,6 +368,12 @@ pub fn readFileMax(allocator: std.mem.Allocator, path: []const u8, max_size: usi
     if (total != size) return error.IncompleteRead;
     return buf;
 }
+
+/// Checkpoint implementation for callers performing ordinary local file reads.
+pub const Uncontrolled = struct {
+    io: ?std.Io = null,
+    pub fn check(_: @This()) !void {}
+};
 
 /// Read a bounded metadata file with checkpoints between positional reads.
 pub fn readFileWithControl(allocator: std.mem.Allocator, io: std.Io, path: []const u8, control: anytype) ![]u8 {
@@ -603,6 +618,39 @@ pub fn readRegionFromFd(fd: std.posix.fd_t, buf: []u8, offset: u64) !void {
     if (total != buf.len) return error.IncompleteRead;
 }
 
+/// Read a large immutable file range directly into its final allocation.
+pub fn readRegionParallelFromFd(fd: std.posix.fd_t, destination: []u8, offset: u64) !void {
+    if (destination.len < 64 * 1024 * 1024) return readRegionFromFd(fd, destination, offset);
+    _ = try std.math.add(u64, offset, destination.len);
+    const Worker = struct {
+        fd: std.posix.fd_t,
+        bytes: []u8,
+        start: u64,
+        failure: ?anyerror = null,
+        thread: ?std.Thread = null,
+
+        fn read(self: *@This()) void {
+            readRegionFromFd(self.fd, self.bytes, self.start) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    var workers: [8]Worker = undefined;
+    const span = std.mem.alignForward(usize, try std.math.divCeil(usize, destination.len, workers.len), 64 * 1024);
+    const count = try std.math.divCeil(usize, destination.len, span);
+    for (workers[0..count], 0..) |*worker, i| {
+        const start = i * span;
+        const tail = destination[start..];
+        worker.* = .{ .fd = fd, .bytes = tail[0..@min(span, tail.len)], .start = offset + start };
+        if (i + 1 < count) worker.thread = std.Thread.spawn(.{}, Worker.read, .{worker}) catch null;
+        if (worker.thread == null) worker.read();
+    }
+    // Complete every writer, including on short reads, before returning the
+    // buffer to its caller or allowing its error cleanup to release it.
+    for (workers[0..count]) |*worker| if (worker.thread) |thread| thread.join();
+    for (workers[0..count]) |worker| if (worker.failure) |err| return err;
+}
+
 pub const FileAdvice = enum { normal, sequential, random, will_need, dont_need, no_reuse };
 
 pub fn adviseFileRange(allocator: std.mem.Allocator, path: []const u8, offset: u64, len: usize, advice: FileAdvice) void {
@@ -810,7 +858,7 @@ fn statSize(stat: c.struct_stat) std.c.off_t {
     return stat.size;
 }
 
-const Advice = enum { sequential, random, dont_need };
+const Advice = enum { sequential, random, dont_need, populate_read };
 
 fn openReadOnlyZ(path_z: [:0]const u8) !std.posix.fd_t {
     // std.posix.openatZ preserves actionable failures such as AccessDenied,
@@ -891,6 +939,9 @@ fn advise(ptr: [*]u8, len: usize, advice: Advice) void {
             .sequential => c.MADV_SEQUENTIAL,
             .random => c.MADV_RANDOM,
             .dont_need => c.MADV_DONTNEED,
+            // Linux UAPI MADV_POPULATE_READ, introduced in 5.14. The Zig
+            // standard library currently exposes the constants through PAGEOUT.
+            .populate_read => if (comptime supports_posix_file_advice) 22 else return,
         };
         const page_size = std.heap.page_size_min;
         const start = @intFromPtr(ptr);
@@ -917,7 +968,7 @@ pub fn readFileFromDir(allocator: std.mem.Allocator, dir: []const u8, name: []co
 }
 
 test "fileExistsZ on nonexistent" {
-    try std.testing.expect(!fileExistsZ("/tmp/this_file_should_not_exist_termite_zig_test"));
+    try std.testing.expect(!fileExistsZ("/tmp/this_file_should_not_exist_antfly_zig_test"));
 }
 
 test "readFile preserves non-missing open failures" {
@@ -960,7 +1011,7 @@ test "MmapRegion advice preserves readable mapped data" {
     const allocator = std.testing.allocator;
 
     // Write a temp file with known content.
-    const path_buf = try std.fmt.allocPrint(allocator, "/tmp/termite_mmap_test_data_{d}", .{std.posix.system.getpid()});
+    const path_buf = try std.fmt.allocPrint(allocator, "/tmp/antfly_mmap_test_data_{d}", .{std.posix.system.getpid()});
     defer allocator.free(path_buf);
     const payload = "Hello, mmap! This is test data for the MmapRegion verification test.";
     {
@@ -994,11 +1045,35 @@ test "MmapRegion advice preserves readable mapped data" {
 
 test "mmapTempCopy maps unlinked temp data" {
     const payload = "temporary mapped payload";
-    var region = try mmapTempCopy(std.testing.allocator, "termite-mmap-temp-test", payload);
+    var region = try mmapTempCopy(std.testing.allocator, "antfly-inference-mmap-temp-test", payload);
     defer region.deinit();
 
     try std.testing.expectEqual(payload.len, region.data.len);
     try std.testing.expectEqualSlices(u8, payload, region.data[0..payload.len]);
+}
+
+test "parallel checkpoint reads preserve unaligned extents and join on short reads" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "bank", .{ .read = true });
+    defer file.close(io);
+
+    const count = 64 * 1024 * 1024 + 37;
+    const offset = 19;
+    const payload = try std.testing.allocator.alloc(u8, offset + count);
+    defer std.testing.allocator.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate(i ^ (i >> 13) ^ (i >> 21));
+    try file.writeStreamingAll(io, payload);
+    const output = try std.testing.allocator.alloc(u8, count + 2);
+    defer std.testing.allocator.free(output);
+    @memset(output, 0xA5);
+    try readRegionParallelFromFd(file.handle, output[1..][0..count], offset);
+    try std.testing.expectEqualSlices(u8, payload[offset..], output[1..][0..count]);
+    try std.testing.expectError(error.IncompleteRead, readRegionParallelFromFd(file.handle, output[1..][0..count], offset + 1));
+    try std.testing.expectEqual(@as(u8, 0xA5), output[0]);
+    try std.testing.expectEqual(@as(u8, 0xA5), output[count + 1]);
 }
 
 test "prefetchFile reads every byte with bounded workers" {
@@ -1070,6 +1145,7 @@ test "consumer sequential advice is confined to the selected mapping span" {
     defer region.deinit();
     region.adviseRandom();
     var scan = MmapRegion.SequentialRead.begin(region.data, region.data[11..26]);
+    scan.populateForRead();
     try std.testing.expectEqualSlices(u8, "selected tensor", scan.bytes);
     scan.deinit();
     scan.deinit();

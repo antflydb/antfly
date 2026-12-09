@@ -42,7 +42,7 @@ const backend_contracts = @import("../graph/backend_contracts.zig");
 const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
 
 pub fn directQuantEnabled() bool {
-    return !platform.env.getenvBool("TERMITE_NATIVE_DISABLE_DIRECT_QUANT");
+    return !platform.env.getenvBool("ANTFLY_NATIVE_DISABLE_DIRECT_QUANT");
 }
 
 pub fn glinerBaseWeightKey(full_name: []const u8) []const u8 {
@@ -206,6 +206,7 @@ pub const GgufInspectionReport = struct {
     tensor_count: usize,
     metadata_count: usize,
     gpt_config: ?gpt_mod.Config = null,
+    diffusion_hidden_size: u32 = 0,
     all_tensor_types: []UnsupportedTensorTypeCount = &.{},
     unsupported_tensor_types: []UnsupportedTensorTypeCount = &.{},
     quantized_tensor_samples: [][]const u8 = &.{},
@@ -292,6 +293,8 @@ pub fn buildGgufInspectionReportFromFile(
     var report = GgufInspectionReport{
         .allocator = allocator,
         .architecture = architecture,
+        .diffusion_hidden_size = std.math.cast(u32, meta.getU64("diffusion-gemma.embedding_length") orelse
+            meta.getU64("diffusion_gemma.embedding_length") orelse 0) orelse 0,
         .tensor_count = file.tensors.len,
         .metadata_count = std.math.cast(usize, file.header.metadata_count) orelse file.metadata.len,
         .gpt_config = switch (arch_config) {
@@ -2267,11 +2270,11 @@ pub fn destroyGlideHead(allocator: std.mem.Allocator, head: *glide_mod.Head) voi
 /// Admission and upload resolve identical architecture geometry before any
 /// device-weight discount. An unrelated table name is never enough to offload.
 pub fn cudaPleHostBytes(allocator: std.mem.Allocator, model_path: []const u8, manifest: manifest_mod.ModelManifest) !usize {
-    return cudaPleHostBytesForPolicy(allocator, model_path, manifest, @import("../ops/cuda/ple_host.zig").requested());
+    return cudaPleHostBytesForPolicy(allocator, model_path, manifest, @import("../ops/cuda/families/gemma4/ple_host.zig").requested());
 }
 
 pub fn cudaPleHostBytesForPolicy(allocator: std.mem.Allocator, model_path: []const u8, manifest: manifest_mod.ModelManifest, enabled: bool) !usize {
-    const ple = @import("../ops/cuda/ple_host.zig");
+    const ple = @import("../ops/cuda/families/gemma4/ple_host.zig");
     if (!enabled or !manifest.usesGgufWeights()) return 0;
     var mapped = try c_file.MmapRegion.init(allocator, manifest.gguf_path.?);
     mapped.preserveFileCacheOnDeinit();

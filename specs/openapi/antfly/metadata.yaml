@@ -2493,7 +2493,7 @@ components:
       type: object
       additionalProperties: false
       description: A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies.
-      required: [code, error, message, retryable]
+      required: [code, message, retryable]
       properties:
         code:
           type: string
@@ -2513,9 +2513,6 @@ components:
             - decision_rate_limited
             - decision_upstream_failure
             - query_timeout
-        error:
-          type: string
-          description: Legacy alias of code. Use code for programmatic handling.
         message:
           type: string
         retryable:
@@ -5682,6 +5679,18 @@ components:
       properties:
         type:
           $ref: "#/components/schemas/AggregationType"
+        from:
+          type: string
+          pattern: '^\$(matches|candidates|hits|fused|retrievers\.[^.]+|graph\.[^.]+)$'
+          description: |
+            Relation a top-level aggregation reads, like a CTE name:
+            `$matches` (default for field aggregations), every document the request
+            matches; `$candidates` (default and only choice for `_computed.<name>`
+            aggregations), the candidate window the rerank stages and `post_filter`
+            see; `$fused`, the fused window before reranking; `$hits`, the returned
+            page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the
+            nodes a graph operation returned in this table. Every aggregation type
+            works over every relation.
         field:
           type: string
           description: Field to aggregate on. Required unless `fields` is supplied for a multi-field terms aggregation.
@@ -6920,7 +6929,7 @@ components:
     ExtractionUnitSeed:
       type: object
       additionalProperties: false
-      required: [text]
+      x-antfly-exactly-one-of: [text, review]
       description: |
         One unit of a rich document extraction seed. Only data the caller has
         is recorded; nothing absent (coordinates, timing) is fabricated. Unit
@@ -6974,6 +6983,44 @@ components:
           minLength: 1
           maxLength: 512
           description: Required only for page repair. Caller-asserted immutable reader revision.
+        review:
+          $ref: '#/components/schemas/PdfPageFragmentReview'
+    PdfPageFragmentReview:
+      type: object
+      additionalProperties: false
+      required: [pdf_sha256, reviewer, fragments]
+      description: A partial page repair seed. Its unit contains only page_number and review. Keeps the original OCR status. Empty fragments withdraw previously reviewed text.
+      properties:
+        pdf_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        reviewer:
+          type: string
+          minLength: 1
+          maxLength: 256
+        fragments:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/PdfPageReviewFragment'
+    PdfPageReviewFragment:
+      type: object
+      additionalProperties: false
+      required: [text, bbox]
+      properties:
+        text:
+          type: string
+          minLength: 1
+          description: One legible line. Combined review text including separators is limited to 64 KiB.
+        bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          description: Normalized left, top, right and bottom on the displayed, composited page.
+          items:
+            type: number
+            minimum: 0
+            maximum: 1
     TextBoxSeed:
       type: object
       additionalProperties: false
@@ -9231,6 +9278,7 @@ components:
       properties:
         classification:
           $ref: "generating.yaml#/components/schemas/ClassificationStepConfig"
+          x-go-type-skip-optional-pointer: false
           description: |
             Configuration for query classification and transformation.
             When set, runs classification before retrieval to select the optimal
@@ -9242,16 +9290,19 @@ components:
             narrow the top-level tools policy when both are provided.
         generation:
           $ref: "generating.yaml#/components/schemas/GenerationStepConfig"
+          x-go-type-skip-optional-pointer: false
           description: |
             Configuration for generation from retrieved documents.
             When set, generates a response with citations after retrieval completes.
         followup:
           $ref: "generating.yaml#/components/schemas/FollowupStepConfig"
+          x-go-type-skip-optional-pointer: false
           description: |
             Configuration for generating follow-up questions.
             Requires steps.generation to be set.
         confidence:
           $ref: "generating.yaml#/components/schemas/ConfidenceStepConfig"
+          x-go-type-skip-optional-pointer: false
           description: |
             Configuration for confidence assessment of the generated response.
             Requires steps.generation to be set.
@@ -10437,133 +10488,6 @@ components:
     # Answer Agent (DEPRECATED) - Backward-compatible wrapper for Retrieval Agent
     # ==========================================
 
-    AnswerAgentSteps:
-      type: object
-      deprecated: true
-      description: |
-        DEPRECATED: Use RetrievalAgentSteps instead.
-        Configuration for the answer agent's pipeline steps.
-      properties:
-        classification:
-          $ref: "generating.yaml#/components/schemas/ClassificationStepConfig"
-          description: Configuration for query classification and transformation.
-        answer:
-          $ref: "generating.yaml#/components/schemas/GenerationStepConfig"
-          description: |
-            DEPRECATED: Use steps.generation on RetrievalAgentRequest instead.
-            Configuration for answer generation from retrieved documents.
-        followup:
-          $ref: "generating.yaml#/components/schemas/FollowupStepConfig"
-          description: Configuration for generating follow-up questions.
-        confidence:
-          $ref: "generating.yaml#/components/schemas/ConfidenceStepConfig"
-          description: Configuration for confidence assessment.
-
-    AnswerAgentRequest:
-      type: object
-      deprecated: true
-      description: |
-        DEPRECATED: Use RetrievalAgentRequest instead.
-        Request for the answer agent. Accepts the old request format and
-        internally delegates to the retrieval agent.
-      required:
-        - query
-        - queries
-      properties:
-        query:
-          type: string
-          description: User's natural language query
-        queries:
-          type: array
-          items:
-            $ref: "#/components/schemas/QueryRequest"
-          description: Queries to execute. Each query specifies its own table.
-        with_streaming:
-          type: boolean
-          default: true
-          description: |
-            DEPRECATED: Use stream on RetrievalAgentRequest instead.
-            Enable SSE streaming vs JSON response.
-        generator:
-          $ref: "../shared/generating.yaml#/components/schemas/GeneratorConfig"
-          description: Generator for LLM calls
-        chain:
-          type: array
-          items:
-            $ref: "../shared/generating.yaml#/components/schemas/ChainLink"
-          description: Chain of generators
-        agent_knowledge:
-          type: string
-          description: Domain-specific knowledge for the agent
-        max_context_tokens:
-          type: integer
-          description: Maximum tokens for document context
-        reserve_tokens:
-          type: integer
-          description: Tokens to reserve for overhead
-          default: 4000
-        steps:
-          $ref: "#/components/schemas/AnswerAgentSteps"
-          description: Step configuration
-        eval:
-          $ref: "eval.yaml#/components/schemas/EvalConfig"
-          description: |
-            DEPRECATED: Use steps.eval on RetrievalAgentRequest instead.
-            Evaluation configuration (moved to steps.eval in new API).
-        without_generation:
-          type: boolean
-          default: false
-          description: |
-            DEPRECATED: Omit steps.generation on RetrievalAgentRequest instead.
-            If true, skip the generation step.
-
-    AnswerAgentResult:
-      type: object
-      deprecated: true
-      description: |
-        DEPRECATED: Use RetrievalAgentResult instead.
-        Result from the answer agent.
-      properties:
-        answer:
-          type: string
-          description: |
-            DEPRECATED: Use generation on RetrievalAgentResult instead.
-            Generated answer in markdown format.
-        answer_confidence:
-          type: number
-          format: float
-          minimum: 0.0
-          maximum: 1.0
-          description: |
-            DEPRECATED: Use generation_confidence on RetrievalAgentResult instead.
-            Confidence in the generated answer.
-        context_relevance:
-          type: number
-          format: float
-          minimum: 0.0
-          maximum: 1.0
-          description: Relevance of retrieved documents to the query
-        classification_transformation:
-          $ref: "generating.yaml#/components/schemas/ClassificationTransformationResult"
-          description: |
-            DEPRECATED: Use classification on RetrievalAgentResult instead.
-            Query classification and transformation result.
-        query_results:
-          type: array
-          items:
-            $ref: "#/components/schemas/QueryResult"
-          description: |
-            DEPRECATED: Use hits on RetrievalAgentResult instead.
-            Query results grouped by table.
-        followup_questions:
-          type: array
-          items:
-            type: string
-          description: Suggested follow-up questions
-        eval_result:
-          $ref: "eval.yaml#/components/schemas/EvalResult"
-          description: Evaluation results
-
     # ==========================================
     # Shared value type for the embeddings map (dense or sparse).
     Embedding:
@@ -10665,8 +10589,12 @@ components:
     HierarchyGroupBy:
       type: object
       additionalProperties: false
-      required: [level]
+      description: Specify exactly one of `field` or `level`.
       properties:
+        field:
+          type: string
+          enum: [_hierarchy.source, _hierarchy.unit]
+          description: Collapse matches on this hierarchy column; replaces `level`.
         level:
           type: string
           enum: [source, unit]
@@ -10821,8 +10749,7 @@ components:
         size predictable. The presence of this object selects the canonical contract:
         without `group_by` or `children`, including when the object is empty, direct index
         matches are returned. `ancestors` only controls projected context and never changes result
-        cardinality. Omit `hierarchy` entirely to retain the v0.2-compatible implicit
-        source-grouped result shape.
+        cardinality. Omitting `hierarchy` also returns direct index matches.
       allOf:
         - not:
             description: Relevance grouping and sequential child traversal are separate operations.
@@ -10862,21 +10789,152 @@ components:
       required: [table]
       additionalProperties: false
 
+    QueryRetriever:
+      type: object
+      additionalProperties: false
+      description: Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter` on text and semantic retrievers.
+      properties:
+        text:
+          $ref: "#/components/schemas/TextRetriever"
+        semantic:
+          $ref: "#/components/schemas/SemanticRetriever"
+        graph_metric:
+          $ref: "indexes.yaml#/components/schemas/GraphMetricQuery"
+        traverse:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          required: [index, start]
+          description: |
+            Ranked traversal: GraphTraversal fields plus `index`. `start` must be
+            `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever,
+            including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop
+            count for unweighted traversals, and the list fuses with the others. Nodes keep
+            the request's `query` membership filter; nodes in other tables are dropped.
+            On a multi-shard table the coordinator runs it across every shard from the
+            global list and fuses once.
+        filter:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          description: Structured predicate that restricts this retriever's list only, on top of `query`. Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses that need a text index (`match`, `query_string`) are rejected.
+    TextRetriever:
+      type: object
+      additionalProperties: false
+      required: [query]
+      properties:
+        query:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          description: Scoring query tree (`match`, `match_phrase`, `multi_match`, `fuzzy`, `autocomplete`, `query_string`, `bool` with `should` and boosts). BM25 scores within one list add.
+        index:
+          type: string
+          minLength: 1
+          description: Full-text index; defaults to the table's active full-text index.
+    SemanticRetriever:
+      type: object
+      additionalProperties: false
+      required: [index]
+      description: Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same template, effort and distance bounds.
+      properties:
+        index:
+          type: string
+          minLength: 1
+        text:
+          type: string
+          description: Query text embedded with the index's embedder.
+        vector:
+          type: array
+          items: {type: number, format: float}
+          description: Precomputed query vector.
+        k:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          description: Nearest neighbors this list contributes; defaults to the candidate window.
+        template:
+          type: string
+          description: Handlebars template for multimodal query embedding; replaces `embedding_template`.
+        effort:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 1
+          description: Recall and latency tradeoff; replaces `search_effort`.
+        max_distance:
+          type: number
+          format: float
+          description: Exclude results farther than this; replaces `distance_under`.
+        min_distance:
+          type: number
+          format: float
+          description: Exclude results closer than this; replaces `distance_over`.
+    QueryFusion:
+      type: object
+      additionalProperties: false
+      description: Combines retriever lists; replaces `merge_config`.
+      properties:
+        method:
+          $ref: "indexes.yaml#/components/schemas/MergeStrategy"
+        k:
+          type: number
+          format: double
+          description: RRF rank constant (1/(k+rank)); defaults to 60.
+        window_size:
+          type: integer
+          minimum: 1
+          description: RSF normalization window; defaults to `limit`.
+        weights:
+          type: object
+          additionalProperties: {type: number, format: double}
+          description: Weights keyed by retriever name; unspecified retrievers weigh 1.0.
+    QueryRerankStage:
+      type: object
+      additionalProperties: false
+      description: Exactly one of `graph_metric`, `model` or `evaluate`.
+      properties:
+        graph_metric:
+          $ref: "indexes.yaml#/components/schemas/GraphMetricRerank"
+        model:
+          $ref: "reranking.yaml#/components/schemas/RerankerConfig"
+        evaluate:
+          $ref: "#/components/schemas/QueryEvaluationStage"
+    QueryEvaluationStage:
+      type: object
+      additionalProperties: false
+      required: [scope]
+      description: Inference over the candidates. Computed values that need it come from `computed`; `post_filter` and `_computed` orders and aggregations apply here.
+      properties:
+        scope: {type: string, enum: [candidates, matches]}
+        candidate_count: {type: integer, minimum: 1, maximum: 10000}
+        max_rows: {type: integer, minimum: 1, maximum: 10000}
+        graph_query:
+          type: string
+          description: Evaluate completed bindings of this named graph MATCH instead of hits.
     QueryEvaluation:
       type: object
       additionalProperties: false
-      required: [scope, compute]
+      required: [scope]
       description: |
         Evaluate expressions after global retrieval merging, before final
         offset/limit. Candidates require candidate_count; matches require
         max_rows and fail if the full qualifying population exceeds that budget.
-        Cursor pagination, reranking, pruning, and ordinary aggregations cannot
-        be combined with evaluation. NULL inputs skip inference; errors fail.
+        Cursor pagination, pruning, and ordinary aggregations cannot be combined
+        with evaluation. A reranker may order the candidates first (candidates
+        scope only). NULL inputs skip inference; errors fail.
+        Evaluation working memory is bounded at 64 MiB per request; exceeding it
+        fails with a decision limit error instead of returning partial results.
+        Embedded storage queries reject evaluation.
       properties:
         graph_query:
           type: string
           description: Evaluate completed bindings of this named graph MATCH instead of retrieval hits. Fields use alias.document.path or alias.key. Existing graph aggregates cannot be combined with this stage.
         scope: {type: string, enum: [candidates, matches]}
+        aggregation_scope:
+          type: string
+          enum: [accepted, evaluated]
+          description: Rows evaluation aggregations count. `accepted` (default) counts rows `where` accepts; `evaluated` counts every evaluated row, so `where` narrows hits but not facets.
         candidate_count: {type: integer, minimum: 1, maximum: 10000}
         max_rows: {type: integer, minimum: 1, maximum: 10000}
         compute:
@@ -10885,6 +10943,13 @@ components:
           maxProperties: 64
           additionalProperties:
             $ref: "#/components/schemas/QueryExpression"
+        projection:
+          type: object
+          minProperties: 1
+          maxProperties: 64
+          additionalProperties:
+            $ref: "#/components/schemas/ProjectionExpression"
+          description: Pure named values in the `select` grammar, computed on the SQL scalar engine before `compute`. `compute`, `where`, `order_by` and `aggregations` may reference them. Requires `compute` or `projection`; not valid with `graph_query`.
         where:
           type: object
           description: Exactly one of eq, neq, lt, lte, gt, gte (two expressions), is_null (expression), not (predicate), and, or (predicate arrays). Comparisons propagate NULL.
@@ -11007,6 +11072,13 @@ components:
       additionalProperties: false
       description: Execution controls; these affect admitted work, never predicate meaning or read freshness.
       properties:
+        timeout_ms:
+          type: integer
+          minimum: 0
+          description: Query deadline in milliseconds; replaces top-level `timeout_ms`.
+        profile:
+          type: boolean
+          description: Include per-phase execution profiling; replaces top-level `profile`.
         value_verification:
           $ref: '#/components/schemas/ValueVerification'
     QueryRequest: # Based on remoteindex.Query
@@ -11107,6 +11179,11 @@ components:
                     required: [children]
               - anyOf:
                   - required: [query]
+                  - required: [retrievers]
+                  - required: [fusion]
+                  - required: [rerank]
+                  - required: [post_filter]
+                  - required: [graph]
                   - required: [full_text_search]
                   - required: [full_text_index]
                   - required: [exclusion_query]
@@ -11126,11 +11203,9 @@ components:
                   - required: [reranker]
                   - required: [graph_metric]
                   - required: [graph_metric_rerank]
-                  - required: [analyses]
                   - required: [highlight]
                   - required: [aggregations]
                   - required: [graph_queries]
-                  - required: [document_renderer]
                   - required: [pruner]
                   - required: [evaluate]
                   - required: [join]
@@ -11181,6 +11256,75 @@ components:
               must_not:
                 - exists:
                     path: /deleted_at
+        retrievers:
+          type: object
+          minProperties: 1
+          maxProperties: 16
+          additionalProperties:
+            $ref: "#/components/schemas/QueryRetriever"
+          description: |
+            Named ranked sources. Each retriever produces one ranked list; with several,
+            `fusion` combines them. When retrievers are present, `query` decides
+            membership only and never scores. Replaces `full_text_search`,
+            `full_text_index`, `semantic_search`, `embeddings`, `indexes`,
+            `embedding_template`, `search_effort`, `distance_under`, `distance_over`
+            and `graph_metric`, which remain accepted as aliases through v0.4 but may
+            not be combined with `retrievers`. Graph operations reference a
+            retriever's list as `$retrievers.<name>`.
+          example:
+            title_and_body:
+              text:
+                query: {match: {field: body, text: "raft snapshots"}}
+            body_vectors:
+              semantic: {index: body_embedding, text: "raft snapshots", k: 100}
+        fusion:
+          $ref: "#/components/schemas/QueryFusion"
+        rerank:
+          type: array
+          minItems: 1
+          maxItems: 3
+          items:
+            $ref: "#/components/schemas/QueryRerankStage"
+          description: |
+            Ordered stages over the fused candidates, each at most once, run in the
+            order given: a `graph_metric` blend, a `model` cross-encoder and an
+            `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the
+            candidate window of `evaluate`.
+        computed:
+          type: object
+          minProperties: 1
+          maxProperties: 64
+          x-zig-type: std.json.Value
+          x-go-type-skip-optional-pointer: false
+          additionalProperties:
+            type: object
+            x-zig-type: std.json.Value
+            additionalProperties: true
+          description: |
+            Named computed values returned in `_computed`, in the `select` grammar
+            (ProjectionExpression). Pure expressions run after paging. Inference calls
+            (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional
+            arguments of the SQL functions, for example
+            `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"},
+            {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values
+            that `post_filter`, `order_by` or an aggregation reference run over the
+            candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path
+            `_computed.<name>`. Replaces `select` and `evaluate.compute`.
+        post_filter:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          description: |
+            Predicate over computed values, applied after ranking and after
+            aggregations, as in Elasticsearch: hits are filtered, facet counts are
+            not. Requires an `evaluate` rerank stage. Uses the `evaluate.where`
+            grammar.
+        graph:
+          $ref: "indexes.yaml#/components/schemas/GraphQueries"
+          description: |
+            Named graph operations; replaces `graph_queries`. Start selectors may
+            reference `$hits` (the final page), `$fused` (fused candidates before
+            reranking), `$retrievers.<name>` and `$graph.<name>`.
         full_text_search:
           $ref: "#/components/schemas/RawQuery"
           description: |
@@ -11269,10 +11413,11 @@ components:
           example: ["title_body_nomic", "description_embedding"]
         filter_prefix:
           type: string
-          format: byte
           description: |
             Filter results by key prefix. Only returns documents whose keys start with this string.
-            Applied before scoring to improve performance.
+            Applied before scoring to improve performance. The prefix is the literal key text,
+            not base64. Prefer `{"prefix": {"field": "_id", "value": "tenant:acme:"}}` inside
+            `query`, which lowers to this field.
 
             Common use cases:
             - Multi-tenant filtering: `"tenant:acme:"`
@@ -11556,6 +11701,8 @@ components:
             (often 50-100) and use the query `limit` for the final page size. Antfly
             retrieves and globally merges that window, calls the reranker once, then
             applies pruning, offset, and limit at the coordinator.
+            Embedded storage queries (Antfly Lite and the C API) have no coordinator
+            and reject `reranker`.
 
             Example:
             ```json
@@ -11588,8 +11735,6 @@ components:
             valid for pagerank metrics with metric_freshness=fresh.
             Caller-supplied seed_nodes always take precedence and are never
             overwritten.
-        analyses:
-          $ref: "#/components/schemas/Analyses"
         graph_queries:
           $ref: "indexes.yaml#/components/schemas/GraphQueries"
           description: |
@@ -11602,12 +11747,6 @@ components:
             versioned policy published in the GraphIdentifier schema.
             Put multiple counts over one pattern in the same `match` return
             object so they share one complete anchor scan.
-        document_renderer:
-          type: string
-          description: |
-            Not supported on queries, which do not generate text; requests that
-            set it are rejected. Set `document_renderer` on a retrieval agent
-            request to control how documents appear in the generation prompt.
         pruner:
           $ref: "indexes.yaml#/components/schemas/Pruner"
           description: |
@@ -11617,6 +11756,7 @@ components:
             results that are significantly worse than top matches. It runs once
             on globally merged results, after optional reranking and before the
             final offset/limit page is selected.
+            Embedded storage queries (Antfly Lite and the C API) reject `pruner`.
 
             **Common patterns:**
             - RAG queries: Use `max_score_gap_percent: 30` to stop at quality drop-offs
@@ -11726,57 +11866,6 @@ components:
               }
             }
             ```
-    StatefulQueryRequest:
-      description: >-
-        Stateful Antfly query request. Canonical clients use graph_queries;
-        deprecated graph_searches is retained only at the stateful public
-        transport boundary for the v0.2 transition window.
-      allOf:
-        - $ref: '#/components/schemas/QueryRequest'
-        - type: object
-          not:
-            anyOf:
-              - description: Use graph_queries or deprecated graph_searches, never both.
-                required: [graph_queries, graph_searches]
-              - description: Canonical graph_queries return typed results and cannot use the legacy hit expansion adapter.
-                required: [graph_queries, expand_strategy]
-              - description: Hierarchy child traversal cannot use the legacy graph hit expansion adapter.
-                allOf:
-                  - required: [hierarchy]
-                    properties:
-                      hierarchy:
-                        required: [children]
-                  - anyOf:
-                      - required: [graph_searches]
-                      - required: [expand_strategy]
-          properties:
-            graph_searches:
-              deprecated: true
-              type: object
-              maxProperties: 64
-              additionalProperties:
-                $ref: "indexes.yaml#/components/schemas/LegacyGraphQuery"
-              description: |
-                Deprecated compatibility alias for the v0.2 graph query contract.
-                Use `graph_queries`; requests containing both fields are rejected.
-                Legacy operation names remain opaque and byte-for-byte compatible;
-                canonical GraphIdentifier rules apply only to `graph_queries`.
-                The request-wide limit of 64 operations also applies here to bound
-                execution work during the compatibility window.
-            expand_strategy:
-              deprecated: true
-              type: string
-              enum:
-                - union
-                - intersection
-              description: |
-                Deprecated compatibility behavior for `graph_searches`. Canonical
-                `graph_queries` return independently typed, potentially table-qualified
-                identities and cannot be combined with this field.
-
-                Strategy for merging legacy graph results with search results:
-                - union: Include nodes from both search and graph results
-                - intersection: Only include nodes appearing in both
     ComposedTableSource:
       type: object
       additionalProperties: false
@@ -11981,7 +12070,7 @@ components:
     GlobalStatefulQueryRequest:
       description: A stateful global query. Specify a table target or a composed source.
       allOf:
-        - $ref: '#/components/schemas/StatefulQueryRequest'
+        - $ref: '#/components/schemas/QueryRequest'
         - type: object
           properties:
             table:
@@ -11997,14 +12086,6 @@ components:
             source_cursor:
               type: string
               description: Opaque composed continuation retaining per-leaf native generations or archive publications and accepted WAL cuts for the configured retention period from their creation (default five minutes; maximum one hour). Publication and restart preserve the cut. Authorization, policy, recipe, source and table incarnation changes invalidate it. Leaf search_after/search_before tuples are unsupported.
-    Analyses:
-      x-go-type-skip-optional-pointer: false
-      type: object
-      properties:
-        pca:
-          type: boolean
-        tsne:
-          type: boolean
     JoinClause:
       type: object
       description: |
@@ -12110,8 +12191,7 @@ components:
           description: Antfly query to filter rows before joining.
         filter_prefix:
           type: string
-          format: byte
-          description: Key prefix filter for the table.
+          description: Key prefix filter for the table, as literal key text.
         limit:
           type: integer
           description: Maximum number of rows to include from this table.
@@ -12564,22 +12644,6 @@ components:
         avg_size:
           type: integer
           description: Average size in bytes for variable-length fields.
-    AnalysesResult:
-      x-go-type-skip-optional-pointer: false
-      type: object
-      properties:
-        pca:
-          type: array
-          items:
-            type: number
-            format: float
-            x-go-type: float64
-        tsne:
-          type: array
-          items:
-            type: number
-            format: float
-            x-go-type: float64
     HierarchyArtifactSource:
       type: object
       additionalProperties: false
@@ -12773,12 +12837,6 @@ components:
         revision:
           type: string
           description: Composite source hierarchy revision to which the position and cursor are bound.
-        chunks:
-          type: array
-          deprecated: true
-          description: Deprecated child chunk hits included by the v0.2-compatible implicit source rollup.
-          items:
-            $ref: "#/components/schemas/HierarchyMatchHit"
 
     QueryScoreDetails:
       type: object
@@ -12854,8 +12912,10 @@ components:
         authorization and retained source revision as value reads. Metadata may
         accelerate them; unsupported/old metadata falls back to ordinary reads.
         Untaken CASE branches do not load fields or evaluate erroring calls.
-        Supported binary nodes include eq, neq, lt, lte, gt, gte, is_distinct_from,
-        is_not_distinct_from, and, or, add, subtract, multiply, divide and concat.
+        Supported binary nodes are eq, neq, lt, lte, gt, gte, is_distinct_from,
+        is_not_distinct_from, and, or, add, subtract, multiply, divide, modulo,
+        concat, like, ilike, json_get and json_text. like and ilike follow SQL
+        LIKE and ILIKE; json_get and json_text follow the SQL -> and ->> operators.
         Expressions are limited to depth 64 including referenced aliases, and
         8192 nodes per request. Alias dependencies are acyclic; each alias is a
         requested output and is evaluated once per row.
@@ -12912,7 +12972,12 @@ components:
         subtract: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
         multiply: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
         divide: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        modulo: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
         concat: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        like: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        ilike: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        json_get: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        json_text: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
     QueryHit:
       type: object
       description: A single query result hit
@@ -12973,8 +13038,6 @@ components:
             group includes nested matches. Standard fields include `level`,
             `parent_doc_key`, optional `parent_unit_id`, `artifact` or `matched_artifact`, `matches`, and
             `ancestors` with response-local or requested DB-backed source/unit context when available.
-            V0.2-compatible implicit rollup requests continue to use the deprecated
-            `chunks` field instead of `matches`.
         _sort:
           type: array
           items: {}
@@ -13106,20 +13169,9 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/QueryResult"
-    StatefulQueryResponses:
-      type: object
-      description: >-
-        Responses from the stateful compatibility transport. Canonical requests
-        still produce canonical graph result variants; deprecated graph_searches
-        may produce LegacyGraphSearchResult values during the transition window.
-      properties:
-        responses:
-          type: array
-          items:
-            $ref: "#/components/schemas/StatefulQueryResult"
     QueryResultBase:
       type: object
-      description: Fields shared by canonical and stateful query result envelopes.
+      description: Fields returned by a query operation.
       required:
         - took
         - status
@@ -13155,11 +13207,6 @@ components:
           description: |
             Aggregation results keyed by the user-defined aggregation names from the request.
             Contains computed metrics or buckets depending on the aggregation type.
-        analyses:
-          type: object
-          additionalProperties:
-            $ref: "#/components/schemas/AnalysesResult"
-          description: Analysis results like PCA and t-SNE per index embeddings.
         graph_metric_results:
           type: object
           additionalProperties:
@@ -13194,14 +13241,6 @@ components:
           properties:
             graph_results:
               $ref: "indexes.yaml#/components/schemas/GraphQueryResults"
-    StatefulQueryResult:
-      description: Result emitted by the stateful compatibility transport.
-      allOf:
-        - $ref: "#/components/schemas/QueryResultBase"
-        - type: object
-          properties:
-            graph_results:
-              $ref: "indexes.yaml#/components/schemas/StatefulGraphQueryResults"
     LinearMergePageStatus:
       type: string
       enum:
@@ -13425,26 +13464,6 @@ components:
         count:
           type: integer
           description: Total number of edges returned
-    TraverseResponse:
-      type: object
-      properties:
-        results:
-          type: array
-          items:
-            $ref: "#/components/schemas/TraversalResult"
-        count:
-          type: integer
-          description: Total number of results
-    PathFindWeightMode:
-      $ref: "indexes.yaml#/components/schemas/PathFindWeightMode"
-    PathFindRequest:
-      $ref: "indexes.yaml#/components/schemas/PathFindRequest"
-    PathFindResult:
-      $ref: "indexes.yaml#/components/schemas/PathFindResult"
-    Path:
-      $ref: "indexes.yaml#/components/schemas/Path"
-    PathEdge:
-      $ref: "indexes.yaml#/components/schemas/PathEdge"
     ForeignSource:
       type: object
       required:
@@ -13973,12 +13992,6 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/QueryUnprocessableError"
-    HierarchyCursorStale:
-      description: Deprecated response component retained for generated-client source compatibility; query endpoints now use QueryConflict
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/HierarchyCursorStaleError"
     QueryConflict:
       description: The retained query snapshot is unavailable, the pinned hierarchy or table topology changed, or a requested source artifact failed publication
       content:
@@ -16622,21 +16635,10 @@ paths:
       responses:
         "200":
           description: Query successful
-          headers:
-            Deprecation:
-              description: |
-                RFC 9745 structured deprecation date. Stateful Antfly emits
-                this header when a successful request used the deprecated
-                `graph_searches` field; canonical requests and canonical-only
-                serverless surfaces omit it.
-              schema:
-                type: string
-                pattern: '^@[0-9]+$'
-                example: '@1787702400'
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StatefulQueryResponses"
+                $ref: "#/components/schemas/QueryResponses"
         "400":
           description: Invalid query request
           content:
@@ -17294,7 +17296,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/StatefulQueryRequest" # Table name in path takes precedence
+              $ref: "#/components/schemas/QueryRequest" # Table name in path takes precedence
           application/x-ndjson:
             schema:
               type: string
@@ -17302,21 +17304,10 @@ paths:
       responses:
         "200":
           description: Query successful
-          headers:
-            Deprecation:
-              description: |
-                RFC 9745 structured deprecation date. Stateful Antfly emits
-                this header when a successful request used the deprecated
-                `graph_searches` field; canonical requests and canonical-only
-                serverless surfaces omit it.
-              schema:
-                type: string
-                pattern: '^@[0-9]+$'
-                example: '@1787702400'
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StatefulQueryResponses"
+                $ref: "#/components/schemas/QueryResponses"
         "400":
           $ref: "#/components/responses/BadRequest"
         "409":
@@ -18773,7 +18764,7 @@ paths:
       description: |
         Registers a table-level generated artifact definition. Reusing the same
         artifact name replaces the existing mapping.
-        Omitting all producer fields (producer, producer_json and transcriber)
+        Omitting all producer fields (producer and transcriber)
         on an existing same-kind artifact retains its admitted producer. Supplying
         any one of these fields explicitly replaces the producer; mutually
         exclusive spellings cannot be combined. Execution-policy updates persist
@@ -20590,7 +20581,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/StatefulQueryRequest"
+              $ref: "#/components/schemas/QueryRequest"
           application/x-ndjson:
             schema:
               type: string

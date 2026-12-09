@@ -322,15 +322,10 @@ fn runChunk(
     const batch = rows.len;
     const seq = prepared[rows[batch - 1]].ids.len;
     const ids = try chunk.alloc(i64, batch * seq);
-    @memset(ids, pad);
     const mask = try chunk.alloc(i64, ids.len);
-    @memset(mask, 0);
     const readout = try chunk.alloc(i64, batch);
     for (rows, 0..) |row, b| {
-        const source = prepared[row].ids;
-        for (ids[b * seq ..][0..source.len], source) |*dest, id| dest.* = id;
-        @memset(mask[b * seq ..][0..source.len], 1);
-        readout[b] = @intCast(try config.readoutIndex(source.len));
+        readout[b] = try prompt.packReadoutRow(config, prepared[row].ids, pad, ids[b * seq ..][0..seq], mask[b * seq ..][0..seq]);
     }
     var inputs: [3]Tensor = undefined;
     var initialized: usize = 0;

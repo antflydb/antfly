@@ -37,6 +37,7 @@ const native_generate = @import("native_generate.zig");
 const tokenizer_mod = @import("inference_tokenizer");
 const ops = @import("ops/ops.zig");
 
+const Qwen4 = @import("architectures/qwen4_session.zig");
 const print = std.debug.print;
 
 const default_max_tokens: i32 = 512;
@@ -48,10 +49,11 @@ const context_slack_tokens: usize = 64;
 
 const Options = struct {
     model: []const u8,
+    reasoning_effort: ?Qwen4.Effort = null,
     backend: native_backend_choice.Choice = .auto,
     max_tokens: i32 = default_max_tokens,
     max_context: usize = 0,
-    temperature: f32 = 0.7,
+    temperature: ?f32 = null,
     top_p: f32 = 0.95,
     top_k: i32 = 64,
     repetition_penalty: f32 = 1.0,
@@ -67,16 +69,18 @@ const Options = struct {
 
 /// Sampling parameters the REPL can mutate via `/set`.
 const ChatParams = struct {
+    reasoning_effort: ?Qwen4.Effort = null,
     max_tokens: i32,
     temperature: f32,
     top_p: f32,
     top_k: i32,
     repetition_penalty: f32,
 
-    fn fromOptions(opts: Options) ChatParams {
+    fn fromOptions(opts: Options, default_temperature: f32) ChatParams {
         return .{
+            .reasoning_effort = opts.reasoning_effort,
             .max_tokens = opts.max_tokens,
-            .temperature = opts.temperature,
+            .temperature = opts.temperature orelse default_temperature,
             .top_p = opts.top_p,
             .top_k = opts.top_k,
             .repetition_penalty = opts.repetition_penalty,
@@ -122,7 +126,9 @@ fn classifyReplLine(line: []const u8) ReplLine {
 }
 
 fn applySet(params: *ChatParams, param: []const u8, value: []const u8) !void {
-    if (std.mem.eql(u8, param, "temperature")) {
+    if (std.mem.eql(u8, param, "reasoning-effort") or std.mem.eql(u8, param, "reasoning_effort")) {
+        params.reasoning_effort = std.meta.stringToEnum(Qwen4.Effort, value) orelse return error.InvalidParamValue;
+    } else if (std.mem.eql(u8, param, "temperature")) {
         const parsed = try std.fmt.parseFloat(f32, value);
         if (!std.math.isFinite(parsed) or parsed < 0 or parsed > 2) return error.InvalidParamValue;
         params.temperature = parsed;
@@ -191,9 +197,13 @@ const ChatHistory = struct {
         try self.messages.append(self.arena.allocator(), .{ .role = "user", .content = owned });
     }
 
-    fn appendAssistant(self: *ChatHistory, text: []const u8) !void {
+    fn appendAssistant(self: *ChatHistory, text: []const u8, reasoning: ?[]const u8) !void {
         const owned = try self.arena.allocator().dupe(u8, text);
-        try self.messages.append(self.arena.allocator(), .{ .role = "assistant", .content = owned });
+        try self.messages.append(self.arena.allocator(), .{
+            .role = "assistant",
+            .content = owned,
+            .reasoning_content = if (reasoning) |value| try self.arena.allocator().dupe(u8, value) else null,
+        });
     }
 
     /// Drop the most recent message (used to roll back a user turn whose
@@ -248,8 +258,11 @@ const ChatHistory = struct {
             try retained.append(replacement_allocator, .{ .role = "system", .content = sys });
         }
         for (self.messages.items[retained_start..]) |msg| {
-            const content = try replacement_allocator.dupe(u8, msg.content);
-            try retained.append(replacement_allocator, .{ .role = msg.role, .content = content });
+            try retained.append(replacement_allocator, .{
+                .role = msg.role,
+                .content = try replacement_allocator.dupe(u8, msg.content),
+                .reasoning_content = if (msg.reasoning_content) |thought| try replacement_allocator.dupe(u8, thought) else null,
+            });
         }
 
         self.arena.deinit();
@@ -339,38 +352,17 @@ fn resolveModelDir(allocator: std.mem.Allocator, io: std.Io, opts: Options) ![]c
     };
 
     const models_dir = opts.models_dir orelse defaultModelsDir(allocator);
-    const dest = try registry_mod.modelInstallDirAlloc(allocator, models_dir, ref);
-    errdefer allocator.free(dest);
-
-    const dir_exists = if (std.Io.Dir.cwd().access(io, dest, .{})) |_| true else |_| false;
-    const installed = switch (registry_mod.download.managedDownloadState(allocator, io, dest)) {
-        .complete => if (std.mem.eql(u8, ref.variant, "auto"))
-            true
-        else if (registry_mod.download.managedDownloadMatchesSource(
-            allocator,
-            io,
-            dest,
-            ref.owner,
-            ref.name,
-            ref.variant,
-        ))
-            true
-        else
-            return error.ManagedModelIdentityMismatch,
-        // Directories not created by `pull` (hand-placed models) have no
-        // receipt; trust them when they exist.
-        .unmanaged => dir_exists,
-        .incomplete => false,
-    };
-    if (!installed) {
-        const token = opts.hf_token orelse platform.env.getenv("HF_TOKEN");
-        print("pulling {s}...\n", .{ref_str});
-        var reg = registry_mod.ModelRegistry.init(allocator, models_dir);
-        defer reg.deinit();
-        try reg.pull(io, ref_str, .{ .token = token }, null, null, .auto);
-        print("pull complete.\n", .{});
-    }
-    return dest;
+    // An installation of exactly this reference, in the repository container
+    // or at its pre-container location. Hand-placed directories at the
+    // install location are trusted as before.
+    if (try registry_mod.installedModelDirAlloc(allocator, io, models_dir, ref)) |installed| return installed;
+    const token = opts.hf_token orelse platform.env.getenv("HF_TOKEN");
+    print("pulling {s}...\n", .{ref_str});
+    var reg = registry_mod.ModelRegistry.init(allocator, models_dir);
+    defer reg.deinit();
+    try reg.pull(io, ref_str, .{ .token = token }, null, null, .auto);
+    print("pull complete.\n", .{});
+    return (try registry_mod.installedModelDirAlloc(allocator, io, models_dir, ref)) orelse error.ModelNotFound;
 }
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -468,6 +460,7 @@ const LocalChatSession = struct {
     }
 
     fn runTurn(self: *LocalChatSession, history: *ChatHistory, params: ChatParams) !void {
+        if (params.reasoning_effort != null) return error.UnsupportedReasoningEffort;
         var turn_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer turn_arena.deinit();
         const turn_allocator = turn_arena.allocator();
@@ -514,24 +507,7 @@ const LocalChatSession = struct {
             .repetition_penalty = params.repetition_penalty,
         };
 
-        const turn_started_at = std.Io.Timestamp.now(self.io, .awake);
-        var result = try pipeline.generateStreaming(messages, config, @ptrCast(&printer), StreamPrinter.onToken);
-        defer result.deinit();
-        const turn_finished_at = std.Io.Timestamp.now(self.io, .awake);
-        if (!printer.wrote_text and result.text.len > 0) {
-            print("{s}", .{result.text});
-        }
-        if (!printer.wrote_text and result.text.len == 0 and result.tokens_used > 0) {
-            printDim(self.ansi, "(the model produced {d} private thought-channel tokens and no public reply)", .{result.tokens_used});
-        }
-        print("\n", .{});
-
-        const interrupted = chat_interrupt.load(.acquire);
-        const ttft_ms: ?u64 = if (printer.first_token_at) |at| durationMillis(turn_started_at, at) else null;
-        printTurnFooter(self.ansi, &result, ttft_ms, durationMillis(turn_started_at, turn_finished_at), interrupted);
-        chat_interrupt.store(false, .release);
-
-        try history.appendAssistant(result.text);
+        try streamLocalTurn(self.io, self.ansi, history, &printer, &pipeline, messages, config);
     }
 
     fn showInfo(self: *LocalChatSession, params: ChatParams) void {
@@ -551,6 +527,69 @@ const LocalChatSession = struct {
             params.repetition_penalty,
         });
         print("prompt cache: unavailable in streaming chat\n", .{});
+    }
+};
+
+fn streamLocalTurn(io: std.Io, ansi: bool, history: *ChatHistory, printer: *StreamPrinter, pipeline: anytype, messages: []const generation.Message, config: generation.GenerationConfig) !void {
+    const turn_started_at = std.Io.Timestamp.now(io, .awake);
+    var result = pipeline.generateStreaming(messages, config, @ptrCast(printer), StreamPrinter.onToken) catch |err| {
+        if (err == error.Cancelled and chat_interrupt.load(.acquire)) return error.ChatInterrupted;
+        return err;
+    };
+    defer result.deinit();
+    const turn_finished_at = std.Io.Timestamp.now(io, .awake);
+    if (!printer.wrote_text and result.text.len > 0) {
+        print("{s}", .{result.text});
+    }
+    if (!printer.wrote_text and result.text.len == 0 and result.tokens_used > 0) {
+        printDim(ansi, "(the model produced {d} private thought-channel tokens and no public reply)", .{result.tokens_used});
+    }
+    print("\n", .{});
+
+    const interrupted = chat_interrupt.load(.acquire);
+    const ttft_ms: ?u64 = if (printer.first_token_at) |at| durationMillis(turn_started_at, at) else null;
+    printTurnFooter(ansi, &result, ttft_ms, durationMillis(turn_started_at, turn_finished_at), interrupted);
+    chat_interrupt.store(false, .release);
+
+    try history.appendAssistant(result.text, result.reasoning_text);
+}
+
+const Qwen4ChatSession = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model: *model_manager_mod.LoadedModel,
+    resident: *Qwen4.Runtime,
+    max_context: usize,
+
+    fn runTurn(self: *@This(), history: *ChatHistory, params: ChatParams) !void {
+        const output: usize = @intCast(params.max_tokens);
+        if (output > self.max_context) return error.InferenceInputTokensExceeded;
+        const config: generation.GenerationConfig = .{
+            .max_tokens = params.max_tokens,
+            .temperature = params.temperature,
+            .repetition_penalty = params.repetition_penalty,
+            .reasoning_effort = if (params.reasoning_effort) |level| .{ .string = @tagName(level) } else null,
+        };
+        var messages = std.ArrayListUnmanaged(generation.Message).empty;
+        defer messages.deinit(self.allocator);
+        var pipeline = while (true) {
+            try history.collectVisible(self.allocator, &messages);
+            break Qwen4.Pipeline.init(self.allocator, self.resident, self.model.session, self.model.getTokenizer(), .{}, messages.items, config, self.max_context - output + 1) catch |err| {
+                if (err != error.InferenceInputTokensExceeded) return err;
+                const drop = history.nextTrimDrop() orelse return err;
+                try history.trimOldest(drop);
+                continue;
+            };
+        };
+        defer pipeline.deinit();
+        var printer = StreamPrinter{ .io = self.io };
+        pipeline.continue_ctx = @ptrCast(&printer);
+        pipeline.continue_fn = StreamPrinter.shouldContinue;
+        try streamLocalTurn(self.io, supportsAnsi(self.io), history, &printer, &pipeline, messages.items, config);
+    }
+
+    fn showInfo(self: *@This(), params: ChatParams) void {
+        print("Qwen4 CUDA, context {d}, reasoning effort {s}, max tokens {d}\n", .{ self.max_context, @tagName(params.reasoning_effort orelse .off), params.max_tokens });
     }
 };
 
@@ -619,7 +658,7 @@ fn printReplHelp() void {
         \\slash commands:
         \\  /bye, /exit, /quit      leave the chat
         \\  /clear                  reset conversation history
-        \\  /set <param> <value>    temperature, top-p, top-k, max-tokens, repetition-penalty
+        \\  /set <param> <value>    temperature, top-p, top-k, max-tokens, repetition-penalty, reasoning-effort
         \\  /show                   model, parameter, and prompt-cache info
         \\  /help                   this list
         \\  """                     begin/end multi-line input
@@ -640,6 +679,24 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     print("loading {s}...\n", .{model_dir});
     const model = try model_manager.loadFromDir(model_dir);
     const load_finished_at = std.Io.Timestamp.now(io, .awake);
+
+    if (comptime build_options.enable_cuda) {
+        if (Qwen4.Runtime.fromSession(model.session)) |resident| {
+            var session = Qwen4ChatSession{
+                .allocator = allocator,
+                .io = io,
+                .model = model,
+                .resident = resident,
+                .max_context = @min(if (opts.max_context == 0) hard_max_context else opts.max_context, @import("architectures/qwen4_graph.zig").max_ctx),
+            };
+            var history = try ChatHistory.init(allocator, opts.system);
+            defer history.deinit();
+            var params = ChatParams.fromOptions(opts, 0);
+            installSigintHandler();
+            session.showInfo(params);
+            return runRepl(allocator, io, &history, &params, &session);
+        }
+    }
 
     const gpt_config = session_factory.getGptConfig(model.session) orelse {
         print("{s} is not a generative model\n", .{model_dir});
@@ -746,7 +803,7 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
 
     var history = try ChatHistory.init(allocator, opts.system);
     defer history.deinit();
-    var params = ChatParams.fromOptions(opts);
+    var params = ChatParams.fromOptions(opts, 0.7);
 
     installSigintHandler();
     try runRepl(allocator, io, &history, &params, &session);
@@ -816,7 +873,7 @@ fn runRepl(
                 .help => printReplHelp(),
                 .set => |set| {
                     applySet(params, set.param, set.value) catch {
-                        print("usage: /set <temperature|top-p|top-k|max-tokens|repetition-penalty> <value>\n", .{});
+                        print("usage: /set <temperature|top-p|top-k|max-tokens|repetition-penalty|reasoning-effort> <value>\n", .{});
                         continue;
                     };
                     print("{s} = {s}\n", .{ set.param, set.value });
@@ -882,7 +939,7 @@ const ServerChatSession = struct {
     /// token, with fixed room for chat-template role markers per message.
     fn estimatedPromptTokenUpperBound(messages: []const generation.Message) usize {
         var total: usize = 32;
-        for (messages) |msg| total +|= msg.content.len +| 16;
+        for (messages) |msg| total +|= msg.textBytes() +| 16;
         return total;
     }
 
@@ -932,16 +989,20 @@ const ServerChatSession = struct {
             messages[i] = .{
                 .role = role,
                 .content = .{ .string = msg.content },
+                .reasoning_content = msg.reasoning_content,
             };
         }
 
         const request = makeServerGenerateRequest(self.model_name, messages, params, self.backend);
         const body = try httpx.json.Json.stringify(turn_allocator, request);
 
+        var thought = std.ArrayListUnmanaged(u8).empty;
+        defer thought.deinit(self.allocator);
         var capture = std.ArrayListUnmanaged(u8).empty;
         var stream_writer = native_generate.ServerGenerateSseWriter{
             .allocator = self.allocator,
             .capture = &capture,
+            .reasoning_capture = &thought,
         };
         defer capture.deinit(self.allocator);
         defer stream_writer.deinit();
@@ -955,7 +1016,7 @@ const ServerChatSession = struct {
             printDim(self.ansi, "({d}ms \u{b7} interrupted)\n", .{durationMillis(started_at, finished_at)});
             chat_interrupt.store(false, .release);
             if (capture.items.len == 0) return error.ChatInterrupted;
-            try history.appendAssistant(capture.items);
+            try history.appendAssistant(capture.items, if (thought.items.len == 0) null else thought.items);
             return;
         };
         defer resp.deinit();
@@ -977,10 +1038,11 @@ const ServerChatSession = struct {
         const finish_reason = if (stream_writer.finish_reason) |reason| @tagName(reason) else "unknown";
         printDim(self.ansi, "({d}ms \u{b7} {s})\n", .{ durationMillis(started_at, finished_at), finish_reason });
 
-        try history.appendAssistant(capture.items);
+        try history.appendAssistant(capture.items, if (thought.items.len == 0) null else thought.items);
     }
 
     fn showInfo(self: *ServerChatSession, params: ChatParams) void {
+        if (params.reasoning_effort) |level| print("reasoning effort: {s}\n", .{@tagName(level)});
         print("server: {s}\n", .{self.url});
         print("model: {s}\n", .{self.model_name});
         print("backend: {s}  context: {d}\n", .{
@@ -1022,6 +1084,7 @@ fn makeServerGenerateRequest(
         .top_k = params.top_k,
         .repetition_penalty = params.repetition_penalty,
         .backend = serverBackendOverride(backend),
+        .reasoning_effort = if (params.reasoning_effort) |level| .{ .string = @tagName(level) } else null,
         .stream = true,
     };
 }
@@ -1055,7 +1118,7 @@ fn runServerChat(allocator: std.mem.Allocator, io: std.Io, opts: Options, server
 
     var history = try ChatHistory.init(allocator, opts.system);
     defer history.deinit();
-    var params = ChatParams.fromOptions(opts);
+    var params = ChatParams.fromOptions(opts, if (opts.reasoning_effort != null) 0 else 0.7);
 
     print("chatting with {s} via {s}. Type /help for commands, /bye to exit.\n", .{ model_name, server_url });
     installSigintHandler();
@@ -1090,11 +1153,16 @@ fn parseArgs(args: []const []const u8) !Options {
             if (i >= args.len) return error.InvalidArguments;
             opts.max_context = try std.fmt.parseInt(usize, args[i], 10);
             if (opts.max_context < 256 or opts.max_context > hard_max_context) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--reasoning-effort")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.reasoning_effort = std.meta.stringToEnum(Qwen4.Effort, args[i]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--temperature")) {
             i += 1;
             if (i >= args.len) return error.MissingTemperature;
-            opts.temperature = try std.fmt.parseFloat(f32, args[i]);
-            if (!std.math.isFinite(opts.temperature) or opts.temperature < 0 or opts.temperature > 2) return error.InvalidArguments;
+            const temperature = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(temperature) or temperature < 0 or temperature > 2) return error.InvalidArguments;
+            opts.temperature = temperature;
         } else if (std.mem.eql(u8, arg, "--top-p")) {
             i += 1;
             if (i >= args.len) return error.MissingTopP;
@@ -1157,7 +1225,8 @@ fn printUsage() void {
         \\  --max-tokens <n>          per-turn response limit (default: 512)
         \\  --max-context <n>         context window budget in tokens
         \\                            (default: min(model context, 8192))
-        \\  --temperature <float>     sampling temperature (default: 0.7; 0 = greedy)
+        \\  --reasoning-effort <level>  Qwen4 thinking (off, low, high, xhigh)
+        \\  --temperature <float>     sampling temperature (Qwen4 local or explicit effort: 0; otherwise 0.7)
         \\  --top-p <float>           nucleus sampling (default: 0.95)
         \\  --top-k <n>               top-k sampling (default: 64)
         \\  --repetition-penalty <f>  repetition penalty (default: 1.0)
@@ -1208,6 +1277,9 @@ test "applySet validates parameters and values" {
     };
     try applySet(&params, "temperature", "0.2");
     try std.testing.expectApproxEqAbs(@as(f32, 0.2), params.temperature, 0.0001);
+    try applySet(&params, "reasoning-effort", "low");
+    try std.testing.expectEqual(Qwen4.Effort.low, params.reasoning_effort.?);
+    try std.testing.expectError(error.InvalidParamValue, applySet(&params, "reasoning-effort", "medium"));
     try applySet(&params, "top-p", "0.9");
     try std.testing.expectApproxEqAbs(@as(f32, 0.9), params.top_p, 0.0001);
     try applySet(&params, "top_k", "40");
@@ -1232,7 +1304,7 @@ test "ChatHistory keeps the system message across clear and trims in pairs" {
 
     try std.testing.expectEqual(@as(usize, 1), history.messages.items.len);
     try history.appendUser("first question");
-    try history.appendAssistant("first answer");
+    try history.appendAssistant("first answer", null);
     try history.appendUser("second question");
     try std.testing.expectEqual(@as(usize, 4), history.messages.items.len);
     try std.testing.expectEqual(@as(usize, 4), history.visibleCount());
@@ -1261,6 +1333,18 @@ test "ChatHistory keeps the system message across clear and trims in pairs" {
     try std.testing.expectEqual(@as(usize, 1), history.start);
 }
 
+test "ChatHistory preserves retained reasoning when trimming older turns" {
+    var history = try ChatHistory.init(std.testing.allocator, null);
+    defer history.deinit();
+    try history.appendUser("first");
+    try history.appendAssistant("one", "first thought");
+    try history.appendUser("second");
+    try history.appendAssistant("two", "second thought");
+    try history.appendUser("third");
+    try history.trimOldest(history.nextTrimDrop().?);
+    try std.testing.expectEqualStrings("second thought", history.messages.items[1].reasoning_content.?);
+}
+
 test "ChatHistory without system prompt trims single leading messages" {
     var history = try ChatHistory.init(std.testing.allocator, null);
     defer history.deinit();
@@ -1269,7 +1353,7 @@ test "ChatHistory without system prompt trims single leading messages" {
     try history.appendUser("only question");
     try std.testing.expect(history.nextTrimDrop() == null);
 
-    try history.appendAssistant("answer");
+    try history.appendAssistant("answer", null);
     try history.appendUser("follow-up");
     try std.testing.expectEqual(@as(usize, 2), history.nextTrimDrop().?);
 }
@@ -1289,7 +1373,7 @@ test "parseArgs parses model, flags, and rejects unknown options" {
     });
     try std.testing.expectEqualStrings("gemma4-e2b", opts.model);
     try std.testing.expectEqual(@as(i32, 128), opts.max_tokens);
-    try std.testing.expectApproxEqAbs(@as(f32, 0), opts.temperature, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), opts.temperature.?, 0.0001);
     try std.testing.expectEqualStrings("be brief", opts.system.?);
     try std.testing.expect(opts.prompt_cache);
     try std.testing.expectEqualStrings("http://127.0.0.1:8090", opts.server_url.?);
@@ -1404,7 +1488,7 @@ test "runRepl drives a stub runner through commands and messages" {
             const len = @min(last.content.len, self.last_message.len);
             @memcpy(self.last_message[0..len], last.content[0..len]);
             self.last_message_len = len;
-            try history.appendAssistant("ok");
+            try history.appendAssistant("ok", null);
         }
 
         fn showInfo(self: *@This(), params: ChatParams) void {

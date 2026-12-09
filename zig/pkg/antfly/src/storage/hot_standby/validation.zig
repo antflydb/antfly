@@ -143,7 +143,7 @@ test "storage.hot_standby validation checks identifiers env names and normalized
     try std.testing.expect(!isIdentifier("."));
     try std.testing.expect(!isIdentifier(".."));
 
-    try std.testing.expect(isEnvVarName("ANTFLY_HA_ADMIN_TOKEN"));
+    try std.testing.expect(isEnvVarName("ANTFLY_STANDBY_ADMIN_TOKEN"));
     try std.testing.expect(isEnvVarName("_ANTFLY9"));
     try std.testing.expect(!isEnvVarName("9ANTFLY"));
     try std.testing.expect(!isEnvVarName("ANTFLY-HA"));

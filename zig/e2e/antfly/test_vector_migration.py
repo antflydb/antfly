@@ -135,7 +135,7 @@ def wait_for_ann_refresh(api, table, index, count, query):
         return (
             status.get("runtime_fresh") is True
             and status.get("total_indexed") == count
-            and status.get("readiness", {}).get("complete") is True
+            and status.get("milestones", {}).get("complete", {}).get("reached") is True
             and status.get("hbc_posting", {}).get("refresh_pending") is False
         )
 

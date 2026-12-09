@@ -88,17 +88,87 @@ describe("antflySearch", () => {
 });
 
 describe("server capabilities", () => {
-  it("reuses pg while rejecting implicit catalogs and migration locks", async () => {
+  it("reuses pg with pgwire catalog metadata and explicit migration locks", async () => {
     const pool = vi.fn();
     const dialect = new AntflyPostgresDialect({ pool });
     expect(dialect.createAdapter().supportsTransactionalDdl).toBe(false);
     const db = new Kysely({ dialect });
-    await expect(db.introspection.getTables()).rejects.toThrow("no PostgreSQL system catalogs");
+    expect(db.introspection.getTables).toBeTypeOf("function");
     await expect(
       dialect.createAdapter().acquireMigrationLock(db, { lockTable: "lock", lockRowId: "1" })
     ).rejects.toThrow("require a migrationLock");
     expect(pool).not.toHaveBeenCalled();
     await db.destroy();
+  });
+
+  it.each([
+    true,
+    false,
+  ])("releases the client according to rollback recovery (%s)", async (recovers) => {
+    const release = vi.fn();
+    const failure = Object.assign(new Error("rollback failed"), {
+      code: recovers ? "53300" : "08006",
+    });
+    const query = vi.fn().mockRejectedValueOnce(failure).mockResolvedValue({ rows: [] });
+    const driver = new AntflyPostgresDialect({
+      pool: { connect: async () => ({ query, release }), end: async () => {}, options: {} },
+    }).createDriver();
+    await driver.init();
+    const connection = await driver.acquireConnection();
+    try {
+      if (recovers) await driver.rollbackTransaction(connection);
+      else await expect(driver.rollbackTransaction(connection)).rejects.toBe(failure);
+    } finally {
+      await driver.releaseConnection(connection);
+      await driver.destroy();
+    }
+    expect(release.mock.calls).toEqual(recovers ? [[]] : [[true]]);
+  });
+
+  it("discards a connection whose rollback never replies", async () => {
+    vi.useFakeTimers();
+    const release = vi.fn();
+    const query = vi.fn(() => new Promise<never>(() => {}));
+    const driver = new AntflyPostgresDialect({
+      pool: { connect: async () => ({ query, release }), end: async () => {}, options: {} },
+    }).createDriver();
+    try {
+      await driver.init();
+      const connection = await driver.acquireConnection();
+      const failed = expect(driver.rollbackTransaction(connection)).rejects.toThrow("Timed out");
+      await vi.advanceTimersByTimeAsync(5_000);
+      await failed;
+      expect(release.mock.calls).toEqual([[true]]);
+      await driver.releaseConnection(connection);
+      expect(release.mock.calls).toEqual([[true]]);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      await driver.destroy();
+    }
+  });
+
+  it("evicts a connection when admission rejects rollback through the deadline", async () => {
+    vi.useFakeTimers();
+    const release = vi.fn();
+    const failure = Object.assign(new Error("at capacity"), { code: "53300" });
+    const query = vi.fn().mockRejectedValue(failure);
+    const driver = new AntflyPostgresDialect({
+      pool: { connect: async () => ({ query, release }), end: async () => {}, options: {} },
+    }).createDriver();
+    try {
+      await driver.init();
+      const connection = await driver.acquireConnection();
+      const failed = expect(driver.rollbackTransaction(connection)).rejects.toBe(failure);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await failed;
+      expect(release.mock.calls).toEqual([[true]]);
+      await driver.releaseConnection(connection);
+      expect(release.mock.calls).toEqual([[true]]);
+    } finally {
+      vi.useRealTimers();
+      await driver.destroy();
+    }
   });
 
   it("delegates lock acquisition/release to the configured deployment lock", async () => {

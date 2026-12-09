@@ -45,7 +45,18 @@ describe("time-series query contracts", () => {
   });
   it("rejects excessive bucket ranges and malformed or overflowing durations", () => {
     expect(fixedDurationNanoseconds("1h30m1ns")).toBe(5400000000001n);
-    for (const value of ["0s", "-1s", "1M", "1.5s", "18446744073709551615w"])
+    expect(fixedDurationNanoseconds("0001us2ms")).toBe(2_001_000n);
+    expect(fixedDurationNanoseconds("18446744073709551615ns")).toBe(18446744073709551615n);
+    for (const value of [
+      "1",
+      "1xs",
+      "18446744073709551615ns1ns",
+      "0s",
+      "-1s",
+      "1M",
+      "1.5s",
+      "18446744073709551615w",
+    ])
       expect(() => fixedDurationNanoseconds(value)).toThrow();
     expect(() => seriesQuery({ ...options, bucket: { every: "1ns" } })).toThrow(/10000/);
     expect(() => seriesQuery({ ...options, end: options.start })).toThrow();

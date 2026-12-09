@@ -75,10 +75,7 @@ func TestTranscriptionUsesSharedNativeRecipeAndServerCredentials(t *testing.T) {
 		t.Fatal("profile table identity was not fenced")
 	}
 	enrichments := audio[corpusTextIndex].(map[string]any)["enrichments"].([]any)
-	var producer map[string]any
-	if err := json.Unmarshal([]byte(enrichments[0].(map[string]any)["producer_json"].(string)), &producer); err != nil {
-		t.Fatal(err)
-	}
+	producer := enrichments[0].(map[string]any)["producer"].(map[string]any)
 	config := producer["config"].(map[string]any)
 	transcriber := config["transcription"].(map[string]any)["transcriber"].(map[string]any)
 	if config["route_preset"] != "explicit_only" || config["credentials"] != "originals" || transcriber["model"] != defaultTranscriberModel || transcriber["api_key"] != "${secret:shared.token}" || transcriber["api_url"] != "https://inference.example/ai/v1" {
@@ -352,7 +349,7 @@ func TestQualificationDispatchUsesSavedProfile(t *testing.T) {
 				if !strings.Contains(r.URL.Path, "/indexes/") {
 					t.Errorf("mismatched profile reached extraction: %s", r.URL.Path)
 				}
-				fmt.Fprint(w, `{"status":{"readiness":{"complete":true,"queryable":true}},"shard_status":{"one":{"readiness":{"complete":true,"queryable":true}}}}`)
+				fmt.Fprint(w, `{"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"one":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}}}}`)
 			}))
 			defer server.Close()
 			q, err := qualifyCorpus(server.Client(), server.URL+"/tables/pictures", state)

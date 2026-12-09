@@ -220,7 +220,7 @@ races the final successful response. Missing PSS measurements are reported as
 unknown rather than zero. It records runtime/config/fixture/installation/OpenBLAS
 hashes, affinity and host load. Preserve server logs for backend selection,
 resolved memory policy and admission diagnostics. Set
-`TERMITE_SERVER_GENERATE_TIMING=1` for serial reader resolution, loading,
+`ANTFLY_SERVER_GENERATE_TIMING=1` for serial reader resolution, loading,
 setup and generation timings (including vision, prefill and decode). Failed
 generations emit `generate_failure` with the error identity, active phase,
 elapsed phase timings and last observed decoded-token count. Formatting uses
@@ -410,7 +410,7 @@ remains authoritative and cancellation is checked between attempts.
 ## Adoption
 
 The native `/read` service owns PDF rendering, OCR and long-audio transcription.
-Antfly Sources supplies source references and provenance; Antfly Grep and
+Antfly Sources supplies source references and provenance; grepaf and
 Grepstein consume the resulting artifacts. They must not add another OCR stack
 or copy source data to compensate for native execution failures.
 

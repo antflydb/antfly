@@ -16,5 +16,5 @@
 const std = @import("std");
 test "GLiNER fast FP32 focused root" {
     std.testing.refAllDecls(@import("models/gliner25_fast_f32_policy.zig"));
-    std.testing.refAllDecls(@import("ops/cuda/gliner25_fast_f32.zig"));
+    std.testing.refAllDecls(@import("ops/cuda/families/gliner/gliner25_fast_f32.zig"));
 }

@@ -35,6 +35,7 @@
 //! durable native commit here, regardless of how many keys it touches.
 
 const std = @import("std");
+const platform_atomic = @import("antfly_platform").atomic;
 const platform_sync = @import("antfly_platform").sync;
 const Allocator = std.mem.Allocator;
 const backend_adapter = @import("backend_adapter.zig");
@@ -406,11 +407,11 @@ pub const Backend = struct {
     allocator: Allocator,
     /// Advances each time the mirror's state is replaced, under `mutex`:
     /// work prepared against one state can tell whether it is still current.
-    state_epoch: std.atomic.Value(u64) = .init(0),
+    state_epoch: platform_atomic.Value(u64) = .init(0),
     /// The committed sequence through which the mirror holds every other
     /// writer's records (its own are applied as it commits): set by a full
     /// load and advanced by a change refresh.
-    synced_through: std.atomic.Value(u64) = .init(0),
+    synced_through: platform_atomic.Value(u64) = .init(0),
     /// The sink keeps a change history, so `synced_through` means something.
     synced_known: bool = false,
     sink: Sink,
@@ -431,7 +432,7 @@ pub const Backend = struct {
     /// index rebuilds the mirror from the committed catalog.
     mirror_invalid: std.atomic.Value(bool) = .init(false),
     /// The next `Resolver.stamp` for this mirror's decisions.
-    decision_stamps: std.atomic.Value(u64) = .init(0),
+    decision_stamps: platform_atomic.Value(u64) = .init(0),
     /// Guarded by `mutex`: per key, the stamp of the decision whose value the
     /// mirror holds, kept only while an older install may still arrive.
     applied_stamps: std.StringHashMapUnmanaged(u64) = .empty,

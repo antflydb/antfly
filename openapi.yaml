@@ -5152,24 +5152,10 @@ paths:
       responses:
         '200':
           description: Query successful
-          headers:
-            Deprecation:
-              description: >
-                RFC 9745 structured deprecation date. Stateful Antfly emits
-
-                this header when a successful request used the deprecated
-
-                `graph_searches` field; canonical requests and canonical-only
-
-                serverless surfaces omit it.
-              schema:
-                type: string
-                pattern: ^@[0-9]+$
-                example: '@1787702400'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StatefulQueryResponses'
+                $ref: '#/components/schemas/QueryResponses'
         '400':
           description: Invalid query request
           content:
@@ -5962,7 +5948,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/StatefulQueryRequest'
+              $ref: '#/components/schemas/QueryRequest'
           application/x-ndjson:
             schema:
               type: string
@@ -5970,24 +5956,10 @@ paths:
       responses:
         '200':
           description: Query successful
-          headers:
-            Deprecation:
-              description: >
-                RFC 9745 structured deprecation date. Stateful Antfly emits
-
-                this header when a successful request used the deprecated
-
-                `graph_searches` field; canonical requests and canonical-only
-
-                serverless surfaces omit it.
-              schema:
-                type: string
-                pattern: ^@[0-9]+$
-                example: '@1787702400'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StatefulQueryResponses'
+                $ref: '#/components/schemas/QueryResponses'
         '400':
           $ref: '#/components/responses/BadRequest'
         '409':
@@ -7733,7 +7705,7 @@ paths:
 
         artifact name replaces the existing mapping.
 
-        Omitting all producer fields (producer, producer_json and transcriber)
+        Omitting all producer fields (producer and transcriber)
 
         on an existing same-kind artifact retains its admitted producer. Supplying
 
@@ -9928,7 +9900,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/StatefulQueryRequest'
+              $ref: '#/components/schemas/QueryRequest'
           application/x-ndjson:
             schema:
               type: string
@@ -17549,6 +17521,54 @@ paths:
         trained and embedding deciders require text. Embedding similarity supports choice and multi_choice;
         trained decision models support choice, score and predicate. Answer variants distinguish trained
         probabilities from raw cosine similarities.
+      tags:
+        - Inference
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionRequest'
+      responses:
+        '200':
+          description: Named decision answers, diagnostics and aggregate token usage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InferenceDecideResponse'
+        '400':
+          description: Invalid question or unsupported decision model
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InferenceError'
+        '404':
+          description: Model not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InferenceError'
+        '413':
+          description: State, schema, or output exceeds an executor limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InferenceError'
+        '503':
+          $ref: '#/components/responses/TransientCapacity'
+          description: Inference service unavailable. The unified Antfly server also returns this status
+            when authentication is enabled but its backend is not ready.
+        '401':
+          description: Authentication is enabled and valid credentials were not supplied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InferenceError'
+  /ai/v1/decide:
+    post:
+      operationId: decideAlias
+      summary: Answer named decision questions (imperative alias)
+      description: Alias for POST /decisions with the same request and response.
       tags:
         - Inference
       requestBody:
@@ -25954,11 +25974,6 @@ components:
         failed:
           type: integer
           format: uint64
-        next_key:
-          type: string
-          nullable: true
-          deprecated: true
-          description: Reserved internal checkpoint; omitted from public scan status.
         skipped:
           type: integer
           format: uint64
@@ -25974,11 +25989,6 @@ components:
         updated_at_millis:
           type: integer
           format: int64
-        verification_cursor:
-          type: string
-          nullable: true
-          deprecated: true
-          description: Reserved internal checkpoint; omitted from public scan status.
         verification_current:
           type: integer
           format: uint64
@@ -27690,7 +27700,6 @@ components:
         decision dependencies.
       required:
         - code
-        - error
         - message
         - retryable
       properties:
@@ -27712,9 +27721,6 @@ components:
             - decision_rate_limited
             - decision_upstream_failure
             - query_timeout
-        error:
-          type: string
-          description: Legacy alias of code. Use code for programmatic handling.
         message:
           type: string
         retryable:
@@ -28677,33 +28683,6 @@ components:
                 }
 
                 ```
-            query_input_type:
-              type: string
-              deprecated: true
-              description: >-
-                Deprecated compatibility form of
-
-                `retrieval.query_input_type`. New configurations should use the
-
-                nested `retrieval` object.
-            document_input_type:
-              type: string
-              deprecated: true
-              description: >-
-                Deprecated compatibility form of
-
-                `retrieval.document_input_type`. New configurations should use
-
-                the nested `retrieval` object.
-            query_instruction:
-              type: string
-              deprecated: true
-              description: >-
-                Deprecated compatibility form of
-
-                `retrieval.query_instruction`. New configurations should use the
-
-                nested `retrieval` object.
             retrieval:
               $ref: '#/components/schemas/EmbeddingRetrievalConfig'
           required:
@@ -31800,6 +31779,25 @@ components:
       properties:
         type:
           $ref: '#/components/schemas/AggregationType'
+        from:
+          type: string
+          pattern: ^\$(matches|candidates|hits|fused|retrievers\.[^.]+|graph\.[^.]+)$
+          description: >
+            Relation a top-level aggregation reads, like a CTE name:
+
+            `$matches` (default for field aggregations), every document the request
+
+            matches; `$candidates` (default and only choice for `_computed.<name>`
+
+            aggregations), the candidate window the rerank stages and `post_filter`
+
+            see; `$fused`, the fused window before reranking; `$hits`, the returned
+
+            page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the
+
+            nodes a graph operation returned in this table. Every aggregation type
+
+            works over every relation.
         field:
           type: string
           description: Field to aggregate on. Required unless `fields` is supplied for a multi-field terms
@@ -33163,8 +33161,9 @@ components:
     ExtractionUnitSeed:
       type: object
       additionalProperties: false
-      required:
+      x-antfly-exactly-one-of:
         - text
+        - review
       description: >
         One unit of a rich document extraction seed. Only data the caller has
 
@@ -33230,6 +33229,50 @@ components:
           minLength: 1
           maxLength: 512
           description: Required only for page repair. Caller-asserted immutable reader revision.
+        review:
+          $ref: '#/components/schemas/PdfPageFragmentReview'
+    PdfPageFragmentReview:
+      type: object
+      additionalProperties: false
+      required:
+        - pdf_sha256
+        - reviewer
+        - fragments
+      description: A partial page repair seed. Its unit contains only page_number and review. Keeps the
+        original OCR status. Empty fragments withdraw previously reviewed text.
+      properties:
+        pdf_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+        reviewer:
+          type: string
+          minLength: 1
+          maxLength: 256
+        fragments:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/PdfPageReviewFragment'
+    PdfPageReviewFragment:
+      type: object
+      additionalProperties: false
+      required:
+        - text
+        - bbox
+      properties:
+        text:
+          type: string
+          minLength: 1
+          description: One legible line. Combined review text including separators is limited to 64 KiB.
+        bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          description: Normalized left, top, right and bottom on the displayed, composited page.
+          items:
+            type: number
+            minimum: 0
+            maximum: 1
     TextBoxSeed:
       type: object
       additionalProperties: false
@@ -35961,6 +36004,7 @@ components:
       properties:
         classification:
           $ref: '#/components/schemas/ClassificationStepConfig'
+          x-go-type-skip-optional-pointer: false
           description: >
             Configuration for query classification and transformation.
 
@@ -35975,18 +36019,21 @@ components:
             narrow the top-level tools policy when both are provided.
         generation:
           $ref: '#/components/schemas/GenerationStepConfig'
+          x-go-type-skip-optional-pointer: false
           description: >
             Configuration for generation from retrieved documents.
 
             When set, generates a response with citations after retrieval completes.
         followup:
           $ref: '#/components/schemas/FollowupStepConfig'
+          x-go-type-skip-optional-pointer: false
           description: >
             Configuration for generating follow-up questions.
 
             Requires steps.generation to be set.
         confidence:
           $ref: '#/components/schemas/ConfidenceStepConfig'
+          x-go-type-skip-optional-pointer: false
           description: >
             Configuration for confidence assessment of the generated response.
 
@@ -37253,142 +37300,6 @@ components:
         result:
           $ref: '#/components/schemas/ResearchAgentResult'
           description: Latest checkpointed result, including research_state.
-    AnswerAgentSteps:
-      type: object
-      deprecated: true
-      description: >
-        DEPRECATED: Use RetrievalAgentSteps instead.
-
-        Configuration for the answer agent's pipeline steps.
-      properties:
-        classification:
-          $ref: '#/components/schemas/ClassificationStepConfig'
-          description: Configuration for query classification and transformation.
-        answer:
-          $ref: '#/components/schemas/GenerationStepConfig'
-          description: >
-            DEPRECATED: Use steps.generation on RetrievalAgentRequest instead.
-
-            Configuration for answer generation from retrieved documents.
-        followup:
-          $ref: '#/components/schemas/FollowupStepConfig'
-          description: Configuration for generating follow-up questions.
-        confidence:
-          $ref: '#/components/schemas/ConfidenceStepConfig'
-          description: Configuration for confidence assessment.
-    AnswerAgentRequest:
-      type: object
-      deprecated: true
-      description: >
-        DEPRECATED: Use RetrievalAgentRequest instead.
-
-        Request for the answer agent. Accepts the old request format and
-
-        internally delegates to the retrieval agent.
-      required:
-        - query
-        - queries
-      properties:
-        query:
-          type: string
-          description: User's natural language query
-        queries:
-          type: array
-          items:
-            $ref: '#/components/schemas/QueryRequest'
-          description: Queries to execute. Each query specifies its own table.
-        with_streaming:
-          type: boolean
-          default: true
-          description: >
-            DEPRECATED: Use stream on RetrievalAgentRequest instead.
-
-            Enable SSE streaming vs JSON response.
-        generator:
-          $ref: '#/components/schemas/GeneratorConfig'
-          description: Generator for LLM calls
-        chain:
-          type: array
-          items:
-            $ref: '#/components/schemas/ChainLink'
-          description: Chain of generators
-        agent_knowledge:
-          type: string
-          description: Domain-specific knowledge for the agent
-        max_context_tokens:
-          type: integer
-          description: Maximum tokens for document context
-        reserve_tokens:
-          type: integer
-          description: Tokens to reserve for overhead
-          default: 4000
-        steps:
-          $ref: '#/components/schemas/AnswerAgentSteps'
-          description: Step configuration
-        eval:
-          $ref: '#/components/schemas/EvalConfig'
-          description: >
-            DEPRECATED: Use steps.eval on RetrievalAgentRequest instead.
-
-            Evaluation configuration (moved to steps.eval in new API).
-        without_generation:
-          type: boolean
-          default: false
-          description: >
-            DEPRECATED: Omit steps.generation on RetrievalAgentRequest instead.
-
-            If true, skip the generation step.
-    AnswerAgentResult:
-      type: object
-      deprecated: true
-      description: >
-        DEPRECATED: Use RetrievalAgentResult instead.
-
-        Result from the answer agent.
-      properties:
-        answer:
-          type: string
-          description: >
-            DEPRECATED: Use generation on RetrievalAgentResult instead.
-
-            Generated answer in markdown format.
-        answer_confidence:
-          type: number
-          format: float
-          minimum: 0.0
-          maximum: 1.0
-          description: >
-            DEPRECATED: Use generation_confidence on RetrievalAgentResult instead.
-
-            Confidence in the generated answer.
-        context_relevance:
-          type: number
-          format: float
-          minimum: 0.0
-          maximum: 1.0
-          description: Relevance of retrieved documents to the query
-        classification_transformation:
-          $ref: '#/components/schemas/ClassificationTransformationResult'
-          description: >
-            DEPRECATED: Use classification on RetrievalAgentResult instead.
-
-            Query classification and transformation result.
-        query_results:
-          type: array
-          items:
-            $ref: '#/components/schemas/QueryResult'
-          description: >
-            DEPRECATED: Use hits on RetrievalAgentResult instead.
-
-            Query results grouped by table.
-        followup_questions:
-          type: array
-          items:
-            type: string
-          description: Suggested follow-up questions
-        eval_result:
-          $ref: '#/components/schemas/EvalResult'
-          description: Evaluation results
     Embedding:
       oneOf:
         - type: array
@@ -37503,9 +37414,14 @@ components:
     HierarchyGroupBy:
       type: object
       additionalProperties: false
-      required:
-        - level
+      description: Specify exactly one of `field` or `level`.
       properties:
+        field:
+          type: string
+          enum:
+            - _hierarchy.source
+            - _hierarchy.unit
+          description: Collapse matches on this hierarchy column; replaces `level`.
         level:
           type: string
           enum:
@@ -37716,9 +37632,7 @@ components:
 
         matches are returned. `ancestors` only controls projected context and never changes result
 
-        cardinality. Omit `hierarchy` entirely to retain the v0.2-compatible implicit
-
-        source-grouped result shape.
+        cardinality. Omitting `hierarchy` also returns direct index matches.
       allOf:
         - not:
             description: Relevance grouping and sequential child traversal are separate operations.
@@ -37773,12 +37687,166 @@ components:
       required:
         - table
       additionalProperties: false
+    QueryRetriever:
+      type: object
+      additionalProperties: false
+      description: Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter`
+        on text and semantic retrievers.
+      properties:
+        text:
+          $ref: '#/components/schemas/TextRetriever'
+        semantic:
+          $ref: '#/components/schemas/SemanticRetriever'
+        graph_metric:
+          $ref: '#/components/schemas/GraphMetricQuery'
+        traverse:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          required:
+            - index
+            - start
+          description: >
+            Ranked traversal: GraphTraversal fields plus `index`. `start` must be
+
+            `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever,
+
+            including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path
+            distance), the hop
+
+            count for unweighted traversals, and the list fuses with the others. Nodes keep
+
+            the request's `query` membership filter; nodes in other tables are dropped.
+
+            On a multi-shard table the coordinator runs it across every shard from the
+
+            global list and fuses once.
+        filter:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          description: Structured predicate that restricts this retriever's list only, on top of `query`.
+            Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses
+            that need a text index (`match`, `query_string`) are rejected.
+    TextRetriever:
+      type: object
+      additionalProperties: false
+      required:
+        - query
+      properties:
+        query:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          description: Scoring query tree (`match`, `match_phrase`, `multi_match`, `fuzzy`, `autocomplete`,
+            `query_string`, `bool` with `should` and boosts). BM25 scores within one list add.
+        index:
+          type: string
+          minLength: 1
+          description: Full-text index; defaults to the table's active full-text index.
+    SemanticRetriever:
+      type: object
+      additionalProperties: false
+      required:
+        - index
+      description: Exactly one of `text` or `vector`. Every semantic retriever in a request shares one
+        query text and the same template, effort and distance bounds.
+      properties:
+        index:
+          type: string
+          minLength: 1
+        text:
+          type: string
+          description: Query text embedded with the index's embedder.
+        vector:
+          type: array
+          items:
+            type: number
+            format: float
+          description: Precomputed query vector.
+        k:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          description: Nearest neighbors this list contributes; defaults to the candidate window.
+        template:
+          type: string
+          description: Handlebars template for multimodal query embedding; replaces `embedding_template`.
+        effort:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 1
+          description: Recall and latency tradeoff; replaces `search_effort`.
+        max_distance:
+          type: number
+          format: float
+          description: Exclude results farther than this; replaces `distance_under`.
+        min_distance:
+          type: number
+          format: float
+          description: Exclude results closer than this; replaces `distance_over`.
+    QueryFusion:
+      type: object
+      additionalProperties: false
+      description: Combines retriever lists; replaces `merge_config`.
+      properties:
+        method:
+          $ref: '#/components/schemas/MergeStrategy'
+        k:
+          type: number
+          format: double
+          description: RRF rank constant (1/(k+rank)); defaults to 60.
+        window_size:
+          type: integer
+          minimum: 1
+          description: RSF normalization window; defaults to `limit`.
+        weights:
+          type: object
+          additionalProperties:
+            type: number
+            format: double
+          description: Weights keyed by retriever name; unspecified retrievers weigh 1.0.
+    QueryRerankStage:
+      type: object
+      additionalProperties: false
+      description: Exactly one of `graph_metric`, `model` or `evaluate`.
+      properties:
+        graph_metric:
+          $ref: '#/components/schemas/GraphMetricRerank'
+        model:
+          $ref: '#/components/schemas/RerankerConfig'
+        evaluate:
+          $ref: '#/components/schemas/QueryEvaluationStage'
+    QueryEvaluationStage:
+      type: object
+      additionalProperties: false
+      required:
+        - scope
+      description: Inference over the candidates. Computed values that need it come from `computed`; `post_filter`
+        and `_computed` orders and aggregations apply here.
+      properties:
+        scope:
+          type: string
+          enum:
+            - candidates
+            - matches
+        candidate_count:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        max_rows:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        graph_query:
+          type: string
+          description: Evaluate completed bindings of this named graph MATCH instead of hits.
     QueryEvaluation:
       type: object
       additionalProperties: false
       required:
         - scope
-        - compute
       description: >
         Evaluate expressions after global retrieval merging, before final
 
@@ -37786,9 +37854,17 @@ components:
 
         max_rows and fail if the full qualifying population exceeds that budget.
 
-        Cursor pagination, reranking, pruning, and ordinary aggregations cannot
+        Cursor pagination, pruning, and ordinary aggregations cannot be combined
 
-        be combined with evaluation. NULL inputs skip inference; errors fail.
+        with evaluation. A reranker may order the candidates first (candidates
+
+        scope only). NULL inputs skip inference; errors fail.
+
+        Evaluation working memory is bounded at 64 MiB per request; exceeding it
+
+        fails with a decision limit error instead of returning partial results.
+
+        Embedded storage queries reject evaluation.
       properties:
         graph_query:
           type: string
@@ -37800,6 +37876,13 @@ components:
           enum:
             - candidates
             - matches
+        aggregation_scope:
+          type: string
+          enum:
+            - accepted
+            - evaluated
+          description: Rows evaluation aggregations count. `accepted` (default) counts rows `where` accepts;
+            `evaluated` counts every evaluated row, so `where` narrows hits but not facets.
         candidate_count:
           type: integer
           minimum: 1
@@ -37814,6 +37897,15 @@ components:
           maxProperties: 64
           additionalProperties:
             $ref: '#/components/schemas/QueryExpression'
+        projection:
+          type: object
+          minProperties: 1
+          maxProperties: 64
+          additionalProperties:
+            $ref: '#/components/schemas/ProjectionExpression'
+          description: Pure named values in the `select` grammar, computed on the SQL scalar engine before
+            `compute`. `compute`, `where`, `order_by` and `aggregations` may reference them. Requires
+            `compute` or `projection`; not valid with `graph_query`.
         where:
           type: object
           description: Exactly one of eq, neq, lt, lte, gt, gte (two expressions), is_null (expression),
@@ -37991,6 +38083,13 @@ components:
       additionalProperties: false
       description: Execution controls; these affect admitted work, never predicate meaning or read freshness.
       properties:
+        timeout_ms:
+          type: integer
+          minimum: 0
+          description: Query deadline in milliseconds; replaces top-level `timeout_ms`.
+        profile:
+          type: boolean
+          description: Include per-phase execution profiling; replaces top-level `profile`.
         value_verification:
           $ref: '#/components/schemas/ValueVerification'
     QueryRequest:
@@ -38129,6 +38228,16 @@ components:
                   - required:
                       - query
                   - required:
+                      - retrievers
+                  - required:
+                      - fusion
+                  - required:
+                      - rerank
+                  - required:
+                      - post_filter
+                  - required:
+                      - graph
+                  - required:
                       - full_text_search
                   - required:
                       - full_text_index
@@ -38167,15 +38276,11 @@ components:
                   - required:
                       - graph_metric_rerank
                   - required:
-                      - analyses
-                  - required:
                       - highlight
                   - required:
                       - aggregations
                   - required:
                       - graph_queries
-                  - required:
-                      - document_renderer
                   - required:
                       - pruner
                   - required:
@@ -38243,6 +38348,105 @@ components:
               must_not:
                 - exists:
                     path: /deleted_at
+        retrievers:
+          type: object
+          minProperties: 1
+          maxProperties: 16
+          additionalProperties:
+            $ref: '#/components/schemas/QueryRetriever'
+          description: >
+            Named ranked sources. Each retriever produces one ranked list; with several,
+
+            `fusion` combines them. When retrievers are present, `query` decides
+
+            membership only and never scores. Replaces `full_text_search`,
+
+            `full_text_index`, `semantic_search`, `embeddings`, `indexes`,
+
+            `embedding_template`, `search_effort`, `distance_under`, `distance_over`
+
+            and `graph_metric`, which remain accepted as aliases through v0.4 but may
+
+            not be combined with `retrievers`. Graph operations reference a
+
+            retriever's list as `$retrievers.<name>`.
+          example:
+            title_and_body:
+              text:
+                query:
+                  match:
+                    field: body
+                    text: raft snapshots
+            body_vectors:
+              semantic:
+                index: body_embedding
+                text: raft snapshots
+                k: 100
+        fusion:
+          $ref: '#/components/schemas/QueryFusion'
+        rerank:
+          type: array
+          minItems: 1
+          maxItems: 3
+          items:
+            $ref: '#/components/schemas/QueryRerankStage'
+          description: >
+            Ordered stages over the fused candidates, each at most once, run in the
+
+            order given: a `graph_metric` blend, a `model` cross-encoder and an
+
+            `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the
+
+            candidate window of `evaluate`.
+        computed:
+          type: object
+          minProperties: 1
+          maxProperties: 64
+          x-zig-type: std.json.Value
+          x-go-type-skip-optional-pointer: false
+          additionalProperties:
+            type: object
+            x-zig-type: std.json.Value
+            additionalProperties: true
+          description: >
+            Named computed values returned in `_computed`, in the `select` grammar
+
+            (ProjectionExpression). Pure expressions run after paging. Inference calls
+
+            (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional
+
+            arguments of the SQL functions, for example
+
+            `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"},
+
+            {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values
+
+            that `post_filter`, `order_by` or an aggregation reference run over the
+
+            candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with
+            the field path
+
+            `_computed.<name>`. Replaces `select` and `evaluate.compute`.
+        post_filter:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          description: >
+            Predicate over computed values, applied after ranking and after
+
+            aggregations, as in Elasticsearch: hits are filtered, facet counts are
+
+            not. Requires an `evaluate` rerank stage. Uses the `evaluate.where`
+
+            grammar.
+        graph:
+          $ref: '#/components/schemas/GraphQueries'
+          description: >
+            Named graph operations; replaces `graph_queries`. Start selectors may
+
+            reference `$hits` (the final page), `$fused` (fused candidates before
+
+            reranking), `$retrievers.<name>` and `$graph.<name>`.
         full_text_search:
           $ref: '#/components/schemas/RawQuery'
           description: >
@@ -38377,11 +38581,14 @@ components:
             - description_embedding
         filter_prefix:
           type: string
-          format: byte
           description: >
             Filter results by key prefix. Only returns documents whose keys start with this string.
 
-            Applied before scoring to improve performance.
+            Applied before scoring to improve performance. The prefix is the literal key text,
+
+            not base64. Prefer `{"prefix": {"field": "_id", "value": "tenant:acme:"}}` inside
+
+            `query`, which lowers to this field.
 
 
             Common use cases:
@@ -38800,6 +39007,10 @@ components:
 
             applies pruning, offset, and limit at the coordinator.
 
+            Embedded storage queries (Antfly Lite and the C API) have no coordinator
+
+            and reject `reranker`.
+
 
             Example:
 
@@ -38828,8 +39039,6 @@ components:
             queries may opt in to automatic seeding with auto_seed=true, which seeds the blend from the
             query's literal graph-search start keys; only valid for pagerank metrics with metric_freshness=fresh.
             Caller-supplied seed_nodes always take precedence and are never overwritten.
-        analyses:
-          $ref: '#/components/schemas/Analyses'
         graph_queries:
           $ref: '#/components/schemas/GraphQueries'
           description: >
@@ -38850,14 +39059,6 @@ components:
             Put multiple counts over one pattern in the same `match` return
 
             object so they share one complete anchor scan.
-        document_renderer:
-          type: string
-          description: >
-            Not supported on queries, which do not generate text; requests that
-
-            set it are rejected. Set `document_renderer` on a retrieval agent
-
-            request to control how documents appear in the generation prompt.
         pruner:
           $ref: '#/components/schemas/Pruner'
           description: >
@@ -38871,6 +39072,8 @@ components:
             on globally merged results, after optional reranking and before the
 
             final offset/limit page is selected.
+
+            Embedded storage queries (Antfly Lite and the C API) reject `pruner`.
 
 
             **Common patterns:**
@@ -39026,74 +39229,6 @@ components:
             }
 
             ```
-    StatefulQueryRequest:
-      description: Stateful Antfly query request. Canonical clients use graph_queries; deprecated graph_searches
-        is retained only at the stateful public transport boundary for the v0.2 transition window.
-      allOf:
-        - $ref: '#/components/schemas/QueryRequest'
-        - type: object
-          not:
-            anyOf:
-              - description: Use graph_queries or deprecated graph_searches, never both.
-                required:
-                  - graph_queries
-                  - graph_searches
-              - description: Canonical graph_queries return typed results and cannot use the legacy hit
-                  expansion adapter.
-                required:
-                  - graph_queries
-                  - expand_strategy
-              - description: Hierarchy child traversal cannot use the legacy graph hit expansion adapter.
-                allOf:
-                  - required:
-                      - hierarchy
-                    properties:
-                      hierarchy:
-                        required:
-                          - children
-                  - anyOf:
-                      - required:
-                          - graph_searches
-                      - required:
-                          - expand_strategy
-          properties:
-            graph_searches:
-              deprecated: true
-              type: object
-              maxProperties: 64
-              additionalProperties:
-                $ref: '#/components/schemas/LegacyGraphQuery'
-              description: >
-                Deprecated compatibility alias for the v0.2 graph query contract.
-
-                Use `graph_queries`; requests containing both fields are rejected.
-
-                Legacy operation names remain opaque and byte-for-byte compatible;
-
-                canonical GraphIdentifier rules apply only to `graph_queries`.
-
-                The request-wide limit of 64 operations also applies here to bound
-
-                execution work during the compatibility window.
-            expand_strategy:
-              deprecated: true
-              type: string
-              enum:
-                - union
-                - intersection
-              description: >
-                Deprecated compatibility behavior for `graph_searches`. Canonical
-
-                `graph_queries` return independently typed, potentially table-qualified
-
-                identities and cannot be combined with this field.
-
-
-                Strategy for merging legacy graph results with search results:
-
-                - union: Include nodes from both search and graph results
-
-                - intersection: Only include nodes appearing in both
     ComposedTableSource:
       type: object
       additionalProperties: false
@@ -39436,7 +39571,7 @@ components:
     GlobalStatefulQueryRequest:
       description: A stateful global query. Specify a table target or a composed source.
       allOf:
-        - $ref: '#/components/schemas/StatefulQueryRequest'
+        - $ref: '#/components/schemas/QueryRequest'
         - type: object
           properties:
             table:
@@ -39459,14 +39594,6 @@ components:
                 (default five minutes; maximum one hour). Publication and restart preserve the cut. Authorization,
                 policy, recipe, source and table incarnation changes invalidate it. Leaf search_after/search_before
                 tuples are unsupported.
-    Analyses:
-      x-go-type-skip-optional-pointer: false
-      type: object
-      properties:
-        pca:
-          type: boolean
-        tsne:
-          type: boolean
     JoinClause:
       type: object
       description: >
@@ -39591,8 +39718,7 @@ components:
           description: Antfly query to filter rows before joining.
         filter_prefix:
           type: string
-          format: byte
-          description: Key prefix filter for the table.
+          description: Key prefix filter for the table, as literal key text.
         limit:
           type: integer
           description: Maximum number of rows to include from this table.
@@ -40162,22 +40288,6 @@ components:
         avg_size:
           type: integer
           description: Average size in bytes for variable-length fields.
-    AnalysesResult:
-      x-go-type-skip-optional-pointer: false
-      type: object
-      properties:
-        pca:
-          type: array
-          items:
-            type: number
-            format: float
-            x-go-type: float64
-        tsne:
-          type: array
-          items:
-            type: number
-            format: float
-            x-go-type: float64
     HierarchyArtifactSource:
       type: object
       additionalProperties: false
@@ -40387,12 +40497,6 @@ components:
         revision:
           type: string
           description: Composite source hierarchy revision to which the position and cursor are bound.
-        chunks:
-          type: array
-          deprecated: true
-          description: Deprecated child chunk hits included by the v0.2-compatible implicit source rollup.
-          items:
-            $ref: '#/components/schemas/HierarchyMatchHit'
     QueryScoreDetails:
       type: object
       description: Optional score provenance for ranking features that changed the final hit score.
@@ -40480,9 +40584,13 @@ components:
 
         Untaken CASE branches do not load fields or evaluate erroring calls.
 
-        Supported binary nodes include eq, neq, lt, lte, gt, gte, is_distinct_from,
+        Supported binary nodes are eq, neq, lt, lte, gt, gte, is_distinct_from,
 
-        is_not_distinct_from, and, or, add, subtract, multiply, divide and concat.
+        is_not_distinct_from, and, or, add, subtract, multiply, divide, modulo,
+
+        concat, like, ilike, json_get and json_text. like and ilike follow SQL
+
+        LIKE and ILIKE; json_get and json_text follow the SQL -> and ->> operators.
 
         Expressions are limited to depth 64 including referenced aliases, and
 
@@ -40638,7 +40746,37 @@ components:
           maxItems: 2
           items:
             $ref: '#/components/schemas/ProjectionExpression'
+        modulo:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/ProjectionExpression'
         concat:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/ProjectionExpression'
+        like:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/ProjectionExpression'
+        ilike:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/ProjectionExpression'
+        json_get:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/ProjectionExpression'
+        json_text:
           type: array
           minItems: 2
           maxItems: 2
@@ -40712,10 +40850,6 @@ components:
             and
 
             `ancestors` with response-local or requested DB-backed source/unit context when available.
-
-            V0.2-compatible implicit rollup requests continue to use the deprecated
-
-            `chunks` field instead of `matches`.
         _sort:
           type: array
           items: {}
@@ -40871,19 +41005,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/QueryResult'
-    StatefulQueryResponses:
-      type: object
-      description: Responses from the stateful compatibility transport. Canonical requests still produce
-        canonical graph result variants; deprecated graph_searches may produce LegacyGraphSearchResult
-        values during the transition window.
-      properties:
-        responses:
-          type: array
-          items:
-            $ref: '#/components/schemas/StatefulQueryResult'
     QueryResultBase:
       type: object
-      description: Fields shared by canonical and stateful query result envelopes.
+      description: Fields returned by a query operation.
       required:
         - took
         - status
@@ -40929,11 +41053,6 @@ components:
             Aggregation results keyed by the user-defined aggregation names from the request.
 
             Contains computed metrics or buckets depending on the aggregation type.
-        analyses:
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/AnalysesResult'
-          description: Analysis results like PCA and t-SNE per index embeddings.
         graph_metric_results:
           type: object
           additionalProperties:
@@ -40968,14 +41087,6 @@ components:
           properties:
             graph_results:
               $ref: '#/components/schemas/GraphQueryResults'
-    StatefulQueryResult:
-      description: Result emitted by the stateful compatibility transport.
-      allOf:
-        - $ref: '#/components/schemas/QueryResultBase'
-        - type: object
-          properties:
-            graph_results:
-              $ref: '#/components/schemas/StatefulGraphQueryResults'
     LinearMergePageStatus:
       type: string
       enum:
@@ -41391,156 +41502,6 @@ components:
         count:
           type: integer
           description: Total number of edges returned
-    TraverseResponse:
-      type: object
-      properties:
-        results:
-          type: array
-          items:
-            $ref: '#/components/schemas/TraversalResult'
-        count:
-          type: integer
-          description: Total number of results
-    PathFindWeightMode:
-      x-go-type-skip-optional-pointer: true
-      type: string
-      enum:
-        - min_hops
-        - max_weight
-        - min_weight
-      default: min_hops
-      description: >-
-        Algorithm for path finding:
-
-        - min_hops: Shortest path by hop count (breadth-first search, ignores weights)
-
-        - max_weight: Path with maximum product of edge weights (strongest connection chain)
-
-        - min_weight: Path with minimum sum of edge weights (lowest cost route)
-    PathFindRequest:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      required:
-        - source
-        - target
-      properties:
-        source:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          description: Source node key (base64-encoded)
-        target:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          description: Target node key (base64-encoded)
-        edge_types:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            type: string
-          description: Filter by specific edge types
-        max_depth:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          default: 10
-          minimum: 1
-          maximum: 50
-        weight_mode:
-          $ref: '#/components/schemas/PathFindWeightMode'
-        k:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          default: 1
-          minimum: 1
-          maximum: 100
-        min_weight:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-        max_weight:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-        direction:
-          $ref: '#/components/schemas/EdgeDirection'
-    PathFindResult:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      properties:
-        paths:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/Path'
-        source:
-          x-go-type-skip-optional-pointer: true
-          type: string
-        target:
-          x-go-type-skip-optional-pointer: true
-          type: string
-        weight_mode:
-          $ref: '#/components/schemas/PathFindWeightMode'
-        paths_found:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-        search_time_ms:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-    Path:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      properties:
-        nodes:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            type: string
-          description: Ordered list of node keys (base64-encoded)
-        edges:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/PathEdge'
-        total_weight:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-          description: Sum of raw edge weights along the path. Path ordering still follows the selected
-            weight mode.
-        length:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-    PathEdge:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      properties:
-        edge_id:
-          type: string
-          minLength: 1
-          description: Application relationship ID. Absent on legacy tuple relationships. IDs are scoped
-            to this graph index, owning document, and endpoint/type tuple.
-        owner_document:
-          type: string
-          minLength: 1
-          description: Owning fact document key in the graph index table when it differs from the logical
-            source. The document is the authority for replay and deletion.
-        source:
-          x-go-type-skip-optional-pointer: true
-          type: string
-        target:
-          x-go-type-skip-optional-pointer: true
-          type: string
-        type:
-          x-go-type-skip-optional-pointer: true
-          type: string
-        weight:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-        metadata:
-          x-go-type-skip-optional-pointer: true
-          type: object
-          additionalProperties: true
     ForeignSource:
       type: object
       required:
@@ -44704,20 +44665,6 @@ components:
           type: string
           writeOnly: true
           description: The Cohere API key. Can also be set via COHERE_API_KEY environment variable.
-        input_type:
-          type: string
-          deprecated: true
-          description: >-
-            Legacy fixed input type applied to every embedding operation. When omitted,
-
-            Antfly derives `search_query` for semantic searches and `search_document`
-
-            for indexed documents. Prefer the role-specific fields under `retrieval`.
-          enum:
-            - search_document
-            - search_query
-            - classification
-            - clustering
         truncate:
           type: string
           description: How to handle inputs longer than the max token length.
@@ -44734,7 +44681,9 @@ components:
       example:
         provider: cohere
         model: embed-english-v3.0
-        input_type: search_document
+        retrieval:
+          query_input_type: search_query
+          document_input_type: search_document
     AntflyEmbedderConfig:
       type: object
       description: >-
@@ -45622,6 +45571,16 @@ components:
           $ref: '#/components/schemas/DocumentExtractionRenderConfig'
         quality:
           $ref: '#/components/schemas/DocumentExtractionTextQualityConfig'
+        recovery_model:
+          type: string
+          description: Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires
+            a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits
+            the primary endpoint and effective request settings. Part of the extraction recipe.
+        recovery_generator:
+          $ref: '#/components/schemas/AntflyGeneratorConfig'
+          description: Optional revision-pinned vision generator for bounded crop transcription after
+            the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must
+            corroborate the source before publication.
     CloudflareSTTConfig:
       type: object
       description: Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.
@@ -46618,14 +46577,7 @@ components:
           description: Chunk overlap for chunk enrichments.
         chunker:
           $ref: '#/components/schemas/ChunkerConfig'
-          description: Chunker configuration for chunk enrichments. Cannot be combined with chunker_json.
-        chunker_json:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          deprecated: true
-          x-deprecated-reason: Use the typed chunker field.
-          description: Legacy serialized chunker configuration for chunk enrichments. Cannot be combined
-            with chunker.
+          description: Chunker configuration for chunk enrichments.
         full_text_index:
           x-go-type-skip-optional-pointer: true
           type: boolean
@@ -46640,22 +46592,13 @@ components:
           allOf:
             - $ref: '#/components/schemas/EnrichmentProducerConfig'
           writeOnly: true
-          description: 'Write-only producer configuration. Cannot be combined with producer_json or transcriber.
-            Decision producers use type=decision and config={version, decider, questions}. A named-embedder
-            similarity decider also requires embedders={name: frozen EmbedderConfig}; the dependency travels
-            with the specification for deterministic replay instead of resolving mutable node configuration.
+          description: 'Write-only producer configuration. Cannot be combined with transcriber. Decision
+            producers use type=decision and config={version, decider, questions}. A named-embedder similarity
+            decider also requires embedders={name: frozen EmbedderConfig}; the dependency travels with
+            the specification for deterministic replay instead of resolving mutable node configuration.
             Credentials use secret references or environment defaults. Outputs include answers, usage,
             resolved model, specification hash, version, and source fingerprint. Change version or specification
             to rebuild through the enrichment lifecycle.'
-        producer_json:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          writeOnly: true
-          deprecated: true
-          x-deprecated-reason: Use the producer field.
-          description: Write-only serialized producer configuration. For managed embedding enrichments
-            Antfly stores a canonical semantic producer identity here; credentials and execution policy
-            are excluded.
         neighbor_context:
           $ref: '#/components/schemas/EnrichmentNeighborContextConfig'
           description: Optional bounded sample of the document's graph neighbors appended to the producer
@@ -46693,12 +46636,12 @@ components:
         transcriber:
           $ref: '#/components/schemas/TranscriberEnrichmentConfig'
           description: 'Typed shorthand for a transcription asset enrichment. Only valid with kind=asset
-            and without producer_json; Antfly expands it into a document_extraction producer whose audio
-            route transcribes each recording with this speech-to-text provider. The produced units carry
-            the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments
-            that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true
-            the phrases also carry who spoke them, and a chunk that does not straddle a turn emits _speaker.
-            content_type defaults to application/json.'
+            and without producer; Antfly expands it into a document_extraction producer whose audio route
+            transcribes each recording with this speech-to-text provider. The produced units carry the
+            transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that
+            consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases
+            also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type
+            defaults to application/json.'
     FullTextArtifactIndexSource:
       type: object
       additionalProperties: false
@@ -46882,7 +46825,6 @@ components:
         - strict
         - partial
         - best_effort
-      default: strict
       description: How generation-scoped source outcomes determine derived-index completeness.
     LakeBulkBuildAlgorithm:
       type: string
@@ -47048,21 +46990,15 @@ components:
           - template
         - - sources
           - chunker
-        - - sources
-          - embedding_name
-        - - sources
-          - source_artifact_name
-      x-antfly-dependent-required:
-        source_artifact_name:
-          - embedding_name
       properties:
         publication_policy:
           $ref: '#/components/schemas/IndexPublicationPolicy'
         coverage_policy:
           $ref: '#/components/schemas/DerivedCoveragePolicy'
-          description: 'Source-unit completeness policy for managed embeddings. `strict` requires one
-            produced outcome per source document; `partial` permits intentional skips; `best_effort` also
-            treats terminal failures as complete while reporting the index unhealthy. External indexes
+          description: 'Source-unit completeness policy for managed embeddings. Direct field indexes default
+            to `partial`, including when chunked. Template and artifact indexes default to `strict`. `strict`
+            requires one produced outcome per source document; `partial` permits intentional skips; `best_effort`
+            also treats terminal failures as complete while reporting the index unhealthy. External indexes
             use `external: true` and must not set this field.'
         external:
           x-go-type-skip-optional-pointer: true
@@ -47118,26 +47054,8 @@ components:
           x-go-type-skip-optional-pointer: true
           description: Embedding artifact streams indexed together. Each artifact record is an independent
             vector member identified by (artifact name, source key). All sources must use the same dense
-            vector space or sparse token space. Not allowed with external, field, template, chunker, embedding_name,
-            or source_artifact_name. Requires index_capabilities.artifact_sources=true and is rejected
-            by serverless deployments.
-        embedding_name:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          minLength: 1
-          description: Released v0.2 single-source alternative request form. Mutually exclusive with sources.
-            Required when source_artifact_name is set. Responses also expose canonical sources while preserving
-            these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless
-            deployments.
-        source_artifact_name:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          minLength: 1
-          deprecated: true
-          x-deprecated-reason: Set source_artifact_name only on the matching embedding enrichment.
-          description: Deprecated v0.2 descriptive field. When supplied for compatibility, embedding_name
-            is required and this value must exactly match the source_artifact_name on the authoritative
-            embedding enrichment. New clients should declare the relationship only on that enrichment.
+            vector space or sparse token space. Not allowed with external, field, template, or chunker.
+            Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
         template:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -47449,14 +47367,7 @@ components:
           allOf:
             - $ref: '#/components/schemas/EnrichmentProducerConfig'
           writeOnly: true
-          description: Write-only producer configuration. Cannot be combined with producer_json.
-        producer_json:
-          type: object
-          additionalProperties: true
-          writeOnly: true
-          deprecated: true
-          x-deprecated-reason: Use the producer field.
-          description: Write-only producer configuration; it may contain credentials and is never returned.
+          description: Write-only producer configuration.
     GraphBoundedTraversalConfig:
       type: object
       additionalProperties: false
@@ -48016,15 +47927,11 @@ components:
           default: true
         scorer:
           $ref: '#/components/schemas/GraphResolverScorerConfig'
-          description: Typed matcher scorer. Cannot be combined with scorer_json.
+          description: Typed matcher scorer.
         adjudicate:
           $ref: '#/components/schemas/GraphResolverAdjudicationConfig'
         suppress:
           $ref: '#/components/schemas/GraphResolverSuppressionConfig'
-        scorer_json:
-          type: string
-          deprecated: true
-          x-deprecated-reason: Use the scorer field.
         candidate_search:
           type: string
           enum:
@@ -48091,16 +47998,11 @@ components:
       x-antfly-mutually-exclusive:
         - - sources
           - source
-        - - ttl
-          - ttl_duration
       properties:
         ttl:
           $ref: '#/components/schemas/GraphTtlConfig'
           description: Creation-based edge expiration for this graph index. The duration is immutable
             within an index incarnation.
-        ttl_duration:
-          type: string
-          description: Compatibility alias for ttl.duration. Do not specify together with ttl.
         metrics:
           type: object
           description: Named published graph metrics. Serverless supports background refresh only and
@@ -50230,16 +50132,6 @@ components:
             Automatic document expiration. Set this object to enable TTL and
 
             set it to null to disable an existing TTL policy.
-        ttl_field:
-          type: string
-          deprecated: true
-          description: >
-            Deprecated compatibility alias for `ttl.field`. Cannot be combined with `ttl`.
-        ttl_duration:
-          type: string
-          deprecated: true
-          description: >
-            Deprecated compatibility alias for `ttl.duration`. Cannot be combined with `ttl`.
         dynamic_templates:
           type: array
           items:
@@ -50293,10 +50185,6 @@ components:
           minimum: 0
         chunker:
           $ref: '#/components/schemas/ChunkerConfig'
-        chunker_json:
-          type: string
-          deprecated: true
-          x-deprecated-reason: Use the typed chunker field.
         full_text_index:
           type: boolean
           default: false
@@ -50578,6 +50466,8 @@ components:
       type: object
       description: Credential-free normalized graph configuration returned after creation.
       properties:
+        ttl:
+          $ref: '#/components/schemas/GraphTtlConfig'
         metrics:
           type: object
           additionalProperties:
@@ -50807,51 +50697,6 @@ components:
             $ref: '#/components/schemas/IndexSourceReadinessReason'
           description: Stable, machine-readable blockers or failure reasons for this source. Empty when
             state is ready.
-    IndexReadinessStatus:
-      type: object
-      additionalProperties: false
-      required:
-        - state
-        - queryable
-        - complete
-        - pending_reasons
-      properties:
-        state:
-          $ref: '#/components/schemas/IndexReadinessState'
-        queryable:
-          type: boolean
-          description: Whether the current index runtime can safely answer queries. Full-text extraction
-            gaps and replay lag do not alone block queries against its valid existing checkpoint; unavailable
-            or incompatible serving state still does.
-        complete:
-          type: boolean
-          description: Whether the desired incarnation has complete coverage and publication at the captured
-            target according to its configured policies and producer revision fences. Later writes can
-            reopen completion. This observation is not a coverage certificate for an arbitrary retained
-            query snapshot.
-        incarnation:
-          type: string
-          description: Opaque identity for the desired index incarnation. Clients may compare it for equality
-            but must not interpret its contents.
-        target_revision:
-          type: integer
-          format: uint64
-          description: Highest captured source/replay revision required by this readiness observation.
-        published_revision:
-          type: integer
-          format: uint64
-          description: Highest revision published to the query-visible index represented by this observation.
-        pending_reasons:
-          type: array
-          items:
-            $ref: '#/components/schemas/IndexReadinessReason'
-          description: Stable, machine-readable blockers or failure reasons. Empty when state is ready.
-        sources:
-          type: array
-          description: Operational readiness for each configured artifact stream. Present only for artifact-backed
-            indexes, in configuration order.
-          items:
-            $ref: '#/components/schemas/IndexSourceReadinessStatus'
     IndexMilestoneStatus:
       type: object
       additionalProperties: false
@@ -50922,10 +50767,17 @@ components:
           enum:
             - full_text
           description: Discriminator for the index stats variant.
-        readiness:
-          $ref: '#/components/schemas/IndexReadinessStatus'
-          deprecated: true
-          description: Deprecated compatibility projection. Use milestones and revision fields.
+        readiness_state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+        sources:
+          type: array
+          description: Per-artifact readiness observations in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
         incarnation:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -51634,10 +51486,17 @@ components:
           enum:
             - embeddings
           description: Discriminator for the index stats variant.
-        readiness:
-          $ref: '#/components/schemas/IndexReadinessStatus'
-          deprecated: true
-          description: Deprecated compatibility projection. Use milestones and the explicit status dimensions.
+        readiness_state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+        sources:
+          type: array
+          description: Per-artifact readiness observations in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
         incarnation:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -52087,10 +51946,17 @@ components:
           enum:
             - graph
           description: Discriminator for the index stats variant.
-        readiness:
-          $ref: '#/components/schemas/IndexReadinessStatus'
-          deprecated: true
-          description: Deprecated compatibility projection. Use milestones and revision fields.
+        readiness_state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+        sources:
+          type: array
+          description: Per-artifact readiness observations in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
         incarnation:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -52335,10 +52201,17 @@ components:
           enum:
             - algebraic
           description: Discriminator for the index stats variant.
-        readiness:
-          $ref: '#/components/schemas/IndexReadinessStatus'
-          deprecated: true
-          description: Deprecated compatibility projection. Use milestones and revision fields.
+        readiness_state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+        sources:
+          type: array
+          description: Per-artifact readiness observations in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
         incarnation:
           x-go-type-skip-optional-pointer: true
           type: string
@@ -53698,17 +53571,14 @@ components:
         - hypothetical: Generate a hypothetical answer that would appear in relevant documents (HyDE -
         Level 3 optimization)
     ClassificationStepConfig:
+      x-go-type-skip-optional-pointer: false
       type: object
+      additionalProperties: false
       description: >
         Configuration for the classification step. This step analyzes the query,
 
         selects the optimal retrieval strategy, and generates semantic transformations.
       properties:
-        enabled:
-          type: boolean
-          deprecated: true
-          description: Compatibility switch. The step is enabled when this object is present; omit the
-            step to disable it.
         with_reasoning:
           type: boolean
           default: false
@@ -53778,17 +53648,14 @@ components:
           $ref: '#/components/schemas/ChainCondition'
           description: When to try the next generator in chain
     GenerationStepConfig:
+      x-go-type-skip-optional-pointer: false
       type: object
+      additionalProperties: false
       description: >
         Configuration for the generation step. This step generates the final
 
         response from retrieved documents using the reasoning as context.
       properties:
-        enabled:
-          type: boolean
-          deprecated: true
-          description: Compatibility switch. The step is enabled when this object is present; omit the
-            step to disable it.
         generator:
           $ref: '#/components/schemas/GeneratorConfig'
           description: Canonical generator configuration for this step. When omitted, the top-level request
@@ -53806,17 +53673,14 @@ components:
           description: Custom guidance for generation tone, detail level, and style
           example: Be concise and technical. Include code examples where relevant.
     FollowupStepConfig:
+      x-go-type-skip-optional-pointer: false
       type: object
+      additionalProperties: false
       description: >
         Configuration for deterministic follow-up suggestions derived from the
 
         original query and the standard Antfly follow-up templates.
       properties:
-        enabled:
-          type: boolean
-          deprecated: true
-          description: Compatibility switch. The step is enabled when this object is present; omit the
-            step to disable it.
         count:
           type: integer
           default: 3
@@ -53824,17 +53688,14 @@ components:
           maximum: 4
           description: Number of follow-up questions to generate
     ConfidenceStepConfig:
+      x-go-type-skip-optional-pointer: false
       type: object
+      additionalProperties: false
       description: >
         Configuration for confidence assessment. Evaluates answer quality and
 
         resource relevance. Can use a model calibrated for scoring tasks.
-      properties:
-        enabled:
-          type: boolean
-          deprecated: true
-          description: Compatibility switch. The step is enabled when this object is present; omit the
-            step to disable it.
+      properties: {}
     EvaluatorName:
       type: string
       enum:
@@ -55033,6 +54894,96 @@ components:
           $ref: '#/components/schemas/Boost'
       required:
         - geometry
+    ReachableStart:
+      type: object
+      properties:
+        keys:
+          type: array
+          items:
+            type: string
+          minItems: 1
+          description: Document keys the traversal starts from, in the same table.
+      required:
+        - keys
+    ReachableQuery:
+      type: object
+      description: >
+        Membership predicate: a document matches iff a breadth-first traversal of a graph index reaches
+        it within `max_depth` hops from `start.keys`, same table only. This is an exact test, not a ranked
+        list; a ranked traversal belongs in `retrievers.traverse` instead.
+      properties:
+        reachable:
+          type: object
+          properties:
+            index:
+              type: string
+              description: Graph index to traverse.
+            start:
+              $ref: '#/components/schemas/ReachableStart'
+            edge_types:
+              type: array
+              items:
+                type: string
+              description: Edge types to follow. Omit to follow every type.
+            direction:
+              type: string
+              enum:
+                - out
+                - in
+                - both
+              default: out
+            max_depth:
+              type: integer
+              format: uint8
+              minimum: 1
+              maximum: 8
+              default: 1
+            include_start:
+              type: boolean
+              default: false
+              description: Whether `start.keys` themselves count as matches.
+          required:
+            - index
+            - start
+        boost:
+          $ref: '#/components/schemas/Boost'
+      required:
+        - reachable
+    SimilarQuery:
+      type: object
+      description: >
+        Membership predicate: a document matches iff its embedding in `index` is strictly closer than
+        `max_distance` to the query vector (exact range semantics, not top-k). `text` is embedded with
+        the index's own embedder at admission; storage only ever sees `vector`.
+      properties:
+        similar:
+          type: object
+          properties:
+            index:
+              type: string
+              description: Dense vector index to compare against.
+            vector:
+              type: array
+              items:
+                type: number
+                format: float
+              description: Query vector. Exactly one of `vector`/`text` is required.
+            text:
+              type: string
+              description: Query text, embedded with the index's embedder. Exactly one of `vector`/`text`
+                is required.
+            max_distance:
+              type: number
+              format: double
+              minimum: 0
+              description: Exclusive distance bound in the index's own metric space.
+          required:
+            - index
+            - max_distance
+        boost:
+          $ref: '#/components/schemas/Boost'
+      required:
+        - similar
     Query:
       oneOf:
         - $ref: '#/components/schemas/EqualsQuery'
@@ -55066,6 +55017,71 @@ components:
         - $ref: '#/components/schemas/GeoDistanceQuery'
         - $ref: '#/components/schemas/GeoBoundingPolygonQuery'
         - $ref: '#/components/schemas/GeoShapeQuery'
+        - $ref: '#/components/schemas/ReachableQuery'
+        - $ref: '#/components/schemas/SimilarQuery'
+    GraphMetricQuery:
+      type: object
+      description: Reads a published graph metric. Score-bearing graph metric queries on multi-shard tables
+        require a globally coordinated metric snapshot and otherwise return graph_metric_global_materialization_required
+        instead of merging mathematically incompatible shard-local scores.
+      required:
+        - index
+        - metric
+      properties:
+        direction:
+          $ref: '#/components/schemas/EdgeDirection'
+          description: Direction of query-time personalized PageRank; defaults to out. Requires seed_nodes
+            and metric_freshness=fresh. Both treats every selected relationship as undirected, allowing
+            entity seeds to reach documents through incoming mention edges.
+        name:
+          type: string
+          minLength: 1
+          description: Optional result key. Defaults to the metric name.
+        index:
+          type: string
+          minLength: 1
+          description: Graph index that owns the published metric.
+        metric:
+          type: string
+          minLength: 1
+          description: Graph metric to read.
+        top_k:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 10000
+          default: 10
+          description: Maximum ranked metric scores to return. Multi-shard tables require a globally coordinated
+            metric snapshot.
+        metric_freshness:
+          type: string
+          enum:
+            - published
+            - fresh
+          default: published
+          description: Whether the latest published generation may be stale or must match the graph edge
+            generation.
+        seed_nodes:
+          type: array
+          maxItems: 128
+          items:
+            type: string
+            minLength: 1
+          description: 'Node keys receiving all teleport mass for query-seeded personalized PageRank (HippoRAG-style
+            retrieval). Only valid for pagerank metrics and requires metric_freshness=fresh: personalized
+            scores are computed at query time from the current edge snapshot, while published generations
+            are global-only, so seeded reads against published freshness are rejected. Seed keys absent
+            from the graph are skipped; if none resolve, ranking degenerates to global PageRank.'
+        damping:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 1
+          exclusiveMaximum: true
+          description: Damping override for query-seeded personalized PageRank (typical HippoRAG-style
+            retrieval uses 0.9). Only valid together with seed_nodes; omitted reads keep the metric's
+            configured damping.
     MergeStrategy:
       type: string
       enum:
@@ -55073,42 +55089,94 @@ components:
         - rsf
       default: rrf
       description: >
-        Merge strategy for combining results from the semantic_search and full_text_search.
+        Strategy for fusing the ranked lists of a query: the full-text list and one list per
+
+        selected embedding index.
 
         rrf: Reciprocal Rank Fusion - combines scores using reciprocal rank formula
 
         rsf: Relative Score Fusion - normalizes scores by min/max within a window and combines weighted
         scores
-    MergeConfig:
+    GraphMetricRerank:
       type: object
-      description: Configuration for result fusion when combining multiple search indexes.
+      description: Blends a published graph metric into hit scores. Multi-shard tables require a globally
+        coordinated metric snapshot and otherwise return graph_metric_global_materialization_required.
+      required:
+        - index
+        - metric
       properties:
-        strategy:
-          $ref: '#/components/schemas/MergeStrategy'
-        weights:
-          type: object
-          additionalProperties:
-            type: number
-            format: double
-          description: >
-            Named weights keyed by index name. `full_text` for the full-text search index;
-
-            embedding index names for vector indexes.
-
-            Unspecified indexes default to 1.0. Applied in both RRF and RSF.
-          example:
-            full_text: 0.3
-            title_embedding: 1.0
-        window_size:
-          x-go-type-skip-optional-pointer: true
+        direction:
+          $ref: '#/components/schemas/EdgeDirection'
+          description: Direction of query-time personalized PageRank; defaults to out. Requires seed_nodes
+            and metric_freshness=fresh. Both treats every selected relationship as undirected, allowing
+            entity seeds to reach documents through incoming mention edges.
+        index:
+          type: string
+          description: Graph index that owns the published metric.
+        metric:
+          type: string
+          description: Graph metric name to blend into the search hit score.
+        candidate_count:
           type: integer
+          format: int32
           minimum: 1
-          description: RSF normalization window size. Defaults to `limit`.
-        rank_constant:
-          x-go-type-skip-optional-pointer: true
+          maximum: 10000
+          description: Bounded retrieval window scored by the graph metric before offset and limit are
+            applied. When omitted, Antfly uses an adaptive four-times page window, capped at 10,000 candidates.
+            An explicit value must cover offset plus limit. Larger windows improve promotion recall at
+            predictable linear score-read cost.
+        base_weight:
           type: number
           format: double
-          description: RRF k constant (1/(k+rank)). Defaults to 60.0.
+          default: 1.0
+          description: Multiplier applied to the existing hit score before adding the graph metric feature.
+        weight:
+          type: number
+          format: double
+          default: 1.0
+          description: Multiplier applied to the graph metric score before it is added to the existing
+            hit score.
+        missing_score:
+          type: number
+          format: double
+          default: 0.0
+          description: Metric feature value to use for hits that do not have a score in the published
+            metric generation.
+        metric_freshness:
+          type: string
+          enum:
+            - published
+            - fresh
+          default: published
+          description: Whether stale published generations are acceptable or the metric must be fresh.
+        seed_nodes:
+          type: array
+          maxItems: 128
+          items:
+            type: string
+            minLength: 1
+          description: 'Node keys receiving all teleport mass for a query-seeded personalized PageRank
+            blend (HippoRAG-style retrieval). Only valid for pagerank metrics and requires metric_freshness=fresh:
+            the blended feature scores are computed at query time from the current edge snapshot, while
+            published generations are global-only, so seeded blends against published freshness are rejected.
+            Seed keys absent from the graph are skipped; if none resolve, the blend degenerates to global
+            PageRank.'
+        damping:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 1
+          exclusiveMaximum: true
+          description: Damping override for the query-seeded personalized PageRank blend. Only valid together
+            with seed_nodes; omitted blends keep the metric's configured damping.
+        auto_seed:
+          type: boolean
+          default: false
+          description: 'Seed the personalized PageRank blend from the query''s literal graph-search start
+            keys; only valid for pagerank metrics with metric_freshness=fresh. Honored by retrieval-agent
+            queries: caller-supplied seed_nodes always take precedence and are never overwritten, and
+            queries without literal graph-search start keys keep their unseeded (global) blend.'
     CloudflareRerankerConfig:
       type: object
       description: Cloudflare Workers AI reranking. Uses CLOUDFLARE_API_TOKEN or an Antfly secret reference.
@@ -55295,16 +55363,6 @@ components:
                 fan-out, memory, provider latency, and external API cost. The effective window must be
                 at most 1000, and providers may impose a lower ceiling; Vertex currently accepts at most
                 200. Antfly rejects invalid or provider-specific windows before retrieval fan-out.
-            top_n:
-              x-go-type-skip-optional-pointer: false
-              type: integer
-              minimum: 1
-              maximum: 1000
-              deprecated: true
-              description: Deprecated compatibility override for QueryRequest.limit. When present, this
-                is the final page size after reranking and offset is applied after scoring. Prefer QueryRequest.limit.
-                Cannot exceed candidate_count when both are present or the selected provider's candidate
-                ceiling; Vertex currently accepts at most 200.
           required:
             - provider
         - oneOf:
@@ -55316,149 +55374,6 @@ components:
         provider: cohere
         model: rerank-v4.0-pro
         field: content
-    GraphMetricQuery:
-      type: object
-      description: Reads a published graph metric. Score-bearing graph metric queries on multi-shard tables
-        require a globally coordinated metric snapshot and otherwise return graph_metric_global_materialization_required
-        instead of merging mathematically incompatible shard-local scores.
-      required:
-        - index
-        - metric
-      properties:
-        direction:
-          $ref: '#/components/schemas/EdgeDirection'
-          description: Direction of query-time personalized PageRank; defaults to out. Requires seed_nodes
-            and metric_freshness=fresh. Both treats every selected relationship as undirected, allowing
-            entity seeds to reach documents through incoming mention edges.
-        name:
-          type: string
-          minLength: 1
-          description: Optional result key. Defaults to the metric name.
-        index:
-          type: string
-          minLength: 1
-          description: Graph index that owns the published metric.
-        metric:
-          type: string
-          minLength: 1
-          description: Graph metric to read.
-        top_k:
-          type: integer
-          format: int32
-          minimum: 1
-          maximum: 10000
-          default: 10
-          description: Maximum ranked metric scores to return. Multi-shard tables require a globally coordinated
-            metric snapshot.
-        metric_freshness:
-          type: string
-          enum:
-            - published
-            - fresh
-          default: published
-          description: Whether the latest published generation may be stale or must match the graph edge
-            generation.
-        seed_nodes:
-          type: array
-          maxItems: 128
-          items:
-            type: string
-            minLength: 1
-          description: 'Node keys receiving all teleport mass for query-seeded personalized PageRank (HippoRAG-style
-            retrieval). Only valid for pagerank metrics and requires metric_freshness=fresh: personalized
-            scores are computed at query time from the current edge snapshot, while published generations
-            are global-only, so seeded reads against published freshness are rejected. Seed keys absent
-            from the graph are skipped; if none resolve, ranking degenerates to global PageRank.'
-        damping:
-          type: number
-          format: double
-          minimum: 0
-          exclusiveMinimum: true
-          maximum: 1
-          exclusiveMaximum: true
-          description: Damping override for query-seeded personalized PageRank (typical HippoRAG-style
-            retrieval uses 0.9). Only valid together with seed_nodes; omitted reads keep the metric's
-            configured damping.
-    GraphMetricRerank:
-      type: object
-      description: Blends a published graph metric into hit scores. Multi-shard tables require a globally
-        coordinated metric snapshot and otherwise return graph_metric_global_materialization_required.
-      required:
-        - index
-        - metric
-      properties:
-        direction:
-          $ref: '#/components/schemas/EdgeDirection'
-          description: Direction of query-time personalized PageRank; defaults to out. Requires seed_nodes
-            and metric_freshness=fresh. Both treats every selected relationship as undirected, allowing
-            entity seeds to reach documents through incoming mention edges.
-        index:
-          type: string
-          description: Graph index that owns the published metric.
-        metric:
-          type: string
-          description: Graph metric name to blend into the search hit score.
-        candidate_count:
-          type: integer
-          format: int32
-          minimum: 1
-          maximum: 10000
-          description: Bounded retrieval window scored by the graph metric before offset and limit are
-            applied. When omitted, Antfly uses an adaptive four-times page window, capped at 10,000 candidates.
-            An explicit value must cover offset plus limit. Larger windows improve promotion recall at
-            predictable linear score-read cost.
-        base_weight:
-          type: number
-          format: double
-          default: 1.0
-          description: Multiplier applied to the existing hit score before adding the graph metric feature.
-        weight:
-          type: number
-          format: double
-          default: 1.0
-          description: Multiplier applied to the graph metric score before it is added to the existing
-            hit score.
-        missing_score:
-          type: number
-          format: double
-          default: 0.0
-          description: Metric feature value to use for hits that do not have a score in the published
-            metric generation.
-        metric_freshness:
-          type: string
-          enum:
-            - published
-            - fresh
-          default: published
-          description: Whether stale published generations are acceptable or the metric must be fresh.
-        seed_nodes:
-          type: array
-          maxItems: 128
-          items:
-            type: string
-            minLength: 1
-          description: 'Node keys receiving all teleport mass for a query-seeded personalized PageRank
-            blend (HippoRAG-style retrieval). Only valid for pagerank metrics and requires metric_freshness=fresh:
-            the blended feature scores are computed at query time from the current edge snapshot, while
-            published generations are global-only, so seeded blends against published freshness are rejected.
-            Seed keys absent from the graph are skipped; if none resolve, the blend degenerates to global
-            PageRank.'
-        damping:
-          type: number
-          format: double
-          minimum: 0
-          exclusiveMinimum: true
-          maximum: 1
-          exclusiveMaximum: true
-          description: Damping override for the query-seeded personalized PageRank blend. Only valid together
-            with seed_nodes; omitted blends keep the metric's configured damping.
-        auto_seed:
-          type: boolean
-          default: false
-          description: 'Seed the personalized PageRank blend from the query''s literal graph-search start
-            keys; only valid for pagerank metrics with metric_freshness=fresh. Honored by retrieval-agent
-            queries: caller-supplied seed_nodes always take precedence and are never overwritten, and
-            queries without literal graph-search start keys keep their unseeded (global) blend.'
     GraphIdentifier:
       type: string
       minLength: 1
@@ -56305,9 +56220,11 @@ components:
           type: string
           x-antfly-graph-result-name-schema:
             $ref: '#/components/schemas/GraphIdentifier'
-          description: '`$query_results` selects the final ranked query results. `$graph_results.<query-name>`
-            selects a prior graph query result. Prior MATCH results require `binding`; traversal and path
-            results prohibit it. A path result selects the endpoint node of each returned path.'
+          description: '`$hits` (alias `$query_results`) selects the final ranked query results. `$fused`
+            selects the fused candidates before reranking. `$retrievers.<name>` selects one retriever''s
+            ranked list. `$graph.<query-name>` (alias `$graph_results.<query-name>`) selects a prior graph
+            query result. Prior MATCH results require `binding`; traversal and path results prohibit it.
+            A path result selects the endpoint node of each returned path.'
         binding:
           $ref: '#/components/schemas/GraphIdentifier'
         limit:
@@ -56621,6 +56538,36 @@ components:
       description: Named canonical graph operations. When graph_queries is present it must contain at
         least one operation. A request may contain at most 64 operations, of which at most eight may be
         MATCH operations. Keys use the versioned GraphIdentifier policy.
+    MergeConfig:
+      type: object
+      description: Configuration for result fusion when combining multiple search indexes.
+      properties:
+        strategy:
+          $ref: '#/components/schemas/MergeStrategy'
+        weights:
+          type: object
+          additionalProperties:
+            type: number
+            format: double
+          description: >
+            Named weights keyed by index name. `full_text` for the full-text search index;
+
+            embedding index names for vector indexes.
+
+            Unspecified indexes default to 1.0. Applied in both RRF and RSF.
+          example:
+            full_text: 0.3
+            title_embedding: 1.0
+        window_size:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          minimum: 1
+          description: RSF normalization window size. Defaults to `limit`.
+        rank_constant:
+          x-go-type-skip-optional-pointer: true
+          type: number
+          format: double
+          description: RRF k constant (1/(k+rank)). Defaults to 60.0.
     Pruner:
       type: object
       description: >
@@ -56688,279 +56635,6 @@ components:
 
             Useful for statistical outlier detection in result sets.
           example: 1.5
-    GraphQueryType:
-      x-go-type-skip-optional-pointer: true
-      type: string
-      enum:
-        - traverse
-        - neighbors
-        - shortest_path
-        - k_shortest_paths
-        - pattern
-      description: Deprecated discriminator used by LegacyGraphQuery.
-    LegacyGraphDocumentQuery:
-      type: object
-      additionalProperties: true
-      description: Deprecated free-form graph filter accepted by the v0.2 compatibility contract.
-    NodeFilter:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      description: Admission predicate applied to every start, target and intermediate node before returning
-        or expanding it, for all graph operations. Denied nodes cannot occur in result paths or expose
-        descendants through traversal.
-      properties:
-        filter_query:
-          x-go-type-skip-optional-pointer: true
-          $ref: '#/components/schemas/LegacyGraphDocumentQuery'
-          description: Antfly query to filter nodes (same syntax as search filter_query)
-        filter_prefix:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          description: Filter by key prefix
-    LegacyGraphNodeSelector:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      additionalProperties: false
-      deprecated: true
-      description: Deprecated v0.2 graph selector. Unqualified target keys match any reachable table.
-      properties:
-        keys:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            type: string
-          description: Legacy list of node keys. Target keys match any reachable table.
-        identities:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          minItems: 1
-          items:
-            $ref: '#/components/schemas/GraphPathEndpoint'
-          description: Exact node identities. Omitted table means the query table.
-        result_ref:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          description: >
-            Reference to search results to use as nodes:
-
-            - "$full_text_results" - use full-text search results
-
-            - "$embeddings_results" - use merged vector search results
-
-            - "$fused_results" - use fused retrieval results
-
-            - "$graph_results.<query-name>" - use a prior graph query result
-        limit:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          description: Maximum number of nodes to select from result_ref; invalid with keys or identities.
-        node_filter:
-          $ref: '#/components/schemas/NodeFilter'
-          description: Filter which nodes to use as start/target
-    PathWeightMode:
-      x-go-type-skip-optional-pointer: true
-      type: string
-      enum:
-        - min_hops
-        - min_weight
-        - max_weight
-      description: >
-        Path weighting algorithm for pathfinding:
-
-        - min_hops: Minimize number of edges
-
-        - min_weight: Minimize sum of finite non-negative edge weights
-
-        - max_weight: Maximize product of finite edge weights in [0,1]
-    GraphQueryParams:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      deprecated: true
-      description: Deprecated graph_searches traversal and path parameters.
-      properties:
-        edge_filter:
-          $ref: '#/components/schemas/GraphRelationshipFilter'
-        edge_types:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          maxItems: 64
-          uniqueItems: true
-          items:
-            $ref: '#/components/schemas/GraphEdgeType'
-          description: At most 64 unique edge types totaling at most 64 KiB.
-        direction:
-          $ref: '#/components/schemas/EdgeDirection'
-        max_depth:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          maximum: 64
-        min_weight:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-        max_weight:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-        max_results:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          maximum: 10000
-          description: Global result-entry limit shared by all starts; root-specific path entries each
-            consume one slot.
-        deduplicate_nodes:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-          description: Deduplicate nodes per root when include_paths is true, otherwise across all starts.
-        include_paths:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-          description: Preserve independent paths per start; the first path node identifies the root.
-            max_depth is measured from each root.
-        weight_mode:
-          $ref: '#/components/schemas/PathWeightMode'
-        k:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          maximum: 100
-        node_filter:
-          $ref: '#/components/schemas/NodeFilter'
-        algorithm:
-          x-go-type-skip-optional-pointer: true
-          type: string
-        algorithm_params:
-          x-go-type-skip-optional-pointer: true
-          type: object
-          additionalProperties: true
-    PatternEdgeStep:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      deprecated: true
-      description: Deprecated linear graph_searches pattern edge.
-      properties:
-        edge_filter:
-          $ref: '#/components/schemas/GraphRelationshipFilter'
-        types:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          maxItems: 64
-          uniqueItems: true
-          items:
-            $ref: '#/components/schemas/GraphEdgeType'
-          description: Empty or omitted matches every edge type; otherwise at most 64 unique types totaling
-            at most 64 KiB.
-        direction:
-          $ref: '#/components/schemas/EdgeDirection'
-        min_hops:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          default: 1
-          minimum: 1
-        max_hops:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          default: 1
-          minimum: 1
-        min_weight:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-        max_weight:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-    PatternStep:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      deprecated: true
-      description: Deprecated linear graph_searches pattern step.
-      properties:
-        alias:
-          x-go-type-skip-optional-pointer: true
-          type: string
-        node_filter:
-          $ref: '#/components/schemas/NodeFilter'
-        edge:
-          $ref: '#/components/schemas/PatternEdgeStep'
-    LegacyGraphQuery:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      deprecated: true
-      description: Deprecated graph_searches request. Use the operation-keyed GraphQuery DSL.
-      required:
-        - type
-        - index_name
-      properties:
-        type:
-          $ref: '#/components/schemas/GraphQueryType'
-        index_name:
-          x-go-type-skip-optional-pointer: true
-          type: string
-        start_nodes:
-          $ref: '#/components/schemas/LegacyGraphNodeSelector'
-        target_nodes:
-          $ref: '#/components/schemas/LegacyGraphNodeSelector'
-        params:
-          $ref: '#/components/schemas/GraphQueryParams'
-        pattern:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/PatternStep'
-        return_aliases:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            type: string
-        include_documents:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-        include_edges:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-        fields:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            type: string
-        metrics:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          maxItems: 16
-          uniqueItems: true
-          items:
-            type: string
-            minLength: 1
-          description: Graph metric names to project onto legacy graph_searches result nodes.
-        order_by:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          maxItems: 8
-          uniqueItems: true
-          items:
-            $ref: '#/components/schemas/GraphMetricOrder'
-          description: Sort legacy graph_searches result nodes by graph metric score.
-        where_metric:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          maxItems: 32
-          items:
-            $ref: '#/components/schemas/GraphMetricFilter'
-          description: Filter legacy graph_searches result nodes by graph metric score.
-        metric_freshness:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          enum:
-            - published
-            - fresh
-          description: Freshness required for projected, ordered, and filtered graph metrics.
-        include_metric_status:
-          x-go-type-skip-optional-pointer: true
-          type: boolean
-          description: Include graph metric status metadata in the legacy graph_searches result.
     GraphMetricScore:
       type: object
       required:
@@ -57383,157 +57057,6 @@ components:
         $ref: '#/components/schemas/GraphIdentifier'
       description: Non-empty canonical graph results keyed exactly by graph_queries operation name. Keys
         use the versioned GraphIdentifier policy.
-    LegacyGraphResultNode:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      deprecated: true
-      description: Deprecated graph_searches node response with an unqualified string path.
-      required:
-        - key
-      properties:
-        key:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          description: Document key
-        table:
-          x-go-type-skip-optional-pointer: true
-          type: string
-          description: Owning table for a cross-table node; omitted for nodes in the queried table
-        depth:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          description: Distance from start node
-        distance:
-          x-go-type-skip-optional-pointer: true
-          type: number
-          format: double
-          description: Weighted distance
-        document:
-          x-go-type-skip-optional-pointer: true
-          type: object
-          additionalProperties: true
-          description: Full document (if include_documents=true)
-        path:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            type: string
-          description: Deprecated unqualified keys in the path from the start node to this node
-        path_edges:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/PathEdge'
-          description: Edges in path from start to this node
-        provenance:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            type: string
-          description: Algebraic provenance labels folded into this result, when requested by an algebraic
-            graph executor
-        evidence:
-          x-go-type-skip-optional-pointer: true
-          type: object
-          additionalProperties: true
-          description: Parsed evidence envelope for provenance labels and edge metadata
-        edges:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/Edge'
-          description: Connected edges when supplied by the graph executor.
-    PatternMatch:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      deprecated: true
-      description: Deprecated graph_searches pattern response row.
-      properties:
-        _computed:
-          type: object
-          additionalProperties: true
-        bindings:
-          x-go-type-skip-optional-pointer: true
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/LegacyGraphResultNode'
-        path:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/PathEdge'
-    LegacyGraphSearchResult:
-      x-go-type-skip-optional-pointer: true
-      type: object
-      additionalProperties: false
-      deprecated: true
-      required:
-        - type
-        - total
-      description: Deprecated graph_searches response envelope.
-      properties:
-        kind:
-          type: string
-          enum:
-            - legacy
-          description: Optional transition discriminator accepted by current SDKs. Servers omit it for
-            graph_searches during the v0.2 compatibility release so strict previously generated clients
-            continue to decode the original response shape.
-        type:
-          deprecated: true
-          $ref: '#/components/schemas/GraphQueryType'
-        nodes:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/LegacyGraphResultNode'
-          description: Result nodes. Optional for compatibility with v0.2 responses.
-        paths:
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/Path'
-          description: Result paths. Optional for compatibility with v0.2 responses.
-        matches:
-          deprecated: true
-          x-go-type-skip-optional-pointer: true
-          type: array
-          items:
-            $ref: '#/components/schemas/PatternMatch'
-          description: Deprecated graph_searches pattern results; use rows for graph_queries.
-        total:
-          deprecated: true
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          description: Deprecated graph_searches result count; use stats or a named count aggregate.
-        took:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          format: int64
-          deprecated: true
-          description: Whole-query execution time in milliseconds; optional for compatibility with v0.2
-            responses. Use the parent query result's took field.
-        metric_status:
-          x-go-type-skip-optional-pointer: true
-          type: object
-          additionalProperties:
-            $ref: '#/components/schemas/GraphMetricStatus'
-          description: Graph metric status metadata keyed by metric name.
-    StatefulGraphResult:
-      description: Graph result emitted by the stateful compatibility transport. Canonical graph_queries
-        produce GraphResult; deprecated graph_searches may produce LegacyGraphSearchResult during the
-        compatibility window.
-      oneOf:
-        - $ref: '#/components/schemas/GraphResult'
-        - $ref: '#/components/schemas/LegacyGraphSearchResult'
-    StatefulGraphQueryResults:
-      type: object
-      minProperties: 1
-      maxProperties: 64
-      additionalProperties:
-        $ref: '#/components/schemas/StatefulGraphResult'
-      description: Stateful graph results keyed by operation name. Legacy values are possible only when
-        the corresponding request used graph_searches.
     IndexMutationConflictError:
       type: object
       additionalProperties: false
@@ -57595,6 +57118,51 @@ components:
           items:
             type: string
           description: IDs of retrieved documents (for retrieval metrics)
+    IndexReadinessStatus:
+      type: object
+      additionalProperties: false
+      required:
+        - state
+        - queryable
+        - complete
+        - pending_reasons
+      properties:
+        state:
+          $ref: '#/components/schemas/IndexReadinessState'
+        queryable:
+          type: boolean
+          description: Whether the current index runtime can safely answer queries. Full-text extraction
+            gaps and replay lag do not alone block queries against its valid existing checkpoint; unavailable
+            or incompatible serving state still does.
+        complete:
+          type: boolean
+          description: Whether the desired incarnation has complete coverage and publication at the captured
+            target according to its configured policies and producer revision fences. Later writes can
+            reopen completion. This observation is not a coverage certificate for an arbitrary retained
+            query snapshot.
+        incarnation:
+          type: string
+          description: Opaque identity for the desired index incarnation. Clients may compare it for equality
+            but must not interpret its contents.
+        target_revision:
+          type: integer
+          format: uint64
+          description: Highest captured source/replay revision required by this readiness observation.
+        published_revision:
+          type: integer
+          format: uint64
+          description: Highest revision published to the query-visible index represented by this observation.
+        pending_reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/IndexReadinessReason'
+          description: Stable, machine-readable blockers or failure reasons. Empty when state is ready.
+        sources:
+          type: array
+          description: Operational readiness for each configured artifact stream. Present only for artifact-backed
+            indexes, in configuration order.
+          items:
+            $ref: '#/components/schemas/IndexSourceReadinessStatus'
     IndexAlias:
       type: object
       required:
@@ -59249,19 +58817,6 @@ components:
             inside the query instruction wrapper ("Instruct: {instruction}\nQuery:{input}"). Optional
             for RETRIEVAL_QUERY, which has a model-owned default; required for other non-document task
             types; rejected for document tasks and models without instruction support.'
-        input_type:
-          type: string
-          deprecated: true
-          description: Deprecated compatibility alias for task_type. search_query/query map to RETRIEVAL_QUERY;
-            search_document/document map to RETRIEVAL_DOCUMENT; classification and clustering map to their
-            Google task_type equivalents.
-          enum:
-            - search_query
-            - search_document
-            - query
-            - document
-            - classification
-            - clustering
         error_policy:
           type: string
           description: >
@@ -59545,9 +59100,11 @@ components:
               description: Position of this chunk object in the response data array.
     InferenceRerankRequest:
       type: object
+      additionalProperties: false
       required:
         - model
         - query
+        - documents
       properties:
         model:
           type: string
@@ -59558,13 +59115,14 @@ components:
           description: Search query for relevance scoring
           example: machine learning applications
         documents:
+          minItems: 1
           type: array
           items:
             $ref: '#/components/schemas/ChatMessageContent'
           description: >
             Documents to rerank. Each entry is a string or an array of text and image
 
-            content parts. Exactly one of `documents` and `prompts` is required.
+            content parts. An empty array is invalid.
           example:
             - Introduction to machine learning...
             - - type: text
@@ -59572,17 +59130,6 @@ components:
               - type: image_url
                 image_url:
                   url: data:image/png;base64,iVBORw0KGgo...
-        prompts:
-          type: array
-          deprecated: true
-          items:
-            type: string
-          description: >
-            Deprecated text-only form of `documents`. Accepted so older clients keep
-
-            working; send `documents` instead. Exactly one of `documents` and `prompts`
-
-            is required.
     InferenceRerankResponse:
       type: object
       required:
@@ -59902,6 +59449,16 @@ components:
             - derived
             - estimated
           description: Default provenance of this region; nested region origins override it.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Accepted reader for this region. Explicit child attribution overrides it.
+        reader_evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/InferenceReaderEvidence'
+          description: Evidence that supported this region's accepted text.
         text_start:
           type: integer
           format: int64
@@ -59949,6 +59506,12 @@ components:
         label:
           type: string
           description: Semantic label from layout analysis (e.g., text, title, table)
+        coordinate_space:
+          type: string
+          enum:
+            - unknown
+            - image_pixels_top_left
+          description: Coordinate convention reported by the reader for this region of the supplied image.
     InferenceDocumentTableCell:
       type: object
       required:
@@ -60073,6 +59636,45 @@ components:
             type: integer
             minimum: 0
             maximum: 1000
+    InferenceReaderAttribution:
+      type: object
+      required:
+        - model
+        - revision
+        - revision_source
+      description: Immutable identity of the reader that supplied the attributed text or evidence.
+      properties:
+        model:
+          type: string
+          description: Concrete model identifier including its artifact variant when configured.
+        revision:
+          type: string
+          description: Model revision captured from the binding or verified installation.
+        revision_source:
+          type: string
+          enum:
+            - configured
+            - verified_installation
+          description: Evidence used to determine the executed revision.
+    InferenceReaderEvidence:
+      type: object
+      required:
+        - kind
+      properties:
+        kind:
+          type: string
+          enum:
+            - native_text
+            - independent_reader
+        reader_alias:
+          type: string
+          nullable: true
+          description: Verifier binding, when corroborated by an independent reader.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Concrete verifier identity, when available.
     InferenceReadResult:
       type: object
       required:
@@ -60115,6 +59717,28 @@ components:
             - complete
             - unresolved
             - truncated
+        model:
+          type: string
+          nullable: true
+          description: Reader alias reported for the page.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Whole-page reader attribution, when available. Independently revised regions require
+            separate attribution.
+        base_reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Default reader for the retained text of a mixed page. Explicit region attribution
+            overrides it.
+        reader_evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/InferenceReaderEvidence'
+          description: Evidence that supported the accepted page or the retained base text of a mixed
+            page.
         origin:
           type: string
           enum:
@@ -61101,6 +60725,9 @@ components:
         tool_call_id:
           type: string
           description: ID of the tool call this message is responding to (only for role=tool)
+        reasoning_content:
+          type: string
+          description: Reasoning from an earlier assistant turn, when replaying Qwen4 chat history.
     InferenceGenerateStreamOptions:
       type: object
       description: Options that apply only to streamed generation responses.
@@ -61371,6 +60998,13 @@ components:
         tool_choice:
           $ref: '#/components/schemas/InferenceToolChoice'
           description: Controls how the model uses tools
+        reasoning_effort:
+          description: Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh. Inkling2
+            also accepts a numeric effort.
+          oneOf:
+            - type: string
+            - type: number
+              format: double
     InferenceGenerateResponseFormat:
       type: object
       required:
@@ -75632,6 +75266,50 @@ components:
       oneOf:
         - $ref: '#/components/schemas/ExtractionRequest'
         - $ref: '#/components/schemas/GeneratedExtractionRequest'
+    ExtractionModelAttribution:
+      type: object
+      required:
+        - alias
+        - provider
+        - model
+      properties:
+        alias:
+          type: string
+          description: Model selector configured for the producing or verifying leaf.
+        provider:
+          type: string
+        model:
+          type: string
+          description: Concrete model and variant when verified or reported by the execution owner.
+        revision:
+          type: string
+        revision_source:
+          type: string
+          enum:
+            - configured
+            - verified_installation
+            - user_declared
+        identity:
+          type: string
+          description: Model configuration fingerprint captured for the execution.
+    ExtractionProvenance:
+      type: object
+      required:
+        - version
+        - producer
+      properties:
+        version:
+          type: integer
+          enum:
+            - 1
+        producer:
+          $ref: '#/components/schemas/ExtractionModelAttribution'
+        verifiers:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/ExtractionModelAttribution'
+          description: Independent models that corroborated the accepted result.
     ExtractionAttributeLabel:
       type: object
       required:
@@ -75847,6 +75525,9 @@ components:
       properties:
         model:
           type: string
+        extraction_provenance:
+          $ref: '#/components/schemas/ExtractionProvenance'
+          description: Model attribution for the accepted extraction row and its fields.
         probability_source:
           type: string
           enum:
@@ -75911,6 +75592,9 @@ components:
             - extraction
         model:
           type: string
+        model_attribution:
+          $ref: '#/components/schemas/ExtractionModelAttribution'
+          description: Shared producing model for direct extraction rows without per-row provenance.
         schema_version:
           allOf:
             - $ref: '#/components/schemas/ExtractionSchemaVersion'
@@ -77354,35 +77038,6 @@ components:
             CUDA also rejects any envelope too small for full residency. Other
 
             model geometries reject this field.
-    Level:
-      type: string
-      description: Logging verbosity level
-      enum:
-        - debug
-        - info
-        - warn
-        - error
-      default: info
-      example: info
-    Style:
-      type: string
-      description: Logging output format style. 'terminal' for colorized console, 'json' for structured
-        JSON, 'logfmt' for token-efficient key=value pairs, 'noop' for silent.
-      enum:
-        - terminal
-        - json
-        - logfmt
-        - noop
-      default: terminal
-      example: terminal
-    Config:
-      type: object
-      description: Logging configuration for Antfly inference services
-      properties:
-        level:
-          $ref: '#/components/schemas/Level'
-        style:
-          $ref: '#/components/schemas/Style'
     RuntimeConfig:
       type: object
       properties:
@@ -77552,43 +77207,11 @@ components:
             Defaults to 10.
           default: 10
           example: 3
-        pool_size:
-          type: integer
-          description: >
-            Legacy compatibility field. The current Zig inference runtime does not
-
-            create per-model pipeline pools from this setting; configuring it has no effect.
-          deprecated: true
         prompt_cache:
           $ref: '#/components/schemas/PromptCacheConfig'
           description: Native generator prompt KV cache settings.
         kernel_jit:
           $ref: '#/components/schemas/KernelJitConfig'
-        backend_priority:
-          type: array
-          items:
-            type: string
-          description: >
-            Legacy compatibility field. The current Zig inference runtime selects a
-
-            backend from model metadata, explicit preload settings, and compiled capabilities;
-
-            configuring this list has no effect.
-          deprecated: true
-        max_queue_size:
-          type: integer
-          description: >
-            Legacy Go-runtime queue setting. The current Zig runtime does not retain
-
-            excess inference requests in memory and ignores this field.
-          deprecated: true
-        request_timeout:
-          type: string
-          description: >
-            Legacy Go-runtime queue/request timeout. The current Zig runtime ignores
-
-            this field; its HTTP listener applies a separate fixed transport timeout.
-          deprecated: true
         preload:
           type: array
           description: >
@@ -77613,13 +77236,6 @@ components:
               backend: metal
               format: gguf
               quantization: q4_k
-        max_memory_mb:
-          type: integer
-          description: >
-            Legacy compatibility field. The current Zig runtime uses explicit host,
-
-            backend, combined, KV, and scratch budgets instead and ignores this field.
-          deprecated: true
         model_strategies:
           type: object
           additionalProperties:
@@ -77647,28 +77263,6 @@ components:
           example:
             BAAI/bge-small-en-v1.5: eager
             mirth/chonky-mmbert-small-multilingual-1: lazy
-        allow_downloads:
-          type: boolean
-          description: >
-            Legacy compatibility field controlling whether dashboards show model
-
-            download commands. It defaults to true for standalone deployments;
-
-            managed deployments historically set it to false. Download-command
-
-            availability is a build-time setting in the current Zig runtime, so
-
-            configuring this field has no effect.
-          default: true
-          deprecated: true
-        log:
-          description: >
-            Legacy inference-local logging field. The current unified Zig runtime
-
-            ignores it; configure the top-level `log` object instead.
-          deprecated: true
-          allOf:
-            - $ref: '#/components/schemas/Config'
     InferenceServerConfig:
       type: object
       additionalProperties: false
@@ -77933,13 +77527,6 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/QueryUnprocessableError'
-    HierarchyCursorStale:
-      description: Deprecated response component retained for generated-client source compatibility; query
-        endpoints now use QueryConflict
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/HierarchyCursorStaleError'
     QueryConflict:
       description: The retained query snapshot is unavailable, the pinned hierarchy or table topology
         changed, or a requested source artifact failed publication

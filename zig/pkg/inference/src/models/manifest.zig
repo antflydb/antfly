@@ -19,6 +19,7 @@
 // config.json, tokenizer_config.json, and optional model_manifest.json.
 
 const std = @import("std");
+pub const inkling2_architecture = "inkling2_loop";
 const Dir = std.Io.Dir;
 const bert = @import("bert.zig");
 const deberta = @import("deberta.zig");
@@ -28,7 +29,7 @@ const embedding_gemma2 = @import("embedding_gemma2.zig");
 const gliner_boundary = @import("gliner_boundary.zig");
 const gliner_qualification = @import("gliner_boundary_qualification.zig");
 const specialty_qualification = @import("gliner_specialty_qualification.zig");
-const boundary_bundle = @import("gliner_boundary_bundle.zig");
+const boundary_bundle = @import("gliner_boundary_receipt.zig");
 const compat = @import("../io/compat.zig");
 const c_file = @import("../util/c_file.zig");
 const gguf_format = @import("../gguf/format.zig");
@@ -328,6 +329,8 @@ pub const ModelManifest = struct {
     // Borrowed from the native construction snapshot's authenticated paths.
     inkling2_shard_path: ?[]const u8 = null,
     inkling2_draft_path: ?[]const u8 = null,
+    inkling2_adapter_config_path: ?[]const u8 = null,
+    inkling2_adapter_weights_path: ?[]const u8 = null,
     gguf_path: ?[]const u8 = null,
     gguf_projector_path: ?[]const u8 = null,
     gliner_head_gguf_path: ?[]const u8 = null,
@@ -677,9 +680,31 @@ pub const ModelManifest = struct {
 
     /// Readers whose vision and text decoder execute through generation,
     /// shared by HTTP, embedded reads and the standalone reader command.
+    /// Use the same input contract for generation discovery and media adapters.
+    /// A manifest with explicit inputs owns that declaration. Legacy bundles
+    /// with known artifact layouts can supply their missing input metadata.
+    pub fn generationInputs(self: *const ModelManifest) []const []const u8 {
+        if (self.isDiffusionGemmaGguf()) {
+            return if (self.gguf_projector_path != null) &.{ "text", "image", "video" } else &.{"text"};
+        }
+        const gemma4 = self.gguf_generator_gemma4 or std.mem.eql(u8, self.config_model_arch, "gemma4");
+        if (gemma4 and self.usesGgufWeights() and self.gguf_projector_path == null) return &.{"text"};
+        if (self.inputs.len != 0) return self.inputs;
+        if (gemma4 and self.gguf_projector_path != null) return &.{ "text", "image" };
+        if (self.isQwen3VlGgufBundle() and !self.isQwen3VlReranker()) return &.{ "text", "image" };
+        if (self.isInkling2()) {
+            return if (self.usesGgufWeights() and self.gguf_projector_path == null) &.{"text"} else &.{ "text", "image" };
+        }
+        return &.{};
+    }
+
     pub fn isGenerativeReader(self: *const ModelManifest) bool {
-        return (self.isLightOnOcr3() and self.hasTask("read")) or
-            (self.model_type == .generator and self.isQwen3VlGgufBundle() and !self.isQwen3VlReranker());
+        if (self.isLightOnOcr3() and self.hasTask("read")) return true;
+        if (self.model_type != .generator or self.isQwen3VlReranker()) return false;
+        for (self.generationInputs()) |input| {
+            if (std.mem.eql(u8, input, "image")) return true;
+        }
+        return false;
     }
 
     pub fn hasTask(self: *const ModelManifest, task: []const u8) bool {
@@ -813,8 +838,12 @@ pub const ModelManifest = struct {
     }
 
     pub fn verifyBoundarySidecar(self: *const ModelManifest, name: []const u8, bytes: []const u8) !void {
-        if (self.gliner_boundary_bundle) |receipt|
-            try boundary_bundle.verifyBytes(try boundary_bundle.pinFor(receipt.value.files, name), bytes, null);
+        if (self.gliner_boundary_bundle) |receipt| {
+            const pin = try boundary_bundle.pinFor(receipt.value.files, name);
+            if (bytes.len != pin.size_bytes or bytes.len > try boundary_bundle.fileLimit(name))
+                return error.GlinerBoundaryArtifactMismatch;
+            try boundary_bundle.Digest.of(bytes).verify(pin);
+        }
         if (self.gliner_architecture == .boundary) {
             const expected = if (std.mem.eql(u8, name, "config.json")) self.gliner_boundary_config_digest else if (std.mem.eql(u8, name, "encoder_config/config.json")) self.gliner_boundary_encoder_digest else if (std.mem.eql(u8, name, "tokenizer.json")) self.gliner_boundary_tokenizer_digest else if (std.mem.eql(u8, name, "tokenizer_config.json")) self.gliner_boundary_tokenizer_config_digest else return error.InvalidGlinerBoundaryBundle;
             if (expected) |digest| try boundary_bundle.Digest.of(bytes).verify(.{ .path = name, .size_bytes = digest.size_bytes, .sha256 = &digest.sha256 });
@@ -902,8 +931,17 @@ pub const ModelManifest = struct {
         return std.mem.eql(u8, self.inference_bundle_family, qwen3_vl_reranker_safetensors_bundle_family);
     }
 
+    pub fn isDiffusionGemmaGguf(self: *const ModelManifest) bool {
+        return self.usesGgufWeights() and (std.mem.eql(u8, self.config_model_arch, "diffusion_gemma") or
+            std.mem.eql(u8, self.config_model_arch, "diffusion-gemma"));
+    }
+
+    pub fn isQwen4(self: *const ModelManifest) bool {
+        return std.mem.eql(u8, self.config_model_arch, "qwen4_moe") or std.mem.eql(u8, self.config_model_arch, "qwen4exp");
+    }
+
     pub fn isInkling2(self: *const ModelManifest) bool {
-        return std.mem.eql(u8, self.config_model_arch, @import("../architectures/inkling2_checkpoint.zig").architecture);
+        return std.mem.eql(u8, self.config_model_arch, inkling2_architecture);
     }
 
     pub fn isQwen3VlGenerationSafetensorsBundle(self: *const ModelManifest) bool {
@@ -2361,7 +2399,7 @@ fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const
         manifest.model_type_origin == .config;
     if (architecture_may_select_role and
         manifest.config_model_arch.len > 0 and
-        (manifest.isInkling2() or gpt.isGenerativeModel(manifest.config_model_arch)))
+        (manifest.isDiffusionGemmaGguf() or manifest.isQwen4() or manifest.isInkling2() or gpt.isGenerativeModel(manifest.config_model_arch)))
     {
         manifest.model_type = .generator;
         manifest.model_type_origin = .config;
@@ -2659,7 +2697,7 @@ fn applyListingGgufArchitecture(manifest: *ModelManifest) !void {
     region.preserveFileCacheOnDeinit();
     defer region.deinit();
     const arch = gguf_format.readArchitectureFromPrefix(region.data) orelse return;
-    if (std.mem.eql(u8, arch, @import("../architectures/inkling2_checkpoint.zig").architecture)) {
+    if (std.mem.eql(u8, arch, "diffusion-gemma") or std.mem.eql(u8, arch, "qwen4exp") or std.mem.eql(u8, arch, inkling2_architecture)) {
         manifest.config_model_arch = try manifest.allocator.dupe(u8, arch);
     } else if (manifest.gguf_projector_path != null and std.mem.eql(u8, arch, "gemma4")) {
         manifest.gguf_generator_gemma4 = true;
@@ -3048,7 +3086,7 @@ fn configDeclaresLaya(obj: std.json.ObjectMap) bool {
     if (model_type != .string or
         (!std.mem.eql(u8, model_type.string, "modernbert") and !std.mem.eql(u8, model_type.string, "modern_bert"))) return false;
     const raw = obj.get("laya") orelse return false;
-    _ = @import("laya.zig").Config.parse(raw) catch return false;
+    _ = @import("laya_config.zig").Config.parse(raw) catch return false;
     return true;
 }
 
@@ -3064,7 +3102,7 @@ test "decision architecture declaration requires a Laya ModernBERT config" {
 
 fn applyInklingContext(manifest: *ModelManifest, obj: std.json.ObjectMap) void {
     const architecture = obj.get("model_type") orelse return;
-    if (architecture != .string or !std.mem.eql(u8, architecture.string, @import("../architectures/inkling2_checkpoint.zig").architecture)) return;
+    if (architecture != .string or !std.mem.eql(u8, architecture.string, inkling2_architecture)) return;
     const text = obj.get("text_config") orelse return;
     if (text != .object) return;
     const value = text.object.get("model_max_length") orelse return;
@@ -4391,7 +4429,7 @@ fn parseDirectoryModelManifest(manifest: *ModelManifest, allocator: std.mem.Allo
 
 test "Inkling directory metadata repairs legacy managed pulls" {
     const a = std.testing.allocator;
-    const architecture = @import("../architectures/inkling2_checkpoint.zig").architecture;
+    const architecture = inkling2_architecture;
     var local: ModelManifest = .{ .allocator = a };
     defer local.deinit();
     const config = try std.json.Stringify.valueAlloc(a, .{
@@ -8184,7 +8222,7 @@ test "manifest prefers huggingface tokenizer from gemma4 gguf bpe metadata" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const gguf_bytes = try buildTestGgufWithGemma4Tokenizer(allocator);
+    const gguf_bytes = try buildTestGgufWithGemma4Tokenizer(allocator, "gemma4");
     defer allocator.free(gguf_bytes);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "gemma4-q4_0.gguf", .data = gguf_bytes });
 
@@ -8383,7 +8421,7 @@ fn buildTestGgufWithGpt2Tokenizer(allocator: std.mem.Allocator) ![]u8 {
     return data.toOwnedSlice(allocator);
 }
 
-fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator) ![]u8 {
+fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator, architecture: []const u8) ![]u8 {
     var data = std.ArrayListUnmanaged(u8).empty;
     defer data.deinit(allocator);
 
@@ -8392,7 +8430,7 @@ fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator) ![]u8 {
     try appendTestLe(u64, allocator, &data, 0);
     try appendTestLe(u64, allocator, &data, 11);
 
-    try appendTestMetadataString(allocator, &data, "general.architecture", "gemma4");
+    try appendTestMetadataString(allocator, &data, "general.architecture", architecture);
     try appendTestMetadataString(allocator, &data, "tokenizer.ggml.model", "gemma4");
     try appendTestMetadataStringArray(allocator, &data, "tokenizer.ggml.tokens", &.{
         "<pad>",
@@ -8417,7 +8455,7 @@ fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator) ![]u8 {
 
 test "listing recognizes Gemma 4 GGUF generators from a header prefix" {
     const allocator = std.testing.allocator;
-    const gguf = try buildTestGgufWithGemma4Tokenizer(allocator);
+    const gguf = try buildTestGgufWithGemma4Tokenizer(allocator, "gemma4");
     defer allocator.free(gguf);
     try std.testing.expectEqualStrings("gemma4", gguf_format.readArchitectureFromPrefix(gguf).?);
     try std.testing.expect(gguf_format.readArchitectureFromPrefix(gguf[0..12]) == null);
@@ -8434,6 +8472,29 @@ test "listing recognizes Gemma 4 GGUF generators from a header prefix" {
     defer manifest.deinit();
     try std.testing.expect(manifest.gguf_projector_path != null);
     try std.testing.expect(manifest.gguf_generator_gemma4);
+}
+
+test "DiffusionGemma GGUF discovery and execution infer the generator role without sidecars" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const gguf = try buildTestGgufWithGemma4Tokenizer(a, "diffusion-gemma");
+    defer a.free(gguf);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = gguf });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const file = try tmp.dir.realPathFileAlloc(io, "model.gguf", a);
+    defer a.free(file);
+
+    for ([_][]const u8{ dir, file }) |path| {
+        inline for (.{ loadListingFromDir, loadFromDir }) |load| {
+            var manifest = try load(a, path);
+            defer manifest.deinit();
+            try std.testing.expect(manifest.isDiffusionGemmaGguf());
+            try std.testing.expectEqual(ModelType.generator, manifest.model_type);
+        }
+    }
 }
 
 test "listing recognizes Gemma 4 architecture after large unrelated GGUF metadata" {

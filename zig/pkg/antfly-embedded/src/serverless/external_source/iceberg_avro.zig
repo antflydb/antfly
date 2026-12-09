@@ -1871,7 +1871,13 @@ test "iceberg avro manifest decoding fits a bounded worker stack" {
         }
     };
     var worker: Worker = .{ .inputs = .{ plain.items, compressed.items } };
-    const thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Worker.run, .{&worker});
+    // glibc places the linked test partition's static TLS in the pthread stack.
+    const target = @import("builtin").target;
+    const stack_size = if (target.os.tag == .linux and target.abi.isGnu())
+        @import("../../runtime_thread_config.zig").minimum_partitioned_stack_size
+    else
+        1024 * 1024;
+    const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, Worker.run, .{&worker});
     thread.join();
     if (worker.failure) |err| return err;
 }

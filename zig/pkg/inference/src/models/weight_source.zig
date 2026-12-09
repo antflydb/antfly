@@ -560,10 +560,7 @@ pub const SafetensorsSource = struct {
 
 /// WeightSource backed by a sharded SafeTensors index plus multiple shard files.
 pub const ShardedSafetensorsSource = struct {
-    allocator: std.mem.Allocator,
-    model_dir: []const u8,
-    index: safetensors.ShardedIndex,
-    readers: std.StringHashMapUnmanaged(*safetensors.MMapReader),
+    reader: *safetensors.ShardedReader,
 
     const vtable = WeightSource.VTable{
         .getTensor = @ptrCast(&getTensor),
@@ -574,17 +571,7 @@ pub const ShardedSafetensorsSource = struct {
     pub fn initAbsolute(allocator: std.mem.Allocator, index_path: []const u8) !*ShardedSafetensorsSource {
         const self = try allocator.create(ShardedSafetensorsSource);
         errdefer allocator.destroy(self);
-
-        const index_bytes = try c_file.readFile(allocator, index_path);
-        defer allocator.free(index_bytes);
-
-        const model_dir_slice = std.fs.path.dirname(index_path) orelse return error.InvalidPath;
-        self.* = .{
-            .allocator = allocator,
-            .model_dir = try allocator.dupe(u8, model_dir_slice),
-            .index = try safetensors.ShardedIndex.load(allocator, index_bytes),
-            .readers = .{},
-        };
+        self.* = .{ .reader = try safetensors.ShardedReader.initAbsolute(allocator, index_path) };
         return self;
     }
 
@@ -592,46 +579,12 @@ pub const ShardedSafetensorsSource = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    pub fn findTensorMeta(self: *ShardedSafetensorsSource, name: []const u8) !struct {
-        reader: *safetensors.MMapReader,
-        meta: safetensors.TensorMeta,
-    } {
-        const resolved = try self.findTensorMetaWithShard(name);
-        return .{ .reader = resolved.reader, .meta = resolved.meta };
-    }
-
-    pub fn findTensorMetaWithShard(self: *ShardedSafetensorsSource, name: []const u8) !struct {
-        shard_name: []const u8,
-        reader: *safetensors.MMapReader,
-        meta: safetensors.TensorMeta,
-    } {
-        const shard_name = self.index.weight_map.get(name) orelse return error.TensorNotFound;
-        const reader = try self.getOrOpenReader(shard_name);
-        const meta = reader.header.tensors.get(name) orelse return error.TensorNotFound;
-        return .{ .shard_name = shard_name, .reader = reader, .meta = meta };
-    }
-
-    fn getOrOpenReader(self: *ShardedSafetensorsSource, shard_name: []const u8) !*safetensors.MMapReader {
-        if (self.readers.get(shard_name)) |reader| return reader;
-
-        const shard_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.model_dir, shard_name });
-        defer self.allocator.free(shard_path);
-
-        const reader = try self.allocator.create(safetensors.MMapReader);
-        errdefer self.allocator.destroy(reader);
-        reader.* = try safetensors.MMapReader.openFileAbsolute(self.allocator, shard_path);
-        errdefer reader.deinit();
-
-        try self.readers.put(self.allocator, try self.allocator.dupe(u8, shard_name), reader);
-        return reader;
-    }
-
     fn getTensor(self: *ShardedSafetensorsSource, name: []const u8) !LoadedWeight {
-        const resolved = try self.findTensorMeta(name);
+        const resolved = try self.reader.findTensorMeta(name);
         var tensor = try resolved.reader.readTensor(name);
         errdefer tensor.deinit();
         if (tensor.dtype == .f16 or tensor.dtype == .bf16) {
-            const converted = try convertToF32(self.allocator, &tensor);
+            const converted = try convertToF32(self.reader.allocator, &tensor);
             tensor.deinit();
             return .{ .tensor = converted, .quantized = false };
         }
@@ -639,34 +592,17 @@ pub const ShardedSafetensorsSource = struct {
     }
 
     fn listNames(self: *ShardedSafetensorsSource, allocator: std.mem.Allocator) ![][]const u8 {
-        var names = std.ArrayListUnmanaged([]const u8).empty;
-        errdefer names.deinit(allocator);
-        var it = self.index.weight_map.iterator();
-        while (it.next()) |entry| {
-            try names.append(allocator, entry.key_ptr.*);
-        }
-        return try names.toOwnedSlice(allocator);
+        return self.reader.listNames(allocator);
     }
 
     fn deinitSelf(self: *ShardedSafetensorsSource) void {
-        var reader_it = self.readers.iterator();
-        while (reader_it.next()) |entry| {
-            entry.value_ptr.*.deinit();
-            self.allocator.destroy(entry.value_ptr.*);
-            self.allocator.free(entry.key_ptr.*);
-        }
-        self.readers.deinit(self.allocator);
-        self.index.deinit();
-        self.allocator.free(self.model_dir);
-        self.allocator.destroy(self);
+        const allocator = self.reader.allocator;
+        self.reader.deinit();
+        allocator.destroy(self);
     }
 };
 
-/// A weight mapping entry: maps a safetensors tensor name to a model scope path.
-pub const WeightMapping = struct {
-    tensor_name: []const u8,
-    scope_path: []const u8,
-};
+pub const WeightMapping = @import("dense_weight.zig").WeightMapping;
 
 /// Load weights from a source using a name mapping.
 /// Returns a map from scope_path -> LoadedWeight.
@@ -699,17 +635,8 @@ pub fn loadWeightsFromMapping(
     return weights;
 }
 
-/// Convert a dense scalar tensor to f32 for backends that keep resident weights
-/// in float buffers.
-pub fn convertToF32(allocator: std.mem.Allocator, tensor: *const Tensor) !Tensor {
-    if (tensor.dtype == .f32) return error.UnsupportedConversion;
-    _ = try tensor.denseElementCount();
-    var scan = c_file.MmapRegion.SequentialRead.begin(tensor.mmap_source_bytes, tensor.data);
-    defer scan.deinit();
-    const data = try tensor.toOwnedF32(allocator);
-    errdefer allocator.free(data);
-    return Tensor.initFloat32Owned(allocator, tensor.name, tensor.shape, data);
-}
+pub const convertToF32 = @import("dense_weight.zig").convertToF32;
+pub const denseF32View = @import("dense_weight.zig").denseF32View;
 
 // -- Tests --
 
@@ -988,4 +915,23 @@ test "dense conversion rejects malformed shapes and unsupported dtypes without l
     tensor.shape = &.{0};
     tensor.data = &.{};
     try std.testing.expectError(error.UnsupportedConversion, convertToF32(std.testing.allocator, &tensor));
+}
+
+test "GLiDE CUDA F32 checkpoint views handle unaligned and malformed payloads" {
+    const a = std.testing.allocator;
+    var source = try Tensor.initFloat32(a, "weight", &.{2}, &.{ 1, -2 });
+    defer source.deinit();
+    var borrowed = try denseF32View(a, &source);
+    defer borrowed.deinit();
+    try std.testing.expect(source.data.ptr == borrowed.data.ptr);
+
+    var bytes: [9]u8 align(4) = undefined;
+    @memcpy(bytes[1..], source.data);
+    var unaligned = source.borrowedView("weight");
+    unaligned.data = bytes[1..];
+    var aligned = try denseF32View(a, &unaligned);
+    defer aligned.deinit();
+    try std.testing.expectEqualSlices(f32, source.asFloat32(), aligned.asFloat32());
+    unaligned.data = bytes[1..8];
+    try std.testing.expectError(error.ShapeMismatch, denseF32View(a, &unaligned));
 }

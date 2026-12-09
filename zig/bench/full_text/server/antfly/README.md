@@ -1,6 +1,6 @@
 # Antfly server benchmark fixture
 
-This fixture targets the normal single-node `antfly swarm` public HTTP API.
+This fixture targets the normal single-node `antfly standalone` public HTTP API.
 Create `antfly-benchmark` with `create-table.json`, then load the canonical
 corpus with `tools/load_antfly_search_benchmark.py`. The explicit schema is a
 benchmark correctness requirement: it indexes `body` once as analyzed text and
@@ -42,7 +42,7 @@ tables start with `simple` in version 1 and do not need this corrective step.
 The process-durable server command is structurally:
 
 ```sh
-zig-out/bin/antfly swarm \
+zig-out/bin/antfly standalone \
   --host 127.0.0.1 \
   --port 8080 \
   --health-port 4200 \

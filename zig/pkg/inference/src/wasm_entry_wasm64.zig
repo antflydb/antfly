@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const exports_profile = @import("web/exports_wasm64.zig");
+pub const panic = @import("web/diagnostics.zig").panic;
 
 comptime {
     _ = exports_profile;

@@ -89,7 +89,7 @@ test("PDF and audio retain collection identity, safe text, page and temporal cit
   assert.equal(player.currentTime, 2);
   assert.equal(player.playCount, 1);
   assert.equal(descendants(audio).find(x => x.tagName === "h3").textContent, "<script>Audio fixture");
-  assert.match(descendants(audio).find(x => x.tagName === "p").textContent, /<script>/);
+  assert.ok(descendants(audio).find(x => x.tagName === "p").textContent.includes("<script>"));
 });
 test("a stale response cannot replace a newer collection search", async () => {
   const pending = [];

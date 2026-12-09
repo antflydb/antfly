@@ -82,5 +82,5 @@ test "storage.ha HTTP executor preserves error identity across a foreign runtime
         }
     };
     const executor: Executor = .{ .ptr = undefined, .vtable = &.{ .execute = Fake.execute }, .boundary_dispatch = Fake.dispatch };
-    try std.testing.expectError(error.OutOfMemory, executor.execute(.{ .method = .get, .target = "/admin/v1/ha/primary/status" }));
+    try std.testing.expectError(error.OutOfMemory, executor.execute(.{ .method = .get, .target = "/admin/v1/standby/primary/status" }));
 }

@@ -16,20 +16,16 @@ class QueryDependencyError:
 
     Attributes:
         code (QueryDependencyErrorCode):
-        error (str): Legacy alias of code. Use code for programmatic handling.
         message (str):
         retryable (bool):
     """
 
     code: QueryDependencyErrorCode
-    error: str
     message: str
     retryable: bool
 
     def to_dict(self) -> dict[str, Any]:
         code = self.code.value
-
-        error = self.error
 
         message = self.message
 
@@ -40,7 +36,6 @@ class QueryDependencyError:
         field_dict.update(
             {
                 "code": code,
-                "error": error,
                 "message": message,
                 "retryable": retryable,
             }
@@ -53,15 +48,12 @@ class QueryDependencyError:
         d = dict(src_dict)
         code = QueryDependencyErrorCode(d.pop("code"))
 
-        error = d.pop("error")
-
         message = d.pop("message")
 
         retryable = d.pop("retryable")
 
         query_dependency_error = cls(
             code=code,
-            error=error,
             message=message,
             retryable=retryable,
         )

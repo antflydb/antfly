@@ -141,6 +141,8 @@ pub const AntflyRootImports = struct {
     inference_hf_tokenizer: *std.Build.Module,
     inference_fixed_tokenizer_data: *std.Build.Module,
     inference_chunker: *std.Build.Module,
+    inference_audio: *std.Build.Module,
+    media: *std.Build.Module,
     image: *std.Build.Module,
     font: *std.Build.Module,
     pdf: *std.Build.Module,
@@ -224,6 +226,8 @@ pub const AntflyRootImports = struct {
         .{ .name = "inference_hf_tokenizer", .field = "inference_hf_tokenizer" },
         .{ .name = "inference_fixed_tokenizer_data", .field = "inference_fixed_tokenizer_data" },
         .{ .name = "inference_chunker", .field = "inference_chunker" },
+        .{ .name = "inference_audio", .field = "inference_audio" },
+        .{ .name = "antfly_media", .field = "media" },
         .{ .name = "antfly_image", .field = "image" },
         .{ .name = "antfly_font", .field = "font" },
         .{ .name = "antfly_pdf", .field = "pdf" },
@@ -357,6 +361,8 @@ pub const AntflyRootImports = struct {
         "scraping_openapi",         "vectorindex",
     };
     const api_imports = .{
+        "inference_audio",
+        "media",
         "inference_api",
         "extraction_openapi",
         "exa_api",
@@ -432,11 +438,10 @@ pub const AntflyRootImports = struct {
         @import("../embedded/source_owner.zig").registerStorageIndependent(mod);
         mod.addImport("antfly_platform", self.platform);
         mod.addImport("antfly_cancellation", self.cancellation);
-        mod.addImport("antfly_inference_execution_context", self.inference_execution_context);
         mod.addImport("antfly_template_content", implementation.template_content);
         mod.addImport("antfly_runtime_fs", self.runtime_fs);
         // Extraction clients carry the caller's request deadline/cancellation.
-        mod.addImport("antfly_inference_execution_context", self.inference_execution_context);
+        mod.addImport("antfly_inference_execution_context", implementation.inference_execution_context);
         mod.link_libc = link_libc;
         inline for (.{ "image", "font", "pdf", "json", "scraping", "scraping_openapi", "reader_config", "documents", "chunking", "hash", "httpx", "structlog" }) |field| implementation.addImport(mod, field);
         if (self.pdf_implementation) |raw_pdf| mod.addImport("antfly_pdf", raw_pdf);

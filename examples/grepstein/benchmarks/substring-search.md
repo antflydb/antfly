@@ -82,8 +82,8 @@ Run the following from the repository root with the Python dependencies in
 `zig/e2e/antfly`. Each invocation creates and removes its own local database.
 
 ```sh
-python examples/grepstein/benchmark_artifact_grep.py /path/to/antfly /path/to/antfly-grep /path/to/texts.json
-python examples/grepstein/benchmark_artifact_grep.py /path/to/antfly /path/to/antfly-grep /path/to/texts.json --join-members 67
+python examples/grepstein/benchmark_artifact_grep.py /path/to/antfly /path/to/grepaf /path/to/texts.json
+python examples/grepstein/benchmark_artifact_grep.py /path/to/antfly /path/to/grepaf /path/to/texts.json --join-members 67
 ```
 
 Use `--previous-server /path/to/affected/antfly` to reproduce the prior named

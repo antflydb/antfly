@@ -30,6 +30,12 @@ pub const Profile = struct {
     hidden: u32 = 0,
     wide: u32 = 0,
     bf16: bool = false,
+
+    fn withThreads(self: Profile, threads: u32) Profile {
+        var spec = self;
+        spec.threads = threads;
+        return spec;
+    }
 };
 pub const attention: Profile = .{ .family = "attention_inputs", .file = "attention_inputs_partial_mrope_f32.ptx", .entry = "lighton_qk_norm_partial_mrope_gate", .producer = "attention_inputs_partial_mrope_f32.cu", .target = 75 };
 pub const encoder: Profile = .{ .family = "encoder_block", .file = "encoder_block_phases_bf16.ptx", .entry = "lighton_bf16_vision_norm", .producer = "encoder_block_phases_bf16.cu", .exports = &.{ encoder_entries.norm, encoder_entries.add, encoder_entries.gelu, encoder_entries.qkv_rope }, .target = 80 };
@@ -95,6 +101,8 @@ pub const paged_attention_bf16_entries = .{
     .advance_graph = "lighton_graph_advance",
     .grouped_chunks32_d128 = "lighton_attention_grouped_chunks32",
     .grouped_chunks128_d128 = "lighton_attention_grouped_chunks128",
+    .grouped_pair_chunks32_d256 = "antfly_paged_gqa_pair_chunks32_d256",
+    .write_pair_suffix = "antfly_paged_kv_write_pair_f32_f16",
 };
 pub const paged_attention_bf16 = nativeProfile("paged_attention_bf16", "lighton_attention.ptx", "paged_attention_bf16_programs.cu", 75, paged_attention_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const gated_delta_entries = .{
@@ -122,6 +130,8 @@ pub const gated_delta_entries = .{
     .ragged_prefix_gated_norm = "lighton_ragged_prefix_gated_norm",
     .decode_fused_p2 = "lighton_decode_fused_p2",
     .decode_fused_p2_device_pages = "antfly_gdn_decode_p2_device_pages",
+    .verify_proposal_p2 = "antfly_gdn_verify_proposal_p2",
+    .commit_matching_p2 = "antfly_gdn_commit_matching_pair_f32",
 };
 pub const gated_delta = nativeProfile("gated_delta", "lighton_recurrent.ptx", "gated_delta_recurrent.cu", 75, gated_delta_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const vision_projection_bf16_entries = .{
@@ -143,9 +153,22 @@ pub const encoder_decoder_f16_entries = .{
 };
 pub const encoder_decoder_f16 = nativeProfile("encoder_decoder_f16", "florence_fused.ptx", "vision_f16_programs.cu", 80, encoder_decoder_f16_entries, &.{});
 
+pub const stream_gates_entries = .{ .mean = "antfly_stream_gated_mean_f32", .add = "antfly_stream_gated_add_f32", .add_strided = "antfly_stream_gated_add_strided_f32" };
+pub const stream_gates = nativeProfile("gated_residual_streams_f32", "gated_residual_streams_f32.ptx", "gated_residual_streams_f32.cu", 75, stream_gates_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(128);
+pub const pooled_selection_entries = .{
+    .mean = "antfly_indexed_block_mean_f32",
+    .score = "antfly_pooled_relu_dot_f32_warp32",
+    .mask = "antfly_top_block_tail_mask_f16_block128",
+    .histogram = "antfly_pool_score_histogram_radix256",
+    .cutoff = "antfly_pool_score_cutoff_radix256",
+    .scatter = "antfly_top_block_tail_scatter_f16_block128",
+};
+// NVCC 13.0.88 hashes the absolute source path into CUB's internal device
+// symbols. Give its device compiler the same source identity in every checkout.
+pub const pooled_selection = nativeProfile("pooled_key_selection", "pooled_key_selection.ptx", "pooled_key_selection.cu", 75, pooled_selection_entries, &.{ "--fmad=false", "-std=c++17", "-Xcicc", "--orig_src_path_name,pooled_key_selection.cu" }).withThreads(128);
 // Legacy exported names adapt the existing shared RowReduce source ABI.
-pub const row_selection_stats_f32_entries = .{ .partials = "antfly_tile_whisper_logits_partials", .combine = "antfly_tile_whisper_logits_partials_combine" };
-pub const row_selection_stats_f32 = nativeProfile("row_selection_stats_f32", "row_selection_stats_f32.ptx", "../generated/tile_whisper_logits.cu", 75, row_selection_stats_f32_entries, &.{ "--fmad=false", "-std=c++17" });
+pub const row_selection_stats_f32_entries = .{ .partials = "antfly_tile_whisper_logits_partials", .combine = "antfly_tile_whisper_logits_partials_combine", .wide_partials = "antfly_argmax_rows_f32_partials" };
+pub const row_selection_stats_f32 = nativeProfile("row_selection_stats_f32", "row_selection_stats_f32.ptx", "row_selection_f32.cu", 75, row_selection_stats_f32_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const routed_block_scaled_projection_entries = .{
     .nvfp4 = "antfly_routed_e2m1_e4m3_projection_bf16",
     .mxfp8 = "antfly_routed_e4m3_e8m0_projection_bf16",
@@ -377,4 +400,4 @@ pub const causal_relative_gqa_training_entries = .{
 };
 pub const causal_relative_gqa_training = nativeProfile("causal_relative_gqa_training", "causal_relative_gqa_training.ptx", "causal_relative_gqa_training.cu", 80, causal_relative_gqa_training_entries, &.{ "--fmad=false", "-std=c++17" });
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training };
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ paged_causal_prefill, activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, stream_gates, pooled_selection, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, adamw_f32, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training };

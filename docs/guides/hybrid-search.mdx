@@ -22,19 +22,20 @@ curl -X POST http://127.0.0.1:8080/db/v1/query \
   -H "Content-Type: application/json" \
   -d '{
     "table": "wikipedia",
-    "full_text_search": {"query": "body:Einstein"},
-    "semantic_search": "theory of relativity and physics",
-    "indexes": ["title_body"],
-    "fields": ["title", "url"],
-    "merge_config": {"strategy": "rsf"},
-    "limit": 10,
-    "reranker": {
+    "retrievers": {
+      "keywords": {"text": {"query": {"match": {"field": "body", "text": "Einstein"}}}},
+      "meaning": {"semantic": {"index": "title_body", "text": "theory of relativity and physics"}}
+    },
+    "fusion": {"method": "rsf"},
+    "rerank": [{"model": {
       "provider": "antfly",
       "model": "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF:gguf:Q8_0",
       "field": "body",
       "candidate_count": 50
-    },
-    "pruner": {"min_score_ratio": 0.5, "max_score_gap_percent": 40}
+    }}],
+    "pruner": {"min_score_ratio": 0.5, "max_score_gap_percent": 40},
+    "fields": ["title", "url"],
+    "limit": 10
   }'
 ```
 
@@ -50,7 +51,7 @@ antfly query --table wikipedia --full-text-search 'body:Einstein' --fields title
 
 ### 1. Run Both Searches in One Query
 
-`full_text_search` finds documents that contain the words. `semantic_search` finds documents that mean the same thing. Put both in one request and Antfly runs them in parallel and fuses the ranked lists:
+A `text` retriever finds documents that contain the words. A `semantic` retriever finds documents that mean the same thing. Name each one under `retrievers` and Antfly runs them in parallel and fuses the ranked lists. A `query` beside them only decides which documents may appear; it never scores:
 
 <Tabs defaultValue="cli">
   <TabsList>
@@ -75,9 +76,10 @@ curl -X POST http://127.0.0.1:8080/db/v1/query \
   -H "Content-Type: application/json" \
   -d '{
     "table": "wikipedia",
-    "full_text_search": {"query": "body:Einstein"},
-    "semantic_search": "theory of relativity and physics",
-    "indexes": ["title_body"],
+    "retrievers": {
+      "keywords": {"text": {"query": {"match": {"field": "body", "text": "Einstein"}}}},
+      "meaning": {"semantic": {"index": "title_body", "text": "theory of relativity and physics"}}
+    },
     "fields": ["title", "url"],
     "limit": 10
   }'
@@ -89,13 +91,13 @@ Keyword search misses synonyms and paraphrases: "automobile" never finds "cars".
 
 ### 2. Choose How the Lists Fuse
 
-`merge_config` controls the fusion. The default is Reciprocal Rank Fusion:
+`fusion` controls how the lists combine. The default method is Reciprocal Rank Fusion:
 
 ```
-score = sum over lists of 1 / (rank_constant + rank)
+score = sum over lists of 1 / (k + rank)
 ```
 
-`rank_constant` defaults to 60. A document ranked first in both lists scores `1/61 + 1/61`; first in one and tenth in the other scores `1/61 + 1/70`. Only rank positions matter, so RRF is robust across scoring scales with no tuning. The cost is that it compresses every score into a narrow band, which leaves a pruner little to work with.
+`k` defaults to 60. A document ranked first in both lists scores `1/61 + 1/61`; first in one and tenth in the other scores `1/61 + 1/70`. Only rank positions matter, so RRF is robust across scoring scales with no tuning. The cost is that it compresses every score into a narrow band, which leaves a pruner little to work with.
 
 Relative Score Fusion keeps score magnitude. It min-max normalizes each list within a window (`window_size`, defaulting to `limit`) and combines them, producing a wider spread:
 
@@ -104,30 +106,31 @@ curl -X POST http://127.0.0.1:8080/db/v1/query \
   -H "Content-Type: application/json" \
   -d '{
     "table": "wikipedia",
-    "full_text_search": {"query": "body:Einstein"},
-    "semantic_search": "theory of relativity",
-    "indexes": ["title_body"],
-    "merge_config": {"strategy": "rsf"},
+    "retrievers": {
+      "keywords": {"text": {"query": {"match": {"field": "body", "text": "Einstein"}}}},
+      "meaning": {"semantic": {"index": "title_body", "text": "theory of relativity"}}
+    },
+    "fusion": {"method": "rsf"},
     "limit": 10
   }'
 ```
 
-Both strategies accept `weights`, keyed by index name with `full_text` for the keyword side. Unlisted indexes weigh 1.0:
+Both methods accept `weights`, keyed by retriever name. Unlisted retrievers weigh 1.0:
 
 ```json
-"merge_config": {
-  "strategy": "rrf",
-  "weights": {"full_text": 0.3, "title_body": 1.0}
+"fusion": {
+  "method": "rrf",
+  "weights": {"keywords": 0.3, "meaning": 1.0}
 }
 ```
 
-Lean the weights toward `full_text` when exact matches must win (catalog search, log search). Lean toward the embeddings index when users describe what they want in their own words.
+Lean the weights toward the text retriever when exact matches must win (catalog search, log search). Lean toward the semantic retriever when users describe what they want in their own words. Several text retrievers fuse like any other lists, so title and body matches can rank separately instead of summing.
 
-The CLI always fuses with RRF; use the REST API or an SDK for `merge_config`.
+The CLI always fuses with RRF; use the REST API or an SDK for `fusion`. Requests written with `full_text_search`, `semantic_search`, `indexes` and `merge_config` keep working through the v0.4 series.
 
 ### 3. Rerank the Candidates
 
-Fusion gets the right documents into the pool. A cross-encoder reranker reads each query-document pair in full and rescores it, which orders the pool far more accurately than either retrieval score:
+Fusion gets the right documents into the pool. A cross-encoder reranker reads each query-document pair in full and rescores it, which orders the pool far more accurately than either retrieval score. In a request body it is a `model` stage in the `rerank` list (formerly `reranker`):
 
 ```bash
 antfly query --table wikipedia \
@@ -144,7 +147,9 @@ antfly query --table wikipedia \
   }'
 ```
 
-`field` names the document text the reranker scores; use `template` instead when the text spans several fields. `candidate_count` is the scoring window and `limit` is what comes back: Antfly retrieves a bounded window from each shard, keeps the globally best `candidate_count` hits, makes one batched reranker call at the coordinator, and applies `offset` and `limit` after that. Set `candidate_count` to at least `offset + limit`, usually 50 to 100. The window is capped at 1,000 (200 on Vertex), and an oversized request returns `422 reranker_candidate_limit_exceeded` before any work starts. `hits.total` still reports the retrieval match count. The legacy `top_n` field remains as a deprecated limit override.
+`field` names the document text the reranker scores; use `template` instead when the text spans several fields. `candidate_count` is the scoring window and `limit` is what comes back: Antfly retrieves a bounded window from each shard, keeps the globally best `candidate_count` hits, makes one batched reranker call at the coordinator, and applies `offset` and `limit` after that. Set `candidate_count` to at least `offset + limit`, usually 50 to 100. The window is capped at 1,000 (200 on Vertex), and an oversized request returns `422 reranker_candidate_limit_exceeded` before any work starts. `hits.total` still reports the retrieval match count.
+
+For grouped queries, include `"text"` in `hierarchy.group_by.matches.fields` and set the `model` stage's `field` to `"text"` to score each group from its highest-ranked match. For a fixed chunker on an embeddings index, set `chunker.store_chunks` to `true` to retain the passage text. If that match has no usable value for the field, Antfly tries the group itself. A reranker template always renders against the group. Hits with no text or media keep their retrieval score and position while the reranker reorders the other hits. A score-based pruner considers only hits with a model score.
 
 The reranker providers that execute are `antfly`, `cohere`, and `vertex`. With `antfly`, `model` may be omitted and the runtime picks a model from its reranker directory; set it when more than one reranker is installed. A larger window improves recall and costs latency, and on a hosted provider, money.
 
@@ -174,15 +179,14 @@ antfly query --table wikipedia \
 
 ### 5. Show Why a Hit Matched
 
-Add `highlight` to any query that carries `full_text_search` (or named
-full-text queries) and every hit carries `_highlights`: a map from field name to
+Add `highlight` to any query with a `text` retriever and every hit carries `_highlights`: a map from field name to
 fragments of the stored value, each with byte-offset spans marking the text the
 query matched. Highlights come from the unprojected document, so a `fields`
 projection that leaves the highlighted field out of `_source` does not hide it.
 
 ```json
 {
-  "full_text_search": {"match": "g3we", "field": "sku._substring"},
+  "retrievers": {"sku": {"text": {"query": {"match": {"field": "sku._substring", "text": "g3we"}}}}},
   "highlight": {"fields": ["sku", "title"], "fragment_size": 120, "max_fragments": 2},
   "limit": 10
 }

@@ -549,6 +549,19 @@ extern "C" __global__ void lighton_ragged_recurrent_prefix_only(const __grid_con
 
 
 // F32 only. One CTA owns a complete head: no inter-block reductions or state aliases.
+// The proposal publishes its output and convolution history. Its matrix update
+// is a scalar decay and a rank-one outer product, retained until acceptance.
+struct GdnDeferredUpdate {
+    float key[128];
+    float change[128];
+    float decay;
+};
+static_assert(sizeof(GdnDeferredUpdate) == 257 * sizeof(float), "GDN update ABI");
+
+__device__ __forceinline__ float replay_gdn_update(float old_value, const GdnDeferredUpdate& update, unsigned key, unsigned col) {
+    return old_value * update.decay + update.key[key] * update.change[col];
+}
+
 __device__ __forceinline__ float decode_conv_one(const RaggedParams& p, const BatchPage& binding,int page,int row,int channel,int owns_history){
     int channels=(2*p.base.key_heads+p.base.value_heads)*128;
     const float* hist=binding.history+channel*4;
@@ -563,7 +576,7 @@ __device__ __forceinline__ float decode_conv_one(const RaggedParams& p, const Ba
     }
     return sum/(1.f+expf(-sum));
 }
-template<int P, bool Bound = false> __device__ __forceinline__ void fused_decode_head(const RaggedParams& p, const BatchPage* pages = nullptr, int step = 0){
+template<int P, bool Bound = false, bool Deferred = false> __device__ __forceinline__ void fused_decode_head(const RaggedParams& p, const BatchPage* pages = nullptr, int step = 0, GdnDeferredUpdate* updates = nullptr){
     int page=blockIdx.y/p.base.value_heads,vh=blockIdx.y%p.base.value_heads;
     if(p.lengths[page]!=1)return;
     BatchPage binding;
@@ -630,8 +643,15 @@ template<int P, bool Bound = false> __device__ __forceinline__ void fused_decode
     if constexpr(P==4){result=dot[0];result+=__shfl_xor_sync(0xffffffffu,result,8);result+=__shfl_xor_sync(0xffffffffu,result,16);}
     if constexpr(P==2){result=dot[0]+dot[1];result+=__shfl_xor_sync(0xffffffffu,result,16);}
     if constexpr(P==1)result=(dot[0]+dot[1])+(dot[2]+dot[3]);
-    #pragma unroll
-    for(int i=0;i<128/P;++i)state[(part*(128/P)+i)*128+col]=memory[i];
+    if constexpr (Deferred) {
+        auto& update = updates[blockIdx.y];
+        if (tid == 0) update.decay = gates[0];
+        if (tid < 128) update.key[tid] = k[(tid/32)*33+tid%32];
+        if (part == 0) update.change[col] = change;
+    } else {
+        #pragma unroll
+        for(int i=0;i<128/P;++i)state[(part*(128/P)+i)*128+col]=memory[i];
+    }
     if(part==0)results[col]=result;
     __syncthreads();
     if(tid<128){float value=results[tid],sum=warp_sum(value*value);if((tid&31)==0)sq[tid/32]=sum;}
@@ -644,6 +664,36 @@ extern "C" __global__ void lighton_decode_fused_p2(const __grid_constant__ Ragge
 extern "C" __global__ void antfly_gdn_decode_p2_device_pages(
     const __grid_constant__ RaggedParams p, const BatchPage* pages, int step) {
     fused_decode_head<2, true>(p, pages, step);
+}
+extern "C" __global__ void antfly_gdn_verify_proposal_p2(
+    const __grid_constant__ RaggedParams p, GdnDeferredUpdate* updates) {
+    fused_decode_head<2, false, true>(p, nullptr, 0, updates);
+}
+
+struct GdnCommitBinding { float* state; const GdnDeferredUpdate* updates; };
+struct GdnCommitPacket { GdnCommitBinding pages[192]; };
+static_assert(sizeof(GdnCommitPacket) == 3072, "GDN commit ABI");
+
+struct GdnPairSelection {
+    const unsigned* winners;
+    unsigned rows, proposed, tokens[16];
+};
+static_assert(sizeof(GdnPairSelection) == 80, "GDN selection ABI");
+
+// Each packet starts at a layer boundary. The first target ID in each
+// two-position row is available on this stream before token readback.
+extern "C" __global__ void antfly_gdn_commit_matching_pair_f32(
+    const __grid_constant__ GdnCommitPacket p, unsigned value_heads,
+    const __grid_constant__ GdnPairSelection selection) {
+    const unsigned item = blockIdx.y / value_heads;
+    const unsigned row = item % selection.rows;
+    if (!(selection.proposed & (1u << row)) ||
+        selection.winners[2 * row] != selection.tokens[row]) return;
+    const auto binding = p.pages[item];
+    const unsigned head = blockIdx.y % value_heads;
+    const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
+    float& value = binding.state[head * 128 * 128 + index];
+    value = replay_gdn_update(value, binding.updates[head], index / 128, index % 128);
 }
 extern "C" __global__ void lighton_ragged_prefix_gated_norm(const __grid_constant__ RaggedParams p){
     int row=blockIdx.x/p.base.value_heads,vh=blockIdx.x%p.base.value_heads;

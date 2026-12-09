@@ -384,29 +384,42 @@ fn loadHuggingFaceTokenizerFromGguf(allocator: std.mem.Allocator, gguf_path: []c
     // discard a warmed checkpoint immediately before CUDA model admission.
     region.preserveFileCacheOnDeinit();
 
-    const parse_allocator = platform.allocator.processAllocator(allocator);
-    var parsed = try gguf_format.parse(parse_allocator, region.data);
-    defer parsed.deinit(parse_allocator);
+    // Parsed GGUF metadata lives only through tokenizer construction. Its
+    // vocabulary and merge entries share one lifetime.
+    var metadata_arena = std.heap.ArenaAllocator.init(platform.allocator.processAllocator(allocator));
+    defer metadata_arena.deinit();
+    const parsed = try gguf_format.parse(metadata_arena.allocator(), region.data);
+    return tokenizerFromGgufMetadata(allocator, &parsed);
+}
 
-    const view = gguf_metadata.View.init(&parsed);
+fn tokenizerFromGgufMetadata(allocator: std.mem.Allocator, parsed: *const gguf_format.File) !*hf_tokenizer.HfTokenizer {
+    const view = gguf_metadata.View.init(parsed);
     const model_name = view.getString("tokenizer.ggml.model") orelse return error.NoTokenizerFound;
 
-    const tokenizer_bytes = if (std.mem.eql(u8, model_name, "t5"))
-        try unigramTokenizerJsonFromGguf(allocator, &parsed)
-    else blk: {
+    const tok = if (std.mem.eql(u8, model_name, "t5")) blk: {
+        const bytes = try unigramTokenizerJsonFromGguf(allocator, parsed);
+        defer allocator.free(bytes);
+        break :blk try hf_tokenizer.HfTokenizer.loadFromBytesAllowDuplicateFields(allocator, bytes);
+    } else blk: {
+        const pre = view.getString("tokenizer.ggml.pre") orelse "";
         const flavor: GgufBpeTokenizerFlavor = if (std.mem.eql(u8, model_name, "gpt2"))
-            (if (std.mem.eql(u8, view.getString("tokenizer.ggml.pre") orelse "", "inkling2")) .inkling2 else .byte_level)
+            (if (std.mem.eql(u8, pre, "inkling2")) .inkling2 else if (std.mem.eql(u8, pre, "qwen4")) .qwen4 else .byte_level)
         else if (std.mem.eql(u8, model_name, "gemma4"))
             .gemma4
         else
             return error.NoTokenizerFound;
-        break :blk try bpeTokenizerJsonFromGguf(allocator, &parsed, flavor);
+        break :blk try loadBpeTokenizerFromGguf(allocator, parsed, flavor);
     };
-    defer allocator.free(tokenizer_bytes);
-
-    const tok = try hf_tokenizer.HfTokenizer.loadFromBytesAllowDuplicateFields(allocator, tokenizer_bytes);
     errdefer tok.deinitSelf();
-    const tokens = try getRequiredMetadataArray(&parsed, "tokenizer.ggml.tokens", .string);
+    const tokens = try getRequiredMetadataArray(parsed, "tokenizer.ggml.tokens", .string);
+    const typed_bytes = if (tok.byte_fallback and findMetadataEntry(parsed, "tokenizer.ggml.token_type") != null)
+        try getRequiredMetadataArray(parsed, "tokenizer.ggml.token_type", null)
+    else
+        null;
+    if (typed_bytes) |types| {
+        if (types.values.len != tokens.values.len) return error.InvalidTokenizerMetadata;
+        tok.typed_byte_ids = .{};
+    }
     for (tokens.values, 0..) |token_value, index| {
         const token = switch (token_value) {
             .string => |value| value,
@@ -414,14 +427,17 @@ fn loadHuggingFaceTokenizerFromGguf(allocator: std.mem.Allocator, gguf_path: []c
         };
         const id = std.math.cast(i32, index) orelse return error.InvalidTokenizerMetadata;
         try tok.addTokenIdAliasForDecode(token, id);
+        if (typed_bytes) |types| {
+            if (try metadataI64At(types, index) == 6) try tok.registerTypedByteFallback(id, token);
+        }
     }
-    const bos_id = metadataTokenId(&parsed, "tokenizer.ggml.bos_token_id");
-    const eos_id = metadataTokenId(&parsed, "tokenizer.ggml.eos_token_id");
+    const bos_id = metadataTokenId(parsed, "tokenizer.ggml.bos_token_id");
+    const eos_id = metadataTokenId(parsed, "tokenizer.ggml.eos_token_id");
     tok.applySpecialTokenIds(
         bos_id,
         eos_id,
-        metadataTokenId(&parsed, "tokenizer.ggml.padding_token_id"),
-        metadataTokenId(&parsed, "tokenizer.ggml.unknown_token_id"),
+        metadataTokenId(parsed, "tokenizer.ggml.padding_token_id"),
+        metadataTokenId(parsed, "tokenizer.ggml.unknown_token_id"),
     );
     // Honor the checkpoint's declared wrap semantics when present. Without
     // this, encodeForModel wraps with bos AND eos unconditionally — for
@@ -429,7 +445,7 @@ fn loadHuggingFaceTokenizerFromGguf(allocator: std.mem.Allocator, gguf_path: []c
     // injects a leading <|endoftext|> the HF reference does not produce,
     // shifting every position and breaking embedding parity. GGUFs that
     // declare neither flag keep the legacy wrap unchanged.
-    const gguf_view = gguf_metadata.View.init(&parsed);
+    const gguf_view = gguf_metadata.View.init(parsed);
     const add_bos = gguf_view.getBool("tokenizer.ggml.add_bos_token");
     const add_eos = gguf_view.getBool("tokenizer.ggml.add_eos_token");
     if (add_bos != null or add_eos != null) {
@@ -453,6 +469,7 @@ fn loadHuggingFaceTokenizerFromGguf(allocator: std.mem.Allocator, gguf_path: []c
 const GgufBpeTokenizerFlavor = enum {
     byte_level,
     inkling2,
+    qwen4,
     gemma4,
 };
 
@@ -526,11 +543,11 @@ pub fn unigramTokenizerJsonFromGguf(
     return tokenizer_json.toOwnedSlice(allocator);
 }
 
-fn bpeTokenizerJsonFromGguf(
+fn loadBpeTokenizerFromGguf(
     allocator: std.mem.Allocator,
     parsed: *const gguf_format.File,
     flavor: GgufBpeTokenizerFlavor,
-) ![]u8 {
+) !*hf_tokenizer.HfTokenizer {
     const tokens = try getRequiredMetadataArray(parsed, "tokenizer.ggml.tokens", .string);
     const merges = try getRequiredMetadataArray(parsed, "tokenizer.ggml.merges", .string);
     const token_types = if (findMetadataEntry(parsed, "tokenizer.ggml.token_type") != null)
@@ -541,52 +558,53 @@ fn bpeTokenizerJsonFromGguf(
     var tokenizer_json = std.ArrayListUnmanaged(u8).empty;
     defer tokenizer_json.deinit(allocator);
 
+    const byte_level_model = "{\"model\":{\"type\":\"BPE\",\"byte_fallback\":false,\"vocab\":{},\"merges\":[]},\"pre_tokenizer\":";
     switch (flavor) {
-        .byte_level, .inkling2 => {
-            try tokenizer_json.appendSlice(allocator, "{\"model\":{\"type\":\"BPE\",\"byte_fallback\":false,\"vocab\":{");
+        .gemma4 => try tokenizer_json.appendSlice(
+            allocator,
+            "{\"normalizer\":{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"▁\"}," ++
+                "\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"String\":\" \"},\"behavior\":\"MergedWithPrevious\",\"invert\":false}," ++
+                "\"model\":{\"type\":\"BPE\",\"fuse_unk\":true,\"byte_fallback\":true,\"vocab\":{},\"merges\":[]}",
+        ),
+        .byte_level => try tokenizer_json.appendSlice(allocator, byte_level_model ++ "{\"type\":\"ByteLevel\"}"),
+        .inkling2, .qwen4 => {
+            try tokenizer_json.appendSlice(allocator, byte_level_model ++ "{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":");
+            try appendJsonString(&tokenizer_json, allocator, if (flavor == .qwen4) hf_tokenizer.qwen_marks_byte_level_split_regex else hf_tokenizer.unicode_cased_byte_level_split_regex);
+            try tokenizer_json.appendSlice(allocator, "},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}]}");
         },
-        .gemma4 => {
-            try tokenizer_json.appendSlice(
-                allocator,
-                "{\"normalizer\":{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"▁\"},\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"String\":\" \"},\"behavior\":\"MergedWithPrevious\",\"invert\":false},\"model\":{\"type\":\"BPE\",\"fuse_unk\":true,\"byte_fallback\":true,\"vocab\":{",
-            );
-        },
     }
-    for (tokens.values, 0..) |token_value, idx| {
-        const token = switch (token_value) {
-            .string => |value| value,
-            else => return error.InvalidTokenizerMetadata,
-        };
-        if (idx > 0) try tokenizer_json.append(allocator, ',');
-        try appendJsonString(&tokenizer_json, allocator, token);
-        try tokenizer_json.append(allocator, ':');
-        const id_bytes = try std.fmt.allocPrint(allocator, "{d}", .{idx});
-        defer allocator.free(id_bytes);
-        try tokenizer_json.appendSlice(allocator, id_bytes);
-    }
-    try tokenizer_json.appendSlice(allocator, "},\"merges\":[");
-    for (merges.values, 0..) |merge_value, idx| {
-        const merge = switch (merge_value) {
-            .string => |value| value,
-            else => return error.InvalidTokenizerMetadata,
-        };
-        if (idx > 0) try tokenizer_json.append(allocator, ',');
-        try appendJsonString(&tokenizer_json, allocator, merge);
-    }
-    switch (flavor) {
-        .byte_level => try tokenizer_json.appendSlice(allocator, "]},\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"added_tokens\":["),
-        .inkling2 => {
-            try tokenizer_json.appendSlice(allocator, "]},\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":");
-            try appendJsonString(&tokenizer_json, allocator, hf_tokenizer.unicode_cased_byte_level_split_regex);
-            try tokenizer_json.appendSlice(allocator, "},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}]},\"added_tokens\":[");
-        },
-        .gemma4 => try tokenizer_json.appendSlice(allocator, "]},\"added_tokens\":["),
-    }
-
+    try tokenizer_json.appendSlice(allocator, ",\"added_tokens\":[");
     try appendSpecialTokensFromMetadata(&tokenizer_json, allocator, parsed, tokens, token_types);
     try tokenizer_json.appendSlice(allocator, "]}");
 
-    return tokenizer_json.toOwnedSlice(allocator);
+    // GGUF already stores UTF-8 vocabulary pieces and merge rules. Borrow
+    // these tables for construction instead of printing and parsing one copy
+    // of every token, token ID and merge.
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    var root = try std.json.parseFromSliceLeaky(std.json.Value, tmp, tokenizer_json.items, .{});
+    const model = root.object.getPtr("model").?;
+    var string_bytes: usize = 0;
+    const vocab = &model.object.getPtr("vocab").?.object;
+    try vocab.ensureTotalCapacity(tmp, tokens.values.len);
+    for (tokens.values, 0..) |token, index| {
+        if (token != .string) return error.InvalidTokenizerMetadata;
+        if (!std.unicode.utf8ValidateSlice(token.string)) return error.SyntaxError;
+        const id = std.math.cast(i32, index) orelse return error.InvalidTokenizerMetadata;
+        // JSON's use_last policy replaces the ID without moving the key.
+        vocab.putAssumeCapacity(token.string, .{ .integer = id });
+        string_bytes = try std.math.add(usize, string_bytes, token.string.len);
+    }
+    const ranks = &model.object.getPtr("merges").?.array;
+    try ranks.ensureTotalCapacity(merges.values.len);
+    for (merges.values) |merge| {
+        if (merge != .string) return error.InvalidTokenizerMetadata;
+        if (!std.unicode.utf8ValidateSlice(merge.string)) return error.SyntaxError;
+        ranks.appendAssumeCapacity(.{ .string = merge.string });
+        string_bytes = try std.math.add(usize, string_bytes, merge.string.len);
+    }
+    return hf_tokenizer.HfTokenizer.loadFromValue(allocator, root, .{ .string_storage_bytes = string_bytes });
 }
 
 fn appendSpecialTokensFromMetadata(
@@ -1043,5 +1061,106 @@ pub fn loadSentencePieceAddedTokensWithArtifacts(allocator: std.mem.Allocator, s
     if (try readOptionalTokenizerSidecar(artifacts, "tokenizer.json")) |bytes| {
         defer artifacts.allocator.free(bytes);
         try loadSentencePieceAddedTokenArray(allocator, bytes, sp);
+    }
+}
+
+test "GGUF BPE retains duplicate decode IDs, merge order, normalization and special tokens" {
+    const a = std.testing.allocator;
+    const Value = gguf_format.MetadataValue;
+    var tokens = [_]Value{
+        .{ .string = "<unk>" },
+        .{ .string = "▁" },
+        .{ .string = "a" },
+        .{ .string = "a" },
+        .{ .string = "b" },
+        .{ .string = "ab" },
+        .{ .string = "▁ab" },
+        .{ .string = "<s>" },
+        .{ .string = "</s>" },
+        .{ .string = "<special>" },
+        .{ .string = "<0xF0>" }, // NORMAL literal
+        .{ .string = "<0xF0>" }, // BYTE, same spelling
+        .{ .string = "<0x9F>" },
+        .{ .string = "<0xAA>" },
+        .{ .string = "<0xB2>" },
+        .{ .string = "<0xF0>" }, // A later NORMAL alias must not win byte fallback.
+    };
+    var merges = [_]Value{ .{ .string = "missing-delimiter" }, .{ .string = "a b" }, .{ .string = "a b" }, .{ .string = "▁ ab" } };
+    var types: [tokens.len]Value = @splat(.{ .i32 = 1 });
+    types[9] = .{ .i32 = 4 };
+    @memset(types[11..15], .{ .i32 = 6 });
+    var entries = [_]gguf_format.MetadataEntry{
+        .{ .key = "tokenizer.ggml.model", .value = .{ .string = "gemma4" } },
+        .{ .key = "tokenizer.ggml.tokens", .value = .{ .array = .{ .element_type = .string, .values = &tokens } } },
+        .{ .key = "tokenizer.ggml.merges", .value = .{ .array = .{ .element_type = .string, .values = &merges } } },
+        .{ .key = "tokenizer.ggml.token_type", .value = .{ .array = .{ .element_type = .i32, .values = &types } } },
+        .{ .key = "tokenizer.ggml.bos_token_id", .value = .{ .u32 = 7 } },
+        .{ .key = "tokenizer.ggml.eos_token_id", .value = .{ .u32 = 8 } },
+        .{ .key = "tokenizer.ggml.unknown_token_id", .value = .{ .u32 = 0 } },
+        .{ .key = "tokenizer.ggml.add_bos_token", .value = .{ .bool_ = true } },
+        .{ .key = "tokenizer.ggml.add_eos_token", .value = .{ .bool_ = false } },
+    };
+    const parsed = gguf_format.File{
+        .header = .{ .version = 3, .tensor_count = 0, .metadata_count = entries.len },
+        .metadata = &entries,
+        .tensors = &.{},
+        .alignment = 32,
+        .data_region_offset = 0,
+    };
+    const hf = try tokenizerFromGgufMetadata(a, &parsed);
+    defer hf.deinitSelf();
+    try std.testing.expectEqual(@as(i32, 3), hf.vocab.get("a").?);
+    try std.testing.expectEqualStrings("a", hf.id_to_token.get(2).?);
+    try std.testing.expectEqualStrings("a", hf.id_to_token.get(3).?);
+    try std.testing.expectEqual(@as(u32, 0), hf.merge_ranks.get("a b").?);
+    try std.testing.expectEqual(@as(u32, 2), hf.merge_ranks.get("▁ ab").?);
+    try std.testing.expectEqualSlices(i32, &.{7}, hf.template_prepend_ids);
+    try std.testing.expectEqualSlices(i32, &.{}, hf.template_append_ids);
+    const ids = try hf.tokenizer().encode(a, " ab<special>");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(i32, &.{ 6, 9 }, ids);
+
+    try std.testing.expectEqual(@as(i32, 15), hf.vocab.get("<0xF0>").?);
+    const byte_ids = try hf.tokenizer().encode(a, "🪲");
+    defer a.free(byte_ids);
+    try std.testing.expectEqualSlices(i32, &.{ 11, 12, 13, 14 }, byte_ids);
+    const decoded = try hf.tokenizer().decode(a, &.{ 10, 11, 12, 13, 14, 15 });
+    defer a.free(decoded);
+    try std.testing.expectEqualStrings("<0xF0>🪲<0xF0>", decoded);
+
+    merges[0] = .{ .string = "\xff" };
+    try std.testing.expectError(error.SyntaxError, tokenizerFromGgufMetadata(a, &parsed));
+}
+
+test "GGUF BPE byte-level flavors retain pretokenization and byte display tokens" {
+    const a = std.testing.allocator;
+    const Value = gguf_format.MetadataValue;
+    var tokens = [_]Value{
+        .{ .string = "a" }, .{ .string = "b" }, .{ .string = "ab" },
+        .{ .string = "Ġ" },
+        .{ .string = "Ġab" },
+    };
+    var merges = [_]Value{ .{ .string = "a b" }, .{ .string = "Ġ ab" } };
+    var entries = [_]gguf_format.MetadataEntry{
+        .{ .key = "tokenizer.ggml.tokens", .value = .{ .array = .{ .element_type = .string, .values = &tokens } } },
+        .{ .key = "tokenizer.ggml.merges", .value = .{ .array = .{ .element_type = .string, .values = &merges } } },
+    };
+    const parsed = gguf_format.File{
+        .header = .{ .version = 3, .tensor_count = 0, .metadata_count = entries.len },
+        .metadata = &entries,
+        .tensors = &.{},
+        .alignment = 32,
+        .data_region_offset = 0,
+    };
+    inline for (.{ GgufBpeTokenizerFlavor.byte_level, GgufBpeTokenizerFlavor.inkling2, GgufBpeTokenizerFlavor.qwen4 }, .{ "gpt2", "unicode_cased", "qwen_with_marks" }) |flavor, pre| {
+        const hf = try loadBpeTokenizerFromGguf(a, &parsed, flavor);
+        defer hf.deinitSelf();
+        try std.testing.expectEqualStrings(pre, @tagName(hf.byte_level_pretokenizer));
+        const ids = try hf.tokenizer().encode(a, " ab");
+        defer a.free(ids);
+        try std.testing.expectEqualSlices(i32, &.{4}, ids);
+        const text = try hf.tokenizer().decode(a, ids);
+        defer a.free(text);
+        try std.testing.expectEqualStrings(" ab", text);
     }
 }

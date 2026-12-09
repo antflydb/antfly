@@ -323,6 +323,17 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             // Compare only unavoidable bytes. Peer PAGEs, optional feature
             // copies and reclaimable graph/cache tickets can all retire.
             fn validatePageFloor(self: *Factory, page: CreatorPage, peaks: PagePeaks, bank_bytes: ?usize, failure: ?*runtime.tier.memory.AdmissionFailure) !void {
+                try self.node.model_manager.validateGenerationResources(&.{try self.pageFloorRequest(page, peaks, bank_bytes, failure)});
+            }
+
+            pub fn inspectSolo(self: *Factory) !runtime.tier.memory.SingleRequestFloor {
+                const page = self.creator_page orelse return error.InvalidGenerationAdmission;
+                const bank_bytes = if (self.kv_descriptor) |*bank| try bank.singletonBytes() else null;
+                const request = try self.pageFloorRequest(page, try self.singletonPeaks(page), bank_bytes, null);
+                return self.node.model_manager.inspectGenerationFloor(request);
+            }
+
+            fn pageFloorRequest(self: *Factory, page: CreatorPage, peaks: PagePeaks, bank_bytes: ?usize, failure: ?*runtime.tier.memory.AdmissionFailure) !model_manager_mod.GenerationAdmissionRequest {
                 var amounts = page.amounts;
                 if (bank_bytes != null) amounts.backend_kv_bytes = 0;
                 amounts = self.features.soloPagePlan(amounts, std.math.add(usize, peaks.vision, peaks.decoder) catch return error.ResourceLimitExceeded, peaks.host) catch return error.ResourceLimitExceeded;
@@ -337,7 +348,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     .host_scratch_bytes = custody,
                     .backend_kv_bytes = bank_bytes orelse 0,
                 });
-                try self.node.model_manager.validateGenerationResources(&.{.{
+                return .{
                     .session = self.model.session,
                     .resources = .{
                         .backend_class = .gpu,
@@ -346,7 +357,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                         .required_residency = try direct.merge(.fromAmounts(.cpu, .{ .host_scratch_bytes = self.prompt_host_bytes, .host_weight_bytes = self.tokenizer_host_bytes })),
                         .failure = failure,
                     },
-                }});
+                };
             }
 
             pub fn validateSolo(self: *Factory, bank_bytes: ?usize) !void {
@@ -1940,6 +1951,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 .packed_shared_frame = ctx.features.packed_shared_frame,
                 .single_frame_lighton_decode = ctx.features.single_frame,
                 .gpu_token_burst_lighton_decode = ctx.features.gpu_token_burst,
+                .verify_greedy_pair = ctx.features.verify_greedy_pair,
                 .gpu_token_burst_width = ctx.features.gpu_token_burst_width,
                 .gpu_greedy_stream_lighton_decode = ctx.features.gpu_greedy_stream,
                 .lighton_cuda_execution_id = ctx.execution_id,

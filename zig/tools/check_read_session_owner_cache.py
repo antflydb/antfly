@@ -54,7 +54,7 @@ EDITS = {
         "pub const PublicationReadLease = extern struct {\n",
     ),
     "relational_state": (
-        "pkg/antfly-embedded/src/storage/db/relational_read_session.zig",
+        "pkg/antfly-embedded/src/storage/db/relational/rows/read_session.zig",
         "pub const Implementation = struct {\n",
     ),
     "document_state": (
@@ -78,7 +78,7 @@ EDITS = {
         "pub const Budget = struct {\n",
     ),
     "reader_state": (
-        "pkg/antfly-embedded/src/storage/db/relational_rows.zig",
+        "pkg/antfly-embedded/src/storage/db/relational/rows/rows.zig",
         "pub const Reader = struct {\n",
     ),
     "shared_reader_request": (
@@ -438,7 +438,14 @@ def run(root, command, log, timeout, lease):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--timeout", type=int, default=1800)
+    # Cold unstripped client, kernel and physical-owner compiles are serialized
+    # under the native memory budget. The full archive build takes about an hour.
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=3600,
+        help="Time limit in seconds for each build phase",
+    )
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--profile", choices=PROFILES, default="sessions")
     parser.add_argument(

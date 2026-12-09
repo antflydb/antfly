@@ -280,7 +280,8 @@ pub fn prepareWithRenames(backing: A, table: u64, previous: ?State, definition_d
     }
     const state: State = .{ .format = 1, .table_id = table, .epoch = epoch, .next_id = next_id, .objects = objects };
     try state.validate(a);
-    return .{ .arena = arena, .state = state, .retire_annotations = try retired.toOwnedSlice(a) };
+    const retire_annotations = try retired.toOwnedSlice(a);
+    return .{ .arena = arena, .state = state, .retire_annotations = retire_annotations };
 }
 
 /// A present null override suppresses an inline schema description. Absence

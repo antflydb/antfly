@@ -41,11 +41,11 @@ test "query paging plan resets offsets for fusion and pruning and retains the or
 }
 
 test "query paging plan distinguishes explicit candidate ceilings from top-n plus offset" {
-    try std.testing.expectEqual(@as(u32, 40), plan.candidateWindow(.{ .offset = 20, .limit = 10, .reranking = .{ .candidate_count = 40, .top_n = 80 } }));
-    try std.testing.expectEqual(@as(u32, 100), plan.candidateWindow(.{ .offset = 20, .limit = 10, .reranking = .{ .top_n = 80 } }));
+    try std.testing.expectEqual(@as(u32, 40), plan.candidateWindow(.{ .offset = 20, .limit = 10, .reranking = .{ .candidate_count = 40 } }));
+    try std.testing.expectEqual(@as(u32, 100), plan.candidateWindow(.{ .offset = 20, .limit = 80, .reranking = .{} }));
     try std.testing.expectEqual(@as(u32, 30), plan.candidateWindow(.{ .offset = 20, .limit = 10, .reranking = .{} }));
     try std.testing.expectEqual(@as(u32, 200), plan.candidateWindow(.{ .offset = 20, .limit = 10, .merge_window = 200, .reranking = .{ .candidate_count = 40 } }));
-    try std.testing.expectEqual(std.math.maxInt(u32), plan.candidateWindow(.{ .offset = 20, .limit = 10, .reranking = .{ .top_n = std.math.maxInt(u32) } }));
+    try std.testing.expectEqual(std.math.maxInt(u32), plan.candidateWindow(.{ .offset = 20, .limit = std.math.maxInt(u32), .reranking = .{} }));
 }
 
 test "query paging plan declines unsupported decomposition before checking budgets" {

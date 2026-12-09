@@ -1,0 +1,158 @@
+{
+  "host": "Stinkbug",
+  "layer": 15,
+  "prompt_tokens": 870,
+  "output_tokens": 16,
+  "native_frame": 8,
+  "samples_ns": {
+    "gate-up": {
+      "native_sample_ns": [
+        51167
+      ],
+      "pinned_buffer_ns": [
+        50959,
+        51125,
+        51083,
+        51084,
+        52000,
+        51666,
+        51125,
+        51709,
+        51292,
+        51584,
+        51292,
+        53625,
+        51083,
+        51125,
+        51750
+      ]
+    },
+    "down": {
+      "native_sample_ns": [
+        28208
+      ],
+      "pinned_buffer_ns": [
+        28541,
+        28292,
+        28709,
+        28333,
+        28250,
+        27833,
+        28375,
+        28041,
+        28792,
+        28375,
+        28792,
+        28709,
+        28417,
+        28125,
+        28083
+      ]
+    }
+  },
+  "inputs": {
+    "antfly": "bb87b251077ef1634634ed2db3fb155fb7516b60f6d3a755f50ce799ebde1e61",
+    "llama": "1501e9c7f78fbbc0c57fd554eccd0639c0d8c08f4ba78630a059fc487c40f63a",
+    "llama_replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "llama_profile": "808bfa30970d6b6d712ccf6a98c30a61e8759878433ecb8d79e5aadcc917d95a",
+    "model": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "prompt": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052",
+    "frozen": "1d52633c052633def27b5e2a9c9f340dbf91acf83573aca60dde6becd9a00033",
+    "prompt_reference": "0d549f367f5b792d0fdd3e9334b380db6ab51ca2f4406647a5310a1c02e06127",
+    "observer": "87f78117db5575676f8d710278b7c0db9395d3cfd121cb722259db19480b10b7"
+  },
+  "traces": {
+    "native": {
+      "receipt": {
+        "engine": "native",
+        "switches": [],
+        "output_tokens": 16,
+        "correct": true,
+        "prefill_s": 2.273,
+        "decode_s": 0.256,
+        "fresh_s": 3.016672750003636,
+        "outside_phases_s": 0.48767275000363575
+      },
+      "log_sha256": "eccf397be537385a03a149725f9e113180c17707cd76a8b1906955b4a3eb98fc",
+      "buffers_sha256": "341521e3cccc27b5e35f894cda845af1f15d9bffd7762173c0cc01c7d474fec4",
+      "calibration": [
+        542525865671541,
+        542525865671541,
+        542528684587833,
+        542528684587833,
+        125,
+        3
+      ]
+    },
+    "fixed": {
+      "receipt": {
+        "engine": "fixed",
+        "switches": [],
+        "output_tokens": 16,
+        "correct": true,
+        "prefill_s": 0.70329,
+        "decode_s": 0.17222,
+        "fresh_s": 10.875016959034838,
+        "outside_phases_s": 9.99950695903484
+      },
+      "log_sha256": "6cc7f6ec31088072e288e35b82f069ae770e851d7fff8b388d0ba35258a159e3",
+      "buffers_sha256": "e93f39b43b3dddceb27ab192052f7c1657de82afb88880eb83c4d41053eed7e0",
+      "calibration": [
+        542529947813166,
+        542529947813166,
+        542540128060083,
+        542540128060083,
+        125,
+        3
+      ]
+    }
+  },
+  "native_prefill_mixed_encoders": [
+    {
+      "kernels": [
+        "termite_apply_head_rms_rope",
+        "termite_apply_rms_norm_add_scale_rows",
+        "termite_apply_rms_norm_rows",
+        "termite_paged_attention_kv_1x",
+        "termite_paged_f16_kv_seed",
+        "termite_q4_0_linear_mm_sg_aligned_tail",
+        "termite_q4_0_pair_linear"
+      ],
+      "encoders": 24,
+      "total_ns": 777820000
+    },
+    {
+      "kernels": [
+        "termite_apply_activation_1x",
+        "termite_apply_add_1x",
+        "termite_apply_multiply_1x",
+        "termite_apply_rms_norm_rows",
+        "termite_apply_scale_1x",
+        "termite_gather_axis0_f32_2d",
+        "termite_moe_scatter_add",
+        "termite_q4_0_linear_id",
+        "termite_q4_0_linear_mm_sg_aligned",
+        "termite_q4_0_linear_mm_sg_aligned_tail",
+        "termite_q4_0_pair_linear_id"
+      ],
+      "encoders": 21,
+      "total_ns": 538689211
+    },
+    {
+      "kernels": [
+        "termite_apply_activation_1x",
+        "termite_apply_add_1x",
+        "termite_apply_multiply_1x",
+        "termite_apply_rms_norm_rows",
+        "termite_apply_scale_1x",
+        "termite_gather_axis0_f32_2d",
+        "termite_moe_scatter_add",
+        "termite_q4_0_linear_id",
+        "termite_q4_0_linear_mm_sg_aligned_tail",
+        "termite_q4_0_pair_linear_id"
+      ],
+      "encoders": 9,
+      "total_ns": 229717000
+    }
+  ]
+}

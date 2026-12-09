@@ -301,7 +301,7 @@ func Handler(b Backend) http.Handler {
 		switch value := result.(type) {
 		case Source:
 			value.Revision = SourceRevision(value)
-			w.Header().Set("ETag", `"`+value.Revision+`"`)
+			w.Header().Set("ETag", strconv.Quote(value.Revision))
 			result = value
 		case SourcePage:
 			// The backend may retain its page; only mutate handler-owned sources.

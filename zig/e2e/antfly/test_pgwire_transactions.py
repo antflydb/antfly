@@ -15,10 +15,18 @@
 
 """Transaction ownership through the authenticated PostgreSQL listener."""
 
+import json
 import os
+import secrets
+import socket
+import struct
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 import conftest as harness
 import pytest
+import requests
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -226,3 +234,559 @@ def test_pgwire_rejections_preserve_feature_cause():
             assert conn.execute("SELECT 1").fetchone() == (1,)
     finally:
         server.stop()
+
+
+def _pool_client(psycopg, port):
+    return psycopg.connect(
+        host="127.0.0.1",
+        port=port,
+        dbname="default",
+        user="admin",
+        password=harness.AUTH_BOOTSTRAP_PASSWORD,
+        sslmode="disable",
+        autocommit=True,
+    )
+
+
+def _wait_for_pool(server, **expected):
+    # Health snapshots refresh every five seconds.
+    deadline = time.monotonic() + 15
+    while True:
+        response = requests.get(f"{server.health_url}/metrics", timeout=2)
+        response.raise_for_status()
+        metrics = dict(
+            line.split()
+            for line in response.text.splitlines()
+            if line.startswith("antfly_pgwire_")
+        )
+        if all(
+            metrics.get(f"antfly_pgwire_{key}") == str(value)
+            for key, value in expected.items()
+        ):
+            return
+        assert time.monotonic() < deadline, (metrics, expected)
+        time.sleep(0.1)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_pgwire_waiter_headroom_is_shared_by_authenticated_principal():
+    from bench_pgwire_density import principal_clients
+
+    psycopg = pytest.importorskip("psycopg")
+    server = harness.StandaloneAntflyServer(
+        harness.resolve_binary_path(
+            os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+        ),
+        "127.0.0.1",
+        0,
+        metrics=True,
+        pgwire_options={
+            "max_transactions": 1,
+            "max_transaction_waiters": 8,
+            "transaction_wait_timeout_ms": 40000,
+        },
+    )
+    try:
+        with ExitStack() as clients, ThreadPoolExecutor(max_workers=8) as workers:
+            alice = principal_clients(server, clients, "headroom_alice", 8)
+            bob = principal_clients(server, clients, "headroom_bob", 2)
+            owner, *requests_a, excess = alice
+            owner.execute("BEGIN")
+            try:
+                waiting_a = [
+                    workers.submit(client.execute, "SELECT 1") for client in requests_a
+                ]
+                _wait_for_pool(
+                    server, transaction_waiters=6, transaction_slots_in_use=1
+                )
+                with pytest.raises(psycopg.errors.TooManyConnections):
+                    excess.execute("SELECT 1")
+                waiting_b = [
+                    workers.submit(client.execute, "SELECT 1") for client in bob
+                ]
+                _wait_for_pool(
+                    server,
+                    transaction_waiters=8,
+                    transaction_slots_in_use=1,
+                    transaction_principal_queue_capacity=6,
+                    transaction_principal_rejections_total=1,
+                    transaction_rejections_total=1,
+                )
+            finally:
+                owner.execute("ROLLBACK")
+            for pending in waiting_a + waiting_b:
+                assert pending.result(timeout=10).fetchone() == (1,)
+            assert excess.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("storage_engine", ["local", "lite"])
+def test_pgwire_transaction_pool(storage_engine):
+    psycopg = pytest.importorskip("psycopg")
+    server = harness.StandaloneAntflyServer(
+        harness.resolve_binary_path(
+            os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+        ),
+        "127.0.0.1",
+        0,
+        storage_engine=storage_engine,
+        metrics=True,
+        pgwire_options={
+            "max_transactions": 1,
+            "max_transaction_waiters": 1,
+            "transaction_wait_timeout_ms": 20000,
+        },
+    )
+
+    try:
+        with (
+            _pool_client(psycopg, server.pgwire_port) as owner,
+            _pool_client(psycopg, server.pgwire_port) as next_client,
+            _pool_client(psycopg, server.pgwire_port) as extra,
+            ThreadPoolExecutor(1) as worker,
+        ):
+            _wait_for_pool(
+                server,
+                connected_clients=3,
+                transaction_capacity=1,
+                transaction_slots_in_use=0,
+            )
+            owner.execute("SET application_name = 'owner'")
+            owner.execute("PREPARE owned_plan AS SELECT 42")
+            for boundary in ("COMMIT", "ROLLBACK"):
+                owner.execute("BEGIN")
+                owner.execute("SAVEPOINT hold")
+                owner.execute("ROLLBACK TO hold")
+                pending = worker.submit(next_client.execute, "BEGIN")
+                _wait_for_pool(server, transaction_waiters=1, open_transactions=1)
+                with pytest.raises(
+                    psycopg.Error, match="wait queue is full"
+                ) as rejected:
+                    extra.execute("BEGIN")
+                assert rejected.value.sqlstate == "53300"
+                owner.execute(boundary)
+                pending.result(timeout=5)
+                next_client.execute("COMMIT")
+                assert owner.execute("SHOW application_name").fetchone() == ("owner",)
+                assert owner.execute("EXECUTE owned_plan").fetchone() == (42,)
+                assert next_client.execute("SHOW application_name").fetchone() != (
+                    "owner",
+                )
+                _wait_for_pool(
+                    server, transaction_waiters=0, transaction_slots_in_use=0
+                )
+
+            owner.execute("BEGIN")
+            with pytest.raises(psycopg.Error):
+                owner.execute("SELECT * FROM missing_pool_test_table")
+            pending = worker.submit(next_client.execute, "BEGIN")
+            _wait_for_pool(server, transaction_waiters=1, open_transactions=1)
+            next_client.cancel()
+            with pytest.raises(psycopg.errors.QueryCanceled):
+                pending.result(timeout=5)
+            _wait_for_pool(server, transaction_waiters=0, transaction_slots_in_use=1)
+            with pytest.raises(
+                psycopg.errors.QueryCanceled, match="waiting for a pgwire listener"
+            ):
+                next_client.execute("BEGIN")
+            pending = worker.submit(next_client.execute, "BEGIN")
+            _wait_for_pool(server, transaction_waiters=1)
+            owner.close()
+            pending.result(timeout=5)
+            next_client.execute("ROLLBACK")
+            _wait_for_pool(
+                server,
+                connected_clients=2,
+                transaction_slots_in_use=0,
+                transaction_waiters=0,
+                transaction_rejections_total=2,
+                transaction_wait_timeouts_total=1,
+            )
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_pgwire_idle_transaction_expiry_hands_off_after_rollback():
+    psycopg = pytest.importorskip("psycopg")
+    server = harness.StandaloneAntflyServer(
+        harness.resolve_binary_path(
+            os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+        ),
+        "127.0.0.1",
+        0,
+        pgwire_options={"max_transactions": 1, "idle_transaction_timeout_ms": 1000},
+    )
+    try:
+        with (
+            _pool_client(psycopg, server.pgwire_port) as peer,
+            _pool_client(psycopg, server.pgwire_port) as idle,
+        ):
+            peer.execute("CREATE TABLE expiry (id TEXT PRIMARY KEY)")
+            for fail in (False, True):
+                with _pool_client(psycopg, server.pgwire_port) as owner:
+                    owner.execute("BEGIN")
+                    owner.execute("INSERT INTO expiry (id) VALUES ('pending')")
+                    if fail:
+                        with pytest.raises(psycopg.Error):
+                            owner.execute("SELECT * FROM missing_expiry_table")
+                    # This statement needs the only slot. It can return only
+                    # after the idle owner's transaction has been cleaned up.
+                    assert peer.execute("SELECT id FROM expiry").fetchall() == []
+                    with pytest.raises(psycopg.OperationalError):
+                        owner.execute("SELECT 1")
+                assert idle.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        server.stop()
+
+
+def _check_no_queue_handoff(psycopg, port):
+    with _pool_client(psycopg, port) as owner, _pool_client(psycopg, port) as peer:
+        owner.execute("BEGIN")
+        with pytest.raises(psycopg.Error, match="wait queue is full") as full:
+            peer.execute("BEGIN")
+        assert full.value.sqlstate == "53300"
+        owner.execute("ROLLBACK")
+        peer.execute("BEGIN")
+        peer.execute("COMMIT")
+
+
+def _check_bound_read_requirements(psycopg, client):
+    # A constant-false predicate can return without opening a scan. Both wire
+    # paths must still check the receipt against the physical table they bound.
+    simple = psycopg.ClientCursor(client)
+    simple.execute("CREATE TABLE route_rows (id TEXT PRIMARY KEY)")
+    sql = "SELECT id FROM route_rows WHERE id = 'owned'"
+    simple.execute("BEGIN")
+    simple.execute("INSERT INTO route_rows VALUES ('owned')")
+    assert simple.execute(sql).fetchall() == [("owned",)]
+    assert client.execute(sql, prepare=True).fetchall() == [("owned",)]
+    simple.execute("ROLLBACK")
+    assert client.execute(sql, prepare=True).fetchall() == []
+    assert simple.execute(sql).fetchall() == []
+    simple.execute(
+        """SET antfly.read_requirements = '{"after_write":{"table_id":999999,"object_generation":1,"wal_lsn":1},"wait_ms":0}'"""
+    )
+    for query in (sql, "SELECT id FROM route_rows WHERE 1 = 0"):
+        for execute in (simple.execute, lambda q: client.execute(q, prepare=True)):
+            with pytest.raises(psycopg.Error) as rejected:
+                execute(query)
+            assert rejected.value.sqlstate == "22023", rejected.value
+    simple.execute("RESET antfly.read_requirements")
+    assert client.execute(sql, prepare=True).fetchall() == []
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("storage_engine", ["local", "lite"])
+def test_pgwire_rejected_bound_read_does_not_pin_transaction_snapshot(storage_engine):
+    psycopg = pytest.importorskip("psycopg")
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    server = harness.StandaloneAntflyServer(
+        binary, "127.0.0.1", 0, pgwire=True, storage_engine=storage_engine
+    )
+    try:
+        with (
+            _pool_client(psycopg, server.pgwire_port) as client,
+            _pool_client(psycopg, server.pgwire_port) as writer,
+        ):
+            writer.execute("CREATE TABLE snapshot_rows (id TEXT PRIMARY KEY)")
+            read = "SELECT id FROM snapshot_rows ORDER BY id"
+            # Warm the named statement before opening the transaction.
+            assert client.execute(read, prepare=True).fetchall() == []
+            client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            client.execute("SAVEPOINT before_receipt")
+            client.execute(
+                """SET LOCAL antfly.read_requirements = '{"after_write":{"table_id":999999,"object_generation":1,"wal_lsn":1},"wait_ms":0}'"""
+            )
+            with pytest.raises(psycopg.errors.InvalidParameterValue):
+                client.execute(read, prepare=True)
+            client.execute("ROLLBACK TO SAVEPOINT before_receipt")
+            writer.execute("INSERT INTO snapshot_rows VALUES ('first')")
+            assert client.execute(read, prepare=True).fetchall() == [("first",)]
+            endpoint = server.url + "/db/v1/transactions"
+            auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
+            response = requests.get(endpoint, auth=auth, timeout=5)
+            response.raise_for_status()
+            (transaction_id,) = [
+                row["transaction_id"]
+                for row in response.json()["sessions"]
+                if row["disposition"] == "active"
+            ]
+            writer.execute("INSERT INTO snapshot_rows VALUES ('second')")
+            assert psycopg.ClientCursor(client).execute(read).fetchall() == [("first",)]
+            with pytest.raises(psycopg.errors.SerializationFailure):
+                client.execute("COMMIT")
+            receipt = requests.get(
+                f"{endpoint}/{transaction_id}/status", auth=auth, timeout=5
+            )
+            receipt.raise_for_status()
+            decision = receipt.json()
+            assert decision["transaction_id"] == transaction_id
+            assert decision["durable"] and decision["disposition"] == "aborted", (
+                decision
+            )
+            client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            assert client.execute(read, prepare=True).fetchall() == [
+                ("first",),
+                ("second",),
+            ]
+            assert client.execute("COMMIT").statusmessage == "COMMIT"
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_pgwire_planned_shutdown_finishes_open_write():
+    psycopg = pytest.importorskip("psycopg")
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    server = harness.StandaloneAntflyServer(
+        binary, "127.0.0.1", 0, pgwire_options={"max_transactions": 1}
+    )
+    try:
+        with (
+            _pool_client(psycopg, server.pgwire_port) as active,
+            _pool_client(psycopg, server.pgwire_port) as idle,
+        ):
+            active.execute("CREATE TABLE drain_rows (id TEXT PRIMARY KEY)")
+            active.execute("BEGIN")
+            active.execute("INSERT INTO drain_rows VALUES ('committed')")
+            server.proc.terminate()
+            # Wait for this pgwire listener to start draining before COMMIT.
+            with (
+                socket.fromfd(
+                    idle.fileno(), socket.AF_INET, socket.SOCK_STREAM
+                ) as wire,
+                wire.makefile("rb") as reader,
+            ):
+                wire.settimeout(15)
+                assert reader.read(1) == b"E"
+                size = struct.unpack("!I", reader.read(4))[0]
+                assert b"C57P01\0" in reader.read(size - 4)
+            assert active.execute("COMMIT").statusmessage == "COMMIT"
+        assert server.proc.wait(timeout=30) == 0
+        server.restart()
+        with _pool_client(psycopg, server.pgwire_port) as client:
+            assert client.execute("SELECT id FROM drain_rows").fetchall() == [
+                ("committed",)
+            ]
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("storage_engine", ["local", "lite"])
+def test_pgwire_one_slot_session_isolation(storage_engine):
+    from bench_pgwire_density import frame
+
+    psycopg = pytest.importorskip("psycopg")
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    server = harness.StandaloneAntflyServer(
+        binary,
+        "127.0.0.1",
+        0,
+        storage_engine=storage_engine,
+        pgwire_options={"max_transactions": 1},
+    )
+    try:
+        with (
+            _pool_client(psycopg, server.pgwire_port) as a,
+            _pool_client(psycopg, server.pgwire_port) as b,
+        ):
+            for client, schema, label in (
+                (a, "scope_a", "alpha"),
+                (b, "scope_b", "beta"),
+            ):
+                client.execute(f"CREATE SCHEMA {schema}")
+                client.execute(f"SET search_path = {schema}")
+                client.execute("CREATE TABLE scoped_rows (id TEXT PRIMARY KEY)")
+                client.execute(f"INSERT INTO scoped_rows VALUES ('{label}')")
+                result = client.pgconn.prepare(
+                    b"same", f"SELECT id, '{schema}' FROM scoped_rows".encode()
+                )
+                assert result.status == psycopg.pq.ExecStatus.COMMAND_OK, (
+                    result.error_message
+                )
+
+            def check(client, key, namespace):
+                result = client.pgconn.exec_prepared(b"same", [])
+                assert result.status == psycopg.pq.ExecStatus.TUPLES_OK, (
+                    result.error_message
+                )
+                assert result.ntuples == 1
+                assert (result.get_value(0, 0), result.get_value(0, 1)) == (
+                    key,
+                    namespace,
+                )
+
+            check(a, b"alpha", b"scope_a")
+            check(b, b"beta", b"scope_b")
+            with (
+                socket.fromfd(a.fileno(), socket.AF_INET, socket.SOCK_STREAM) as wire,
+                wire.makefile("rb") as reader,
+            ):
+                wire.settimeout(5)
+                wire.sendall(
+                    frame(b"P", b"same\0SELECT 9\0\0\0")
+                    + frame(b"B", b"\0same\0" + struct.pack("!HHH", 0, 0, 0))
+                    + frame(b"E", b"\0" + struct.pack("!I", 0))
+                    + frame(b"S")
+                )
+                for expected in (b"E", b"Z"):
+                    assert reader.read(1) == expected
+                    size = struct.unpack("!I", reader.read(4))[0]
+                    payload = reader.read(size - 4)
+                    if expected == b"E":
+                        assert b"C42P05\0" in payload
+                    else:
+                        assert payload == b"I"
+            check(b, b"beta", b"scope_b")
+            check(a, b"alpha", b"scope_a")
+            _check_bound_read_requirements(psycopg, a)
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_pgwire_transaction_pool_data_node():
+    psycopg = pytest.importorskip("psycopg")
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    server = harness.StatefulAntflyServer(
+        binary,
+        "127.0.0.1",
+        0,
+        auth_enabled=True,
+        data_config={
+            "pgwire": {
+                "enabled": True,
+                "bind_port": 0,
+                "max_transactions": 1,
+                "max_transaction_waiters": 0,
+            }
+        },
+    )
+    try:
+        _check_no_queue_handoff(psycopg, server.pgwire_port)
+        with _pool_client(psycopg, server.pgwire_port) as client:
+            _check_bound_read_requirements(psycopg, client)
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_pgwire_transaction_pool_defaults():
+    psycopg = pytest.importorskip("psycopg")
+    server = harness.StandaloneAntflyServer(
+        harness.resolve_binary_path(
+            os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+        ),
+        "127.0.0.1",
+        0,
+        pgwire=True,
+        metrics=True,
+    )
+    try:
+        with ExitStack() as clients:
+            sessions = [
+                clients.enter_context(_pool_client(psycopg, server.pgwire_port))
+                for _ in range(12)
+            ]
+            _wait_for_pool(
+                server,
+                connected_clients=12,
+                transaction_capacity=8,
+                transaction_slots_in_use=0,
+                transaction_queue_capacity=32,
+                transaction_principal_queue_capacity=30,
+            )
+            for session in sessions[:8]:
+                session.execute("BEGIN")
+            with pytest.raises(
+                psycopg.errors.QueryCanceled, match="waiting for a pgwire listener"
+            ):
+                sessions[-1].execute("BEGIN")
+            _wait_for_pool(
+                server, open_transactions=8, transaction_wait_timeouts_total=1
+            )
+            sessions[0].execute("ROLLBACK")
+            sessions[-1].execute("BEGIN")
+            _wait_for_pool(
+                server, connected_clients=12, transaction_waiters=0, open_transactions=8
+            )
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_pgwire_transaction_pool_serverless_gateway(monkeypatch, tmp_path):
+    from test_secrets import TableObjectStorage
+
+    psycopg = pytest.importorskip("psycopg")
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    monkeypatch.setenv("ANTFLY_SQL_STATE_URI", (tmp_path / "state").as_uri())
+    monkeypatch.setenv("ANTFLY_SQL_EXCHANGE_URI", (tmp_path / "exchange").as_uri())
+    monkeypatch.setenv("ANTFLY_SQL_SERVICE_SECRET", secrets.token_hex(32))
+    monkeypatch.setenv("ANTFLY_SQL_SERVICE_ISSUER", "pooling-test")
+    with ExitStack() as stack:
+        artifacts = TableObjectStorage()
+        stack.callback(artifacts.close)
+        location = {"connection": "artifacts", "bucket": "tables"}
+        config = tmp_path / "serverless.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "deployment_mode": "serverless",
+                    "storage": {
+                        "engine": "object",
+                        "object": location,
+                        "artifacts": location,
+                    },
+                    "connections": {
+                        "artifacts": {
+                            "kind": "external_io",
+                            "capabilities": ["storage.primary"],
+                            "external_io": {
+                                "protocol": "s3",
+                                "addressing_style": "path",
+                                "endpoint": artifacts.endpoint,
+                                "use_ssl": False,
+                                "region": "us-east-1",
+                                "buckets": ["tables"],
+                                "credentials": {
+                                    "source": "static",
+                                    "access_key_id": "test",
+                                    "secret_access_key": "test",
+                                },
+                            },
+                        }
+                    },
+                }
+            )
+        )
+        worker = harness.AntflyServer(
+            binary, "127.0.0.1", 0, config_path=config, sql_worker=True
+        )
+        stack.callback(worker.stop)
+        monkeypatch.setenv("ANTFLY_SQL_QUERY_WORKERS", json.dumps([worker.url]))
+        requests.get(f"{worker.url}/readyz/sql", timeout=5).raise_for_status()
+        gateway = harness.StandaloneAntflyServer(
+            binary,
+            "127.0.0.1",
+            0,
+            pgwire_options={"max_transactions": 1, "max_transaction_waiters": 0},
+        )
+        stack.callback(gateway.stop)
+        _check_no_queue_handoff(psycopg, gateway.pgwire_port)
+        with _pool_client(psycopg, gateway.pgwire_port) as client:
+            _check_bound_read_requirements(psycopg, client)

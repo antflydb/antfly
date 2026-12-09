@@ -504,15 +504,15 @@ Client-side speech-to-text.
 
 **New ops:** `conv1d` (mel frontend), `crossAttention` (asymmetric Q[dec_seq] × K/V[enc_seq] with encoder padding mask).
 
-**WASM exports:** `load_model_whisper`, `whisper_encode`, `whisper_decode`, `audio_whisper_mel_interleaved`, `audio_whisper_mel_size`
+**WASM exports:** `load_model_whisper`, `whisper_encode`, `whisper_decode`, `audio_whisper_mel_interleaved`, `audio_whisper_mel_size`. Whisper ABI version 3 takes the destination capacity in floats as the last argument of `whisper_encode` and `whisper_decode`. The raw decoder writes `batch * dec_seq * vocab_size` logits. For cached decoding, `whisper_request_create` encodes the audio once, `whisper_request_step` returns the final row of logits for the prompt or next token, and `whisper_request_free` releases the request.
 
-**JS API:** `loadWhisperModel()`, `whisperEncode()`, `whisperDecode()`, `preprocessWhisperAudio()`
+**JS API:** `loadWhisperBundle()` and `transcribe()` share one session in direct and worker mode. The installed `@antfly/web` client exposes transcription through `Inference.transcribe()`.
 
 **Audio preprocessing:** `lib/audio/` provides pure Zig WAV decode, resample, log-mel spectrogram with configurable `AudioConfig`. Browser path: JS `AudioContext.decodeAudioData()` for MP3/AAC/OGG, then PCM to WASM for mel.
 
-**Autoregressive decode:** JS-managed loop — `whisperEncode` once, then `whisperDecode` repeatedly with greedy argmax. Enables progress callbacks, cancellation, streaming partial transcripts.
+**Transcription:** Greedy text-only decode of one nonempty audio clip of at most 30 seconds. The default is up to 96 new tokens, bounded by available model positions. EOS before text returns an empty transcript.
 
-**E2E test:** `web/test-whisper-wasm.mjs` — load model, encoder forward, decoder forward, greedy decode loop (5 steps).
+**Tests:** `web/test-whisper-wasm.mjs` checks real encoder and multi-row decoder output and buffer capacity. The browser test in `ts/packages/web/test/browser/whisper-runtime.test.mjs` checks real speech on both backends.
 
 ### CLAP Audio Embeddings
 Audio+text multimodal search in the browser.
@@ -858,7 +858,7 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `web/index.html` | Demo page with embedding + reranking UI |
 | `web/test-rerank-wasm.mjs` | E2E test: BERT tokenization + reranking |
 | `web/test-clip-wasm.mjs` | E2E test: CLIP text/image embedding + cosine similarity |
-| `web/test-whisper-wasm.mjs` | E2E test: Whisper encoder + decoder + greedy decode loop |
+| `web/test-whisper-wasm.mjs` | Real-weight Whisper encoder, decoder capacity, and cached-logit parity |
 | `web/test-clap-wasm.mjs` | E2E test: CLAP text/audio embedding + cosine similarity |
 | `web/test-florence-wasm.mjs` | E2E test: Florence-2 encoder + decoder + greedy decode loop |
 | `web/test-gpt-wasm.mjs` | E2E test: GPT-2 model load + forward pass + multi-step greedy generation |
@@ -906,8 +906,8 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `clip_embed_image` | CLIP vision encoder → image embeddings |
 | `preprocess_image` | RGBA bytes → resize + normalize → CHW f32 |
 | `load_model_whisper` | Load Whisper model from SafeTensors |
-| `whisper_encode` | Whisper encoder (mel → hidden states) |
-| `whisper_decode` | Whisper decoder (hidden + token IDs → logits) |
+| `whisper_encode` | Whisper encoder (mel → hidden states), with output capacity |
+| `whisper_decode` | Whisper decoder (hidden + token IDs → logits for all decoder rows), with output capacity |
 | `audio_whisper_mel_interleaved` | Interleaved PCM → Whisper log-mel spectrogram |
 | `audio_whisper_mel_size` | Max mel output buffer size |
 | `load_model_clap` | Load CLAP model from SafeTensors |

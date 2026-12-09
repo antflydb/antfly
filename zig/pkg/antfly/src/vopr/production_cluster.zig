@@ -5014,7 +5014,7 @@ pub const Fixture = struct {
             .embeddings_index_stats => |value| value,
             else => return error.ProductionManagedIndexStatusKindInvalid,
         };
-        const readiness = stats.readiness orelse
+        const milestones = stats.milestones orelse
             return error.ProductionManagedIndexReadinessMissing;
         const replay_converged = stats.replay_applied_sequence != null and
             stats.replay_target_sequence != null and
@@ -5025,15 +5025,15 @@ pub const Fixture = struct {
             stats.coverage.?.complete and
             stats.coverage.?.healthy;
         const total_indexed = stats.total_indexed;
-        const ready = readiness.state == .ready and readiness.queryable and
-            readiness.complete and coverage_complete and replay_converged and
+        const ready = stats.readiness_state == .ready and milestones.queryable.reached and
+            milestones.complete.reached and coverage_complete and replay_converged and
             !(stats.rebuilding orelse true) and
             !(stats.backfill_active orelse true) and
             total_indexed == 3;
         return .{
-            .pending = readiness.state == .pending or
-                readiness.state == .queryable_partial or
-                !readiness.complete,
+            .pending = stats.readiness_state == .pending or
+                stats.readiness_state == .queryable_partial or
+                !milestones.complete.reached,
             .ready = ready,
             .replay_converged = replay_converged,
             .total_indexed = total_indexed,

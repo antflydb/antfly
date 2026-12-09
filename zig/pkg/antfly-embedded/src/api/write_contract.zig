@@ -248,6 +248,7 @@ pub const StorageKernelReconcileResult = struct {
     repair_paused: usize = 0,
     repair_busy: usize = 0,
     repair_disk_waits: usize = 0,
+    repair_continuation: bool = false,
     next_retry_at_ms: u64 = 0,
     restore_repair_attempted: usize = 0,
     restore_repair_progressed: usize = 0,

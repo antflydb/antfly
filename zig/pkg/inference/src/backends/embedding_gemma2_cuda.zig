@@ -27,7 +27,7 @@ const model = @import("../models/embedding_gemma2.zig");
 const model_cache = @import("../models/embedding_gemma2_weight_cache.zig");
 const EncoderConfig = model.Config;
 const EncoderAttention = @import("../ops/cuda/encoder_multimodal.zig");
-const EncoderPolicy = @import("../ops/cuda/embedding_gemma2_policy.zig").Policy;
+const EncoderPolicy = @import("../ops/cuda/families/embedding_gemma2/policy.zig").Policy;
 pub const EncoderRouteState = struct {
     cudnn_enabled: bool = false,
     cudnn_unavailable: bool = false,
@@ -145,9 +145,9 @@ fn encoderPleBank(request: prepared.Arena) !EncoderPleBank {
 fn sourceVisionAttentionBytes(request: prepared.Arena) !usize {
     if (request.kind != .vision or request.mask_kind != 1 or request.sizes[10] == 0) return 0;
     const logical = try std.math.mul(usize, request.grid_x, request.grid_y);
-    const plan = @import("../ops/cuda/embedding_gemma2_vision.zig").Plan{ .sequence = logical, .source_sequence = request.sequence, .grid_x = request.grid_x, .grid_y = request.grid_y };
+    const plan = @import("../ops/cuda/families/embedding_gemma2/vision.zig").Plan{ .sequence = logical, .source_sequence = request.sequence, .grid_x = request.grid_x, .grid_y = request.grid_y };
     try plan.validate();
-    const base = (try @import("../ops/cuda/bf16_tiled_attention.zig").WorkspaceLayout.resolve(try plan.physicalSequence(), @import("../ops/cuda/embedding_gemma2_vision.zig").head_count, 0)).bytes;
+    const base = (try @import("../ops/cuda/bf16_tiled_attention.zig").WorkspaceLayout.resolve(try plan.physicalSequence(), @import("../ops/cuda/families/embedding_gemma2/vision.zig").head_count, 0)).bytes;
     if (request.sizes[10] < base) return error.InvalidCudaState;
     return base;
 }

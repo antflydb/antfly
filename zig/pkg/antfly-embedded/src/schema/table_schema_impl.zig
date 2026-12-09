@@ -919,6 +919,24 @@ pub fn namedTypeReferencesAlloc(alloc: std.mem.Allocator, value: std.json.Value)
     return ids.toOwnedSlice(alloc);
 }
 
+pub fn hasFlatTtlFields(value: std.json.Value) bool {
+    return value == .object and (value.object.contains("ttl_field") or value.object.contains("ttl_duration") or value.object.contains("ttl_duration_ns"));
+}
+
+/// Project a stored v0.3 TTL into its public shape for schema reads and patches.
+pub fn normalizeStoredTtl(arena: std.mem.Allocator, current: *std.json.Value) !void {
+    if (!hasFlatTtlFields(current.*)) return;
+    var schema = try parseTableSchemaValue(arena, current.*);
+    defer schema.deinit(arena);
+    if (schema.ttl_duration_ns != 0) {
+        var ttl: std.json.Value = .{ .object = .empty };
+        try ttl.object.put(arena, "field", .{ .string = try arena.dupe(u8, schema.ttl_field) });
+        try ttl.object.put(arena, "duration", .{ .string = try std.fmt.allocPrint(arena, "{d}ns", .{schema.ttl_duration_ns}) });
+        try current.object.put(arena, "ttl", ttl);
+    }
+    inline for (.{ "ttl_field", "ttl_duration", "ttl_duration_ns" }) |key| _ = current.object.orderedRemove(key);
+}
+
 pub fn parseSchemaUpdateRequest(alloc: std.mem.Allocator, body: []const u8) ![]u8 {
     return parseSchemaRequest(alloc, body, false, true);
 }

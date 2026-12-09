@@ -225,7 +225,10 @@ pub fn build(b: *std.Build) void {
             self.assertIsNotNone(match)
             defaults[kind] = int(match.group(1))
         self.assertEqual(defaults["IDLE"], 30 * 60)
-        self.assertEqual(defaults["HARD"], 90 * 60)
+        # Cold Linux compilation was still making progress at the old 90-minute
+        # cutoff. Both jobs must leave room for execution and artifact upload.
+        self.assertGreaterEqual(defaults["HARD"], 150 * 60)
+        self.assertLess(defaults["IDLE"], defaults["HARD"])
         for name in ("zig-base-tests", "zig-full-tests"):
             job = re.search(
                 rf"^  {name}:\n(.*?)(?=^  [a-z][a-z0-9-]*:|\Z)",
@@ -239,9 +242,9 @@ pub fn build(b: *std.Build) void {
                 r"^    timeout-minutes: (\d+)$", job.group(1), re.MULTILINE
             )
             self.assertIsNotNone(outer)
-            self.assertEqual(int(outer.group(1)), 120)
-            self.assertLess(defaults["IDLE"], defaults["HARD"])
-            self.assertLess(defaults["HARD"], int(outer.group(1)) * 60)
+            self.assertGreaterEqual(
+                int(outer.group(1)) * 60 - defaults["HARD"], 30 * 60
+            )
 
     def test_base_benchmark_gate_uses_qualified_compiler_and_memory_admission(self):
         workflow = (SCRIPT.parents[2] / ".github/workflows/zig-tests.yml").read_text()

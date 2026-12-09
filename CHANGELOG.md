@@ -2,6 +2,10 @@
 
 All notable changes to Antfly will be documented in this file.
 
+## 0.4 upgrade guide
+
+See the [v0.4 public API decisions and migration examples](docs/design/v04-public-contract.md) for standby, graph and hierarchy queries, index definitions, and inference.
+
 ## 0.3 series — release draft
 
 This overview covers the 0.3 development line through `26f2ec0b7e`, including
@@ -105,7 +109,7 @@ and companion applications have independent release versions.
   restart behavior under contention and interrupted I/O.
 - Reduce repeated Zig compilation and bound build memory. Reduce storage read
   copies, replay allocations, remote metadata work, and query working memory.
-- Add separately released companion tools, including Antfly Grep and the
+- Add separately released companion tools, including grepaf and the
   Apple Silicon Dictation app; consult their releases for packaging and versions.
 
 ### Reliability and performance fixes

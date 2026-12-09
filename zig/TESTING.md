@@ -108,12 +108,6 @@ The checks cover:
   test recompiles on an edit and fails when its dependency is missing. Test
   constructors receive VOPR explicitly; the full Antfly package retains its
   public simulation exports.
-- Production archives have no transitive LMDB engine imports, and disabled LMDB
-  settings are normalized. Backend/async options and engine edits leave those
-  archives cached; the actual LMDB wrapper test probe rebuilds and reports the
-  selected settings. Removing the engine still allows production builds but
-  fails its test consumer. Embedded, test, and benchmark constructors receive
-  LMDB explicitly.
 - Disabled PJRT has no production import edge in either entrypoint. PJRT edits
   and removal leave CPU products cached. Enabled products and explicit
   qualification tests still rebuild on source edits and fail for missing source.
@@ -326,7 +320,6 @@ per-metric recall harness against them. The datasets are not committed; they are
 pinned by SHA-256 in `testdata/vectorsets.manifest.json` and cached under
 `antfly-vectorsets/` in the conformance fixture directory (see below), so every
 worktree shares one copy. Missing datasets fail this target instead of skipping.
-`antfly-recall-test` remains as a deprecated alias.
 
 For ad hoc runs of the individual pieces, point them at the fetched datasets:
 

@@ -227,13 +227,8 @@ func (p *Publisher) Search(ctx context.Context, binding Binding, request SearchR
 		if !index.Status.Readiness.Complete || !index.Status.Readiness.Queryable {
 			return [32]byte{}, fmt.Errorf("native search index is incomplete")
 		}
-		var wire map[string]any
-		if err = json.Unmarshal(response, &wire); err != nil {
-			return [32]byte{}, err
-		}
-		status, _ := wire["status"].(map[string]any)
-		encoded, _ := json.Marshal(map[string]any{"config": index.Config, "readiness": status["readiness"]})
-		return sha256.Sum256(encoded), nil
+		encoded, err := json.Marshal([]any{index.Config, index.Status.fence})
+		return sha256.Sum256(encoded), err
 	}
 	before, err := observe()
 	if err != nil {

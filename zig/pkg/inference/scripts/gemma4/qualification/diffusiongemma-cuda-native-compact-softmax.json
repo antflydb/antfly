@@ -1,0 +1,1574 @@
+{
+  "invoice": {
+    "case": "invoice",
+    "layers": [
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            23.54582405090332,
+            9.693183898925781,
+            9.670656204223633
+          ],
+          "compact": [
+            2.422368049621582,
+            2.1495039463043213,
+            2.128959894180298
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.892160415649414,
+            10.439231872558594,
+            10.037247657775879
+          ],
+          "compact": [
+            2.140160083770752,
+            2.1452479362487793,
+            2.4259519577026367
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.744352340698242,
+            9.766912460327148,
+            9.759743690490723
+          ],
+          "compact": [
+            2.1319680213928223,
+            2.1432321071624756,
+            2.1330881118774414
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.748479843139648,
+            9.76688003540039,
+            9.740287780761719
+          ],
+          "compact": [
+            2.4688000679016113,
+            2.135040044784546,
+            2.141184091567993
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.738176345825195,
+            9.750432014465332,
+            9.750528335571289
+          ],
+          "compact": [
+            2.135967969894409,
+            2.1524159908294678,
+            2.1329920291900635
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            10.401599884033203,
+            9.767935752868652,
+            10.373184204101562
+          ],
+          "compact": [
+            2.7765440940856934,
+            2.1616640090942383,
+            2.149600028991699
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            10.089471817016602,
+            10.068991661071777,
+            9.749504089355469
+          ],
+          "compact": [
+            2.2289600372314453,
+            2.1421759128570557,
+            2.135040044784546
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.739263534545898,
+            9.768575668334961,
+            9.744416236877441
+          ],
+          "compact": [
+            2.124799966812134,
+            2.159615993499756,
+            2.144256114959717
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.743583679199219,
+            10.407903671264648,
+            9.7423677444458
+          ],
+          "compact": [
+            2.1329920291900635,
+            2.149087905883789,
+            2.130944013595581
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.733823776245117,
+            9.759552001953125,
+            9.75273609161377
+          ],
+          "compact": [
+            2.119647979736328,
+            2.150399923324585,
+            2.128959894180298
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            11.153599739074707,
+            9.87497615814209,
+            10.676223754882812
+          ],
+          "compact": [
+            2.7936320304870605,
+            2.318592071533203,
+            2.5739519596099854
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.743328094482422,
+            9.778143882751465,
+            9.753600120544434
+          ],
+          "compact": [
+            2.1319680213928223,
+            2.1647040843963623,
+            2.120703935623169
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.737215995788574,
+            9.771007537841797,
+            9.749504089355469
+          ],
+          "compact": [
+            2.127903938293457,
+            2.1371519565582275,
+            2.1186559200286865
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.791711807250977,
+            10.417951583862305,
+            9.752575874328613
+          ],
+          "compact": [
+            2.4605441093444824,
+            2.1401920318603516,
+            2.1319680213928223
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.743391990661621,
+            9.75766372680664,
+            9.745408058166504
+          ],
+          "compact": [
+            2.1227519512176514,
+            2.7124478816986084,
+            2.123807907104492
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.744383811950684,
+            9.764863967895508,
+            9.73516845703125
+          ],
+          "compact": [
+            2.1278719902038574,
+            2.151423931121826,
+            2.1422080993652344
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.800928115844727,
+            10.24067211151123,
+            9.756671905517578
+          ],
+          "compact": [
+            2.115583896636963,
+            2.1637120246887207,
+            2.135040044784546
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.732095718383789,
+            9.760767936706543,
+            9.727999687194824
+          ],
+          "compact": [
+            2.122783899307251,
+            2.136064052581787,
+            2.1237759590148926
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.745408058166504,
+            9.754655838012695,
+            10.45263957977295
+          ],
+          "compact": [
+            2.456576108932495,
+            2.1575679779052734,
+            2.140160083770752
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.747455596923828,
+            9.776127815246582,
+            9.741312026977539
+          ],
+          "compact": [
+            2.1278719902038574,
+            2.1513919830322266,
+            2.110464096069336
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            10.054656028747559,
+            9.75772762298584,
+            9.744383811950684
+          ],
+          "compact": [
+            2.5269439220428467,
+            2.1534719467163086,
+            2.115583896636963
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.804927825927734,
+            10.18291187286377,
+            9.745408058166504
+          ],
+          "compact": [
+            2.129983901977539,
+            2.1565120220184326,
+            2.1432321071624756
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.737215995788574,
+            9.76899242401123,
+            9.749504089355469
+          ],
+          "compact": [
+            2.1370880603790283,
+            2.1575679779052734,
+            2.128864049911499
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.754624366760254,
+            10.447680473327637,
+            9.747551918029785
+          ],
+          "compact": [
+            2.4378879070281982,
+            2.145279884338379,
+            2.132960081100464
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.745408058166504,
+            9.86415958404541,
+            9.747455596923828
+          ],
+          "compact": [
+            2.1094400882720947,
+            2.1257920265197754,
+            2.1432321071624756
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.750528335571289,
+            9.75977611541748,
+            9.731072425842285
+          ],
+          "compact": [
+            2.136064052581787,
+            2.1370880603790283,
+            2.135040044784546
+          ]
+        }
+      },
+      {
+        "probability_words": 97977600,
+        "mixed_words": 2799360,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            9.742303848266602,
+            9.758720397949219,
+            9.732095718383789
+          ],
+          "compact": [
+            2.1278719902038574,
+            2.1432321071624756,
+            2.1278719902038574
+          ]
+        }
+      }
+    ],
+    "final_shape": [
+      270,
+      1152
+    ],
+    "final_dtype": "torch.bfloat16",
+    "final_equal": true
+  },
+  "forward": {
+    "case": "forward",
+    "layers": [
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            6.238175868988037,
+            2.328511953353882,
+            2.3336639404296875
+          ],
+          "compact": [
+            0.5029439926147461,
+            0.4996800124645233,
+            0.5038080215454102
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.6614720821380615,
+            2.473504066467285,
+            2.4708480834960938
+          ],
+          "compact": [
+            0.503711998462677,
+            0.5600640177726746,
+            0.5147519707679749
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4708800315856934,
+            2.4705920219421387,
+            2.4770240783691406
+          ],
+          "compact": [
+            0.504863977432251,
+            0.49663999676704407,
+            0.5068479776382446
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.472896099090576,
+            2.469759941101074,
+            2.473952054977417
+          ],
+          "compact": [
+            0.5140479803085327,
+            0.4986560046672821,
+            0.5038080215454102
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.5097920894622803,
+            2.699007987976074,
+            2.490272045135498
+          ],
+          "compact": [
+            0.503711998462677,
+            0.49433600902557373,
+            0.5038719773292542
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.592288017272949,
+            2.4678080081939697,
+            2.466752052307129
+          ],
+          "compact": [
+            0.5046719908714294,
+            0.5027520060539246,
+            0.5049279928207397
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.9877119064331055,
+            2.536128044128418,
+            2.4790399074554443
+          ],
+          "compact": [
+            0.5700479745864868,
+            0.6816959977149963,
+            0.6824640035629272
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4903359413146973,
+            2.5298879146575928,
+            2.470911979675293
+          ],
+          "compact": [
+            0.5068479776382446,
+            0.5027199983596802,
+            0.5068479776382446
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.5055999755859375,
+            2.666719913482666,
+            2.4596478939056396
+          ],
+          "compact": [
+            0.5151039958000183,
+            0.5509439706802368,
+            0.5730879902839661
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4638400077819824,
+            2.458591938018799,
+            2.464672088623047
+          ],
+          "compact": [
+            0.5038080215454102,
+            0.5006719827651978,
+            0.5056639909744263
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4657280445098877,
+            2.472896099090576,
+            2.476032018661499
+          ],
+          "compact": [
+            0.506879985332489,
+            0.4986560046672821,
+            0.5058559775352478
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4719040393829346,
+            2.4575040340423584,
+            2.472928047180176
+          ],
+          "compact": [
+            0.5068479776382446,
+            0.4946880042552948,
+            0.5099200010299683
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4647679328918457,
+            2.465791940689087,
+            2.4719040393829346
+          ],
+          "compact": [
+            0.5140159726142883,
+            0.4986239969730377,
+            0.5048320293426514
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.5199999809265137,
+            2.7656641006469727,
+            2.546816110610962
+          ],
+          "compact": [
+            0.5048320293426514,
+            0.5036799907684326,
+            0.5141440033912659
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.5693440437316895,
+            2.4627199172973633,
+            2.4606080055236816
+          ],
+          "compact": [
+            0.5061439871788025,
+            0.4947200119495392,
+            0.5048320293426514
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.678623914718628,
+            2.4976000785827637,
+            2.533792018890381
+          ],
+          "compact": [
+            0.5665919780731201,
+            0.5047039985656738,
+            0.5216000080108643
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4626879692077637,
+            2.4565439224243164,
+            2.4719040393829346
+          ],
+          "compact": [
+            0.5069119930267334,
+            0.5027520060539246,
+            0.5068479776382446
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.552896022796631,
+            2.4916799068450928,
+            2.5691840648651123
+          ],
+          "compact": [
+            0.5805119872093201,
+            0.5537279844284058,
+            0.5097280144691467
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.460576057434082,
+            2.450432062149048,
+            2.4596800804138184
+          ],
+          "compact": [
+            0.5109760165214539,
+            0.5017279982566833,
+            0.5058559775352478
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.6283841133117676,
+            2.545344114303589,
+            2.4770240783691406
+          ],
+          "compact": [
+            0.5100160241127014,
+            0.49958398938179016,
+            0.5038080215454102
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4719040393829346,
+            2.4657280445098877,
+            2.4576001167297363
+          ],
+          "compact": [
+            0.502784013748169,
+            0.49558401107788086,
+            0.5099520087242126
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.463711977005005,
+            2.482111930847168,
+            2.4636800289154053
+          ],
+          "compact": [
+            0.5058879852294922,
+            0.4986560046672821,
+            0.5018240213394165
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.514080047607422,
+            2.8989760875701904,
+            2.4800961017608643
+          ],
+          "compact": [
+            0.5048320293426514,
+            0.49980801343917847,
+            0.5621119737625122
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4596478939056396,
+            2.471872091293335,
+            2.460576057434082
+          ],
+          "compact": [
+            0.506879985332489,
+            0.4966079890727997,
+            0.5089280009269714
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.533695936203003,
+            2.794559955596924,
+            2.6309120655059814
+          ],
+          "compact": [
+            0.5058559775352478,
+            0.5079039931297302,
+            0.5077440142631531
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4657599925994873,
+            2.466815948486328,
+            2.46777606010437
+          ],
+          "compact": [
+            0.5109760165214539,
+            0.4986560046672821,
+            0.5038080215454102
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4625279903411865,
+            2.4616639614105225,
+            2.466815948486328
+          ],
+          "compact": [
+            0.5038080215454102,
+            0.49558401107788086,
+            0.5088639855384827
+          ]
+        }
+      }
+    ],
+    "final_shape": [
+      256,
+      1152
+    ],
+    "final_dtype": "torch.bfloat16",
+    "final_equal": true
+  },
+  "reverse": {
+    "case": "reverse",
+    "layers": [
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.491391897201538,
+            2.466815948486328,
+            2.4524800777435303
+          ],
+          "compact": [
+            0.5046399831771851,
+            0.4976319968700409,
+            0.502784013748169
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.5212481021881104,
+            2.4770560264587402,
+            2.4607999324798584
+          ],
+          "compact": [
+            0.6852480173110962,
+            0.5027199983596802,
+            0.5047680139541626
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.466752052307129,
+            2.4708800315856934,
+            2.4688000679016113
+          ],
+          "compact": [
+            0.5038080215454102,
+            0.49558401107788086,
+            0.5099520087242126
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4708800315856934,
+            2.4636800289154053,
+            2.47708797454834
+          ],
+          "compact": [
+            0.5059199929237366,
+            0.4965760111808777,
+            0.5089280009269714
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.469856023788452,
+            2.4535040855407715,
+            2.4647040367126465
+          ],
+          "compact": [
+            0.5048320293426514,
+            0.49852800369262695,
+            0.506879985332489
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.5423359870910645,
+            2.4647679328918457,
+            2.469856023788452
+          ],
+          "compact": [
+            0.5724480152130127,
+            0.4966079890727997,
+            0.506879985332489
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.6823039054870605,
+            2.4833600521087646,
+            2.54150390625
+          ],
+          "compact": [
+            0.5283520221710205,
+            0.5151680111885071,
+            0.593887984752655
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4564480781555176,
+            2.464735984802246,
+            2.474015951156616
+          ],
+          "compact": [
+            0.5017600059509277,
+            0.4996800124645233,
+            0.5068479776382446
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.6574079990386963,
+            2.503551959991455,
+            2.4667840003967285
+          ],
+          "compact": [
+            0.5059199929237366,
+            0.4986560046672821,
+            0.5019199848175049
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4626879692077637,
+            2.462656021118164,
+            2.4655680656433105
+          ],
+          "compact": [
+            0.5060480237007141,
+            0.49958398938179016,
+            0.5027520060539246
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.6741440296173096,
+            2.532128095626831,
+            2.4678399562835693
+          ],
+          "compact": [
+            0.5107839703559875,
+            0.4986880123615265,
+            0.5079039931297302
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4770240783691406,
+            2.4627199172973633,
+            2.4606399536132812
+          ],
+          "compact": [
+            0.5046719908714294,
+            0.4955520033836365,
+            0.5089280009269714
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4667840003967285,
+            2.466815948486328,
+            2.4698240756988525
+          ],
+          "compact": [
+            0.5048320293426514,
+            0.4986560046672821,
+            0.5079039931297302
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.532576084136963,
+            2.784032106399536,
+            2.664191961288452
+          ],
+          "compact": [
+            0.5089600086212158,
+            0.5079039931297302,
+            0.5099520087242126
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.481152057647705,
+            2.4678080081939697,
+            2.4678080081939697
+          ],
+          "compact": [
+            0.5444160103797913,
+            0.4976319968700409,
+            0.5079039931297302
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.8076159954071045,
+            2.4812800884246826,
+            2.5588159561157227
+          ],
+          "compact": [
+            0.5108799934387207,
+            0.5344319939613342,
+            0.51801598072052
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.466815948486328,
+            2.466815948486328,
+            2.4678080081939697
+          ],
+          "compact": [
+            0.5099520087242126,
+            0.4975999891757965,
+            0.5048320293426514
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4821441173553467,
+            2.627840042114258,
+            2.583199977874756
+          ],
+          "compact": [
+            0.6146240234375,
+            0.5051519870758057,
+            0.5110080242156982
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4749441146850586,
+            2.4678399562835693,
+            2.466815948486328
+          ],
+          "compact": [
+            0.5099200010299683,
+            0.49561598896980286,
+            0.502784013748169
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.458591938018799,
+            2.463808059692383,
+            2.4595839977264404
+          ],
+          "compact": [
+            0.5120000243186951,
+            0.49964800477027893,
+            0.5099200010299683
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4679999351501465,
+            2.4689600467681885,
+            2.454495906829834
+          ],
+          "compact": [
+            0.5089280009269714,
+            0.49964800477027893,
+            0.5120000243186951
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.464832067489624,
+            2.461695909500122,
+            2.4567039012908936
+          ],
+          "compact": [
+            0.5038719773292542,
+            0.4986239969730377,
+            0.508895993232727
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.5335679054260254,
+            2.797856092453003,
+            2.655263900756836
+          ],
+          "compact": [
+            0.506879985332489,
+            0.5058240294456482,
+            0.5138880014419556
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.483167886734009,
+            2.4596478939056396,
+            2.471935987472534
+          ],
+          "compact": [
+            0.5099520087242126,
+            0.49561598896980286,
+            0.5088000297546387
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.7974400520324707,
+            2.4782400131225586,
+            2.512063980102539
+          ],
+          "compact": [
+            0.5119680166244507,
+            0.505728006362915,
+            0.5647680163383484
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4678080081939697,
+            2.460671901702881,
+            2.4719040393829346
+          ],
+          "compact": [
+            0.5058559775352478,
+            0.5007039904594421,
+            0.5079039931297302
+          ]
+        }
+      },
+      {
+        "probability_words": 23224320,
+        "mixed_words": 2654208,
+        "different_probabilities": 0,
+        "different_mixed": 0,
+        "different_vs_native": 0,
+        "times_ms": {
+          "expanded": [
+            2.4850239753723145,
+            2.6738240718841553,
+            2.4760000705718994
+          ],
+          "compact": [
+            0.5068479776382446,
+            0.5471360087394714,
+            0.5058559775352478
+          ]
+        }
+      }
+    ],
+    "final_shape": [
+      256,
+      1152
+    ],
+    "final_dtype": "torch.bfloat16",
+    "final_equal": true
+  }
+}

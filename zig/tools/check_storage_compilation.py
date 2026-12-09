@@ -618,14 +618,20 @@ def partition_cases(cases):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zig", default="zig")
-    parser.add_argument("--jobs", type=int, default=2)
+    # Honor the process affinity assigned by the runner. Four compiler slots
+    # allow two independent incremental mutations after one shared cold build.
+    cpus = (
+        len(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else os.cpu_count() or 1
+    )
+    parser.add_argument("--jobs", type=int, default=min(4, cpus))
     parser.add_argument("--report", type=Path)
     parser.add_argument(
         "--case-workers",
         type=int,
         choices=(1, 2),
-        default=1,
-        help="Maximum concurrent mutation workspaces, within the CPU and memory budgets",
+        help="Maximum concurrent mutation workspaces (automatic within CPU and memory budgets)",
     )
     catalog_mode = parser.add_mutually_exclusive_group()
     catalog_mode.add_argument("--write-control-catalog", action="store_true")
@@ -650,7 +656,7 @@ def main() -> None:
     if args.jobs <= 0:
         parser.error("--jobs must be positive")
 
-    case_workers = args.case_workers
+    case_workers = args.case_workers or (2 if args.jobs >= 4 else 1)
     worker_max_rss = None
 
     def publish():

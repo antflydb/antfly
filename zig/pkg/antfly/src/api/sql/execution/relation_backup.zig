@@ -64,7 +64,7 @@ pub fn requireSelection(tables: []const records.TableRecord, names: []const []co
     for (names) |name| {
         const table = for (tables) |candidate| {
             if (std.mem.eql(u8, candidate.name, name)) break candidate;
-        } else return error.TableNotFound;
+        } else continue; // Missing selections get a per-table failure in the backup result.
         if (!try includes(table)) return error.InvalidBackupRequest;
     }
 }

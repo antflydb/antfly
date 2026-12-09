@@ -55,9 +55,9 @@ def test_protected_tenant_serves_a_during_held_b_and_rolls_back(
         )
 
     def complete(name):
-        return api.get(f"/tables/{table}/indexes/{name}")["status"]["readiness"][
+        return api.get(f"/tables/{table}/indexes/{name}")["status"]["milestones"][
             "complete"
-        ]
+        ]["reached"]
 
     add_index("a0", "fixture")
     docs = {"d0": {"body": "Orchard schedule. Contact person@example.invalid."}}
@@ -84,7 +84,7 @@ def test_protected_tenant_serves_a_during_held_b_and_rolls_back(
         assert behavior["model_held"].wait(timeout=20), api._server.debug_logs()
         assert not complete("b")
         status = api.get(f"/tables/{table}/indexes/a0")["status"]
-        assert status["readiness"]["queryable"], status
+        assert status["milestones"]["queryable"]["reached"], status
         assert not status["rebuilding"], json.dumps(status, sort_keys=True)
         api.s.headers["Authorization"] = tenant
         for name in ("a0", "search"):

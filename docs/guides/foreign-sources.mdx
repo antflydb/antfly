@@ -21,7 +21,7 @@ curl -X POST http://127.0.0.1:8080/db/v1/tables/orders/query \
   -u "admin:${ANTFLY_ADMIN_PASSWORD}" \
   -H "Content-Type: application/json" \
   -d '{
-    "full_text_search": {"query": "body:widget"},
+    "retrievers": {"text": {"text": {"query": {"match": {"field": "body", "text": "widget"}}}}},
     "fields": ["customer_id", "product"],
     "join": {
       "right_table": "pg_customers",
@@ -107,7 +107,7 @@ curl -X POST http://127.0.0.1:8080/db/v1/tables/pg_customers/query \
   -u "admin:${ANTFLY_ADMIN_PASSWORD}" \
   -H "Content-Type: application/json" \
   -d '{
-    "filter_query": {"term": "gold", "field": "tier"},
+    "query": {"term": {"field": "tier", "value": "gold"}},
     "foreign_sources": {
       "pg_customers": {
         "type": "postgres",
@@ -133,24 +133,24 @@ Each hit's `_id` comes from the first id-like column: `id`, then `_id`, then the
 
 ### 3. Filter, Select, Sort, and Page
 
-Filters translate to a parameterized `WHERE` clause that PostgreSQL executes. Term, match, boolean, prefix, wildcard, and range filters work, combined with `conjuncts`, `disjuncts`, and `must_not`, as do query strings:
+`query` translates to a parameterized `WHERE` clause that PostgreSQL executes. `term`, `terms`, `range`, `exists`, and `prefix` leaves work, combined with `bool` (`filter` and `must` conjoin, `should` is a disjunction, `must_not` negates):
 
 ```json
-{"filter_query": {"conjuncts": [
-  {"field": "lifetime_value", "min": 700},
-  {"term": "gold", "field": "tier"}
-]}}
+{"query": {"bool": {"filter": [
+  {"range": {"lifetime_value": {"gte": 700}}},
+  {"term": {"field": "tier", "value": "gold"}}
+]}}}
 ```
 
 ```json
-{"filter_query": {"prefix": "Ali", "field": "name"}}
+{"query": {"prefix": {"field": "name", "value": "Ali"}}}
 ```
 
 ```json
-{"filter_query": {"query": "name:Alice OR name:Charlie"}}
+{"query": {"terms": {"field": "name", "values": ["Alice", "Charlie"]}}}
 ```
 
-`filter_prefix` matches a prefix of the id-like column, so `"filter_prefix": "cust-1"` returns only `cust-1`. `fields`, `order_by`, `limit` (default 10), and `offset` map to the projection, `ORDER BY`, `LIMIT`, and `OFFSET`. This request returns Charlie (950) and Eve (700), the second and third customers by value:
+A `prefix` on `_id` matches the id-like column, so `{"prefix": {"field": "_id", "value": "cust-1"}}` returns only `cust-1`. `fields`, `order_by`, `limit` (default 10), and `offset` map to the projection, `ORDER BY`, `LIMIT`, and `OFFSET`. This request returns Charlie (950) and Eve (700), the second and third customers by value:
 
 ```json
 {
@@ -165,7 +165,7 @@ A filter Antfly cannot translate returns 422 rather than running a wider query.
 
 ### 4. Aggregate in PostgreSQL
 
-`stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` run as SQL aggregates in PostgreSQL, scoped by any `filter_query`:
+`stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` run as SQL aggregates in PostgreSQL, scoped by any `query`:
 
 ```bash
 curl -X POST http://127.0.0.1:8080/db/v1/tables/pg_customers/query \
@@ -191,7 +191,7 @@ curl -X POST http://127.0.0.1:8080/db/v1/tables/pg_customers/query \
 }
 ```
 
-The single-value types return `{"value": ...}`. Other aggregation types, and sub-aggregations, return 422 `unsupported_query_request`.
+The single-value types return `{"value": ...}`. Aggregations read `$matches`, which is the default. Other relations, other aggregation types, and sub-aggregations return 422 `unsupported_query_request`.
 
 ### 5. Join with Antfly Results
 
@@ -234,7 +234,7 @@ Both sides can be PostgreSQL, and joins nest. This attaches each customer's city
 Every table named in a join must appear in `foreign_sources` or exist in Antfly. To narrow the right side before matching, add `right_filters` to the join with a `filter_query` or `filter_prefix`; left rows whose match is filtered out keep their own fields and get none from the right:
 
 ```json
-"right_filters": {"filter_query": {"query": "name:Alice"}}
+"right_filters": {"filter_query": {"term": {"field": "name", "value": "Alice"}}}
 ```
 
 ### 6. Mix a Mirrored Table with Live Lookups
@@ -245,7 +245,7 @@ Every table named in a join must appear in `foreign_sources` or exist in Antfly.
 
 The decision is whether a PostgreSQL table should be queried in place or mirrored into Antfly with CDC.
 
-A foreign source copies nothing. Each request runs its filter, sort, page, or aggregate as SQL in PostgreSQL, so results are as current as the database. It needs only `SELECT`. The cost is that PostgreSQL does the work on every request, with its own indexes deciding the speed, and the foreign table gets none of Antfly's search: `full_text_search`, `semantic_search`, rerankers, graph queries, and `search_after` paging return 422 when the PostgreSQL table drives the query.
+A foreign source copies nothing. Each request runs its filter, sort, page, or aggregate as SQL in PostgreSQL, so results are as current as the database. It needs only `SELECT`. The cost is that PostgreSQL does the work on every request, with its own indexes deciding the speed, and the foreign table gets none of Antfly's search: `retrievers`, `fusion`, `rerank`, `graph`, and `search_after` paging return 422 when the PostgreSQL table drives the query.
 
 CDC moves the cost to write time. Rows land in Antfly, where they can carry full-text, embedding, and graph indexes and enrichments, and queries never touch PostgreSQL. In exchange you run a replication slot and accept a copy that lags by the stream's delay.
 

@@ -135,6 +135,131 @@ test "native index owner adapter rejects cancellation deadline and foreign group
     try std.testing.expectError(error.InvalidPrivateIndexInputs, source.admitNativeIndexOwner(std.testing.allocator, 7, "rows", undefined, "", .{}));
 }
 
+test "cold serving document lookups join recovery without enlisting maintenance" {
+    const Controls = ProvisionedKernelOwnerSource.ReadControls;
+    const foreground = Controls.forLookup(.{ .fields = &.{"title"}, .execution_deadline_ns = 123 });
+    try std.testing.expectEqual(.join, foreground.recovery);
+    try std.testing.expectEqual(@as(?u64, 123), foreground.execution_deadline_ns);
+    try std.testing.expectEqual(.serialize, Controls.forLookup(.{ .relational_topology_json = "{\"mode\":\"generation_gc\"}" }).recovery);
+    try std.testing.expectEqual(.serialize, Controls.forLookup(.{ .cypher_prepare = true }).recovery);
+    try std.testing.expectEqual(.serialize, Controls.forLookup(.{ .seed_plan_json = "{}" }).recovery);
+}
+
+test "query joins cold owner recovery while a warm shard serves and releases" {
+    const Source = ProvisionedKernelOwnerSource;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/a", .{tmp.sub_path});
+    defer alloc.free(a_path);
+    const b_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/b", .{tmp.sub_path});
+    defer alloc.free(b_path);
+    var source = Source.init(alloc, a_path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    const Fixture = struct {
+        entered: std.Io.Event = .unset,
+        proceed: std.Io.Event = .unset,
+        opens: std.atomic.Value(usize) = .init(0),
+        expired: std.atomic.Value(bool) = .init(false),
+
+        fn pause(ptr: *anyopaque, group: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (group != 2) return;
+            _ = self.opens.fetchAdd(1, .monotonic);
+            self.entered.set(std.testing.io);
+            self.proceed.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch self.expired.store(true, .release);
+        }
+
+        fn query(src: *Source, group: u64, path: []const u8, document: bool) !void {
+            const desc: descriptor_contract.Descriptor = .{
+                .lsm_root_generation = table_reads.backend_current_root_generation,
+                .identity = .{ .table_id = group, .shard_id = group, .range_id = group },
+            };
+            // Exercise both ordinary query execution and the shared admission
+            // used for distributed text statistics and aggregation partials.
+            const controls = Source.controlsForReadRoute(if (document) .forLookup(.{}) else if (group == 1) .{} else .forQuery(.{}), null);
+            var lease = try src.acquireDescriptorWithMode(group, "docs", path, desc, false, .resident, controls);
+            defer lease.deinit();
+            var child = lease.cloneRead();
+            defer child.deinit();
+            if (document) {
+                if (child.owner().lookupJson("docs", "{\"key\":\"missing\"}")) |value| {
+                    var response = value;
+                    response.deinit();
+                } else |err| if (err != error.NotFound) return err;
+                return;
+            }
+            var response = try child.owner().queryJson("docs", "{\"query\":{\"match_all\":{}},\"limit\":1}");
+            defer response.deinit();
+        }
+    };
+    try Fixture.query(&source, 1, a_path, false);
+    const warm_descriptor: descriptor_contract.Descriptor = .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+    };
+    var inspection = try source.acquireDescriptorWithMode(1, "docs", a_path, warm_descriptor, true, .resident, .{});
+    defer inspection.deinit();
+    var gate: Fixture = .{};
+    source.test_apply_control_hooks = .{ .ptr = &gate, .in_recovery = Fixture.pause };
+    defer source.test_apply_control_hooks = null;
+    var first = try io.concurrent(Fixture.query, .{ &source, 2, b_path, false });
+    defer {
+        gate.proceed.set(io);
+        first.await(io) catch {};
+    }
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    var second = try io.concurrent(Fixture.query, .{ &source, 2, b_path, true });
+    defer {
+        gate.proceed.set(io);
+        second.await(io) catch {};
+    }
+    const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!source.cold_open.hasPendingRechecks()) {
+        if (platform_time.monotonicNs() >= deadline) return error.ColdReaderDidNotJoin;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    // Routed native queries check host admission before looking up their lease.
+    // Even an unavailable host must report its status during unrelated recovery.
+    const native_route: metadata_api.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .catalog_revision = 1,
+        .table_id = 1,
+        .topology_epoch = 1,
+        .route = .{
+            .group_id = 1,
+            .range_id = 1,
+            .identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+            .execution = .{ .native_local = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 1, .generation_instance = @splat(1), .data_generation = 1 } },
+        },
+    };
+    try std.testing.expectError(error.SqlRelationOwnerUnavailable, source.validateNativeRoute(native_route));
+    // The inspection still excludes the warm query during configuration.
+    // It can publish completion and downgrade its pin before the other
+    // shard's physical open returns. Release the inspection after querying.
+    try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", a_path, warm_descriptor, .shared, .resident, .forQuery(.{})));
+    source.noteWholeCatalogReconciled(inspection.entry, null, .complete);
+    inspection.retain();
+    inspection.requestTransientRetirement();
+    inspection.downgrade();
+    try Fixture.query(&source, 1, a_path, false);
+    inspection.deinit();
+    // A's initial attempt saw a busy cold slot. A has since become warm,
+    // and B now owns the slot before the retry registers a waiter.
+    var retry = try source.acquireDescriptorAfterTransition(1, "docs", a_path, .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+    }, false, .resident, .forQuery(.{}), error.StorageKernelColdSlotBusy);
+    retry.deinit();
+    try std.testing.expect(!gate.expired.load(.acquire));
+    gate.proceed.set(io);
+    try first.await(io);
+    try second.await(io);
+    try std.testing.expectEqual(@as(usize, 1), gate.opens.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), source.ownerCountForTest());
+}
+
 test "query joins cold owner recovery and rechecks admission on wake" {
     const Source = ProvisionedKernelOwnerSource;
     const Job = struct {
@@ -149,7 +274,7 @@ test "query joins cold owner recovery and rechecks admission on wake" {
                 .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
             };
             var lease = try source.acquireDescriptorWithMode(7, "docs", "unused", descriptor, false, .resident, .{
-                .join_cold_open = true,
+                .recovery = .join,
                 .cancellation = .{ .ptr = checks, .is_cancelled_fn = observe },
                 .execution_deadline_ns = platform_time.monotonicNs() +| 15 * std.time.ns_per_s,
             });
@@ -161,7 +286,7 @@ test "query joins cold owner recovery and rechecks admission on wake" {
     var source = Source.init(std.testing.allocator, "unused", undefined, read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
     Source.lock(&source.mutex);
-    source.cold_open.begin();
+    source.cold_open.begin(7);
     var checks = std.atomic.Value(usize).init(0);
     var job = io.concurrent(Job.run, .{ &source, &checks }) catch |err| {
         source.cold_open.finish();
@@ -199,14 +324,14 @@ test "query joins cold owner recovery with bounded cancellation and a foreground
     var recovery: Open = .{};
     const io = std.testing.io;
     var waiter: Open.Waiter = .{ .io = io };
-    try std.testing.expect(!recovery.subscribe(&waiter));
-    recovery.begin();
-    try std.testing.expect(recovery.subscribe(&waiter));
+    try std.testing.expect(!recovery.subscribe(&waiter, 7));
+    recovery.begin(7);
+    try std.testing.expect(recovery.subscribe(&waiter, 7));
     var cancelled = std.atomic.Value(bool).init(true);
     try std.testing.expectError(error.Cancelled, Open.wait(&waiter, .{ .cancellation = .fromAtomic(&cancelled) }));
     recovery.unsubscribe(&waiter);
     try std.testing.expect(!recovery.hasPendingRechecks());
-    try std.testing.expect(recovery.subscribe(&waiter));
+    try std.testing.expect(recovery.subscribe(&waiter, 7));
     try std.testing.expectError(error.Timeout, Open.wait(&waiter, .{ .execution_deadline_ns = platform_time.monotonicNs() + std.time.ns_per_ms }));
     recovery.finish();
     try Open.wait(&waiter, .{});
@@ -222,8 +347,8 @@ test "query joins cold owner recovery before another shard can start a backgroun
     var source = Source.init(std.testing.allocator, "unused", undefined, read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
     var waiter: Source.ColdOwnerOpen.Waiter = .{ .io = std.testing.io };
-    source.cold_open.begin();
-    try std.testing.expect(source.cold_open.subscribe(&waiter));
+    source.cold_open.begin(7);
+    try std.testing.expect(source.cold_open.subscribe(&waiter, 7));
     defer source.cold_open.unsubscribe(&waiter);
     source.cold_open.finish();
     const other: descriptor_contract.Descriptor = .{
@@ -242,8 +367,8 @@ test "query joins cold owner recovery before another shard can start a backgroun
     try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
 
     // Another foreground open can be joined with the same claim.
-    source.cold_open.begin();
-    try std.testing.expect(source.cold_open.subscribe(&waiter));
+    source.cold_open.begin(7);
+    try std.testing.expect(source.cold_open.subscribe(&waiter, 7));
     try std.testing.expect(!waiter.done.isSet());
     source.cold_open.finish();
     source.cold_open.unsubscribe(&waiter);
@@ -549,6 +674,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     read_safety_barrier: read_gate.ReadSafetyBarrier,
+    /// True only when ordinary tables are served by a single local owner.
+    standalone_snapshot_owner: bool = false,
     /// Selected once by the hosting runtime before any owner is opened.
     online_source_authority: @import("antfly_local_sources").storage_db_online_source_contract.Authority = .raft,
     /// Actual local data-process admission. The SQL connection issuer may be
@@ -589,7 +716,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     context: client.Context = .{},
     owns_context: bool = true,
     context_init_mutex: std.atomic.Mutex = .unlocked,
-    mutex: std.atomic.Mutex = .unlocked,
+    mutex: OwnerRegistryMutex = .{},
     physical_catalogs: @import("owner_catalog_projection.zig").Cache = .{},
     cold_open: ColdOwnerOpen = .{},
     quiescing: bool = false,
@@ -622,6 +749,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     test_apply_control_hooks: ?ApplyControlTestHooks = null,
 
     const ApplyControlTestHooks = struct {
+        in_recovery: ?*const fn (*anyopaque, u64) void = null,
         ptr: *anyopaque,
         before_open: ?*const fn (*anyopaque) void = null,
         before_close: ?*const fn (*anyopaque) void = null,
@@ -854,15 +982,18 @@ pub const ProvisionedKernelOwnerSource = struct {
         /// Extend an already-admitted read capability without entering the
         /// owner admission queue again while its statement fence is held.
         fn cloneRead(self: *Lease) Lease {
-            lock(&self.source.mutex);
+            lock(&self.source.mutex.state);
             defer self.source.mutex.unlock();
             std.debug.assert(self.active and !self.exclusive);
             self.entry.active_users += 1;
             return .{ .source = self.source, .entry = self.entry };
         }
 
+        // An active lease pins this entry. These updates change its admission
+        // flags under the state lock. Only final teardown needs lifecycle
+        // serialization with physical opens on other groups.
         fn downgrade(self: *Lease) void {
-            lock(&self.source.mutex);
+            lock(&self.source.mutex.state);
             defer self.source.mutex.unlock();
             std.debug.assert(self.active and self.exclusive and self.entry.active_users == 1);
             self.entry.exclusive_active = false;
@@ -870,19 +1001,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
 
         fn retireAfterConfigurationFailure(self: *Lease) void {
-            lock(&self.source.mutex);
+            lock(&self.source.mutex.state);
             self.entry.retired = true;
             self.source.mutex.unlock();
         }
 
         fn requestTransientRetirement(self: *Lease) void {
-            lock(&self.source.mutex);
+            lock(&self.source.mutex.state);
             defer self.source.mutex.unlock();
             if (!self.entry.resident) self.entry.transient_retirement_pending = true;
         }
 
         fn retain(self: *Lease) void {
-            lock(&self.source.mutex);
+            lock(&self.source.mutex.state);
             defer self.source.mutex.unlock();
             self.entry.resident = true;
             self.entry.transient_retirement_pending = false;
@@ -993,7 +1124,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 next_close_retry_ns = @min(next_close_retry_ns orelse entry.close_retry_at_ns, entry.close_retry_at_ns);
             } else null;
             if (retired_index) |index| {
-                self.destroyEntryAtIndexLocked(index);
+                _ = self.destroyEntryAtIndexLocked(index, false);
                 self.mutex.unlock();
                 continue;
             }
@@ -1237,7 +1368,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         self.drainRetiredLocked(null, null);
         // Final destruction is the sole forced-abandon path. Native context
         // debt remains dirty, so this can never publish a clean boot proof.
-        while (self.entries.items.len != 0) self.destroyEntryAtIndexLockedMode(0, true);
+        while (self.entries.items.len != 0) _ = self.destroyEntryAtIndexLocked(0, true);
         std.debug.assert(self.publications.items.len == 0);
         self.publications.deinit(self.alloc);
         std.debug.assert(self.native_initializers.count() == 0);
@@ -1290,7 +1421,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     // Admission remains closed while destruction temporarily
                     // unlocks the registry to join the owner's own workers.
                     self.shutdown_abandoned = true;
-                    while (self.entries.items.len != 0) self.destroyEntryAtIndexLockedMode(0, true);
+                    while (self.entries.items.len != 0) _ = self.destroyEntryAtIndexLocked(0, true);
                     break :blk .abandoned;
                 };
                 break :blk null;
@@ -1345,6 +1476,13 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .document_artifact_manifests_group_local_routed = documentArtifactManifestsGroupLocalRouted,
             },
         };
+    }
+
+    /// Use when the public reader is wired to this same registry.
+    pub fn pairedWriteSource(self: *ProvisionedKernelOwnerSource) table_write_source.TableWriteSource {
+        var source = self.writeSource();
+        source.shares_group_owner_with_reads = true;
+        return source;
     }
 
     pub fn writeSource(self: *ProvisionedKernelOwnerSource) table_write_source.TableWriteSource {
@@ -1718,9 +1856,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const index = self.sql_persistence_drain_cursor;
             const entry = self.entries.items[index];
             if (entry.sql_persistence != null and entry.active_users == 0 and !entry.exclusive_active and !entry.closing) {
-                const before_close = self.entries.items.len;
-                self.destroyEntryAtIndexLocked(index);
-                if (self.entries.items.len >= before_close) self.sql_persistence_drain_cursor += 1;
+                if (!self.destroyEntryAtIndexLocked(index, false)) self.sql_persistence_drain_cursor += 1;
             } else self.sql_persistence_drain_cursor += 1;
         }
         self.mutex.unlock();
@@ -2163,9 +2299,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 if (table_name) |name| if (!std.mem.eql(u8, entry.table_name, name)) continue;
                 break i;
             } else return;
-            const before_close = self.entries.items.len;
-            self.destroyEntryAtIndexLocked(index);
-            if (self.entries.items.len >= before_close) return;
+            if (!self.destroyEntryAtIndexLocked(index, false)) return;
         }
     }
 
@@ -3804,7 +3938,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // degraded outcomes cannot release public admission. The periodic
         // full-table pass retries after the physical fence lifts.
         if (target_index_name != null or (state != .complete and state != .repair_pending)) return;
-        lock(&self.mutex);
+        lock(&self.mutex.state);
         entry.catalog_deferred = false;
         if (state == .complete and !entry.opened_for_historical_apply) entry.graph_replay_indexes_prepared = true;
         self.mutex.unlock();
@@ -3848,6 +3982,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .repair_terminal = result.repair_terminal,
             .repair_paused = result.repair_paused,
             .repair_busy = result.repair_busy,
+            .repair_continuation = result.repair_continuation != 0,
             .repair_disk_waits = result.repair_disk_waits,
             .next_retry_at_ms = result.next_retry_at_ms,
             .restore_repair_attempted = result.restore_repair_attempted,
@@ -3955,16 +4090,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             return err;
         };
         if (configured == null) self.noteWholeCatalogReconciled(lease.entry, target_index_name, result.state);
-        if (advance_index_repair and result.restore_repair_pending == 0) {
-            if (configured == null) {
-                const owned_target = if (target_index_name) |target| try self.alloc.dupe(u8, target) else null;
-                lock(&self.mutex);
-                if (lease.entry.repair_target) |old| self.alloc.free(old);
-                lease.entry.repair_target = owned_target;
-                lease.entry.repair_configuration = result;
-                self.mutex.unlock();
-            }
-            if (lease.exclusive) lease.downgrade();
+        const advance_repair = advance_index_repair and result.restore_repair_pending == 0;
+        if (advance_repair and configured == null) {
+            const owned_target = if (target_index_name) |target| try self.alloc.dupe(u8, target) else null;
+            lock(&self.mutex.state);
+            if (lease.entry.repair_target) |old| self.alloc.free(old);
+            lease.entry.repair_target = owned_target;
+            lease.entry.repair_configuration = result;
+            self.mutex.unlock();
+        }
+        // Configuration and its admission flags are published. Keep the pin
+        // while reading status or advancing repair, but let queries share it.
+        if (lease.exclusive) lease.downgrade();
+        if (advance_repair) {
             var controls = RepairControlsBridge{ .options = repair_options };
             const repair = try lease.owner().repairIndex(table_name, target_index_name, controls.wire());
             const added = result.indexes_added;
@@ -3977,7 +4115,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (repair.state == .complete and pending != 0) {
                 // Admission may have left cleanup/activation debt. Verify it
                 // under a new nonblocking structural lease on the next pass.
-                lock(&self.mutex);
+                lock(&self.mutex.state);
                 lease.entry.repair_configuration = null;
                 self.mutex.unlock();
                 result.state = .busy;
@@ -4130,18 +4268,35 @@ pub const ProvisionedKernelOwnerSource = struct {
             table_reads.backend_current_root_generation;
     }
 
-    fn lock(mutex: *std.atomic.Mutex) void {
+    // A recovery reservation excludes lifecycle changes just as the original
+    // exclusive registry lock did. Only exact warm leases on other groups and
+    // normal lease releases enter the short-held state lock during native I/O.
+    const OwnerRegistryMutex = struct {
+        state: std.atomic.Mutex = .unlocked,
+        opening_group: ?u64 = null, // protected by state
+
+        pub fn tryLock(self: *@This()) bool {
+            if (!self.state.tryLock()) return false;
+            if (self.opening_group == null) return true;
+            self.state.unlock();
+            return false;
+        }
+
+        pub fn unlock(self: *@This()) void {
+            self.state.unlock();
+        }
+    };
+
+    fn lock(mutex: anytype) void {
         platform_sync.lockYielding(mutex);
     }
 
-    fn destroyEntryAtIndexLocked(self: *ProvisionedKernelOwnerSource, index: usize) void {
-        self.destroyEntryAtIndexLockedMode(index, false);
-    }
-
-    fn destroyEntryAtIndexLockedMode(self: *ProvisionedKernelOwnerSource, index: usize, force_abandon: bool) void {
+    // Closing drops the registry mutex. Other groups may enter or leave while
+    // it is unlocked, so only this close can report whether its entry retired.
+    fn destroyEntryAtIndexLocked(self: *ProvisionedKernelOwnerSource, index: usize, force_abandon: bool) bool {
         const entry = self.entries.items[index];
         std.debug.assert(entry.active_users == 0 and !entry.exclusive_active and !entry.closing);
-        if (!force_abandon and entry.close_retry_at_ns > platform_time.monotonicNs()) return;
+        if (!force_abandon and entry.close_retry_at_ns > platform_time.monotonicNs()) return false;
         entry.retired = true;
         entry.closing = true;
         // Keep the closing owner registered until all storage work has drained.
@@ -4164,7 +4319,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     entry.close_failure_reported = true;
                     entry.close_retry_at_ns = platform_time.monotonicNs() +| entry.close_retry_delay_ns;
                     entry.close_retry_delay_ns = @min(entry.close_retry_delay_ns *| 2, std.time.ns_per_s);
-                    return;
+                    return false;
                 }
             };
         } else entry.owner.deinit();
@@ -4186,6 +4341,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (entry.restore) |*identity| identity.deinit(self.alloc);
         if (entry.repair_target) |target| self.alloc.free(target);
         self.alloc.destroy(entry);
+        return true;
     }
 
     fn release(self: *ProvisionedKernelOwnerSource, entry: *Entry, exclusive: bool, apply_only: bool) void {
@@ -4197,7 +4353,16 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (self.apply_control_started.load(.acquire)) self.apply_control_wake.set(self.apply_control_io.?);
             return;
         }
-        lock(&self.mutex);
+        lock(&self.mutex.state);
+        // Dropping an ordinary pin only updates the entry under the state lock.
+        // Keep our pin while waiting for lifecycle admission if its release
+        // would instead start physical teardown during another group's open.
+        if (self.mutex.opening_group != null and entry.active_users == 1 and
+            (entry.retired or entry.catalog_drain_pending or (entry.transient_retirement_pending and !entry.resident)))
+        {
+            self.mutex.unlock();
+            lock(&self.mutex);
+        }
         defer self.mutex.unlock();
         std.debug.assert(entry.active_users > 0);
         if (exclusive) {
@@ -4212,7 +4377,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (!entry.retired or entry.active_users != 0) return;
         for (self.entries.items, 0..) |candidate, index| {
             if (candidate != entry) continue;
-            self.destroyEntryAtIndexLocked(index);
+            _ = self.destroyEntryAtIndexLocked(index, false);
             return;
         }
         unreachable;
@@ -4705,12 +4870,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         } = null,
     };
 
-    // A cold open holds the registry mutex while storage recovers its indexes.
+    // One cold owner recovers at a time. Its group is reserved during native I/O.
     // Query waiters subscribe under a separate, short-held mutex. Completion
     // is only a wakeup: each query rechecks its descriptor and serving fences.
     const ColdOwnerOpen = struct {
         mutex: std.atomic.Mutex = .unlocked,
-        active: bool = false,
+        active_group: ?u64 = null,
         pending_rechecks: usize = 0,
         waiters: std.DoublyLinkedList = .{},
 
@@ -4721,27 +4886,27 @@ pub const ProvisionedKernelOwnerSource = struct {
             pending: bool = false,
         };
 
-        fn begin(self: *@This()) void {
+        fn begin(self: *@This(), group: u64) void {
             lock(&self.mutex);
             defer self.mutex.unlock();
-            std.debug.assert(!self.active);
-            self.active = true;
+            std.debug.assert(self.active_group == null);
+            self.active_group = group;
         }
 
         fn finish(self: *@This()) void {
             lock(&self.mutex);
             defer self.mutex.unlock();
-            self.active = false;
+            self.active_group = null;
             while (self.waiters.popFirst()) |node| {
                 const waiter: *Waiter = @fieldParentPtr("node", node);
                 waiter.done.set(waiter.io);
             }
         }
 
-        fn subscribe(self: *@This(), waiter: *Waiter) bool {
+        fn subscribe(self: *@This(), waiter: *Waiter, group: u64) bool {
             lock(&self.mutex);
             defer self.mutex.unlock();
-            if (!self.active) return false;
+            if (self.active_group != group) return false;
             // A different foreground query may already be opening another
             // owner. Keep one admission claim while joining its completion.
             if (!waiter.pending) self.pending_rechecks += 1;
@@ -4782,7 +4947,9 @@ pub const ProvisionedKernelOwnerSource = struct {
     };
 
     const ReadControls = struct {
-        join_cold_open: bool = false,
+        // Auxiliary query reads can reuse warm owners while retaining their
+        // bounded transition timeout. Foreground searches and document lookups join cold recovery.
+        recovery: enum { serialize, reuse_warm, join } = .serialize,
         cold_recheck: ?*ColdOwnerOpen.Waiter = null,
 
         native_published_restore: ?PublishedRestoreControl = null,
@@ -4819,9 +4986,21 @@ pub const ProvisionedKernelOwnerSource = struct {
         prepare_graph_indexes: bool = false,
         allow_deferred_catalog: bool = false,
 
+        fn forLookup(opts: db_types.LookupOptions) ReadControls {
+            var controls = from(opts);
+            // Internal probes can themselves be part of opening or publishing
+            // the owner. Never make such a probe wait on its own recovery.
+            if (!@import("antfly_local_sources").api_local_query_contract.integrityLookupMode(opts) and
+                opts.restore_staging_scope == null and !opts.cypher_prepare and opts.seed_plan_json.len == 0 and
+                !opts.fk_generation_source_control and !opts.fk_generation_source_read_index_certified and
+                !opts.sql_lock_read_index_certified and !opts.generation_handoff_install_read_index_certified)
+                controls.recovery = .join;
+            return controls;
+        }
+
         fn forQuery(req: db_types.SearchRequest) ReadControls {
             var controls = from(req);
-            controls.join_cold_open = true;
+            controls.recovery = .join;
             return controls;
         }
 
@@ -8495,7 +8674,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const controls = try self.prepareDescriptorControls(descriptor, input);
         var lease = self.acquireDescriptorOnce(group_id, table_name, path, descriptor, if (exclusive) .exclusive else .shared, residency, controls) catch |err| switch (err) {
             error.StorageKernelOwnerStaleDescriptor => return err,
-            error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended => try self.acquireDescriptorAfterTransition(
+            error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy => try self.acquireDescriptorAfterTransition(
                 group_id,
                 table_name,
                 path,
@@ -8503,7 +8682,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 exclusive,
                 residency,
                 controls,
-                err == error.StorageKernelOwnerRegistryContended,
+                err,
             ),
             else => return err,
         };
@@ -8533,7 +8712,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         exclusive: bool,
         residency: Residency,
         controls: ReadControls,
-        initial_registry_contention: bool,
+        initial_error: anyerror,
     ) !Lease {
         errdefer if (exclusive) self.clearExclusivePending(group_id, table_name);
         var wait_io_impl = std.Io.Threaded.init(self.alloc, .{});
@@ -8541,15 +8720,24 @@ pub const ProvisionedKernelOwnerSource = struct {
         const wait_io = wait_io_impl.io();
         const transition_wait_ns = 5 * std.time.ns_per_s;
         var deadline_ns = platform_time.monotonicNs() +| transition_wait_ns;
-        var registry_contended = initial_registry_contention;
+        var reason = initial_error;
         var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io };
         defer self.cold_open.unsubscribe(&waiter);
         var retry_controls = controls;
-        if (controls.join_cold_open) retry_controls.cold_recheck = &waiter;
+        if (controls.recovery == .join) retry_controls.cold_recheck = &waiter;
         while (true) {
             try controls.check();
-            if (registry_contended and self.cold_open.subscribe(&waiter)) {
-                // A cold open owns the registry for every shard. Exclude only
+            // A slot wait was registered while inspecting the registry. A
+            // lock collision can only join an open for this request's group.
+            // An initial miss has no waiter yet: retry admission to see whether
+            // the requested owner became warm before the slow path started.
+            const joined = switch (reason) {
+                error.StorageKernelColdSlotBusy => waiter.pending,
+                error.StorageKernelOwnerRegistryContended => controls.recovery == .join and self.cold_open.subscribe(&waiter, group_id),
+                else => false,
+            };
+            if (joined) {
+                // This request needs the cold-open reservation. Exclude only
                 // the observed recovery wait from the ordinary contention
                 // budget. The request's own deadline runs throughout.
                 const start = platform_time.monotonicNs();
@@ -8561,8 +8749,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             try controls.check();
             return self.acquireDescriptorOnce(group_id, table_name, path, descriptor, if (exclusive) .exclusive else .shared, residency, retry_controls) catch |err| switch (err) {
                 error.StorageKernelOwnerStaleDescriptor => return err,
-                error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended => {
-                    registry_contended = err == error.StorageKernelOwnerRegistryContended;
+                error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy => {
+                    reason = err;
                     try controls.check();
                     if (platform_time.monotonicNs() >= deadline_ns) return error.StorageBusy;
                     continue;
@@ -8577,7 +8765,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         group_id: u64,
         table_name: []const u8,
     ) void {
-        lock(&self.mutex);
+        lock(&self.mutex.state);
         defer self.mutex.unlock();
         for (self.entries.items) |entry| {
             if (entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
@@ -8843,6 +9031,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         return handoff_until != 0 and platform_time.monotonicNs() < handoff_until;
     }
 
+    fn coldSlotBusyLocked(self: *ProvisionedKernelOwnerSource, controls: ReadControls) error{StorageKernelColdSlotBusy} {
+        // Register before this recovery can publish and release its slot. A
+        // later open on another group has no bearing on this admission check.
+        if (controls.cold_recheck) |waiter| {
+            const joined = self.cold_open.subscribe(waiter, self.mutex.opening_group.?);
+            std.debug.assert(joined);
+        }
+        return error.StorageKernelColdSlotBusy;
+    }
+
     fn acquireProjectedDescriptorOnce(
         self: *ProvisionedKernelOwnerSource,
         group_id: u64,
@@ -8868,15 +9066,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         } else .{};
 
         const exclusive = admission != .shared;
-        if (!self.mutex.tryLock()) return if (controls.join_cold_open and admission == .shared)
-            error.StorageKernelOwnerRegistryContended
-        else
-            error.StorageKernelOwnerTransitionRequired;
+        const shared_query = controls.recovery != .serialize and admission == .shared;
+        if (shared_query) {
+            if (!self.mutex.state.tryLock()) return error.StorageKernelOwnerRegistryContended;
+        } else if (!self.mutex.tryLock()) return error.StorageKernelOwnerTransitionRequired;
         defer self.mutex.unlock();
         // Holding the registry guarantees this attempt can inspect admission
         // before a background cold open starts, including on a failed fence.
         if (controls.cold_recheck) |waiter| self.cold_open.unsubscribe(waiter);
         if (self.quiescing) return error.Canceled;
+        if (self.mutex.opening_group == group_id) return self.coldSlotBusyLocked(controls);
         if (controls.apply_open) |request| {
             if (request.claimed or self.apply_control_stopping) return error.Canceled;
         }
@@ -8919,6 +9118,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         var stale_index: ?usize = null;
         for (self.entries.items, 0..) |entry, index| {
             if (!std.meta.eql(entry.frozen_population_scope, scopes.frozen) or entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
+            // During another group's recovery, only an exact warm lease may
+            // bypass lifecycle serialization. Never initiate retirement or
+            // reconfiguration through this path. All normal fences below apply.
+            if (self.mutex.opening_group != null and (entry.retired or entry.closing or
+                controls.native_adoption != null or controls.historical_raft_apply or controls.require_historical_owner or
+                entry.opened_for_historical_apply or (controls.prepare_graph_indexes and !entry.graph_replay_indexes_prepared) or
+                !descriptorMatches(entry, descriptor, true))) return self.coldSlotBusyLocked(controls);
             // A cached owner opened before restore intent must drain as well.
             // Compare the admitted binding in memory; warm hits need no marker I/O.
             // Ordinary descriptor acquisition may inherit an admitted restore
@@ -9014,9 +9220,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             return .{ .source = self, .entry = entry, .exclusive = exclusive };
         }
         if (stale_index) |index| {
-            const before_close = self.entries.items.len;
-            self.destroyEntryAtIndexLocked(index);
-            if (self.entries.items.len >= before_close) return error.SqlRelationOwnerUnavailable;
+            if (!self.destroyEntryAtIndexLocked(index, false)) return error.SqlRelationOwnerUnavailable;
             // Closing releases the registry mutex. Recheck the descriptor on
             // retry in case another caller installed its replacement.
             return error.StorageKernelOwnerTransitionRequired;
@@ -9025,7 +9229,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         // A queued query gets one admission attempt before background work
         // takes the registry for another cold open. Warm leases and fences
         // above remain available to every caller during the handoff.
-        if (!controls.join_cold_open and self.cold_open.hasPendingRechecks())
+        if (self.mutex.opening_group != null) return self.coldSlotBusyLocked(controls);
+        if (controls.recovery != .join and self.cold_open.hasPendingRechecks())
             return error.StorageKernelOwnerTransitionRequired;
         try self.entries.ensureUnusedCapacity(self.alloc, 1);
         const owned_table_name = try self.alloc.dupe(u8, table_name);
@@ -9097,9 +9302,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         else
             null;
         defer if (frozen_path) |owned| self.alloc.free(owned);
-        self.cold_open.begin();
-        defer self.cold_open.finish();
-        var owner = client.Owner.open(.{
+        const open_request: abi.OpenRequest = .{
             .context = self.context.handle,
             .path = abi.BorrowedBytes.fromSlice(frozen_path orelse path),
             .table_name = abi.BorrowedBytes.fromSlice(table_name),
@@ -9156,8 +9359,23 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .native_manifest_size_bytes = identity.native_manifest_size_bytes,
                 .native_manifest_sha256 = .fromSlice(identity.native_manifest_sha256),
             } else .{},
-        }) catch |err| {
-            return err;
+        };
+        self.cold_open.begin(group_id);
+        defer self.cold_open.finish();
+        self.mutex.opening_group = group_id;
+        self.mutex.unlock();
+        var owner = opened: {
+            // Reacquire on success and error before releasing the reserved
+            // insertion slot or unwinding any registry-owned state.
+            defer {
+                lock(&self.mutex.state);
+                std.debug.assert(self.mutex.opening_group == group_id);
+                self.mutex.opening_group = null;
+            }
+            if (@import("builtin").is_test) if (self.test_apply_control_hooks) |hooks| {
+                if (hooks.in_recovery) |pause| pause(hooks.ptr, group_id);
+            };
+            break :opened try client.Owner.open(open_request);
         };
         errdefer owner.deinit();
         entry.* = .{
@@ -9341,7 +9559,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     fn validateNativeRoute(self: *ProvisionedKernelOwnerSource, route: metadata_api.CatalogRouteFence) !void {
         if (route.route.execution != .native_local) return self.nativeOwnerFailure(.route_kind, route.route.group_id, route.table_id, 0, null);
         const descriptor = route.route.execution.native_local;
-        lock(&self.mutex);
+        // Snapshot host admission without joining an unrelated physical open.
+        lock(&self.mutex.state);
         const ready = self.sql_persistence_ready;
         const draining = self.sql_persistence_draining;
         const host = self.sql_persistence_host;
@@ -9568,7 +9787,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (fence.route.execution == .native_local) {
             const request_json = try table_reads.encodeStorageKernelLookupRequest(alloc, key, opts);
             defer alloc.free(request_json);
-            var lease = try self.acquireWithControls(group_id, table_name, ReadControls.from(opts).withRoute(fence));
+            var lease = try self.acquireWithControls(group_id, table_name, ReadControls.forLookup(opts).withRoute(fence));
             defer lease.deinit();
             const admitted = lease.entry.sql_persistence orelse return error.SqlRelationOwnerChanged;
             if (!admitted.eql(fence.route.execution.native_local)) return error.SqlRelationOwnerChanged;
@@ -9589,7 +9808,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             // read admission; repeating it here could deadlock with apply.
             const encoded = try table_reads.encodeStorageKernelLookupRequest(alloc, key, opts);
             defer alloc.free(encoded);
-            var lease = try self.acquireWithControls(group_id, table_name, ReadControls.from(opts).withRoute(fence));
+            var lease = try self.acquireWithControls(group_id, table_name, ReadControls.forLookup(opts).withRoute(fence));
             defer lease.deinit();
             var response = lease.owner().lookupJson(table_name, encoded) catch |err| switch (err) {
                 error.NotFound => return null,
@@ -9764,12 +9983,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             return .{ .ptr = retained, .vtable = &.{ .invoke = RoutedGraphRead.invoke, .invoke_typed = RoutedGraphRead.invokeTyped, .release = RoutedGraphRead.close, .open_sql = RoutedGraphRead.openSql } };
         }
 
+        fn snapshotAuthority(self: *@This()) !RoutedStatementSnapshot.Authority {
+            if (self.frozen_proof) |proof| return .{ .certified = proof };
+            if (self.source.standalone_snapshot_owner and self.route.route.execution != .native_local)
+                return .standalone;
+            return error.SqlStatementSnapshotRequired;
+        }
+
         fn captureSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
             return captureSnapshotWithGraphs(ptr, alloc, &.{});
         }
         fn captureSnapshotWithGraphs(ptr: *anyopaque, alloc: std.mem.Allocator, indexes: []const []const u8) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            const frozen_proof = self.frozen_proof orelse return error.SqlStatementSnapshotRequired;
+            const authority = try self.snapshotAuthority();
             try validate(self);
             const native = try self.native.captureSnapshotWithGraphs(alloc, indexes);
             errdefer native.deinit();
@@ -9786,7 +10012,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             retained_route.admission_deadline_ns = null;
             retained_route.admission_deadline_io = null;
             const snapshot = try alloc.create(RoutedStatementSnapshot);
-            snapshot.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = retained_route, .group = self.group, .table = name, .cancellation = null, .deadline_ns = null, .frozen_proof = frozen_proof };
+            snapshot.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = retained_route, .group = self.group, .table = name, .cancellation = null, .deadline_ns = null, .authority = authority };
             return .{ .ptr = snapshot, .vtable = &.{ .open = RoutedStatementSnapshot.openNative, .graph_page = RoutedStatementSnapshot.graphPage, .release = RoutedStatementSnapshot.close } };
         }
     };
@@ -9884,7 +10110,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         table: []u8,
         cancellation: ?@import("antfly_cancellation").CancellationToken,
         deadline_ns: ?u64,
-        frozen_proof: read_gate.ReadSafetyBarrier.FrozenProof,
+        authority: Authority,
+
+        const Authority = union(enum) { standalone, certified: read_gate.ReadSafetyBarrier.FrozenProof };
 
         fn check(self: *@This(), request: db_types.ScanOptions) !void {
             if (self.cancellation) |token| try token.check();
@@ -9895,10 +10123,16 @@ pub const ProvisionedKernelOwnerSource = struct {
             var route = self.route;
             route.admission_deadline_ns = deadline;
             route.admission_cancellation = request.cancellation orelse .none;
+            // The owner lease pins the immutable local root. Recheck the
+            // catalog fence before each use so replacement invalidates it.
+            const proof = switch (self.authority) {
+                .standalone => return self.source.validateRoutedRead(self.alloc, route, self.group, self.table),
+                .certified => |proof| proof,
+            };
             if (route.route.execution == .native_local) {
                 try self.source.validateRoutedRead(self.alloc, route, self.group, self.table);
                 try self.source.validateNativeRoute(route);
-                try self.frozen_proof.requireNative(route.route.execution.native_local, try self.source.nativeExecutionInstance());
+                try proof.requireNative(route.route.execution.native_local, try self.source.nativeExecutionInstance());
                 return;
             }
             const certify = self.source.read_safety_barrier.vtable.certify_completed_prefix orelse return error.SqlStatementSnapshotRequired;
@@ -9918,12 +10152,12 @@ pub const ProvisionedKernelOwnerSource = struct {
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                const completed = certify(self.source.read_safety_barrier.ptr, self.group, self.frozen_proof.term, self.frozen_proof.applied_index, deadline, request.cancellation orelse .none) catch |err| {
+                const completed = certify(self.source.read_safety_barrier.ptr, self.group, proof.term, proof.applied_index, deadline, request.cancellation orelse .none) catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                try self.frozen_proof.validateRetained(completed);
+                try proof.validateRetained(completed);
                 return;
             }
         }
@@ -9987,7 +10221,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const fence = (try tryStatementReadFenceRouted(ptr, alloc, scoped, group, table, opts, consistency)) orelse return error.Backpressured;
         defer fence.deinit();
         const held: *RetainedStatementFence = @ptrCast(@alignCast(fence.ptr));
-        const frozen_proof = held.frozen_proof orelse return error.SqlStatementSnapshotRequired;
+        const authority = try held.snapshotAuthority();
         const native = try held.native.captureSnapshot(alloc);
         errdefer native.deinit();
         try RetainedStatementFence.validate(held);
@@ -9996,7 +10230,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const name = try alloc.dupe(u8, table);
         errdefer alloc.free(name);
         const snapshot = try alloc.create(RoutedStatementSnapshot);
-        snapshot.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = scoped, .group = group, .table = name, .cancellation = cancellation, .deadline_ns = scoped.admission_deadline_ns, .frozen_proof = frozen_proof };
+        snapshot.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = scoped, .group = group, .table = name, .cancellation = cancellation, .deadline_ns = scoped.admission_deadline_ns, .authority = authority };
         return .{ .ptr = snapshot, .vtable = &.{ .open = RoutedStatementSnapshot.open, .open_guarded = RoutedStatementSnapshot.openGuarded, .close = RoutedStatementSnapshot.close } };
     }
 
@@ -10416,7 +10650,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try self.prepareLookupRead(group_id, key, opts, consistency);
         const request_json = try table_reads.encodeStorageKernelLookupRequest(alloc, key, opts);
         defer alloc.free(request_json);
-        var controls = ReadControls.from(opts);
+        var controls = ReadControls.forLookup(opts);
         controls.durable_catalog = opts.row_policy_receipt != null or raft_lock_resolution;
         // Closed receipt reads observe the persisted Raft cut, just like the
         // other durable-only controls. The CABI requires historical authority
@@ -10497,6 +10731,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn controlsForReadRoute(input: ReadControls, route: ?metadata_api.CatalogRouteFence) ReadControls {
         var controls = input;
+        if (controls.recovery == .serialize) controls.recovery = .reuse_warm;
         if (route) |captured| if (captured.route.execution == .native_local) {
             controls.native_route = captured;
             if (controls.execution_deadline_ns == null) controls.execution_deadline_ns = captured.admission_deadline_ns;
@@ -13946,6 +14181,7 @@ test "current catalog acquisition replaces a replay-only owner with the same des
 
 test "pending exclusive storage owner lease blocks new readers until drain" {
     var entry: ProvisionedKernelOwnerSource.Entry = undefined;
+    entry.catalog_drain_pending = false;
     entry.active_users = 1;
     entry.exclusive_pending = false;
     entry.exclusive_active = false;
@@ -13970,6 +14206,7 @@ test "pending exclusive storage owner lease blocks new readers until drain" {
 
 test "background storage owner lease inspection yields without gating readers" {
     var entry: ProvisionedKernelOwnerSource.Entry = undefined;
+    entry.catalog_drain_pending = false;
     entry.active_users = 1;
     entry.exclusive_pending = false;
     entry.exclusive_active = false;
@@ -14069,9 +14306,9 @@ test "transient storage owner retirement drains borrowers and permits foreground
 
 test "storage repair lease downgrade admits readers while fencing configuration" {
     const Source = ProvisionedKernelOwnerSource;
-    var source: Source = undefined;
-    source.mutex = .unlocked;
+    var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
     var entry: Source.Entry = undefined;
+    entry.catalog_drain_pending = false;
     entry.active_users = 1;
     entry.exclusive_active = true;
     entry.exclusive_pending = false;
@@ -14086,6 +14323,22 @@ test "storage repair lease downgrade admits readers while fencing configuration"
 
 test "owner descriptor changes close admission before draining existing readers" {
     const Source = ProvisionedKernelOwnerSource;
+    const bootstrap: @import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap = .{
+        .scope = .{
+            .plan_id = @splat(1),
+            .plan_digest = @splat(2),
+            .source_artifact_digest = @splat(3),
+            .target_schema_digest = @splat(4),
+            .source_namespace = .{ .table_id = 4, .shard_id = 5, .range_id = 6 },
+            .target_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        },
+        .table_name = "docs",
+        .schema_json = "{\"version\":1}",
+        .indexes_json = "{}",
+        .byte_range = .{ .start = "", .end = "" },
+    };
+    const bootstrap_json = try std.json.Stringify.valueAlloc(std.testing.allocator, bootstrap, .{});
+    defer std.testing.allocator.free(bootstrap_json);
     for ([_]Source.LeaseAdmission{ .shared, .exclusive, .exclusive_if_idle }) |admission| {
         var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
         defer source.entries.deinit(std.testing.allocator);
@@ -14094,7 +14347,7 @@ test "owner descriptor changes close admission before draining existing readers"
             .table_name = @constCast("docs"),
             .generation = 7,
             .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
-            .schema_json = @constCast("old schema"),
+            .schema_json = @constCast(bootstrap.schema_json),
             .indexes_json = @constCast("{}"),
             .restore_bootstrap_json = @constCast(""),
             .initial_child_bootstrap_json = @constCast(""),
@@ -14106,7 +14359,7 @@ test "owner descriptor changes close admission before draining existing readers"
         const descriptor: descriptor_contract.Descriptor = .{
             .lsm_root_generation = entry.generation,
             .identity = entry.identity,
-            .schema_json = "new schema",
+            .schema_json = "{\"version\":2}",
             .indexes_json = entry.indexes_json,
         };
         try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", "/unused", descriptor, admission, .resident, .{}));
@@ -14134,7 +14387,7 @@ test "owner descriptor changes close admission before draining existing readers"
         entry.catalog_drain_pending = false;
         var bootstrap_descriptor = descriptor;
         bootstrap_descriptor.schema_json = entry.schema_json;
-        bootstrap_descriptor.restore_bootstrap_json = "changed private bootstrap";
+        bootstrap_descriptor.restore_bootstrap_json = bootstrap_json;
         try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", "/unused", bootstrap_descriptor, admission, .resident, .{}));
         try std.testing.expectEqual(admission != .exclusive_if_idle, entry.retired);
         try std.testing.expect(!entry.catalog_drain_pending);
@@ -14419,6 +14672,9 @@ test "owner descriptor catalog watermark fences index-only regressions across ow
     controls.historical_raft_apply = true;
     entry.active_users = 1;
     try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", "/unused", descriptor, .exclusive, .resident, controls));
+    try std.testing.expect(entry.catalog_drain_pending and !entry.retired);
+    entry.pending_apply_releases.store(1, .release);
+    source.reconcileApplyReleasesLocked();
     try std.testing.expect(entry.retired);
     try std.testing.expectEqual(@as(u64, 42), source.catalog_observations.get(1).?.revision);
     controls.historical_raft_apply = false;
@@ -15238,9 +15494,16 @@ test "SQL relation lifetime terminal ordinary sessions release actual compiled o
         try std.testing.expectEqual(@as(usize, 1), held.closes);
         try std.testing.expect(held.outside_locks);
         try std.testing.expectEqual(@as(usize, 0), entry.active_users);
-        var retained = (try registry.getExecutionPlan(a, try registry.mutation(a, info.txn_id, info.version.owner))) orelse return error.TestExpectedCommitPlan;
+        // Recovery owns this sealed plan. The foreground execution API
+        // refuses an aborted transaction even while its durable proof exists.
+        var evidence = std.heap.ArenaAllocator.init(a);
+        defer evidence.deinit();
+        const persisted = (try durable.loadInto(evidence.allocator(), info.txn_id)) orelse return error.TestExpectedTerminal;
+        try std.testing.expectEqual(abort, persisted.terminal_abort);
+        var retained = try sessions.parseExecutionPlan(a, persisted.execution_plan orelse return error.TestExpectedCommitPlan);
         defer retained.deinit();
         try std.testing.expectEqualStrings("docs", retained.value[0].table_name);
+        if (abort) try std.testing.expectError(error.TransactionAlreadyAborted, registry.getExecutionPlan(a, try registry.mutation(a, info.txn_id, info.version.owner)));
         if (!abort) {
             var terminal = (try registry.getTerminalCommit(a, info.txn_id)) orelse return error.TestExpectedTerminal;
             defer terminal.deinit(a);
@@ -16824,10 +17087,22 @@ test "source owner privacy progress keeps writer and apply leases warm" {
         try std.testing.expect(!writer.entry.retired);
         try std.testing.expectEqual(@as(usize, 1), source.entries.items.len);
     }
+    const previous_descriptor = descriptor;
     resource.resource_version += 1;
     descriptor.indexes_json = try privacy.replaceResource(a, descriptor.indexes_json, resource);
     try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .resident, .{}));
-    try std.testing.expect(writer.entry.retired);
+    // A semantic change closes admission immediately. The existing writer
+    // retains its physical owner until its own and deferred apply pins drain.
+    try std.testing.expect(writer.entry.catalog_drain_pending and !writer.entry.retired);
+    try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", path, previous_descriptor, .shared, .resident, .{}));
+    writer.deinit();
+    ProvisionedKernelOwnerSource.lock(&source.mutex);
+    source.drainRetiredLocked(1, "docs");
+    source.mutex.unlock();
+    try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
+    var refreshed = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .resident, .{});
+    defer refreshed.deinit();
+    try std.testing.expect(!refreshed.entry.catalog_drain_pending and !refreshed.entry.retired);
 }
 
 // A warm cut must remain usable even when no new allocation can succeed.

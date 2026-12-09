@@ -4684,10 +4684,19 @@ test "embeddinggemma2 video cancellation before consumer entry joins and drains 
 }
 
 test "embeddinggemma2 WebM HDR planning combines sparse container and indexed AV1 colour" {
-    var reader: media.webm.Reader = undefined;
-    reader.track = .{ .number = 1, .codec = .av1, .width = 64, .height = 64, .colour = .{ .matrix = 9 } };
+    const a = std.testing.allocator;
+    var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = &.{} }, .identity = "synthetic HDR WebM" };
+    var reader = media.webm.Reader{
+        .allocator = a,
+        .input = &source,
+        .metadata = .{ .bytes = &.{}, .source = null },
+        .track = .{ .number = 1, .codec = .av1, .width = 64, .height = 64, .colour = .{ .matrix = 9 } },
+        .packets = &.{},
+        .cues = &.{},
+        .timestamp_scale_ns = std.time.ns_per_ms,
+    };
     var pictures = [_]video.webm_pictures.Picture{.{ .pts = 0, .duration = null, .width = 64, .height = 64, .bit_depth = 10, .color = .{ .primaries = 9, .transfer = 16, .matrix = 9 } }};
-    const index = video.webm_pictures.Index{ .allocator = std.testing.allocator, .pictures = &pictures };
+    const index = video.webm_pictures.Index{ .allocator = a, .reader = &reader, .pictures = &pictures };
     try std.testing.expectEqual(video.preparation.ToneMapping.pq_reinhard_100, (try webmFramePolicy(reader.track, pictures[0])).tone_mapping);
     const plan = try inspectSelectedWebmPlan(&reader, index, false, &.{0});
     try std.testing.expectEqual(@as(usize, 1), plan.pictures);
@@ -7121,7 +7130,8 @@ test "video inspection shares timestamps and decode metadata and honors cancella
             try std.testing.expectEqual(actual.len, count.frames);
             try std.testing.expectEqual(@as(usize, 1), scope.count);
             try std.testing.expect(replayed > 0);
-            try std.testing.expectEqual(replayed, entry.source.total_bytes - before_replay);
+            try std.testing.expectEqual(before_replay, entry.source.total_bytes);
+            try std.testing.expectEqual(reads, entry.source.reads);
         }
         try std.testing.expectError(error.Timeout, selectedConfiguredPresentationUs(a, bytes, .{ .deadline_ns = 0 }, configuration));
     }

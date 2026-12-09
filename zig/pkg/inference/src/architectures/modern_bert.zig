@@ -39,7 +39,7 @@ const ComputeBackend = ops.ComputeBackend;
 
 fn metalEncoderFrameEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("TERMITE_METAL_DISABLE_MODERNBERT_ENCODER_FRAME");
+    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_MODERNBERT_ENCODER_FRAME");
 }
 
 const MetalTrace = struct {
@@ -50,8 +50,8 @@ const MetalTrace = struct {
 
     fn init(cb: *const ComputeBackend) MetalTrace {
         if (cb.kind() != .metal) return .{};
-        const aggregate = platform.env.getenvBool("TERMITE_METAL_TRACE_MODERNBERT_STAGES");
-        const per_layer = platform.env.getenvBool("TERMITE_METAL_TRACE_MODERNBERT_LAYERS");
+        const aggregate = platform.env.getenvBool("ANTFLY_METAL_TRACE_MODERNBERT_STAGES");
+        const per_layer = platform.env.getenvBool("ANTFLY_METAL_TRACE_MODERNBERT_LAYERS");
         if (!aggregate and !per_layer) return .{};
         return .{
             .enabled = true,
@@ -218,7 +218,7 @@ fn preplanMetalModernBertEncoder(
     // retains the direct-quant path for controlled comparisons.
     const prefer_f16_mps = config.metal_f16_weight_mirrors and hidden == 1792 and intermediate == 3840 and
         layer_count == 28 and heads == 28 and
-        platform.env.getenvBoolDefault("TERMITE_METAL_MODERNBERT_1B_F16_MIRRORS", true);
+        platform.env.getenvBoolDefault("ANTFLY_METAL_MODERNBERT_1B_F16_MIRRORS", true);
 
     const qkv_zero_bias = try makeZeroBias(cb, allocator, hidden * 3);
     defer cb.free(qkv_zero_bias);
@@ -255,7 +255,7 @@ fn preplanMetalModernBertEncoder(
                 // MPS GEMM outruns the hand-written dense kernels here
                 // (Laya-large 3.1x, OpenDecider-nano 1.4x on M4 Max); BF16
                 // weights are expanded to F32 for it.
-                .prefer_f32_mps_fallback = !prefer_f16_mps and !platform.env.getenvBool("TERMITE_METAL_DISABLE_MODERNBERT_F32_MPS"),
+                .prefer_f32_mps_fallback = !prefer_f16_mps and !platform.env.getenvBool("ANTFLY_METAL_DISABLE_MODERNBERT_F32_MPS"),
                 .glide_f16_tensor_ops = config.glide.f16_linears,
             }))) return false;
         }
@@ -559,7 +559,7 @@ fn forwardImpl(
     // No cross-request cache or new synchronization boundary is introduced.
     const fusion_positions: ?CT = if (cb.kind() == .metal and !config.rope_interleaved and
         config.checkpoint_layout == .huggingface_fused_qkv_no_bias and
-        !@import("antfly_platform").env.getenvBool("TERMITE_METAL_DISABLE_GLINER_QKV_ROPE"))
+        !@import("antfly_platform").env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_QKV_ROPE"))
     blk: {
         const rows = row_segments orelse break :blk null;
         break :blk try cb.fromInt32Shape(rows.positions, &.{@intCast(rows.tokens)});
@@ -619,20 +619,22 @@ fn forwardImpl(
     }
 
     // 3. Final layer norm
-    var name_buf: [128]u8 = undefined;
-    const fn_w = try cb.getWeight(std.fmt.bufPrint(&name_buf, "model.final_norm.weight", .{}) catch return error.NameTooLong);
-    defer cb.free(fn_w);
-    const normed_final = if (try slottedLayerNorm(cb, hidden, if (resident_slots) modernBertFinalNormSlot(config) else null, config)) |normed|
-        normed
-    else if (zero_bias) |bias|
-        try cb.layerNorm(hidden, fn_w, bias, @intCast(config.hidden_size), config.layer_norm_eps)
-    else blk: {
-        const fn_b = try cb.getWeight(std.fmt.bufPrint(&name_buf, "model.final_norm.bias", .{}) catch return error.NameTooLong);
-        defer cb.free(fn_b);
-        break :blk try cb.layerNorm(hidden, fn_w, fn_b, @intCast(config.hidden_size), config.layer_norm_eps);
-    };
-    cb.free(hidden);
-    hidden = normed_final;
+    if (!config.glide.last_ffn_input) {
+        var name_buf: [128]u8 = undefined;
+        const fn_w = try cb.getWeight(std.fmt.bufPrint(&name_buf, "model.final_norm.weight", .{}) catch return error.NameTooLong);
+        defer cb.free(fn_w);
+        const normed_final = if (try slottedLayerNorm(cb, hidden, if (resident_slots) modernBertFinalNormSlot(config) else null, config)) |normed|
+            normed
+        else if (zero_bias) |bias|
+            try cb.layerNorm(hidden, fn_w, bias, @intCast(config.hidden_size), config.layer_norm_eps)
+        else blk: {
+            const fn_b = try cb.getWeight(std.fmt.bufPrint(&name_buf, "model.final_norm.bias", .{}) catch return error.NameTooLong);
+            defer cb.free(fn_b);
+            break :blk try cb.layerNorm(hidden, fn_w, fn_b, @intCast(config.hidden_size), config.layer_norm_eps);
+        };
+        cb.free(hidden);
+        hidden = normed_final;
+    }
     if (readout_rows == null) if (row_segments) |rows| {
         const padded = try cb.embeddingLookup(hidden, rows.restore, rows.restore.len, @intCast(config.hidden_size));
         cb.free(hidden);
@@ -961,6 +963,7 @@ fn finishLayer(
         &name_buf,
     );
     defer cb.free(attn_proj);
+    if (config.glide.last_ffn_input and layer_idx + 1 == config.num_hidden_layers) return cb.add(attn_proj, hidden);
 
     // Residual: add the projected attention output to the *original* (pre-norm)
     // hidden state — pre-norm residual pattern.
@@ -1221,7 +1224,7 @@ fn glideCudaGeGluFfn(cb: *const ComputeBackend, input: CT, wi: CT, wo: CT, rows:
 test "GLiDE CUDA encoder GeGLU tiles preserve row tails" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a);
+    var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a) catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);
     defer compute.deinit();
     const cb = compute.computeBackend();
     const hidden = 64;

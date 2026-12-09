@@ -42,26 +42,8 @@ def validate_create_index_request_relationships(config: Mapping[str, Any]) -> No
         ):
             if _relationship_field_active(config.get(field)):
                 raise ValueError(f"index sources cannot be combined with {field}")
-    if _relationship_field_active(config.get("source_artifact_name")) and not _relationship_field_active(
-        config.get("embedding_name")
-    ):
-        raise ValueError("embedding source_artifact_name requires a non-empty embedding_name")
-    embedding_name = config.get("embedding_name")
-    source_artifact_name = config.get("source_artifact_name")
-    enrichments = config.get("enrichments")
-    if isinstance(embedding_name, str) and isinstance(source_artifact_name, str) and isinstance(enrichments, list):
-        enrichment = next(
-            (
-                candidate
-                for candidate in enrichments
-                if isinstance(candidate, Mapping)
-                and candidate.get("kind") == "embedding"
-                and candidate.get("name") == embedding_name
-            ),
-            None,
-        )
-        if enrichment is not None and enrichment.get("source_artifact_name") != source_artifact_name:
-            raise ValueError("embedding source_artifact_name must match the authoritative embedding enrichment")
+    if "embedding_name" in config or "source_artifact_name" in config:
+        raise ValueError("use sources on the index and source_artifact_name on its enrichment")
 
 
 def _validate_artifacts(artifacts: Sequence[object]) -> None:

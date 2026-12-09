@@ -97,15 +97,12 @@ func TestHostedCorpusProfilesKeepModelsDimensionsAndRoutingAligned(t *testing.T)
 	if semantic["embedder"].(map[string]any)["api_url"] != "https://inference.example/ai/v1" {
 		t.Fatal(semantic)
 	}
-	if config["provider"] != "antfly" || config["model"] != "google/embeddinggemma-2:safetensors@914f7f89142e33e77833254d9c9b90c3cef7303b" {
+	if config["provider"] != "antfly" || config["model"] != "google/embeddinggemma-2:safetensors" {
 		t.Fatal(config)
 	}
 	text := indexes[corpusTextIndex].(map[string]any)
 	asset := text["enrichments"].([]any)[0].(map[string]any)
-	var producer map[string]any
-	if err := json.Unmarshal([]byte(asset["producer_json"].(string)), &producer); err != nil {
-		t.Fatal(err)
-	}
+	producer := asset["producer"].(map[string]any)
 	ocr := producer["config"].(map[string]any)["ocr"].(map[string]any)
 	reader := ocr["reader"].(map[string]any)
 	if asset["execution"].(map[string]any)["max_output_tokens_per_item"] != uint32(8192) || reader["model"] != DefaultOCRModel || reader["api_url"] != "https://inference.example/ai/v1" {
@@ -119,7 +116,7 @@ func TestHostedCorpusProfilesKeepModelsDimensionsAndRoutingAligned(t *testing.T)
 	if err := json.Unmarshal(graphBytes, &graph); err != nil {
 		t.Fatal(err)
 	}
-	extractor := graph["artifact"].(map[string]any)["producer_json"].(map[string]any)["config"].(map[string]any)
+	extractor := graph["artifact"].(map[string]any)["producer"].(map[string]any)["config"].(map[string]any)
 	if reader["api_key"] != "${secret:hosted.inference.key}" || semantic["embedder"].(map[string]any)["api_key"] != reader["api_key"] || extractor["api_key"] != reader["api_key"] {
 		t.Fatal("inference credentials must remain the same server-side secret reference")
 	}

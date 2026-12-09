@@ -879,6 +879,7 @@ pub const storage_db_graph_cleanup_owner = @import("storage/db/graph_cleanup_own
 pub const storage_db_native_projection_owner = @import("storage/db/native_projection_owner.zig");
 pub const storage_db_runtime_restart_owner = @import("storage/db/runtime_restart_owner.zig");
 pub const storage_db_cleanup_job_owner = @import("storage/db/cleanup_job_owner.zig");
+pub const storage_db_query_predicate = @import("storage/db/query/predicate.zig");
 pub const storage_db_query_visibility = @import("storage/db/query_visibility.zig");
 pub const storage_db_source_pin_cleanup_owner = @import("storage/db/source_pin_cleanup_owner.zig");
 pub const storage_db_applied_sequence_coalescer = @import("storage/db/applied_sequence_coalescer.zig");
@@ -1054,6 +1055,9 @@ pub const storage_source_effects = @import("storage/source_effects.zig");
 pub const storage_source_scope_rebind_test = @import("storage/source_scope_rebind_test.zig");
 pub const storage_source_transaction = @import("storage/source_transaction.zig");
 
+pub const storage_db_enrichment_ocr_region_recovery = @import("storage/db/enrichment/ocr_region_recovery.zig");
+pub const storage_db_enrichment_pdf_page_review = @import("storage/db/enrichment/pdf_page_review.zig");
+pub const storage_db_enrichment_ocr_ruled_layout = @import("storage/db/enrichment/ocr_ruled_layout.zig");
 pub const storage_db_enrichment_execution_policy = @import("storage/db/enrichment/execution_policy.zig");
 pub const storage_db_foreign_key_validation = @import("storage/db/foreign_key_validation.zig");
 pub const storage_db_native_empty_image_attempt = @import("storage/db/native_empty_image_attempt.zig");

@@ -30,6 +30,15 @@ import test_backup_restore as backups
 import test_standalone as standalone
 
 
+def test_server_log_tail_survives_cleanup_and_preserves_unicode(tmp_path):
+    path = tmp_path / "server.log"
+    assert e2e_conftest._read_log_tail(path, limit=5) == ""
+    with path.open("wb") as log:
+        log.seek(1024 * 1024)
+        log.write(("🐜" * 6 + "\r\nab").encode())
+    assert e2e_conftest._read_log_tail(path, limit=5) == "🐜🐜\nab"
+
+
 @pytest.mark.parametrize("missing", [None, *e2e_conftest.EMBEDDINGGEMMA2_FILES])
 def test_embeddinggemma2_availability_requires_complete_bundle(tmp_path, missing):
     for name in e2e_conftest.EMBEDDINGGEMMA2_FILES:
@@ -1146,7 +1155,8 @@ def test_lake_readiness_allows_full_budget_after_bounded_probe_timeout(monkeypat
                 "config": {"name": "text"},
                 "status": {
                     "published_revision": next(revisions),
-                    "readiness": {"state": "ready", "queryable": True},
+                    "readiness_state": "ready",
+                    "milestones": {"queryable": {"reached": True}},
                 },
             }
         ]
@@ -1304,6 +1314,7 @@ def test_standalone_process_observer_runs_before_initial_and_recovery_readiness(
     server.config_path = None
     server.inference_host_budget_mb = None
     server.storage_engine = None
+    server.on_first_ready = None
     server.pgwire_port = server.health_port = None
     server.url = server.api_url = "http://127.0.0.1:12345"
     server.log_path = tmp_path / "server.log"
@@ -1393,6 +1404,7 @@ def test_launch_failure_reaches_diagnostic_hook_before_log_is_deleted(
     server.config_path = None
     server.inference_host_budget_mb = None
     server.storage_engine = None
+    server.on_first_ready = None
     server.pgwire_port = server.health_port = None
     server.url = server.api_url = "http://127.0.0.1:12345"
     server.log_path = tmp_path / "server.log"

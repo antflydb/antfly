@@ -1095,6 +1095,14 @@ pub fn encodeWithFilterToSinkOptions(
     return sink.len();
 }
 
+fn appendBloomFilter(sink: *TableSink, optional: ?bloom.OwnedFilter) !void {
+    const filter = optional orelse return sinkAppendU32(sink, 0);
+    const header = filter.encodedHeader();
+    try sinkAppendU32(sink, try checkedU32(header.len + filter.bytes.len));
+    try sink.appendSlice(&header);
+    try sink.appendSlice(filter.bytes);
+}
+
 pub const StreamingEncoderOptions = struct {
     block_compression: CompressionPolicy = .snappy_adaptive,
     bloom_config: bloom.Config = default_filter_config,
@@ -1135,7 +1143,6 @@ pub const StreamingEncoder = struct {
     snappy_rejection_streak: usize = 0,
     snappy_reprobe_countdown: usize = 0,
     snappy_attempted_blocks: usize = 0,
-    encoded_filter_bytes: std.ArrayListUnmanaged(u8) = .empty,
     block_hashes: std.ArrayListUnmanaged([2]u64) = .empty,
     block_prefix_hashes: std.ArrayListUnmanaged([2]u64) = .empty,
     /// Exact encoded metadata contribution of completed blocks. Maintaining it
@@ -1200,7 +1207,6 @@ pub const StreamingEncoder = struct {
         self.blocks.deinit(self.allocator);
         self.block_bytes.deinit(self.allocator);
         self.compression_bytes.deinit(self.allocator);
-        self.encoded_filter_bytes.deinit(self.allocator);
         self.block_hashes.deinit(self.allocator);
         self.block_prefix_hashes.deinit(self.allocator);
         self.clearBlockSmallest();
@@ -1218,7 +1224,6 @@ pub const StreamingEncoder = struct {
         bytes +|= capacityBytes(OwnedEncodedBlockMeta, self.blocks.capacity);
         bytes +|= capacityBytes(u8, self.block_bytes.capacity);
         bytes +|= capacityBytes(u8, self.compression_bytes.capacity);
-        bytes +|= capacityBytes(u8, self.encoded_filter_bytes.capacity);
         bytes +|= capacityBytes([2]u64, self.block_hashes.capacity);
         bytes +|= capacityBytes([2]u64, self.block_prefix_hashes.capacity);
         bytes +|= self.blocks_owned_heap_bytes;
@@ -1360,19 +1365,15 @@ pub const StreamingEncoder = struct {
         var filter = self.filter_builder.finish();
         self.filter_builder_active = false;
         errdefer filter.deinit(self.allocator);
-        const encoded_filter = try filter.encodeInto(self.allocator, &self.encoded_filter_bytes);
         var prefix_filter = try buildFilterFromHashesAlloc(self.allocator, self.prefix_hashes.items, self.bloom_config);
         defer prefix_filter.deinit(self.allocator);
-        const encoded_prefix_filter = try prefix_filter.encodeAlloc(self.allocator);
-        defer self.allocator.free(encoded_prefix_filter);
 
         const metadata_offset = self.sink.len();
         var metadata_sink_impl = ChecksummedTableSink{ .parent = self.sink };
         var metadata_sink = metadata_sink_impl.sink();
         try metadata_sink.appendSlice(packed_offsets_magic);
         for (self.entry_offsets.items) |offset| try sinkAppendU16(&metadata_sink, offset);
-        try sinkAppendU32(&metadata_sink, try checkedU32(encoded_filter.len));
-        try metadata_sink.appendSlice(encoded_filter);
+        try appendBloomFilter(&metadata_sink, filter);
         try sinkAppendU32(&metadata_sink, try checkedU32(self.blocks.items.len));
         for (self.blocks.items) |block| {
             try sinkAppendU32(&metadata_sink, block.relative_offset);
@@ -1386,9 +1387,7 @@ pub const StreamingEncoder = struct {
         }
         try sinkAppendU32(&metadata_sink, try checkedU32(self.blocks.items.len));
         for (self.blocks.items) |block| {
-            const encoded_block_filter = try block.filter.encodeInto(self.allocator, &self.encoded_filter_bytes);
-            try sinkAppendU32(&metadata_sink, try checkedU32(encoded_block_filter.len));
-            try metadata_sink.appendSlice(encoded_block_filter);
+            try appendBloomFilter(&metadata_sink, block.filter);
         }
         try sinkAppendU32(&metadata_sink, try checkedU32(self.blocks.items.len));
         for (self.blocks.items) |block| {
@@ -1410,16 +1409,10 @@ pub const StreamingEncoder = struct {
             try metadata_sink.appendSlice(block.smallest_key);
         }
         try sinkAppendU32(&metadata_sink, @backingInt(self.prefix_extractor));
-        try sinkAppendU32(&metadata_sink, try checkedU32(encoded_prefix_filter.len));
-        try metadata_sink.appendSlice(encoded_prefix_filter);
+        try appendBloomFilter(&metadata_sink, prefix_filter);
         try sinkAppendU32(&metadata_sink, try checkedU32(self.blocks.items.len));
         for (self.blocks.items) |block| {
-            const encoded_block_prefix_filter = if (block.prefix_filter) |block_prefix_filter|
-                try block_prefix_filter.encodeInto(self.allocator, &self.encoded_filter_bytes)
-            else
-                "";
-            try sinkAppendU32(&metadata_sink, try checkedU32(encoded_block_prefix_filter.len));
-            try metadata_sink.appendSlice(encoded_block_prefix_filter);
+            try appendBloomFilter(&metadata_sink, block.prefix_filter);
         }
         const metadata_len = self.sink.len() - metadata_offset;
         try appendFooter(
@@ -1442,10 +1435,12 @@ pub const StreamingEncoder = struct {
     }
 
     fn setBlockSmallest(self: *StreamingEncoder, entry: Entry) !void {
+        const namespace = if (entry.namespace_name) |name| try self.allocator.dupe(u8, name) else null;
+        errdefer if (namespace) |name| self.allocator.free(name);
+        const key = try self.allocator.dupe(u8, entry.key);
         self.clearBlockSmallest();
-        self.block_smallest_namespace_name = if (entry.namespace_name) |name| try self.allocator.dupe(u8, name) else null;
-        errdefer if (self.block_smallest_namespace_name) |name| self.allocator.free(name);
-        self.block_smallest_key = try self.allocator.dupe(u8, entry.key);
+        self.block_smallest_namespace_name = namespace;
+        self.block_smallest_key = key;
     }
 
     fn clearBlockSmallest(self: *StreamingEncoder) void {
@@ -1834,9 +1829,11 @@ fn compareBytesToPrefixSuccessor(bytes: []const u8, prefix: []const u8, pivot: u
 }
 
 pub fn decodeAlloc(allocator: std.mem.Allocator, raw: []const u8) !Decoded {
-    const owned_raw = try allocator.dupe(u8, raw);
-    errdefer allocator.free(owned_raw);
-    var borrowed = try decodeBorrowedOwnedAlloc(allocator, owned_raw);
+    var borrowed = transfer: {
+        const owned_raw = try allocator.dupe(u8, raw);
+        errdefer allocator.free(owned_raw);
+        break :transfer try decodeBorrowedOwnedAlloc(allocator, owned_raw);
+    };
     defer borrowed.deinit(allocator);
 
     const entries = try allocator.alloc(OwnedEntry, borrowed.entryCount());
@@ -1847,12 +1844,12 @@ pub fn decodeAlloc(allocator: std.mem.Allocator, raw: []const u8) !Decoded {
 
     while (initialized < entries.len) : (initialized += 1) {
         const entry = try borrowed.entryAt(initialized);
-        entries[initialized] = .{
-            .namespace_name = if (entry.namespace_name) |name| try allocator.dupe(u8, name) else null,
-            .key = try allocator.dupe(u8, entry.key),
-            .value = try allocator.dupe(u8, entry.value),
-            .tombstone = entry.tombstone,
-        };
+        const namespace = if (entry.namespace_name) |name| try allocator.dupe(u8, name) else null;
+        errdefer if (namespace) |name| allocator.free(name);
+        const key = try allocator.dupe(u8, entry.key);
+        errdefer allocator.free(key);
+        const value = try allocator.dupe(u8, entry.value);
+        entries[initialized] = .{ .namespace_name = namespace, .key = key, .value = value, .tombstone = entry.tombstone };
     }
 
     return .{
@@ -4008,9 +4005,9 @@ test "streaming table largest bounds clean up allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
-test "streaming table unnamed block publication cleans up allocation failures" {
+test "streaming table block publication cleans up allocation failures" {
     const Fixture = struct {
-        fn run(allocator: std.mem.Allocator) !void {
+        fn run(allocator: std.mem.Allocator, namespace: ?[]const u8) !void {
             var sink_impl = MemoryTableSink.init(std.testing.allocator);
             defer sink_impl.deinit();
             var sink = sink_impl.sink();
@@ -4018,7 +4015,7 @@ test "streaming table unnamed block publication cleans up allocation failures" {
             defer encoder.deinit();
             const value = @as([(default_block_size / 2)]u8, @splat('v'));
             for ([_][]const u8{ "", "aaaaaaaaaaaaaaaaaaaa", "b", "cc" }) |key| {
-                try encoder.appendEntry(.{ .key = key, .value = &value });
+                try encoder.appendEntry(.{ .namespace_name = namespace, .key = key, .value = &value });
             }
             var result = try encoder.finish();
             defer result.filter.deinit(allocator);
@@ -4026,7 +4023,8 @@ test "streaming table unnamed block publication cleans up allocation failures" {
             try std.testing.expectEqual(@as(usize, 4), encoder.blocks.items.len);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    for ([_]?[]const u8{ null, "docs" }) |namespace|
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{namespace});
 }
 
 test "table file prefix full decoder reconstructs into output without key scratch" {
@@ -4352,5 +4350,30 @@ test "indexed point reader adapts dense sparse backwards repeated and missing pr
             try std.testing.expectEqual(row.index, found.?.index);
             try std.testing.expectEqual(row.entry.tombstone, found.?.entry.tombstone);
         }
+    }
+}
+
+test "legacy table decode owns each allocation across compression formats" {
+    const Decode = struct {
+        fn run(a: std.mem.Allocator, raw: []const u8) !void {
+            var decoded = try decodeAlloc(a, raw);
+            defer decoded.deinit(a);
+            try std.testing.expectEqualStrings("docs", decoded.entries[0].namespace_name.?);
+            try std.testing.expectEqualStrings("key", decoded.entries[0].key);
+            try std.testing.expectEqual(@as(usize, 4096), decoded.entries[0].value.len);
+        }
+    };
+    const a = std.testing.allocator;
+    const payload: [4096]u8 = @splat('v');
+    const entries = [_]Entry{.{ .namespace_name = "docs", .key = "key", .value = &payload }};
+    var filter = try buildFilterAlloc(a, &entries, default_filter_config);
+    defer filter.deinit(a);
+    for ([_]CompressionPolicy{ .none, .snappy_adaptive }) |policy| {
+        const raw = try encodeWithFilterAllocOptions(a, &entries, filter, .{ .block_compression = policy });
+        defer a.free(raw);
+        var index = try decodeIndexAlloc(a, raw);
+        defer index.deinit(a);
+        try std.testing.expectEqual(policy != .none, indexHasCompressedBlocks(&index));
+        try std.testing.checkAllAllocationFailures(a, Decode.run, .{raw});
     }
 }

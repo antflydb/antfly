@@ -21,6 +21,7 @@ pub const classification = @import("classification.zig");
 pub const document_classification = @import("document_classification.zig");
 pub const document_token_classification = @import("document_token_classification.zig");
 pub const ner = @import("ner.zig");
+pub const block_diffusion = @import("block_diffusion.zig");
 pub const generation = @import("generation.zig");
 pub const encoder_decoder = @import("encoder_decoder.zig");
 pub const rewriting = @import("rewriting.zig");
@@ -37,6 +38,8 @@ test {
     _ = document_classification;
     _ = document_token_classification;
     _ = ner;
+    _ = block_diffusion;
+    _ = block_diffusion.model;
     _ = generation;
     _ = encoder_decoder;
     _ = rewriting;

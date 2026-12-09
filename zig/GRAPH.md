@@ -473,7 +473,7 @@ The shorthand shape should reuse Antfly's public enrichment config fields:
       "value": "body"
     },
     "content_type": "application/json",
-    "producer_json": {
+    "producer": {
       "type": "extractor",
       "config": {
         "provider": "antfly",
@@ -786,7 +786,7 @@ This historical shorthand illustrates the dependency chain; use
       "value": "body"
     },
     "content_type": "application/json",
-    "producer_json": {
+    "producer": {
       "type": "extractor",
       "config": {
         "provider": "antfly",

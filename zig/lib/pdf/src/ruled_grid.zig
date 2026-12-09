@@ -16,6 +16,7 @@
 const std = @import("std");
 const syntax = @import("pdf_syntax");
 const values = @import("pdf_values");
+const rules = @import("antfly_image").ruled_grid;
 const Box = values.PageBox;
 
 pub const Shape = values.RuledGridShape;
@@ -58,15 +59,17 @@ pub fn classify(alloc: std.mem.Allocator, bytes: []const u8, w: usize, h: usize,
     if (left >= right or top >= bottom) return null;
     const width = right - left + 1;
     const height = bottom - top + 1;
-    const columns = ruleIntervals(xs[left .. right + 1], height) orelse return null;
-    const rows = ruleIntervals(ys[top .. bottom + 1], width) orelse return null;
+    const columns = rules.ruleIntervals(xs[left .. right + 1], height, 4) orelse return null;
+    const rows = rules.ruleIntervals(ys[top .. bottom + 1], width, 4) orelse return null;
+    if (rows.intervals == 1 and columns.intervals == 1) return null;
     for (top..bottom + 1) |y| {
         if (y % 16 == 0) try cancellation.check();
-        const row_is_rule = ys[y] == width;
+        const row_is_rule = rules.candidateRule(ys[y], width);
         for (left..right + 1) |x| {
-            const column_is_rule = xs[x] == height;
+            const column_is_rule = rules.candidateRule(xs[x], height);
             if (row_is_rule and column_is_rule) continue;
             const expected = if (row_is_rule) bytes[y * w + left + columns.first_gap] else if (column_is_rule) bytes[(top + rows.first_gap) * w + x] else 255;
+            if ((row_is_rule or column_is_rule) and expected == 255) return null;
             if (bytes[y * w + x] != expected) return null;
         }
     }
@@ -78,28 +81,6 @@ pub fn classify(alloc: std.mem.Allocator, bytes: []const u8, w: usize, h: usize,
         .min_y = @as(f64, @floatFromInt(h - bottom - 1)) / hf,
         .max_y = @as(f64, @floatFromInt(h - top)) / hf,
     } };
-}
-
-const Bands = struct { intervals: usize, first_gap: usize };
-
-fn ruleIntervals(counts: []const u16, span: usize) ?Bands {
-    if (counts[0] != span or counts[counts.len - 1] != span) return null;
-    var at: usize = 0;
-    var bands: usize = 0;
-    var first_gap: usize = 0;
-    while (at < counts.len) {
-        const start = at;
-        while (at < counts.len and counts[at] == span) at += 1;
-        if (at - start > 4) return null;
-        bands += 1;
-        if (at == counts.len) break;
-        const gap = at;
-        if (bands == 1) first_gap = gap;
-        while (at < counts.len and counts[at] != span) at += 1;
-        if (at - gap < 4) return null;
-    }
-    if (bands < 3) return null;
-    return .{ .intervals = bands - 1, .first_gap = first_gap };
 }
 
 pub fn disjoint(a: Box, b: Box) bool {
@@ -299,4 +280,23 @@ test "PDF grid proof rejects other paint, clipping, and partial white-out" {
     inline for (.{ "0 g 4 3 3 3 re f", "1 g 1 1 100 100 re f", "1 g 3 3 6 7 re f*", "W n", "/Other Do", "/Plate Do", "/gs gs", "BI", "BT (unmapped) Tj ET", "BT /Unknown 4 Tf (label) Tj ET" }) |suffix| {
         try std.testing.expectEqual(null, try imagePlate(a, image ++ suffix, "Plate", "Label", .{}));
     }
+}
+
+test "empty grid accepts single-column lists and white intersections but preserves cell evidence" {
+    var pixels: [64 * 64]u8 = @splat(255);
+    for (4..60) |x| for (6..56) |y| {
+        if (x == 4 or x == 59 or y == 6 or y == 17 or y == 55) pixels[y * 64 + x] = 75;
+    };
+    pixels[17 * 64 + 4] = 255;
+    const shape = (try classify(std.testing.allocator, &pixels, 64, 64, .{})).?;
+    try std.testing.expectEqual(@as(usize, 1), shape.columns);
+    try std.testing.expectEqual(@as(usize, 2), shape.rows);
+    for ([_]usize{ 12 * 64 + 12, 17 * 64 + 15, 9 * 64 + 4 }) |i| {
+        const old = pixels[i];
+        pixels[i] = 254;
+        try std.testing.expectEqual(null, try classify(std.testing.allocator, &pixels, 64, 64, .{}));
+        pixels[i] = old;
+    }
+    for (5..59) |x| pixels[17 * 64 + x] = 255;
+    try std.testing.expectEqual(null, try classify(std.testing.allocator, &pixels, 64, 64, .{}));
 }

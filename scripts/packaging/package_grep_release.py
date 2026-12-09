@@ -31,29 +31,27 @@ ROOT = Path(__file__).resolve().parents[2]
 def stage(
     binary, destination, *, source_root=ROOT, version=None, target=None, commit=None
 ):
-    package = source_root / "zig/pkg/antfly-grep"
+    package = source_root / "zig/pkg/grepaf"
     destination.mkdir(parents=True, exist_ok=True)
-    name = "antfly-grep.exe" if binary.suffix == ".exe" else "antfly-grep"
+    name = "grepaf.exe" if binary.suffix == ".exe" else "grepaf"
     shutil.copy2(binary, destination / name)
     (destination / name).chmod(0o755)
-    for relative in ("completions", "share/man/man1", "share/antfly-grep/schema"):
+    for relative in ("completions", "share/man/man1", "share/grepaf/schema"):
         (destination / relative).mkdir(parents=True, exist_ok=True)
     for asset in (package / "generated").iterdir():
         asset_directory = "share/man/man1" if asset.suffix == ".1" else "completions"
         shutil.copy2(asset, destination / asset_directory / asset.name)
     for schema in (package / "schema").glob("*.json"):
-        shutil.copy2(schema, destination / "share/antfly-grep/schema" / schema.name)
+        shutil.copy2(schema, destination / "share/grepaf/schema" / schema.name)
     for documentation in ("README.md", "COMPATIBILITY.md"):
         shutil.copy2(
-            package / documentation, destination / "share/antfly-grep" / documentation
+            package / documentation, destination / "share/grepaf" / documentation
         )
-    (destination / "share/antfly-grep/build.json").write_text(
+    (destination / "share/grepaf/build.json").write_text(
         json.dumps(
             {
                 "schema_version": 1,
-                "binary": "antfly-grep.exe"
-                if binary.suffix == ".exe"
-                else "antfly-grep",
+                "binary": "grepaf.exe" if binary.suffix == ".exe" else "grepaf",
                 "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                 **(
                     {"version": version, "target": target, "source_commit": commit}
@@ -88,10 +86,10 @@ def main():
     if args.stage:
         stage(args.binary, args.stage, source_root=args.source_root, **identity)
         return
-    with tempfile.TemporaryDirectory(prefix="antfly-grep-release-") as directory:
+    with tempfile.TemporaryDirectory(prefix="grepaf-release-") as directory:
         root = Path(directory)
         stage(args.binary, root, source_root=args.source_root, **identity)
-        package = args.source_root / "zig/pkg/antfly-grep"
+        package = args.source_root / "zig/pkg/grepaf"
         shutil.copy2(package / "install.sh", root / "install.sh")
         (root / "install.sh").chmod(0o755)
         shutil.copy2(package / "README.md", root / "README.md")

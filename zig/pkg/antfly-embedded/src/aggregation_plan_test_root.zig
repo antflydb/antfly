@@ -174,11 +174,7 @@ test "aggregation domain isolates one retrieval source per vector sub-request" {
     try std.testing.expectEqual(@as(u32, 10), sparse_sub.limit);
 }
 
-test "aggregation domain declines expansion, unit modes, and legacy knn" {
-    var expand = aggregationDomainTestHybrid();
-    expand.expand_strategy = .@"union";
-    try std.testing.expect((try aggregationDomainPlan(expand, expand, default_aggregation_full_result_budget)) == .unchanged);
-
+test "aggregation domain declines unit modes and legacy knn" {
     var unit = aggregationDomainTestHybrid();
     unit.return_mode = .unit;
     try std.testing.expect((try aggregationDomainPlan(unit, unit, default_aggregation_full_result_budget)) == .unchanged);

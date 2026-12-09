@@ -157,6 +157,18 @@ def parse_owner_control(body, path):
         control = json.loads(body)
     except (ValueError, UnicodeDecodeError):
         return {}
+    # Ordinary writes tag the begin request with the transaction producer.
+    # The fault needs this coordinator's accepted decision before it can
+    # intercept a participant's reply for the same transaction.
+    if (
+        path.endswith("/txn-begin")
+        and isinstance(control, list)
+        and len(control) == 3
+        and control[0] == "producer-begin-v1"
+        and control[1] in ("ordinary", "legacy_cdc")
+        and isinstance(control[2], dict)
+    ):
+        control = control[2]
     if (
         isinstance(control, list)
         and len(control) == 2
@@ -1121,7 +1133,10 @@ def owner_link_fault(request, monkeypatch):
                                 "content-encoding",
                                 "transfer-encoding",
                             }:
-                                self.send_header(key, value)
+                                name = key.replace("\r", "").replace("\n", "")
+                                field = value.replace("\r", "").replace("\n", "")
+                                if name == key and field == value:
+                                    self.send_header(name, field)
                         self.send_header("Content-Length", str(len(response.content)))
                         if index < 3:
                             self.send_header("Connection", "close")

@@ -99,7 +99,7 @@ artifact; the graph index merges them via its ordered `sources` array (up to
 {
   "name": "kg_ee_v1",
   "kind": "asset",
-  "producer_json": {
+  "producer": {
     "type": "generator",
     "config": {
       "provider": "antfly",
@@ -359,7 +359,7 @@ writes, they trigger enrichments configured on those tables.
 {
   "name": "conceptualize_v1",
   "kind": "asset",
-  "producer_json": {
+  "producer": {
     "type": "generator",
     "config": {
       "provider": "antfly",

@@ -1495,11 +1495,11 @@ test "reranking runtime sends image documents to servers that accept documents" 
     try std.testing.expectApproxEqAbs(@as(f32, 0.7), scores[0], 0.0001);
 }
 
-test "reranking runtime keeps prompts for servers without rerank documents" {
+test "reranking runtime sends text documents without multimodal support" {
     const Check = struct {
         fn request(req: httpx.testing_mod.RequestInfo) !void {
-            try std.testing.expect(std.mem.indexOf(u8, req.body, "\"prompts\":[\"page one\",\"plain page\"]") != null);
-            try std.testing.expect(std.mem.indexOf(u8, req.body, "\"documents\"") == null);
+            try std.testing.expect(std.mem.indexOf(u8, req.body, "\"documents\":[\"page one\",\"plain page\"]") != null);
+            try std.testing.expect(std.mem.indexOf(u8, req.body, "\"prompts\"") == null);
         }
     };
     const scores = (try runRemoteContentRerank(testRerankCatalog(""), Check.request, .{

@@ -1782,7 +1782,7 @@ test "model-directed retrieval executes authorized tools and returns results to 
     };
     var fake = Fake{};
     const body =
-        \\{"query":"Find the anatomy canary","stream":false,"max_internal_iterations":3,"generator":{"provider":"antfly","model":"ggml-org/gemma-4-E4B-it-GGUF","max_tokens":512,"temperature":0},"steps":{"generation":{"enabled":true}},"queries":[{"table":"docs","full_text_search":{"match":"anatomy","field":"title"},"filter_query":{"term":"tenant-a","field":"tenant"},"limit":3}]}
+        \\{"query":"Find the anatomy canary","stream":false,"max_internal_iterations":3,"generator":{"provider":"antfly","model":"ggml-org/gemma-4-E4B-it-GGUF","max_tokens":512,"temperature":0},"steps":{"generation":{}},"queries":[{"table":"docs","full_text_search":{"match":"anatomy","field":"title"},"filter_query":{"term":"tenant-a","field":"tenant"},"limit":3}]}
     ;
     const response = try executeWithEventSink(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body, .{ .ptr = &fake, .emit_json_fn = Fake.emit });
     const encoded = response.body;
@@ -1901,7 +1901,7 @@ test "model-directed retrieval delegates full DSL refinement with a shared gener
         for ([_]i64{ 9, 8 }) |budget| {
             var fake = Fake{ .filter_only = filter_only };
             const body = try std.fmt.allocPrint(std.testing.allocator,
-                \\{{"query":"Find the canary","stream":false,"max_internal_iterations":{d},"generator":{{"provider":"antfly","model":"test"}},"steps":{{"generation":{{"enabled":true}}}},"queries":[{{"table":"docs","query":{{"bool":{{"must":[{{"match":"original","field":"title"}}],"filter":[{{"term":"tenant-a","field":"tenant"}}],"must_not":[{{"term":"draft","field":"status"}}]}}}},"fields":["title"],"limit":3}}]}}
+                \\{{"query":"Find the canary","stream":false,"max_internal_iterations":{d},"generator":{{"provider":"antfly","model":"test"}},"steps":{{"generation":{{}}}},"queries":[{{"table":"docs","query":{{"bool":{{"must":[{{"match":"original","field":"title"}}],"filter":[{{"term":"tenant-a","field":"tenant"}}],"must_not":[{{"term":"draft","field":"status"}}]}}}},"fields":["title"],"limit":3}}]}}
             , .{budget});
             defer std.testing.allocator.free(body);
             const encoded = try executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query, .build_query = Fake.build } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
@@ -1993,7 +1993,7 @@ test "model-directed nested planning reserves pending siblings within the shared
     for ([_]u4{ 1, 2, 4, 8, 3, 9 }) |mask| {
         var fake = Fake{ .builder_mask = mask };
         const body =
-            \\{"query":"Find evidence","queries":[{"table":"docs","full_text_search":{"match":"evidence","field":"title"}}],"stream":false,"max_internal_iterations":20,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{"enabled":true}}}
+            \\{"query":"Find evidence","queries":[{"table":"docs","full_text_search":{"match":"evidence","field":"title"}}],"stream":false,"max_internal_iterations":20,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{}}}
         ;
         const encoded = try executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query, .build_query = Fake.build } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
         defer std.testing.allocator.free(encoded);
@@ -2038,7 +2038,7 @@ test "model-directed retrieval never accepts an answer without evidence" {
     };
     var fake = Fake{};
     const body =
-        \\{"query":"Find facts","queries":[{"table":"docs"}],"stream":false,"max_internal_iterations":2,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{"enabled":true}}}
+        \\{"query":"Find facts","queries":[{"table":"docs"}],"stream":false,"max_internal_iterations":2,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{}}}
     ;
     const encoded = try executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
     defer std.testing.allocator.free(encoded);
@@ -2636,7 +2636,7 @@ fn hasQuerySummaryEvidence(summaries: []const metadata_openapi.QueryResult) bool
     for (summaries) |summary| {
         if (summary.status < 200 or summary.status >= 300 or summary.@"error" != null) continue;
         if (summary.hits) |hits| if (hits.total != null) return true;
-        inline for (.{ "aggregations", "analyses", "graph_results", "graph_metric_results" }) |field| {
+        inline for (.{ "aggregations", "graph_results", "graph_metric_results" }) |field| {
             if (@field(summary, field)) |results| if (results.map.count() > 0) return true;
         }
     }
@@ -3871,10 +3871,6 @@ fn parseGenerationSteps(
         if (request.chain != null) return error.UnsupportedRetrievalAgentRequest;
         return null;
     };
-    if (public_generation.enabled != null and public_generation.enabled.? == false) {
-        if (request.chain != null) return error.UnsupportedRetrievalAgentRequest;
-        return null;
-    }
 
     const generation = public_generation;
     const chain = try buildGenerationChain(alloc, request, generation);
@@ -4086,7 +4082,6 @@ fn computeNormalizedMaxScore(hit_items: []const std.json.Value) f64 {
 fn parseClassificationConfig(request: RetrievalAgentRequest) !?ParsedClassificationConfig {
     const steps = request.steps orelse return null;
     const classification = steps.classification orelse return null;
-    if (classification.enabled != null and classification.enabled.? == false) return null;
     return .{
         .force_strategy = if (classification.force_strategy) |value| value else null,
         .force_semantic_mode = if (classification.force_semantic_mode) |value| value else null,
@@ -4097,7 +4092,6 @@ fn parseClassificationConfig(request: RetrievalAgentRequest) !?ParsedClassificat
 fn parseFollowupConfig(request: RetrievalAgentRequest, has_generation: bool) !?ParsedFollowupConfig {
     const steps = request.steps orelse return null;
     const followup = steps.followup orelse return null;
-    if (followup.enabled != null and followup.enabled.? == false) return null;
     if (!has_generation) return error.UnsupportedRetrievalAgentRequest;
     const requested_count = followup.count orelse 3;
     if (requested_count < 1 or requested_count > 4) return error.InvalidRetrievalAgentRequest;
@@ -4160,8 +4154,7 @@ fn parseEvalConfig(
 
 fn parseConfidenceEnabled(request: RetrievalAgentRequest, has_generation: bool) !bool {
     const steps = request.steps orelse return false;
-    const confidence = steps.confidence orelse return false;
-    if (confidence.enabled != null and confidence.enabled.? == false) return false;
+    if (steps.confidence == null) return false;
     if (!has_generation) return error.UnsupportedRetrievalAgentRequest;
     return true;
 }
@@ -8165,7 +8158,7 @@ test "retrieval agent rejects out of range max tool iterations" {
 
 test "retrieval agent rejects out of range followup counts" {
     const zero_body =
-        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{"enabled":true},"followup":{"enabled":true,"count":0}},"queries":[{"table":"docs","full_text_search":{"query":"alpha"},"limit":5}]}
+        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{},"followup":{"count":0}},"queries":[{"table":"docs","full_text_search":{"query":"alpha"},"limit":5}]}
     ;
     try std.testing.expectError(
         error.InvalidRetrievalAgentRequest,
@@ -8173,7 +8166,7 @@ test "retrieval agent rejects out of range followup counts" {
     );
 
     const too_large_body =
-        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{"enabled":true},"followup":{"enabled":true,"count":5}},"queries":[{"table":"docs","full_text_search":{"query":"alpha"},"limit":5}]}
+        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{},"followup":{"count":5}},"queries":[{"table":"docs","full_text_search":{"query":"alpha"},"limit":5}]}
     ;
     try std.testing.expectError(
         error.InvalidRetrievalAgentRequest,
@@ -9877,7 +9870,7 @@ test "retrieval agent agentic mode can resolve ambiguity by probing candidates" 
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"architecture overview","stream":false,"max_internal_iterations":3,"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"architecture overview","stream":false,"max_internal_iterations":3,"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10020,7 +10013,7 @@ test "retrieval agent agentic mode evaluates weak lexical hits and falls back to
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"Find exact raft entries in Antfly documents","stream":false,"max_internal_iterations":3,"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"match":"raft","field":"body"},"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"Find exact raft entries in Antfly documents","stream":false,"max_internal_iterations":3,"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"match":"raft","field":"body"},"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10099,7 +10092,7 @@ test "retrieval agent agentic mode evaluates weak multi-hit lexical results and 
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"Find exact raft entries in Antfly documents","stream":false,"max_internal_iterations":3,"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"match":"raft","field":"body"},"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"Find exact raft entries in Antfly documents","stream":false,"max_internal_iterations":3,"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"match":"raft","field":"body"},"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10186,7 +10179,7 @@ test "retrieval agent asks for clarification after ambiguous post-refinement fal
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"Find exact raft entries in Antfly cluster documents","stream":false,"max_internal_iterations":4,"max_user_clarifications":2,"decisions":[{"question_id":"select_query","answer":0}],"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"match":"raft","field":"body"},"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"Find exact raft entries in Antfly cluster documents","stream":false,"max_internal_iterations":4,"max_user_clarifications":2,"decisions":[{"question_id":"select_query","answer":0}],"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"match":"raft","field":"body"},"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10267,7 +10260,7 @@ test "retrieval agent agentic mode refines partial semantic results before switc
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"Explain the distributed architecture of Antfly in detail","stream":false,"max_internal_iterations":3,"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","filter_query":{"query":"status:active"},"limit":5}]}
+        \\{"query":"Explain the distributed architecture of Antfly in detail","stream":false,"max_internal_iterations":3,"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","filter_query":{"query":"status:active"},"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10351,7 +10344,7 @@ test "retrieval agent can clarify after ambiguous partial semantic refinement" {
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"Explain the distributed architecture of Antfly in detail","stream":false,"max_internal_iterations":4,"decisions":[{"question_id":"select_query","answer":0}],"max_user_clarifications":2,"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"Explain the distributed architecture of Antfly in detail","stream":false,"max_internal_iterations":4,"decisions":[{"question_id":"select_query","answer":0}],"max_user_clarifications":2,"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10437,7 +10430,7 @@ test "retrieval agent can keep refined partial semantic result when fallback is 
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"Explain the distributed architecture of Antfly in detail","stream":false,"max_internal_iterations":4,"decisions":[{"question_id":"select_query","answer":0}],"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"Explain the distributed architecture of Antfly in detail","stream":false,"max_internal_iterations":4,"decisions":[{"question_id":"select_query","answer":0}],"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10832,7 +10825,7 @@ test "retrieval agent supports generation step in phase 2" {
     };
 
     const body =
-        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{"enabled":true}},"queries":[{"table":"docs","semantic_search":"alpha concept","indexes":["semantic_idx"],"limit":5}]}
+        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{}},"queries":[{"table":"docs","semantic_search":"alpha concept","indexes":["semantic_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded);
@@ -10932,7 +10925,7 @@ test "retrieval agent supports classification confidence and followup" {
     };
 
     const body =
-        \\{"query":"How does retrieval work?","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"classification":{"enabled":true,"with_reasoning":true},"generation":{"enabled":true},"confidence":{"enabled":true},"followup":{"enabled":true,"count":3}},"queries":[{"table":"docs","semantic_search":"retrieval docs","indexes":["semantic_idx"],"limit":5}]}
+        \\{"query":"How does retrieval work?","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"classification":{"with_reasoning":true},"generation":{},"confidence":{},"followup":{"count":3}},"queries":[{"table":"docs","semantic_search":"retrieval docs","indexes":["semantic_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded);
@@ -10985,7 +10978,7 @@ test "retrieval agent supports inline eval" {
     };
 
     const body =
-        \\{"query":"Explain raft consensus in Antfly","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{"enabled":true},"eval":{"evaluators":["relevance","faithfulness","precision","recall"],"judge":{"provider":"antfly","model":"judge","api_url":"http://127.0.0.1:8082"},"ground_truth":{"relevant_ids":["doc:a"],"expectations":"raft consensus leader follower log replication"}}},"queries":[{"table":"docs","semantic_search":"raft consensus","indexes":["semantic_idx"],"limit":5}]}
+        \\{"query":"Explain raft consensus in Antfly","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{},"eval":{"evaluators":["relevance","faithfulness","precision","recall"],"judge":{"provider":"antfly","model":"judge","api_url":"http://127.0.0.1:8082"},"ground_truth":{"relevant_ids":["doc:a"],"expectations":"raft consensus leader follower log replication"}}},"queries":[{"table":"docs","semantic_search":"raft consensus","indexes":["semantic_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded);
@@ -11017,7 +11010,7 @@ test "retrieval agent classification can decompose multi-part queries" {
     };
 
     const body =
-        \\{"query":"Compare raft consensus and Antfly embeddings","stream":false,"steps":{"classification":{"enabled":true,"with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"query":"body:raft"},"limit":5}]}
+        \\{"query":"Compare raft consensus and Antfly embeddings","stream":false,"steps":{"classification":{"with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"query":"body:raft"},"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, FakeRunner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -11065,7 +11058,7 @@ test "retrieval agent supports fixed-body sse streaming" {
     };
 
     const body =
-        \\{"query":"find alpha","stream":true,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{"enabled":true}},"queries":[{"table":"docs","semantic_search":"alpha concept","indexes":["semantic_idx"],"limit":5}]}
+        \\{"query":"find alpha","stream":true,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{}},"queries":[{"table":"docs","semantic_search":"alpha concept","indexes":["semantic_idx"],"limit":5}]}
     ;
     const encoded = try execute(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded.body);
@@ -11120,7 +11113,7 @@ test "retrieval agent sse uses a stable generation failure name" {
     };
 
     const body =
-        \\{"query":"find alpha","stream":true,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{"enabled":true}},"queries":[{"table":"docs","full_text_search":{"query":"body:alpha"},"limit":5}]}
+        \\{"query":"find alpha","stream":true,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{}},"queries":[{"table":"docs","full_text_search":{"query":"body:alpha"},"limit":5}]}
     ;
     const encoded = try execute(std.testing.allocator, FakeRunner.iface(), FailingGeneration.iface(), body);
     defer std.testing.allocator.free(encoded.body);
@@ -11166,7 +11159,7 @@ test "retrieval agent sse preserves retryable inference capacity" {
     };
 
     const body =
-        \\{"query":"find alpha","stream":true,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{"enabled":true}},"queries":[{"table":"docs","full_text_search":{"query":"body:alpha"},"limit":5}]}
+        \\{"query":"find alpha","stream":true,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{}},"queries":[{"table":"docs","full_text_search":{"query":"body:alpha"},"limit":5}]}
     ;
     const encoded = try execute(std.testing.allocator, FakeRunner.iface(), FailingGeneration.iface(), body);
     defer std.testing.allocator.free(encoded.body);
@@ -11229,7 +11222,7 @@ test "retrieval agent sse emits followup events" {
     };
 
     const body =
-        \\{"query":"How does retrieval work?","stream":true,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{"enabled":true},"followup":{"enabled":true,"count":2}},"queries":[{"table":"docs","semantic_search":"retrieval docs","indexes":["semantic_idx"],"limit":5}]}
+        \\{"query":"How does retrieval work?","stream":true,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{},"followup":{"count":2}},"queries":[{"table":"docs","semantic_search":"retrieval docs","indexes":["semantic_idx"],"limit":5}]}
     ;
     const encoded = try execute(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded.body);
@@ -11272,7 +11265,7 @@ test "retrieval agent sse emits eval events" {
     };
 
     const body =
-        \\{"query":"Explain raft consensus in Antfly","stream":true,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{"enabled":true},"eval":{"evaluators":["relevance","faithfulness"],"ground_truth":{"expectations":"raft consensus"}}},"queries":[{"table":"docs","semantic_search":"raft consensus","indexes":["semantic_idx"],"limit":5}]}
+        \\{"query":"Explain raft consensus in Antfly","stream":true,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{},"eval":{"evaluators":["relevance","faithfulness"],"ground_truth":{"expectations":"raft consensus"}}},"queries":[{"table":"docs","semantic_search":"raft consensus","indexes":["semantic_idx"],"limit":5}]}
     ;
     const encoded = try execute(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded.body);
@@ -11409,7 +11402,7 @@ test "retrieval agent sse emits probe progress for ambiguous agentic selection" 
     };
 
     const body =
-        \\{"query":"architecture overview","stream":true,"max_internal_iterations":3,"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"architecture overview","stream":true,"max_internal_iterations":3,"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     for ([_]bool{ false, true }) |streaming| {
         var runner = FakeRunner{};
@@ -11861,7 +11854,7 @@ const NavigationTestRunner = struct {
 };
 
 const navigation_test_body =
-    \\{"query":"Combine evidence along the workflow","stream":false,"max_internal_iterations":8,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{"enabled":true},"retrieval":{"navigation":{"index":"links","start_key":"a","direction":"in","edge_types":["next"],"max_steps":1,"instruction_field":"instructions","query_index":0,"strategy":"graph","selection":"agentic"}}},"queries":[{"table":"docs","filter_query":{"term":"tenant-a","field":"tenant"},"exclusion_query":{"term":"secret","field":"classification"}}]}
+    \\{"query":"Combine evidence along the workflow","stream":false,"max_internal_iterations":8,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{},"retrieval":{"navigation":{"index":"links","start_key":"a","direction":"in","edge_types":["next"],"max_steps":1,"instruction_field":"instructions","query_index":0,"strategy":"graph","selection":"agentic"}}},"queries":[{"table":"docs","filter_query":{"term":"tenant-a","field":"tenant"},"exclusion_query":{"term":"secret","field":"classification"}}]}
 ;
 
 test "retrieval graph navigation preserves constraints history and the agent envelope" {
@@ -12176,7 +12169,7 @@ test "retrieval graph navigation pruning uses memory proportional to candidates"
 }
 
 const tree_navigation_test_body =
-    \\{"query":"Compare both branches","stream":false,"max_internal_iterations":8,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{"enabled":true},"retrieval":{"navigation":{"query_index":1,"strategy":"tree","selection":"agentic","index":"sections","start_key":"root","max_depth":2,"beam_width":2}}},"queries":[{"table":"other","query":{"match_all":{}}},{"table":"docs","filter_query":{"term":"tenant-a","field":"tenant"},"exclusion_query":{"term":"secret","field":"classification"}}]}
+    \\{"query":"Compare both branches","stream":false,"max_internal_iterations":8,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{},"retrieval":{"navigation":{"query_index":1,"strategy":"tree","selection":"agentic","index":"sections","start_key":"root","max_depth":2,"beam_width":2}}},"queries":[{"table":"other","query":{"match_all":{}}},{"table":"docs","filter_query":{"term":"tenant-a","field":"tenant"},"exclusion_query":{"term":"secret","field":"classification"}}]}
 ;
 
 const TreeNavigationTestRunner = struct {

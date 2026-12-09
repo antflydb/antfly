@@ -25,6 +25,7 @@ pub const Cache = struct {
     mutex: std.Io.Mutex = .init,
     entries: [64]?[]u8 = @splat(null),
     next: usize = 0,
+    invalidations: u64 = 0,
 
     pub fn deinit(self: *Cache, alloc: std.mem.Allocator) void {
         for (self.entries) |entry| if (entry) |path| alloc.free(path);
@@ -35,6 +36,7 @@ pub const Cache = struct {
     pub fn invalidate(self: *Cache, alloc: std.mem.Allocator, io: std.Io, path: []const u8) !void {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
+        self.invalidations +%= 1;
         for (&self.entries) |*entry| if (entry.*) |known| {
             if (std.mem.eql(u8, known, path) or (known.len > path.len and std.mem.startsWith(u8, known, path) and known[path.len] == std.fs.path.sep)) {
                 alloc.free(known);
@@ -43,11 +45,19 @@ pub const Cache = struct {
         };
     }
 
-    pub fn ensure(self: *Cache, alloc: std.mem.Allocator, io: std.Io, path: []const u8) !void {
-        try self.mutex.lock(io);
-        defer self.mutex.unlock(io);
+    fn containsLocked(self: *const Cache, path: []const u8) bool {
         for (self.entries) |entry| if (entry) |known| {
-            if (std.mem.eql(u8, known, path)) return;
+            if (std.mem.eql(u8, known, path)) return true;
+        };
+        return false;
+    }
+
+    pub fn ensure(self: *Cache, alloc: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+        const generation = lookup: {
+            try self.mutex.lock(io);
+            defer self.mutex.unlock(io);
+            if (self.containsLocked(path)) return;
+            break :lookup self.invalidations;
         };
         try createPath(io, path);
         var current = if (path.len == 0) "." else path;
@@ -60,6 +70,11 @@ pub const Cache = struct {
             if (std.mem.eql(u8, parent, current)) break;
             current = parent;
         }
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        // An invalidation during the proof may have removed an ancestor.
+        // Leave this miss uncached so the next use must prove it again.
+        if (self.invalidations != generation or self.containsLocked(path)) return;
         const owned = try alloc.dupe(u8, path);
         if (self.entries[self.next]) |old| alloc.free(old);
         self.entries[self.next] = owned;
@@ -132,4 +147,53 @@ test "durable directory cache proves ancestor durability once and retries failed
     try std.testing.expectEqual(@as(usize, 9), state.syncs);
     try cache.ensure(std.testing.allocator, io, "root/domain/other");
     try std.testing.expectEqual(@as(usize, 9), state.syncs);
+}
+
+test "durable directory cache serves unrelated hits and discards invalidated in-flight proofs" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const Fixture = struct {
+        var delay_next = std.atomic.Value(bool).init(false);
+        var entered: std.Io.Event = .unset;
+        var resume_proof: std.Io.Event = .unset;
+        var syncs = std.atomic.Value(usize).init(0);
+        fn open(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+            return .{ .handle = 99 };
+        }
+        fn close(_: ?*anyopaque, _: []const std.Io.Dir) void {}
+        fn flush(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
+            _ = syncs.fetchAdd(1, .monotonic);
+            if (delay_next.swap(false, .acq_rel)) {
+                entered.set(std.testing.io);
+                try resume_proof.wait(std.testing.io);
+            }
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.dirOpenDir = Fixture.open;
+    vtable.dirClose = Fixture.close;
+    vtable.fileSync = Fixture.flush;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    const a = std.testing.allocator;
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    try cache.ensure(a, io, "hot");
+    Fixture.entered = .unset;
+    Fixture.resume_proof = .unset;
+    Fixture.delay_next.store(true, .release);
+    var slow = try std.testing.io.concurrent(Cache.ensure, .{ &cache, a, io, "cold" });
+    defer _ = slow.cancel(std.testing.io) catch {};
+    defer Fixture.resume_proof.set(std.testing.io);
+    try Fixture.entered.wait(std.testing.io);
+    // Avoid hanging the regression if a miss starts holding the mutex again.
+    try std.testing.expect(cache.mutex.tryLock());
+    cache.mutex.unlock(io);
+    const before = Fixture.syncs.load(.monotonic);
+    try cache.ensure(a, io, "hot");
+    try std.testing.expectEqual(before, Fixture.syncs.load(.monotonic));
+    try cache.invalidate(a, io, "cold");
+    Fixture.resume_proof.set(std.testing.io);
+    try slow.await(std.testing.io);
+    const after = Fixture.syncs.load(.monotonic);
+    try cache.ensure(a, io, "cold");
+    try std.testing.expect(Fixture.syncs.load(.monotonic) > after);
 }

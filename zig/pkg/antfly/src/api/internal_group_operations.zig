@@ -94,6 +94,8 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     RepairCanceled,
     InvalidRepairCancelToken,
     UnsupportedQueryRequest,
+    ValueSearchLimitExceeded,
+    ValueSearchRequiresScan,
 };
 
 /// A rejected primary mutation can be retried after retention catches up.
@@ -1397,6 +1399,8 @@ pub const Operations = struct {
             return switch (err) {
                 error.HierarchyCursorStale => error.HierarchyCursorStale,
                 error.UnsupportedQueryRequest => error.UnsupportedQueryRequest,
+                error.ValueSearchLimitExceeded => error.ValueSearchLimitExceeded,
+                error.ValueSearchRequiresScan => error.ValueSearchRequiresScan,
                 error.InvalidQueryRequest, error.InvalidArgument, error.IndexNotFound => error.InvalidArgument,
                 error.UnknownGroup, error.TableNotFound => error.NotFound,
                 else => error.Internal,
@@ -1489,17 +1493,20 @@ pub const Operations = struct {
         }) orelse error.NotFound;
     }
 
-    pub fn algebraicPartials(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, body: []const u8) Error!query_api.QueryResponse {
+    pub fn algebraicPartials(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, body: []const u8) (Error || error{OutOfMemory})!query_api.QueryResponse {
         try request.ensureActive();
         const reads = try self.routedReads(alloc, request, group_id);
-        return (reads.algebraicPartialsGroupLocal(alloc, group_id, table_name, body) catch |err| {
+        return reads.requireAlgebraicPartialsGroupLocal(alloc, group_id, table_name, body) catch |err| {
             if (mapCommonReadError(err)) |mapped| return mapped;
             return switch (err) {
-                error.InvalidQueryRequest, error.UnsupportedQueryRequest => error.InvalidArgument,
+                error.InvalidQueryRequest => error.InvalidArgument,
+                error.HllCardinalityUnavailable, error.UnsupportedQueryRequest => error.Unsupported,
+                error.OutOfMemory => error.OutOfMemory,
+                error.QueryCandidateBudgetExceeded, error.AlgebraicResultBucketLimit => error.QueryCandidateBudgetExceeded,
                 error.TableNotFound, error.UnknownGroup => error.NotFound,
                 else => error.Internal,
             };
-        }) orelse error.NotFound;
+        };
     }
 
     /// The returned key, when present, is owned by `alloc`.
@@ -2565,6 +2572,12 @@ fn consumerTests() type {
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.algebraicPartials(alloc, .{}, 7, "docs", "{}"));
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.documentArtifactManifest(alloc, .{}, 7, "docs", "doc:a", "chunks"));
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.documentArtifactManifests(alloc, .{}, 7, "docs", "doc:a"));
+            var optional_reads = fake.source();
+            var optional_vtable = optional_reads.vtable.*;
+            optional_vtable.algebraic_partials_group_local = null;
+            optional_reads.vtable = &optional_vtable;
+            const optional = Operations{ .reads = optional_reads, .shard_db_adapter = null };
+            try std.testing.expectError(error.Unsupported, optional.algebraicPartials(alloc, .{}, 7, "docs", "{}"));
             fake.artifact_error = error.ResourceBudgetExceeded;
             try std.testing.expectError(error.ResourceBudgetExceeded, operations.documentArtifactManifest(alloc, .{}, 7, "docs", "doc:a", "dense"));
             try std.testing.expectEqual(error.GroupLeaderUnavailable, mapLookupError(error.NotLeader));

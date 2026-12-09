@@ -58,20 +58,13 @@ export function useChatGPT(): State {
 
 export function ChatGPTProvider({ children }: { children: ReactNode }) {
   const { apiUrl } = useApiConfig();
-  const { user, isAuthenticated, isLoading } = useAuth();
+  const { credentials, isAuthenticated, isLoading } = useAuth();
   // The CLI owns authorization and disconnect. Antfarm reads account summaries
   // and model catalogs using the application session. OAuth tokens
   // are never available here; only safe summaries and opaque references are.
   const client = useMemo(() => {
-    let auth: { username: string; password: string } | undefined;
-    try {
-      const saved = localStorage.getItem("antfly_auth");
-      if (saved && user) auth = JSON.parse(saved);
-    } catch {
-      /* no stored application login */
-    }
-    return new AntflyClient({ baseUrl: apiUrl, ...(auth ? { auth } : {}) });
-  }, [apiUrl, user]);
+    return new AntflyClient({ baseUrl: apiUrl, ...(credentials ? { auth: credentials } : {}) });
+  }, [apiUrl, credentials]);
   const [supported, setSupported] = useState(false);
   const [unavailableMessage, setUnavailableMessage] = useState<string | null>(
     "Checking ChatGPT availability…"

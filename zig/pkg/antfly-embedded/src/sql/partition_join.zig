@@ -327,7 +327,7 @@ pub const Join = struct {
         @memset(filter, 0);
         const lanes = requested_lanes orelse @import("parallel_scheduler.zig").global().fanout(partitions, bytes, 256 * 1024);
         const parallel = !assigned and bytes >= 512 * 1024 and lanes >= 2;
-        self.* = .{ .a = a, .manager = manager, .workspace_bytes = bytes, .build_lanes = lanes, .limits = .{ .bytes = @max(8192, if (parallel) bytes / (lanes + 1) else bytes), .rows = rows, .spill = manager }, .partitions = partitions, .build = build, .probes = probes, .finished = assigned, .outer_left = outer_left, .outer_right = outer_right, .scratch = .init(a), .candidate = .init(a), .residual_scratch = .init(a), .output_arena = .init(a), .filter = filter, .parallel_builds = parallel };
+        self.* = .{ .a = a, .manager = manager, .workspace_bytes = bytes, .build_lanes = lanes, .limits = .{ .bytes = @max(8192, if (parallel) bytes / (lanes + 1) else bytes), .rows = rows, .spill = manager, .widen_control = .{ .ptr = manager.context, .check = manager.checkpoint } }, .partitions = partitions, .build = build, .probes = probes, .finished = assigned, .outer_left = outer_left, .outer_right = outer_right, .scratch = .init(a), .candidate = .init(a), .residual_scratch = .init(a), .output_arena = .init(a), .filter = filter, .parallel_builds = parallel };
         return self;
     }
     pub fn addBatch(self: *Join, build_side: bool, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum, begin: usize) !void {

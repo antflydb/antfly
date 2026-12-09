@@ -117,8 +117,6 @@ export interface SearchStream {
   retrieval?: RetrievalBindings;
 }
 
-export type TextStream = SearchStream;
-
 export interface RetrievalBindings {
   exact?: ExactRetrieval;
   full_text?: FullTextRetrieval;

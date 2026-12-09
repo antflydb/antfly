@@ -283,18 +283,20 @@ def strip_existing_antfly_header(text: str, path: Path) -> tuple[str, int]:
 
     # Stop at the legal notice's final line, even when usage comments follow
     # without an uncommented blank line. Comments after the notice are source.
-    end = offset + 1
+    end = offset
     while end < min(len(lines), offset + 40):
         line = lines[end].strip()
         if (
             not line
             or not line.startswith(prefix)
-            or line.startswith((prefix + "!", prefix + "/"))
+            or (end > offset and line.startswith((prefix + "!", prefix + "/")))
         ):
             break
         end += 1
         body = line[len(prefix) :].strip()
-        if body.startswith("SPDX-License-Identifier:"):
+        if body.startswith("SPDX-License-Identifier:") or (
+            end == offset + 1 and " SPDX-License-Identifier:" in body
+        ):
             # A short SPDX notice ends here unless a full legal notice follows.
             # Ordinary adjacent comments belong to the source, not the header.
             following = end

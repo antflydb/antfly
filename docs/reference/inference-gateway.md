@@ -190,9 +190,14 @@ Local Gemma 4 generators with a projector accept one video per request, alongsid
 text but not image or audio parts anywhere in that request. Earlier turns can contain
 text. `context_management` rejects video, because it only plans text. Generators
 target one frame per second and uniformly cap the selection at 32 across the clip.
-Admission estimates video tokens from the clip’s presentation timestamps. Generation
-checks the text, timestamp labels and projected frame tokens together against the
-context limit before prefill. Both decoding routes accept up to 256 MiB of
+Compatible E2B, E4B, and 12B projectors can also consume audio embedded in that video.
+MP4 accepts supported AAC and ALAC tracks. For WebM with Opus or Vorbis,
+the first audio track must carry its codec initialization data. A silent video
+and a model with a vision-only projector use the selected frames alone.
+Admission estimates video tokens from the clip’s presentation timestamps and
+reserves audio tokens for a selected soundtrack. Before prefill, generation
+checks the text, timestamp labels, projected frames and audio tokens together
+against the context limit. Both decoding routes accept up to 256 MiB of
 compressed input. Portable generation can use timestamps beyond one minute when
 the codec and request budgets allow. NVDEC accepts compatible progressive H.264,
 HEVC and AV1 MP4 with up to 60 seconds of elapsed video, 18,000 samples and 4096
@@ -659,6 +664,20 @@ IDs and temporal evidence. Composed readers bind `transcribers/<name>` with
 `input: audio`; hosted network calls require `allow_remote: true` throughout
 the composition. Provider credentials stay in deployment configuration.
 
+Image-capable Antfly generators also serve image requests through
+`/read` and appear in the reader catalog. They use the generation executor
+with a default literal-transcription prompt when the request omits a prompt.
+Document audio bindings use a transcriber or a generator with audio input.
+Document extraction binds a structured extractor that accepts the resulting
+text and schema.
+
+The reader catalog advertises the deployed listener's JSON and framed
+request-size limits under `inference_capabilities.transport_limits`. Batch
+media and pixel limits also apply. A composed image reader supports framed
+image attachments on `/read` and reports the outcome of each page. Native
+indexing publishes accepted page text and retains available PDF text and OCR
+coverage information when a page is unresolved.
+
 Durable `/read/jobs` submissions use the same model resolution and recognition
 defaults as synchronous `/read`, including `readers/`, `transcribers/`, and
 `generators/` targets. Request options, including explicit `false`, override
@@ -836,8 +855,8 @@ calls release their reservation; successful calls activate the reserved handle.
 The native owner preallocates publication storage, so activation does not allocate. Use a single replica
 when owner-affinity routing is unavailable.
 
-The proxy serves canonical `/ai/v1/decisions`; `/ai/v1/decide` remains a legacy
-alias using the same scoped `decide` policy operation. Operator operations also
+The gateway and Colony proxy serve both `/ai/v1/decisions` and its imperative
+alias `/ai/v1/decide`. Both use the same scoped `decide` policy operation. Operator operations also
 include read, rewrite, dictate, transcription sessions, synthesis and
 prediction. Capability leases remain bound to authorization, operation, route
 generation and endpoint incarnation.

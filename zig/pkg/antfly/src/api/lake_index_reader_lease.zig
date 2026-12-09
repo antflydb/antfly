@@ -43,7 +43,7 @@ pub const Authority = struct {
                 if (err == error.CatalogGenerationChanged) continue;
                 return err;
             };
-            return;
+            return self.context.ensureActive();
         }
         return error.LakeIndexReaderLeaseContended;
     }
@@ -110,7 +110,10 @@ const Owner = struct {
         if (self.failed.load(.acquire)) return error.LakeIndexReaderLeaseExpired;
         const unix = platform.time.realtimeNs() / std.time.ns_per_ms;
         const authority = platform.time.authorityNs();
-        if (unix == 0 or authority == 0 or unix >= self.unix_deadline.load(.acquire) or authority >= self.authority_deadline.load(.acquire)) return error.LakeIndexReaderLeaseExpired;
+        if (unix == 0 or authority == 0 or unix >= self.unix_deadline.load(.acquire) or authority >= self.authority_deadline.load(.acquire)) {
+            self.failed.store(true, .release);
+            return error.LakeIndexReaderLeaseExpired;
+        }
     }
     fn deadline(self: *Owner, now: u64, authority: u64) !void {
         self.unix_deadline.store(std.math.add(u64, now, lifecycle.lease_ms) catch return error.LakeIndexReaderLeaseExpired, .release);
@@ -154,6 +157,8 @@ const Owner = struct {
             .cancellation = .{ .ptr = &self.stopping, .is_cancelled_fn = stopped },
         };
         try bounded.apply(self.table, .{ .renew = .{ .token = self.token, .now_ms = now } });
+        // A delayed metadata reply cannot extend an already expired local lease.
+        try self.check();
         try self.deadline(now, authority);
         try self.check();
     }
@@ -189,12 +194,14 @@ pub const Pool = struct {
                     if (available == null) available = index;
                     continue;
                 };
+                const matches = owner.table == table and owner.generation == generation and
+                    (token == null or std.mem.eql(u8, &owner.token, &token.?));
                 if (owner.initializing.load(.acquire)) {
-                    if (owner.table == table and owner.generation == generation) pending = true;
+                    if (matches) pending = true;
                     continue;
                 }
                 const active = if (owner.check()) |_| true else |_| false;
-                if (active and owner.table == table and owner.generation == generation) {
+                if (active and matches) {
                     _ = owner.users.fetchAdd(1, .acq_rel);
                     selected = owner;
                     break;
@@ -267,12 +274,23 @@ pub const Pool = struct {
 
 test "external lake native reader pool amortizes admission and fences every cached read" {
     const a = std.testing.allocator;
+    const AdmissionGate = struct {
+        io: std.Io,
+        first: std.atomic.Value(bool) = .init(true),
+        entered: std.Io.Event = .unset,
+        proceed: std.Io.Event = .unset,
+    };
     const Harness = struct {
+        gate: ?*AdmissionGate = null,
         arena: std.heap.ArenaAllocator,
         state: lifecycle.State,
         mutations: usize = 0,
         fn read(raw: *anyopaque, alloc: A, _: u64, _: Request) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.gate) |gate| if (gate.first.swap(false, .acq_rel)) {
+                gate.entered.set(gate.io);
+                try gate.proceed.wait(gate.io);
+            };
             return lifecycle.encode(alloc, self.state);
         }
         fn mutate(raw: *anyopaque, _: u64, revision: u64, mutation: lifecycle.Mutation, _: Request) !void {
@@ -318,6 +336,39 @@ test "external lake native reader pool amortizes admission and fences every cach
     try retained_copy.readContext().ensureActive();
     try std.testing.expect(first.owner == retained_copy.owner);
     try std.testing.expectEqual(@as(usize, 1), harness.mutations);
+    // Independent processes can retain distinct tokens for one publication.
+    var peer: Pool = .{};
+    defer peer.deinit(std.testing.io);
+    const second = try peer.acquire(std.testing.io, authority, 4, 1, .{});
+    defer second.deinit();
+    const warm = try pool.acquireRetained(std.testing.io, authority, 4, 1, .{}, second.retainedToken());
+    defer warm.deinit();
+    try std.testing.expectEqual(second.retainedToken(), warm.retainedToken());
+    try std.testing.expect(first.owner != warm.owner);
+    try std.testing.expectError(error.LakeIndexReaderLeaseExpired, pool.acquireRetained(std.testing.io, authority, 4, 1, .{}, @splat(0)));
+    {
+        var threaded = std.Io.Threaded.init(a, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        var cold: Pool = .{};
+        defer cold.deinit(io);
+        var gate: AdmissionGate = .{ .io = io };
+        harness.gate = &gate;
+        defer harness.gate = null;
+        var pending = try io.concurrent(Pool.acquireRetained, .{ &cold, io, authority, @as(u64, 4), @as(u64, 1), Context{}, @as(?local.metadata_lake_index_catalog.Token, first.retainedToken()) });
+        errdefer {
+            gate.proceed.set(io);
+            if (pending.cancel(io)) |handle| handle.deinit() else |_| {}
+        }
+        try gate.entered.wait(io);
+        const resumed = try cold.acquireRetained(io, authority, 4, 1, .{ .deadline_ns = platform.time.monotonicNs() + 2 * std.time.ns_per_s }, second.retainedToken());
+        defer resumed.deinit();
+        try std.testing.expectEqual(second.retainedToken(), resumed.retainedToken());
+        gate.proceed.set(io);
+        const original = try pending.await(io);
+        try std.testing.expectEqual(first.retainedToken(), original.retainedToken());
+        original.deinit();
+    }
     var replacement = publication;
     replacement.generation = 2;
     replacement.token = @splat(2);
@@ -358,4 +409,45 @@ test "external lake cold reader admission retains deadline and cancellation" {
     try std.testing.expectError(error.DeadlineExceeded, pool.acquire(std.testing.io, authority, 4, 1, .{}));
     authority.context = .{ .cancellation = .{ .ptr = &dummy, .is_cancelled_fn = Harness.canceled } };
     try std.testing.expectError(error.Canceled, pool.acquire(std.testing.io, authority, 4, 1, .{}));
+}
+
+test "external lake native lease renewal cannot publish a reply after the old authority expires" {
+    const Provider = struct {
+        fn read(_: *anyopaque, a: A, _: u64, _: Request) ![]u8 {
+            return lifecycle.encode(a, .{});
+        }
+        fn mutate(raw: *anyopaque, _: u64, _: u64, _: lifecycle.Mutation, _: Request) !void {
+            const owner: *Owner = @ptrCast(@alignCast(raw));
+            owner.authority_deadline.store(1, .release);
+        }
+    };
+    var owner: Owner = undefined;
+    owner = .{ .table = 1, .generation = 1, .authority = .{ .ptr = &owner, .context = .{}, .read = Provider.read, .mutate = Provider.mutate }, .io = std.testing.io, .token = @splat(0) };
+    owner.unix_deadline.store(std.math.maxInt(u64), .release);
+    owner.authority_deadline.store(std.math.maxInt(u64), .release);
+    try std.testing.expectError(error.LakeIndexReaderLeaseExpired, owner.renew());
+    owner.authority_deadline.store(std.math.maxInt(u64), .release);
+    try std.testing.expectError(error.LakeIndexReaderLeaseExpired, owner.check());
+}
+
+test "external lake native renewal honors cancellation delivered with the mutation reply" {
+    const Provider = struct {
+        fn read(_: *anyopaque, a: A, _: u64, _: Request) ![]u8 {
+            return lifecycle.encode(a, .{});
+        }
+        fn mutate(raw: *anyopaque, _: u64, _: u64, _: lifecycle.Mutation, _: Request) !void {
+            const owner: *Owner = @ptrCast(@alignCast(raw));
+            owner.stopping.store(true, .release);
+        }
+    };
+    var owner: Owner = .{ .table = 1, .generation = 1, .authority = undefined, .io = std.testing.io, .token = @splat(0) };
+    owner.authority = .{ .ptr = &owner, .context = .{}, .read = Provider.read, .mutate = Provider.mutate };
+    owner.unix_deadline.store(std.math.maxInt(u64), .release);
+    owner.authority_deadline.store(std.math.maxInt(u64), .release);
+    try std.testing.expectError(error.Canceled, owner.renew());
+    try std.testing.expectEqual(std.math.maxInt(u64), owner.authority_deadline.load(.acquire));
+}
+
+test "storage contention benchmark native reader renewal" {
+    try @import("native_renewal_benchmark.zig").run(Owner.renew);
 }

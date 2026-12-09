@@ -1539,10 +1539,44 @@ test "lake SQL candidate hydration prunes files and applies residuals before del
     try std.testing.expectError(error.InvalidLakeCandidateReference, invalid_cursor.next(invalid_cursor.ptr, a, 1));
 }
 
-test "lake SQL typed stream applies Iceberg equality and position deletes before limits" {
-    const alloc = std.testing.allocator;
+fn testDeletePlan(alloc: Allocator, lake: *TestLake) !@import("../serverless/query/lake_iceberg_snapshot.zig").IcebergDeletePlan {
     const parquet = @import("../serverless/query/lake_parquet_rowgroup.zig");
     const iceberg = @import("../serverless/query/lake_iceberg_snapshot.zig");
+    const equal_bytes = try parquet.buildTestPlainI64ParquetObjectAlloc(alloc, &.{.{ .column_id = "amount", .field_id = 1, .values = &.{2} }});
+    defer alloc.free(equal_bytes);
+    const pos_bytes = try parquet.buildTestPlainI64AndByteArrayParquetObjectAlloc(alloc, &.{.{ .column_id = "pos", .values = &.{3} }}, &.{.{ .column_id = "file_path", .values = &.{lake.inventory.files[0].object_uri} }});
+    defer alloc.free(pos_bytes);
+    var client = lake.memory.client();
+    var equal_put = try client.putObject("bucket", "deletes/equal.parquet", equal_bytes, .{});
+    defer equal_put.deinit(alloc);
+    var pos_put = try client.putObject("bucket", "deletes/pos.parquet", pos_bytes, .{});
+    defer pos_put.deinit(alloc);
+    const files = try alloc.alloc(iceberg.IcebergDeleteFile, 2);
+    for (files, 0..) |*file, i| file.* = .{
+        .content = if (i == 0) .equality_deletes else .position_deletes,
+        .file_path = &.{},
+        .file_format = &.{},
+        .snapshot_id = 12,
+        .data_sequence_number = 7,
+        .file_sequence_number = @intCast(8 + i),
+        .record_count = 1,
+        .file_size_in_bytes = if (i == 0) equal_bytes.len else pos_bytes.len,
+    };
+    var plan: iceberg.IcebergDeletePlan = .{ .files = files };
+    errdefer plan.deinit(alloc);
+    for (files, [_][]const u8{ "s3://bucket/deletes/equal.parquet", "s3://bucket/deletes/pos.parquet" }) |*file, path| {
+        file.file_path = try alloc.dupe(u8, path);
+        file.file_format = try alloc.dupe(u8, "PARQUET");
+    }
+    files[0].equality_ids = try alloc.dupe(i32, &.{1});
+    files[0].equality_columns = try alloc.alloc([]u8, 1);
+    files[0].equality_columns[0] = &.{};
+    files[0].equality_columns[0] = try alloc.dupe(u8, "amount");
+    return plan;
+}
+
+test "lake SQL typed stream applies Iceberg equality and position deletes before limits" {
+    const alloc = std.testing.allocator;
     var cache = @import("../serverless/query/lake_serving_cache.zig").Cache.init(alloc);
     defer cache.deinit();
     var lake: TestLake = .{ .memory = TestLake.storage.MemoryObjectStorage.init(alloc) };
@@ -1554,20 +1588,8 @@ test "lake SQL typed stream applies Iceberg equality and position deletes before
     lake.inventory.files[0].partition_spec_id = 0;
     lake.source.inventory = lake.inventory;
     lake.table.external_base_source.?.binding.format = .iceberg;
-    const equal_bytes = try parquet.buildTestPlainI64ParquetObjectAlloc(alloc, &.{.{ .column_id = "amount", .field_id = 1, .values = &.{2} }});
-    defer alloc.free(equal_bytes);
-    const pos_bytes = try parquet.buildTestPlainI64AndByteArrayParquetObjectAlloc(alloc, &.{.{ .column_id = "pos", .values = &.{3} }}, &.{.{ .column_id = "file_path", .values = &.{lake.inventory.files[0].object_uri} }});
-    defer alloc.free(pos_bytes);
-    var client = lake.memory.client();
-    var equal_put = try client.putObject("bucket", "deletes/equal.parquet", equal_bytes, .{});
-    defer equal_put.deinit(alloc);
-    var pos_put = try client.putObject("bucket", "deletes/pos.parquet", pos_bytes, .{});
-    defer pos_put.deinit(alloc);
-    var plan: iceberg.IcebergDeletePlan = .{ .files = try alloc.alloc(iceberg.IcebergDeleteFile, 2) };
+    var plan = try testDeletePlan(alloc, &lake);
     defer plan.deinit(alloc);
-    plan.files[0] = .{ .content = .equality_deletes, .file_path = try alloc.dupe(u8, "s3://bucket/deletes/equal.parquet"), .file_format = try alloc.dupe(u8, "PARQUET"), .snapshot_id = 12, .data_sequence_number = 7, .file_sequence_number = 8, .record_count = 1, .file_size_in_bytes = equal_bytes.len, .equality_ids = try alloc.dupe(i32, &.{1}), .equality_columns = try alloc.alloc([]u8, 1) };
-    plan.files[0].equality_columns[0] = try alloc.dupe(u8, "amount");
-    plan.files[1] = .{ .content = .position_deletes, .file_path = try alloc.dupe(u8, "s3://bucket/deletes/pos.parquet"), .file_format = try alloc.dupe(u8, "PARQUET"), .snapshot_id = 12, .data_sequence_number = 7, .file_sequence_number = 9, .record_count = 1, .file_size_in_bytes = pos_bytes.len };
     lake.source.scanner.iceberg_delete_plan = plan;
     try lake.source.attachCache(&cache, lake.table.external_base_source.?.binding, .{});
     const cursor = try openPinned(alloc, lake.table, .{ .fields = &.{"amount"}, .limit = 1 }, .{}, &lake.source);
@@ -3229,4 +3251,78 @@ test "lake SQL typed composite batching measures projected Parquet bytes" {
     std.debug.print("typed composite scan bytes: points={d} (2 cursors), rows={d} (1 cursor), keys={d} (1 cursor)\n", .{ point_bytes, batch_bytes, keys_bytes });
     try std.testing.expect(batch_bytes < point_bytes);
     try std.testing.expect(keys_bytes < batch_bytes);
+}
+
+test "lake SQL unordered splits share pinned file plans with Iceberg deletes" {
+    const a = std.testing.allocator;
+    var cache = @import("../serverless/query/lake_serving_cache.zig").Cache.init(a);
+    defer cache.deinit();
+    var lake: TestLake = .{ .memory = TestLake.storage.MemoryObjectStorage.init(a) };
+    try lake.populate(a, 2, &.{ 1, 2, 3, 4, 5 });
+    defer lake.deinit(a);
+    lake.inventory.format = .iceberg;
+    for (lake.inventory.files) |*file| {
+        // The manifest carries a logical version. Planning must replace it
+        // with the physical object version before children consume the plan.
+        const version = try a.dupe(u8, "iceberg:v1:data_seq=5");
+        a.free(file.version_id);
+        file.version_id = version;
+        file.row_count = 5;
+        file.data_sequence_number = 5;
+        file.partition_spec_id = 0;
+    }
+    lake.source.inventory = lake.inventory;
+    lake.table.external_base_source.?.binding.format = .iceberg;
+    var plan = try testDeletePlan(a, &lake);
+    defer plan.deinit(a);
+    lake.source.scanner.iceberg_delete_plan = plan;
+    lake.source.lazy_versions = true;
+    try lake.source.attachCache(&cache, lake.table.external_base_source.?.binding, .{ .io = std.testing.io });
+    const parent = try openPinned(a, lake.table, .{ .fields = &.{"amount"}, .limit = 8 }, .{}, &lake.source);
+    defer parent.close(parent.ptr);
+    const children = (try parent.split_scan.?(parent.ptr, a, 2)).?;
+    defer a.free(children);
+    defer for (children) |child| child.close(child.ptr);
+    try std.testing.expectEqual(@as(usize, 2), children.len);
+    const owner: *Owner = @ptrCast(@alignCast(parent.ptr));
+    const work = owner.stream.work.?;
+    var object_client = lake.memory.client();
+    for (work.plans, 0..) |prepared, index| {
+        const file = prepared.?.discovered.inventory.files[0];
+        const key = try std.fmt.allocPrint(a, "events/{d}.parquet", .{index});
+        defer a.free(key);
+        var meta = try object_client.statObject("bucket", key);
+        defer meta.deinit(a);
+        try std.testing.expectEqualStrings(meta.etag.?, file.etag);
+        try std.testing.expectEqualStrings(meta.version_id orelse "", file.version_id);
+    }
+    const stats = lake.meter.stats;
+    const planning_reads = lake.meter.reads;
+    // Two data files and two delete files. Children reuse the pinned plans.
+    try std.testing.expectEqual(@as(usize, 4), stats);
+    const Drain = struct {
+        fn run(cursor: catalog.Cursor) anyerror![6]usize {
+            var counts: [6]usize = @splat(0);
+            while (true) {
+                const page = try cursor.next(cursor.ptr, std.testing.allocator, 1);
+                defer page.deinit();
+                for (page.rows) |row| {
+                    const n = row.value.object.get("amount").?.integer;
+                    if (n < 1 or n > 5) return error.UnexpectedAmount;
+                    counts[@intCast(n)] += 1;
+                }
+                if (page.after == null) return counts;
+            }
+        }
+    };
+    const io = std.testing.io;
+    var task = try io.concurrent(Drain.run, .{children[0]});
+    defer _ = task.cancel(io) catch {};
+    var counts = try Drain.run(children[1]);
+    const other = try task.await(io);
+    for (&counts, other) |*n, extra| n.* += extra;
+    try std.testing.expectEqual([6]usize{ 0, 2, 0, 2, 1, 2 }, counts);
+    try std.testing.expectEqual(stats, lake.meter.stats);
+    try std.testing.expect(lake.meter.reads - planning_reads <= work.plans.len);
+    std.debug.print("unordered Iceberg splits files={d} HEADs={d} planning_GETs={d} scan_GETs={d}\n", .{ work.plans.len, stats, planning_reads, lake.meter.reads - planning_reads });
 }

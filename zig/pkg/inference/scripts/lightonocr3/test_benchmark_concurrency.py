@@ -138,7 +138,13 @@ class GraphRetirementTests(unittest.TestCase):
                     rows=64,
                     progress=12,
                 ),
-                dict(reason="foreground_vision", phase="capture", epoch=3, rows=98, progress=2),
+                dict(
+                    reason="foreground_vision",
+                    phase="capture",
+                    epoch=3,
+                    rows=98,
+                    progress=2,
+                ),
             ],
         )
 

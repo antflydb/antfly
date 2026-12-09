@@ -435,11 +435,12 @@ class Upstream(BaseHTTPRequestHandler):
                     (
                         "metadata",
                         {
+                            "metrics": {"latencyMs": 1},
                             "usage": {
                                 "inputTokens": 2,
                                 "outputTokens": 40000,
                                 "totalTokens": 40002,
-                            }
+                            },
                         },
                     ),
                 ):
@@ -763,7 +764,9 @@ class Upstream(BaseHTTPRequestHandler):
                 bedrock_frame(
                     "messageStop", {"stopReason": "tool_use" if tools else "end_turn"}
                 ),
-                bedrock_frame("metadata", {"usage": usage}),
+                bedrock_frame(
+                    "metadata", {"metrics": {"latencyMs": 1}, "usage": usage}
+                ),
             ]
         self.image_stream(packets, "application/vnd.amazon.eventstream")
 
@@ -1531,6 +1534,7 @@ def private_tls_gateway(root: Path):
         capture_output=True,
     )
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certificate, key)
     with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as server:
         server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -2894,6 +2898,12 @@ def verify_connection_policy(invoke, log_path: Path):
     decided = invoke("/ai/v1/decisions", decision_request)
     assert decided["answers"][0]["probability"] == 0.9, decided
     assert ("POST", "/ai/v1/decisions", "decision-poc") in Upstream.billing_headers
+    before_alias = len(Upstream.billing_headers)
+    aliased = invoke("/ai/v1/decide", decision_request)
+    assert aliased["answers"] == decided["answers"], aliased
+    assert ("POST", "/ai/v1/decisions", "decision-poc") in Upstream.billing_headers[
+        before_alias:
+    ]
     before_sql_decision = len(Upstream.billing_headers)
     sql_decision = invoke(
         "/db/v1/sql",

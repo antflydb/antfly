@@ -180,20 +180,14 @@ fn retrieval(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.An
     const queries = [_]antfly_client.types.QueryRequest{retrieval_query};
 
     const steps = antfly_client.types.RetrievalAgentSteps{
-        .classification = .{
-            .enabled = classify or reasoning,
+        .classification = if (classify or reasoning) .{
             .with_reasoning = reasoning,
-        },
-        .generation = .{
-            .enabled = generate or intent_only or web_connection != null,
+        } else null,
+        .generation = if (generate or intent_only or web_connection != null) .{
             .system_prompt = system_prompt,
-        },
-        .followup = .{
-            .enabled = followup,
-        },
-        .confidence = .{
-            .enabled = confidence,
-        },
+        } else null,
+        .followup = if (followup) .{} else null,
+        .confidence = if (confidence) .{} else null,
     };
 
     const body = antfly_client.types.RetrievalAgentRequest{
@@ -600,7 +594,7 @@ fn queryBuilder(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client
             .agent_knowledge = knowledge,
             .stream = streaming,
             .max_internal_iterations = iterations,
-            .steps = .{ .generation = .{ .enabled = true } },
+            .steps = .{ .generation = .{} },
         });
     }
 
@@ -652,7 +646,7 @@ test "agent CLI execution request round trips through the server schema" {
         .context_management = .{ .context_window_tokens = 32768, .target_input_tokens = 12000, .summarizer = .{ .provider = "openai", .model = "summary" } },
         .stream = false,
         .max_internal_iterations = 4,
-        .steps = .{ .generation = .{ .enabled = true } },
+        .steps = .{ .generation = .{} },
     };
     const body = try std.json.Stringify.valueAlloc(alloc, request, .{});
     defer alloc.free(body);

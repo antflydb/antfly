@@ -214,8 +214,6 @@ guard:
 
 - Lite native files open with read-only file access.
 - LSM primary/index backends open physical storage in read-only mode.
-- LMDB primary storage opens the LMDB environment read-only and does not create
-  missing directories or databases.
 - In-memory backends have no physical read-only state, but DB write APIs still
   reject mutations under read-only open modes.
 

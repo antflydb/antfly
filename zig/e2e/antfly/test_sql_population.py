@@ -47,7 +47,11 @@ def test_distributed_population_and_lock_ownership_survive_restart():
                 response = requests.post(
                     server.api_url + "/sql",
                     json=body,
-                    headers={"x-antfly-timeout-ms": str(max(1, int(remaining * 500)))},
+                    headers=(
+                        {"x-antfly-timeout-ms": str(max(1, int(remaining * 500)))}
+                        if connection is None
+                        else {}
+                    ),
                     timeout=remaining,
                 )
                 result = response.json()
@@ -213,8 +217,8 @@ def test_distributed_population_and_lock_ownership_survive_restart():
                 blocked = requests.post(
                     server.api_url + "/sql",
                     json={"statement": statement, "connection_id": other},
-                    headers={"x-antfly-timeout-ms": "5000"},
-                    timeout=15,
+                    # Allow the session-owned statement deadline to report cleanup.
+                    timeout=45,
                 )
                 diagnostic = blocked.json()
                 # Retry these side-effect-free lock probes only after known

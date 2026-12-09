@@ -73,17 +73,28 @@ export function fixedDurationNanoseconds(text: string): bigint {
     w: 604_800_000_000_000n,
   };
   let total = 0n;
-  let end = 0;
-  for (const match of text.matchAll(/(\d+)(ns|us|ms|s|m|h|d|w)/g)) {
-    if (match.index !== end) throw new TypeError("Invalid fixed duration");
-    const amount = match[1],
-      suffix = match[2];
-    if (amount === undefined || suffix === undefined || units[suffix] === undefined)
-      throw new TypeError("Invalid fixed duration");
-    total += BigInt(amount) * units[suffix];
-    end += match[0].length;
+  const max = 18_446_744_073_709_551_615n;
+  let pos = 0;
+  while (pos < text.length) {
+    const start = pos;
+    let amount = 0n;
+    while (pos < text.length) {
+      const digit = text.charCodeAt(pos) - 48;
+      if (digit < 0 || digit > 9) break;
+      amount = amount * 10n + BigInt(digit);
+      if (amount > max) throw new TypeError("Fixed duration exceeds uint64 range");
+      pos++;
+    }
+    if (pos === start) throw new TypeError("Invalid fixed duration");
+    const pair = text.slice(pos, pos + 2);
+    const suffix = pair === "ms" || pair === "ns" || pair === "us" ? pair : text.charAt(pos);
+    const unit = units[suffix];
+    if (unit === undefined) throw new TypeError("Invalid fixed duration");
+    pos += suffix.length;
+    total += amount * unit;
+    if (total > max) throw new TypeError("Fixed duration exceeds uint64 range");
   }
-  if (end !== text.length || total <= 0n || total > 18_446_744_073_709_551_615n)
+  if (total === 0n)
     throw new TypeError("Fixed duration must be a positive uint64 nanosecond duration");
   return total;
 }

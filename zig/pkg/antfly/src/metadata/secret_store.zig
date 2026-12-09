@@ -21,6 +21,13 @@ const contract = @import("antfly_local_sources").common_secret_contract;
 const service_mod = @import("service.zig");
 const time = @import("antfly_platform").time;
 
+const record = @import("antfly_local_sources").common_secret_record;
+const auth = @import("../api/internal_service_auth.zig");
+
+pub const publication_path = "/internal/v1/secrets:publish";
+const max_proof_bytes = record.header_bytes + 2 * contract.max_identity_bytes + record.max_wrapped_key_bytes + 256;
+pub const max_forward_bytes = 4 + max_proof_bytes + max_command_bytes;
+
 pub const Store = collection.Store(Backend);
 pub const max_command_bytes = collection.max_bytes + 8;
 
@@ -63,6 +70,76 @@ pub fn keyForScope(buf: []u8, group_id: u64, scope: []const u8) ![]const u8 {
 pub const Backend = struct {
     service: *service_mod.MetadataHttpService,
 
+    // Production metadata peers share a key provider. A data-node service
+    // identity alone cannot authorize a collection replacement or deletion.
+    forwarding: ?struct { io: std.Io, keys: record.KeyProvider, scope: []const u8 } = null,
+
+    fn proofIdentity(scope: []const u8, revision: u64, buffer: *[104]u8) !record.Identity {
+        return .{ .scope = try std.fmt.bufPrint(buffer, "antfly-metadata-publication-v1:{s}", .{collection.scopeDigest(scope)}), .key = "command-digest", .revision = revision };
+    }
+
+    fn commandDigest(self: *Backend, encoded: []const u8) ![32]u8 {
+        const incarnation = (try self.service.metadataIncarnation()) orelse return error.Unavailable;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly-metadata-secret-command-v1");
+        hash.update(&incarnation);
+        hash.update(encoded);
+        return hash.finalResult();
+    }
+
+    fn submit(self: *Backend, a: std.mem.Allocator, scope: []const u8, revision: u64, encoded: []const u8) !void {
+        const forwarding = self.forwarding orelse return self.service.proposeTransitionCommand(.{ .publish_secret_collection = encoded });
+        const route = try self.service.resolveTableMutationRoute();
+        switch (route) {
+            .local => _ = try self.service.proposeTransitionCommandWithReceipt(.{ .publish_secret_collection = encoded }),
+            .forward => |peer| {
+                const base = peer.orchestration_url orelse return error.Unavailable;
+                const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, base, "/"), publication_path });
+                defer a.free(uri);
+                var id: [104]u8 = undefined;
+                // Bind this bounded, single-use CAS authorization to the native
+                // keyring, the current cluster incarnation, and the exact bytes.
+                var grant: [40]u8 = undefined;
+                std.mem.writeInt(u64, grant[0..8], time.realtimeNs() / std.time.ns_per_s, .little);
+                grant[8..].* = try self.commandDigest(encoded);
+                const proof = try record.seal(a, forwarding.io, forwarding.keys, try proofIdentity(scope, revision, &id), &grant);
+                defer a.free(proof);
+                if (proof.len > max_proof_bytes) return error.InvalidArgument;
+                const body = try a.alloc(u8, 4 + proof.len + encoded.len);
+                defer a.free(body);
+                std.mem.writeInt(u32, body[0..4], @intCast(proof.len), .little);
+                @memcpy(body[4..][0..proof.len], proof);
+                @memcpy(body[4 + proof.len ..], encoded);
+                const signing: ?auth.Config = if (self.service.internal_service_secret) |secret| .{ .secret = secret, .issuer = self.service.internal_service_issuer orelse return error.Unavailable } else null;
+                var response = try auth.executeRequest(a, self.service.raft.host.http_host.request_executor, .{ .method = .POST, .uri = uri, .body = body, .content_type = "application/octet-stream", .timeout_ms = 5000 }, signing);
+                defer response.deinit(a);
+                if (response.status != 204) return error.Unavailable;
+            },
+        }
+    }
+
+    pub fn acceptForwarded(self: *Backend, a: std.mem.Allocator, body: []const u8) !void {
+        const forwarding = self.forwarding orelse return error.Unavailable;
+        if (body.len < 4 or body.len > max_forward_bytes) return error.InvalidArgument;
+        const size: usize = std.mem.readInt(u32, body[0..4], .little);
+        if (size > max_proof_bytes or size > body.len - 4) return error.InvalidArgument;
+        const encoded = body[4 + size ..];
+        if (encoded.len < 8 or encoded.len > max_command_bytes) return error.InvalidArgument;
+        const revision = std.math.add(u64, std.mem.readInt(u64, encoded[0..8], .little), 1) catch return error.InvalidArgument;
+        var id: [104]u8 = undefined;
+        var proof = record.open(a, forwarding.keys, try proofIdentity(forwarding.scope, revision, &id), body[4..][0..size]) catch return error.Unauthorized;
+        defer proof.deinit(a);
+        if (proof.bytes.len != 40) return error.Unauthorized;
+        const issued = std.mem.readInt(u64, proof.bytes[0..8], .little);
+        const now = time.realtimeNs() / std.time.ns_per_s;
+        if (issued > now +| 30 or now > issued +| 60 or !std.mem.eql(u8, proof.bytes[8..], &try self.commandDigest(encoded))) return error.Unauthorized;
+        const publication = try decodePublication(a, encoded);
+        if (!std.mem.eql(u8, forwarding.scope, publication.scope)) return error.Unauthorized;
+        // Revalidate leadership and decoder readiness through local append. The
+        // caller confirms application by observing the identical encrypted CAS.
+        _ = try self.service.proposeTransitionCommandWithReceipt(.{ .publish_secret_collection = encoded });
+    }
+
     pub fn read(self: *Backend, alloc: std.mem.Allocator, scope: []const u8) !collection.Snapshot {
         try self.service.ensureLinearizableRead();
         const store = self.service.projectedStore() orelse return error.Unavailable;
@@ -83,10 +160,7 @@ pub const Backend = struct {
         var view = try collection.decode(alloc, scope, current);
         defer view.deinit(alloc);
         if (view.revision != before.revision) return error.Conflict;
-        // Raft forwards this ciphertext CAS from followers to the current
-        // leader. Do not require a local leader receipt or replay an ambiguous
-        // proposal. AFSC's random publication ID also distinguishes deletes.
-        self.service.proposeTransitionCommand(.{ .publish_secret_collection = encoded }) catch return error.OutcomeUnknown;
+        self.submit(alloc, scope, before.revision + 1, encoded) catch return error.OutcomeUnknown;
         const deadline = time.monotonicNs() +| 5 * std.time.ns_per_s;
         while (time.monotonicNs() < deadline) {
             self.service.ensureLinearizableReadWithContext(.{ .deadline_ns = deadline }) catch return error.OutcomeUnknown;

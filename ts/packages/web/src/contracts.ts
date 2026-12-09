@@ -1,7 +1,7 @@
 // Copyright 2026 Antfly, Inc. SPDX-License-Identifier: Apache-2.0
 export type WeightPrecision = "q8_0" | "q4_k" | "q4_0" | "fp32" | "fp16_encoder" | "fp16" | "bf16";
 export type Backend = "auto" | "wasm" | "webgpu";
-export type RuntimeArchitecture = "span" | "boundary" | "modernbert" | "embedding";
+export type RuntimeArchitecture = "span" | "boundary" | "modernbert" | "embedding" | "whisper";
 export type ModelFamily =
   | "gliner2"
   | "gliner25"
@@ -9,8 +9,9 @@ export type ModelFamily =
   | "laya"
   | "opendecider"
   | "embedding"
-  | "glide";
-export type InferenceTask = "extract" | "decide" | "embed";
+  | "glide"
+  | "whisper";
+export type InferenceTask = "extract" | "decide" | "embed" | "transcribe";
 export type DecisionKind = "choice" | "multi_choice" | "score" | "predicate";
 export type ModelCapabilities = Readonly<{
   tasks: readonly string[];
@@ -356,12 +357,6 @@ export type CatalogModel = {
   qualification: "pending" | "passed";
   license: string;
 };
-/** @deprecated Use WeightPrecision. */
-export type Precision = WeightPrecision;
-/** @deprecated Use InferenceProgress. */
-export type Progress = InferenceProgress;
-/** @deprecated Use InferenceRequest. */
-export type Request = InferenceRequest;
 
 /** The native /decisions named-question contract. */
 export type EmbeddingDecisionOptions = {
@@ -467,6 +462,13 @@ export type EmbeddingResponse = {
   embeddings: number[][];
   usage: { input_tokens: number; output_tokens: number };
 };
+/** Text-only greedy transcription of one audio window, at most 30 seconds.
+ * The default budget is 96 new tokens, bounded by the model's target positions. */
+export type TranscribeRequest = {
+  audio: Blob | ArrayBuffer | Uint8Array;
+  max_tokens?: number;
+};
+export type TranscribeResponse = { text: string };
 export type ModelInspection = {
   family: ModelFamily;
   architecture: RuntimeArchitecture | "embedding";

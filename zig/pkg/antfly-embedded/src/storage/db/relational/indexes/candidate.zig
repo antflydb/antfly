@@ -169,6 +169,9 @@ fn validateSchemaDelta(alloc: Allocator, before_json: []const u8, after_json: []
     var after = try std.json.parseFromSlice(Value, alloc, after_json, .{ .max_value_len = max_schema_bytes });
     defer after.deinit();
     if (before.value != .object or after.value != .object) return error.InvalidIndexPublicationCandidate;
+    try @import("../../../../schema/binding_history.zig").validateSuccessor(after.arena.allocator(), before.value.object, before_json, after.value.object, after_json);
+    @import("../../../../schema/binding_history.zig").removeBindingHistory(&before.value.object);
+    @import("../../../../schema/binding_history.zig").removeBindingHistory(&after.value.object);
     for ([_]bool{ false, true }) |reverse| {
         const left = if (reverse) after.value else before.value;
         const right = if (reverse) before.value else after.value;
@@ -222,6 +225,44 @@ test "relational index candidate owns its native catalogs after request memory i
 const test_after =
     \\{"version":2,"storage_mode":"relational","default_type":"row","checks":[{"name":"positive","column":"id","op":"gt","value":0}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"},"email":{"type":"string"}},"additionalProperties":false}}},"relational_indexes":[{"name":"email_idx","keys":[{"column":"email"}]}],"unique_constraints":[{"name":"email_idx","origin":"index","columns":["email"]}]}
 ;
+
+test "relational index candidate preserves lineage for columns with numeric schema constraints" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const property = "\"type\":\"integer\"";
+    const bounded = property ++ ",\"minimum\":7";
+    const before = try std.mem.replaceOwned(u8, a, test_before, property, bounded);
+    const after = try std.mem.replaceOwned(u8, a, test_after, property, bounded);
+    // Catalog publication retains the original spelling of JSON numbers.
+    var published = try std.json.parseFromSliceLeaky(Value, a, after, .{ .parse_numbers = false });
+    try @import("../../../../schema/binding_history.zig").stampSchemaLifetimes(a, &published.object, before, 2);
+    try std.testing.expect(published.object.contains("x-antfly-column-lineage"));
+    try validateSchemaDelta(a, before, try std.json.Stringify.valueAlloc(a, published, .{}), "email_idx");
+}
+
+test "relational index candidate validates inherited column and index history" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const history = @import("../../../../schema/binding_history.zig");
+    var prior = try std.json.parseFromSliceLeaky(Value, a, test_after, .{});
+    try history.stampSchemaLifetimes(a, &prior.object, test_before, 2);
+    const prior_json = try std.json.Stringify.valueAlloc(a, prior, .{});
+    var next = try std.json.parseFromSliceLeaky(Value, a, prior_json, .{});
+    try next.object.put(a, "version", .{ .integer = 3 });
+    history.removeBindingHistory(&next.object);
+    try history.stampSchemaLifetimes(a, &next.object, prior_json, 3);
+    try history.validateSuccessor(a, prior.object, prior_json, next.object, try std.json.Stringify.valueAlloc(a, next, .{}));
+    for ([_][]const u8{ "x-antfly-column-lineage", "x-antfly-index-lifetimes" }) |field| {
+        const valid = next.object.get(field).?;
+        try std.testing.expect(next.object.orderedRemove(field));
+        try std.testing.expectError(error.InvalidIndexPublicationCandidate, history.validateSuccessor(a, prior.object, prior_json, next.object, try std.json.Stringify.valueAlloc(a, next, .{})));
+        try next.object.put(a, field, .{ .integer = 0 });
+        try std.testing.expectError(error.InvalidIndexPublicationCandidate, history.validateSuccessor(a, prior.object, prior_json, next.object, try std.json.Stringify.valueAlloc(a, next, .{})));
+        try next.object.put(a, field, valid);
+    }
+}
 
 fn testWorkerInputAllocations(a: Allocator) !void {
     var prepared = try inputs_mod.Prepared.init(a, .{ .before_json = "{}", .after_json = "{}", .predecessor = "{}", .name = "idx" });

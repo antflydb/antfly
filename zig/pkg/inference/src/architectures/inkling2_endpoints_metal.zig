@@ -22,6 +22,8 @@ const Tensor = tensors.MetalTensor;
 
 pub const Endpoints = struct {
     weights: [5]Tensor,
+    adapter_numerics: bool = false,
+    adapter: ?@import("inkling2_adapter_metal.zig").Factors = null,
     width: u32,
     vocab: u32,
     epsilon: f32,
@@ -58,6 +60,18 @@ pub const Endpoints = struct {
         var count: usize = 0;
         errdefer for (result.weights[0..count]) |*weight| weight.deinit();
         for (&result.weights, dtypes, elements, 0..) |*weight, dtype, len, index| {
+            if (@TypeOf(source) != [5][]const u8 and (index == 0 or index == 4)) {
+                const view = try source.endpointView(index);
+                if (view.conversion == .q8_to_bf16) {
+                    const byte_count = len / 32 * 34;
+                    weight.* = try Tensor.deviceAllocateTyped(a, runtime, .u8, .shared, &.{std.math.cast(i32, byte_count) orelse return error.InvalidShape});
+                    count += 1;
+                    const bytes = if (index == 4) try view.metalProjection(scratch.allocator(), width) else view.raw;
+                    try weight.uploadBytes(bytes[0..byte_count]);
+                    _ = scratch.reset(.free_all);
+                    continue;
+                }
+            }
             const bytes = if (@TypeOf(source) == [5][]const u8) source[index] else try source.endpoint(scratch.allocator(), index);
             const extent = std.math.cast(i32, len) orelse return error.InvalidShape;
             const size = try std.math.mul(usize, len, dtype.byteSize());
@@ -71,15 +85,18 @@ pub const Endpoints = struct {
     }
 
     pub fn deinit(self: *Endpoints) void {
+        if (self.adapter) |*f| f.deinit();
         for (&self.weights) |*weight| weight.deinit();
     }
 
     pub fn embed(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, token: u32, output: *Tensor) !void {
         if (token >= self.vocab) return error.InvalidInkling2Token;
+        if (self.weights[0].dtype == .u8)
+            return metal.indexedRowRmsBf16(runtime, &.{@intCast(token)}, self.vocab, self.width, self.epsilon, &self.weights[0], &self.weights[1], output, self.adapter_numerics);
         const bytes = @as(usize, self.width) * 2;
         var source = try self.weights[0].retainedView(@as(usize, token) * bytes, bytes, &.{@intCast(self.width)});
         defer source.deinit();
-        try metal.rowRmsBf16(runtime, 1, self.width, self.epsilon, &source, &self.weights[1], output);
+        try metal.rowRmsBf16(runtime, 1, self.width, self.epsilon, &source, &self.weights[1], output, self.adapter_numerics);
     }
 
     pub fn embedRows(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, ids: []const i32, output: *Tensor) !void {
@@ -87,13 +104,13 @@ pub const Endpoints = struct {
             if (id < 0 or @as(u32, @intCast(id)) >= self.vocab) return error.InvalidInkling2Token;
         }
         if (ids.len == 1) return self.embed(runtime, @intCast(ids[0]), output);
-        try metal.indexedRowRmsBf16(runtime, ids, self.vocab, self.width, self.epsilon, &self.weights[0], &self.weights[1], output);
+        try metal.indexedRowRmsBf16(runtime, ids, self.vocab, self.width, self.epsilon, &self.weights[0], &self.weights[1], output, self.adapter_numerics);
     }
 
-    pub fn logits(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, blocks: ?*const Tensor, last: *const Tensor, sources: u32, block_stride_rows: u32, block_indices: u32, normalized: *Tensor, output: *Tensor) !void {
-        if (output.dtype != .f32) return error.UnsupportedTensorType;
+    pub fn features(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, rows: u32, blocks: ?*const Tensor, last: *const Tensor, sources: u32, block_stride_rows: u32, block_indices: u32, normalized: *Tensor) !void {
         const mix: metal.ResidualMixBf16 = .{
-            .rows = 1,
+            .ordered_reductions = self.adapter_numerics,
+            .rows = rows,
             .width = self.width,
             .sources = sources,
             .block_stride_rows = block_stride_rows,
@@ -102,11 +119,18 @@ pub const Endpoints = struct {
             .norm_epsilon = self.epsilon,
         };
         try mix.encode(runtime, .{ .blocks = blocks, .last = last, .query = &self.weights[2], .gamma = &self.weights[3] }, normalized);
+    }
+
+    pub fn logits(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, blocks: ?*const Tensor, last: *const Tensor, sources: u32, block_stride_rows: u32, block_indices: u32, normalized: *Tensor, output: *Tensor, scratch: ?*const Tensor) !void {
+        if (output.dtype != .f32) return error.UnsupportedTensorType;
+        try self.features(runtime, 1, blocks, last, sources, block_stride_rows, block_indices, normalized);
+        if (self.adapter) |*f| return f.apply(runtime, normalized, &self.weights[4], output, 1, 1, self.softcap, scratch);
         const head: metal.DenseBf16Projection = .{
             .rows = 1,
             .input_width = self.width,
             .output_width = self.vocab,
             .softcap = self.softcap,
+            .interleaved_q8_0 = self.weights[4].dtype == .u8 and self.width % 128 == 0,
         };
         try head.encode(runtime, normalized, &self.weights[4], output);
     }
@@ -143,7 +167,7 @@ test "Inkling Metal decoder endpoints embed and project vocabulary logits in one
     try std.testing.expectError(error.InvalidInkling2Token, endpoints.embedRows(runtime, &.{ 1, -1 }, &batch));
     try endpoints.embedRows(runtime, &.{ 1, 0, 1 }, &batch);
     try endpoints.embed(runtime, 1, &embedded);
-    try endpoints.logits(runtime, null, &embedded, 1, 1, 0x76543210, &normalized, &logits);
+    try endpoints.logits(runtime, null, &embedded, 1, 1, 0x76543210, &normalized, &logits, null);
     try metal.submitFrame(runtime);
     try metal.waitFrame(runtime);
 

@@ -109,6 +109,17 @@ jobs:
         with:
           ref: ${{ inputs.head_sha || github.sha }}
           persist-credentials: false
+      # An approved PR uses main's workflow with the candidate's package layout.
+      - &grep_package
+        name: Identify the standalone grep package
+        shell: bash
+        run: |
+          contracts=(zig/pkg/*grep*/compatibility.json)
+          if (( ${#contracts[@]} != 1 )) || [[ ! -f ${contracts[0]} || ! ${contracts[0]} =~ ^zig/pkg/([a-z0-9-]+)/compatibility[.]json$ ]]; then
+            echo "Expected one standalone grep compatibility manifest" >&2
+            exit 1
+          fi
+          echo "CI_GREP_CLI=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
       - uses: ./.github/actions/load-toolchain-policy
         id: toolchain
       # Bootstrap must also work when the admitted candidate predates the
@@ -138,35 +149,35 @@ jobs:
         run: |
           test "$(uname -m)" = x86_64
           oracle="$GITHUB_WORKSPACE/zig/.zig-cache/grep-oracle"
-          bash .ci-dependency-policy/scripts/ci/build_grep_oracle.sh "$oracle"
+          bash .ci-dependency-policy/scripts/ci/build_grep_oracle.sh "$oracle" "zig/pkg/$CI_GREP_CLI/compatibility.json"
           echo "$oracle/bin" >> "$GITHUB_PATH"
       - name: Native tests and generated differential campaign
         env:
           DIFFERENTIAL_CASES: ${{ matrix.cases }}
         run: |
-          zig build --build-file zig/build.zig -Dgrep-only=true -Doptimize=fast -Dstrip=true --prefix "$GITHUB_WORKSPACE/zig/zig-out" grep grep-test grep-fixture-build
-          sections=$(readelf -SW zig/zig-out/lib/libantfly-grep-inference-fixture.so)
+          zig build --build-file zig/build.zig -Dgrep-only=true -Doptimize=fast -Dstrip=true --prefix "$GITHUB_WORKSPACE/zig/zig-out" install grep-test grep-fixture-build
+          sections=$(readelf -SW "zig/zig-out/lib/lib${CI_GREP_CLI}-inference-fixture.so")
           if grep -qF '.debug_info ' <<< "$sections"; then
             echo "Grep test fixture retained debug information with -Dstrip=true" >&2
             exit 1
           fi
           mkdir -p zig/zig-out/grep-qualification
-          python3 zig/pkg/antfly-grep/tests/differential.py zig/zig-out/bin/antfly-grep "$(command -v rg)" --seed 116417 --cases "$DIFFERENTIAL_CASES" --output zig/zig-out/grep-qualification/differential.json
+          python3 "zig/pkg/$CI_GREP_CLI/tests/differential.py" "zig/zig-out/bin/$CI_GREP_CLI" "$(command -v rg)" --seed 116417 --cases "$DIFFERENTIAL_CASES" --output zig/zig-out/grep-qualification/differential.json
       - name: Benchmark native CPU and cache configurations
         if: matrix.suite == 'full'
         shell: bash
         run: |
-          python3 zig/pkg/antfly-grep/bench/compare.py zig/zig-out/bin/antfly-grep --extended --codecs --mib 8 --rounds 7 --quiet --output zig/zig-out/grep-qualification/warm.json
-          python3 zig/pkg/antfly-grep/bench/compare.py zig/zig-out/bin/antfly-grep --mib 32 --rounds 7 --cpus 1 --threads 1 --case literal-miss --case buffered-regex --output zig/zig-out/grep-qualification/cpu-one.json --quiet
-          python3 zig/pkg/antfly-grep/bench/compare.py zig/zig-out/bin/antfly-grep --mib 32 --rounds 7 --cpus 1 --cache-mode cold-advice --case literal-miss --case buffered-regex --output zig/zig-out/grep-qualification/cold-advice.json --quiet
+          python3 "zig/pkg/$CI_GREP_CLI/bench/compare.py" "zig/zig-out/bin/$CI_GREP_CLI" --extended --codecs --mib 8 --rounds 7 --quiet --output zig/zig-out/grep-qualification/warm.json
+          python3 "zig/pkg/$CI_GREP_CLI/bench/compare.py" "zig/zig-out/bin/$CI_GREP_CLI" --mib 32 --rounds 7 --cpus 1 --threads 1 --case literal-miss --case buffered-regex --output zig/zig-out/grep-qualification/cpu-one.json --quiet
+          python3 "zig/pkg/$CI_GREP_CLI/bench/compare.py" "zig/zig-out/bin/$CI_GREP_CLI" --mib 32 --rounds 7 --cpus 1 --cache-mode cold-advice --case literal-miss --case buffered-regex --output zig/zig-out/grep-qualification/cold-advice.json --quiet
           for jobs in 1 2 4 8; do
-            python3 zig/pkg/antfly-grep/bench/compare.py zig/zig-out/bin/antfly-grep --repository go/pkg/sdk --threads "$jobs" --rounds 7 --case repository-files --case repository-search --output "zig/zig-out/grep-qualification/workers-$jobs.json" --quiet
+            python3 "zig/pkg/$CI_GREP_CLI/bench/compare.py" "zig/zig-out/bin/$CI_GREP_CLI" --repository go/pkg/sdk --threads "$jobs" --rounds 7 --case repository-files --case repository-search --output "zig/zig-out/grep-qualification/workers-$jobs.json" --quiet
           done
       - name: Verify standalone release contents
         run: |
           python3 -m unittest discover -s scripts/packaging -p test_grep_packaging.py
           python3 -m unittest discover -s scripts/release -p test_grep_release.py
-          python3 scripts/packaging/package_grep_release.py --binary zig/zig-out/bin/antfly-grep --output zig/zig-out/grep-qualification/antfly-grep-linux-x86_64.tar.gz
+          python3 scripts/packaging/package_grep_release.py --binary "zig/zig-out/bin/$CI_GREP_CLI" --output "zig/zig-out/grep-qualification/${CI_GREP_CLI}-linux-x86_64.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -652,7 +663,7 @@ jobs:
     runs-on: arc-antfly-heavy
     # Keep the outer job timeout above the in-step hard watchdog so true hangs
     # produce the watchdog stack dump instead of an opaque GitHub cancellation.
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       # Match ARC's 20 GiB compiler budget inside the 24 GiB pod limit.
       # The current storage claim fits; retain 4 GiB for the runner, driver,
@@ -693,7 +704,7 @@ jobs:
         run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh build-essential pkg-config ca-certificates git curl xz-utils gdb file libopenblas0-pthread
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Install Nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
@@ -761,7 +772,7 @@ jobs:
           grep -q 'run python3 success' "$RUNNER_TEMP/platform-musl.log"
 
       - name: Set up Node for generated source checks
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ts/package.json
 
@@ -988,15 +999,23 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       success() &&
-      !inputs.full_validation &&
+      needs.changes.result == 'success' &&
       needs.admission.result == 'success' &&
       (inputs.pr_number == '' ||
       github.run_attempt == 1) &&
+      (inputs.full_validation ||
+      github.event_name == 'merge_group' ||
+      (github.event_name == 'push' &&
+      github.ref == 'refs/heads/main') ||
+      (inputs.pr_number == '' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.validation_scope == 'all') ||
+      github.event.schedule == '0 8 * * *' ||
       ((inputs.pr_number != '' ||
       github.event.schedule == '0 3 * * 0') &&
       (needs.changes.outputs.zig_tests == 'true' ||
       needs.changes.outputs.model_check == 'true' ||
-      needs.changes.outputs.trace_validate == 'true')) }}
+      needs.changes.outputs.trace_validate == 'true'))) }}
     name: zig-base / wasm
     needs: [admission, changes]
     runs-on: arc-antfly-heavy
@@ -1037,7 +1056,7 @@ jobs:
         run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh build-essential pkg-config ca-certificates git curl xz-utils gdb file libopenblas0-pthread
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Install Nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
@@ -1075,7 +1094,7 @@ jobs:
         run: zig version
 
       - name: Set up Node for WASM tests
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ts/package.json
 
@@ -1094,6 +1113,8 @@ jobs:
           python3 tools/run_bounded_zig_build.py --report reports/wasm-webgpu-build.json build inference-wasm -Dwebgpu=true -Dmetal=false -j1 -freference-trace=30 --summary all
           python3 tools/run_bounded_zig_build.py --report reports/wasm-inference64-build.json build inference-wasm -Dwasm-memory-model=wasm64 -Dmetal=false -j1 -freference-trace=30 --summary all
           cd pkg/inference
+          node --test web/test-webgpu-worker-transfers.mjs
+          python3 ../../tools/run_bounded_zig_build.py --report ../../reports/wasm-compute-build.json build test-wasm-compute -j1 --summary all
           python3 ../../tools/run_bounded_zig_build.py --report ../../reports/wasm-abi32-build.json build wasm -Dwasm=true -j1 --summary all
           node web/test-wasm-abi.mjs wasm32
           python3 ../../tools/run_bounded_zig_build.py --report ../../reports/wasm-abi64-build.json build wasm -Dwasm=true -Dwasm-memory-model=wasm64 -j1 --summary all
@@ -1172,7 +1193,7 @@ jobs:
         run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh build-essential pkg-config ca-certificates git curl xz-utils gdb file libopenblas0-pthread
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       # These are the same large native CAPI test objects as the full gate.
       # Keep the compiler allocator and measured admission profile identical.
@@ -1301,7 +1322,7 @@ jobs:
     name: zig-full / x86_64
     needs: [admission, changes]
     runs-on: arc-antfly-heavy
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       # Same 20 GiB build budget / 4 GiB runner headroom as zig-base-tests.
       ANTFLY_ZIG_MAX_RSS: "21474836480"
@@ -1338,7 +1359,7 @@ jobs:
         run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh build-essential pkg-config ca-certificates git curl xz-utils gdb file
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Install Nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
@@ -1707,13 +1728,13 @@ jobs:
     name: zig-full / build-cache / ${{ matrix.shard }}
     needs: [admission, changes]
     runs-on: arc-antfly-heavy
-    # The production ownership audit includes seven incremental source
-    # mutations: measured cold/read/write phases alone take 35 minutes.
-    timeout-minutes: ${{ matrix.shard == 'storage-ownership' && 90 || 40 }}
+    # The ownership audit cold build took 39 minutes on ARC. Read and write
+    # mutations took another 30 minutes before the remaining rebuilds.
+    timeout-minutes: ${{ matrix.shard == 'storage-ownership' && 180 || 60 }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [runtime-1, runtime-2, storage, storage-ownership]
+        shard: [runtime-1, runtime-2, runtime-3, runtime-4, storage, storage-ownership]
     env:
       ANTFLY_ZIG_MAX_RSS: "21474836480"
       ZIG_LOCAL_CACHE_DIR: /mnt/cache/antfly/zig/${{ github.job }}/${{ github.run_id }}-${{ github.run_attempt }}/zig-local
@@ -1751,7 +1772,7 @@ jobs:
         run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh build-essential pkg-config ca-certificates git curl xz-utils file
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Install Nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
@@ -1798,7 +1819,7 @@ jobs:
         working-directory: zig
         run: |
           cpus=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:8])))')
-          taskset -c "$cpus" python3 -u tools/check_storage_compilation.py --report storage-compilation.json
+          taskset -c "$cpus" python3 -u tools/check_storage_compilation.py --jobs 4 --case-workers 2 --report storage-compilation.json
 
       - name: Upload storage compilation measurements
         if: ${{ always() && matrix.shard == 'storage-ownership' }}
@@ -1870,13 +1891,14 @@ jobs:
       inputs.validation_scope == 'all') ||
       github.event.schedule == '0 8 * * *' )) }}
     name: zig-full
-    needs: [admission, changes, zig-full-tests, zig-build-cache-tests, arm64-codec, grep-qualification]
+    needs: [admission, changes, zig-full-tests, zig-base-wasm, zig-build-cache-tests, arm64-codec, grep-qualification]
     runs-on: arc-antfly-standard-runtime
     steps:
       - name: Verify zig-full shards
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           X86_64_RESULT: ${{ needs.zig-full-tests.result }}
+          WASM_RESULT: ${{ needs.zig-base-wasm.result }}
           BUILD_CACHE_RESULT: ${{ needs.zig-build-cache-tests.result }}
           ARM64_CODEC_RESULT: ${{ needs.arm64-codec.result }}
           GREP_RESULT: ${{ needs.grep-qualification.result }}
@@ -1884,6 +1906,7 @@ jobs:
           set -euo pipefail
           test "$CHANGES_RESULT" = "success"
           test "$X86_64_RESULT" = "success"
+          test "$WASM_RESULT" = "success"
           test "$BUILD_CACHE_RESULT" = "success"
           test "$ARM64_CODEC_RESULT" = "success"
           test "$GREP_RESULT" = "success"
@@ -1930,6 +1953,7 @@ jobs:
           ref: ${{ inputs.head_sha || github.sha }}
           persist-credentials: false
           submodules: true
+      - *grep_package
 
       - name: Sample ARC runner disk use
         uses: ./.github/actions/runner-disk-audit
@@ -1988,7 +2012,7 @@ jobs:
         env:
           FULL_VALIDATION: ${{ inputs.full_validation }}
         run: |
-          artifacts=(zig-out/bin/antfly zig-out/bin/antfly-grep)
+          artifacts=(zig-out/bin/antfly "zig-out/bin/$CI_GREP_CLI")
           if [[ "$FULL_VALIDATION" == "true" ]]; then
             artifacts+=(zig-out/bin/antfly-inference-http-server)
           fi
@@ -2093,10 +2117,10 @@ jobs:
           python-version: ${{ steps.toolchain.outputs.python_build }}
       - name: Set up uv
         if: matrix.sdk == 'python'
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Set up Node
         if: matrix.sdk == 'typescript'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ts/package.json
       - name: Set up pnpm
@@ -2221,7 +2245,7 @@ jobs:
           go-version: ${{ steps.toolchain.outputs.go_version }}
           cache: false
       - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ts/package.json
       - name: Set up Rust
@@ -2233,7 +2257,7 @@ jobs:
         with:
           python-version: ${{ steps.toolchain.outputs.python_build }}
       - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Set up pnpm for Kysely conformance
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -2278,7 +2302,7 @@ jobs:
             scripts/ci
             zig/e2e/antfly
             zig/scripts
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
       - name: Restore common E2E duration history
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -2417,7 +2441,7 @@ jobs:
           ln -s "$cache_root/home-antfly-${{ matrix.suite }}" ~/.antfly
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Compute CPU bound for E2E
         id: e2e_cpus
@@ -2587,7 +2611,7 @@ jobs:
           ln -s "$cache_root/home-antfly-low-fd" ~/.antfly
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Compute CPU bound for E2E
         id: e2e_cpus
@@ -2771,6 +2795,7 @@ jobs:
           ref: ${{ inputs.head_sha || github.sha }}
           persist-credentials: false
           submodules: true
+      - *grep_package
 
       - name: Sample ARC runner disk use
         uses: ./.github/actions/runner-disk-audit
@@ -2830,7 +2855,7 @@ jobs:
         run: python3 tools/run_bounded_zig_build.py --zig zig -- build inference-http-server -Doptimize=ReleaseFast -Dcpu=baseline -Dstrip=true -Dcuda=false --summary all
 
       - name: Package E2E executable
-        run: tar -C zig -czf "${RUNNER_TEMP}/antfly-e2e-full.tar.gz" zig-out/bin/antfly zig-out/bin/antfly-grep zig-out/bin/antfly-inference-http-server
+        run: tar -C zig -czf "${RUNNER_TEMP}/antfly-e2e-full.tar.gz" zig-out/bin/antfly "zig-out/bin/$CI_GREP_CLI" zig-out/bin/antfly-inference-http-server
 
       - name: Upload E2E executable
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -2954,7 +2979,7 @@ jobs:
           ln -s "$home_cache_root/home-antfly-full-${{ matrix.suite }}" ~/.antfly
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Compute CPU bound for E2E
         id: e2e_cpus

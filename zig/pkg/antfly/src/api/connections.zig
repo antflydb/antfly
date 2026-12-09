@@ -550,6 +550,7 @@ fn readInvocationBody(raw: *anyopaque, dest: []u8) !usize {
         .timeout => return error.Timeout,
         .body_too_large => return error.BodyTooLarge,
         .body_capacity_exceeded => return error.BodyCapacityExceeded,
+        .body_buffer_allocation_failed => return error.BodyBufferAllocationFailed,
         .end_of_stream => return 0,
         .failed => return error.BodyReadFailed,
     }
@@ -1490,6 +1491,7 @@ fn resolveModels(
 
     // Pending live fetches after cache lookups and local fast paths.
     var pending = std.ArrayListUnmanaged(struct { index: usize, job: *ModelsJob }).empty;
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(arena);
     defer for (pending.items) |item| item.job.arena_state.deinit();
 
     for (instances, 0..) |instance, i| {
@@ -1574,7 +1576,7 @@ fn resolveModels(
                 .task = "discover",
                 .model = "",
             } else null,
-            .arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+            .arena_state = std.heap.ArenaAllocator.init(scratch.allocator()),
             .cache = cache,
             .cache_key = cache_key,
             .request_started_ns = now_ns,
@@ -1603,7 +1605,7 @@ fn resolveModels(
                     item.job.err = err;
                 };
             }
-            group.await(io) catch {};
+            try group.await(io);
         } else {
             for (pending.items[offset..end]) |item| item.job.run() catch |err| {
                 item.job.err = err;
@@ -1628,7 +1630,7 @@ fn resolveModels(
             }
             outcome = .{ .ok = true, .models = models };
         } else {
-            outcome = .{ .ok = false, .err_name = item.job.cached_err_name orelse @errorName(item.job.err orelse error.Unknown) };
+            outcome = .{ .ok = false, .err_name = if (item.job.cached_err_name) |name| try arena.dupe(u8, name) else @errorName(item.job.err orelse error.Unknown) };
         }
         outcomes[item.index] = outcome;
     }
@@ -1717,6 +1719,7 @@ fn resolveExternalIoProbes(
         job: *ObjectProbeJob,
     };
     var pending = std.ArrayListUnmanaged(Pending).empty;
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(arena);
     defer for (pending.items) |item| item.job.arena_state.deinit();
     const now_ns = platform_time.monotonicNs();
 
@@ -1767,7 +1770,7 @@ fn resolveExternalIoProbes(
         job.* = .{
             .cfg = cfg,
             .timeout_ms = @max(opts.timeout_ms, 1),
-            .arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+            .arena_state = std.heap.ArenaAllocator.init(scratch.allocator()),
             .cache = cache,
             .cache_key = cache_key,
             .request_started_ns = now_ns,
@@ -1790,7 +1793,7 @@ fn resolveExternalIoProbes(
                     item.job.err = err;
                 };
             }
-            group.await(runtime_io) catch {};
+            try group.await(runtime_io);
         } else {
             for (pending.items[offset..end]) |item| item.job.run() catch |err| {
                 item.job.err = err;
@@ -1805,8 +1808,7 @@ fn resolveExternalIoProbes(
             .status = .@"error",
             .err_name = if (item.job.failed_bucket) |bucket_index|
                 try std.fmt.allocPrint(arena, "bucket {s}: {s}", .{ item.job.cfg.buckets[bucket_index], @errorName(err) })
-            else
-                item.job.cached_err_name orelse @errorName(err),
+            else if (item.job.cached_err_name) |name| try arena.dupe(u8, name) else @errorName(err),
         } else .{ .status = .connected };
         connection.status = outcome.status;
         connection.@"error" = outcome.err_name;
@@ -2061,6 +2063,31 @@ test "object probe cache identity covers every bucket and credential source" {
     const credential_key = try objectProbeCacheKeyAlloc(alloc, "archive", first);
     defer alloc.free(credential_key);
     try std.testing.expect(!std.mem.eql(u8, bucket_key, credential_key));
+}
+
+test "httpx inference gateway and object probes retain cached worker errors in the response" {
+    var response = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer response.deinit();
+    const a = response.allocator();
+    var cache = Cache.init(std.testing.allocator);
+    defer cache.deinit();
+    // A refresh bypasses the initial cache lookup. Model a peer completing
+    // its probe after this request started so each worker consumes that result.
+    const failure: Cache.Entry = .{ .ok = false, .captured_at_ns = std.math.maxInt(u64), .err_name = @constCast("cached failure") };
+    var instance: Instance = .{ .provider = .openai, .key = "configured-provider" };
+    try cache.store(try discoveryCacheKeyAlloc(a, &instance, null, &.{}), failure);
+    const outcomes = try resolveModels(a, .{}, &cache, .{ .refresh = true }, &.{&instance});
+    try std.testing.expectEqualStrings(failure.err_name, outcomes[0].?.err_name);
+
+    var config = try common_config.Config.parseFromSlice(std.testing.allocator,
+        \\{"connections":{"archive":{"kind":"external_io","capabilities":["backup.write"],"external_io":{"protocol":"s3","buckets":["archive"]}}}}
+    );
+    defer config.deinit();
+    const cfg = config.connections.get("archive").?.external_io.?;
+    try cache.store(try objectProbeCacheKeyAlloc(a, "archive", cfg), failure);
+    const result = try buildConnectionsResponse(a, .{ .node_config = &config }, &cache, .{ .refresh = true, .probe = true, .types_filter = "external_io" });
+    try std.testing.expectEqual(1, result.connections.len);
+    try std.testing.expectEqualStrings(failure.err_name, result.connections[0].@"error".?);
 }
 
 test "connection filesystem probes use the explicit filesystem authority" {

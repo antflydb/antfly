@@ -9,9 +9,9 @@ from ...client import AuthenticatedClient, Client
 from ...models.document_artifact_publication_failed_error import DocumentArtifactPublicationFailedError
 from ...models.error import Error
 from ...models.hierarchy_cursor_stale_error import HierarchyCursorStaleError
+from ...models.query_request import QueryRequest
 from ...models.query_responses import QueryResponses
 from ...models.retained_query_snapshot_unavailable_error import RetainedQuerySnapshotUnavailableError
-from ...models.stateful_query_request import StatefulQueryRequest
 from ...models.topology_changed_error import TopologyChangedError
 from ...types import File, Response
 
@@ -21,7 +21,7 @@ def _get_kwargs(
     namespace_name: str,
     table_name: str,
     *,
-    body: StatefulQueryRequest | File,
+    body: QueryRequest | File,
 ) -> dict[str, Any]:
     headers: dict[str, Any] = {}
 
@@ -34,7 +34,7 @@ def _get_kwargs(
         ),
     }
 
-    if isinstance(body, StatefulQueryRequest):
+    if isinstance(body, QueryRequest):
         _kwargs["json"] = body.to_dict()
 
         headers["Content-Type"] = "application/json"
@@ -158,7 +158,7 @@ def sync_detailed(
     table_name: str,
     *,
     client: AuthenticatedClient,
-    body: StatefulQueryRequest | File,
+    body: QueryRequest | File,
 ) -> Response[
     Any
     | DocumentArtifactPublicationFailedError
@@ -178,9 +178,7 @@ def sync_detailed(
         database_name (str):
         namespace_name (str):
         table_name (str):
-        body (StatefulQueryRequest): Stateful Antfly query request. Canonical clients use
-            graph_queries; deprecated graph_searches is retained only at the stateful public transport
-            boundary for the v0.2 transition window.
+        body (QueryRequest):
         body (File):
 
     Raises:
@@ -211,7 +209,7 @@ def sync(
     table_name: str,
     *,
     client: AuthenticatedClient,
-    body: StatefulQueryRequest | File,
+    body: QueryRequest | File,
 ) -> (
     Any
     | DocumentArtifactPublicationFailedError
@@ -232,9 +230,7 @@ def sync(
         database_name (str):
         namespace_name (str):
         table_name (str):
-        body (StatefulQueryRequest): Stateful Antfly query request. Canonical clients use
-            graph_queries; deprecated graph_searches is retained only at the stateful public transport
-            boundary for the v0.2 transition window.
+        body (QueryRequest):
         body (File):
 
     Raises:
@@ -260,7 +256,7 @@ async def asyncio_detailed(
     table_name: str,
     *,
     client: AuthenticatedClient,
-    body: StatefulQueryRequest | File,
+    body: QueryRequest | File,
 ) -> Response[
     Any
     | DocumentArtifactPublicationFailedError
@@ -280,9 +276,7 @@ async def asyncio_detailed(
         database_name (str):
         namespace_name (str):
         table_name (str):
-        body (StatefulQueryRequest): Stateful Antfly query request. Canonical clients use
-            graph_queries; deprecated graph_searches is retained only at the stateful public transport
-            boundary for the v0.2 transition window.
+        body (QueryRequest):
         body (File):
 
     Raises:
@@ -311,7 +305,7 @@ async def asyncio(
     table_name: str,
     *,
     client: AuthenticatedClient,
-    body: StatefulQueryRequest | File,
+    body: QueryRequest | File,
 ) -> (
     Any
     | DocumentArtifactPublicationFailedError
@@ -332,9 +326,7 @@ async def asyncio(
         database_name (str):
         namespace_name (str):
         table_name (str):
-        body (StatefulQueryRequest): Stateful Antfly query request. Canonical clients use
-            graph_queries; deprecated graph_searches is retained only at the stateful public transport
-            boundary for the v0.2 transition window.
+        body (QueryRequest):
         body (File):
 
     Raises:

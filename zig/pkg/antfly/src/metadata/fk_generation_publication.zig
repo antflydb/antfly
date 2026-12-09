@@ -781,6 +781,7 @@ pub const InitialCreatePlan = struct {
         return false;
     }
 
+    command_fence: ?@import("../system_catalog/command_fence.zig").Fence = null,
     historical_reference_coverage: bool = false,
     sql_owner: ?@import("antfly_local_sources").system_catalog_privileges.Principal = null,
     id: Id,
@@ -821,7 +822,7 @@ pub const InitialCreatePlan = struct {
     pub fn jsonStringify(self: InitialCreatePlan, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(InitialCreatePlan).@"struct".field_names) |field_name| {
-            const include = if (comptime std.mem.eql(u8, field_name, "partition_birth")) self.partition_birth != null else if (comptime std.mem.eql(u8, field_name, "partition_parent")) self.partition_parent else if (comptime std.mem.eql(u8, field_name, "expected_incarnation")) self.expected_incarnation != null else if (comptime std.mem.eql(u8, field_name, "support_schema_format")) self.support_schema_format != .legacy else if (comptime std.mem.eql(u8, field_name, "creation_copy")) self.creation_copy != null else if (comptime std.mem.eql(u8, field_name, "copy_effects")) self.copy_effects != null else if (comptime std.mem.eql(u8, field_name, "column_sequences")) self.column_sequences.len != 0 else if (comptime std.mem.eql(u8, field_name, "counter_effects")) self.counter_effects != null else if (comptime std.mem.eql(u8, field_name, "sql_owner")) self.sql_owner != null else if (comptime std.mem.eql(u8, field_name, "catalog_coverage")) self.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field_name, "constraint_name_admission")) self.constraint_name_admission != null else if (comptime std.mem.eql(u8, field_name, "historical_reference_coverage")) self.historical_reference_coverage else true;
+            const include = if (comptime std.mem.eql(u8, field_name, "command_fence")) self.command_fence != null else if (comptime std.mem.eql(u8, field_name, "partition_birth")) self.partition_birth != null else if (comptime std.mem.eql(u8, field_name, "partition_parent")) self.partition_parent else if (comptime std.mem.eql(u8, field_name, "expected_incarnation")) self.expected_incarnation != null else if (comptime std.mem.eql(u8, field_name, "support_schema_format")) self.support_schema_format != .legacy else if (comptime std.mem.eql(u8, field_name, "creation_copy")) self.creation_copy != null else if (comptime std.mem.eql(u8, field_name, "copy_effects")) self.copy_effects != null else if (comptime std.mem.eql(u8, field_name, "column_sequences")) self.column_sequences.len != 0 else if (comptime std.mem.eql(u8, field_name, "counter_effects")) self.counter_effects != null else if (comptime std.mem.eql(u8, field_name, "sql_owner")) self.sql_owner != null else if (comptime std.mem.eql(u8, field_name, "catalog_coverage")) self.catalog_coverage != .legacy else if (comptime std.mem.eql(u8, field_name, "constraint_name_admission")) self.constraint_name_admission != null else if (comptime std.mem.eql(u8, field_name, "historical_reference_coverage")) self.historical_reference_coverage else true;
             if (include) {
                 try writer.objectField(field_name);
                 try writer.write(@field(self, field_name));
@@ -831,6 +832,7 @@ pub const InitialCreatePlan = struct {
     }
 
     pub fn validate(self: InitialCreatePlan, alloc: std.mem.Allocator) !void {
+        if (self.command_fence) |fence| try fence.validate();
         if (self.creation_copy) |copy| {
             if (copy.revision != self.expected_catalog_revision) return error.InvalidGenerationPublication;
             try (self.copy_effects orelse return error.InvalidGenerationPublication).validate(alloc, copy, self.child);

@@ -210,6 +210,13 @@ func (c *CollaborationConnector) scanMicrosoftInventory(ctx context.Context, r R
 	scan, scanErr := microsoftDeltaFrom(ctx, c.microsoftGraphClient(), c.microsoftGraphBase(), config.DriveID, snapshot.Bearer, microsoftMaxScanItems, baseline)
 	var resync *ProviderHTTPError
 	if baseline != nil && (errors.Is(scanErr, errMicrosoftScanLimit) || errors.As(scanErr, &resync) && resync.Status == 410) {
+		if c.OnMicrosoftResync != nil {
+			reason := MicrosoftResyncTopologyLimit
+			if !errors.Is(scanErr, errMicrosoftScanLimit) {
+				reason = MicrosoftResyncCursorExpired
+			}
+			c.OnMicrosoftResync(reason)
+		}
 		// Expired cursors or accumulated tombstones can require a fresh graph.
 		// Ignore Location: restart only from the trusted complete root endpoint.
 		scan, scanErr = microsoftRootDelta(ctx, c.microsoftGraphClient(), c.microsoftGraphBase(), config.DriveID, snapshot.Bearer, microsoftMaxScanItems)

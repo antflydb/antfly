@@ -23,6 +23,8 @@ public final class CdcClient {
         try (InputStream stream = Files.newInputStream(Path.of(args[0]))) {
             config.load(stream);
         }
+        String password = System.getenv("QUALIFICATION_DATABASE_PASSWORD");
+        if (password != null) config.setProperty("database.password", password);
         // This runner must never substitute an Antfly-specific connector/plugin.
         if (!"io.debezium.connector.postgresql.PostgresConnector".equals(config.getProperty("connector.class"))
                 || !"pgoutput".equals(config.getProperty("plugin.name"))) {

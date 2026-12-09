@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const producer_identity = @import("../inference/embedding_producer_identity.zig");
 const coverage_identity = @import("../storage/coverage_identity.zig");
 
 /// Private catalog identity for the desired index incarnation. It is assigned
@@ -65,12 +66,153 @@ fn stringifyJsonAlloc(alloc: std.mem.Allocator, value: std.json.Value) ![]u8 {
     return out;
 }
 
+/// Resolve omitted policies at read time so existing catalogs and their
+/// coverage counters retain the same incarnation across an upgrade.
+pub fn embeddingsPolicy(config: std.json.Value, shape: enum { public_index, storage_index }) !Policy {
+    if (config != .object) return error.InvalidCoveragePolicy;
+    if (config.object.get("external")) |external| switch (external) {
+        .bool => |enabled| if (enabled) return .external,
+        // The public translator treats an optional null flag as omitted.
+        .null => if (shape == .storage_index) return error.InvalidCoveragePolicy,
+        else => return error.InvalidCoveragePolicy,
+    };
+    if (config.object.get("coverage_policy")) |policy| return parse(policy);
+
+    // Only a direct document field is optional by default. A translated
+    // storage index also has a top-level field for artifact-backed vectors,
+    // so inspect the generator that actually selects its input.
+    switch (shape) {
+        .public_index => {
+            if (config.object.get("sources")) |sources| {
+                if (sources == .array and sources.array.items.len > 0) return .strict;
+            }
+            if (config.object.contains("embedding_name")) return .strict;
+            return sourcePolicy(config.object.get("field"), config.object.get("template"));
+        },
+        .storage_index => {
+            const generator = config.object.get("generator") orelse return .strict;
+            if (generator != .object) return error.InvalidCoveragePolicy;
+            return sourcePolicy(generator.object.get("source_field"), generator.object.get("source_template"));
+        },
+    }
+}
+
+fn sourcePolicy(field: ?std.json.Value, template: ?std.json.Value) Policy {
+    if (template) |value| if (value != .null) return .strict;
+    const value = field orelse return .strict;
+    return if (value == .string and value.string.len != 0) .partial else .strict;
+}
+
 pub fn parse(value: std.json.Value) !Policy {
     if (value != .string) return error.InvalidCoveragePolicy;
     if (std.mem.eql(u8, value.string, "strict")) return .strict;
     if (std.mem.eql(u8, value.string, "partial")) return .partial;
     if (std.mem.eql(u8, value.string, "best_effort")) return .best_effort;
     return error.InvalidCoveragePolicy;
+}
+
+pub const nested_embedding_retrieval_message = "use embedder.retrieval for query_input_type, document_input_type and query_instruction; keep explicit role overrides and use the fixed Cohere input_type for any missing role";
+
+pub fn recipeFieldErrorMessage(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.UseNestedEmbeddingRetrieval => nested_embedding_retrieval_message,
+        error.UseTypedProducer => "replace producer_json with a producer object",
+        error.UseTypedChunker => "replace chunker_json with a chunker object",
+        error.UseEmbeddingSources => "use sources on the index and source_artifact_name on the embedding enrichment",
+        error.UseGraphTtl => "replace ttl_duration with ttl.duration",
+        error.UseTypedScorer => "replace scorer_json with a scorer object",
+        else => null,
+    };
+}
+
+pub const RecipeAdmission = union(enum) {
+    request,
+    extension_package: std.mem.Allocator,
+
+    pub fn validateRecipe(self: RecipeAdmission, value: std.json.Value) !void {
+        if (value != .object) return;
+        const kind = value.object.get("kind");
+        if (value.object.get("embedder")) |embedder| try validateEmbedderRetrieval(embedder);
+        if (value.object.get("producer")) |producer| try validateProducerRetrieval(self, kind, producer);
+        switch (self) {
+            .request => {
+                if (value.object.contains("producer_json")) return error.UseTypedProducer;
+                if (value.object.contains("chunker_json")) return error.UseTypedChunker;
+                if (value.object.contains("scorer_json")) return error.UseTypedScorer;
+            },
+            .extension_package => |alloc| {
+                // Package members may encode their producer as JSON text.
+                const raw = value.object.get("producer_json") orelse return;
+                const recipe_kind = kind orelse return;
+                if (recipe_kind != .string or !(std.mem.eql(u8, recipe_kind.string, "asset") or
+                    std.mem.eql(u8, recipe_kind.string, "embedding"))) return;
+                if (raw == .object) return validateProducerRetrieval(self, kind, raw);
+                if (raw != .string or raw.string.len == 0) return;
+                const producer = try std.json.parseFromSlice(std.json.Value, alloc, raw.string, .{});
+                defer producer.deinit();
+                try validateProducerRetrieval(self, kind, producer.value);
+            },
+        }
+    }
+
+    pub fn validateIndex(self: RecipeAdmission, value: std.json.Value) !void {
+        if (value != .object) return;
+        if (self == .request) {
+            if (value.object.contains("embedding_name") or value.object.contains("source_artifact_name")) return error.UseEmbeddingSources;
+            if (value.object.contains("ttl_duration")) return error.UseGraphTtl;
+        }
+        try self.validateRecipe(value);
+        if (value.object.get("artifact")) |artifact| try self.validateRecipe(artifact);
+        for ([_][]const u8{ "enrichments", "resolvers" }) |key| {
+            const entries = value.object.get(key) orelse continue;
+            if (entries == .array) for (entries.array.items) |entry| try self.validateRecipe(entry);
+        }
+    }
+};
+
+pub fn validateRecipeFields(value: std.json.Value) !void {
+    return RecipeAdmission.validateRecipe(.request, value);
+}
+
+pub fn validateIndexRecipeFields(value: std.json.Value) !void {
+    return RecipeAdmission.validateIndex(.request, value);
+}
+
+fn validateProducerRetrieval(admission: RecipeAdmission, kind: ?std.json.Value, producer: std.json.Value) !void {
+    if (producer != .object) return;
+    if (kind) |k| {
+        if (k == .string and std.mem.eql(u8, k.string, "embedding")) {
+            // A package may pin an embedding to its executable index owner.
+            // The catalog verifies the parsed identity against that owner.
+            if (admission == .extension_package and try producer_identity.parse(producer) != null) return;
+            try validateEmbedderRetrieval(producer);
+        }
+    }
+    if (producer.object.get("embedder")) |embedder| try validateEmbedderRetrieval(embedder);
+    try validateDecisionProducer(producer);
+}
+
+fn validateDecisionProducer(producer: std.json.Value) !void {
+    if (producer != .object) return;
+    const kind = producer.object.get("type") orelse return;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "decision")) return;
+    const config = producer.object.get("config") orelse return;
+    if (config != .object) return;
+    const embedders = config.object.get("embedders") orelse return;
+    if (embedders != .object) return;
+    var it = embedders.object.iterator();
+    while (it.next()) |entry| try validateEmbedderRetrieval(entry.value_ptr.*);
+}
+
+fn validateEmbedderRetrieval(value: std.json.Value) !void {
+    if (value != .object) return;
+    if (value.object.get("provider")) |provider| {
+        if (provider == .string and std.mem.eql(u8, provider.string, "cohere") and value.object.contains("input_type"))
+            return error.UseNestedEmbeddingRetrieval;
+    }
+    inline for (.{ "query_input_type", "document_input_type", "query_instruction" }) |field| {
+        if (value.object.contains(field)) return error.UseNestedEmbeddingRetrieval;
+    }
 }
 
 pub fn validateIndexConfig(value: std.json.Value) !void {
@@ -186,6 +328,27 @@ pub fn withMissingIncarnationsAlloc(alloc: std.mem.Allocator, indexes_json: []co
         try config.object.put(arena, incarnation_field, .{ .integer = assigned });
     }
     return try stringifyJsonAlloc(alloc, parsed.value);
+}
+
+test "embeddings coverage policy agrees for public and translated storage sources" {
+    const cases = .{
+        .{ .partial, "{\"field\":\"body\"}", "{\"generator\":{\"source_field\":\"body\"}}" },
+        .{ .partial, "{\"field\":\"body\",\"external\":null}", "{\"generator\":{\"source_field\":\"body\"}}" },
+        .{ .best_effort, "{\"field\":\"body\",\"external\":null,\"coverage_policy\":\"best_effort\"}", "{\"generator\":{\"source_field\":\"body\"},\"coverage_policy\":\"best_effort\"}" },
+        .{ .strict, "{\"template\":\"{{body}}\"}", "{\"generator\":{\"source_field\":\"body\",\"source_template\":\"{{body}}\"}}" },
+        .{ .strict, "{\"sources\":[{\"artifact\":\"v\"}]}", "{\"field\":\"body\",\"sources\":[{\"artifact\":\"v\"}]}" },
+        .{ .strict, "{\"field\":\"body\",\"embedding_name\":\"v\"}", "{\"field\":\"body\",\"embedding_name\":\"v\"}" },
+        .{ .strict, "{\"field\":\"body\",\"coverage_policy\":\"strict\"}", "{\"generator\":{\"source_field\":\"body\"},\"coverage_policy\":\"strict\"}" },
+        .{ .external, "{\"external\":true}", "{\"field\":\"embedding\",\"external\":true}" },
+    };
+    inline for (cases) |case| {
+        const public = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case[1], .{});
+        defer public.deinit();
+        const storage = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case[2], .{});
+        defer storage.deinit();
+        try std.testing.expectEqual(@as(Policy, case[0]), try embeddingsPolicy(public.value, .public_index));
+        try std.testing.expectEqual(@as(Policy, case[0]), try embeddingsPolicy(storage.value, .storage_index));
+    }
 }
 
 test "coverage policy accepts only the public embeddings contract" {

@@ -313,3 +313,324 @@ not cold HTTP-request latency. Memory peaks are sampled every 20 ms.
 These results qualify the pinned text checkpoints and this fixture on the L4.
 A100 and Metal execution have not been tested as part of this CUDA work.
 Vision, loop, and NVFP4 checkpoints remain outside the implementation.
+
+## CUDA decision-readout fine-tuning
+
+`antfly inference finetune train glide job.json` trains the 255-by-hidden
+decision weight for a text checkpoint. It renders and tokenizes each example
+with the serving pipeline and runs the frozen encoder or decoder on CUDA in
+batches of up to 32 examples and 4,096 padded tokens. A longer prompt runs
+alone. Within a batch the trainer uses serving's length order and pooling
+positions, then restores the original dataset order before caching one hidden
+row per example in host memory. Each optimizer step uses FP32 CUDA matrix products for the logits and weight gradient, the
+checkpoint temperature and active option count for mean cross-entropy on the
+host, and the resident CUDA AdamW implementation shared with GLiNER 2.5.
+The training split's largest option count sets the number of readout rows in
+AdamW for the entire job. This preserves momentum across batches with fewer
+choices. Zero weight decay allows the trainer to copy every unused row directly
+from the base checkpoint when exporting the full 255-row serving head.
+Evaluation supports its own option count. Training uses dataset order and
+includes the final partial batch in each epoch. A prompt that appears in both splits after
+tokenization is rejected.
+
+Job paths should be absolute when using the standalone Zig build step.
+
+```json
+{
+  "model_dir": "/models/GLiDE-0.4B",
+  "train_file": "/data/train.jsonl",
+  "eval_file": "/data/heldout.jsonl",
+  "output_dir": "/runs/glide-readout",
+  "epochs": 3,
+  "batch_size": 8,
+  "learning_rate": 0.0001
+}
+```
+
+Each JSONL line contains one text decision and a zero-based target option.
+Options can have different descriptions and counts across examples.
+
+```json
+{"text":"My package has not arrived.","instruction":"Choose the support queue.","options":[{"key":"billing","description":"Payments and refunds"},{"key":"delivery","description":"Shipping and tracking"}],"target":1}
+```
+
+A successful run publishes a fresh output directory containing
+`readout.safetensors` and `report.json`. Install the exported sidecar in a
+copy of the same base checkpoint to serve it. The report gives mean NLL and
+correct/total counts for the train and held-out splits, before training and
+after reloading the exported weights with the serving head loader.
+Set `ANTFLY_GLIDE_TRAIN_TIMING=1` for a timing line on stderr. It reports
+nanoseconds for reading both splits and extracting their features, followed
+by nanoseconds for the synchronized optimizer loop and its update count.
+Time the executable separately to include model loading, evaluation and export.
+
+For numerical qualification, set `"capture_trajectory": true` in the job.
+This additionally saves the frozen features, each batch gradient and all
+post-update weights. It also captures single-example held-out features so the
+reload check can exercise both serving geometries with the same tolerances.
+Run these commands from the worktree root.
+
+```sh
+(cd zig/pkg/inference && zig build train-glide -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -- /absolute/path/job.json)
+(cd zig/pkg/inference && zig build glide-bench -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast)
+python zig/pkg/inference/scripts/glide/check_readout_training.py /absolute/path/job.json \
+  --serving-benchmark zig/pkg/inference/zig-out/bin/antfly-inference-glide-bench
+```
+
+The oracle requires PyTorch, safetensors and tokenizers. It recomputes every
+update with CPU autograd using the saved backbone features, checks held-out
+metrics, and checks that inactive option rows remain bitwise unchanged.
+The optional serving check builds a temporary copy of the checkpoint with
+the trained sidecar. Fresh CUDA processes check held-out logits and probabilities
+for both the saved batch boundaries and individual prompts.
+
+### Readout qualification on DGX Spark
+
+All three released text checkpoints at the revisions above ran on GB10 with
+driver 580.178.04. The numerical fixture used five mixed two- and three-option
+training examples and three held-out prompts, three epochs, batch size three
+and learning rate 0.0002. The independent CPU oracle used PyTorch 2.14.1+cu130.
+Values below are maximum absolute differences across all six updates per model.
+
+| Model | Gradient vs PyTorch | Updated weight vs PyTorch | Mean batch NLL vs PyTorch | Fresh CUDA inference decisions matched |
+| --- | ---: | ---: | ---: | ---: |
+| GLiDE-0.4B | 5.01e-06 | 1.49e-08 | 7.61e-08 | 3/3 |
+| GLiDE-0.8B | 6.26e-07 | 3.35e-08 | 3.36e-08 | 3/3 |
+| GLiDE-2B | 5.09e-07 | 8.52e-07 | 3.24e-08 | 3/3 |
+
+The oracle checked every element of each gradient and updated weight,
+all 252 unused option rows were bitwise unchanged, and all trained sidecars
+reloaded. The fresh-process check tokenized held-out text independently
+and compared the active logits against those computed from the saved features.
+On the numerical fixture all three models already scored 3/3 before tuning.
+Held-out NLL rose slightly for 0.4B and 0.8B and fell for 2B.
+
+A separate three-class routing fixture used opaque queue codes, 24 training
+tickets and 12 held-out tickets (four per class). Each model trained for 12
+epochs with batch size six, learning rate 0.001 and 48 AdamW updates. The
+reported metrics use the serving readout after reloading its exported weights.
+
+| Model | Held-out correct before → after | Held-out mean NLL before → after |
+| --- | ---: | ---: |
+| GLiDE-0.4B | 5/12 → 7/12 | 1.106 → 0.995 |
+| GLiDE-0.8B | 4/12 → 8/12 | 1.338 → 0.869 |
+| GLiDE-2B | 2/12 → 12/12 | 1.133 → 0.730 |
+
+For a timing comparison, use the same routing job with a fresh output directory
+for each process. The PyTorch baseline batches the frozen backbone, caches its
+features on the GPU, and trains the FP32 readout with fused CUDA AdamW.
+It accepts the routing fixture's uniform option count. Install the optimized
+decoder dependencies listed above, warm each precision once, then alternate
+fresh native and PyTorch processes. Record wall time separately from the
+feature and update times in each runner.
+
+```sh
+python zig/pkg/inference/scripts/glide/bench_readout_training.py /absolute/path/torch-job.json --dtype fp16 --feature-batch 24
+```
+
+The fixtures are in [testdata/finetune/glide](../../testdata/finetune/glide).
+Use the `readout_*` pair for numerical replay and the `routing_*` pair for
+the routing experiment. These checks cover supervised text readout training
+with frozen backbones on GB10. The routing set is a small integration fixture.
+
+For the independent-backbone check, add `--publisher-backbone` to the oracle
+command. Install the reference dependencies from `capture_reference.py` and
+use the pinned checkpoint including its bundled `glide/` Python package and
+chat templates. This check runs the publisher’s FP32 CUDA backbone and prompt
+renderer, then trains a fresh readout with PyTorch on those features. It
+compares active-option probabilities on all five train and three held-out
+examples both before and after training. All **48/48** winning decisions
+matched. The probability gate is 0.01, as in the GLiDE HTTP qualification.
+
+| Model | Maximum probability difference | Maximum final weight difference with independent backbones |
+| --- | ---: | ---: |
+| GLiDE-0.4B | 0.000171 | 3.48e-05 |
+| GLiDE-0.8B | 4.4e-05 | 0.000398 |
+| GLiDE-2B | 1.76e-05 | 6e-05 |
+
+The native inference backbone uses F16 projections with FP32 accumulation.
+The independent-backbone comparison includes this precision difference.
+
+On GB10, mixed-precision GLiDE loads the BF16 tensors into a single aligned
+CUDA allocation. The loader walks the mapped checkpoint in file order and
+populates large source ranges before DMA. It converts projections to FP16
+on-device, checks for nonfinite conversion results, and widens the smaller
+FP32 tensors. The original per-tensor loader handles incompatible formats
+and device allocations that exceed the available contiguous budget.
+
+### GB10 readout training timings before batching
+
+The routing job above ran in three fresh processes per implementation and model,
+after a warmup for each. Process order rotated across trials. The publisher
+baseline used PyTorch 2.14.1+cu130, its default 20 CPU threads, Transformers
+5.24.0, FLA 0.6.0, and causal-conv1d 1.7.0. All runs reloaded the trained
+readout and reported the same held-out correct counts for each model.
+
+| Model | Native job (s) | PyTorch FP16 job (s) | PyTorch BF16 job (s) | Native / FP16 feature pass (s) | Native / FP16 readout update (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.4B | 1.92 | 20.85 | 25.61 | 0.58 / 0.54 | 3.09 / 0.88 |
+| 0.8B | 5.01 | 7.51 | 18.47 | 1.26 / 1.04 | 5.16 / 0.97 |
+| 2B | 8.13 | 6.17 | 34.41 | 1.48 / 0.80 | 6.00 / 1.06 |
+
+Cells are medians. Whole jobs include imports or runtime initialization,
+model load, 36 feature rows, 48 updates, evaluation, export and reload.
+On 0.4B the FP16 publisher loader took a median 18.99 seconds. The Spark was
+shared. Another process used compute resources in 511 of 527 samples, and
+the native 2B mean update time ranged from 0.58 to 6.57 ms across trials.
+
+A separate throughput run repeated both splits 12 times, then trained for
+one epoch. It extracted 432 rows with the same 48 batches in the same order.
+Native extracted each row individually. PyTorch used batches of up to 24.
+These are single observations on repeated prompts.
+
+| Model | Native / PyTorch FP16 job (s) | Native / PyTorch FP16 feature pass (s) |
+| --- | ---: | ---: |
+| 0.4B | 8.75 / 22.87 | 6.88 / 1.59 |
+| 0.8B | 13.44 / 9.16 | 10.23 / 2.85 |
+| 2B | 14.15 / 8.34 | 9.30 / 3.03 |
+
+### GLiDE-2B readout training against PyTorch FP16 on GB10
+
+Wall times below are medians of five fresh-process pairs per cell. Each job
+includes runtime startup, model loading, both feature splits, 48 FP32 AdamW
+updates, evaluation, export, reload and process exit. The 36-row routing
+fixture has 24 training and 12 held-out examples. The 432-row job repeats
+each split 12 times and trains for one epoch. Both use optimizer batches of six.
+The native backbone batches up to 32 rows or 4,096 padded tokens. The publisher
+FP16 CUDA baseline uses 24 feature rows, 20 CPU threads, FLA 0.6.0,
+causal-conv1d 1.7.0 and fused AdamW. Both implementations train only the three
+active readout rows and export all 255. Pass `--active-readout` to the Python
+benchmark to reproduce this comparison. Batch 24 gave the fastest PyTorch
+feature pass among the tested sizes of 24, 32, 64 and 128.
+
+| Checkpoint file cache | Rows | Zig/CUDA job (s) | PyTorch job (s) | Speedup | Zig/CUDA / PyTorch feature pass (s) | Zig/CUDA / PyTorch step (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Warm | 36 | 1.62 | 5.74 | 3.54× | 0.327 / 0.828 | 0.153 / 0.954 |
+| Warm | 432 | 4.25 | 8.03 | 1.89× | 2.960 / 3.073 | 0.153 / 1.017 |
+| Cold | 36 | 4.77 | 6.13 | 1.29× | 0.326 / 0.793 | 0.152 / 1.085 |
+| Cold | 432 | 7.29 | 8.37 | 1.15× | 2.942 / 3.047 | 0.153 / 1.104 |
+
+The run order alternated. Both runtimes had a populated compiler cache. Before
+each warm run the benchmark read the backbone shard. Before each cold run it
+requested eviction of that shard with `POSIX_FADV_DONTNEED`. Linux `mincore`
+verified at least 99.9% and at most 0.1% residency respectively before starting
+each timer. Native finished first in 20 of 20 pairs. Sampling observed other GPU
+compute processes active in 3 of 443 samples. Both implementations scored
+12/12 on the original held-out split and 144/144 on the repeated split.
+
+With PyTorch updating the full readout, five more pairs per condition measured
+warm native/PyTorch medians of 1.62/5.68 s at 36 rows and 4.30/7.97 s at 432 rows.
+
+A separate two-pair experiment enabled CPU page-table population before DMA
+with the rest of the native trainer held fixed. On the 36-row fixture the warm
+job took 1.61–1.79 s with page population and 5.30–5.72 s without it. With a
+cold checkpoint those ranges were 4.87–4.88 s and 7.99–8.73 s. This comparison
+measures file-backed uploads on the Spark. The 432-row result covers repeated
+short routing prompts at the fixture's original lengths.
+
+## CUDA LoRA and QLoRA for the final feed-forward block
+
+Use the same decision JSONL schema and job paths as readout training. Set
+`"method": "lora"` or `"method": "qlora"`. The optional `rank` and `alpha`
+default to 8 and 16. Rank must fit both the hidden and intermediate dimensions.
+The decision head stays frozen. GLiDE-0.4B trains the packed GeGLU input
+projection `Wi` and output projection `Wo` in its final ModernBERT block.
+GLiDE-0.8B and GLiDE-2B train `gate_proj`, `up_proj`, and `down_proj` in
+their final decoder block. Earlier attention and recurrent layers form the
+frozen prefix for this preset.
+
+Each example caches the residual at its checkpoint-specific readout position
+after the last attention operation. The feed-forward block, final normalization,
+and frozen readout run on the resident CUDA training graph. The host computes
+masked, temperature-scaled cross-entropy in FP64 and sends the FP32 logit
+gradient to CUDA. The backward pass traverses the original readout, final normalization,
+residual, output projection, gate, and input projections. The shared LoRA
+injector uses `alpha / rank` scaling. The shared CUDA AdamW optimizer updates
+only the adapter factors. It keeps weights and moments in FP32 and computes
+bias corrections from FP64 hyperparameters. The decoder training graph sums
+contiguous rows in descending warp-lane order for RMS normalization and its
+backward pass.
+
+QLoRA stores all two-dimensional transformer-block projection weights as
+host-resident NF4 codes with FP32 absmax scales per 64 elements. The loader
+expands projections to F16 on demand for the frozen prefix. The active
+feed-forward block keeps FP32 operands for its forward and backward matrix
+products. Embeddings, normalization, recurrent convolutions and the readout
+retain their usual precision. This implementation uses host offload and the
+ordinary CUDA matrix kernels.
+
+The native job exports `adapter_model.safetensors` and `report.json`. Pass the
+original checkpoint, adapter output and a fresh destination to the merge tool
+to create a standalone serving checkpoint. For QLoRA it reconstructs the same
+NF4 base before merging the adapters. The merge and reference tools require
+PyTorch and safetensors. The native training job runs in Zig and CUDA.
+
+```sh
+python zig/pkg/inference/scripts/glide/merge_adapter.py /models/GLiDE-2B /runs/my-adapter /models/adapted-2B
+```
+
+For numerical replay, set `"capture_trajectory": true`. The checker reads the
+original checkpoint, independently reconstructs the active block, and checks
+all adapter gradients, losses, AdamW weights, exported weights, and held-out
+metrics. Supplying the benchmark also exercises a freshly merged checkpoint
+through ordinary batched CUDA inference. The optional publisher check reloads
+the full model in PyTorch FP32, renders the raw examples with the publisher's
+tokenizer and differentiates the final decision batch with live adapters. It
+compares each resulting gradient to the native update, including gradients
+that cross the complete final feed-forward block. Use `--device cuda` to replay
+an independent PyTorch optimizer trajectory on the GPU. For diagnosing a
+long trajectory, `--local-replay` checks each gradient at the exact native
+weights and compares AdamW updates using the same supplied gradients.
+
+```sh
+python zig/pkg/inference/scripts/glide/check_adapter_training.py /absolute/path/job.json \
+  --device cuda --publisher-backbone --benchmark zig/pkg/inference/zig-out/bin/antfly-inference-glide-bench
+```
+
+### Numerical results on the DGX Spark GB10
+
+The CUDA oracle uses PyTorch 2.14.1, FP32 autograd and its default AdamW on
+the GB10. Native and PyTorch start from the same frozen features and initial
+adapter factors. Each then uses its own gradients and AdamW state for the
+entire run. Every element of each adapter gradient and updated weight must
+satisfy `abs(error) <= 2e-5 + 2e-4 * abs(reference)`. The loss tolerances are
+`2e-5` absolute and relative. A separate full-model publisher check starts
+from raw text, and a fresh native serving process loads each merged export.
+
+To reproduce the higher-rate 2B test, use `routing_train.jsonl` and
+`routing_eval.jsonl`, rank 4, alpha 3, batch size 6 and learning rate 0.001.
+Twelve epochs give 48 updates and 24 epochs give 96. Run once per method with
+a fresh output directory and trajectory capture enabled.
+[Qualification fixtures](../../testdata/finetune/glide)
+
+| GLiDE checkpoints | Updates per method | Learning rate | Gradient matrices and updated weight matrices passing vs PyTorch CUDA (each) | Held-out decisions matching after CUDA reload |
+| --- | ---: | ---: | ---: | ---: |
+| 0.4B, 0.8B, 2B | 6 | 0.0002 | 192/192 | 18/18 |
+| 2B | 48 | 0.0001 | 576/576 | 24/24 |
+| 2B | 48 | 0.001 | 576/576 | 24/24 |
+| 2B | 96 | 0.001 | 1,152/1,152 | 24/24 |
+
+Both methods passed 48 and 96 independently evolving CUDA updates on the
+2B routing fixture at `0.001`. The largest absolute gradient differences at
+48 updates were `8.82e-6` for LoRA and `9.30e-6` for QLoRA. At 96 updates
+both merged adapters scored 11/12 on held-out routing, from 2/12 before LoRA
+and 4/12 before QLoRA. The table counts comparisons across runs on the same
+fixtures.
+
+The original FP32 optimizer first exceeded tolerance at updates 40 and 43.
+Using the shared fused AdamW profile with FP64 hyperparameters carried LoRA
+to update 87 and QLoRA to update 72 before their first excursions in a
+96-update control. The release decoder also uses the descending warp reduction
+from the CUDA reference for vectorized contiguous row sums and means. Its
+standalone kernel matched PyTorch bit-for-bit in 32 cases, including unaligned
+row lengths.
+
+The six-update family runs and the 48-update default-rate runs also passed
+independent PyTorch CPU replay. At `0.001`, CPU replay passed the gradient
+checks at native weights and the AdamW checks with identical gradients.
+Independently evolving PyTorch CPU and CUDA trajectories themselves exceeded
+the strict gradient tolerance at updates 41 (LoRA) and 43 (QLoRA) on the
+48-update fixture. Six LoRA gradient elements and two QLoRA gradient elements
+had disjoint CPU and CUDA tolerance intervals, so a single result cannot pass
+both references for those elements. The high-rate independent trajectory
+qualification is specific to CUDA. [Per-run errors, controls, and checkpoint revisions](cuda-gb10-adapter-qualification.json)

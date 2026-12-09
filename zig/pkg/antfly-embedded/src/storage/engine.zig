@@ -97,6 +97,7 @@ pub const VTable = struct {
     scanCypherPinnedSnapshot: *const fn (*DB, Allocator, *DB.CypherPinnedSnapshot, []const u8, []const u8, types.ScanOptions) Outcome(types.ScanResult),
     cypherAdjacencyRoutes: *const fn (*DB, Allocator) Outcome([]const @import("cypher").backend.AdjacencyRoute),
     cypherPinnedAdjacencyRoutes: *const fn (*DB, Allocator, *DB.CypherPinnedSnapshot) Outcome([]const @import("cypher").backend.AdjacencyRoute),
+    cypherArtifactPayload: *const fn (*DB, Allocator, []const u8, ?*DB.CypherPinnedSnapshot) Outcome(?types.LookupResult),
     graphEdgesForCypherPinnedSnapshot: *const fn (*DB, Allocator, *DB.CypherPinnedSnapshot, []const u8, []const u8, []const []const u8, graph_mod.EdgeDirection, ?graph_mod.CypherEdgeScanCursor, graph_mod.EdgePageLimits) Outcome(graph_mod.CypherEdgePage),
     cypherPinnedSnapshotDeinit: *const fn (*DB.CypherPinnedSnapshot) Outcome(void),
     cypherGraphIndexIdentity: *const fn (self: *const DB, alloc: Allocator, index_name: []const u8) Outcome(?@import("cypher").catalog.IndexIdentity),
@@ -687,7 +688,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 83 adds reprocess state to the returned artifact manifest.
 /// Version 84 adds the committed reprocess acceptance and its write option.
 /// Version 85 includes durable retry diagnostics and extraction receipt publication fencing.
-pub const descriptor_version: u32 = 85;
+/// Version 86 carries resumable progress across repair result layouts.
+pub const descriptor_version: u32 = 86;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

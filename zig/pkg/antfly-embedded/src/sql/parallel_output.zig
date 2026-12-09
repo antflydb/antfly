@@ -71,6 +71,7 @@ pub const Pipe = struct {
     manager: *spill.Manager,
     slots: [2]*Block = undefined,
     queue: std.Io.Queue(*Block),
+    readable: std.Io.Event = .unset,
     pending: ?*Block = null,
     current: ?*Block = null,
     index: usize = 0,
@@ -110,56 +111,63 @@ pub const Pipe = struct {
         if (values.len() != keys.len() or values.len() != ordinals.len) return error.InvalidSqlBackendResponse;
         var begin: usize = 0;
         while (begin < values.len()) {
+            const end = begin + @min(64, values.len() - begin);
+            try self.appendWindow(values, keys, ordinals, begin, end);
+            begin = end;
+        }
+    }
+    /// Source identities remain valid across block flushes within this
+    /// immutable producer window. Destination payload pointers do not.
+    fn appendWindow(self: *Pipe, values: Batch, keys: Batch, ordinals: []const u64, start: usize, end: usize) !void {
+        const control = self.manager.workControl();
+        var value_memo = Store.JsonLease.initControlled(self.manager.allocator(), control);
+        defer value_memo.deinit();
+        var key_memo = Store.JsonLease.initControlled(self.manager.allocator(), control);
+        defer key_memo.deinit();
+        defer self.json_hash_bytes +|= value_memo.hashed_bytes +| key_memo.hashed_bytes;
+        var work = std.heap.ArenaAllocator.init(self.manager.allocator());
+        defer work.deinit();
+        var begin = start;
+        while (begin < end) {
             try self.manager.check();
             if (self.pending == null) {
                 self.pending = try Block.create(self.manager.allocator());
                 self.pending.?.target = self.block_bytes;
             }
-            const count = try self.appendCohort(values, keys, ordinals, begin);
-            begin += count;
-            if (begin < values.len() or self.pending.?.bytes >= self.pending.?.target or self.pending.?.ordinals.items.len >= 64) try self.flush();
-        }
-    }
-    /// A memo is scoped to both this producer lease and destination block.
-    /// Counting generations are fresh for each fitting-prefix attempt, while
-    /// hash resolutions and accepted owned payloads survive within the cohort.
-    fn appendCohort(self: *Pipe, values: Batch, keys: Batch, ordinals: []const u64, begin: usize) !usize {
-        const block = self.pending.?;
-        var work = std.heap.ArenaAllocator.init(self.manager.allocator());
-        defer work.deinit();
-        var value_memo = Store.JsonLease.init(self.manager.allocator());
-        defer value_memo.deinit();
-        var key_memo = Store.JsonLease.init(self.manager.allocator());
-        defer key_memo.deinit();
-        defer self.json_hash_bytes +|= value_memo.hashed_bytes +| key_memo.hashed_bytes;
-        var consumed: usize = 0;
-        while (begin + consumed < values.len() and block.ordinals.items.len < 64) {
-            var count = @min(values.len() - begin - consumed, 64 - block.ordinals.items.len);
-            while (true) {
-                _ = work.reset(.retain_capacity);
-                const a = work.allocator();
-                const positions = try a.alloc(usize, count);
-                for (positions, begin + consumed..) |*position, row| position.* = row;
-                const selected = try values.select(a, positions);
-                const selected_keys = try keys.select(a, positions);
-                const bytes = try block.appendBytes(selected, selected_keys, count, &value_memo, &key_memo);
-                if (bytes > block.target -| block.bytes) {
-                    if (count > 1) {
-                        count = @max(1, count / 2);
-                        continue;
+            const block = self.pending.?;
+            fill: while (begin < end and block.ordinals.items.len < 64 and block.bytes < block.target) {
+                var count = @min(end - begin, 64 - block.ordinals.items.len);
+                while (true) {
+                    _ = work.reset(.retain_capacity);
+                    const a = work.allocator();
+                    const positions = try a.alloc(usize, count);
+                    for (positions, begin..) |*position, row| position.* = row;
+                    const selected = try values.select(a, positions);
+                    const selected_keys = try keys.select(a, positions);
+                    const bytes = try block.appendBytes(selected, selected_keys, count, &value_memo, &key_memo);
+                    if (bytes > block.target -| block.bytes) {
+                        if (count > 1) {
+                            count = @max(1, count / 2);
+                            continue;
+                        }
+                        if (block.ordinals.items.len != 0) break :fill;
+                        // Permit one oversized row plus a bounded metadata window;
+                        // duplicates can share it, distinct payloads cannot grow it.
+                        block.target = bytes +| self.block_bytes;
                     }
-                    if (block.ordinals.items.len != 0) return consumed;
-                    // Permit one oversized row plus a bounded metadata window;
-                    // duplicates can share it, distinct payloads cannot grow it.
-                    block.target = bytes +| self.block_bytes;
+                    try block.appendBatch(selected, selected_keys, ordinals[begin..][0..count], bytes, &value_memo, &key_memo);
+                    begin += count;
+                    break;
                 }
-                try block.appendBatch(selected, selected_keys, ordinals[begin + consumed ..][0..count], bytes, &value_memo, &key_memo);
-                consumed += count;
-                break;
             }
-            if (block.bytes >= block.target) break;
+            if (begin < end or block.bytes >= block.target or block.ordinals.items.len >= 64) {
+                if (begin < end) {
+                    value_memo.forgetOwned();
+                    key_memo.forgetOwned();
+                }
+                try self.flush();
+            }
         }
-        return consumed;
     }
     /// Join padding is written column by column; concatenated Datum rows are
     /// needed only when a residual expression actually evaluates them.
@@ -188,6 +196,7 @@ pub const Pipe = struct {
         // Single-element put has unambiguous ownership on cancellation.
         _ = try self.queue.put(self.manager.io, &.{block}, 1);
         self.pending = null;
+        self.readable.set(self.manager.io);
     }
     pub fn finish(self: *Pipe, failure: ?anyerror) void {
         self.flush() catch |err| {
@@ -195,6 +204,7 @@ pub const Pipe = struct {
         };
         self.terminal_error = self.terminal_error orelse failure;
         self.queue.close(self.manager.io);
+        self.readable.set(self.manager.io);
     }
     /// A retained span survives producer and pipe teardown. Consumers release
     /// the span explicitly; successive pulls never invalidate another lease.
@@ -207,10 +217,26 @@ pub const Pipe = struct {
         };
         if (self.current == null) {
             var block: [1]*Block = undefined;
-            _ = self.queue.get(self.manager.io, &block, 1) catch |err| switch (err) {
-                error.Closed => return null,
-                else => return err,
-            };
+            // Single consumer. Reset before probing so a concurrent put or
+            // close always leaves either a queue result or a wakeup.
+            while (true) {
+                self.readable.reset();
+                const count = self.queue.get(self.manager.io, &block, 0) catch |err| switch (err) {
+                    error.Closed => {
+                        try self.manager.check();
+                        return null;
+                    },
+                    else => return err,
+                };
+                if (count != 0) break;
+                self.readable.waitTimeout(self.manager.io, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    else => return err,
+                };
+                try self.manager.check();
+            }
+            errdefer block[0].close();
+            try self.manager.check();
             self.current = block[0];
             self.index = 0;
         }
@@ -236,6 +262,7 @@ pub const Pipe = struct {
     }
     pub fn stop(self: *Pipe) void {
         self.queue.close(self.manager.io);
+        self.readable.set(self.manager.io);
     }
     /// The producer must be joined before destruction.
     pub fn close(self: *Pipe) void {
@@ -386,16 +413,16 @@ test "SQL native worker cohorts share oversized payloads and bound distinct rows
             const key_rows: [64][]const @import("scalar.zig").Datum = @splat(&.{});
             const ordinals: [64]u64 = @splat(0);
             if (distinct) {
-                pipe.pending = try Block.create(manager.allocator());
-                pipe.pending.?.target = pipe.block_bytes;
-                const consumed = try pipe.appendCohort(values, .{ .rows = &key_rows }, &ordinals, 0);
-                try std.testing.expectEqual(@as(usize, 1), consumed);
-                try std.testing.expectEqual(@as(usize, 1), pipe.pending.?.ordinals.items.len);
-                try std.testing.expect(pipe.pending.?.bytes <= pipe.pending.?.target);
+                try pipe.appendBatch(values, .{ .rows = &key_rows }, &ordinals);
                 pipe.finish(null);
-                const view = (try pipe.nextBatch(64)).?;
-                defer view.deinit();
-                try std.testing.expectEqual(@as(usize, 1), view.count);
+                const first = (try pipe.nextBatch(64)).?;
+                defer first.deinit();
+                try std.testing.expectEqual(@as(usize, 1), first.count);
+                const second = (try pipe.nextBatch(64)).?;
+                defer second.deinit();
+                try std.testing.expectEqual(@as(usize, 63), second.count);
+                try std.testing.expectEqualStrings(fixture.distinct.?, (try second.values().encodedJson(0, 0)).?);
+                try std.testing.expectEqual(fixture.text.len * 2, pipe.json_hash_bytes);
             } else {
                 try pipe.appendBatch(values, .{ .rows = &key_rows }, &ordinals);
                 pipe.finish(null);
@@ -413,4 +440,103 @@ test "SQL native worker cohorts share oversized payloads and bound distinct rows
         try Fixture.run(std.testing.allocator, distinct);
         try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{distinct});
     }
+}
+
+test "SQL native output pipe interrupts a single large leased payload before publication" {
+    const Fixture = struct {
+        calls: usize = 0,
+        text: []const u8,
+        fn check(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 12) return error.OriginalPipePayloadCanceled;
+        }
+        fn json(raw: *anyopaque, _: usize, _: usize) !?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.text;
+        }
+        fn cell(_: *anyopaque, _: A, _: usize, _: usize) !@import("scalar.zig").Datum {
+            return error.UnexpectedScalarMaterialization;
+        }
+    };
+    const a = std.testing.allocator;
+    const text = try a.alloc(u8, 256 * 1024);
+    defer a.free(text);
+    @memset(text, 'x');
+    text[0] = '"';
+    text[text.len - 1] = '"';
+    var fixture: Fixture = .{ .text = text };
+    var manager: spill.Manager = .{ .alloc = a, .io = std.testing.io, .context = &fixture, .checkpoint = Fixture.check };
+    defer manager.deinit();
+    const pipe = try Pipe.create(&manager, 8192);
+    defer pipe.close();
+    const values: Batch = .{ .reader = .{ .ptr = &fixture, .read = Fixture.cell, .read_json = Fixture.json, .count = 1, .width = 1 } };
+    try std.testing.expectError(error.OriginalPipePayloadCanceled, pipe.appendBatch(values, .{ .rows = &.{&.{}} }, &.{0}));
+    try std.testing.expectEqual(@as(usize, 12), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 0), pipe.pending.?.ordinals.items.len);
+    try std.testing.expectEqual(@as(usize, 0), pipe.pending.?.values.len);
+}
+
+test "SQL output cancellation wakes a waiting consumer while its producer is paused" {
+    const State = struct {
+        io: std.Io,
+        reading: std.Io.Event = .unset,
+        done: std.Io.Event = .unset,
+        cancelled: std.atomic.Value(bool) = .init(false),
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
+            self.reading.set(self.io);
+        }
+        fn read(self: *@This(), pipe: *Pipe) !void {
+            defer self.done.set(self.io);
+            if (try pipe.nextBatch(1)) |view| {
+                defer view.deinit();
+                return error.UnexpectedRow;
+            }
+        }
+    };
+    const io = std.testing.io;
+    var state = State{ .io = io };
+    var manager: spill.Manager = .{ .alloc = std.testing.allocator, .io = io, .context = &state, .checkpoint = State.check };
+    defer manager.deinit();
+    const pipe = try Pipe.create(&manager, 8192);
+    defer pipe.close();
+    var reader = try io.concurrent(State.read, .{ &state, pipe });
+    errdefer {
+        pipe.stop();
+        _ = reader.await(io) catch {};
+    }
+    state.reading.waitUncancelable(io);
+    const start = std.Io.Timestamp.now(io, .awake);
+    state.cancelled.store(true, .release);
+    try state.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    const elapsed = start.durationTo(std.Io.Timestamp.now(io, .awake));
+    try std.testing.expectError(error.Cancelled, reader.await(io));
+    std.debug.print("SQL output cancel wake {d} us\n", .{@divTrunc(elapsed.toNanoseconds(), 1000)});
+}
+
+test "SQL output cancellation releases a dequeued block before publishing its client lease" {
+    const Check = struct {
+        remaining: ?usize = null,
+        fn run(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.remaining) |*remaining| {
+                if (remaining.* == 0) return error.Cancelled;
+                remaining.* -= 1;
+            }
+        }
+    };
+    var check = Check{};
+    var manager: spill.Manager = .{ .alloc = std.testing.allocator, .io = std.testing.io, .context = &check, .checkpoint = Check.run };
+    defer manager.deinit();
+    const pipe = try Pipe.create(&manager, 8192);
+    defer pipe.close();
+    try pipe.append(.{ .values = &.{@import("scalar.zig").Datum.json(.{ .string = "buffered" })}, .keys = &.{}, .ordinal = 1 });
+    pipe.finish(null);
+    check.remaining = 1; // Admit the pull, then cancel after dequeue.
+    try std.testing.expectError(error.Cancelled, pipe.nextBatch(1));
+    try std.testing.expect(pipe.current == null);
+    check.remaining = null;
+    try std.testing.expect(try pipe.nextBatch(1) == null);
 }

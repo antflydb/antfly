@@ -459,7 +459,7 @@ or:
 {
   "kind": "asset",
   "name": "document_units_v1",
-  "producer_json": {
+  "producer": {
     "type": "document_extraction",
     "config": {
       "routes": []

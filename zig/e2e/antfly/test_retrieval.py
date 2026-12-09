@@ -239,11 +239,7 @@ def test_retrieval_agent_generation_step(backup_api, inference_generator):
                     "api_url": inference_generator,
                     "api_key": "test-key",
                 },
-                "steps": {
-                    "generation": {
-                        "enabled": True,
-                    }
-                },
+                "steps": {"generation": {}},
                 "queries": [
                     {
                         "table": table_name,
@@ -297,7 +293,7 @@ def test_retrieval_agent_inline_eval_step(backup_api, inference_generator):
                     "api_key": "test-key",
                 },
                 "steps": {
-                    "generation": {"enabled": True},
+                    "generation": {},
                     "eval": {
                         "evaluators": [
                             "relevance",
@@ -373,7 +369,7 @@ def test_retrieval_agent_streaming_eval_sse(backup_api, inference_generator):
                 "api_key": "test-key",
             },
             "steps": {
-                "generation": {"enabled": True},
+                "generation": {},
                 "eval": {
                     "evaluators": [
                         "relevance",
@@ -793,8 +789,8 @@ def test_retrieval_agent_tree_search_generation(backup_api, inference_generator)
                                         "beam_width": 2,
                                     },
                                 },
-                                "generation": {"enabled": True},
-                                "followup": {"enabled": True, "count": 2},
+                                "generation": {},
+                                "followup": {"count": 2},
                             },
                             "queries": [
                                 {
@@ -853,17 +849,11 @@ def test_retrieval_agent_classification_confidence_followup(
             },
             "steps": {
                 "classification": {
-                    "enabled": True,
                     "with_reasoning": True,
                 },
-                "generation": {
-                    "enabled": True,
-                },
-                "confidence": {
-                    "enabled": True,
-                },
+                "generation": {},
+                "confidence": {},
                 "followup": {
-                    "enabled": True,
                     "count": 3,
                 },
             },
@@ -909,7 +899,6 @@ def test_retrieval_agent_classification_can_decompose_queries(backup_api):
                 "stream": False,
                 "steps": {
                     "classification": {
-                        "enabled": True,
                         "with_reasoning": True,
                     },
                 },
@@ -958,11 +947,8 @@ def test_retrieval_agent_streaming_sse(backup_api, inference_generator):
                 "api_key": "test-key",
             },
             "steps": {
-                "generation": {
-                    "enabled": True,
-                },
+                "generation": {},
                 "followup": {
-                    "enabled": True,
                     "count": 2,
                 },
             },
@@ -1218,7 +1204,6 @@ def test_retrieval_agent_streaming_probe_progress(backup_api):
             "max_internal_iterations": 3,
             "steps": {
                 "classification": {
-                    "enabled": True,
                     "force_strategy": "simple",
                     "with_reasoning": True,
                 }
@@ -1536,7 +1521,6 @@ def test_retrieval_agent_bounded_agentic_can_probe_ambiguous_candidates(backup_a
             "max_internal_iterations": 3,
             "steps": {
                 "classification": {
-                    "enabled": True,
                     "force_strategy": "simple",
                     "with_reasoning": True,
                 }
@@ -1776,7 +1760,6 @@ def test_retrieval_agent_bounded_agentic_can_fallback_after_a_weak_first_pass(
         "decisions": [{"question_id": "select_query", "answer": 0}],
         "steps": {
             "classification": {
-                "enabled": True,
                 "force_strategy": "simple",
                 "with_reasoning": True,
             }
@@ -1925,7 +1908,6 @@ def test_retrieval_agent_bounded_agentic_can_fallback_after_a_weak_multi_hit_fir
         "decisions": [{"question_id": "select_query", "answer": 0}],
         "steps": {
             "classification": {
-                "enabled": True,
                 "force_strategy": "simple",
                 "with_reasoning": True,
             }

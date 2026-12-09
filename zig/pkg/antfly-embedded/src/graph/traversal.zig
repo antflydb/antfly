@@ -196,36 +196,38 @@ const QueueEntry = struct {
 /// Perform BFS graph traversal from start_key using the given rules.
 /// Caller owns all returned memory (use freeResults to clean up).
 pub fn traverse(alloc: Allocator, graph_index: *GraphIndex, start_key: []const u8, rules: TraversalRules) ![]TraversalResult {
-    const Reader = struct {
-        graph_index: *GraphIndex,
-        now_ns: u64,
-
-        pub fn openEdgeStream(self: @This(), a: Allocator, key: []const u8, kinds: []const []const u8, direction: EdgeDirection) !edge_stream.Stream {
-            return edge_stream.openGraphAt(a, self.graph_index, key, kinds, direction, self.now_ns);
-        }
-
-        pub fn getEdges(self: @This(), a: Allocator, key: []const u8, direction: EdgeDirection) ![]Edge {
-            return try self.graph_index.getEdgesAt(a, key, "", direction, self.now_ns);
-        }
-
-        pub fn getEdgesBoundedForTraversal(
-            self: @This(),
-            a: Allocator,
-            key: []const u8,
-            edge_types: []const []const u8,
-            direction: EdgeDirection,
-            max_edges: usize,
-            max_bytes: usize,
-        ) ![]Edge {
-            return try self.graph_index.getEdgesByTypesBoundedAt(a, key, edge_types, direction, max_edges, max_bytes, self.now_ns);
-        }
-
-        pub fn freeEdges(_: @This(), a: Allocator, edges: []Edge) void {
-            GraphIndex.freeEdges(a, edges);
-        }
-    };
-    return try traverseWithEdgeReader(alloc, Reader{ .graph_index = graph_index, .now_ns = rules.ttl_now_ns orelse graph_index.clock.nowRealtimeNs() }, start_key, rules);
+    return try traverseWithEdgeReader(alloc, GraphIndexEdgeReader{ .graph_index = graph_index, .now_ns = rules.ttl_now_ns orelse graph_index.clock.nowRealtimeNs() }, start_key, rules);
 }
+
+/// The graph index as a traversal edge reader at one TTL instant.
+pub const GraphIndexEdgeReader = struct {
+    graph_index: *GraphIndex,
+    now_ns: u64,
+
+    pub fn openEdgeStream(self: @This(), a: Allocator, key: []const u8, kinds: []const []const u8, direction: EdgeDirection) !edge_stream.Stream {
+        return edge_stream.openGraphAt(a, self.graph_index, key, kinds, direction, self.now_ns);
+    }
+
+    pub fn getEdges(self: @This(), a: Allocator, key: []const u8, direction: EdgeDirection) ![]Edge {
+        return try self.graph_index.getEdgesAt(a, key, "", direction, self.now_ns);
+    }
+
+    pub fn getEdgesBoundedForTraversal(
+        self: @This(),
+        a: Allocator,
+        key: []const u8,
+        edge_types: []const []const u8,
+        direction: EdgeDirection,
+        max_edges: usize,
+        max_bytes: usize,
+    ) ![]Edge {
+        return try self.graph_index.getEdgesByTypesBoundedAt(a, key, edge_types, direction, max_edges, max_bytes, self.now_ns);
+    }
+
+    pub fn freeEdges(_: @This(), a: Allocator, edges: []Edge) void {
+        GraphIndex.freeEdges(a, edges);
+    }
+};
 
 /// Reader-generic traversal over an immutable graph snapshot. The reader owns
 /// the representation-specific edge lookup and cleanup while traversal keeps

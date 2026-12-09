@@ -19,9 +19,8 @@ const DType = @import("../backends/tensor.zig").DType;
 const compat = @import("../io/compat.zig");
 const gguf_mod = @import("../gguf/root.zig");
 const safetensors = @import("safetensors.zig");
-const weight_source_mod = @import("weight_source.zig");
 const manifest_mod = @import("manifest.zig");
-const tensor_store_mod = @import("tensor_store.zig");
+const MappedGguf = @import("mapped_gguf.zig").MappedGguf;
 const c_file = @import("../util/c_file.zig");
 const onnx_data = @import("onnx_data");
 
@@ -110,7 +109,7 @@ pub const TensorAccess = struct {
 
 pub const SafetensorsAccess = struct {
     allocator: std.mem.Allocator,
-    source: *weight_source_mod.SafetensorsSource,
+    source: struct { reader: safetensors.MMapReader },
 
     const vtable = TensorAccess.VTable{
         .getRecord = @ptrCast(&getRecordImpl),
@@ -123,7 +122,7 @@ pub const SafetensorsAccess = struct {
         errdefer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
-            .source = try weight_source_mod.SafetensorsSource.initAbsolute(allocator, path),
+            .source = .{ .reader = try safetensors.MMapReader.openFileAbsolute(allocator, path) },
         };
         return self;
     }
@@ -156,14 +155,14 @@ pub const SafetensorsAccess = struct {
     }
 
     fn deinitSelf(self: *SafetensorsAccess) void {
-        self.source.weightSource().deinit();
+        self.source.reader.deinit();
         self.allocator.destroy(self);
     }
 };
 
 pub const ShardedSafetensorsAccess = struct {
     allocator: std.mem.Allocator,
-    source: *weight_source_mod.ShardedSafetensorsSource,
+    source: *safetensors.ShardedReader,
 
     const vtable = TensorAccess.VTable{
         .getRecord = @ptrCast(&getRecordImpl),
@@ -176,7 +175,7 @@ pub const ShardedSafetensorsAccess = struct {
         errdefer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
-            .source = try weight_source_mod.ShardedSafetensorsSource.initAbsolute(allocator, index_path),
+            .source = try safetensors.ShardedReader.initAbsolute(allocator, index_path),
         };
         return self;
     }
@@ -205,18 +204,18 @@ pub const ShardedSafetensorsAccess = struct {
     }
 
     fn listNamesImpl(self: *ShardedSafetensorsAccess, allocator: std.mem.Allocator) ![][]const u8 {
-        return self.source.weightSource().listNames(allocator);
+        return self.source.listNames(allocator);
     }
 
     fn deinitSelf(self: *ShardedSafetensorsAccess) void {
-        self.source.weightSource().deinit();
+        self.source.deinit();
         self.allocator.destroy(self);
     }
 };
 
 pub const GgufAccess = struct {
     allocator: std.mem.Allocator,
-    store: *tensor_store_mod.GgufStore,
+    store: MappedGguf,
 
     const vtable = TensorAccess.VTable{
         .getRecord = @ptrCast(&getRecordImpl),
@@ -229,7 +228,7 @@ pub const GgufAccess = struct {
         errdefer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
-            .store = try tensor_store_mod.GgufStore.initAbsolute(allocator, path),
+            .store = try MappedGguf.open(allocator, path),
         };
         return self;
     }
@@ -242,7 +241,7 @@ pub const GgufAccess = struct {
         const tensor = gguf_mod.tensor_catalog.Catalog.init(&self.store.parsed).find(name) orelse return error.TensorNotFound;
         const byte_len_u64 = gguf_mod.tensor_types.byteLen(tensor.tensor_type, tensor.dimensions) orelse return error.UnsupportedTensorType;
         const byte_len: usize = @intCast(byte_len_u64);
-        const source = self.store.mmap_region orelse return error.MissingTensorStoreMapping;
+        const source = self.store.region;
         const raw_bytes = try allocator.alloc(u8, byte_len);
         errdefer allocator.free(raw_bytes);
         try c_file.readRegionFromFd(source.fd, raw_bytes, tensor.data_offset);
@@ -273,7 +272,7 @@ pub const GgufAccess = struct {
     }
 
     fn deinitSelf(self: *GgufAccess) void {
-        self.store.tensorStore().deinit();
+        self.store.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 };

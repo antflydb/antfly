@@ -226,11 +226,15 @@ pub const Head = struct {
 
     /// logits[b, o] = sum_h hidden[b, h] * readout[o, h], f32 accumulation.
     pub fn apply(self: *const Head, hidden_rows: []const f32, rows: usize, logits: []f32) !void {
+        return self.applyOptions(hidden_rows, rows, max_options, logits);
+    }
+
+    pub fn applyOptions(self: *const Head, hidden_rows: []const f32, rows: usize, options: usize, logits: []f32) !void {
         const h = self.hidden_size;
-        if (hidden_rows.len != rows * h or logits.len != rows * max_options) return error.InvalidInputShape;
+        if (options == 0 or options > max_options or hidden_rows.len != rows * h or logits.len != rows * options) return error.InvalidInputShape;
         for (0..rows) |r| {
             const x = hidden_rows[r * h ..][0..h];
-            for (0..max_options) |o| {
+            for (0..options) |o| {
                 const w = self.readout[o * h ..][0..h];
                 var acc: @Vector(16, f32) = @splat(0);
                 var i: usize = 0;
@@ -241,7 +245,7 @@ pub const Head = struct {
                 }
                 var sum = @reduce(.Add, acc);
                 while (i < h) : (i += 1) sum += x[i] * w[i];
-                logits[r * max_options + o] = sum;
+                logits[r * options + o] = sum;
             }
         }
     }

@@ -33,11 +33,10 @@ class QueryHierarchy:
     size predictable. The presence of this object selects the canonical contract:
     without `group_by` or `children`, including when the object is empty, direct index
     matches are returned. `ancestors` only controls projected context and never changes result
-    cardinality. Omit `hierarchy` entirely to retain the v0.2-compatible implicit
-    source-grouped result shape.
+    cardinality. Omitting `hierarchy` also returns direct index matches.
 
         Attributes:
-            group_by (HierarchyGroupBy | Unset):
+            group_by (HierarchyGroupBy | Unset): Specify exactly one of `field` or `level`.
             ancestors (HierarchyAncestors | Unset):
             children (HierarchyChildren | Unset):
     """

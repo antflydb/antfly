@@ -790,6 +790,8 @@ class ParallelAuditIsolation(unittest.TestCase):
                         str(report),
                         "--case-workers",
                         "2",
+                        "--jobs",
+                        "2",
                     ],
                 ),
             ):

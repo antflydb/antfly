@@ -1497,12 +1497,12 @@ pub const HttpHost = struct {
             errdefer alloc.destroy(owned);
             if (deps.backend_runtime) |backend_runtime| {
                 if (backend_runtime.raftOutboundIoImpl()) |io_impl| {
-                    owned.initSharedInPlace(alloc, cfg.executor, io_impl);
+                    try owned.initSharedInPlaceFallible(alloc, cfg.executor, io_impl);
                 } else {
-                    owned.initInPlace(alloc, cfg.executor);
+                    try owned.initInPlaceFallible(alloc, cfg.executor);
                 }
             } else {
-                owned.initInPlace(alloc, cfg.executor);
+                try owned.initInPlaceFallible(alloc, cfg.executor);
             }
             errdefer owned.deinit();
             executor = owned;

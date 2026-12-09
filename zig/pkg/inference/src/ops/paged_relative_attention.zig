@@ -24,6 +24,7 @@ pub const Query = struct {
     window: u32 = 0,
     relative_extent: u32,
     score_scale: f32,
+    round_probabilities: bool = false,
 
     pub const Coverage = struct {
         row_heads: u32,

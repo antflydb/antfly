@@ -91,6 +91,51 @@ test "WasmCompute concat decodes packed FP16 weights and validates geometry" {
     try std.testing.expectEqualSlices(f32, &.{ 65536, -1 }, decoded);
 }
 
+test "WasmCompute convolution unfold preserves batches padding stride and packed input layout" {
+    const a = std.testing.allocator;
+    var compute = wasm_compute.WasmCompute.init(a);
+    var cb = compute.computeBackend();
+    defer cb.deinit();
+    const samples = [_]f16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, -1, -2, -3, -4, -5, 2, 4, 6, 8, 10 };
+    const weights = [_]f16{ 1, 2, -1, 3, -2, 1, -2, 1, 2, 1, 3, -1 };
+    try compute.registerShapedWeight("conv.input", &.{ 2, 2, 5 }, std.mem.sliceAsBytes(&samples), .F16);
+    try compute.registerShapedWeight("conv.weight", &.{ 2, 2, 3 }, std.mem.sliceAsBytes(&weights), .F16);
+    const input = try cb.getWeight("conv.input");
+    defer cb.free(input);
+    const weight = try cb.getWeight("conv.weight");
+    defer cb.free(weight);
+    const bias = try cb.fromFloat32(&.{ 0.5, -1 });
+    defer cb.free(bias);
+    const time_major = try cb.primTranspose(input, &.{ 0, 2, 1 }, &.{ 2, 2, 5 });
+    defer cb.free(time_major);
+    const transposed = try cb.toFloat32(time_major, a);
+    defer a.free(transposed);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 6, 2, 7, 3, 8, 4, 9, 5, 10, -1, 2, -2, 4, -3, 6, -4, 8, -5, 10 }, transposed);
+    for ([_]usize{ 1, 2, 3 }) |stride| {
+        const out_time = (5 + 2 - 3) / stride + 1;
+        const direct = try cb.conv1d(input, weight, bias, 2, 2, 2, 5, 3, stride, 1);
+        defer cb.free(direct);
+        const expected_tensor = try cb.primTranspose(direct, &.{ 0, 2, 1 }, &.{ 2, 2, @intCast(out_time) });
+        defer cb.free(expected_tensor);
+        const expected = try cb.toFloat32(expected_tensor, a);
+        defer a.free(expected);
+        for ([_]bool{ false, true }) |major| {
+            const cols = (try cb.conv1dIm2col(if (major) time_major else input, 2, 2, 5, 3, stride, 1, major)) orelse return error.ExpectedIm2col;
+            defer cb.free(cols);
+            const output = try cb.linear(cols, weight, bias, 2 * out_time, 6, 2);
+            defer cb.free(output);
+            const actual = try cb.toFloat32(output, a);
+            defer a.free(actual);
+            try std.testing.expectEqualSlices(f32, expected, actual);
+        }
+    }
+    try std.testing.expectError(error.InvalidShape, cb.conv1dIm2col(input, 2, 3, 5, 3, 1, 1, false));
+    try std.testing.expectError(error.InvalidShape, cb.conv1dIm2col(input, 2, 2, 5, 3, 0, 1, false));
+    try std.testing.expectError(error.InvalidShape, cb.conv1dIm2col(input, 2, 2, 5, 8, 1, 1, false));
+    try std.testing.expectError(error.InvalidShape, cb.primTranspose(input, &.{ 0, 0, 2 }, &.{ 2, 2, 5 }));
+    try std.testing.expectError(error.InvalidShape, cb.primTranspose(input, &.{ 0, 2, 1 }, &.{ 2, 2, 4 }));
+}
+
 // Tiny BERT config: 1 layer, 4 heads, 32-dim, 64 intermediate.
 const test_config = bert_arch.Config{
     .model_type = .bert,

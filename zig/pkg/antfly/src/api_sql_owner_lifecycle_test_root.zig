@@ -41,6 +41,7 @@ test {
     _ = @import("api/sql/catalog/maintenance.zig");
     _ = @import("api/sql/testing/lifecycle/sql_maintenance_lifecycle_integration_test.zig");
     _ = @import("api/sql/execution/statistics_cache.zig");
+    _ = @import("api/sql/execution/schema_cache.zig");
     _ = @import("storage/metadata_raft_apply_client.zig").consumer_tests;
     _ = @import("antfly_local_sources").api_relational_integrity_commit;
     _ = @import("api/table_reads.zig").consumer_tests;

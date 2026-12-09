@@ -8,7 +8,6 @@ from attrs import field as _attrs_field
 
 from ..models.inference_embed_request_encoding_format import InferenceEmbedRequestEncodingFormat
 from ..models.inference_embed_request_error_policy import InferenceEmbedRequestErrorPolicy
-from ..models.inference_embed_request_input_type import InferenceEmbedRequestInputType
 from ..models.inference_embed_request_task_type import InferenceEmbedRequestTaskType
 from ..types import UNSET, Unset
 
@@ -63,9 +62,6 @@ class InferenceEmbedRequest:
                 inside the query instruction wrapper ("Instruct: {instruction}\nQuery:{input}"). Optional for RETRIEVAL_QUERY,
                 which has a model-owned default; required for other non-document task types; rejected for document tasks and
                 models without instruction support.
-            input_type (InferenceEmbedRequestInputType | Unset): Deprecated compatibility alias for task_type.
-                search_query/query map to RETRIEVAL_QUERY; search_document/document map to RETRIEVAL_DOCUMENT; classification
-                and clustering map to their Google task_type equivalents.
             error_policy (InferenceEmbedRequestErrorPolicy | Unset): Controls how dense embedding requests report per-input
                 failures.
                 `fail_fast` preserves OpenAI-compatible all-or-error behavior.
@@ -90,7 +86,6 @@ class InferenceEmbedRequest:
     dimensions: int | Unset = UNSET
     task_type: InferenceEmbedRequestTaskType | Unset = UNSET
     instruction: str | Unset = UNSET
-    input_type: InferenceEmbedRequestInputType | Unset = UNSET
     error_policy: InferenceEmbedRequestErrorPolicy | Unset = InferenceEmbedRequestErrorPolicy.FAIL_FAST
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
@@ -140,10 +135,6 @@ class InferenceEmbedRequest:
 
         instruction = self.instruction
 
-        input_type: str | Unset = UNSET
-        if not isinstance(self.input_type, Unset):
-            input_type = self.input_type.value
-
         error_policy: str | Unset = UNSET
         if not isinstance(self.error_policy, Unset):
             error_policy = self.error_policy.value
@@ -168,8 +159,6 @@ class InferenceEmbedRequest:
             field_dict["task_type"] = task_type
         if instruction is not UNSET:
             field_dict["instruction"] = instruction
-        if input_type is not UNSET:
-            field_dict["input_type"] = input_type
         if error_policy is not UNSET:
             field_dict["error_policy"] = error_policy
 
@@ -256,13 +245,6 @@ class InferenceEmbedRequest:
 
         instruction = d.pop("instruction", UNSET)
 
-        _input_type = d.pop("input_type", UNSET)
-        input_type: InferenceEmbedRequestInputType | Unset
-        if isinstance(_input_type, Unset):
-            input_type = UNSET
-        else:
-            input_type = InferenceEmbedRequestInputType(_input_type)
-
         _error_policy = d.pop("error_policy", UNSET)
         error_policy: InferenceEmbedRequestErrorPolicy | Unset
         if isinstance(_error_policy, Unset):
@@ -279,7 +261,6 @@ class InferenceEmbedRequest:
             dimensions=dimensions,
             task_type=task_type,
             instruction=instruction,
-            input_type=input_type,
             error_policy=error_policy,
         )
 

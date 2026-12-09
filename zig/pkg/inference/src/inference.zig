@@ -81,8 +81,8 @@ test "Gemma4 CUDA host PLE declarations compile" {
     _ = @import("backends/admitted_allocator.zig");
     _ = @import("ops/cuda/host_retirement.zig");
     _ = @import("ops/cuda/buffer.zig");
-    _ = @import("ops/cuda/ple_host.zig");
-    if (build_options.enable_cuda) _ = @import("ops/cuda/ple_host_test.zig");
+    _ = @import("ops/cuda/families/gemma4/ple_host.zig");
+    if (build_options.enable_cuda) _ = @import("ops/cuda/families/gemma4/ple_host_test.zig");
 }
 
 test "generation deadline declarations compile" {
@@ -186,6 +186,7 @@ test {
     // Keep host-only ownership/descriptor tests reachable under narrow filters.
     if (!build_options.enable_wasm) {
         _ = @import("ops/cuda/embedded_module.zig");
+        _ = @import("ops/cuda/pooled_key_mask.zig");
         _ = @import("ops/cuda/audio_execution_plan.zig");
         _ = @import("ops/cuda/bounded_decode_graph.zig");
     }
@@ -333,6 +334,7 @@ test {
     _ = @import("architectures/gemma4_runtime.zig");
     _ = @import("architectures/gemma4_projector.zig");
     _ = @import("architectures/gemma4_multimodal.zig");
+    _ = @import("architectures/diffusion_gemma_session.zig");
     _ = @import("ops/cuda/video.zig");
     _ = @import("pipelines/embedding_gemma2.zig");
     _ = @import("embedding_trace.zig");
@@ -349,6 +351,8 @@ test {
     _ = native_a4b_pack;
     _ = native_backend_choice;
     _ = native_chat;
+    _ = @import("architectures/qwen4_graph.zig");
+    _ = @import("architectures/qwen4_session.zig");
     _ = native_compile;
     _ = native_export;
     _ = native_quantize;
@@ -391,7 +395,7 @@ test {
         _ = cuda_ffn_diff;
         _ = cuda_nvrtc;
         _ = native_compute.cuda;
-        _ = @import("ops/cuda/a4b_prepared_pack.zig");
+        _ = @import("ops/cuda/families/gemma4/a4b_prepared_pack.zig");
         _ = @import("ops/cuda/kernels.zig");
         _ = @import("ops/cuda/encoder_multimodal.zig");
         // Keep focused boundary-kernel tests discoverable without relying on

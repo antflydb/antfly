@@ -7,6 +7,8 @@ from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
 from ..models.full_text_index_stats_index_type import FullTextIndexStatsIndexType
+from ..models.index_readiness_reason import IndexReadinessReason
+from ..models.index_readiness_state import IndexReadinessState
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
@@ -15,8 +17,8 @@ if TYPE_CHECKING:
     from ..models.full_text_index_stats_resolution import FullTextIndexStatsResolution
     from ..models.full_text_index_stats_text_merge import FullTextIndexStatsTextMerge
     from ..models.index_milestones import IndexMilestones
-    from ..models.index_readiness_status import IndexReadinessStatus
     from ..models.index_repair_status import IndexRepairStatus
+    from ..models.index_source_readiness_status import IndexSourceReadinessStatus
 
 
 T = TypeVar("T", bound="FullTextIndexStats")
@@ -27,7 +29,11 @@ class FullTextIndexStats:
     """
     Attributes:
         index_type (FullTextIndexStatsIndexType): Discriminator for the index stats variant.
-        readiness (IndexReadinessStatus | Unset):
+        readiness_state (IndexReadinessState | Unset): Lifecycle state for the desired index incarnation. A failed
+            desired repair may coexist with queryable=true when a separately proven serving incarnation remains available;
+            clients must use the explicit milestone booleans.
+        pending_reasons (list[IndexReadinessReason] | Unset):
+        sources (list[IndexSourceReadinessStatus] | Unset): Per-artifact readiness observations in configuration order.
         incarnation (str | Unset): Opaque identity of the desired index incarnation. Clients may compare it for equality
             but must not interpret its contents.
         target_revision (int | Unset):
@@ -87,7 +93,9 @@ class FullTextIndexStats:
     """
 
     index_type: FullTextIndexStatsIndexType
-    readiness: IndexReadinessStatus | Unset = UNSET
+    readiness_state: IndexReadinessState | Unset = UNSET
+    pending_reasons: list[IndexReadinessReason] | Unset = UNSET
+    sources: list[IndexSourceReadinessStatus] | Unset = UNSET
     incarnation: str | Unset = UNSET
     target_revision: int | Unset = UNSET
     published_revision: int | Unset = UNSET
@@ -141,9 +149,23 @@ class FullTextIndexStats:
     def to_dict(self) -> dict[str, Any]:
         index_type = self.index_type.value
 
-        readiness: dict[str, Any] | Unset = UNSET
-        if not isinstance(self.readiness, Unset):
-            readiness = self.readiness.to_dict()
+        readiness_state: str | Unset = UNSET
+        if not isinstance(self.readiness_state, Unset):
+            readiness_state = self.readiness_state.value
+
+        pending_reasons: list[str] | Unset = UNSET
+        if not isinstance(self.pending_reasons, Unset):
+            pending_reasons = []
+            for pending_reasons_item_data in self.pending_reasons:
+                pending_reasons_item = pending_reasons_item_data.value
+                pending_reasons.append(pending_reasons_item)
+
+        sources: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.sources, Unset):
+            sources = []
+            for sources_item_data in self.sources:
+                sources_item = sources_item_data.to_dict()
+                sources.append(sources_item)
 
         incarnation = self.incarnation
 
@@ -260,8 +282,12 @@ class FullTextIndexStats:
                 "index_type": index_type,
             }
         )
-        if readiness is not UNSET:
-            field_dict["readiness"] = readiness
+        if readiness_state is not UNSET:
+            field_dict["readiness_state"] = readiness_state
+        if pending_reasons is not UNSET:
+            field_dict["pending_reasons"] = pending_reasons
+        if sources is not UNSET:
+            field_dict["sources"] = sources
         if incarnation is not UNSET:
             field_dict["incarnation"] = incarnation
         if target_revision is not UNSET:
@@ -368,18 +394,36 @@ class FullTextIndexStats:
         from ..models.full_text_index_stats_resolution import FullTextIndexStatsResolution
         from ..models.full_text_index_stats_text_merge import FullTextIndexStatsTextMerge
         from ..models.index_milestones import IndexMilestones
-        from ..models.index_readiness_status import IndexReadinessStatus
         from ..models.index_repair_status import IndexRepairStatus
+        from ..models.index_source_readiness_status import IndexSourceReadinessStatus
 
         d = dict(src_dict)
         index_type = FullTextIndexStatsIndexType(d.pop("index_type"))
 
-        _readiness = d.pop("readiness", UNSET)
-        readiness: IndexReadinessStatus | Unset
-        if isinstance(_readiness, Unset):
-            readiness = UNSET
+        _readiness_state = d.pop("readiness_state", UNSET)
+        readiness_state: IndexReadinessState | Unset
+        if isinstance(_readiness_state, Unset):
+            readiness_state = UNSET
         else:
-            readiness = IndexReadinessStatus.from_dict(_readiness)
+            readiness_state = IndexReadinessState(_readiness_state)
+
+        _pending_reasons = d.pop("pending_reasons", UNSET)
+        pending_reasons: list[IndexReadinessReason] | Unset = UNSET
+        if _pending_reasons is not UNSET:
+            pending_reasons = []
+            for pending_reasons_item_data in _pending_reasons:
+                pending_reasons_item = IndexReadinessReason(pending_reasons_item_data)
+
+                pending_reasons.append(pending_reasons_item)
+
+        _sources = d.pop("sources", UNSET)
+        sources: list[IndexSourceReadinessStatus] | Unset = UNSET
+        if _sources is not UNSET:
+            sources = []
+            for sources_item_data in _sources:
+                sources_item = IndexSourceReadinessStatus.from_dict(sources_item_data)
+
+                sources.append(sources_item)
 
         incarnation = d.pop("incarnation", UNSET)
 
@@ -509,7 +553,9 @@ class FullTextIndexStats:
 
         full_text_index_stats = cls(
             index_type=index_type,
-            readiness=readiness,
+            readiness_state=readiness_state,
+            pending_reasons=pending_reasons,
+            sources=sources,
             incarnation=incarnation,
             target_revision=target_revision,
             published_revision=published_revision,

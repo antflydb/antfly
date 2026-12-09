@@ -23,3 +23,12 @@ onlyBuiltDependencies:
 
 overrides:
   lodash: 4.18.1
+
+# The Zod resolver imports the consuming form's Zod types and runtime.
+packageExtensions:
+  '@hookform/resolvers@5.4.0':
+    peerDependencies:
+      zod: '^3.25.0 || ^4.0.0'
+    peerDependenciesMeta:
+      zod:
+        optional: true

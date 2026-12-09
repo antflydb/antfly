@@ -59,23 +59,80 @@ func VectorSpaceIdentity(space VectorSpace) string {
 	return "sources:v2:" + hex.EncodeToString(sum[:])
 }
 
+type nativeSourceObservation struct {
+	Artifact string
+	State    string
+	Complete bool
+}
+
+type nativeIndexReadiness struct {
+	State     string
+	Complete  bool
+	Queryable bool
+	Sources   []nativeSourceObservation
+}
+
 type nativeSearchIndex struct {
-	Config map[string]any `json:"config"`
-	Status struct {
-		ResolverReplay *struct {
-			Resolvers []nativeKnowledgeResolver `json:"resolvers"`
-		} `json:"resolver_replay"`
-		Readiness struct {
-			State     string `json:"state"`
-			Complete  bool   `json:"complete"`
-			Queryable bool   `json:"queryable"`
-			Sources   []struct {
-				Artifact string `json:"artifact"`
-				State    string `json:"state"`
-				Complete bool   `json:"complete"`
-			} `json:"sources"`
-		} `json:"readiness"`
-	} `json:"status"`
+	Config map[string]any
+	Status nativeIndexStatus
+}
+
+type nativeIndexStatus struct {
+	ResolverReplay *struct {
+		Resolvers []nativeKnowledgeResolver
+	}
+	Readiness nativeIndexReadiness
+	// Preserve exact revision numbers and the complete per-source fences for
+	// the before/after observation around search and knowledge queries.
+	fence json.RawMessage
+}
+
+func (s *nativeIndexStatus) UnmarshalJSON(raw []byte) error {
+	var wire struct {
+		ResolverReplay *struct{ Resolvers []nativeKnowledgeResolver } `json:"resolver_replay"`
+		Milestones     *struct {
+			Queryable struct{ Reached bool }
+			Complete  struct{ Reached bool }
+		}
+		State       string `json:"readiness_state"`
+		Incarnation json.RawMessage
+		Target      json.RawMessage `json:"target_revision"`
+		Published   json.RawMessage `json:"published_revision"`
+		Sources     json.RawMessage
+		Pending     json.RawMessage `json:"pending_reasons"`
+		Readiness   json.RawMessage
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	*s = nativeIndexStatus{ResolverReplay: wire.ResolverReplay}
+	if wire.Milestones == nil {
+		// v0.3.x lake and serverless responses can have only the nested observation.
+		if len(wire.Readiness) == 0 {
+			return nil
+		}
+		s.fence = wire.Readiness
+		return json.Unmarshal(wire.Readiness, &s.Readiness)
+	}
+	if wire.State == "" && len(wire.Readiness) > 0 {
+		// Cluster v0.3.x already emits milestones; its per-source evidence
+		// and state are still inside readiness.
+		if err := json.Unmarshal(wire.Readiness, &s.Readiness); err != nil {
+			return err
+		}
+	} else {
+		s.Readiness.State = wire.State
+		if len(wire.Sources) > 0 {
+			if err := json.Unmarshal(wire.Sources, &s.Readiness.Sources); err != nil {
+				return err
+			}
+		}
+	}
+	s.Readiness.Queryable = wire.Milestones.Queryable.Reached
+	s.Readiness.Complete = wire.Milestones.Complete.Reached
+	var err error
+	s.fence, err = json.Marshal([]any{wire.Milestones, wire.State, wire.Incarnation, wire.Target, wire.Published, wire.Sources, wire.Pending, wire.Readiness})
+	return err
 }
 
 func decodeSearchIndex(raw []byte) (nativeSearchIndex, error) {

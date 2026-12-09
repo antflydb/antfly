@@ -16,7 +16,6 @@
 """Documented page browsing uses durable source cursors on both storage engines."""
 
 import base64
-import json
 import os
 from pathlib import Path
 from urllib.parse import quote
@@ -60,18 +59,16 @@ def test_page_unit_cursor_survives_reopen_and_fences_source_changes(storage_engi
                     "kind": "asset",
                     "field": "url",
                     "content_type": "application/json",
-                    "producer_json": json.dumps(
-                        {
-                            "type": "document_extraction",
-                            "config": {
-                                "source": {
-                                    "filename_field": "filename",
-                                    "content_type_field": "mime_type",
-                                    "version_field": "version",
-                                },
+                    "producer": {
+                        "type": "document_extraction",
+                        "config": {
+                            "source": {
+                                "filename_field": "filename",
+                                "content_type_field": "mime_type",
+                                "version_field": "version",
                             },
-                        }
-                    ),
+                        },
+                    },
                 },
             )
             pdf = (
@@ -206,8 +203,7 @@ def test_published_pdf_page_image_hits(embeddinggemma2_model_available):
             {
                 "type": "embeddings",
                 "dimension": 768,
-                "embedding_name": "visual",
-                "field": "url",
+                "sources": [{"artifact": "visual"}],
                 "embedder": {
                     "provider": "antfly",
                     "model": harness.EMBEDDINGGEMMA2_MODEL,
@@ -281,6 +277,8 @@ def test_published_pdf_page_image_hits(embeddinggemma2_model_available):
             page_ids = {f"page:{page:06d}" for page in range(1, pages + 1)}
             for extra in (
                 {},
+                {"hierarchy": {}},
+                {"hierarchy": {"group_by": {"level": "source"}}},
                 {
                     "hierarchy": {
                         "ancestors": {
@@ -305,25 +303,22 @@ def test_published_pdf_page_image_hits(embeddinggemma2_model_available):
                 assert result["status"] == 200, result
                 assert result["profile"]["dense_search"]["raw_hit_count"] == pages
                 hits = result["hits"]["hits"]
-                if extra:
-                    assert len(hits) == pages, result
+                controls = extra.get("hierarchy", {})
+                if "group_by" in controls:
+                    assert [hit["_id"] for hit in hits] == ["one"], result
+                    continue
+                assert len(hits) == pages, result
+                if "ancestors" in controls:
                     for hit in hits:
                         ancestors = hit["hierarchy"]["ancestors"]
                         assert ancestors["source"]["document"] == {"filename": filename}
                         assert ancestors["unit"]["document"] == {
                             "unit_id": hit["hierarchy"]["artifact"]["unit_id"]
                         }
-                    assert {hit["hierarchy"]["parent_doc_key"] for hit in hits} == {
-                        "one"
-                    }
-                    assert {
-                        hit["hierarchy"]["artifact"]["unit_id"] for hit in hits
-                    } == page_ids
-                else:
-                    assert [hit["_id"] for hit in hits] == ["one"], result
-                    assert (
-                        hits[0]["hierarchy"]["matched_artifact"]["unit_id"] in page_ids
-                    )
+                assert {hit["hierarchy"]["parent_doc_key"] for hit in hits} == {"one"}
+                assert {
+                    hit["hierarchy"]["artifact"]["unit_id"] for hit in hits
+                } == page_ids
 
             for index in indexes:
                 grouped = api(

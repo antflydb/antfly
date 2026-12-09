@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_gemma4_mtp_preproject_f32
-extern "C" __global__ void termite_gemma4_mtp_preproject_f32(ANTFLY_CUDA_GEMMA4_MTP_PREPROJECT_F32_PARAMS) {
+// native-program:entry antfly_gemma4_mtp_preproject_f32
+extern "C" __global__ void antfly_gemma4_mtp_preproject_f32(ANTFLY_CUDA_GEMMA4_MTP_PREPROJECT_F32_PARAMS) {
     __shared__ float partial[256];
     unsigned int row = blockIdx.x;
     unsigned int tid = threadIdx.x;
@@ -30,20 +30,20 @@ extern "C" __global__ void termite_gemma4_mtp_preproject_f32(ANTFLY_CUDA_GEMMA4_
             first = activation[i];
             second = target_embedding[i];
         }
-        sum += first * termite_mtp_load_preproject_weight(weight, row_base + i, weight_dtype);
-        sum += second * termite_mtp_load_preproject_weight(weight, row_base + backbone_hidden + i, weight_dtype);
+        sum += first * antfly_mtp_load_preproject_weight(weight, row_base + i, weight_dtype);
+        sum += second * antfly_mtp_load_preproject_weight(weight, row_base + backbone_hidden + i, weight_dtype);
     }
     partial[tid] = sum;
     __syncthreads();
     {{selection_score_sum}}
     if (tid == 0u) dst[row] = partial[0];
 }
-// native-program:entry termite_gemma4_mtp_masked_select_f32
-extern "C" __global__ void termite_gemma4_mtp_masked_select_f32(ANTFLY_CUDA_GEMMA4_MTP_MASKED_SELECT_F32_PARAMS) {
-    termite_mtp_masked_select_impl(dst, assistant_hidden, termite_mtp_logits_score{logits}, centroid_weight, token_ordering, hidden_size, vocab_size, num_centroids, top_k, use_inverse_ordering, centroid_weight_dtype);
+// native-program:entry antfly_gemma4_mtp_masked_select_f32
+extern "C" __global__ void antfly_gemma4_mtp_masked_select_f32(ANTFLY_CUDA_GEMMA4_MTP_MASKED_SELECT_F32_PARAMS) {
+    antfly_mtp_masked_select_impl(dst, assistant_hidden, antfly_mtp_logits_score{logits}, centroid_weight, token_ordering, hidden_size, vocab_size, num_centroids, top_k, use_inverse_ordering, centroid_weight_dtype);
 }
-// native-program:entry termite_gemma4_mtp_centroid_scores_hidden_f32
-extern "C" __global__ void termite_gemma4_mtp_centroid_scores_hidden_f32(
+// native-program:entry antfly_gemma4_mtp_centroid_scores_hidden_f32
+extern "C" __global__ void antfly_gemma4_mtp_centroid_scores_hidden_f32(
     float* centroid_scores,
     const float* assistant_hidden,
     const void* centroid_weight,
@@ -59,15 +59,15 @@ extern "C" __global__ void termite_gemma4_mtp_centroid_scores_hidden_f32(
     unsigned int row_base = centroid * hidden_size;
     float sum = 0.0f;
     for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
-        sum += assistant_hidden[i] * termite_mtp_load_preproject_weight(centroid_weight, row_base + i, centroid_weight_dtype);
+        sum += assistant_hidden[i] * antfly_mtp_load_preproject_weight(centroid_weight, row_base + i, centroid_weight_dtype);
     }
     partial[tid] = sum;
     __syncthreads();
     {{selection_score_sum}}
     if (tid == 0u) centroid_scores[centroid] = partial[0];
 }
-// native-program:entry termite_gemma4_mtp_centroid_topk_u32
-extern "C" __global__ void termite_gemma4_mtp_centroid_topk_u32(
+// native-program:entry antfly_gemma4_mtp_centroid_topk_u32
+extern "C" __global__ void antfly_gemma4_mtp_centroid_topk_u32(
     unsigned int* top_centroids,
     const float* centroid_scores,
     unsigned int num_centroids,
@@ -101,8 +101,8 @@ extern "C" __global__ void termite_gemma4_mtp_centroid_topk_u32(
     }
     for (unsigned int i = 0u; i < top_k; ++i) top_centroids[i] = top_ids[i];
 }
-// native-program:entry termite_gemma4_mtp_restricted_lm_head_scores_f32
-extern "C" __global__ void termite_gemma4_mtp_restricted_lm_head_scores_f32(
+// native-program:entry antfly_gemma4_mtp_restricted_lm_head_scores_f32
+extern "C" __global__ void antfly_gemma4_mtp_restricted_lm_head_scores_f32(
     float* partial_values,
     unsigned int* partial_tokens,
     const float* assistant_hidden,
@@ -133,7 +133,7 @@ extern "C" __global__ void termite_gemma4_mtp_restricted_lm_head_scores_f32(
     if (valid) {
         unsigned int row_base = token * hidden_size;
         for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
-            sum += assistant_hidden[i] * termite_mtp_load_preproject_weight(lm_head_weight, row_base + i, lm_head_dtype);
+            sum += assistant_hidden[i] * antfly_mtp_load_preproject_weight(lm_head_weight, row_base + i, lm_head_dtype);
         }
     }
     partial[tid] = sum;
@@ -144,8 +144,8 @@ extern "C" __global__ void termite_gemma4_mtp_restricted_lm_head_scores_f32(
         partial_tokens[candidate] = token;
     }
 }
-// native-program:entry termite_gemma4_mtp_reduce_token_scores_f32
-extern "C" __global__ void termite_gemma4_mtp_reduce_token_scores_f32(
+// native-program:entry antfly_gemma4_mtp_reduce_token_scores_f32
+extern "C" __global__ void antfly_gemma4_mtp_reduce_token_scores_f32(
     unsigned int* dst,
     const float* partial_values,
     const unsigned int* partial_tokens,
@@ -170,8 +170,8 @@ extern "C" __global__ void termite_gemma4_mtp_reduce_token_scores_f32(
 {{selection_index_maximum}}
     if (tid == 0u) dst[0] = block_indices[0];
 }
-// native-program:entry termite_gemma4_mtp_masked_argmax_f32
-extern "C" __global__ void termite_gemma4_mtp_masked_argmax_f32(
+// native-program:entry antfly_gemma4_mtp_masked_argmax_f32
+extern "C" __global__ void antfly_gemma4_mtp_masked_argmax_f32(
     unsigned int* dst,
     const float* logits,
     const float* centroid_logits,
@@ -193,10 +193,10 @@ extern "C" __global__ void termite_gemma4_mtp_masked_argmax_f32(
         return;
     }
 
-    termite_mtp_rank_and_select(dst, termite_mtp_logits_score{logits}, centroid_logits, token_ordering, vocab_size, num_centroids, top_k, use_inverse_ordering, cluster_size);
+    antfly_mtp_rank_and_select(dst, antfly_mtp_logits_score{logits}, centroid_logits, token_ordering, vocab_size, num_centroids, top_k, use_inverse_ordering, cluster_size);
 }
-// native-program:entry termite_gemma4_mtp_verify_commit_u32
-extern "C" __global__ void termite_gemma4_mtp_verify_commit_u32(
+// native-program:entry antfly_gemma4_mtp_verify_commit_u32
+extern "C" __global__ void antfly_gemma4_mtp_verify_commit_u32(
     unsigned int* result,
     const unsigned int* target_choices,
     const long long* draft_tokens,
@@ -228,7 +228,7 @@ extern "C" __global__ void termite_gemma4_mtp_verify_commit_u32(
         if (target_choice == draft) {
             matched_drafts += 1u;
             accepted += 1u;
-            if (termite_gemma4_mtp_token_is_eos_u32(target_choice, eos_token_ids, eos_count)) {
+            if (antfly_gemma4_mtp_token_is_eos_u32(target_choice, eos_token_ids, eos_count)) {
                 hit_eos = 1u;
                 break;
             }
@@ -236,7 +236,7 @@ extern "C" __global__ void termite_gemma4_mtp_verify_commit_u32(
             correction_added = 1u;
             correction_token = target_choice;
             accepted = matched_drafts + 1u;
-            if (termite_gemma4_mtp_token_is_eos_u32(target_choice, eos_token_ids, eos_count)) {
+            if (antfly_gemma4_mtp_token_is_eos_u32(target_choice, eos_token_ids, eos_count)) {
                 hit_eos = 1u;
             }
             break;
@@ -248,7 +248,7 @@ extern "C" __global__ void termite_gemma4_mtp_verify_commit_u32(
         had_bonus = 1u;
         bonus_token = target_choices[draft_count];
         accepted += 1u;
-        if (termite_gemma4_mtp_token_is_eos_u32(bonus_token, eos_token_ids, eos_count)) {
+        if (antfly_gemma4_mtp_token_is_eos_u32(bonus_token, eos_token_ids, eos_count)) {
             hit_eos = 1u;
         }
     } else if (can_bonus != 0u) {
@@ -272,8 +272,8 @@ extern "C" __global__ void termite_gemma4_mtp_verify_commit_u32(
     result[10] = bonus_token;
     result[11] = invalid_model_output;
 }
-// native-program:entry termite_gemma4_a4b_topk_rows_f32
-extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
+// native-program:entry antfly_gemma4_a4b_topk_rows_f32
+extern "C" __global__ void antfly_gemma4_a4b_topk_rows_f32(
     unsigned int* route_ids,
     float* route_weights,
     const float* logits,
@@ -305,7 +305,7 @@ extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
         ids[tid] = valid && !already_selected ? tid : 0xffffffffu;
         __syncthreads();
         for (unsigned int stride = 64u; stride != 0u; stride >>= 1u) {
-            if (tid < stride && termite_a4b_route_better(values[tid + stride], ids[tid + stride], values[tid], ids[tid])) {
+            if (tid < stride && antfly_a4b_route_better(values[tid + stride], ids[tid + stride], values[tid], ids[tid])) {
                 values[tid] = values[tid + stride];
                 ids[tid] = ids[tid + stride];
             }
@@ -323,7 +323,7 @@ extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
         float selected_exp[8];
         const float max_selected = selected_logits[0];
         for (unsigned int slot = 0u; slot < top_k; ++slot) {
-            selected_exp[slot] = termite_a4b_exp_approx_f32(__fsub_rn(selected_logits[slot], max_selected));
+            selected_exp[slot] = antfly_a4b_exp_approx_f32(__fsub_rn(selected_logits[slot], max_selected));
             selected_sum = __fadd_rn(selected_sum, selected_exp[slot]);
         }
         for (unsigned int slot = 0u; slot < top_k; ++slot) {
@@ -334,4 +334,122 @@ extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
             route_weights[(size_t)row * top_k + slot] = weight;
         }
     }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Preserve the 128-entry reduction tree, including the lower-ID tie break.
+extern "C" __global__ void antfly_top8_f32_warp_128(
+    unsigned* route_ids, float* route_weights, const float* logits,
+    const float* expert_scale, unsigned rows, unsigned num_experts, unsigned top_k, float logit_scale) {
+    const unsigned lane = threadIdx.x;
+    float local[4];
+    unsigned local_id[4];
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        local_id[j] = lane + 32 * j;
+        local[j] = __fmul_rn(logits[local_id[j]], logit_scale);
+    }
+    unsigned winner = 0;
+    float score = 0;
+    #pragma unroll
+    for (unsigned slot = 0; slot < 8; ++slot) {
+        float first = local[0], second = local[1];
+        unsigned i = local_id[0], j = local_id[1];
+        if (antfly_a4b_route_better(local[2], local_id[2], first, i)) {
+            first = local[2]; i = local_id[2];
+        }
+        if (antfly_a4b_route_better(local[3], local_id[3], second, j)) {
+            second = local[3]; j = local_id[3];
+        }
+        if (antfly_a4b_route_better(second, j, first, i)) {
+            first = second; i = j;
+        }
+        #pragma unroll
+        for (unsigned stride = 16; stride; stride >>= 1) {
+            const float rhs = __shfl_down_sync(0xffffffffu, first, stride);
+            const unsigned rhs_id = __shfl_down_sync(0xffffffffu, i, stride);
+            if (lane < stride && antfly_a4b_route_better(rhs, rhs_id, first, i)) {
+                first = rhs; i = rhs_id;
+            }
+        }
+        const unsigned selected = __shfl_sync(0xffffffffu, i, 0);
+        const float selected_value = __shfl_sync(0xffffffffu, first, 0);
+        if (lane == slot) { winner = selected; score = selected_value; }
+        #pragma unroll
+        for (unsigned k = 0; k < 4; ++k) {
+            if (local_id[k] == selected) { local[k] = -3.402823466e38f; local_id[k] = 0xffffffffu; }
+        }
+    }
+    float maximum = __shfl_sync(0xffffffffu, score, 0);
+    float weight = antfly_a4b_exp_approx_f32(__fsub_rn(score, maximum));
+    float sum = 0;
+    #pragma unroll
+    for (unsigned k = 0; k < 8; ++k) sum = __fadd_rn(sum, __shfl_sync(0xffffffffu, weight, k));
+    if (lane < 8) {
+        weight = sum > 0 ? weight / sum : 0;
+        route_ids[lane] = winner;
+        route_weights[lane] = expert_scale ? __fmul_rn(weight, expert_scale[winner]) : weight;
+    }
+}
+#endif
+// native-program:entry antfly_probability_top8_f32_128
+extern "C" __global__ void antfly_probability_top8_f32_128(
+    const float *probabilities, uint2 *routes) {
+    __shared__ float scores[128];
+    __shared__ unsigned ranked[8], gathered[8];
+    const unsigned id = threadIdx.x;
+    const float value = probabilities[blockIdx.x * 128u + id];
+    scores[id] = value;
+    const bool invalid = __syncthreads_or(!isfinite(value) || value < 0.f);
+    if (invalid) {
+        if (id < 8) routes[blockIdx.x * 8u + id] = make_uint2(128u, 0u);
+        return;
+    }
+    // Only the best eight ranks matter. Equal probabilities at the cutoff
+    // enter in expert-ID order, including on completely flat rows.
+    unsigned rank = 0;
+    for (unsigned peer = 0; peer < 128 && rank < 8; ++peer) {
+        const float candidate = scores[peer];
+        rank += candidate > value || (candidate == value && peer < id);
+    }
+    if (rank < 8) ranked[rank] = id;
+    __syncthreads();
+    if (id >= 32) return;
+    if (id < 8) {
+        const unsigned expert = ranked[id];
+        const float cutoff = scores[ranked[7]];
+        const bool tied = scores[expert] == cutoff;
+        unsigned slot = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned other = ranked[i];
+            const bool other_tied = scores[other] == cutoff;
+            slot += (other_tied < tied) || (other_tied == tied && other < expert);
+        }
+        gathered[slot] = expert;
+    }
+    __syncwarp();
+    unsigned expert = id < 8 ? gathered[id] : 128u;
+    // The upstream CUDA network swaps equal valid scores on descending
+    // stages. Preserve those swaps and the original 32-lane padding.
+    #pragma unroll
+    for (unsigned span = 2; span <= 32; span *= 2) {
+        #pragma unroll
+        for (unsigned stride = span / 2; stride; stride /= 2) {
+            const unsigned peer = __shfl_xor_sync(0xffffffffu, expert, stride);
+            const unsigned left = (id & stride) ? peer : expert;
+            const unsigned right = (id & stride) ? expert : peer;
+            const bool left_first = right == 128u || (left != 128u && scores[left] > scores[right]);
+            if (left_first != ((id & span) == 0u)) expert = peer;
+        }
+    }
+    const float selected = id < 8 ? scores[expert] : 0.f;
+    float sum = selected;
+    #pragma unroll
+    for (unsigned stride = 4; stride; stride /= 2)
+        sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, stride));
+    const float total = __shfl_sync(0xffffffffu, sum, 0);
+    if (id < 8)
+        routes[blockIdx.x * 8u + id] = total > 0.f
+            ? make_uint2(expert, __float_as_uint(__fdiv_rn(selected, total)))
+            : make_uint2(128u, 0u);
 }

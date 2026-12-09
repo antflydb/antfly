@@ -27,6 +27,7 @@ export interface Session {
 /** Server-only capability. Never expose this interface to browser clients. */
 export interface AuthDatabase {
   connect(): Promise<Session>;
+  executeStatement?(statement: string, parameters?: readonly unknown[]): Promise<Result>;
   listTables(): Promise<string[]>;
   schema(table: string): Promise<unknown>;
   assertConstraints?(table: string): Promise<void>;
@@ -58,6 +59,7 @@ export async function execute(
   sql: string,
   args: readonly unknown[] = []
 ): Promise<Result> {
+  if (db.executeStatement) return assertReady(await db.executeStatement(sql, args));
   const session = await db.connect();
   try {
     return assertReady(await session.execute(sql, args));

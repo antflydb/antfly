@@ -99,13 +99,13 @@ def config(mode, ocr_model, embed_model, consumers=1):
         "type": "field",
         "value": graph["artifact"].pop("field"),
     }
-    producer = graph["artifact"]["producer_json"]
+    producer = graph["artifact"]["producer"]
     producer["config"]["ocr"]["mode"] = mode
     producer["config"]["ocr"]["config"]["model"] = ocr_model
     indexes["document_vectors"]["embedder"]["model"] = embed_model
     for enrichment in indexes["document_text"]["enrichments"]:
         if enrichment["kind"] == "asset":
-            enrichment["producer_json"] = json.dumps(producer)
+            enrichment["producer"] = producer
     return table_with_consumers({"num_shards": 1, "indexes": indexes}, consumers)
 
 

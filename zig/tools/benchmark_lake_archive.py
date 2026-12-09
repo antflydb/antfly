@@ -663,14 +663,14 @@ class Client:
                     self.call("GET", f"/tables/{TABLE}/indexes/{name}")["status"]
                     for name in indexes
                 ]
-                if any(s.get("readiness", {}).get("state") == "failed" for s in states):
+                if any(s.get("readiness_state") == "failed" for s in states):
                     raise RuntimeError(f"Index publication failed: {states}")
                 revisions = {
                     name: state.get("published_revision")
                     for name, state in zip(indexes, states)
                 }
                 queryable = all(
-                    s.get("readiness", {}).get("queryable")
+                    s.get("milestones", {}).get("queryable", {}).get("reached")
                     and revisions[name] is not None
                     for name, s in zip(indexes, states)
                 )

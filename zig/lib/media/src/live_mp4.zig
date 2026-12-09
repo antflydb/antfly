@@ -602,7 +602,8 @@ test "live MP4 reconfiguration is transactional and preserves outstanding old ep
         }
     };
     try Harness.run(a, bytes[0..cursor], bytes[cursor..]);
-    try std.testing.checkAllAllocationFailures(a, Harness.run, .{ bytes[0..cursor], bytes[cursor..] });
+    var stable = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(stable.allocator(), Harness.run, .{ bytes[0..cursor], bytes[cursor..] });
 }
 
 test "live MP4 reconfiguration accepts new SPS and geometry at an explicit epoch boundary" {

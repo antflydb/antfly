@@ -8,6 +8,8 @@ import type {
   DecisionResponse,
   EmbeddingRequest,
   EmbeddingResponse,
+  TranscribeRequest,
+  TranscribeResponse,
   ModelCapabilities,
   ModelInspection,
   ModelFamily,
@@ -47,6 +49,11 @@ type BundleInfo = {
   cpuReason?: string;
   config?: { laya?: { format?: string } };
 };
+type TextRequest =
+  | InferenceRequest
+  | ExtensionInferenceRequest
+  | DecisionRequest
+  | EmbeddingRequest;
 type Runtime = {
   init: (url: string, options: object) => Promise<void>;
   loadExtractionBundle: (
@@ -54,10 +61,18 @@ type Runtime = {
     precision?: WeightPrecision,
     progress?: (p: InferenceProgress) => void
   ) => Promise<BundleInfo>;
+  loadWhisperBundle: (
+    files: BundleFiles,
+    precision?: WeightPrecision,
+    progress?: (p: InferenceProgress) => void
+  ) => Promise<BundleInfo>;
+  transcribe: (
+    request: TranscribeRequest
+  ) => Promise<Omit<RunResult<TranscribeResponse>, "backend">>;
   runExtraction: (
-    request: InferenceRequest | ExtensionInferenceRequest | DecisionRequest | EmbeddingRequest,
+    request: TextRequest,
     validate: boolean,
-    operation?: InferenceTask
+    operation?: Exclude<InferenceTask, "transcribe">
   ) => Promise<Omit<RunResult<unknown>, "backend">>;
   destroy: (reason?: Error) => void;
 };
@@ -403,7 +418,9 @@ export class Inference {
         }
       );
       check();
-      const loaded = await runtime.loadExtractionBundle(files, options.precision, progress);
+      const loaded = await (inspected.architecture === "whisper"
+        ? runtime.loadWhisperBundle(files, options.precision, progress)
+        : runtime.loadExtractionBundle(files, options.precision, progress));
       check();
       this.files = files;
       this.precision = options.precision;
@@ -458,6 +475,13 @@ export class Inference {
   ): Promise<RunResult<EmbeddingResponse>> {
     return this.execute(request, options, false, "embed");
   }
+  /** Text-only transcription of one audio clip, at most 30 seconds. */
+  transcribe(
+    request: TranscribeRequest,
+    options: RunOptions = {}
+  ): Promise<RunResult<TranscribeResponse>> {
+    return this.execute(request, options, false, "transcribe");
+  }
   validateEmbedding(
     request: EmbeddingRequest,
     options: RunOptions = {}
@@ -496,7 +520,7 @@ export class Inference {
     return this.execute(request, options, true);
   }
   private async execute<T>(
-    request: InferenceRequest | ExtensionInferenceRequest | DecisionRequest | EmbeddingRequest,
+    request: TextRequest | TranscribeRequest,
     options: RunOptions,
     validateOnly: boolean,
     task?: InferenceTask
@@ -553,7 +577,9 @@ export class Inference {
         total: 1,
       });
       check();
-      const result = await this.runtime.runExtraction(request, validateOnly, task);
+      const result = await (task === "transcribe"
+        ? this.runtime.transcribe(request as TranscribeRequest)
+        : this.runtime.runExtraction(request as TextRequest, validateOnly, task));
       check();
       options.onProgress?.({ stage: "complete", loaded: 1, total: 1 });
       check();
@@ -612,6 +638,3 @@ export class Inference {
   }
 }
 export { clearModelCache, downloadCatalogModel } from "./model-cache.js";
-
-/** @deprecated Use Inference from @antfly/web/inference. */
-export { Inference as InferenceClient };

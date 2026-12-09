@@ -42,18 +42,59 @@ pub const Paths = struct {
     }
 };
 
+/// Compatibility callers read an already-local descriptor without request controls.
 pub fn safetensors(allocator: std.mem.Allocator, filename: []const u8, bytes: []const u8) !Paths {
+    return safetensorsWithControl(allocator, filename, bytes, {});
+}
+
+fn Input(comptime Control: type) type {
+    return struct {
+        reader: std.Io.Reader,
+        remaining: []const u8,
+        control: Control,
+        failure: ?anyerror = null,
+
+        fn stream(r: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("reader", r));
+            self.control.check() catch |err| {
+                self.failure = err;
+                return error.ReadFailed;
+            };
+            if (self.remaining.len == 0) return error.EndOfStream;
+            const retained = r.end - r.seek;
+            @memmove(r.buffer[0..retained], r.buffer[r.seek..r.end]);
+            const count = @min(r.buffer.len - retained, self.remaining.len);
+            @memcpy(r.buffer[retained..][0..count], self.remaining[0..count]);
+            self.remaining = self.remaining[count..];
+            r.seek = 0;
+            r.end = retained + count;
+            return 0;
+        }
+    };
+}
+
+pub fn safetensorsWithControl(allocator: std.mem.Allocator, filename: []const u8, bytes: []const u8, control: anytype) !Paths {
     var paths: Paths = .{ .allocator = allocator };
     errdefer paths.deinit();
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    if (@TypeOf(control) != void) try control.check();
+    const parsed = if (@TypeOf(control) != void and bytes.len > 16 * 1024) parsed: {
+        var buffer: [16 * 1024]u8 = undefined;
+        const Source = Input(@TypeOf(control));
+        var source: Source = .{ .control = control, .remaining = bytes, .reader = .{ .buffer = &buffer, .seek = 0, .end = 0, .vtable = &.{ .stream = Source.stream } } };
+        var tokens = std.json.Reader.init(allocator, &source.reader);
+        defer tokens.deinit();
+        break :parsed std.json.parseFromTokenSource(std.json.Value, allocator, &tokens, .{ .max_value_len = bytes.len }) catch |err| return source.failure orelse err;
+    } else try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSafetensorsIndex;
     const weights = parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
     if (weights != .object or weights.object.count() == 0) return error.InvalidSafetensorsIndex;
-    for (weights.object.values()) |value| {
+    for (weights.object.values(), 0..) |value, index| {
+        if (@TypeOf(control) != void and index % 64 == 0) try control.check();
         if (value != .string or !std.mem.endsWith(u8, value.string, ".safetensors")) return error.InvalidSafetensorsIndex;
         try paths.add(filename, value.string);
     }
+    if (@TypeOf(control) != void) try control.check();
     return paths;
 }
 
@@ -109,11 +150,24 @@ fn readBytes(bytes: []const u8, pos: *usize) ![]const u8 {
     return result;
 }
 
-fn externalLocation(bytes: []const u8) !?[]const u8 {
+// Nested protobuf payloads are slices of the same descriptor and visited in
+// wire order. Track distance without incrementing shared state on every tag.
+inline fn checkWirePosition(bytes: []const u8, pos: usize, control: anytype, next_check: *usize) !void {
+    if (@TypeOf(control) != void) {
+        const position = @intFromPtr(bytes.ptr + pos);
+        if (position >= next_check.*) {
+            try control.check();
+            next_check.* = position +| (8 * 1024);
+        }
+    }
+}
+
+fn externalLocation(bytes: []const u8, control: anytype, next_check: *usize) !?[]const u8 {
     var pos: usize = 0;
     var key: []const u8 = "";
     var value: []const u8 = "";
     while (pos < bytes.len) {
+        try checkWirePosition(bytes, pos, control, next_check);
         const tag = try wire.readTag(bytes, &pos);
         if (tag.wire_type == .length_delimited) {
             const text = try readBytes(bytes, &pos);
@@ -124,10 +178,11 @@ fn externalLocation(bytes: []const u8) !?[]const u8 {
     return if (std.mem.eql(u8, key, "location")) value else null;
 }
 
-fn visit(paths: *Paths, filename: []const u8, bytes: []const u8, kind: Message, depth: usize) anyerror!void {
+fn visit(paths: *Paths, filename: []const u8, bytes: []const u8, kind: Message, depth: usize, control: anytype, next_check: *usize) anyerror!void {
     if (depth > 64) return error.OnnxGraphNestingTooDeep;
     var pos: usize = 0;
     while (pos < bytes.len) {
+        try checkWirePosition(bytes, pos, control, next_check);
         const tag = try wire.readTag(bytes, &pos);
         if (tag.field == 0) return error.InvalidOnnxModel;
         if (tag.wire_type != .length_delimited) {
@@ -136,17 +191,23 @@ fn visit(paths: *Paths, filename: []const u8, bytes: []const u8, kind: Message, 
         }
         const payload = try readBytes(bytes, &pos);
         if (kind == .tensor and tag.field == 13) {
-            if (try externalLocation(payload)) |location| try paths.add(filename, location);
+            if (try externalLocation(payload, control, next_check)) |location| try paths.add(filename, location);
         } else if (childMessage(kind, tag.field)) |child| {
-            try visit(paths, filename, payload, child, depth + 1);
+            try visit(paths, filename, payload, child, depth + 1, control, next_check);
         }
     }
 }
 
 pub fn onnx(allocator: std.mem.Allocator, filename: []const u8, bytes: []const u8) !Paths {
+    return onnxWithControl(allocator, filename, bytes, {});
+}
+
+pub fn onnxWithControl(allocator: std.mem.Allocator, filename: []const u8, bytes: []const u8, control: anytype) !Paths {
     var paths: Paths = .{ .allocator = allocator };
     errdefer paths.deinit();
-    try visit(&paths, filename, bytes, .model, 0);
+    var next_check: usize = 0;
+    try visit(&paths, filename, bytes, .model, 0, control, &next_check);
+    if (@TypeOf(control) != void) try control.check();
     return paths;
 }
 
@@ -199,4 +260,30 @@ test "artifact references reject traversal and malformed protobuf lengths" {
         try std.testing.expectError(error.InvalidModelArtifactPath, paths.add("onnx/model.onnx", path));
     }
     try std.testing.expectError(error.InvalidOnnxModel, onnx(allocator, "model.onnx", &.{ 0x3a, 0xff, 0xff, 0xff, 0xff, 0x7f }));
+}
+
+test "controlled artifact dependency reads preserve long tokens and unwind canceled parses" {
+    const Fixture = struct {
+        remaining: usize,
+        pub fn check(self: *@This()) !void {
+            if (self.remaining == 0) return error.Canceled;
+            self.remaining -= 1;
+        }
+    };
+    const a = std.testing.allocator;
+    var json: std.Io.Writer.Allocating = .init(a);
+    defer json.deinit();
+    try json.writer.writeAll("{\"weight_map\":{\"");
+    try json.writer.splatByteAll('k', 48 * 1024);
+    try json.writer.writeAll("\":\"data.safetensors\"}}");
+    var control: Fixture = .{ .remaining = 100 };
+    var paths = try safetensorsWithControl(a, "sub/model.index.json", json.written(), &control);
+    defer paths.deinit();
+    try std.testing.expect(paths.items.contains("sub/data.safetensors"));
+    control.remaining = 2;
+    try std.testing.expectError(error.Canceled, safetensorsWithControl(a, "index.json", json.written(), &control));
+
+    const graph: [8192][4]u8 = @splat(.{ 0x3a, 2, 0x0a, 0 });
+    control.remaining = 2;
+    try std.testing.expectError(error.Canceled, onnxWithControl(a, "model.onnx", std.mem.asBytes(&graph), &control));
 }

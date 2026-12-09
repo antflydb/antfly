@@ -40,7 +40,6 @@ class CreatedEnrichmentConfig:
         chunk_overlap (int | Unset):
         chunker (ChunkerConfig | Unset): A unified configuration for a chunking provider. Example: {'provider':
             'antfly', 'model': 'fixed', 'text': {'target_tokens': 500, 'overlap_tokens': 50}}.
-        chunker_json (str | Unset):
         full_text_index (bool | Unset):  Default: False.
         content_type (str | Unset):
         neighbor_context (EnrichmentNeighborContextConfig | Unset): Bounded sample of the document's same-shard graph
@@ -68,7 +67,6 @@ class CreatedEnrichmentConfig:
     chunk_size: int | Unset = UNSET
     chunk_overlap: int | Unset = UNSET
     chunker: ChunkerConfig | Unset = UNSET
-    chunker_json: str | Unset = UNSET
     full_text_index: bool | Unset = False
     content_type: str | Unset = UNSET
     neighbor_context: EnrichmentNeighborContextConfig | Unset = UNSET
@@ -108,8 +106,6 @@ class CreatedEnrichmentConfig:
         chunker: dict[str, Any] | Unset = UNSET
         if not isinstance(self.chunker, Unset):
             chunker = self.chunker.to_dict()
-
-        chunker_json = self.chunker_json
 
         full_text_index = self.full_text_index
 
@@ -153,8 +149,6 @@ class CreatedEnrichmentConfig:
             field_dict["chunk_overlap"] = chunk_overlap
         if chunker is not UNSET:
             field_dict["chunker"] = chunker
-        if chunker_json is not UNSET:
-            field_dict["chunker_json"] = chunker_json
         if full_text_index is not UNSET:
             field_dict["full_text_index"] = full_text_index
         if content_type is not UNSET:
@@ -221,8 +215,6 @@ class CreatedEnrichmentConfig:
         else:
             chunker = ChunkerConfig.from_dict(_chunker)
 
-        chunker_json = d.pop("chunker_json", UNSET)
-
         full_text_index = d.pop("full_text_index", UNSET)
 
         content_type = d.pop("content_type", UNSET)
@@ -255,7 +247,6 @@ class CreatedEnrichmentConfig:
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
             chunker=chunker,
-            chunker_json=chunker_json,
             full_text_index=full_text_index,
             content_type=content_type,
             neighbor_context=neighbor_context,

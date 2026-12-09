@@ -334,6 +334,10 @@ pub fn loftqNf4Init(
 }
 
 pub fn dequantize(tensor: *const NF4Tensor, out: []f32) void {
+    dequantizeAs(f32, tensor, out);
+}
+
+pub fn dequantizeAs(comptime Float: type, tensor: *const NF4Tensor, out: []Float) void {
     std.debug.assert(out.len >= tensor.num_elements);
     const n = tensor.num_elements;
     const bs = tensor.config.block_size;
@@ -348,7 +352,7 @@ pub fn dequantize(tensor: *const NF4Tensor, out: []f32) void {
             @intCast(byte & 0x0F)
         else
             @intCast((byte >> 4) & 0x0F);
-        out[i] = NF4_CODE[idx] * scale;
+        out[i] = @floatCast(NF4_CODE[idx] * scale);
     }
 }
 

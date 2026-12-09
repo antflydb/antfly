@@ -53,7 +53,7 @@ describe("useSearchHistory", () => {
     };
 
     act(() => {
-      result.current.saveSearch(searchResult);
+      result.current.upsertSearch(searchResult);
     });
 
     expect(result.current.history).toHaveLength(1);
@@ -84,11 +84,11 @@ describe("useSearchHistory", () => {
     };
 
     act(() => {
-      result.current.saveSearch(firstResult);
+      result.current.upsertSearch(firstResult);
     });
 
     act(() => {
-      result.current.saveSearch(secondResult);
+      result.current.upsertSearch(secondResult);
     });
 
     expect(result.current.history).toHaveLength(2);
@@ -112,7 +112,7 @@ describe("useSearchHistory", () => {
 
     act(() => {
       for (const r of results) {
-        result.current.saveSearch(r);
+        result.current.upsertSearch(r);
       }
     });
 
@@ -135,7 +135,7 @@ describe("useSearchHistory", () => {
     };
 
     act(() => {
-      result.current.saveSearch(searchResult);
+      result.current.upsertSearch(searchResult);
     });
 
     expect(result.current.history).toHaveLength(1);
@@ -160,7 +160,7 @@ describe("useSearchHistory", () => {
     };
 
     act(() => {
-      result.current.saveSearch(searchResult);
+      result.current.upsertSearch(searchResult);
     });
 
     // History should remain empty
@@ -197,7 +197,7 @@ describe("useSearchHistory", () => {
 
     // Should not throw error
     act(() => {
-      result.current.saveSearch(searchResult);
+      result.current.upsertSearch(searchResult);
     });
 
     // State should still update
@@ -215,7 +215,7 @@ describe("useSearchHistory", () => {
     // Add 5 results
     act(() => {
       for (let i = 0; i < 5; i++) {
-        result.current.saveSearch({
+        result.current.upsertSearch({
           id: `dynamic-${i}`,
           query: `query ${i}`,
           timestamp: i,
@@ -232,7 +232,7 @@ describe("useSearchHistory", () => {
 
     // Add one more result
     act(() => {
-      result.current.saveSearch({
+      result.current.upsertSearch({
         id: "dynamic-5",
         query: "query 5",
         timestamp: 5,

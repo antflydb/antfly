@@ -400,27 +400,9 @@ func validateIndexRequestRelationships(data []byte, indexType IndexType) error {
 				}
 			}
 		}
-		if relationshipFieldActive(fields, "source_artifact_name") && !relationshipFieldActive(fields, "embedding_name") {
-			return fmt.Errorf("source_artifact_name requires a non-empty embedding_name")
-		}
-		var embeddingFields struct {
-			EmbeddingName      string `json:"embedding_name"`
-			SourceArtifactName string `json:"source_artifact_name"`
-			Enrichments        []struct {
-				Name               string `json:"name"`
-				Kind               string `json:"kind"`
-				SourceArtifactName string `json:"source_artifact_name"`
-			} `json:"enrichments"`
-		}
-		if err := json.Unmarshal(data, &embeddingFields); err != nil {
-			return fmt.Errorf("decode embeddings index relationships: %w", err)
-		}
-		if embeddingFields.EmbeddingName != "" && embeddingFields.SourceArtifactName != "" {
-			for _, enrichment := range embeddingFields.Enrichments {
-				if enrichment.Kind == "embedding" && enrichment.Name == embeddingFields.EmbeddingName &&
-					enrichment.SourceArtifactName != embeddingFields.SourceArtifactName {
-					return fmt.Errorf("source_artifact_name must match the authoritative embedding enrichment")
-				}
+		for _, field := range []string{"embedding_name", "source_artifact_name"} {
+			if _, ok := fields[field]; ok {
+				return fmt.Errorf("%s was removed; use sources on the index and source_artifact_name on its enrichment", field)
 			}
 		}
 	}

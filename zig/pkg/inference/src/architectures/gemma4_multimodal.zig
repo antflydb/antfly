@@ -36,7 +36,9 @@ const SpecialTokenIds = struct {
 /// use the existing image placeholder for soft slots: it is replaced by projected
 /// rows and masked from PLE, so no dynamic tokenizer vocabulary entry is needed.
 /// This preserves the same per-frame vision mask as upstream video token slots.
-pub fn expandVideoPromptText(allocator: std.mem.Allocator, prompt: []const u8, timestamps_us: []const i64, include_audio: bool) ![]u8 {
+pub const VideoSoundtrack = enum { none, separate, adjacent };
+
+pub fn expandVideoPromptText(allocator: std.mem.Allocator, prompt: []const u8, timestamps_us: []const i64, soundtrack: VideoSoundtrack) ![]u8 {
     const marker = "<|video|>";
     const offset = std.mem.indexOf(u8, prompt, marker) orelse return error.VideoPlaceholderCountMismatch;
     if (std.mem.indexOfPos(u8, prompt, offset + marker.len, marker) != null or timestamps_us.len == 0 or timestamps_us.len > @import("antfly_video").packet_sampling.gemma4_max_frames) return error.VideoPlaceholderCountMismatch;
@@ -52,24 +54,40 @@ pub fn expandVideoPromptText(allocator: std.mem.Allocator, prompt: []const u8, t
         const seconds: u64 = @intCast(@divFloor(us, 1_000_000));
         try out.appendSlice(allocator, try std.fmt.bufPrint(&buffer, "{d:0>2}:{d:0>2} <|image|>", .{ @divFloor(seconds, 60), @mod(seconds, 60) }));
     }
-    if (include_audio) try out.appendSlice(allocator, " <|audio|>");
+    switch (soundtrack) {
+        .none => {},
+        .separate => try out.appendSlice(allocator, " <|audio|>"),
+        .adjacent => try out.appendSlice(allocator, "<|audio|>"),
+    }
     try out.appendSlice(allocator, prompt[offset + marker.len ..]);
     return out.toOwnedSlice(allocator);
 }
 
+/// DiffusionGemma uses the image delimiters and a distinct soft token for each video row.
+pub fn expandDiffusionVideoPrompt(allocator: std.mem.Allocator, prompt: []const u8, timestamps_us: []const i64, rows_per_frame: []const usize) ![]u8 {
+    const frames = try expandVideoPromptText(allocator, prompt, timestamps_us, .none);
+    defer allocator.free(frames);
+    const expanded = try expandPromptText(allocator, frames, rows_per_frame, &.{});
+    defer allocator.free(expanded);
+    return std.mem.replaceOwned(u8, allocator, expanded, "<|image|>", "<|video|>");
+}
+
 test "gemma4 video prompt preserves timestamps and frame boundaries" {
     const a = std.testing.allocator;
-    const result = try expandVideoPromptText(a, "User: <|video|> summarize", &.{ 0, 1_500_000, 59_000_000 }, false);
+    const result = try expandVideoPromptText(a, "User: <|video|> summarize", &.{ 0, 1_500_000, 59_000_000 }, .none);
     defer a.free(result);
     try std.testing.expectEqualStrings("User: 00:00 <|image|> 00:01 <|image|> 00:59 <|image|> summarize", result);
-    const with_audio = try expandVideoPromptText(a, "<|video|> transcribe", &.{0}, true);
+    const with_audio = try expandVideoPromptText(a, "<|video|> transcribe", &.{0}, .separate);
     defer a.free(with_audio);
     try std.testing.expectEqualStrings("00:00 <|image|> <|audio|> transcribe", with_audio);
+    const unified = try expandVideoPromptText(a, "<|video|> transcribe", &.{0}, .adjacent);
+    defer a.free(unified);
+    try std.testing.expectEqualStrings("00:00 <|image|><|audio|> transcribe", unified);
     const expanded = try expandPromptText(a, result, &.{ 2, 1, 2 }, &.{});
     defer a.free(expanded);
     try std.testing.expectEqualStrings("User: 00:00 <|image><|image|><|image|><image|> 00:01 <|image><|image|><image|> 00:59 <|image><|image|><|image|><image|> summarize", expanded);
-    try std.testing.expectError(error.VideoPlaceholderCountMismatch, expandVideoPromptText(a, "<|video|><|video|>", &.{0}, false));
-    try std.testing.expectError(error.InvalidVideoTimestamp, expandVideoPromptText(a, "<|video|>", &.{ 1_000_000, 0 }, false));
+    try std.testing.expectError(error.VideoPlaceholderCountMismatch, expandVideoPromptText(a, "<|video|><|video|>", &.{0}, .none));
+    try std.testing.expectError(error.InvalidVideoTimestamp, expandVideoPromptText(a, "<|video|>", &.{ 1_000_000, 0 }, .none));
 }
 
 pub fn expandPromptText(
@@ -182,7 +200,44 @@ pub fn prepareExpandedPromptEmbeddings(
     );
 }
 
-fn copyMediaPromptRows(
+pub fn frameVisibilityMaskBytes(rows: usize) !usize {
+    const bytes = std.math.mul(usize, rows, rows) catch return error.MemoryBudgetExceeded;
+    // CUDA's paged-attention ABI carries the byte length as a u32.
+    if (bytes > std.math.maxInt(u32)) return error.MemoryBudgetExceeded;
+    return bytes;
+}
+
+/// The unified checkpoint grants future visibility only between soft tokens
+/// belonging to the same frame. Timestamps and media delimiters stay causal.
+pub fn frameVisibilityMask(allocator: std.mem.Allocator, ids: []const i32, image_id: i32) ![]u8 {
+    const mask = try allocator.alloc(u8, try frameVisibilityMaskBytes(ids.len));
+    @memset(mask, 0);
+    var first: usize = 0;
+    while (first < ids.len) {
+        if (ids[first] != image_id) {
+            first += 1;
+            continue;
+        }
+        var end = first + 1;
+        while (end < ids.len and ids[end] == image_id) : (end += 1) {}
+        for (first..end) |query| @memset(mask[query * ids.len + first ..][0 .. end - first], 1);
+        first = end;
+    }
+    return mask;
+}
+
+test "unified vision visibility grants peers only within a single soft frame" {
+    try std.testing.expectError(error.MemoryBudgetExceeded, frameVisibilityMaskBytes(65_536));
+    const ids = [_]i32{ 1, 2, 2, 3, 2, 2, 2, 4 };
+    const mask = try frameVisibilityMask(std.testing.allocator, &ids, 2);
+    defer std.testing.allocator.free(mask);
+    for (0..ids.len) |q| for (0..ids.len) |k| {
+        const peers = (q >= 1 and q < 3 and k >= 1 and k < 3) or (q >= 4 and q < 7 and k >= 4 and k < 7);
+        try std.testing.expectEqual(@as(u8, @intFromBool(peers)), mask[q * ids.len + k]);
+    };
+}
+
+pub fn copyMediaPromptRows(
     cb: *const ops.ComputeBackend,
     allocator: std.mem.Allocator,
     prompt: ops.CT,
@@ -378,7 +433,7 @@ fn resolveSpecialTokenIds(allocator: std.mem.Allocator, tokenizer: tokenizer_mod
     };
 }
 
-fn singleTokenId(allocator: std.mem.Allocator, tokenizer: tokenizer_mod.Tokenizer, literal: []const u8) !i32 {
+pub fn singleTokenId(allocator: std.mem.Allocator, tokenizer: tokenizer_mod.Tokenizer, literal: []const u8) !i32 {
     const ids = try tokenizer.encode(allocator, literal);
     defer allocator.free(ids);
     if (ids.len != 1) return error.InvalidGemma4ImageToken;

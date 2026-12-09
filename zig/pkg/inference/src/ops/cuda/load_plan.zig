@@ -16,6 +16,13 @@
 const std = @import("std");
 const platform = @import("antfly_platform");
 
+const run_memory = @import("../../runtime/tier/memory.zig");
+
+pub const PlaneHostAdmission = struct {
+    controller: ?*run_memory.AdmissionController,
+    limits: run_memory.Limits,
+};
+
 pub const ResidencyPolicy = struct {
     tensor_core_packed_weights: bool = true,
     dequantize_all_weights: bool = false,
@@ -25,7 +32,7 @@ pub const ResidencyPolicy = struct {
 
 pub fn dequantizeAllWeights() bool {
     return platform.env.getenvBoolDefault(
-        "TERMITE_CUDA_DEQUANTIZE_QUANT_WEIGHTS",
+        "ANTFLY_CUDA_DEQUANTIZE_QUANT_WEIGHTS",
         false,
     );
 }

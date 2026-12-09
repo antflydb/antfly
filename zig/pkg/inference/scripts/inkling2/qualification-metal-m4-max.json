@@ -1,0 +1,180 @@
+{
+  "source_commit": "28bae66b1eb2171b8bff0875d2228a34dd24a330",
+  "date": "2026-12-04",
+  "hardware": "Apple M4 Max, 32 GPU cores, 36 GB unified memory",
+  "macos": "26.3.1 (25D2128)",
+  "zig": "0.17.0",
+  "training_version": "metal-sequence-routed-lora-v10",
+  "model": "thinkingmachines/Inkling-2-Mini",
+  "model_revision": "7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6",
+  "model_shard_sha256": "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+  "torch": "2.14.1",
+  "transformers": "5.24.0",
+  "accelerate": "1.16.0",
+  "safetensors": "0.8.0",
+  "acceptance": {
+    "max_token_nll_nats": 0.01,
+    "max_gradient_relative_l2": 0.01,
+    "max_projection_gradient_relative_l2": 0.02,
+    "max_adapter_update_relative_l2": 0.01,
+    "max_warm_native_over_pytorch": 1
+  },
+  "training": [
+    {
+      "input_tokens": 21,
+      "supervised_tokens": 3,
+      "rank": 2,
+      "steps": 4,
+      "seed": 7,
+      "learning_rate": 0.0002,
+      "target_modules": 97,
+      "adapter_sha256": "49eddef1b707d95c78416ef115c08d5058dcac1fd3ac265e7e8fc2473d1b7ed9",
+      "native_step_seconds": [
+        3.114774,
+        2.799515,
+        2.825179,
+        2.801917
+      ],
+      "pytorch_step_seconds": [
+        8.579978582973126,
+        5.729757749999408,
+        5.439401625015307,
+        5.406490624998696
+      ],
+      "max_token_nll_error": 0,
+      "max_attention_gradient_relative_l2": 0,
+      "max_projection_gradient_relative_l2": 0,
+      "max_head_gradient_relative_l2": 0,
+      "adapter_update_relative_l2": 0
+    },
+    {
+      "input_tokens": 128,
+      "supervised_tokens": 3,
+      "rank": 8,
+      "steps": 3,
+      "seed": 7,
+      "learning_rate": 0.0002,
+      "target_modules": 97,
+      "adapter_sha256": "41293720c9e6673535101e71b30f58c0424f1cd02b7780e79be56df49d3c6a98",
+      "native_step_seconds": [
+        5.032015,
+        4.802865,
+        4.772989
+      ],
+      "pytorch_step_seconds": [
+        11.962093250011094,
+        7.584689792012796,
+        7.469433874997776
+      ],
+      "max_token_nll_error": 0,
+      "max_attention_gradient_relative_l2": 0,
+      "max_projection_gradient_relative_l2": 0,
+      "max_head_gradient_relative_l2": 2.816407729255843e-8,
+      "adapter_update_relative_l2": 2.3274111526916386e-8
+    }
+  ],
+  "cached_serving": [
+    {
+      "adapter_sha256": "30e56422b466b28489060b93171c42c3c0c10d46088dad3316c5f41beacd42fc",
+      "reference": "cached_matched_chunks",
+      "chats": 8,
+      "supervised_reply_tokens": 40,
+      "max_token_nll_error": 0.0000020252878307758237,
+      "max_token_error_by_chat": [
+        2.2273903255154437e-7,
+        0.0000017588537026824724,
+        2.688378479831499e-7,
+        2.535765375455412e-7,
+        0.0000020252878307758237,
+        0.0000013189468575092178,
+        5.246357268617885e-7,
+        0.0000010621470920568754
+      ],
+      "prefill_chunks_by_chat": [
+        [
+          18
+        ],
+        [
+          19
+        ],
+        [
+          21
+        ],
+        [
+          19
+        ],
+        [
+          20
+        ],
+        [
+          19
+        ],
+        [
+          21
+        ],
+        [
+          20
+        ]
+      ],
+      "max_full_sequence_control_error": 0.6989941484459479,
+      "passes_token_nll_gate": true
+    },
+    {
+      "adapter_sha256": "49eddef1b707d95c78416ef115c08d5058dcac1fd3ac265e7e8fc2473d1b7ed9",
+      "reference": "cached_matched_chunks",
+      "chats": 8,
+      "supervised_reply_tokens": 40,
+      "max_token_nll_error": 0.000002069023029349637,
+      "max_token_error_by_chat": [
+        0.0000014825184884159626,
+        2.0237084541463446e-7,
+        0.0000015700057609535634,
+        8.760352443459851e-8,
+        4.2403806688184886e-7,
+        0.000002069023029349637,
+        2.1532525096290556e-7,
+        3.9811494545460846e-7
+      ],
+      "prefill_chunks_by_chat": [
+        [
+          18
+        ],
+        [
+          19
+        ],
+        [
+          21
+        ],
+        [
+          19
+        ],
+        [
+          20
+        ],
+        [
+          19
+        ],
+        [
+          21
+        ],
+        [
+          20
+        ]
+      ],
+      "max_full_sequence_control_error": 0.8554819722863627,
+      "passes_token_nll_gate": true
+    }
+  ],
+  "historical_adapter_packaged_and_standalone_score_sha256": "811cf1522799524d90e26f422db7dd794b22e48155f0378c1f46b22208eea97f",
+  "checkpoint_resume": {
+    "fixture": "train-21.jsonl",
+    "resume_step": 2,
+    "final_step": 4,
+    "weights_identical_to_uninterrupted": true,
+    "previous_optimizer_state_rejected": true
+  },
+  "head_only_export": {
+    "exact_reload": true,
+    "existing_output_preserved": true
+  }
+}

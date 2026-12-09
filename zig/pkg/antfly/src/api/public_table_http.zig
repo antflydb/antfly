@@ -31,6 +31,7 @@ const query_request_diagnostics = @import("query_request_diagnostics.zig");
 const common_secrets = @import("antfly_local_sources").common_secrets;
 const common_config = @import("antfly_local_sources").common_config;
 const http_route_helpers = @import("http_route_helpers.zig");
+const coverage_policy = @import("antfly_local_sources").api_coverage_policy;
 const query_contract = @import("antfly_local_sources").api_query_contract;
 const operation = @import("antfly_local_sources").api_operation;
 const reranking_contract = @import("antfly_reranking");
@@ -201,6 +202,7 @@ pub const TableApi = struct {
         GraphReverseVariablePathUnsupported,
         HierarchyCursorStale,
         RetainedQuerySnapshotUnavailable,
+        ReadReceiptGenerationMismatch,
         DocumentArtifactPublicationFailed,
         TopologyChanged,
         QueryEmbeddingInputTooLarge,
@@ -338,6 +340,12 @@ pub const TableApi = struct {
         Conflict,
         MethodNotAllowed,
         InvalidIndexRequest,
+        UseEmbeddingSources,
+        UseGraphTtl,
+        UseNestedEmbeddingRetrieval,
+        UseTypedProducer,
+        UseTypedScorer,
+        UseTypedChunker,
         GraphMetricConfigurationLimitExceeded,
         MissingEmbeddingArtifactEnrichment,
         MissingEmbeddingArtifactProducer,
@@ -389,6 +397,10 @@ pub const TableApi = struct {
         Conflict,
         MethodNotAllowed,
         InvalidEnrichmentRequest,
+        UseNestedEmbeddingRetrieval,
+        UseTypedProducer,
+        UseTypedScorer,
+        UseTypedChunker,
         MissingEmbeddingArtifactEnrichment,
         MissingEmbeddingArtifactProducer,
         InvalidEmbeddingArtifactProducer,
@@ -977,14 +989,24 @@ pub fn queryDependencyErrorOwnedResponse(
     message: []const u8,
     retryable: bool,
 ) !OwnedResponse {
+    return codedErrorOwnedResponse(false, alloc, status, code, message, retryable);
+}
+
+pub fn codedErrorOwnedResponse(
+    comptime include_error: bool,
+    alloc: std.mem.Allocator,
+    status: u16,
+    code: []const u8,
+    message: []const u8,
+    retryable: bool,
+) !OwnedResponse {
+    const body = if (include_error)
+        try std.json.Stringify.valueAlloc(alloc, .{ .code = code, .@"error" = code, .message = message, .retryable = retryable }, .{})
+    else
+        try std.json.Stringify.valueAlloc(alloc, .{ .code = code, .message = message, .retryable = retryable }, .{});
     return .{
         .status = status,
-        .body = try std.json.Stringify.valueAlloc(alloc, .{
-            .code = code,
-            .@"error" = code,
-            .message = message,
-            .retryable = retryable,
-        }, .{}),
+        .body = body,
         .json = true,
         .retry_after_seconds = if (retryable) 1 else null,
     };
@@ -1007,14 +1029,17 @@ test "query dependency errors expose a stable JSON retry contract" {
 
     const Parsed = struct {
         code: []const u8,
-        @"error": []const u8,
         message: []const u8,
         retryable: bool,
     };
     var parsed = try std.json.parseFromSlice(Parsed, alloc, response.body, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("reranker_rate_limited", parsed.value.code);
-    try std.testing.expectEqualStrings(parsed.value.code, parsed.value.@"error");
+    var conflict = try codedErrorOwnedResponse(true, alloc, 409, "document_artifact_publication_failed", "publication failed", false);
+    defer conflict.deinit(alloc);
+    var envelope = try std.json.parseFromSlice(std.json.Value, alloc, conflict.body, .{});
+    defer envelope.deinit();
+    try std.testing.expectEqualStrings("document_artifact_publication_failed", envelope.value.object.get("error").?.string);
     try std.testing.expectEqualStrings("reranker rate limited", parsed.value.message);
     try std.testing.expect(parsed.value.retryable);
 }
@@ -1040,6 +1065,7 @@ fn expectQueryTemporarilyUnavailableResponse(
     try std.testing.expectEqual(@as(?u32, 1), response.retry_after_seconds);
 }
 
+pub const read_receipt_generation_mismatch_body = "{\"error\":\"read_receipt_generation_mismatch\"}";
 pub const retained_snapshot_unavailable_body = "{\"error\":\"retained_query_snapshot_unavailable\"}";
 
 pub fn hierarchyCursorStaleBody(alloc: std.mem.Allocator) ![]u8 {
@@ -1070,7 +1096,7 @@ pub fn topologyChangedBody(alloc: std.mem.Allocator) ![]u8 {
 pub const UnsupportedHierarchyGroupingError = struct {
     status: u16 = 422,
     @"error": []const u8 = "unsupported_hierarchy_grouping",
-    message: []const u8 = "the selected index contains members without durable unit identity; use hierarchy.group_by.level=source, omit hierarchy.group_by for direct members, or query an index whose every source is unit-backed",
+    message: []const u8 = "the selected index contains members without durable unit identity; group by _hierarchy.source (hierarchy.group_by.field), omit hierarchy.group_by for direct members, or query an index whose every source is unit-backed",
     reason: []const u8 = "unit_identity_unavailable",
     field: []const u8 = "hierarchy.group_by.level",
     action: []const u8 = "use_source_grouping_or_direct_members",
@@ -1506,7 +1532,7 @@ fn graphQueryUnsupportedMessage(reason: []const u8) []const u8 {
     if (std.mem.eql(u8, reason, "expand_strategy_not_supported"))
         return "expand_strategy is a legacy graph_searches result-merging control; remove it when using graph_queries and consume the named typed graph_results directly";
     if (std.mem.eql(u8, reason, "legacy_graph_searches_not_supported"))
-        return "serverless graph queries require graph_queries; graph_searches is available only on stateful/provisioned Antfly during its compatibility window";
+        return "use named operations under graph_queries; graph_searches was removed in v0.4";
     if (std.mem.eql(u8, reason, "request_control_not_supported"))
         return "this request control cannot be combined with exact graph execution in this runtime; remove the field or run the graph query separately";
     if (std.mem.eql(u8, reason, "external_alias_document_filter_not_supported"))
@@ -1529,9 +1555,7 @@ fn graphQueryUnsupportedDiagnostic(root: std.json.Value) GraphQueryUnsupportedDi
     if (root.object.get("graph_queries")) |queries| {
         if (queries == .object) return canonicalGraphUnsupportedDiagnostic(queries.object);
     }
-    if (root.object.get("graph_searches")) |queries| {
-        if (queries == .object) return legacyGraphUnsupportedDiagnostic(queries.object);
-    }
+    if (root.object.contains("graph_searches")) return .{ .feature = "graph_searches", .reason = "legacy_graph_searches_not_supported" };
     return .{};
 }
 
@@ -1571,96 +1595,6 @@ fn canonicalGraphUnsupportedDiagnostic(queries: std.json.ObjectMap) GraphQueryUn
     return fallback orelse .{};
 }
 
-fn legacyGraphUnsupportedDiagnostic(queries: std.json.ObjectMap) GraphQueryUnsupportedDiagnostic {
-    var fallback: ?GraphQueryUnsupportedDiagnostic = null;
-    var it = queries.iterator();
-    while (it.next()) |entry| {
-        if (entry.value_ptr.* != .object) continue;
-        const operation_name = entry.key_ptr.*;
-        const value = entry.value_ptr.object;
-        const mode = jsonString(value, "type") orelse "unknown";
-        if (fallback == null) fallback = .{ .operation = operation_name, .feature = mode };
-        if (value.get("params")) |params| {
-            if (params == .object) {
-                if (jsonBool(params.object, "deduplicate_nodes") == false) return .{
-                    .operation = operation_name,
-                    .feature = mode,
-                    .reason = "deduplicate_nodes_must_be_true",
-                };
-                if (jsonString(params.object, "direction")) |direction| {
-                    if (!std.mem.eql(u8, direction, "out")) return .{
-                        .operation = operation_name,
-                        .feature = mode,
-                        .reason = "direction_must_be_out",
-                    };
-                }
-            }
-        }
-        if (value.get("start_nodes")) |selector| {
-            if (selectorRefUnsupported(selector)) return .{
-                .operation = operation_name,
-                .feature = mode,
-                .reason = "start_selector_not_supported",
-            };
-        }
-        if (value.get("target_nodes")) |selector| {
-            if (selectorRefUnsupported(selector)) return .{
-                .operation = operation_name,
-                .feature = mode,
-                .reason = "target_selector_not_supported",
-            };
-        }
-        if (value.get("params")) |params| {
-            if (params == .object) {
-                if (std.mem.eql(u8, mode, "neighbors") or std.mem.eql(u8, mode, "traverse")) {
-                    if (jsonString(params.object, "weight_mode")) |weight_mode| {
-                        if (!std.mem.eql(u8, weight_mode, "min_hops")) return .{
-                            .operation = operation_name,
-                            .feature = mode,
-                            .reason = "weight_mode_must_be_min_hops",
-                        };
-                    }
-                }
-                if (std.mem.eql(u8, mode, "shortest_path")) {
-                    if (jsonInteger(params.object, "k")) |k| {
-                        if (k != 1) return .{
-                            .operation = operation_name,
-                            .feature = mode,
-                            .reason = "k_must_equal_one",
-                        };
-                    }
-                }
-            }
-        }
-        if ((std.mem.eql(u8, mode, "shortest_path") or std.mem.eql(u8, mode, "k_shortest_paths")) and
-            value.get("target_nodes") == null)
-        {
-            return .{ .operation = operation_name, .feature = mode, .reason = "target_required" };
-        }
-        if (std.mem.eql(u8, mode, "pattern")) {
-            const pattern = value.get("pattern");
-            if (pattern == null or pattern.? != .array or pattern.?.array.items.len == 0) return .{
-                .operation = operation_name,
-                .feature = mode,
-                .reason = "pattern_required",
-            };
-            for (pattern.?.array.items) |step| {
-                if (step != .object) continue;
-                const edge = step.object.get("edge") orelse continue;
-                if (edge != .object) continue;
-                if (jsonString(edge.object, "direction")) |direction| {
-                    if (!std.mem.eql(u8, direction, "out")) return .{
-                        .operation = operation_name,
-                        .feature = mode,
-                        .reason = "direction_must_be_out",
-                    };
-                }
-            }
-        }
-    }
-    return fallback orelse .{};
-}
-
 fn canonicalGraphMode(value: std.json.ObjectMap) ?[]const u8 {
     inline for ([_][]const u8{ "match", "traverse", "shortest_path", "k_shortest_paths" }) |mode| {
         if (value.get(mode) != null) return mode;
@@ -1676,11 +1610,6 @@ fn jsonString(value: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 fn jsonBool(value: std.json.ObjectMap, key: []const u8) ?bool {
     const item = value.get(key) orelse return null;
     return if (item == .bool) item.bool else null;
-}
-
-fn jsonInteger(value: std.json.ObjectMap, key: []const u8) ?i64 {
-    const item = value.get(key) orelse return null;
-    return if (item == .integer) item.integer else null;
 }
 
 fn selectorRefUnsupported(selector: std.json.Value) bool {
@@ -1703,16 +1632,7 @@ fn graphMatchOperationCountFromBody(alloc: std.mem.Allocator, body: []const u8) 
         }
         return count;
     }
-    const queries = parsed.value.object.get("graph_searches") orelse return graph_query_mod.max_match_queries_per_request + 1;
-    if (queries != .object) return graph_query_mod.max_match_queries_per_request + 1;
-    var count: usize = 0;
-    var it = queries.object.iterator();
-    while (it.next()) |entry| {
-        if (entry.value_ptr.* != .object) continue;
-        const query_type = entry.value_ptr.object.get("type") orelse continue;
-        if (query_type == .string and std.mem.eql(u8, query_type.string, "pattern")) count += 1;
-    }
-    return count;
+    return graph_query_mod.max_match_queries_per_request + 1;
 }
 
 pub fn graphMatchOperationLimitExceededBody(alloc: std.mem.Allocator, body: []const u8) ![]u8 {
@@ -2049,7 +1969,7 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
 pub fn handleTableQueryRequest(
     alloc: std.mem.Allocator,
     table_name: []const u8,
-    body: []const u8,
+    raw_body: []const u8,
     row_filter_json: ?[]const u8,
     api: TableApi,
 ) !OwnedResponse {
@@ -2057,10 +1977,19 @@ pub fn handleTableQueryRequest(
     const diagnostic_scope = query_request_diagnostics.Scope.init(&diagnostic_context);
     defer diagnostic_scope.deinit();
 
-    if (try bodyHasInternalShardQueryFields(alloc, body)) {
+    if (try bodyHasInternalShardQueryFields(alloc, raw_body)) {
         std.log.warn("public table query rejected internal fields table={s}", .{table_name});
         return .{ .status = 400, .body = try alloc.dupe(u8, "invalid query request") };
     }
+    // Lower stage keys after the raw internal-field check: lowering emits
+    // the wire fields for per-list `k` and several text lists.
+    const shaped_body = query_contract.lowerPublicQueryShapeAlloc(alloc, raw_body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedQueryRequest => return .{ .status = 422, .body = try alloc.dupe(u8, "unsupported query request") },
+        error.InvalidQueryRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "invalid query request") },
+    };
+    defer if (shaped_body) |owned| alloc.free(owned);
+    const body = shaped_body orelse raw_body;
 
     db_mod.resetLastSortRejectionDiagnostic();
     query_request_diagnostics.reset();
@@ -2213,6 +2142,7 @@ pub fn handleTableQueryRequest(
                 std.log.warn("public table graph reverse variable path lacks exact runtime support table={s}", .{table_name});
                 return .{ .status = 422, .body = try graphQueryCapabilityUnsupportedBody(alloc, body, "reverse_variable_path_not_supported"), .json = true };
             },
+            error.ReadReceiptGenerationMismatch => return .{ .status = 409, .body = try alloc.dupe(u8, read_receipt_generation_mismatch_body), .json = true },
             error.RetainedQuerySnapshotUnavailable => return .{ .status = 409, .body = try alloc.dupe(u8, retained_snapshot_unavailable_body), .json = true },
             error.HierarchyCursorStale => {
                 std.log.info("public hierarchy traversal cursor stale table={s}", .{table_name});
@@ -2230,7 +2160,7 @@ pub fn handleTableQueryRequest(
                 return try queryDependencyErrorOwnedResponse(alloc, 413, "query_embedding_input_too_large", "query embedding input too large", false);
             },
             error.DocumentArtifactPublicationFailed => {
-                return try queryDependencyErrorOwnedResponse(alloc, 409, "document_artifact_publication_failed", "document extraction failed; inspect the artifact manifest and reprocess after correcting the failure", false);
+                return try codedErrorOwnedResponse(true, alloc, 409, "document_artifact_publication_failed", "document extraction failed; inspect the artifact manifest and reprocess after correcting the failure", false);
             },
             error.EmbeddingIndexNotFound => {
                 return try queryDependencyErrorOwnedResponse(alloc, 422, "embedding_index_not_found", "embedding index not found", false);
@@ -2256,7 +2186,7 @@ pub fn handleTableQueryRequest(
             error.ValueSearchRequiresScan => return try queryDependencyErrorOwnedResponse(alloc, 422, "value_verification_requires_scan", "no compatible indexed candidate plan; explicitly permit scans with execution.value_verification.allow_scan", false),
             error.ValueSearchLimitExceeded => return try queryDependencyErrorOwnedResponse(alloc, 422, "value_verification_limit_exceeded", "logical value search exceeded its verification budget", false),
             error.DecisionLimitExceeded => return try queryDependencyErrorOwnedResponse(alloc, 422, "decision_limit_exceeded", "decision evaluation budget exceeded", false),
-            error.InferenceAttributionDenied => return try queryDependencyErrorOwnedResponse(alloc, 403, "inference_attribution_denied", "inference attribution denied", false),
+            error.InferenceAttributionDenied => return try codedErrorOwnedResponse(true, alloc, 403, "inference_attribution_denied", "inference attribution denied", false),
             error.RerankRateLimited => {
                 return try queryDependencyErrorOwnedResponse(alloc, 429, "reranker_rate_limited", "reranker rate limited", true);
             },
@@ -2271,8 +2201,8 @@ pub fn handleTableQueryRequest(
             error.Timeout => {
                 return try queryDependencyErrorOwnedResponse(alloc, 504, "query_timeout", "query timed out", true);
             },
-            error.ReembedBudgetExceeded => return try queryDependencyErrorOwnedResponse(alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
-            error.ReembedSetupRetry => return try queryDependencyErrorOwnedResponse(alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
+            error.ReembedBudgetExceeded => return try codedErrorOwnedResponse(true, alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
+            error.ReembedSetupRetry => return try codedErrorOwnedResponse(true, alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
             error.IncompletePublishedSnapshot => {
                 std.log.warn("public table query detected incomplete index generation table={s}", .{table_name});
                 return try queryTemporarilyUnavailableOwnedResponse(alloc, .index_rebuilding);
@@ -2360,6 +2290,9 @@ fn objectHasInternalShardQueryField(object: std.json.ObjectMap) bool {
         "native_doc_id_constraints",
         "_filter_query_json",
         "_exclusion_query_json",
+        "_filter_predicate",
+        "_exclusion_predicate",
+        "_fusion_union",
         "_identity_read_generation",
         "identity_read_generation",
         "_filter_doc_ids",
@@ -2685,6 +2618,12 @@ pub fn handleTableCreateIndex(
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"table_mutation_conflict\",\"message\":\"table mutation conflict; retry request\",\"retryable\":true}"), .json = true },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "{\"error\":\"method_not_allowed\",\"message\":\"method not allowed\",\"retryable\":false}"), .json = true },
         error.InferenceEndpointAccessDenied => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid_index_request\",\"message\":\"embedder.api_url denied inference access; check endpoint credentials and permissions. For local Antfly inference omit embedder.api_url. An HTTP /ai/v1 endpoint requires public_inference.enabled and inference permissions.\",\"retryable\":false}"), .json = true },
+        error.UseEmbeddingSources => return .{ .status = 400, .body = try alloc.dupe(u8, "use sources on the index and source_artifact_name on the embedding enrichment") },
+        error.UseGraphTtl => return .{ .status = 400, .body = try alloc.dupe(u8, "replace ttl_duration with ttl.duration") },
+        error.UseNestedEmbeddingRetrieval => return .{ .status = 400, .body = try alloc.dupe(u8, coverage_policy.nested_embedding_retrieval_message) },
+        error.UseTypedProducer => return .{ .status = 400, .body = try alloc.dupe(u8, "replace producer_json with a producer object") },
+        error.UseTypedScorer => return .{ .status = 400, .body = try alloc.dupe(u8, "replace scorer_json with a scorer object") },
+        error.UseTypedChunker => return .{ .status = 400, .body = try alloc.dupe(u8, "replace chunker_json with a chunker object") },
         error.InvalidIndexRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid_index_request\",\"message\":\"unsupported index configuration\",\"retryable\":false}"), .json = true },
         error.GraphMetricConfigurationLimitExceeded => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"graph_metric_configuration_limit_exceeded\",\"message\":\"graph metric configuration exceeds serverless limits (maximum 16 graph metric indexes, 16 metrics per graph, 64 metrics total, 64 edge types per filter, 256-byte index names, 128-byte metric names, and 256-byte edge type names)\",\"retryable\":false}"), .json = true },
         error.MissingEmbeddingArtifactEnrichment => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"missing_embedding_artifact_enrichment\",\"message\":\"embedding index source has no matching embedding enrichment\",\"retryable\":false}"), .json = true },
@@ -2792,6 +2731,10 @@ pub fn handlePutArtifactEnrichment(
         error.ModelNotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"model_not_found\",\"message\":\"model not found while validating the enrichment or existing table configuration; inspect authenticated model discovery\",\"retryable\":false}"), .json = true },
         error.AmbiguousModelIdentifier => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"ambiguous_model\",\"message\":\"model selection matches multiple installed artifacts; specify a variant and revision\",\"retryable\":false}"), .json = true },
         error.InferenceEndpointAccessDenied => return .{ .status = 400, .body = try alloc.dupe(u8, inference_endpoint_access_denied_message) },
+        error.UseNestedEmbeddingRetrieval => return .{ .status = 400, .body = try alloc.dupe(u8, coverage_policy.nested_embedding_retrieval_message) },
+        error.UseTypedProducer => return .{ .status = 400, .body = try alloc.dupe(u8, "replace producer_json with a producer object") },
+        error.UseTypedScorer => return .{ .status = 400, .body = try alloc.dupe(u8, "replace scorer_json with a scorer object") },
+        error.UseTypedChunker => return .{ .status = 400, .body = try alloc.dupe(u8, "replace chunker_json with a chunker object") },
         error.InvalidEnrichmentRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "unsupported artifact enrichment configuration") },
         error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "{\"error\":\"forbidden\",\"message\":\"the declaring principal may not read a context source (missing read permission, or a row filter on a document source, a ranked graph operation, or the text/vector shorthands)\",\"retryable\":false}"), .json = true },
         error.InvalidContextSources => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid_context_sources\",\"message\":\"context_sources declaration is not supported\",\"retryable\":false}"), .json = true },
@@ -4704,16 +4647,16 @@ test "public table query handler preserves retryable failure status" {
     const cases = [_]Case{
         .{ .err = error.MetricNotReady, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "metric_not_ready", .unavailable_message = "graph metric has no published generation" },
         .{ .err = error.MetricStale, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "metric_stale", .unavailable_message = "graph metric is awaiting a fresh generation" },
-        .{ .err = error.QueryEmbeddingInputTooLarge, .status = 413, .body = "{\"code\":\"query_embedding_input_too_large\",\"error\":\"query_embedding_input_too_large\",\"message\":\"query embedding input too large\",\"retryable\":false}", .json = true },
+        .{ .err = error.QueryEmbeddingInputTooLarge, .status = 413, .body = "{\"code\":\"query_embedding_input_too_large\",\"message\":\"query embedding input too large\",\"retryable\":false}", .json = true },
         .{ .err = error.RerankTransientFailure, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "reranker_temporarily_unavailable", .unavailable_message = "reranker temporarily unavailable" },
-        .{ .err = error.RerankRateLimited, .status = 429, .body = "{\"code\":\"reranker_rate_limited\",\"error\":\"reranker_rate_limited\",\"message\":\"reranker rate limited\",\"retryable\":true}", .json = true, .retry_after_seconds = 1 },
-        .{ .err = error.RerankUpstreamFailure, .status = 502, .body = "{\"code\":\"reranker_upstream_failure\",\"error\":\"reranker_upstream_failure\",\"message\":\"reranker provider failed\",\"retryable\":false}", .json = true },
-        .{ .err = error.QueryEmbeddingOverloaded, .status = 429, .body = "{\"code\":\"query_embedding_overloaded\",\"error\":\"query_embedding_overloaded\",\"message\":\"query embedding overloaded\",\"retryable\":true}", .json = true, .retry_after_seconds = 1 },
-        .{ .err = error.EmbedRateLimited, .status = 429, .body = "{\"code\":\"query_embedding_rate_limited\",\"error\":\"query_embedding_rate_limited\",\"message\":\"query embedding rate limited\",\"retryable\":true}", .json = true, .retry_after_seconds = 1 },
+        .{ .err = error.RerankRateLimited, .status = 429, .body = "{\"code\":\"reranker_rate_limited\",\"message\":\"reranker rate limited\",\"retryable\":true}", .json = true, .retry_after_seconds = 1 },
+        .{ .err = error.RerankUpstreamFailure, .status = 502, .body = "{\"code\":\"reranker_upstream_failure\",\"message\":\"reranker provider failed\",\"retryable\":false}", .json = true },
+        .{ .err = error.QueryEmbeddingOverloaded, .status = 429, .body = "{\"code\":\"query_embedding_overloaded\",\"message\":\"query embedding overloaded\",\"retryable\":true}", .json = true, .retry_after_seconds = 1 },
+        .{ .err = error.EmbedRateLimited, .status = 429, .body = "{\"code\":\"query_embedding_rate_limited\",\"message\":\"query embedding rate limited\",\"retryable\":true}", .json = true, .retry_after_seconds = 1 },
         .{ .err = error.EmbedTransientFailure, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "query_embedding_temporarily_unavailable", .unavailable_message = "query embedding temporarily unavailable" },
         .{ .err = error.DistributedQueryUnavailable, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
-        .{ .err = error.DecisionLimitExceeded, .status = 422, .body = "{\"code\":\"decision_limit_exceeded\",\"error\":\"decision_limit_exceeded\",\"message\":\"decision evaluation budget exceeded\",\"retryable\":false}", .json = true },
-        .{ .err = error.EmbedUpstreamFailure, .status = 502, .body = "{\"code\":\"query_embedding_upstream_failure\",\"error\":\"query_embedding_upstream_failure\",\"message\":\"query embedding provider failed\",\"retryable\":false}", .json = true },
+        .{ .err = error.DecisionLimitExceeded, .status = 422, .body = "{\"code\":\"decision_limit_exceeded\",\"message\":\"decision evaluation budget exceeded\",\"retryable\":false}", .json = true },
+        .{ .err = error.EmbedUpstreamFailure, .status = 502, .body = "{\"code\":\"query_embedding_upstream_failure\",\"message\":\"query embedding provider failed\",\"retryable\":false}", .json = true },
         .{ .err = error.IndexRebuilding, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "index_rebuilding", .unavailable_message = "required index is rebuilding" },
         .{ .err = error.StorageReadTemporarilyUnavailable, .status = 503, .body = "", .json = true, .retry_after_seconds = 1, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
         .{ .err = error.RetainedQuerySnapshotUnavailable, .status = 409, .body = "{\"error\":\"retained_query_snapshot_unavailable\"}", .json = true },
@@ -5442,7 +5385,7 @@ test "public table query handler maps exact graph execution failures" {
     var cross_range_resp = try handleTableQueryRequest(
         std.testing.allocator,
         "docs",
-        "{\"graph_searches\":{\"incoming\":{\"type\":\"traverse\",\"index_name\":\"relationships\",\"start_nodes\":{\"keys\":[\"doc:a\"]},\"params\":{\"direction\":\"in\"}}}}",
+        "{\"graph_queries\":{\"incoming\":{\"index\":\"relationships\",\"traverse\":{\"start\":{\"keys\":[\"doc:a\"]},\"direction\":\"in\"}}}}",
         null,
         Backend.iface(&kind),
     );
@@ -5512,24 +5455,6 @@ test "public table query handler maps exact graph execution failures" {
         "{\"status\":409,\"error\":\"topology_changed\",\"action\":\"retry_query\",\"retryable\":true}",
         topology_resp.body,
     );
-
-    const legacy_limit_body =
-        \\{"graph_searches":{"first":{"type":"pattern"},"neighbors":{"type":"neighbors"},"second":{"type":"pattern"}}}
-    ;
-    const legacy_error_body = try graphMatchOperationLimitExceededBody(std.testing.allocator, legacy_limit_body);
-    defer std.testing.allocator.free(legacy_error_body);
-    var legacy_limit = try ant_json.parseFromSlice(
-        metadata_openapi.QueryUnprocessableError,
-        std.testing.allocator,
-        legacy_error_body,
-        .{},
-    );
-    defer legacy_limit.deinit();
-    const legacy_limit_error = switch (legacy_limit.value) {
-        .graph_match_operation_limit_exceeded_error => |value| value,
-        else => return error.TestUnexpectedResult,
-    };
-    try std.testing.expectEqual(@as(u64, 2), legacy_limit_error.actual);
 }
 
 test "unsupported graph diagnostics identify the rejected operation feature" {
@@ -5554,54 +5479,6 @@ test "unsupported graph diagnostics identify the rejected operation feature" {
             .feature = "expand_strategy",
             .reason = "expand_strategy_not_supported",
             .message = "expand_strategy is a legacy graph_searches result-merging control; remove it when using graph_queries and consume the named typed graph_results directly",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"walk\":{\"type\":\"traverse\",\"params\":{\"deduplicate_nodes\":false}}}}",
-            .operation = "walk",
-            .feature = "traverse",
-            .reason = "deduplicate_nodes_must_be_true",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"walk\":{\"type\":\"traverse\",\"start_nodes\":{\"result_ref\":\"$full_text_results\"}}}}",
-            .operation = "walk",
-            .feature = "traverse",
-            .reason = "start_selector_not_supported",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"path\":{\"type\":\"shortest_path\",\"start_nodes\":{\"keys\":[\"a\"]},\"target_nodes\":{\"result_ref\":\"$embeddings_results\"}}}}",
-            .operation = "path",
-            .feature = "shortest_path",
-            .reason = "target_selector_not_supported",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"walk\":{\"type\":\"neighbors\",\"params\":{\"weight_mode\":\"min_weight\"}}}}",
-            .operation = "walk",
-            .feature = "neighbors",
-            .reason = "weight_mode_must_be_min_hops",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"path\":{\"type\":\"shortest_path\",\"target_nodes\":{\"keys\":[\"b\"]},\"params\":{\"k\":2}}}}",
-            .operation = "path",
-            .feature = "shortest_path",
-            .reason = "k_must_equal_one",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"path\":{\"type\":\"shortest_path\"}}}",
-            .operation = "path",
-            .feature = "shortest_path",
-            .reason = "target_required",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"match\":{\"type\":\"pattern\"}}}",
-            .operation = "match",
-            .feature = "pattern",
-            .reason = "pattern_required",
-        },
-        .{
-            .body = "{\"graph_searches\":{\"match\":{\"type\":\"pattern\",\"pattern\":[{\"alias\":\"a\"},{\"alias\":\"b\",\"edge\":{\"direction\":\"both\"}}]}}}",
-            .operation = "match",
-            .feature = "pattern",
-            .reason = "direction_must_be_out",
         },
     };
 
@@ -5720,7 +5597,7 @@ test "recorded graph diagnostics explain serverless legacy rejection" {
         parsed.value.reason,
     );
     try std.testing.expectEqualStrings(
-        "serverless graph queries require graph_queries; graph_searches is available only on stateful/provisioned Antfly during its compatibility window",
+        "use named operations under graph_queries; graph_searches was removed in v0.4",
         parsed.value.message,
     );
 }

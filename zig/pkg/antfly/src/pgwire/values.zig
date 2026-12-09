@@ -233,6 +233,8 @@ fn encodeTypedScalar(writer: *std.Io.Writer, element: @import("antfly_local_sour
 /// JSONB payloads borrow the live result owner and stream directly to pgwire.
 // A zero-buffer forwarding writer bounds output before the destination grows.
 // Encoding runs once, including JSON; no full-cell sizing traversal is needed.
+const WorkContext = @import("antfly_local_sources").sql_numeric_value.Context;
+
 const BoundedWriter = struct {
     writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{}, .end = 0 },
     destination: *std.Io.Writer,
@@ -254,6 +256,10 @@ const BoundedWriter = struct {
 };
 
 pub fn encodeColumnInto(a: std.mem.Allocator, writer: *std.Io.Writer, column: Column, format: u16, value: std.json.Value, wire_bytes: usize) !void {
+    return encodeColumnWithContext(a, writer, column, format, value, wire_bytes, null);
+}
+
+pub fn encodeColumnWithContext(a: std.mem.Allocator, writer: *std.Io.Writer, column: Column, format: u16, value: std.json.Value, wire_bytes: usize, parent: ?*WorkContext) !void {
     if (column.type == .enumeration) {
         if (format > 1 or value != .string) return error.InvalidResult;
         const view = column.enum_view orelse return error.InvalidResult;
@@ -265,11 +271,11 @@ pub fn encodeColumnInto(a: std.mem.Allocator, writer: *std.Io.Writer, column: Co
         if (value != .string) return error.InvalidResult;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        var context: @import("antfly_local_sources").sql_range_value.Context = .{ .alloc = arena.allocator(), .max_output_bytes = wire_bytes };
-        return encodeRangeInto(a, writer, try @import("antfly_local_sources").sql_range_value.parseLeaky(&context, kind, value.string), format, wire_bytes);
+        var context: @import("antfly_local_sources").sql_range_value.Context = .{ .alloc = arena.allocator(), .parent = parent, .max_output_bytes = wire_bytes };
+        return encodeRangeInto(a, writer, try @import("antfly_local_sources").sql_range_value.parseLeaky(&context, kind, value.string), format, wire_bytes, parent);
     }
     var bounded: BoundedWriter = .{ .destination = writer, .remaining = wire_bytes };
-    encodeColumnUnchecked(a, &bounded.writer, column, format, value, wire_bytes) catch |err| return if (bounded.exceeded) error.ProgramLimitExceeded else err;
+    encodeColumnUnchecked(a, &bounded.writer, column, format, value, wire_bytes, parent) catch |err| return if (bounded.exceeded) error.ProgramLimitExceeded else err;
 }
 
 /// Native pages retain typed arrays and numerics through the wire boundary.
@@ -286,6 +292,10 @@ fn writeBytea(writer: *std.Io.Writer, format: u16, bytes: []const u8, limit: usi
 }
 
 pub fn encodeCellInto(a: std.mem.Allocator, writer: *std.Io.Writer, column: Column, format: u16, cell: @import("backend.zig").Cell, wire_bytes: usize) !void {
+    return encodeCellWithContext(a, writer, column, format, cell, wire_bytes, null);
+}
+
+pub fn encodeCellWithContext(a: std.mem.Allocator, writer: *std.Io.Writer, column: Column, format: u16, cell: @import("backend.zig").Cell, wire_bytes: usize, parent: ?*WorkContext) !void {
     if (cell.bytea) |bytes| {
         if (format > 1 or column.type != .bytea or cell.sql_null or cell.value != .null or cell.array != null or cell.numeric != null or cell.range != null or cell.enumeration != null or cell.json_bytes != null or cell.frozen_json != null) return error.InvalidResult;
         return writeBytea(writer, format, bytes, wire_bytes);
@@ -300,14 +310,14 @@ pub fn encodeCellInto(a: std.mem.Allocator, writer: *std.Io.Writer, column: Colu
     if (cell.range) |range| {
         if (cell.sql_null or cell.value != .null or cell.array != null or cell.numeric != null or cell.json_bytes != null or cell.frozen_json != null) return error.InvalidResult;
         if (@import("antfly_local_sources").sql_range_value.kindFromType(column.type) != range.kind) return error.InvalidResult;
-        return encodeRangeInto(a, writer, range.*, format, wire_bytes);
+        return encodeRangeInto(a, writer, range.*, format, wire_bytes, parent);
     }
     if (cell.sql_null or format > 1) return error.InvalidResult;
     if (cell.frozen_json) |frozen| {
         if (column.type != .json or cell.value != .null or cell.array != null or cell.numeric != null or cell.json_bytes != null) return error.InvalidResult;
         var bounded: BoundedWriter = .{ .destination = writer, .remaining = wire_bytes };
         if (format == 1) bounded.writer.writeByte(1) catch |err| return if (bounded.exceeded) error.ProgramLimitExceeded else err;
-        var work: @import("antfly_local_sources").sql_array_value.Budget = .{};
+        var work: @import("antfly_local_sources").sql_array_value.Budget = .{ .shared = parent };
         @import("antfly_local_sources").sql_spill.writeFrozenJsonb(a, &bounded.writer, frozen, wire_bytes, &work) catch |err| return if (bounded.exceeded or err == error.SqlProgramLimitExceeded) error.ProgramLimitExceeded else err;
         return;
     }
@@ -320,24 +330,24 @@ pub fn encodeCellInto(a: std.mem.Allocator, writer: *std.Io.Writer, column: Colu
         // frozen tokens above retain the direct, bounded streaming path.
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        var work: @import("antfly_local_sources").sql_array_value.Budget = .{};
+        var work: @import("antfly_local_sources").sql_array_value.Budget = .{ .shared = parent };
         const value = try @import("antfly_local_sources").sql_array_text.decodeElementLeaky(arena.allocator(), .jsonb, json, &work);
         const canonical = @import("antfly_local_sources").sql_jsonb_text.format(arena.allocator(), value.value, wire_bytes - prefix, &work) catch |err| return if (err == error.SqlProgramLimitExceeded) error.ProgramLimitExceeded else err;
         if (format == 1) try writer.writeByte(1);
         try writer.writeAll(canonical);
         return;
     }
-    if (cell.array == null and cell.numeric == null) return encodeColumnInto(a, writer, column, format, cell.value, wire_bytes);
+    if (cell.array == null and cell.numeric == null) return encodeColumnWithContext(a, writer, column, format, cell.value, wire_bytes, parent);
     _ = try columnOid(column);
     if (cell.value != .null or (cell.array != null and cell.numeric != null)) return error.InvalidResult;
     const sources = @import("antfly_local_sources");
     var bounded: BoundedWriter = .{ .destination = writer, .remaining = wire_bytes };
     if (cell.array) |array| {
         if (column.type != .array or column.element_type != array.element_type) return error.InvalidResult;
-        if (format == 0) sources.sql_array_text.encode(a, array.*, &bounded.writer, .{ .wire_bytes = wire_bytes }) catch |err| return if (bounded.exceeded) error.ProgramLimitExceeded else err else sources.sql_array_binary.encode(a, array.*, &bounded.writer, .{ .wire_bytes = wire_bytes }) catch |err| return if (bounded.exceeded) error.ProgramLimitExceeded else err;
+        if (format == 0) sources.sql_array_text.encode(a, array.*, &bounded.writer, .{ .wire_bytes = wire_bytes, .context = parent }) catch |err| return if (bounded.exceeded) error.ProgramLimitExceeded else err else sources.sql_array_binary.encode(a, array.*, &bounded.writer, .{ .wire_bytes = wire_bytes, .context = parent }) catch |err| return if (bounded.exceeded) error.ProgramLimitExceeded else err;
     } else if (cell.numeric) |number| {
         if (column.type != .number or column.element_type != .numeric) return error.InvalidResult;
-        var context: sources.sql_numeric_value.Context = .{ .alloc = a, .max_output_bytes = wire_bytes };
+        var context: sources.sql_numeric_value.Context = .{ .parent = parent, .alloc = a, .max_output_bytes = wire_bytes };
         if (format == 0) sources.sql_numeric_value.write(&context, number.*, &bounded.writer) catch |err| return if (bounded.exceeded) error.ProgramLimitExceeded else err else sources.sql_numeric_binary.encode(&context, number.*, &bounded.writer) catch |err| return if (bounded.exceeded) error.ProgramLimitExceeded else err;
     }
 }
@@ -744,7 +754,7 @@ test "pgwire replication tuples preserve exact numeric and distinguish JSON null
     try std.testing.expectError(error.ProgramLimitExceeded, encodeReplicationTuple(std.testing.allocator, columns, cells, 0, 48));
 }
 
-fn encodeColumnUnchecked(a: std.mem.Allocator, writer: *std.Io.Writer, column: Column, format: u16, value: std.json.Value, wire_bytes: usize) !void {
+fn encodeColumnUnchecked(a: std.mem.Allocator, writer: *std.Io.Writer, column: Column, format: u16, value: std.json.Value, wire_bytes: usize, parent: ?*WorkContext) !void {
     if (format > 1) return error.UnsupportedResultFormat;
     _ = try columnOid(column);
     if (column.temporal_kind) |kind| {
@@ -763,7 +773,7 @@ fn encodeColumnUnchecked(a: std.mem.Allocator, writer: *std.Io.Writer, column: C
             else => return error.InvalidResult,
         };
         const sources = @import("antfly_local_sources");
-        var context: sources.sql_numeric_value.Context = .{ .alloc = a, .max_output_bytes = wire_bytes };
+        var context: sources.sql_numeric_value.Context = .{ .alloc = a, .parent = parent, .max_output_bytes = wire_bytes };
         var number = try sources.sql_numeric_value.parse(&context, text);
         defer number.deinit();
         if (format == 0) return sources.sql_numeric_value.write(&context, number.value, writer);
@@ -776,18 +786,18 @@ fn encodeColumnUnchecked(a: std.mem.Allocator, writer: *std.Io.Writer, column: C
             },
             else => {},
         };
-        return encodeInto(a, writer, column.type, format, value);
+        return encodeValueWithContext(a, writer, column.type, format, value, parent);
     }
     const sources = @import("antfly_local_sources");
     // Envelope bytes and PostgreSQL output bytes are different formats. A
     // small binary result must not be rejected because its JSON metadata is
     // larger than the frame allowance. Admission below bounds actual output.
-    var view = try sources.sql_array_wire.decodeBorrowed(a, column.element_type orelse return error.InvalidResult, value, .{});
+    var view = try sources.sql_array_wire.decodeBorrowed(a, column.element_type orelse return error.InvalidResult, value, .{ .context = parent });
     defer view.deinit();
     if (format == 0)
-        try sources.sql_array_text.encode(a, view.value, writer, .{ .wire_bytes = wire_bytes })
+        try sources.sql_array_text.encode(a, view.value, writer, .{ .wire_bytes = wire_bytes, .context = parent })
     else
-        try sources.sql_array_binary.encode(a, view.value, writer, .{ .wire_bytes = wire_bytes });
+        try sources.sql_array_binary.encode(a, view.value, writer, .{ .wire_bytes = wire_bytes, .context = parent });
 }
 
 pub fn fromOid(value: u32) !Type {
@@ -1127,12 +1137,12 @@ pub fn encode(alloc: std.mem.Allocator, kind: Type, format: u16, value: std.json
 /// Append a cell directly to a reusable DataRow buffer. Primitive and JSON
 /// values require no intermediate encoded allocation; JSONB owns only its
 /// canonical key-ordering scratch, not a second complete encoded payload.
-fn encodeRangeInto(a: std.mem.Allocator, writer: *std.Io.Writer, value: @import("antfly_local_sources").sql_range_value.Value, format: u16, limit: usize) !void {
+fn encodeRangeInto(a: std.mem.Allocator, writer: *std.Io.Writer, value: @import("antfly_local_sources").sql_range_value.Value, format: u16, limit: usize, parent: ?*WorkContext) !void {
     if (format > 1) return error.UnsupportedResultFormat;
     const ranges = @import("antfly_local_sources").sql_range_value;
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
-    var context: ranges.Context = .{ .alloc = scratch.allocator(), .max_output_bytes = limit };
+    var context: ranges.Context = .{ .alloc = scratch.allocator(), .parent = parent, .max_output_bytes = limit };
     if (format == 1) {
         _ = try ranges.encodedSize(&context, value);
         return ranges.encode(&context, value, writer);
@@ -1141,6 +1151,10 @@ fn encodeRangeInto(a: std.mem.Allocator, writer: *std.Io.Writer, value: @import(
 }
 
 pub fn encodeInto(a: std.mem.Allocator, writer: *std.Io.Writer, kind: Type, format: u16, value: std.json.Value) !void {
+    return encodeValueWithContext(a, writer, kind, format, value, null);
+}
+
+fn encodeValueWithContext(a: std.mem.Allocator, writer: *std.Io.Writer, kind: Type, format: u16, value: std.json.Value, parent: ?*WorkContext) !void {
     if (kind == .void) {
         if (format > 1) return error.UnsupportedResultFormat;
         if (value != .string or value.string.len != 0) return error.InvalidResult;
@@ -1156,8 +1170,8 @@ pub fn encodeInto(a: std.mem.Allocator, writer: *std.Io.Writer, kind: Type, form
         if (value != .string) return error.InvalidResult;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        var context: @import("antfly_local_sources").sql_range_value.Context = .{ .alloc = arena.allocator(), .max_output_bytes = 16 * 1024 * 1024 };
-        return encodeRangeInto(a, writer, try @import("antfly_local_sources").sql_range_value.parseLeaky(&context, range_kind, value.string), format, 16 * 1024 * 1024);
+        var context: @import("antfly_local_sources").sql_range_value.Context = .{ .alloc = arena.allocator(), .parent = parent, .max_output_bytes = 16 * 1024 * 1024 };
+        return encodeRangeInto(a, writer, try @import("antfly_local_sources").sql_range_value.parseLeaky(&context, range_kind, value.string), format, 16 * 1024 * 1024, parent);
     }
     if (kind == .array or kind == .enumeration) return error.InvalidResult;
     if (format > 1) return error.UnsupportedResultFormat;
@@ -1179,7 +1193,7 @@ pub fn encodeInto(a: std.mem.Allocator, writer: *std.Io.Writer, kind: Type, form
                 try writer.writeAll(&canonical);
             },
             .json => {
-                var work: @import("antfly_local_sources").sql_array_value.Budget = .{};
+                var work: @import("antfly_local_sources").sql_array_value.Budget = .{ .shared = parent };
                 try @import("antfly_local_sources").sql_jsonb_text.write(a, value, writer, 16 * 1024 * 1024, &work, 0);
             },
             else => if (value == .string) try writer.writeAll(value.string) else try std.json.Stringify.value(value, .{}, writer),
@@ -1209,7 +1223,7 @@ pub fn encodeInto(a: std.mem.Allocator, writer: *std.Io.Writer, kind: Type, form
         },
         .json => {
             try writer.writeByte(1);
-            var work: @import("antfly_local_sources").sql_array_value.Budget = .{};
+            var work: @import("antfly_local_sources").sql_array_value.Budget = .{ .shared = parent };
             try @import("antfly_local_sources").sql_jsonb_text.write(a, value, writer, 16 * 1024 * 1024, &work, 0);
         },
         .uuid => {
@@ -1679,6 +1693,10 @@ test "pgwire JSONB array columns emit exact PostgreSQL display and binary payloa
         const expected = if (format == 0) text else bytes;
         var actual: std.Io.Writer.Allocating = .init(a);
         defer actual.deinit();
+        var canceled: WorkContext = .{ .alloc = a, .failure = error.QueryCanceled };
+        try std.testing.expectError(error.QueryCanceled, encodeColumnWithContext(a, &actual.writer, column, format, envelope, expected.len, &canceled));
+        try std.testing.expectError(error.QueryCanceled, encodeCellWithContext(a, &actual.writer, column, format, .{ .value = .null, .sql_null = false, .array = &source.value }, expected.len, &canceled));
+        try std.testing.expectEqual(@as(usize, 0), actual.written().len);
         try encodeColumnInto(a, &actual.writer, column, format, envelope, expected.len);
         try std.testing.expectEqualSlices(u8, expected, actual.written());
         actual.writer.end = 0;

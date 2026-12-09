@@ -86,6 +86,8 @@ fn cloneUnit(alloc: Allocator, unit: extraction.Unit) !extraction.Unit {
     errdefer if (out.reader_model) |value| alloc.free(value);
     out.reader_revision = try dupeOptional(alloc, unit.reader_revision);
     errdefer if (out.reader_revision) |value| alloc.free(value);
+    out.reader_provenance_json = try dupeOptional(alloc, unit.reader_provenance_json);
+    errdefer if (out.reader_provenance_json) |value| alloc.free(value);
     out.ocr_failure_stage = try dupeOptional(alloc, unit.ocr_failure_stage);
     errdefer if (out.ocr_failure_stage) |value| alloc.free(value);
     out.ocr_trigger_reasons = try dupeOptional(alloc, unit.ocr_trigger_reasons);
@@ -96,6 +98,8 @@ fn cloneUnit(alloc: Allocator, unit: extraction.Unit) !extraction.Unit {
     errdefer if (out.ocr_output_quality) |value| alloc.free(value);
     out.extraction_warning = try dupeOptional(alloc, unit.extraction_warning);
     errdefer if (out.extraction_warning) |value| alloc.free(value);
+    if (unit.page_review) |review| out.page_review = try review.clone(alloc);
+    errdefer if (out.page_review) |review| alloc.free(review.reviewer);
     out.tables_json = try dupeOptional(alloc, unit.tables_json);
     errdefer if (out.tables_json) |value| alloc.free(value);
     out.page_label = try dupeOptional(alloc, unit.page_label);

@@ -53,7 +53,11 @@ pub const StatusDetail = error_abi.Detail;
 // Version 47 adds request-forward lane reservations, peer configuration and controlled session-store routing access.
 // Version 48 adds an explicitly admitted custom SQL peer executor.
 // Version 49 uses stable runtime statuses for DAG participant callbacks.
-pub const abi_version: u32 = 49;
+// Version 50 includes transaction pool policy in the pgwire listener configuration.
+// Version 51 adds idle transaction expiry to the listener configuration.
+// Version 52 adds aggregate pgwire memory limits and listener statistics.
+// Version 53 carries request body buffer allocation failures through HTTP callbacks.
+pub const abi_version: u32 = 53;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 
@@ -225,6 +229,7 @@ pub const Capability = struct {
     pub const lake_stream_owner: u64 = 1 << 6;
     pub const context_statement: u64 = 1 << 7;
     pub const generated_dag_publication: u64 = 1 << 8;
+    pub const pgwire_stats: u64 = 1 << 9;
 };
 
 /// Resume from the metadata manifest, or supply a routed preview for admission.
@@ -290,6 +295,7 @@ pub const FunctionTable = extern struct {
     lake_stream_owner_options: *const fn (*const CallContext) callconv(.c) Status,
     context_statement: *const fn (*const CallContext) callconv(.c) Status,
     generated_dag_publication: *const fn (*const CallContext) callconv(.c) Status,
+    pgwire_stats: *const fn (*const CallContext) callconv(.c) Status,
 };
 
 pub fn validContext(comptime T: type, version: u32, struct_size: u32) bool {
@@ -312,7 +318,7 @@ pub fn requiredFunctionTableSize(required_capabilities: u64) ?u32 {
         Capability.route_manifest |
         Capability.inference_admission_stats |
         Capability.internal_service_ingress | Capability.lake_stream_owner |
-        Capability.context_statement | Capability.generated_dag_publication;
+        Capability.context_statement | Capability.generated_dag_publication | Capability.pgwire_stats;
     if (required_capabilities & ~known != 0) return null;
     var required = functionTableFieldEnd("capabilities");
     if (required_capabilities & Capability.core != 0)
@@ -329,6 +335,8 @@ pub fn requiredFunctionTableSize(required_capabilities: u64) ?u32 {
         required = @max(required, functionTableFieldEnd("context_statement"));
     if (required_capabilities & Capability.generated_dag_publication != 0)
         required = @max(required, functionTableFieldEnd("generated_dag_publication"));
+    if (required_capabilities & Capability.pgwire_stats != 0)
+        required = @max(required, functionTableFieldEnd("pgwire_stats"));
     return required;
 }
 
@@ -377,6 +385,10 @@ test "API kernel ABI rejects mismatched context and function-table prefixes" {
     table.struct_size = requiredFunctionTableSize(Capability.core).?;
     try std.testing.expect(validFunctionTable(&table, Capability.core));
     try std.testing.expect(!validFunctionTable(&table, 1 << 63));
+    table.capabilities |= Capability.pgwire_stats;
+    try std.testing.expect(!validFunctionTable(&table, Capability.pgwire_stats));
+    table.struct_size = functionTableFieldEnd("pgwire_stats");
+    try std.testing.expect(validFunctionTable(&table, Capability.pgwire_stats));
 }
 
 test "API imported runtime capability struct retains versioned C layout" {

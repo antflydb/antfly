@@ -4619,11 +4619,11 @@ test "shared lock region rebuilds a sidecar whose db_inode no longer matches the
     // Replace the data file at the same path with a new one: a new
     // inode, the same sidecar name, no live peer holding the old
     // sidecar (it was just closed above).
-    try Io.Dir.cwd().deleteFile(io, db_path);
-    {
-        const f = try Io.Dir.cwd().createFile(io, db_path, .{});
-        f.close(io);
-    }
+    // Allocate the replacement while the old inode still exists. Unlinking
+    // first allows filesystems to immediately recycle its inode number.
+    const replacement = try tmp.dir.createFile(io, "replacement.aflite", .{});
+    replacement.close(io);
+    try Io.Dir.rename(tmp.dir, "replacement.aflite", Io.Dir.cwd(), db_path, io);
     const new_inode = (try Io.Dir.cwd().statFile(io, db_path, .{})).inode;
     try std.testing.expect(new_inode != old_inode);
 
@@ -4683,11 +4683,11 @@ test "shared lock region refuses a db_inode mismatch instead of rebuilding under
     // peer" case does, but this time with a real separate process still
     // holding its liveness slot on the sidecar the old data file's
     // inode was recorded into.
-    try Io.Dir.cwd().deleteFile(io, db_path);
-    {
-        const f = try Io.Dir.cwd().createFile(io, db_path, .{});
-        f.close(io);
-    }
+    // Allocate the replacement while the old inode still exists. Unlinking
+    // first allows filesystems to immediately recycle its inode number.
+    const replacement = try tmp.dir.createFile(io, "replacement.aflite", .{});
+    replacement.close(io);
+    try Io.Dir.rename(tmp.dir, "replacement.aflite", Io.Dir.cwd(), db_path, io);
 
     try std.testing.expectError(RegionError.RegionCorrupt, Region.open(a, io, db_path));
 
@@ -4784,11 +4784,11 @@ test "shared lock region refuses a db_inode mismatch instead of rebuilding under
     // `Region` handle in *this* process (not a separate OS process)
     // still holding its liveness slot on the sidecar the old data file's
     // inode was recorded into.
-    try Io.Dir.cwd().deleteFile(io, db_path);
-    {
-        const f = try Io.Dir.cwd().createFile(io, db_path, .{});
-        f.close(io);
-    }
+    // Allocate the replacement while the old inode still exists. Unlinking
+    // first allows filesystems to immediately recycle its inode number.
+    const replacement = try tmp.dir.createFile(io, "replacement.aflite", .{});
+    replacement.close(io);
+    try Io.Dir.rename(tmp.dir, "replacement.aflite", Io.Dir.cwd(), db_path, io);
 
     // Before the fix, this call wrongly succeeded -- rebuilding the
     // sidecar under the peer's still-live mapping -- instead of refusing.

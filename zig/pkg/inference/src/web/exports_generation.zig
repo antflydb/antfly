@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const ctx = @import("entry_context.zig");
+const diagnostics = @import("diagnostics.zig");
 const web_gpt = @import("gpt_api.zig");
 const web_host = @import("host_abi.zig");
 const web_t5 = @import("t5_api.zig");
@@ -24,16 +25,18 @@ export fn load_model_gpt(
     config_json_ptr: [*]const u8,
     config_json_len: web_host.HostLen,
 ) u32 {
+    diagnostics.clear();
     return web_gpt.loadSafetensors(
         ctx.allocator,
         &ctx.runtime,
         web_host.sliceConst(u8, st_ptr, st_len),
         web_host.sliceConst(u8, config_json_ptr, config_json_len),
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn create_model_gpt(config_json_ptr: [*]const u8, config_json_len: web_host.HostLen) u32 {
-    return web_gpt.create(ctx.allocator, &ctx.runtime, web_host.sliceConst(u8, config_json_ptr, config_json_len)) catch return 0;
+    diagnostics.clear();
+    return web_gpt.create(ctx.allocator, &ctx.runtime, web_host.sliceConst(u8, config_json_ptr, config_json_len)) catch |err| return diagnostics.fail(err);
 }
 
 export fn register_weight(
@@ -46,7 +49,8 @@ export fn register_weight(
     cols: u32,
     dtype: u32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.registerWeight(
         ctx.allocator,
         model,
@@ -55,7 +59,7 @@ export fn register_weight(
         rows,
         cols,
         dtype,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn register_weight_gguf(
@@ -67,7 +71,8 @@ export fn register_weight_gguf(
     tensor_type_raw: u32,
     n_elements: web_host.HostLen,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.registerGgufWeight(
         ctx.allocator,
         model,
@@ -75,7 +80,7 @@ export fn register_weight_gguf(
         web_host.sliceConst(u8, data_ptr, data_len),
         tensor_type_raw,
         web_host.toLen(n_elements),
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn register_weight_gguf_owned(
@@ -87,7 +92,8 @@ export fn register_weight_gguf_owned(
     tensor_type_raw: u32,
     n_elements: web_host.HostLen,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.registerGgufWeightOwned(
         ctx.allocator,
         model,
@@ -95,7 +101,7 @@ export fn register_weight_gguf_owned(
         web_host.sliceMut(u8, data_ptr, data_len),
         tensor_type_raw,
         web_host.toLen(n_elements),
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn register_weight_gguf_gpu(
@@ -106,7 +112,8 @@ export fn register_weight_gguf_gpu(
     tensor_type_raw: u32,
     n_elements: web_host.HostLen,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.registerGgufWeightGpu(
         ctx.allocator,
         model,
@@ -114,7 +121,7 @@ export fn register_weight_gguf_gpu(
         gpu_buf,
         tensor_type_raw,
         web_host.toLen(n_elements),
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn load_model_gpt_gguf(
@@ -123,12 +130,13 @@ export fn load_model_gpt_gguf(
     config_json_ptr: [*]const u8,
     config_json_len: web_host.HostLen,
 ) u32 {
+    diagnostics.clear();
     return web_gpt.loadGguf(
         ctx.allocator,
         &ctx.runtime,
         web_host.sliceConst(u8, gguf_ptr, gguf_len),
         web_host.sliceConst(u8, config_json_ptr, config_json_len),
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn gpt_config_json_from_gguf(
@@ -136,10 +144,14 @@ export fn gpt_config_json_from_gguf(
     gguf_len: web_host.HostLen,
     out_len_ptr: [*]u32,
 ) ?[*]u8 {
+    diagnostics.clear();
     const json_bytes = web_gpt.configJsonFromGguf(
         ctx.allocator,
         web_host.sliceConst(u8, gguf_ptr, gguf_len),
-    ) catch return null;
+    ) catch |err| {
+        diagnostics.record(err);
+        return null;
+    };
     out_len_ptr[0] = @intCast(json_bytes.len);
     return json_bytes.ptr;
 }
@@ -152,7 +164,8 @@ export fn gpt_forward(
     seq_len: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.forward(
         ctx.allocator,
         model,
@@ -160,19 +173,21 @@ export fn gpt_forward(
         batch_size,
         seq_len,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn gpt_create_kv_cache(model_handle: u32, max_len: u32) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
-    return web_gpt.createKvCache(ctx.allocator, &ctx.caches, model, max_len, .f32, .f32) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
+    return web_gpt.createKvCache(ctx.allocator, &ctx.caches, model, max_len, .f32, .f32) catch |err| return diagnostics.fail(err);
 }
 
 export fn gpt_create_kv_cache_ex(model_handle: u32, max_len: u32, key_format_raw: u32, value_format_raw: u32) u32 {
-    const key_format = ctx.parseGpuKvKeyFormat(key_format_raw) catch return 0;
-    const value_format = ctx.parseGpuKvValueFormat(value_format_raw) catch return 0;
-    const model = ctx.getModel(model_handle) catch return 0;
-    return web_gpt.createKvCache(ctx.allocator, &ctx.caches, model, max_len, key_format, value_format) catch return 0;
+    diagnostics.clear();
+    const key_format = ctx.parseGpuKvKeyFormat(key_format_raw) catch |err| return diagnostics.fail(err);
+    const value_format = ctx.parseGpuKvValueFormat(value_format_raw) catch |err| return diagnostics.fail(err);
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
+    return web_gpt.createKvCache(ctx.allocator, &ctx.caches, model, max_len, key_format, value_format) catch |err| return diagnostics.fail(err);
 }
 
 export fn gpt_forward_cached(
@@ -184,7 +199,8 @@ export fn gpt_forward_cached(
     seq_len: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.forwardCached(
         ctx.allocator,
         &ctx.caches,
@@ -194,7 +210,7 @@ export fn gpt_forward_cached(
         batch_size,
         seq_len,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn gpt_reset_kv_cache(cache_handle: u32) void {
@@ -215,12 +231,13 @@ export fn load_model_t5(
     config_json_ptr: [*]const u8,
     config_json_len: web_host.HostLen,
 ) u32 {
+    diagnostics.clear();
     return web_t5.load(
         ctx.allocator,
         &ctx.runtime,
         web_host.sliceConst(u8, st_ptr, st_len),
         web_host.sliceConst(u8, config_json_ptr, config_json_len),
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn t5_encode(
@@ -233,7 +250,8 @@ export fn t5_encode(
     seq_len: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_t5.encode(
         ctx.allocator,
         model,
@@ -242,7 +260,7 @@ export fn t5_encode(
         batch,
         seq_len,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn t5_decode(
@@ -258,7 +276,8 @@ export fn t5_decode(
     enc_seq: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_t5.decode(
         ctx.allocator,
         model,
@@ -269,12 +288,13 @@ export fn t5_decode(
         dec_seq,
         enc_seq,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn t5_create_kv_cache(model_handle: u32, max_len: u32) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
-    return web_t5.createKvCache(ctx.allocator, &ctx.caches, model, max_len) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
+    return web_t5.createKvCache(ctx.allocator, &ctx.caches, model, max_len) catch |err| return diagnostics.fail(err);
 }
 
 export fn t5_forward_cached(
@@ -291,7 +311,8 @@ export fn t5_forward_cached(
     enc_seq: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_t5.forwardCached(
         ctx.allocator,
         &ctx.caches,
@@ -304,7 +325,7 @@ export fn t5_forward_cached(
         dec_seq,
         enc_seq,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn t5_reset_kv_cache(cache_handle: u32) void {
@@ -322,14 +343,15 @@ export fn gpt_vision_encode(
     batch: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.visionEncode(
         ctx.allocator,
         model,
         web_host.sliceConst(f32, pixel_values_ptr, pixel_values_len),
         batch,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn gpt_projector_vision_encode(
@@ -340,8 +362,9 @@ export fn gpt_projector_vision_encode(
     batch: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
-    const projector = ctx.runtime.getProjector(projector_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
+    const projector = ctx.runtime.getProjector(projector_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.projectorVisionEncode(
         ctx.allocator,
         model,
@@ -349,7 +372,7 @@ export fn gpt_projector_vision_encode(
         web_host.sliceConst(f32, pixel_values_ptr, pixel_values_len),
         batch,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn gpt_projector_image_encode(
@@ -359,14 +382,15 @@ export fn gpt_projector_image_encode(
     out_tokens_ptr: *u32,
     out_ptr: [*]f32,
 ) u32 {
-    const projector = ctx.runtime.getProjector(projector_handle) catch return 0;
+    diagnostics.clear();
+    const projector = ctx.runtime.getProjector(projector_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.projectorImageEncode(
         ctx.allocator,
         projector,
         web_host.sliceConst(u8, image_ptr, image_len),
         out_ptr,
         out_tokens_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn gpt_projector_audio_encode(
@@ -376,14 +400,15 @@ export fn gpt_projector_audio_encode(
     out_tokens_ptr: *u32,
     out_ptr: [*]f32,
 ) u32 {
-    const projector = ctx.runtime.getProjector(projector_handle) catch return 0;
+    diagnostics.clear();
+    const projector = ctx.runtime.getProjector(projector_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.projectorAudioEncode(
         ctx.allocator,
         projector,
         web_host.sliceConst(u8, audio_ptr, audio_len),
         out_ptr,
         out_tokens_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn gpt_forward_multimodal(
@@ -398,7 +423,8 @@ export fn gpt_forward_multimodal(
     seq_len: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.forwardMultimodal(
         ctx.allocator,
         model,
@@ -408,7 +434,7 @@ export fn gpt_forward_multimodal(
         batch,
         seq_len,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn gpt_forward_cached_multimodal(
@@ -424,7 +450,8 @@ export fn gpt_forward_cached_multimodal(
     seq_len: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.forwardCachedMultimodal(
         ctx.allocator,
         &ctx.caches,
@@ -436,7 +463,7 @@ export fn gpt_forward_cached_multimodal(
         batch,
         seq_len,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn gpt_forward_multimodal_gemma4(
@@ -456,7 +483,8 @@ export fn gpt_forward_multimodal_gemma4(
     seq_len: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.forwardMultimodalGemma4(
         ctx.allocator,
         &ctx.runtime,
@@ -470,7 +498,7 @@ export fn gpt_forward_multimodal_gemma4(
         batch,
         seq_len,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }
 
 export fn gpt_forward_cached_multimodal_gemma4(
@@ -491,7 +519,8 @@ export fn gpt_forward_cached_multimodal_gemma4(
     seq_len: u32,
     out_ptr: [*]f32,
 ) u32 {
-    const model = ctx.getModel(model_handle) catch return 0;
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return diagnostics.fail(err);
     return web_gpt.forwardCachedMultimodalGemma4(
         ctx.allocator,
         &ctx.runtime,
@@ -507,5 +536,5 @@ export fn gpt_forward_cached_multimodal_gemma4(
         batch,
         seq_len,
         out_ptr,
-    ) catch return 0;
+    ) catch |err| return diagnostics.fail(err);
 }

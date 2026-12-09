@@ -891,7 +891,7 @@ Graph queries may reference:
 - `$graph_results.<name>`
 - `$fused_results`
 
-`expand_strategy` is a DB-level post-graph operation over the top-level hit set.
+Named graph results are returned independently of the ranked hits.
 
 ## Transaction / HLC Contract
 
@@ -1162,10 +1162,6 @@ Those model:
 contract. Antfly's durable backend is LSM; in-memory storage supports local
 fixtures and constrained runtimes. Full-text segments can be published as
 immutable files on host storage and are tracked by the LSM metadata catalog.
-
-The standalone Zig LMDB port and its C differential oracle live in
-[lib/lmdb/src/LMDB.md](lib/lmdb/src/LMDB.md). They are not Antfly storage
-backends.
 
 ## Hot-Path Search Wire
 

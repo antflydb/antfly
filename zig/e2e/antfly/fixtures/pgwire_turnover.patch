@@ -1,0 +1,412 @@
+diff --git a/zig/pkg/antfly/src/pgwire/backend.zig b/zig/pkg/antfly/src/pgwire/backend.zig
+index c4fb240e64..07c3536a16 100644
+--- a/zig/pkg/antfly/src/pgwire/backend.zig
++++ b/zig/pkg/antfly/src/pgwire/backend.zig
+@@ -65,8 +65,7 @@ pub fn sameColumnType(a: Column, b: Column) bool {
+ pub const TransactionStatus = enum(u8) { idle = 'I', in_transaction = 'T', failed = 'E' };
+
+ pub const Identity = struct {
+-    // Borrowed from the authenticated identity until release.
+-    principal: ?[]const u8 = null,
++    principal: []const u8 = "",
+     renewable: bool = false,
+     context: *anyopaque,
+     release: *const fn (*anyopaque, std.mem.Allocator) void,
+diff --git a/zig/pkg/antfly/src/pgwire/protocol.zig b/zig/pkg/antfly/src/pgwire/protocol.zig
+index 34eda3d760..a8018d1682 100644
+--- a/zig/pkg/antfly/src/pgwire/protocol.zig
++++ b/zig/pkg/antfly/src/pgwire/protocol.zig
+@@ -504,6 +504,9 @@ pub const Session = struct {
+                 if (self.status == .idle) self.finishSqlCursors(false);
+                 if (self.mutation_ack_pending) self.diagnostic.set("40003", if (self.replication_administration) "replication command committed but acknowledgement failed; inspect slot state" else "mutation committed but its acknowledgement failed; do not replay this statement", self.diagnostic.transaction_id, false);
+                 if (self.diagnostic.code != null) try self.sendDiagnostic('E', self.diagnostic, null) else try self.sendError(sqlstate(err), sqlMessage(err));
++                const code: []const u8 = if (self.diagnostic.code) |*value| value else sqlstate(err);
++                if (self.pool != null and (std.mem.eql(u8, code, "XX000") or std.mem.eql(u8, code, "40001")))
++                    std.log.warn("pgwire benchmark error sqlstate={s} stage={c} cause={s}", .{ code, tag, @errorName(err) });
+                 if (tag == 'Q' or copied_sync) try self.ready();
+             };
+             // An extended Execute can finish a transaction before Sync. Its
+@@ -601,6 +604,7 @@ pub const Session = struct {
+             return false;
+         };
+         self.slot.principal = self.identity.?.principal;
++        std.crypto.hash.Blake3.hash(self.slot.principal, &self.slot.principal_digest, .{});
+         // Credentials and startup frames are complete. Settings and
+         // backend enrollment run on the authenticated execution budget.
+         self.setDeadline(self.limits.statement_timeout_ms);
+diff --git a/zig/pkg/antfly/src/pgwire/server.zig b/zig/pkg/antfly/src/pgwire/server.zig
+index 0308c9b182..366a955e00 100644
+--- a/zig/pkg/antfly/src/pgwire/server.zig
++++ b/zig/pkg/antfly/src/pgwire/server.zig
+@@ -81,9 +81,23 @@ pub const Server = struct {
+         expired_idle_total: u64 = 0,
+         expired_idle_transaction_total: u64 = 0,
+         timed_out: u64,
++        bench_busy_ns: u64 = 0,
++        bench_policy: u8 = 0,
++        bench_mutex_ns: u64 = 0,
++        bench_mutex_wait_ns: u64 = 0,
++        bench_mutex_sections: u64 = 0,
++        bench_peak_waiters: u16 = 0,
++        bench_principal_rejections: u64 = 0,
+
+         pub fn writePrometheus(self: Stats, writer: *std.Io.Writer) !void {
+             const append = @import("antfly_local_sources").common_prometheus.appendPromMetric;
++            try append(writer, "antfly_pgwire_bench_busy_ns", "counter", "Cumulative occupied slot nanoseconds", self.bench_busy_ns);
++            try append(writer, "antfly_pgwire_bench_policy", "gauge", "Experimental scheduler identifier", self.bench_policy);
++            try append(writer, "antfly_pgwire_bench_mutex_ns", "counter", "Time under the slot admission mutex in acquire, wait and release", self.bench_mutex_ns);
++            try append(writer, "antfly_pgwire_bench_mutex_wait_ns", "counter", "Time acquiring the slot admission mutex in acquire, wait and release", self.bench_mutex_wait_ns);
++            try append(writer, "antfly_pgwire_bench_mutex_sections", "counter", "Measured slot mutex critical sections", self.bench_mutex_sections);
++            try append(writer, "antfly_pgwire_bench_peak_waiters", "gauge", "Maximum observed queued clients since listener startup", self.bench_peak_waiters);
++            try append(writer, "antfly_pgwire_bench_principal_rejections", "counter", "Requests refused by the per-principal cap", self.bench_principal_rejections);
+             try append(writer, "antfly_pgwire_connection_limit", "gauge", "Maximum authenticated connections on this listener", self.max_connections);
+             try append(writer, "antfly_pgwire_connected_clients", "gauge", "Authenticated clients on this listener", self.connected);
+             try append(writer, "antfly_pgwire_transaction_capacity", "gauge", "Concurrent SQL transaction slots on this listener", self.capacity);
+@@ -120,9 +134,16 @@ pub const Server = struct {
+             .connected = state.sessions.count(),
+             .capacity = state.pool.capacity,
+             .in_use = state.pool.used,
++            .bench_policy = @backingInt(state.pool.policy),
++            .bench_busy_ns = state.pool.busy_ns,
++            .bench_mutex_ns = state.pool.queue_mutex_ns,
++            .bench_mutex_wait_ns = state.pool.queue_mutex_wait_ns,
++            .bench_mutex_sections = state.pool.queue_mutex_sections,
++            .bench_peak_waiters = state.pool.peak_waiters,
++            .bench_principal_rejections = state.pool.principal_rejected,
+             .open_transactions = state.pool.open_transactions,
+             .max_waiters = state.pool.max_waiters,
+-            .principal_waiter_limit = state.pool.max_waiters_per_principal orelse state.pool.max_waiters,
++            .principal_waiter_limit = state.pool.principalWaiterLimit() orelse state.pool.max_waiters,
+             .waiting = state.pool.waiting,
+             .rejected = state.pool.rejected,
+             .principal_rejected = state.pool.principal_rejected,
+@@ -172,6 +193,8 @@ pub const Server = struct {
+         std.debug.assert(state.sessions.count() == 0);
+         std.debug.assert(state.memory.used.load(.monotonic) == 0 and state.memory.control_used.load(.monotonic) == 0);
+         std.debug.assert(state.retained.used.load(.monotonic) == 0);
++        std.debug.assert(state.pool.principal_waiters.count() == 0);
++        state.pool.principal_waiters.deinit(state.alloc);
+         state.sessions.deinit(state.alloc);
+         state.alloc.destroy(state);
+     }
+@@ -317,6 +340,10 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
+         config.limits.startup_timeout_ms == 0 or config.limits.idle_timeout_ms == 0 or config.limits.idle_transaction_timeout_ms == 0 or
+         config.limits.statement_timeout_ms == 0 or config.limits.result_rows == 0)
+         return error.InvalidPgwireConfig;
++    const policy = if (std.c.getenv("ANTFLY_BENCH_QUEUE_POLICY")) |raw|
++        std.meta.stringToEnum(Pool.BenchPolicy, std.mem.span(raw)) orelse return error.InvalidPgwireConfig
++    else
++        .fifo;
+     const self = try alloc.create(State);
+     errdefer alloc.destroy(self);
+     const listener = if (config.selinux_endpoint) |endpoint| unix: {
+@@ -339,17 +366,15 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
+         .control_bytes = control_bytes,
+         .pool = .{
+             .capacity = capacity,
++            .policy = policy,
+             .max_waiters = config.max_transaction_waiters,
+-            // Bound the scan under the admission mutex to 32 waiters.
+-            .max_waiters_per_principal = switch (config.max_transaction_waiters) {
+-                8...32 => config.max_transaction_waiters - 2,
+-                else => null,
+-            },
+             .wait_timeout_ms = config.transaction_wait_timeout_ms,
+         },
+         .idle_cleanup = .{ .permits = capacity },
+     };
+     errdefer self.listener.deinit(config.io);
++    errdefer self.pool.principal_waiters.deinit(alloc);
++    if (self.pool.policy == .counted) try self.pool.principal_waiters.ensureTotalCapacity(alloc, self.pool.max_waiters);
+     try self.tasks.concurrent(config.io, deadlines.Queue.run, .{ &self.deadlines, config.io });
+     errdefer self.tasks.cancel(config.io);
+     try self.accept.concurrent(config.io, State.acceptLoop, .{self});
+diff --git a/zig/pkg/antfly/src/pgwire/transaction_pool.zig b/zig/pkg/antfly/src/pgwire/transaction_pool.zig
+index 52225d38ca..129e57293f 100644
+--- a/zig/pkg/antfly/src/pgwire/transaction_pool.zig
++++ b/zig/pkg/antfly/src/pgwire/transaction_pool.zig
+@@ -18,10 +18,17 @@ const std = @import("std");
+ /// A listener admits SQL work independently of the number of connected clients.
+ /// Each waiting session owns its queue node and event until acquire returns.
+ pub const Pool = struct {
++    pub const BenchPolicy = enum { fifo, admission, round_robin, admission_round_robin, counted, headroom };
++    policy: BenchPolicy = .fifo,
++    busy_ns: u64 = 0,
++    queue_mutex_ns: u64 = 0,
++    queue_mutex_wait_ns: u64 = 0,
++    queue_mutex_sections: u64 = 0,
++    peak_waiters: u16 = 0,
++    principal_waiters: std.AutoHashMapUnmanaged([32]u8, u16) = .empty,
+     capacity: u16,
+     max_waiters: u16,
+     wait_timeout_ms: u32,
+-    max_waiters_per_principal: ?u16 = null,
+     mutex: std.Io.Mutex = .init,
+     queue: std.DoublyLinkedList = .{},
+     used: u16 = 0,
+@@ -37,7 +44,9 @@ pub const Pool = struct {
+     pub const Slot = struct {
+         node: std.DoublyLinkedList.Node = .{},
+         wake: std.Io.Event = .unset,
+-        principal: ?[]const u8 = null,
++        principal: []const u8 = "",
++        principal_digest: [32]u8 = @splat(0),
++        acquired_ns: i64 = 0,
+         held: bool = false,
+         explicit: bool = false,
+     };
+@@ -50,22 +59,31 @@ pub const Pool = struct {
+     }
+
+     pub fn tryAcquire(self: *Pool, io: std.Io, slot: *Slot) !bool {
++        const requested_at = std.Io.Clock.awake.now(io).nanoseconds;
+         try self.mutex.lock(io);
+-        defer self.mutex.unlock(io);
++        const locked_at = self.observeLock(io, requested_at);
++        defer self.unlockMeasured(io, locked_at);
+         if (self.draining) return error.AdminShutdown;
+-        return self.takeAvailable(slot);
++        if (!self.takeAvailable(slot)) return false;
++        slot.acquired_ns = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
++        return true;
+     }
+
+     pub fn wait(self: *Pool, io: std.Io, slot: *Slot, canceled: *const std.atomic.Value(bool), deadline: std.Io.Clock.Timestamp) !void {
++        const requested_at = std.Io.Clock.awake.now(io).nanoseconds;
+         try self.mutex.lock(io);
+-        defer self.mutex.unlock(io);
++        var locked_at = self.observeLock(io, requested_at);
++        defer self.unlockMeasured(io, locked_at);
+         if (self.draining) return error.AdminShutdown;
+         if (canceled.load(.acquire)) return error.QueryCanceled;
+         if (deadline.raw.nanoseconds <= std.Io.Clock.awake.now(io).nanoseconds) {
+             self.timed_out += 1;
+             return error.TransactionPoolTimeout;
+         }
+-        if (self.takeAvailable(slot)) return;
++        if (self.takeAvailable(slot)) {
++            slot.acquired_ns = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
++            return;
++        }
+         if (self.waiting == self.max_waiters) {
+             self.rejected += 1;
+             return error.TransactionPoolFull;
+@@ -76,11 +94,14 @@ pub const Pool = struct {
+             return error.TransactionPoolFull;
+         }
+         const start = std.Io.Clock.awake.now(io);
++        self.addPrincipalWaiter(slot);
+         self.queue.append(&slot.node);
+         self.waiting += 1;
++        self.peak_waiters = @max(self.peak_waiters, self.waiting);
+         defer {
+             self.wait_ns +|= @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds - start.nanoseconds));
+             self.waits +|= 1;
++            self.removePrincipalWaiter(slot);
+             self.queue.remove(&slot.node);
+             self.waiting -= 1;
+             self.wakeNext(io);
+@@ -93,14 +114,18 @@ pub const Pool = struct {
+                 return error.TransactionPoolTimeout;
+             }
+             if (self.queue.first == &slot.node and self.used < self.capacity) {
++                if (self.policy == .round_robin or self.policy == .admission_round_robin) self.rotatePrincipal(slot);
+                 self.used += 1;
++                slot.acquired_ns = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+                 slot.held = true;
+                 return;
+             }
+             slot.wake.reset();
+-            self.mutex.unlock(io);
++            self.unlockMeasured(io, locked_at);
+             const result = slot.wake.waitTimeout(io, .{ .deadline = deadline });
++            const resume_at = std.Io.Clock.awake.now(io).nanoseconds;
+             self.mutex.lockUncancelable(io);
++            locked_at = self.observeLock(io, resume_at);
+             result catch |err| switch (err) {
+                 error.Timeout => {},
+                 error.Canceled => return err,
+@@ -108,22 +133,71 @@ pub const Pool = struct {
+         }
+     }
+
++    fn observeLock(self: *Pool, io: std.Io, requested_at: i96) i96 {
++        const locked_at = std.Io.Clock.awake.now(io).nanoseconds;
++        self.queue_mutex_wait_ns +|= @intCast(@max(0, locked_at - requested_at));
++        return locked_at;
++    }
++
++    fn unlockMeasured(self: *Pool, io: std.Io, locked_at: i96) void {
++        self.queue_mutex_ns +|= @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds - locked_at));
++        self.queue_mutex_sections +|= 1;
++        self.mutex.unlock(io);
++    }
++
++    fn addPrincipalWaiter(self: *Pool, slot: *const Slot) void {
++        if (self.policy != .counted) return;
++        const entry = self.principal_waiters.getOrPutAssumeCapacity(slot.principal_digest);
++        if (!entry.found_existing) entry.value_ptr.* = 0;
++        entry.value_ptr.* += 1;
++    }
++
++    fn removePrincipalWaiter(self: *Pool, slot: *const Slot) void {
++        if (self.policy != .counted) return;
++        const count = self.principal_waiters.getPtr(slot.principal_digest).?;
++        count.* -= 1;
++        if (count.* == 0) _ = self.principal_waiters.remove(slot.principal_digest);
++    }
++
++    pub fn principalWaiterLimit(self: *const Pool) ?u16 {
++        return switch (self.policy) {
++            .fifo, .round_robin => null,
++            .admission, .admission_round_robin, .counted => self.max_waiters / 2 + self.max_waiters % 2,
++            // Preserve at least one usable place on small listeners.
++            .headroom => @max(1, self.max_waiters -| 2),
++        };
++    }
++
+     fn principalQueueFull(self: *Pool, slot: *const Slot) bool {
+-        const limit = self.max_waiters_per_principal orelse return false;
++        const limit = self.principalWaiterLimit() orelse return false;
+         if (self.waiting < limit) return false;
+-        const principal = slot.principal orelse return false;
+-        var matching: u16 = 0;
++        if (self.policy == .counted) return (self.principal_waiters.get(slot.principal_digest) orelse 0) >= limit;
++        var count: usize = 0;
+         var current = self.queue.first;
+         while (current) |node| : (current = node.next) {
+             const queued: *Slot = @fieldParentPtr("node", node);
+-            const queued_principal = queued.principal orelse continue;
+-            if (!std.mem.eql(u8, principal, queued_principal)) continue;
+-            matching += 1;
+-            if (matching == limit) return true;
++            if (!std.mem.eql(u8, slot.principal, queued.principal)) continue;
++            count += 1;
++            if (count == limit) return true;
+         }
+         return false;
+     }
+
++    fn rotatePrincipal(self: *Pool, granted: *Slot) void {
++        const last = self.queue.last.?;
++        var current = granted.node.next;
++        while (current) |node| {
++            const next = node.next;
++            const queued: *Slot = @fieldParentPtr("node", node);
++            if (std.mem.eql(u8, granted.principal, queued.principal)) {
++                self.queue.remove(node);
++                self.queue.append(node);
++            }
++            if (node == last) break;
++            current = next;
++        }
++    }
++
+     pub fn beginDrain(self: *Pool, io: std.Io) void {
+         self.mutex.lockUncancelable(io);
+         defer self.mutex.unlock(io);
+@@ -158,12 +232,103 @@ pub const Pool = struct {
+
+     pub fn release(self: *Pool, io: std.Io, slot: *Slot) void {
+         if (!slot.held) return;
++        const requested_at = std.Io.Clock.awake.now(io).nanoseconds;
+         self.mutex.lockUncancelable(io);
+-        defer self.mutex.unlock(io);
++        const locked_at = self.observeLock(io, requested_at);
++        defer self.unlockMeasured(io, locked_at);
+         if (slot.explicit) self.open_transactions -= 1;
+         slot.explicit = false;
+         slot.held = false;
++        self.busy_ns +|= @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds - slot.acquired_ns));
+         self.used -= 1;
+         self.wakeNext(io);
+     }
+ };
++
++test "bench counted admission has the scan cap and releases the last waiter key" {
++    var scan: Pool = .{ .capacity = 4, .max_waiters = 5, .wait_timeout_ms = 1, .policy = .admission };
++    var counted: Pool = .{ .capacity = 4, .max_waiters = 5, .wait_timeout_ms = 1, .policy = .counted };
++    const a = std.testing.allocator;
++    defer counted.principal_waiters.deinit(a);
++    try counted.principal_waiters.ensureTotalCapacity(a, counted.max_waiters);
++    const alice: Pool.Slot = .{ .principal = "alice", .principal_digest = @splat(1) };
++    const bob: Pool.Slot = .{ .principal = "bob", .principal_digest = @splat(2) };
++    var slots: [3]Pool.Slot = @splat(alice);
++    for (&slots) |*slot| {
++        try std.testing.expect(!scan.principalQueueFull(slot));
++        try std.testing.expect(!counted.principalQueueFull(slot));
++        scan.queue.append(&slot.node);
++        scan.waiting += 1;
++        counted.addPrincipalWaiter(slot);
++        counted.waiting += 1;
++    }
++    try std.testing.expect(scan.principalQueueFull(&alice));
++    try std.testing.expect(counted.principalQueueFull(&alice));
++    try std.testing.expect(!counted.principalQueueFull(&bob));
++    for (&slots) |*slot| counted.removePrincipalWaiter(slot);
++    try std.testing.expectEqual(0, counted.principal_waiters.count());
++    // Churn must permit distinct arrivals indefinitely without growing.
++    const initial_capacity = counted.principal_waiters.capacity();
++    for (0..1024) |i| {
++        var slot: Pool.Slot = .{};
++        std.mem.writeInt(u64, slot.principal_digest[0..8], i, .little);
++        counted.addPrincipalWaiter(&slot);
++        counted.removePrincipalWaiter(&slot);
++    }
++    try std.testing.expectEqual(initial_capacity, counted.principal_waiters.capacity());
++}
++
++test "bench counted queue cancellation and drain reclaim the principal entry" {
++    const io = std.testing.io;
++    const a = std.testing.allocator;
++    for ([_]bool{ false, true }) |drain| {
++        var pool: Pool = .{ .capacity = 1, .max_waiters = 2, .wait_timeout_ms = 3000, .policy = .counted };
++        defer pool.principal_waiters.deinit(a);
++        try pool.principal_waiters.ensureTotalCapacity(a, pool.max_waiters);
++        var owner: Pool.Slot = .{};
++        try std.testing.expect(try pool.tryAcquire(io, &owner));
++        defer pool.release(io, &owner);
++        var waiting: Pool.Slot = .{ .principal_digest = @splat(1) };
++        var canceled: std.atomic.Value(bool) = .init(false);
++        const deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .clock = .awake, .raw = .fromMilliseconds(3000) });
++        var waiter = try io.concurrent(Pool.wait, .{ &pool, io, &waiting, &canceled, deadline });
++        defer _ = waiter.cancel(io) catch {};
++        while (true) {
++            pool.mutex.lockUncancelable(io);
++            const queued = pool.principalQueueFull(&waiting);
++            pool.mutex.unlock(io);
++            if (queued) break;
++            if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.raw.nanoseconds) return error.TestWaiterDidNotEnqueue;
++            try io.sleep(.fromMilliseconds(1), .awake);
++        }
++        if (drain) {
++            pool.beginDrain(io);
++            try std.testing.expectError(error.AdminShutdown, waiter.await(io));
++        } else {
++            canceled.store(true, .release);
++            pool.interrupt(io, &waiting);
++            try std.testing.expectError(error.QueryCanceled, waiter.await(io));
++        }
++        try std.testing.expectEqual(0, pool.principal_waiters.count());
++        try std.testing.expectEqual(0, pool.waiting);
++    }
++}
++
++test "bench headroom reserves two places for other principals on eight and thirty-two waiter listeners" {
++    for ([_]u16{ 1, 2, 8, 32 }) |depth| {
++        var pool: Pool = .{ .capacity = 4, .max_waiters = depth, .wait_timeout_ms = 1, .policy = .headroom };
++        var alice: [32]Pool.Slot = @splat(.{ .principal = "alice" });
++        const bob: Pool.Slot = .{ .principal = "bob" };
++        const limit = @max(1, depth -| 2);
++        for (alice[0..limit]) |*slot| {
++            try std.testing.expect(!pool.principalQueueFull(slot));
++            pool.queue.append(&slot.node);
++            pool.waiting += 1;
++        }
++        try std.testing.expect(pool.principalQueueFull(&alice[0]));
++        try std.testing.expect(!pool.principalQueueFull(&bob));
++        pool.queue.remove(&alice[0].node);
++        pool.waiting -= 1;
++        try std.testing.expect(!pool.principalQueueFull(&alice[0]));
++    }
++}

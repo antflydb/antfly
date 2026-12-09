@@ -166,8 +166,6 @@ pub const ClarificationRequest = struct {
 
 /// Configuration for the classification step. This step analyzes the query, selects the optimal retrieval strategy, and generates semantic transformations.
 pub const ClassificationStepConfig = struct {
-    /// Compatibility switch. The step is enabled when this object is present; omit the step to disable it.
-    enabled: ?bool = null,
     /// Include pre-retrieval reasoning explaining query analysis and strategy selection
     with_reasoning: ?bool = null,
     /// Override LLM strategy selection. If not set, the LLM chooses optimal strategy.
@@ -177,7 +175,6 @@ pub const ClassificationStepConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "enabled", "enabled", true },
         .{ "with_reasoning", "with_reasoning", true },
         .{ "force_strategy", "force_strategy", true },
         .{ "force_semantic_mode", "force_semantic_mode", true },
@@ -193,10 +190,6 @@ pub const ClassificationStepConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
-        if (self.enabled) |value| {
-            try jw.objectField("enabled");
-            try jw.write(value);
-        }
         if (self.with_reasoning) |value| {
             try jw.objectField("with_reasoning");
             try jw.write(value);
@@ -290,32 +283,7 @@ pub const ClassificationTransformationResult = struct {
 };
 
 /// Configuration for confidence assessment. Evaluates answer quality and resource relevance. Can use a model calibrated for scoring tasks.
-pub const ConfidenceStepConfig = struct {
-    /// Compatibility switch. The step is enabled when this object is present; omit the step to disable it.
-    enabled: ?bool = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "enabled", "enabled", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.enabled) |value| {
-            try jw.objectField("enabled");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
+pub const ConfidenceStepConfig = struct {};
 
 /// A filter specification to apply to search queries
 pub const FilterSpec = struct {
@@ -355,14 +323,11 @@ pub const FilterSpec = struct {
 
 /// Configuration for deterministic follow-up suggestions derived from the original query and the standard Antfly follow-up templates.
 pub const FollowupStepConfig = struct {
-    /// Compatibility switch. The step is enabled when this object is present; omit the step to disable it.
-    enabled: ?bool = null,
     /// Number of follow-up questions to generate
     count: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "enabled", "enabled", true },
         .{ "count", "count", true },
     };
 
@@ -376,10 +341,6 @@ pub const FollowupStepConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
-        if (self.enabled) |value| {
-            try jw.objectField("enabled");
-            try jw.write(value);
-        }
         if (self.count) |value| {
             try jw.objectField("count");
             try jw.write(value);
@@ -451,8 +412,6 @@ pub const GenerationResult = struct {
 
 /// Configuration for the generation step. This step generates the final response from retrieved documents using the reasoning as context.
 pub const GenerationStepConfig = struct {
-    /// Compatibility switch. The step is enabled when this object is present; omit the step to disable it.
-    enabled: ?bool = null,
     /// Canonical generator configuration for this step. When omitted, the top-level request generator is used.
     generator: ?antfly_generating_openapi.GeneratorConfig = null,
     /// Chain of generators to try in order. Mutually exclusive with 'generator'.
@@ -464,7 +423,6 @@ pub const GenerationStepConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "enabled", "enabled", true },
         .{ "generator", "generator", false },
         .{ "chain", "chain", true },
         .{ "system_prompt", "system_prompt", true },
@@ -481,10 +439,6 @@ pub const GenerationStepConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
-        if (self.enabled) |value| {
-            try jw.objectField("enabled");
-            try jw.write(value);
-        }
         if (self.generator) |value| {
             try jw.objectField("generator");
             try jw.write(value);

@@ -1,10 +1,10 @@
-name: Grep release request
+name: grepaf release request
 
 # A tag can request a release, but cannot build with publication credentials.
 on:
   push:
     tags:
-      - "antfly-grep/v*"
+      - "grepaf/v*"
 
 permissions:
   contents: read

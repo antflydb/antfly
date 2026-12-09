@@ -36,9 +36,11 @@ pub fn open(
     try statusToError(abi.antfly_storage_context_system_store_open(context, &.{
         .namespace = .fromSlice(namespace),
     }, &handle));
+    const opened = handle orelse return error.StorageKernelFailure;
     return .{
         .allocator = allocator,
-        .ptr = handle orelse return error.StorageKernelFailure,
+        .ptr = opened,
+        .write_serialization = if (abi.antfly_storage_system_store_writes_serialized(opened) != 0) .intrinsic else .unsupported,
         .vtable = &store_vtable,
     };
 }

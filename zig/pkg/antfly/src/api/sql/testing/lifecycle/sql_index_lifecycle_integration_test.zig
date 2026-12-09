@@ -851,20 +851,17 @@ fn checkGinFacts(ctx: *fixture.Context, name: []const u8, path: []const u8, expe
     };
     defer response.deinit(ctx.alloc);
     errdefer std.debug.print("GIN persisted fact mismatch index={s} path={s} expected={s} response={s}\n", .{ name, path, expected, response.json[0..@min(response.json.len, 2048)] });
-    const Partial = struct { canonical_axis: []const u8, law: []const u8, value: ?[]const u8 = null, value_base64: ?[]const u8 = null };
+    const Partial = struct { canonical_axis: []const u8, law: []const u8, value_base64: []const u8 };
     var parsed = try std.json.parseFromSlice(struct { partials: []const Partial }, ctx.alloc, response.json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 1), parsed.value.partials.len);
     const partial = parsed.value.partials[0];
     try std.testing.expectEqualStrings(axis, partial.canonical_axis);
     try std.testing.expectEqualStrings("count", partial.law);
-    if (partial.value) |count| try std.testing.expectEqualStrings("1", count) else {
-        const encoded = partial.value_base64 orelse return error.InvalidQueryRequest;
-        var decoded: [1]u8 = undefined;
-        try std.testing.expectEqual(@as(usize, 1), try std.base64.standard.Decoder.calcSizeForSlice(encoded));
-        try std.base64.standard.Decoder.decode(&decoded, encoded);
-        try std.testing.expectEqualStrings("1", &decoded);
-    }
+    var decoded: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try std.base64.standard.Decoder.calcSizeForSlice(partial.value_base64));
+    try std.base64.standard.Decoder.decode(&decoded, partial.value_base64);
+    try std.testing.expectEqualStrings("1", &decoded);
 }
 
 test "mounted SQL original GIN indexes publish typed sidecars maintain mutations and recover cold owners" {

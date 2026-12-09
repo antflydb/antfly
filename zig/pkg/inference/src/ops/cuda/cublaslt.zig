@@ -32,6 +32,7 @@ const CUDA_R_32F: c_int = 0;
 const CUDA_R_16F: c_int = 2;
 const CUDA_R_16BF: c_int = 14;
 const CUBLAS_COMPUTE_32F: c_int = 68;
+const CUBLAS_COMPUTE_32F_FAST_TF32: c_int = 77;
 const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
 const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
 const CUBLASLT_MATMUL_DESC_EPILOGUE: c_int = 7;
@@ -97,9 +98,10 @@ pub const MatmulTuning = struct {
     iterations: u8 = 3,
     /// Keep BF16-output split-K partial sums in the compute type.
     bf16_compute_type_reduction: bool = false,
+    allow_tf32: bool = false,
 
     fn withoutTiming(self: MatmulTuning) MatmulTuning {
-        return .{ .bf16_compute_type_reduction = self.bf16_compute_type_reduction };
+        return .{ .bf16_compute_type_reduction = self.bf16_compute_type_reduction, .allow_tf32 = self.allow_tf32 };
     }
 
     fn normalized(self: MatmulTuning) MatmulTuning {
@@ -110,6 +112,7 @@ pub const MatmulTuning = struct {
             .warmups = @min(self.warmups, maximum_matmul_tuning_warmups),
             .iterations = @max(@min(self.iterations, maximum_matmul_tuning_iterations), 1),
             .bf16_compute_type_reduction = self.bf16_compute_type_reduction,
+            .allow_tf32 = self.allow_tf32,
         };
     }
 
@@ -147,6 +150,7 @@ const TensorCorePlanKey = struct {
     tuning_fingerprint: u32,
     canonical_rows: u32 = 0,
     bf16_compute_type_reduction: bool = false,
+    allow_tf32: bool = false,
 };
 
 const TensorCorePlan = struct {
@@ -889,6 +893,7 @@ pub const CublasLt = struct {
             .tuning_fingerprint = effective_tuning.fingerprint(),
             .canonical_rows = self.canonicalDecodeRows(kind, input_type, output_type, batch_count, rows, in_dim, out_dim, effective_tuning),
             .bf16_compute_type_reduction = effective_tuning.bf16_compute_type_reduction and output_type == CUDA_R_16BF,
+            .allow_tf32 = effective_tuning.allow_tf32,
         };
     }
 
@@ -909,7 +914,9 @@ pub const CublasLt = struct {
         };
         errdefer self.destroyTensorCorePlan(plan);
 
-        try self.checkDiscovery(self.fns.cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), cold);
+        if (key.allow_tf32 and (key.kind != .dense or key.input_type != CUDA_R_32F or key.output_type != CUDA_R_32F)) return error.CublasLtUnsupported;
+        const compute_type = if (key.allow_tf32) CUBLAS_COMPUTE_32F_FAST_TF32 else CUBLAS_COMPUTE_32F;
+        try self.checkDiscovery(self.fns.cublasLtMatmulDescCreate(&plan.op_desc, compute_type, CUDA_R_32F), cold);
         var transa: c_int = undefined;
         var transb: c_int = undefined;
         switch (key.kind) {
@@ -1071,6 +1078,7 @@ pub const CublasLt = struct {
                 .tuning_fingerprint = tuning.fingerprint(),
                 .canonical_rows = owner.canonicalDecodeRows(.dense, r.precision.native(), r.output_precision.native(), 1, r.rows, r.in_dim, r.out_dim, tuning),
                 .bf16_compute_type_reduction = tuning.bf16_compute_type_reduction and r.output_precision == .bf16,
+                .allow_tf32 = tuning.allow_tf32,
             };
         }
     };
@@ -2423,6 +2431,9 @@ test "tensor core plan keys distinguish incompatible layouts" {
         .alignment_d_bytes = 256,
         .tuning_fingerprint = 0,
     };
+    var tf32 = common;
+    tf32.allow_tf32 = (MatmulTuning{ .allow_tf32 = true }).normalized().allow_tf32;
+    try std.testing.expect(!std.meta.eql(common, tf32));
     var canonical_decode = common;
     canonical_decode.canonical_rows = 32;
     try std.testing.expect(!std.meta.eql(common, canonical_decode));
@@ -2615,7 +2626,7 @@ test "LightOnOCR3 CUDA projection descriptor policy keeps actual rows and conser
 test "GLiNER BF16 projections bounded plan replacement preserves borrowers and captured replay" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var ctx = context_mod.CudaContext.initDefault() catch |err| {
-        if (@import("antfly_platform").env.getenvBool("TERMITE_REQUIRE_CUDA_TESTS")) return err;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_REQUIRE_CUDA_TESTS")) return err;
         return error.SkipZigTest;
     };
     defer ctx.deinit();

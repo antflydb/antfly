@@ -92,13 +92,9 @@ func legacyCorpusDescription(indexes map[string]any, pages int) (string, error) 
 			}
 			execution, _ := enrichment["execution"].(map[string]any)
 			if budget := execution["max_output_tokens_per_item"]; budget != nil {
-				raw, ok := enrichment["producer_json"].(string)
+				producer, ok := enrichment["producer"].(map[string]any)
 				if !ok {
 					return "", fmt.Errorf("missing corpus producer")
-				}
-				var producer map[string]any
-				if err := json.Unmarshal([]byte(raw), &producer); err != nil {
-					return "", err
 				}
 				config, _ := producer["config"].(map[string]any)
 				ocr, _ := config["ocr"].(map[string]any)
@@ -107,6 +103,9 @@ func legacyCorpusDescription(indexes map[string]any, pages int) (string, error) 
 					return "", fmt.Errorf("missing corpus OCR reader")
 				}
 				reader["max_tokens"] = budget
+			}
+			if producer, ok := enrichment["producer"]; ok {
+				delete(enrichment, "producer")
 				encoded, err := json.Marshal(producer)
 				if err != nil {
 					return "", err

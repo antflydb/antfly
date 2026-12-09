@@ -40,7 +40,7 @@ class ReleaseDependencyTests(unittest.TestCase):
         checkout = JOB.split(
             "      - name: Check out pinned dependency preparation tools\n", 1
         )[1].split("\n      - ", 1)[0]
-        self.assertIn("ref: ${{ inputs.build_controller_commit }}", checkout)
+        self.assertIn("ref: ${{ github.sha }}", checkout)
         self.assertIn("path: release-controller", checkout)
         for source in (
             ".github/actions/prepare-zig-dependencies",

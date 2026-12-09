@@ -73,7 +73,6 @@ fn configureSimpleTestRunsRecursive(step: *std.Build.Step, visited: *std.AutoHas
 pub const Imports = struct {
     runtime: @import("imports.zig").AntflyRootImports,
     vopr: *std.Build.Module,
-    lmdb_engine: *std.Build.Module,
 
     /// Consumer tests compile only the control-side dependency profile. The
     /// final executable receives provider archives from root composition.
@@ -89,10 +88,8 @@ pub const Imports = struct {
         @import("../embedded/snowball.zig").addSnowballModule(b, module);
     }
 
-    /// Tests and simulation tools explicitly own VOPR and LMDB dependencies.
-    pub fn configure(self: Imports, b: *std.Build, module: *std.Build.Module, include_lmdb_c: bool, link_libc: bool) void {
+    pub fn configure(self: Imports, b: *std.Build, module: *std.Build.Module, link_libc: bool) void {
         self.runtime.configure(b, module, link_libc);
-        @import("../embedded/storage.zig").configureLmdb(b, module, self.lmdb_engine, include_lmdb_c);
         module.addImport("vopr", self.vopr);
     }
 };

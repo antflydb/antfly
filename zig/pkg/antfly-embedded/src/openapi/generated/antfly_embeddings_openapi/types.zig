@@ -223,8 +223,6 @@ pub const CohereEmbedderConfig = struct {
     model: []const u8,
     /// The Cohere API key. Can also be set via COHERE_API_KEY environment variable.
     api_key: ?[]const u8 = null,
-    /// Legacy fixed input type applied to every embedding operation. When omitted, Antfly derives `search_query` for semantic searches and `search_document` for indexed documents. Prefer the role-specific fields under `retrieval`.
-    input_type: ?[]const u8 = null,
     /// How to handle inputs longer than the max token length.
     truncate: ?[]const u8 = null,
     retrieval: ?EmbeddingRetrievalConfig = null,
@@ -234,7 +232,6 @@ pub const CohereEmbedderConfig = struct {
         .{ "provider", "provider", false },
         .{ "model", "model", false },
         .{ "api_key", "api_key", true },
-        .{ "input_type", "input_type", true },
         .{ "truncate", "truncate", true },
         .{ "retrieval", "retrieval", true },
     };
@@ -255,10 +252,6 @@ pub const CohereEmbedderConfig = struct {
         try jw.write(self.model);
         if (self.api_key) |value| {
             try jw.objectField("api_key");
-            try jw.write(value);
-        }
-        if (self.input_type) |value| {
-            try jw.objectField("input_type");
             try jw.write(value);
         }
         if (self.truncate) |value| {
@@ -318,12 +311,6 @@ pub const EmbedderConfig = struct {
     rate_limit: ?antfly_provider_openapi.RateLimitConfig = null,
     /// Input types the model accepts. Normally omitted: Antfly learns them from the model's capabilities, which Antfly inference publishes for every model it serves. Set it only to use a model whose capabilities Antfly cannot discover yet, such as a newly released model. When set, it replaces the discovered input types. Only providers whose adapters can send media accept media inputs: `antfly` (`image`, `audio`) and `bedrock` (`image`). Other providers reject `image` and `audio` here rather than silently discarding media. **Example:** ```json { "provider": "antfly", "model": "some-future-multimodal-model", "inputs": ["text", "image"] } ```
     inputs: ?[]const []const u8 = null,
-    /// Deprecated compatibility form of `retrieval.query_input_type`. New configurations should use the nested `retrieval` object.
-    query_input_type: ?[]const u8 = null,
-    /// Deprecated compatibility form of `retrieval.document_input_type`. New configurations should use the nested `retrieval` object.
-    document_input_type: ?[]const u8 = null,
-    /// Deprecated compatibility form of `retrieval.query_instruction`. New configurations should use the nested `retrieval` object.
-    query_instruction: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -351,9 +338,6 @@ pub const EmbedderConfig = struct {
         .{ "sparse", "sparse", true },
         .{ "rate_limit", "rate_limit", false },
         .{ "inputs", "inputs", true },
-        .{ "query_input_type", "query_input_type", true },
-        .{ "document_input_type", "document_input_type", true },
-        .{ "query_instruction", "query_instruction", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -463,18 +447,6 @@ pub const EmbedderConfig = struct {
         }
         if (self.inputs) |value| {
             try jw.objectField("inputs");
-            try jw.write(value);
-        }
-        if (self.query_input_type) |value| {
-            try jw.objectField("query_input_type");
-            try jw.write(value);
-        }
-        if (self.document_input_type) |value| {
-            try jw.objectField("document_input_type");
-            try jw.write(value);
-        }
-        if (self.query_instruction) |value| {
-            try jw.objectField("query_instruction");
             try jw.write(value);
         }
         try jw.endObject();

@@ -59,6 +59,20 @@ pub fn readoutHidden(
     seq_len: usize,
     readout_index: []const i64,
 ) ![]f32 {
+    return featureRows(cb, allocator, config, input_ids, attention_mask, batch, seq_len, readout_index, false);
+}
+
+pub fn featureRows(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: Config,
+    input_ids: []const i64,
+    attention_mask: []const i64,
+    batch: usize,
+    seq_len: usize,
+    readout_index: []const i64,
+    last_ffn_input: bool,
+) ![]f32 {
     if (!config.isQwen35() or !config.qwen35_has_linear_attention) return error.UnsupportedGlideBackbone;
     if (batch == 0 or seq_len == 0 or readout_index.len != batch or
         input_ids.len != batch * seq_len or attention_mask.len != batch * seq_len) return error.InvalidInputShape;
@@ -66,7 +80,7 @@ pub fn readoutHidden(
     var plan = try Plan.init(allocator, input_ids, attention_mask, batch, seq_len, readout_index);
     defer plan.deinit(allocator);
 
-    var forward = Forward{ .cb = cb, .allocator = allocator, .config = config, .plan = &plan };
+    var forward = Forward{ .cb = cb, .allocator = allocator, .config = config, .plan = &plan, .last_ffn_input = last_ffn_input };
     return forward.run();
 }
 
@@ -248,6 +262,7 @@ const Forward = struct {
     allocator: std.mem.Allocator,
     config: Config,
     plan: *const Plan,
+    last_ffn_input: bool = false,
     name_buf: [256]u8 = undefined,
 
     fn weight(self: *Forward, layer: usize, comptime suffix: []const u8) !CT {
@@ -378,6 +393,7 @@ const Forward = struct {
         const rows = self.plan.batch;
         const gathered = if (hidden_rows == rows and rows != n) hidden else try self.gatherReadout(hidden, hidden_size);
         defer if (gathered != hidden) cb.free(gathered);
+        if (self.last_ffn_input) return cb.toFloat32(gathered, self.allocator);
         const final = blk: {
             const w = try gpt_arch.getModelWeight(cb, self.config, "model.norm.weight");
             defer cb.free(w);
@@ -446,6 +462,7 @@ const Forward = struct {
             }
         };
         const attn_res = try @import("glide_residual.zig").add(cb, mixed, hidden, prune, Gather{ .forward = self, .width = hidden_size });
+        if (self.last_ffn_input and layer + 1 == self.config.num_hidden_layers) return attn_res;
         defer cb.free(attn_res);
 
         const ffn_in = try self.layerNorm(attn_res, layer, "post_attention_layernorm.weight");
@@ -748,7 +765,7 @@ const Forward = struct {
             // GLiDE questions are independent, including their convolution
             // history and DeltaNet state. A previous row must never leak in.
             state.reset();
-            const out = (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.qwen35LinearCore(cb, state, .{
+            const out = (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.gatedDeltaLinearCore(cb, state, .{
                 .destination = @as(?CT, destination),
                 // This row's QKV projection has no readers after its prefix
                 // convolution; the chunk workspace may consume that storage.
@@ -845,7 +862,7 @@ const Forward = struct {
             defer cb.free(destination);
             // Every row starts from a zero history.
             state.reset();
-            const out = (try metal_compute_mod.MetalCompute.qwen35LinearCore(cb, state, .{
+            const out = (try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(cb, state, .{
                 .destination = @as(?CT, destination),
                 .mixed = mixed_row,
                 .z = z_row,

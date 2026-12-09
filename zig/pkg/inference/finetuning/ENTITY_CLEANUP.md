@@ -437,7 +437,7 @@ zig build run-gliner2-entity-cleanup-smoke-workflow -- \
 - [x] Add `src/finetune/tools/prepare_gliner2_entity_cleanup_cache.zig`
 - [x] Export the new module from `src/finetune/root.zig`
 - [x] Export the new module from `src/inference_internal.zig` (formerly
-  `src/termite_internal.zig`)
+  `src/antfly_internal.zig`)
 - [x] Add build step `prepare-gliner2-entity-cleanup-cache` in `pkg/inference/build.zig`
 - [x] Reuse existing `train-eval-entity-cleanup-head` on GLiNER2-derived caches
 - [x] Add delegated root-build steps in repo-root `build.zig`

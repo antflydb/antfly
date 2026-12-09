@@ -1,0 +1,275 @@
+{
+  "binary_sha256": "8203db6c5d43a90ecfff839e7b86bd5c5df121d47df62ffc81c499c21ef91fbe",
+  "runs": [
+    {
+      "arm": "named0",
+      "flags": {},
+      "chunk": null,
+      "wall": 14.455692291958258,
+      "prefill": 7.39,
+      "decode": 6.586,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "generated0",
+      "flags": {
+        "TERMITE_METAL_ENABLE_RMS_NORM_GENERATED": "1"
+      },
+      "chunk": null,
+      "wall": 14.34443416702561,
+      "prefill": 7.357,
+      "decode": 6.587,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "pinned0",
+      "wall": 9.632372208870947,
+      "prefill": 3.08253,
+      "decode": 5.45995,
+      "stdout_sha256": "6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81"
+    },
+    {
+      "arm": "pinned1",
+      "wall": 9.517483625095338,
+      "prefill": 3.0768400000000002,
+      "decode": 5.468979999999999,
+      "stdout_sha256": "6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81"
+    },
+    {
+      "arm": "generated1",
+      "flags": {
+        "TERMITE_METAL_ENABLE_RMS_NORM_GENERATED": "1"
+      },
+      "chunk": null,
+      "wall": 14.218962666811422,
+      "prefill": 7.339,
+      "decode": 6.597,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "named1",
+      "flags": {},
+      "chunk": null,
+      "wall": 14.287567583145574,
+      "prefill": 7.345,
+      "decode": 6.597,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "generated2",
+      "flags": {
+        "TERMITE_METAL_ENABLE_RMS_NORM_GENERATED": "1"
+      },
+      "chunk": null,
+      "wall": 14.159487792057917,
+      "prefill": 7.333,
+      "decode": 6.505,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "named2",
+      "flags": {},
+      "chunk": null,
+      "wall": 14.243823083816096,
+      "prefill": 7.346,
+      "decode": 6.593,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "pinned2",
+      "wall": 9.552509707864374,
+      "prefill": 3.0762199999999997,
+      "decode": 5.4589099999999995,
+      "stdout_sha256": "6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81"
+    }
+  ],
+  "profile": {
+    "arm": "profile",
+    "flags": {
+      "TERMITE_METAL_TRACE_ENCODER_TIMING": "1",
+      "TERMITE_METAL_DISABLE_PLANNED_ENCODER_COALESCING": "1"
+    },
+    "chunk": null,
+    "wall": 14.571015415946022,
+    "prefill": 6.775,
+    "decode": 7.324,
+    "stable_prefix": 512,
+    "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+    "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+    "sliding_hd256_calls": 125,
+    "global_hd512_calls": 25,
+    "direct_calls": 0,
+    "paged_calls": 150,
+    "encoder_totals": [
+      {
+        "rank": 1,
+        "gpu_ms": 2029.777,
+        "encoders": 900,
+        "label": "termite_apply_rms_norm_rows"
+      },
+      {
+        "rank": 2,
+        "gpu_ms": 1294.288,
+        "encoders": 300,
+        "label": "q4_0_f32_grouped_projection_32x64"
+      },
+      {
+        "rank": 3,
+        "gpu_ms": 1247.286,
+        "encoders": 476,
+        "label": "termite_q4_0_linear_mm_sg_aligned"
+      },
+      {
+        "rank": 4,
+        "gpu_ms": 838.289,
+        "encoders": 38400,
+        "label": "termite_q4_0_linear_1x_reduce_nr4_nsg4"
+      },
+      {
+        "rank": 5,
+        "gpu_ms": 746.975,
+        "encoders": 7680,
+        "label": "termite_q4_0_linear_id_a4b_gate_up"
+      },
+      {
+        "rank": 6,
+        "gpu_ms": 727.508,
+        "encoders": 125,
+        "label": "antfly_paged_attention_prefill_flash_generated_msl_v1"
+      },
+      {
+        "rank": 7,
+        "gpu_ms": 555.976,
+        "encoders": 7680,
+        "label": "termite_paged_attention_kv_decode_gqa_split_stage"
+      },
+      {
+        "rank": 8,
+        "gpu_ms": 327.842,
+        "encoders": 25,
+        "label": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1"
+      },
+      {
+        "rank": 9,
+        "gpu_ms": 240.068,
+        "encoders": 7680,
+        "label": "termite_q4_0_pair_activation_1x_reduce_nr4_nsg2"
+      },
+      {
+        "rank": 10,
+        "gpu_ms": 239.024,
+        "encoders": 7680,
+        "label": "termite_apply_linear_1x_reduce"
+      },
+      {
+        "rank": 11,
+        "gpu_ms": 180.439,
+        "encoders": 15660,
+        "label": "termite_apply_head_rms_rope"
+      },
+      {
+        "rank": 12,
+        "gpu_ms": 173.476,
+        "encoders": 7680,
+        "label": "termite_moe_route_select_tg_register"
+      },
+      {
+        "rank": 13,
+        "gpu_ms": 151.417,
+        "encoders": 150,
+        "label": "termite_moe_route_select"
+      },
+      {
+        "rank": 14,
+        "gpu_ms": 118.481,
+        "encoders": 150,
+        "label": "termite_apply_linear_multi_row_tiled32_m16_f32"
+      },
+      {
+        "rank": 15,
+        "gpu_ms": 77.549,
+        "encoders": 7680,
+        "label": "termite_apply_parallel_ffn_post_residual_simd4"
+      },
+      {
+        "rank": 16,
+        "gpu_ms": 69.841,
+        "encoders": 120,
+        "label": "termite_q4_0_linear_mm_sg_aligned_tail"
+      },
+      {
+        "rank": 17,
+        "gpu_ms": 46.537,
+        "encoders": 7680,
+        "label": "termite_apply_rms_norm_add_scale_simd4"
+      },
+      {
+        "rank": 18,
+        "gpu_ms": 43.994,
+        "encoders": 7680,
+        "label": "termite_apply_rms_norm_rows_triple_simd4_reduce"
+      },
+      {
+        "rank": 19,
+        "gpu_ms": 42.517,
+        "encoders": 150,
+        "label": "termite_gather_axis0_f32_2d"
+      },
+      {
+        "rank": 20,
+        "gpu_ms": 38.504,
+        "encoders": 7830,
+        "label": "termite_paged_f16_kv_seed"
+      },
+      {
+        "rank": 21,
+        "gpu_ms": 31.773,
+        "encoders": 150,
+        "label": "termite_moe_scatter_add"
+      },
+      {
+        "rank": 22,
+        "gpu_ms": 25.451,
+        "encoders": 7680,
+        "label": "termite_apply_rms_norm_rows_simd4_reduce"
+      },
+      {
+        "rank": 23,
+        "gpu_ms": 20.16,
+        "encoders": 7680,
+        "label": "termite_apply_scale_1x"
+      },
+      {
+        "rank": 24,
+        "gpu_ms": 18.641,
+        "encoders": 4,
+        "label": "termite_q4_0_linear_mm_sg"
+      },
+      {
+        "rank": 25,
+        "gpu_ms": 17.419,
+        "encoders": 150,
+        "label": "termite_apply_rms_norm_add_scale_rows"
+      },
+      {
+        "rank": 26,
+        "gpu_ms": 9.331,
+        "encoders": 150,
+        "label": "termite_apply_activation_multiply_1x"
+      }
+    ],
+    "note": "Each sampled encoder is tagged by its first kernel; a label can cover additional dispatches."
+  }
+}

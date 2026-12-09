@@ -420,10 +420,6 @@ pub const AntflyClient = struct {
         return resp;
     }
 
-    // The public stateful transport accepts a deprecated request/response
-    // union, but new SDK entry points intentionally expose only the canonical
-    // contract. Encoding and decoding the narrow models here makes that
-    // boundary executable instead of relying on a lossy struct conversion.
     fn queryCanonicalPath(
         self: *AntflyClient,
         path: []const u8,

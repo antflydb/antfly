@@ -86,6 +86,7 @@ pub const Message = struct {
 
     role: []const u8,
     content: []const u8,
+    reasoning_content: ?[]const u8 = null,
     content_is_null: bool = false,
     tool_calls: ?[]const ToolCall = null,
     tool_call_id: ?[]const u8 = null,
@@ -96,6 +97,9 @@ pub const Message = struct {
     /// to 60s; CPU and Metal take the portable codecs, capped at 32 uniform frames.
     /// A request has one video, in its own message, with no image or audio parts.
     video_bytes: ?[]const u8 = null,
+    /// Byte offset in the joined text at which the caller supplied the video.
+    /// Legacy messages without ordered parts use the checkpoint's video prefix.
+    video_text_offset: ?usize = null,
     /// Raw encoded audio bytes for multimodal messages.
     /// Null or empty for text/image-only messages.
     audio_bytes: ?[]const []const u8 = null,
@@ -106,8 +110,15 @@ pub const Message = struct {
     /// Image/audio parts store the index into `image_bytes`/`audio_bytes`.
     content_parts: ?[]const ContentPart = null,
 
+    fn videoPromptParts(self: Message, prefix_separator: []const u8) ![4][]const u8 {
+        const offset = self.video_text_offset orelse 0;
+        if (offset > self.content.len) return error.InvalidMessageVideoOffset;
+        return .{ self.content[0..offset], "<|video|>", if (self.video_text_offset == null) prefix_separator else "", self.content[offset..] };
+    }
+
     pub fn textBytes(self: Message) usize {
         var bytes = self.content.len;
+        if (self.reasoning_content) |text| bytes +|= text.len;
         if (self.tool_call_id) |id| bytes +|= id.len;
         if (self.tool_calls) |calls| for (calls) |call| {
             bytes +|= call.id.len;
@@ -193,12 +204,29 @@ test "video prompt allowance is independent of the image token setting" {
     try std.testing.expect(std.mem.indexOf(u8, rendered, "<|video|> describe") != null);
 }
 
+fn usesUnifiedVideoProjector(file: *const @import("../gguf/format.zig").File) bool {
+    const kind = @import("../gguf/metadata.zig").View.init(file).getString("clip.vision.projector_type") orelse return false;
+    return std.mem.eql(u8, kind, "gemma4uv");
+}
+
+fn unifiedVideoVisibilityEnabled(file: *const @import("../gguf/format.zig").File) bool {
+    return usesUnifiedVideoProjector(file) and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_UNIFIED_VIDEO_VISIBILITY");
+}
+
 pub const NativeGenerationMediaAdmission = struct {
     token_allowance: usize = 0,
+    unified_video_visibility: bool = false,
     host_scratch_bytes: usize = 0,
     backend_scratch_bytes: usize = 0,
     prompt_images: ?qwen3vl_projector.PromptImages = null,
     frame_workspace: qwen3vl_projector.FrameWorkspace = .{},
+
+    pub fn accountVisibility(self: *NativeGenerationMediaAdmission, prompt_tokens: usize) !void {
+        if (!self.unified_video_visibility) return;
+        const bytes = try gemma4_mm.frameVisibilityMaskBytes(prompt_tokens);
+        self.host_scratch_bytes = try std.math.add(usize, self.host_scratch_bytes, try std.math.mul(usize, bytes, 2));
+        self.backend_scratch_bytes = try std.math.add(usize, self.backend_scratch_bytes, bytes);
+    }
 
     pub fn imageLimits(self: *const NativeGenerationMediaAdmission) ?qwen3vl_projector.Limits {
         return if (self.prompt_images) |*images| images.limits else null;
@@ -294,23 +322,28 @@ pub fn nativeGenerationMediaAdmissionWithInspection(
         };
     }
     var admission: NativeGenerationMediaAdmission = .{ .token_allowance = nativeGenerationImageTokenAllowance(messages, config) };
+    const work = control.imageWorkControl();
+    const audio_control: @import("inference_audio").work_control.Control = .{ .context = work.context, .check_fn = work.check_fn };
     if (projector_file) |file| if (messagesHaveAudio(messages)) {
         const inputs = try collectAudioInPromptOrder(allocator, messages);
         defer allocator.free(inputs);
-        admission.token_allowance = try std.math.add(usize, admission.token_allowance, try gemma4_projector.projectedAudioPromptTokenAllowance(file, inputs));
+        admission.token_allowance = try std.math.add(usize, admission.token_allowance, try gemma4_projector.projectedAudioPromptTokenAllowance(allocator, file, inputs, audio_control));
     };
     // CUDA decodes on the device. Portable decoding runs in host memory, and
     // CUDA's fallback to it admits that memory only when the fallback happens.
     if (video_bytes) |bytes| {
         // Malformed inputs retain the decoder's detailed diagnostic. The
         // scheduling estimate is permitted to be conservative in that case.
+        if (backend == .cuda) if (projector_file) |file| {
+            admission.unified_video_visibility = unifiedVideoVisibilityEnabled(file);
+        };
         admission.token_allowance +|= gemma4_video.promptAllowance(allocator, bytes, control, inspection) catch |err| switch (err) {
             error.OutOfMemory, error.VideoInputTooLarge, error.Cancelled, error.Canceled, error.Timeout, error.DeadlineExceeded => return err,
             else => gemma4_video.token_allowance,
         };
         if (projector_file) |file| if (try gemma4_video.soundtrack(bytes, file, control)) |track| {
             admission.host_scratch_bytes = @import("inference_audio").default_decode_working_bytes;
-            const extra = try gemma4_projector.projectedAudioPromptTokenAllowance(file, &.{track});
+            const extra = try gemma4_projector.projectedAudioPromptTokenAllowance(allocator, file, &.{track}, audio_control);
             admission.token_allowance = try std.math.add(usize, admission.token_allowance, extra);
         };
         if (backend != .cuda) {
@@ -480,6 +513,7 @@ pub const GenerationConfig = struct {
     /// default; false asks templates that support `enable_thinking` to open a
     /// public/final response channel directly.
     enable_thinking: ?bool = null,
+    reasoning_effort: ?std.json.Value = null,
     /// Writes deterministic Qwen3-VL preprocessing/expansion evidence for an
     /// offline qualification harness. Ordinary serving must leave this null.
     qwen3vl_parity_json_path: ?[]const u8 = null,
@@ -626,6 +660,7 @@ pub const ChatTemplate = struct {
     }
 
     pub const ApplyOptions = struct {
+        video_text_separator: []const u8 = " ",
         add_generation_prompt: bool = true,
         enable_thinking: ?bool = null,
     };
@@ -671,7 +706,7 @@ pub const ChatTemplate = struct {
             }
             chat_msgs[i] = .{
                 .role = m.role,
-                .content = if (m.video_bytes != null) try std.fmt.allocPrint(arena, "<|video|> {s}", .{m.content}) else m.content,
+                .content = if (m.video_bytes != null) try std.mem.concat(arena, u8, &(try m.videoPromptParts(options.video_text_separator))) else m.content,
                 .parts = parts,
                 .content_is_null = m.content_is_null,
                 .tool_calls = m.tool_calls,
@@ -1059,7 +1094,7 @@ const gemma4_final_channel_prompt_suffix = "<|channel>final\n<channel|>";
 /// Canonical Gemma 4 has ordinary public answer text and an optional thought
 /// block. Older caller-supplied final-channel prompts retain their legacy
 /// fail-closed projection; only recognized canonical continuations opt in.
-fn canonicalGemma4Prompt(prompt: []const u8) ?bool {
+pub fn canonicalGemma4Prompt(prompt: []const u8) ?bool {
     const trimmed = std.mem.trimEnd(u8, prompt, &std.ascii.whitespace);
     if (std.mem.endsWith(u8, trimmed, "<|channel>thought")) return true;
     if (std.mem.endsWith(u8, trimmed, "<|turn>model") or
@@ -1505,7 +1540,7 @@ const SamplingPenaltyState = struct {
 };
 
 fn enableGenerationStageDebug() bool {
-    return getenvBool("TERMITE_GEN_STAGE_DEBUG");
+    return getenvBool("ANTFLY_GEN_STAGE_DEBUG");
 }
 
 // Promoted default: the CUDA prefill-first-token path is default-on. The
@@ -1554,7 +1589,7 @@ fn firstTokenTopKTraceCount() usize {
 }
 
 fn enableGemma4MtpDebug() bool {
-    return gemma4_mtp_debug_override or getenvBool("ANTFLY_GEMMA4_MTP_DEBUG") or getenvBool("TERMITE_DEBUG_GEMMA4_MTP");
+    return gemma4_mtp_debug_override or getenvBool("ANTFLY_GEMMA4_MTP_DEBUG") or getenvBool("ANTFLY_DEBUG_GEMMA4_MTP");
 }
 
 const enableGemma4MtpVerifyTrace = decoder_forward.hiddenRowsTraceEnabled;
@@ -2609,6 +2644,7 @@ pub const NativeGenerationPipeline = struct {
     prepared_lighton_decode: bool = false,
     single_frame_lighton_decode: bool = false,
     gpu_token_burst_lighton_decode: bool = false,
+    verify_greedy_pair: bool = false,
     lighton_cuda_execution_id: u64 = 0,
     lighton_graph_attempts: u64 = 0,
     lighton_graph_declines: @import("../execution/runtime_observation.zig").CudaDecoderDeclines.Counts = @splat(0),
@@ -2909,7 +2945,7 @@ pub const NativeGenerationPipeline = struct {
 
     fn bindPendingSequence(work: *PendingDecodeBatchWork, sequence: *PendingGreedySequence) void {
         work.continuation_context = sequence;
-        work.remaining_tokens = sequence.remainingTokens();
+        sequence.refreshPendingGeometry();
     }
 
     pub fn generate(self: *NativeGenerationPipeline, messages: []const Message, config: GenerationConfig) !GenerationResult {
@@ -3319,74 +3355,7 @@ pub const NativeGenerationPipeline = struct {
                     decode_state.qwen3vl_mrope_position_delta = prepared_qwen3vl_prompt.?.plan.mrope_position_delta;
                     decode_state.qwen3vl_text_only = false;
                 } else {
-                    var execution_scope = if (self.execution_lock) |mutex| try self.lockExecution(mutex) else null;
-                    defer if (execution_scope) |*scope| scope.deinit();
-                    const pjrt_session = if (self.usesPjrtSession()) self.session else null;
-                    const needs_host_projector = pjrt_session == null;
-                    const request_projector = if (needs_host_projector and self.projector_store == null)
-                        try self.openRequestProjector(allocator, projector_path)
-                    else
-                        null;
-                    defer if (request_projector) |store| store.close();
-                    const projector = if (self.projector_store != null) self.projector_store else request_projector;
-                    const media_backend = self.cb.forAuxiliaryWeights(if (projector) |store| if (!store.owns_gguf) store.gguf else null else null, self.projector_mapping_admission);
-                    var projected_video = if (video_bytes) |bytes| try gemma4_video.encode(&media_backend, .{ .session = self.session, .run_budget = self.media_run_budget, .explicit_scratch_limit = self.explicit_scratch_limit, .transport_inspection = self.transport_inspection }, allocator, projector, bytes) else null;
-                    defer if (projected_video) |*video| video.deinit();
-                    var compiled_images = if (pjrt_session != null and images.len != 0)
-                        try @import("../execution/media_projection.zig").companionImages(pjrt_session.?, allocator, images, self.execution_control)
-                    else
-                        null;
-                    defer if (compiled_images) |*projected| projected.deinit();
-                    var native_images = if (pjrt_session == null)
-                        try gemma4_projector.PromptImageInput.begin(&media_backend, allocator, projector.?, images)
-                    else
-                        null;
-                    defer if (native_images) |*projected| projected.deinit();
-                    const video_audio: ?gemma4_projector.AudioInput = if (video_bytes) |bytes| track: {
-                        const metadata = if (projector) |store| &store.gguf.parsed else session_factory.getAuxiliaryProjectorMetadata(pjrt_session.?) orelse break :track null;
-                        break :track try gemma4_video.soundtrack(bytes, metadata, self.execution_control orelse .{});
-                    } else null;
-                    const soundtrack_clip = [1]gemma4_projector.AudioInput{video_audio orelse undefined};
-                    const prompt_audio: []const gemma4_projector.AudioInput = if (video_audio != null) &soundtrack_clip else audio_clips;
-                    const video_prompt = if (projected_video) |*video| try gemma4_mm.expandVideoPromptText(allocator, prompt, video.timestamps_us, video_audio != null) else null;
-                    defer if (video_prompt) |text| allocator.free(text);
-                    if (native_images) |*projected| try projected.prepareHost();
-                    defer if (native_images) |*projected| projected.releaseHost();
-                    const image_rows: ?decoder_prefill.ProjectedInputRows = if (projected_video) |*video| video.images.promptRows() else if (compiled_images) |*projected| projected.promptRows() else if (native_images) |*projected| try projected.rows() else null;
-                    var projected_audio = if (prompt_audio.len > 0)
-                        (if (pjrt_session) |session| try @import("../execution/media_projection.zig").companionAudio(session, allocator, prompt_audio, self.execution_control) else try gemma4_projector.encodeProjectedAudioForPrompt(&media_backend, allocator, projector.?, prompt_audio))
-                    else
-                        null;
-                    defer if (projected_audio) |*projected| projected.deinit();
-                    const expanded_prompt = try gemma4_mm.expandPromptText(
-                        allocator,
-                        video_prompt orelse prompt,
-                        if (image_rows) |rows| rows.rows_per_item else &.{},
-                        if (projected_audio) |*projected| projected.tokens_per_audio else &.{},
-                    );
-                    defer allocator.free(expanded_prompt);
-                    var expanded_encoded = try encodeNativeGenerationPrompt(
-                        self.tokenizer,
-                        allocator,
-                        expanded_prompt,
-                        expanded_prompt_token_limit,
-                        self.add_bos_token,
-                        self.bos_token,
-                    );
-                    defer expanded_encoded.deinit();
-                    var expanded_prompt_tokens: usize = 0;
-                    while (expanded_prompt_tokens < expanded_encoded.attention_mask.len and expanded_encoded.attention_mask[expanded_prompt_tokens] != 0) : (expanded_prompt_tokens += 1) {}
-                    if (expanded_prompt_tokens == 0) return error.EmptyPrompt;
-
-                    prepared_multimodal_prompt = try gemma4_mm.prepareExpandedPromptEmbeddingsFromRows(
-                        &self.cb,
-                        allocator,
-                        self.tokenizer,
-                        self.gpt_config,
-                        expanded_encoded.ids[0..expanded_prompt_tokens],
-                        image_rows,
-                        if (projected_audio) |*audio| audio.promptRows() else null,
-                    );
+                    prepared_multimodal_prompt = try self.prepareGemma4MediaPrompt(allocator, projector_path, prompt, images, audio_clips, video_bytes, expanded_prompt_token_limit);
                 }
             } else {
                 if (has_audio) return error.NativeAudioGenerationNotImplemented;
@@ -4898,7 +4867,7 @@ pub const NativeGenerationPipeline = struct {
         return self.prefill_logits_out != null or self.checkpoint_prepare != null or config.token_observer != null or
             config.qwen3vl_parity_json_path != null or config.qwen3vl_parity_logits_path != null or
             firstTokenTopKTraceCount() > 0 or platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_PROBE") or
-            platform.env.getenv("TERMITE_METAL_DUMP_GENERATE_LOGITS_F32") != null or
+            platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") != null or
             @import("../backends/decoder_tail_runtime.zig").repackQualityRawLogitsEnabled();
     }
 
@@ -4961,6 +4930,7 @@ pub const NativeGenerationPipeline = struct {
             .sequence_length = seq_len,
             .plan = plan,
             .attention_mask = prepared.attn_or_mask,
+            .frame_visibility_on_sliding_layers = prepared.frame_visibility_on_sliding_layers,
         });
         errdefer if (logits.last_logits) |values| self.allocator.free(values);
         errdefer if (logits.last_hidden) |hidden| self.cb.free(hidden);
@@ -7670,6 +7640,18 @@ pub const NativeGenerationPipeline = struct {
             return @min(self.max_tokens - self.generated, self.token_ids.len - self.seq_len.*);
         }
 
+        /// Refresh only while the executor owns the continuation. The published
+        /// range cannot change again until this work has been claimed.
+        fn refreshPendingGeometry(self: *@This()) void {
+            self.work.remaining_tokens = self.remainingTokens();
+            // Stopping sequences never publish EOS. Leave ignore-EOS callers
+            // on ordinary greedy execution, even if EOS recurs in their text.
+            self.work.published_tail = if (self.ignore_eos or self.generated > self.seq_len.* or self.seq_len.* > self.token_ids.len)
+                &.{}
+            else
+                self.token_ids[self.seq_len.* - @min(self.generated, decoder_work.Decode.history_limit) .. self.seq_len.*];
+        }
+
         fn acceptTokens(self: *@This(), tokens: []const u32, reserved: usize, current: @import("../execution/cleanup_context.zig").Context) !void {
             var accepted = try pending_step.AcceptedTokens.init(self.work.decode_state, tokens.len, reserved);
             accepted.current = current;
@@ -7704,7 +7686,7 @@ pub const NativeGenerationPipeline = struct {
             const context = decode_runtime.makeDecodeContext(self.seq_len.*, 1);
             self.work.token_id = @intCast(tokens[tokens.len - 1]);
             self.work.seq_len = self.seq_len.*;
-            self.work.remaining_tokens = self.remainingTokens();
+            self.refreshPendingGeometry();
             // Enqueue transfers the borrow back to the coordinator. On
             // success an idle canceller may immediately free this stack work:
             // do not touch self after enqueue returns successfully.
@@ -7911,6 +7893,7 @@ pub const NativeGenerationPipeline = struct {
             .prepared_lighton_decode = self.prepared_lighton_decode,
             .single_frame_lighton_decode = self.single_frame_lighton_decode,
             .gpu_token_burst_lighton_decode = self.gpu_token_burst_lighton_decode,
+            .verify_greedy_pair = self.verify_greedy_pair,
             .gpu_token_burst_width = self.gpu_token_burst_width,
             .gpu_greedy_stream_lighton_decode = self.gpu_greedy_stream_lighton_decode,
             .lighton_cuda_execution_id = self.lighton_cuda_execution_id,
@@ -7942,6 +7925,110 @@ pub const NativeGenerationPipeline = struct {
     /// A request-owned fallback must preserve the same proof as the cached
     /// projector. In particular, a failed cached acquisition cannot silently
     /// reopen a replacement installation through its old pathname.
+    pub fn prepareGemma4MediaPrompt(
+        self: *NativeGenerationPipeline,
+        allocator: std.mem.Allocator,
+        projector_path: []const u8,
+        prompt: []const u8,
+        images: []const []const u8,
+        audio_clips: []const gemma4_projector.AudioInput,
+        video_bytes: ?[]const u8,
+        expanded_prompt_token_limit: usize,
+    ) !gemma3_mm.PreparedPrompt {
+        var execution_scope = if (self.execution_lock) |mutex| try self.lockExecution(mutex) else null;
+        defer if (execution_scope) |*scope| scope.deinit();
+        const pjrt_session = if (self.usesPjrtSession()) self.session else null;
+        const needs_host_projector = pjrt_session == null;
+        const request_projector = if (needs_host_projector and self.projector_store == null)
+            try self.openRequestProjector(allocator, projector_path)
+        else
+            null;
+        defer if (request_projector) |store| store.close();
+        const projector = if (self.projector_store != null) self.projector_store else request_projector;
+        var media_backend = self.cb.forAuxiliaryWeights(if (projector) |store| if (!store.owns_gguf) store.gguf else null else null, self.projector_mapping_admission);
+        if (self.execution_control) |control| media_backend.execution_control = control;
+        var projected_video = if (video_bytes) |bytes| try gemma4_video.encode(&media_backend, .{ .session = self.session, .run_budget = self.media_run_budget, .explicit_scratch_limit = self.explicit_scratch_limit, .transport_inspection = self.transport_inspection }, allocator, projector, bytes) else null;
+        defer if (projected_video) |*video| video.deinit();
+        var compiled_images = if (pjrt_session != null and images.len != 0)
+            try @import("../execution/media_projection.zig").companionImages(pjrt_session.?, allocator, images, self.execution_control)
+        else
+            null;
+        defer if (compiled_images) |*projected| projected.deinit();
+        var native_images = if (pjrt_session == null)
+            try gemma4_projector.PromptImageInput.begin(&media_backend, allocator, projector.?, images)
+        else
+            null;
+        defer if (native_images) |*projected| projected.deinit();
+        var soundtrack_marker: gemma4_mm.VideoSoundtrack = .none;
+        const video_audio: ?gemma4_projector.AudioInput = if (video_bytes) |bytes| track: {
+            const metadata = if (projector) |store| &store.gguf.parsed else session_factory.getAuxiliaryProjectorMetadata(pjrt_session.?) orelse break :track null;
+            const clip = try gemma4_video.soundtrack(bytes, metadata, self.execution_control orelse .{});
+            if (clip != null) soundtrack_marker = if (usesUnifiedVideoProjector(metadata)) .adjacent else .separate;
+            break :track clip;
+        } else null;
+        const soundtrack_clip = [1]gemma4_projector.AudioInput{video_audio orelse undefined};
+        const prompt_audio: []const gemma4_projector.AudioInput = if (video_audio != null) &soundtrack_clip else audio_clips;
+        const video_prompt = if (projected_video) |*video|
+            try gemma4_mm.expandVideoPromptText(allocator, prompt, video.timestamps_us, soundtrack_marker)
+        else
+            null;
+        defer if (video_prompt) |text| allocator.free(text);
+        if (native_images) |*projected| try projected.prepareHost();
+        defer if (native_images) |*projected| projected.releaseHost();
+        const image_rows: ?decoder_prefill.ProjectedInputRows = if (projected_video) |*video| video.images.promptRows() else if (compiled_images) |*projected| projected.promptRows() else if (native_images) |*projected| try projected.rows() else null;
+        var projected_audio = if (prompt_audio.len > 0)
+            (if (pjrt_session) |session| try @import("../execution/media_projection.zig").companionAudio(session, allocator, prompt_audio, self.execution_control) else try gemma4_projector.encodeProjectedAudioForPrompt(&media_backend, allocator, projector.?, prompt_audio))
+        else
+            null;
+        defer if (projected_audio) |*projected| projected.deinit();
+        const expanded_prompt = try gemma4_mm.expandPromptText(
+            allocator,
+            video_prompt orelse prompt,
+            if (image_rows) |rows| rows.rows_per_item else &.{},
+            if (projected_audio) |*projected| projected.tokens_per_audio else &.{},
+        );
+        defer allocator.free(expanded_prompt);
+        var expanded_encoded = try encodeNativeGenerationPrompt(
+            self.tokenizer,
+            allocator,
+            expanded_prompt,
+            expanded_prompt_token_limit,
+            self.add_bos_token,
+            self.bos_token,
+        );
+        defer expanded_encoded.deinit();
+        var expanded_prompt_tokens: usize = 0;
+        while (expanded_prompt_tokens < expanded_encoded.attention_mask.len and expanded_encoded.attention_mask[expanded_prompt_tokens] != 0) : (expanded_prompt_tokens += 1) {}
+        if (expanded_prompt_tokens == 0) return error.EmptyPrompt;
+
+        if (projected_video) |video| debugGenerationStage("video projection frames={d} batches={d} max_batch={d}", .{
+            video.timestamps_us.len, video.images.batches_executed, video.images.max_batch_executed,
+        });
+        if (image_rows) |rows| debugGenerationStage("visual prefill expanded_tokens={d} rows_per_input={any} timestamps_us={any}", .{
+            expanded_prompt_tokens,
+            rows.rows_per_item,
+            if (projected_video) |*video| video.timestamps_us else @as([]const i64, &.{}),
+        });
+        var prepared = try gemma4_mm.prepareExpandedPromptEmbeddingsFromRows(
+            &self.cb,
+            allocator,
+            self.tokenizer,
+            self.gpt_config,
+            expanded_encoded.ids[0..expanded_prompt_tokens],
+            image_rows,
+            if (projected_audio) |*audio| audio.promptRows() else null,
+        );
+        errdefer prepared.deinit(&self.cb);
+        if (video_bytes != null and self.cb.kind() == .cuda) if (projector) |store| {
+            if (unifiedVideoVisibilityEnabled(&store.gguf.parsed)) {
+                const image_id = try gemma4_mm.singleTokenId(allocator, self.tokenizer, "<|image|>");
+                prepared.attn_or_mask = try gemma4_mm.frameVisibilityMask(allocator, expanded_encoded.ids[0..expanded_prompt_tokens], image_id);
+                prepared.frame_visibility_on_sliding_layers = true;
+            }
+        };
+        return prepared;
+    }
+
     fn openRequestProjector(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, path: []const u8) !*gemma4_projector.ProjectorStore {
         if (self.projector_store_error) |err| return err;
         const model_dir = self.model_dir orelse std.fs.path.dirname(path) orelse ".";
@@ -7953,6 +8040,9 @@ pub const NativeGenerationPipeline = struct {
         const store = try gemma4_projector.ProjectorStore.open(allocator, path);
         errdefer store.close();
         try control.verifyModelSelection(allocator, io, model_dir);
+        // The request releases its mapping while the model remains installed.
+        // Leave the clean pages reclaimable for the next visual request.
+        store.gguf.tensorStore().preserveFileCacheOnDeinit();
         return store;
     }
 
@@ -7963,6 +8053,7 @@ pub const NativeGenerationPipeline = struct {
         packed_greedy_tokens: ?[]const u32 = null,
         prefix_logits_layout: PrefixLogitsLayout = .all_host_rows,
         second_greedy_tokens: ?[]const u32 = null,
+        verified_greedy: ?[]const decoder_work.VerifiedGreedy = null,
         logits: ?[]f32,
         max_query_seq_len: usize,
 
@@ -7975,6 +8066,23 @@ pub const NativeGenerationPipeline = struct {
                     work.decode_state.max_native_step_items = @max(work.decode_state.max_native_step_items, claimed.len);
                     if (claimed.len > 1) work.decode_state.batched_decode_steps += 1;
                 }
+            }
+            if (self.verified_greedy) |choices| {
+                for (claimed, choices) |item, choice| {
+                    const work: *PendingDecodeBatchWork = @ptrCast(@alignCast(item.work_ptr));
+                    const sequence = pendingSequence(work) orelse {
+                        std.debug.assert(choice.reserved_positions == 0 and choice.second == null);
+                        publishGreedyToken(work, choice.first, self.current);
+                        continue;
+                    };
+                    const tokens = [2]u32{ choice.first, choice.second orelse 0 };
+                    const count: usize = if (choice.second != null) 2 else 1;
+                    sequence.acceptTokens(tokens[0..count], choice.reserved_positions, self.current) catch |err| {
+                        work.failure = err;
+                        work.ready.store(true, .release);
+                    };
+                }
+                return;
             }
             if (self.packed_greedy_tokens) |tokens| {
                 dispatchPackedGreedyResultsWithLayout(self.vocab_size, claimed, self.logits, tokens, self.prefix_logits_layout, self.current);
@@ -8033,6 +8141,7 @@ pub const NativeGenerationPipeline = struct {
                 .greedy_tokens = result.greedy_tokens,
                 .packed_greedy_tokens = result.packed_greedy_tokens,
                 .second_greedy_tokens = result.second_greedy_tokens,
+                .verified_greedy = result.verified_greedy,
                 .max_query_seq_len = result.max_query_seq_len,
                 .last_rows_only = result.last_rows_only,
                 .prefix_logits_layout = result.prefix_logits_layout,
@@ -8705,6 +8814,40 @@ test "grammar prompt opens Gemma4 public answer after an empty thought block" {
         error.GrammarRequiresGemma4ChannelPrompt,
         openGemma4FinalChannelForGrammar(allocator, "<bos>raw prompt"),
     );
+}
+
+test "chat template video marker follows the checkpoint text separator" {
+    const a = std.testing.allocator;
+    var template = try ChatTemplate.init(a, "{{ messages[0].content }}", "", "", "", "");
+    defer template.deinit();
+    const messages = [_]Message{.{ .role = "user", .content = "Name the colors.", .video_bytes = "clip" }};
+    const regular = try template.applyWithOptions(a, &messages, .{});
+    defer a.free(regular);
+    const diffusion = try template.applyWithOptions(a, &messages, .{ .video_text_separator = "" });
+    defer a.free(diffusion);
+    try std.testing.expectEqualStrings("<|video|> Name the colors.", regular);
+    try std.testing.expectEqualStrings("<|video|>Name the colors.", diffusion);
+}
+
+test "ordered video stays between the caller's text parts" {
+    const a = std.testing.allocator;
+    var template = try ChatTemplate.init(a, "{{ messages[0].content }}", "", "", "", "");
+    defer template.deinit();
+    var message = Message{ .role = "user", .content = "beforeafter", .video_bytes = "clip", .video_text_offset = 6 };
+    const ordered = try template.applyWithOptions(a, &.{message}, .{});
+    defer a.free(ordered);
+    try std.testing.expectEqualStrings("before<|video|>after", ordered);
+    const plain = try formatMessages(a, &.{message});
+    defer a.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "before<|video|>after") != null);
+    message.video_text_offset = 0;
+    const first = try template.applyWithOptions(a, &.{message}, .{});
+    defer a.free(first);
+    try std.testing.expectEqualStrings("<|video|>beforeafter", first);
+    message.video_text_offset = message.content.len;
+    const last = try template.applyWithOptions(a, &.{message}, .{});
+    defer a.free(last);
+    try std.testing.expectEqualStrings("beforeafter<|video|>", last);
 }
 
 test "chat template preserves tool history and structured arguments" {
@@ -12610,9 +12753,8 @@ pub fn formatMessages(allocator: std.mem.Allocator, messages: []const Message) !
         }
         if (msg.video_bytes != null) {
             if (msg.content_parts != null) return error.UnsupportedMixedVideoInput;
-            try buf.appendSlice(allocator, "<|video|> ");
-        }
-        if (msg.content_parts) |parts| {
+            for (try msg.videoPromptParts(" ")) |segment| try buf.appendSlice(allocator, segment);
+        } else if (msg.content_parts) |parts| {
             for (parts) |part| {
                 switch (part) {
                     .text => |text| try buf.appendSlice(allocator, text),
@@ -13848,6 +13990,87 @@ test "LightOnOCR3 GPU token burst publishes widths two through eight with EOS le
             }
             try std.testing.expect(scheduler.claimNextStep(scheduler.defaultStepBudget(), &storage, &step) == null);
         }
+    }
+}
+
+test "verified greedy decode publishes accepted and rejected lanes independently" {
+    const Coordinator = runtime.scheduler.native_generate.NativeGenerateCoordinator;
+    const StepItem = runtime.scheduler.native_generate.StepItem;
+    var scheduler = Coordinator.init(std.testing.allocator);
+    defer scheduler.deinit();
+    scheduler.setPolicy(.{ .max_step_items = 2, .allow_mixed_sequence_lengths = true });
+    var states: [2]NativeDecodeState = undefined;
+    var leases: [2]runtime.scheduler.native_generate.Lease = undefined;
+    var sequences: [2]NativeGenerationPipeline.PendingGreedySequence = undefined;
+    var initialized: usize = 0;
+    defer for (0..initialized) |i| {
+        scheduler.release(leases[i]);
+        states[i].deinit();
+    };
+    // The matching prompt is outside the request's published output range.
+    var buffers = [2][16]i64{ @splat(-1), @splat(-1) };
+    var lengths = [2]usize{ 5, 5 };
+    for (0..2) |i| {
+        states[i] = NativeDecodeState.initContiguous(std.testing.allocator);
+        try states[i].notePrefill(4);
+        try states[i].appendGeneratedToken();
+        leases[i] = try scheduler.acquire(.{ .requested_units = 1, .prompt_bytes = 1, .prompt_tokens = 4, .max_tokens = 6 });
+        initialized += 1;
+        scheduler.beginDecode(&leases[i], 4);
+        @memcpy(buffers[i][0..5], &[_]i64{ 8, 8, 8, 8, 8 });
+        sequences[i] = .{
+            .work = .{ .allocator = std.testing.allocator, .decode_state = &states[i], .token_id = 8, .seq_len = 5, .wants_greedy = true },
+            .scheduler = &scheduler,
+            .lease = &leases[i],
+            .control = .{},
+            .model_config = .{ .eos_token_id = 99 },
+            .ignore_eos = false,
+            .token_ids = &buffers[i],
+            .seq_len = &lengths[i],
+            .generated = 1,
+            .max_tokens = 6,
+        };
+        NativeGenerationPipeline.bindPendingSequence(&sequences[i].work, &sequences[i]);
+        try std.testing.expectEqualSlices(i64, &.{8}, sequences[i].work.published_tail);
+        try std.testing.expectEqual(null, sequences[i].work.suffixProposal());
+        try scheduler.enqueueDecodeWork(leases[i], &sequences[i].work, 5, 5, 0, .{});
+    }
+    var storage: [2]StepItem = undefined;
+    var step: std.ArrayListUnmanaged(StepItem) = .empty;
+    var turn = scheduler.claimNextStep(scheduler.defaultStepBudget(), &storage, &step).?;
+    try std.testing.expectEqual(@as(usize, 2), step.items.len);
+    var choices: [2]decoder_work.VerifiedGreedy = undefined;
+    for (step.items, 0..) |item, row| {
+        const i: usize = @intFromBool(item.work_ptr == @as(*anyopaque, @ptrCast(&sequences[1].work)));
+        try states[i].appendGeneratedToken();
+        choices[row] = decoder_work.VerifiedGreedy.pair(11, if (i == 0) 11 else 13, 12);
+    }
+    NativeGenerationPipeline.completeClaimedStepBeforePublish(&scheduler, &turn, step.items, NativeGenerationPipeline.SuccessfulStepPublisher{
+        .vocab_size = 128,
+        .logits = null,
+        .verified_greedy = &choices,
+        .max_query_seq_len = 1,
+    });
+    try std.testing.expectEqualSlices(i64, &.{ 8, 11, 12 }, sequences[0].work.published_tail);
+    try std.testing.expectEqualSlices(i64, &.{ 8, 13 }, sequences[1].work.published_tail);
+    try std.testing.expectEqual(@as(usize, 7), states[0].total_tokens);
+    try std.testing.expectEqual(@as(usize, 6), states[1].total_tokens);
+    // Stop both requests on the trusted position and discard their reservations.
+    turn = scheduler.claimNextStep(scheduler.defaultStepBudget(), &storage, &step).?;
+    try std.testing.expectEqual(@as(usize, 2), step.items.len);
+    for (&states) |*state| try state.appendGeneratedToken();
+    choices = @splat(decoder_work.VerifiedGreedy.pair(null, 99, 14));
+    NativeGenerationPipeline.completeClaimedStepBeforePublish(&scheduler, &turn, step.items, NativeGenerationPipeline.SuccessfulStepPublisher{
+        .vocab_size = 128,
+        .logits = null,
+        .verified_greedy = &choices,
+        .max_query_seq_len = 1,
+    });
+    for (0..2) |i| {
+        try std.testing.expect(sequences[i].work.ready.load(.acquire));
+        try std.testing.expectEqualStrings("stop", sequences[i].finish_reason);
+        try std.testing.expectEqual(lengths[i], states[i].total_tokens);
+        try std.testing.expectEqual(@as(i64, -1), buffers[i][lengths[i]]);
     }
 }
 

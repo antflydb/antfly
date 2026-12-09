@@ -47,13 +47,23 @@ pub const Guard = struct {
 
         // Admission checks the plan's exact parent and catalog revisions. Match
         // by constraint so even a swap between two existing parents is fenced.
-        pub fn validateCreatePlan(self: Objects, a: std.mem.Allocator, plan: anytype) !void {
+        pub fn validateCreatePlan(self: Objects, a: std.mem.Allocator, plan: anytype, generated: []const []const u8) !void {
             if (self.parent_id) |id| if (id != plan.namespace_id) return error.CatalogGenerationChanged;
             if (self.tablespace_id) |id| if (id != plan.tablespace_id) return error.CatalogGenerationChanged;
+            // Bind captures compiler labels. Native admission chooses final names
+            // in the same order as the trusted generated-name input.
+            var renamed: std.StringHashMapUnmanaged([]const u8) = .empty;
+            defer renamed.deinit(a);
+            if (plan.constraint_name_admission) |admission| {
+                if (generated.len != admission.names.len) return error.CatalogGenerationChanged;
+                for (generated, admission.names) |source, selected| {
+                    if (selected.kind == .foreign_key) try renamed.put(a, source, selected.name);
+                }
+            }
             var expected: std.StringHashMapUnmanaged(ForeignKeyParent) = .empty;
             defer expected.deinit(a);
             for (self.fk_parents) |parent| {
-                const entry = try expected.getOrPut(a, parent.constraint);
+                const entry = try expected.getOrPut(a, renamed.get(parent.constraint) orelse parent.constraint);
                 if (entry.found_existing) return error.InvalidSqlSyntax;
                 entry.value_ptr.* = parent;
             }

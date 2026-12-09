@@ -83,17 +83,18 @@ A top-level `field` is inherited by every source that does not override it. A so
 
 `document_units_v1` indexes `summary`; `document_chunks_v1` inherits `text`. If neither level names a field, Antfly uses the default text projection. Missing, null, and non-text values add no postings.
 
-To query a named full-text index, set `full_text_index` together with `full_text_search` or a scoring text clause in the recursive `query` AST:
+To query a named full-text index, name it as the `index` of a `text` retriever:
 
 ```json
 {
-  "full_text_index": "document_text",
-  "full_text_search": { "query": "retrieval augmented generation" },
+  "retrievers": {
+    "passages": {"text": {"index": "document_text", "query": {"match": {"field": "text", "text": "retrieval augmented generation"}}}}
+  },
   "limit": 10
 }
 ```
 
-Filter-only and exclusion-only query trees are not scoring text queries and receive HTTP 422 when combined with `full_text_index`.
+A retriever's `query` must score: filter-only trees belong in the request's top-level `query`.
 
 ## Graph Sources and Edge Ownership
 
@@ -180,7 +181,7 @@ Use `edge_filter` on `traverse`, `shortest_path`, `k_shortest_paths`, or on each
 
 ```json
 {
-  "graph_queries": {
+  "graph": {
     "fact_paths": {
       "index": "facts",
       "k_shortest_paths": {
@@ -214,7 +215,7 @@ For a fixed one-hop MATCH, `count(*)` counts relationship matches, while a disti
 
 ```json
 {
-  "graph_queries": {
+  "graph": {
     "counts": {
       "index": "facts",
       "match": {
@@ -240,18 +241,16 @@ Implicit relationships retain their existing keys. Explicit identities use a ver
 
 Portable backups preserve each explicit relationship’s owner, logical endpoints, ID, weight, timestamps, and metadata in a dedicated relationship block. Such archives require AFB reader version 6 or later; older readers reject them before import. Backups containing only implicit relationships retain the legacy edge blocks and reader version 2 requirement. Archives containing durable endpoint retirements require reader version 7. Explicit relationships use derived journal version 8 and data-Raft protocol version 21; existing owner and TTL journals remain readable.
 
-## Readiness Is Two Flags, Not One
+## Index readiness milestones
 
-Creation starts materialization and replay; it does not mean coverage is complete. Poll `GET /db/v1/tables/{table}/indexes/{index}`:
+Poll `GET /db/v1/tables/{table}/indexes/{index}` after creating an index. Its `status` object reports two milestones.
 
-- `readiness.queryable` is the serving authority: the index can answer queries.
-- `readiness.complete` is convergence at the captured target revision: required source production and index publication have completed according to the configured policies. It is not a promise about future writes.
-- `readiness.pending_reasons` gives typed aggregate blockers or failure reasons.
-- `readiness.sources` lists each artifact stream in configuration order with its state, completeness, and typed blockers, so document-vector lag and chunk-vector lag show up separately.
+- `milestones.queryable.reached` means the index can safely serve queries.
+- `milestones.complete.reached` means required source production and index publication have converged at the captured target revision. Later writes can reopen completion.
 
-Every index kind also reports a catalog-assigned `incarnation`, at the status root and inside `readiness`. A waiter succeeds only on a runtime observation of that same definition, so dropping and recreating an index under the same name cannot reuse stale readiness or searchable counts.
+Each milestone lists its own `blockers`. For diagnostics, read `readiness_state` and `pending_reasons`. Artifact-backed indexes also report `sources` in configuration order, including each artifact’s state, completeness and blockers. Embedding indexes additionally report document-level `coverage`.
 
-The document-level `coverage` object belongs to embedding indexes. Full-text and graph indexes report completion through `readiness`, including `readiness.sources` for artifact-backed projections, and replay status. They do not publish embedding producer counters: an absent counter cannot distinguish unfinished extraction from an intentional empty output. Source extraction failures remain visible in source readiness and repair status, including after restart.
+Compare the top-level `incarnation` across observations. Recreating an index under the same name gives it a new identity and invalidates earlier observations.
 
 Artifact source readiness also waits for verified completion of that source's producer dependencies. A caught-up replay cursor cannot mark unfinished OCR, transcription, chunking, or relation extraction complete before its output is published. Producer work uses durable, revision-fenced summaries; status polling does not scan documents. Each source is checked independently, so relation extraction debt does not block a text stream that has finished. Intentional empty outputs can complete; extraction failures remain unhealthy.
 
@@ -277,7 +276,7 @@ legacy rows and unpublished tails; staging data is not exposed as a logical
 member. Parent authorization, retention, cursor validation and cancellation
 checks continue to apply.
 
-Antfly-grep searches available artifact content when the index is queryable. It
+grepaf searches available artifact content when the index is queryable. It
 retains the query snapshot across pages and checks the artifact binding before
 and after scanning. Incomplete source coverage emits a `coverage` JSON event with
 the observed incarnation and replay revisions, plus a human-readable warning.
@@ -390,8 +389,8 @@ changes that preserve the producer's stable semantic identity remain allowed.
 Graph definitions are validated after resolving alias names; swaps that would
 map overlapping relationships to the same physical edge index are rejected.
 
-Use the alias in `full_text_index`, `indexes`, embedding map keys, canonical `graph_queries`
-`index` fields, or graph metric requests. Resolution happens before embedding
+Use the alias as a retriever's `index`, in embedding map keys, in `graph`
+operation `index` fields, or in graph metric requests. Resolution happens before embedding
 and shard dispatch. Native requests carry the selected index incarnation into
 storage admission; a retired target that is reconfigured or recreated cannot
 serve an older model’s query vector. Such a query fails with a catalog conflict
@@ -608,7 +607,7 @@ GCS external-I/O support in v0.3.0-rc.6 alone is insufficient.
 An output budget belongs under `execution`, not in a replacement OCR recipe.
 For an existing artifact, retain its public descriptor fields and omit the
 write-only producer fields so Antfly preserves the stored recipe and credentials.
-An explicit `transcriber`, `producer`, or `producer_json` replaces the producer;
+An explicit `transcriber` or `producer` replaces the producer;
 only omission inherits it:
 
 ```http
@@ -628,6 +627,80 @@ This changes future invocations. It preserves complete existing artifacts,
 including output longer than a subsequently lowered budget. The node/provider's
 request limits still apply. Do not remove `max_tokens` from the old stored
 producer while applying this update: changing the recipe changes its identity.
+
+When a pinned PDF reader returns `ReadOutputTruncated`, an optional
+`execution.max_ocr_recovery_regions` of 1–8 allows that many additional
+reader calls per affected page. Antfly can isolate text bands, ruled forms,
+or a photograph separated from its footer by blank rows. Recovery requires
+the complete sequence of crop reads to agree with the embedded text. A
+photograph can itself contain writing. Reading its footer alone cannot
+establish that the page is complete.
+
+Set `ocr.recovery_model` to an immutable Antfly reader reference to use a
+different recognizer after a pinned primary reader truncates. It inherits the
+primary reader endpoint, credentials and output budget. For ruled forms,
+the alternate reader sees enough surrounding grid to distinguish a rule from
+a printed character. Adjacent ink bands are kept in separate crops and all
+crops must corroborate the embedded text in reading order. Changing the
+recovery model changes the recipe identity.
+
+Alternatively, configure `ocr.recovery_generator` with `provider: antfly` and
+an immutable vision model reference. Use one recovery model per recipe.
+After the primary reader truncates, the generator receives bounded image crops.
+The region budget limits calls per page. A crop must finish normally. A page
+can recover completely only when the crops corroborate the retained text in
+reading order. A uniquely corroborated fragment can add location evidence to
+an incomplete page. A generator guess cannot fill a gap in the search index.
+
+For reviewed transcriptions on local and Lite tables, use the existing artifact
+seed transform. Read the source row version and the current extraction manifest.
+POST a seed-only batch to `/db/v1/tables/{table}/batch` with the row version
+as `expected_version`. Set `_artifacts.<extraction-name>` to:
+
+```json
+{
+  "value": {
+    "repair": {"generation": 3, "source_fingerprint": "<from the manifest>"},
+    "units": [{
+      "page_number": 2,
+      "review": {
+        "pdf_sha256": "<lowercase SHA-256 of the PDF>",
+        "reviewer": "records-team",
+        "fragments": [{"text": "Reviewed line", "bbox": [0.12, 0.25, 0.48, 0.31]}]
+      }
+    }]
+  }
+}
+```
+
+Page numbers start at one within the PDF. Measure rectangles on the visible
+composited page, normalized to 0–1 from the top left. An accepted write queues
+publication. Check the published unit for `provenance.page_review`. Its
+searchable text includes the retained native text and the reviewed lines.
+Coverage stays partial. To correct a review, replace its fragment list using
+the latest row version and manifest. An empty list withdraws the review.
+
+Inspect the published units and the manifest together:
+
+- `method=pdf_text` and `ocr_attempted=false` identifies native extraction.
+  In automatic mode, a short label alongside a proven empty ruled grid can
+  finish this way. The unit's `tables` array records the native grid shape.
+- `method=ocr_text_regions` and `ocr_used=true` identifies accepted crop reads.
+- An incomplete page keeps its original failure code and any searchable
+  embedded text. For a truncated page evaluated for region recovery,
+  `ocr_failure_details[].error_message` records the recovery outcome and
+  number of crop calls attempted. For example, `no_supported_layout` with
+  zero calls means the planner could not separate the page within policy.
+  `insufficient_band_reference` means a dense page has fewer embedded words
+  than separated bands. Such pages need additional transcription evidence.
+  `reference_mismatch` means the crop text did not corroborate the embedded
+  text. Inspect the source before repeating that repair.
+
+An edit to unrelated document fields can reuse a published PDF generation when
+all recorded failures are terminal output truncations and the source, recipe
+and execution policy still match. Coverage continues to show the failed pages.
+A transient error, incomplete diagnostic inventory, or pending publication is
+ineligible for this reuse. Explicit reprocessing still runs the extraction.
 
 To retry only missing or incomplete document-extraction artifacts, submit a
 bounded job with an explicit selection:

@@ -18,13 +18,7 @@ package sources
 import (
 	"fmt"
 	"strings"
-
-	"github.com/antflydb/antfly/go/pkg/sources/management"
 )
-
-// TextStream binds a native relation to textual content. Artifact names and
-// index names are application configuration, never protocol conventions.
-type TextStream = management.TextStream
 
 type DocumentFields struct {
 	URI         string `json:"uri"`
@@ -38,10 +32,10 @@ type DocumentFields struct {
 func CanonicalDocumentFields() *DocumentFields {
 	return &DocumentFields{URI: "source.uri", Path: "source.path", Revision: "source.revision", IndexedAt: "source.indexed_at", Permissions: "permissions", Metadata: "metadata"}
 }
-func DefaultTextStreams() []TextStream {
-	return []TextStream{{Name: "source", Field: "content.text", Purpose: "source", Default: true, Boundary: "record"}}
+func DefaultTextStreams() []SearchStream {
+	return []SearchStream{{Name: "source", Field: "content.text", Purpose: "source", Default: true, Boundary: "record"}}
 }
-func ValidateTextStreams(streams []TextStream) error {
+func ValidateTextStreams(streams []SearchStream) error {
 	return ValidateSearchBindings(1, streams, nil)
 }
 

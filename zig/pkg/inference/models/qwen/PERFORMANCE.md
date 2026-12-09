@@ -92,14 +92,14 @@ not an endpoint-equivalent reference and overstated the early gap.
 
 | Optimization | Baseline-only environment setting |
 | --- | --- |
-| Q4_K high-row matrices | `TERMITE_METAL_DISABLE_Q4_K_HIGH_ROW_MM=1` |
-| Q6_K high-row matrices | `TERMITE_METAL_DISABLE_Q6_K_HIGH_ROW_MM=1` |
-| Cross-layer eager decode frame | `TERMITE_METAL_ENABLE_QWEN3VL_FORWARD_DECODE_FRAME=0` |
-| 128-wide dense causal attention | `TERMITE_METAL_DISABLE_DENSE_CAUSAL_HD128=1` |
-| BF16 simdgroup matrices | `TERMITE_METAL_DISABLE_BF16_MM=1` |
-| Dense Qwen3 embedding/reranker prepared prefill | `TERMITE_METAL_DISABLE_QWEN3_PREPARED_PREFILL=1` |
-| BF16 vector loads | `TERMITE_METAL_DISABLE_BF16_VECTOR_LOADS=1` |
-| BF16 gate/up/SiLU fusion | `TERMITE_METAL_DISABLE_BF16_FUSED_GATE_UP=1` |
+| Q4_K high-row matrices | `ANTFLY_METAL_DISABLE_Q4_K_HIGH_ROW_MM=1` |
+| Q6_K high-row matrices | `ANTFLY_METAL_DISABLE_Q6_K_HIGH_ROW_MM=1` |
+| Cross-layer eager decode frame | `ANTFLY_METAL_ENABLE_QWEN3VL_FORWARD_DECODE_FRAME=0` |
+| 128-wide dense causal attention | `ANTFLY_METAL_DISABLE_DENSE_CAUSAL_HD128=1` |
+| BF16 simdgroup matrices | `ANTFLY_METAL_DISABLE_BF16_MM=1` |
+| Dense Qwen3 embedding/reranker prepared prefill | `ANTFLY_METAL_DISABLE_QWEN3_PREPARED_PREFILL=1` |
+| BF16 vector loads | `ANTFLY_METAL_DISABLE_BF16_VECTOR_LOADS=1` |
+| BF16 gate/up/SiLU fusion | `ANTFLY_METAL_DISABLE_BF16_FUSED_GATE_UP=1` |
 
 For an OCR ablation, launch the same candidate binary for both endpoints with
 only the selected control set on the reference server. Use the OCR endpoint
@@ -110,11 +110,11 @@ In the historical ReleaseSafe campaign, two runs of each individual OCR
 ablation passed: Q4_K reduced median latency 31.2–31.4%, Q6_K 19.9–20.2%, and
 decode frames 32.5–33.0%. These isolated effects do not add to the combined
 improvement. The Qwen3-VL prefill-frame experiment
-(`TERMITE_METAL_ENABLE_QWEN3VL_PREFILL_FRAME`) remains opt-in; dense Qwen3
+(`ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_FRAME`) remains opt-in; dense Qwen3
 embedding/reranker prepared prefill is enabled for eligible contracts.
 BF16 disable controls take precedence over enable flags. Enable
-`TERMITE_SERVER_GENERATE_TIMING=1` or
-`TERMITE_EMBED_TIMING=1 TERMITE_METAL_STAGE_TIMING=1` only for separate profiles.
+`ANTFLY_SERVER_GENERATE_TIMING=1` or
+`ANTFLY_EMBED_TIMING=1 ANTFLY_METAL_STAGE_TIMING=1` only for separate profiles.
 
 ## Resource and correctness checks
 

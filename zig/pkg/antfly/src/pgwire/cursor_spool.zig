@@ -36,7 +36,7 @@ const Page = struct {
 // Identity is valid only during one append lease. Entries point to page-owned
 // copies; the fixed table bounds scratch independently of page cardinality.
 const PayloadMemo = struct {
-    const Key = struct { pointer: usize, length: usize, kind: enum { frozen, json, array, numeric, range, enumeration }, flags: u8 = 0 };
+    const Key = struct { pointer: usize, length: usize, kind: enum { frozen, json, bytea, array, numeric, range, enumeration }, flags: u8 = 0 };
     const Entry = struct { key: Key, value: backend.Cell };
     entries: [64]?Entry = @splat(null),
     fn slot(key: Key) usize {
@@ -127,7 +127,16 @@ pub const Store = struct {
         }
         const index = row - page.begin;
         return switch (page.columns[column]) {
-            .json => |data| if (data.frozen.len != 0 and data.frozen[index] != null) .{ .frozen_json = data.frozen[index], .sql_null = false } else if (data.encoded.len != 0 and data.encoded[index] != null) .{ .json_bytes = data.encoded[index], .sql_null = false } else .{ .value = data.values[index], .sql_null = data.nulls[index] },
+            .json => |data| blk: {
+                if (data.frozen.len != 0) if (data.frozen[index]) |value| break :blk .{ .frozen_json = value, .sql_null = false };
+                if (data.encoded.len != 0) if (data.encoded[index]) |bytes| {
+                    break :blk if (definitions[column].type == .bytea)
+                        .{ .bytea = bytes, .sql_null = false }
+                    else
+                        .{ .json_bytes = bytes, .sql_null = false };
+                };
+                break :blk .{ .value = data.values[index], .sql_null = data.nulls[index] };
+            },
             .array => |values| if (values[index]) |value| .{ .array = value, .sql_null = false } else .{ .sql_null = true },
             .numeric => |values| if (values[index]) |value| .{ .numeric = value, .sql_null = false } else .{ .sql_null = true },
             .range => |values| if (values[index]) |value| .{ .range = value, .sql_null = false } else .{ .sql_null = true },
@@ -135,6 +144,11 @@ pub const Store = struct {
         };
     }
     pub fn append(self: *Store, result: backend.Result, max_rows: usize) !void {
+        return self.appendChecked(result, max_rows, null);
+    }
+
+    pub fn appendChecked(self: *Store, result: backend.Result, max_rows: usize, request: ?*const backend.Request) !void {
+        if (request) |req| try req.check();
         const count = result.rowCount();
         if (count > max_rows -| self.row_count) return error.ProgramLimitExceeded;
         if (self.columns) |definitions| {
@@ -159,11 +173,18 @@ pub const Store = struct {
         const sources = @import("antfly_local_sources");
         for (definitions, page.columns) |definition, *payload| {
             _ = try @import("values.zig").columnOid(definition);
-            payload.* = if (definition.type == .enumeration) .{ .enumeration = try a.alloc(?*const sources.sql_scalar.EnumValues.Value, count) } else if (sources.sql_range_value.kindFromType(definition.type) != null) .{ .range = try a.alloc(?*const sources.sql_range_value.Value, count) } else if (definition.type == .array) .{ .array = try a.alloc(?*const sources.sql_array_value.Value, count) } else if (definition.type == .number and definition.element_type == .numeric) .{ .numeric = try a.alloc(?*const sources.sql_numeric_value.Value, count) } else .{ .json = .{ .values = try a.alloc(std.json.Value, count), .nulls = try a.alloc(bool, count), .encoded = if (definition.type == .json) try a.alloc(?[]const u8, count) else &.{}, .frozen = if (definition.type == .json) try a.alloc(?sources.sql_execution_batch.FrozenJson, count) else &.{} } };
+            payload.* = if (definition.type == .enumeration) .{ .enumeration = try a.alloc(?*const sources.sql_scalar.EnumValues.Value, count) } else if (sources.sql_range_value.kindFromType(definition.type) != null) .{ .range = try a.alloc(?*const sources.sql_range_value.Value, count) } else if (definition.type == .array) .{ .array = try a.alloc(?*const sources.sql_array_value.Value, count) } else if (definition.type == .number and definition.element_type == .numeric) .{ .numeric = try a.alloc(?*const sources.sql_numeric_value.Value, count) } else .{ .json = .{ .values = try a.alloc(std.json.Value, count), .nulls = try a.alloc(bool, count), .encoded = if (definition.type == .json or definition.type == .bytea) try a.alloc(?[]const u8, count) else &.{}, .frozen = if (definition.type == .json) try a.alloc(?sources.sql_execution_batch.FrozenJson, count) else &.{} } };
         }
+        var context_storage: sources.sql_numeric_value.Context = undefined;
+        const work = if (request) |req| work: {
+            context_storage = req.workContext(a);
+            break :work &context_storage;
+        } else null;
         var memo: PayloadMemo = .{};
         for (0..count) |row| for (definitions, page.columns, 0..) |definition, *payload, column| {
+            if (request) |req| try req.check();
             const value = try result.cell(a, row, column);
+            if (value.bytea != null and (definition.type != .bytea or value.sql_null or value.value != .null or value.array != null or value.numeric != null or value.range != null or value.enumeration != null or value.json_bytes != null or value.frozen_json != null)) return error.InvalidResult;
             if (value.sql_null and (value.value != .null or value.array != null or value.numeric != null or value.range != null or value.enumeration != null or value.json_bytes != null or value.frozen_json != null)) return error.InvalidResult;
             if (value.frozen_json != null and (definition.type != .json or value.value != .null or value.array != null or value.numeric != null or value.range != null or value.enumeration != null or value.json_bytes != null)) return error.InvalidResult;
             switch (payload.*) {
@@ -173,20 +194,25 @@ pub const Store = struct {
                     if (value.frozen_json) |frozen| {
                         var owned = frozen;
                         const key: PayloadMemo.Key = .{ .pointer = @intFromPtr(frozen.bytes.ptr), .length = frozen.bytes.len, .kind = .frozen, .flags = @as(u8, @backingInt(frozen.version)) * 2 + @intFromBool(frozen.lossless_text) };
-                        owned.bytes = if (memo.get(key)) |cached| cached.frozen_json.?.bytes else try a.dupe(u8, frozen.bytes);
+                        owned.bytes = if (memo.get(key)) |cached| cached.frozen_json.?.bytes else try copyBytes(a, frozen.bytes, request);
                         memo.put(key, .{ .frozen_json = owned, .sql_null = false });
                         data.frozen[row] = owned;
                         data.encoded[row] = null;
                         data.values[row] = .null;
+                    } else if (value.bytea) |bytes| {
+                        const key: PayloadMemo.Key = .{ .pointer = @intFromPtr(bytes.ptr), .length = bytes.len, .kind = .bytea };
+                        data.encoded[row] = if (memo.get(key)) |cached| cached.bytea.? else try copyBytes(a, bytes, request);
+                        memo.put(key, .{ .bytea = data.encoded[row], .sql_null = false });
+                        data.values[row] = .null;
                     } else if (value.json_bytes) |bytes| {
                         if (definition.type != .json or value.value != .null) return error.InvalidResult;
                         const key: PayloadMemo.Key = .{ .pointer = @intFromPtr(bytes.ptr), .length = bytes.len, .kind = .json };
-                        data.encoded[row] = if (memo.get(key)) |cached| cached.json_bytes.? else try a.dupe(u8, bytes);
+                        data.encoded[row] = if (memo.get(key)) |cached| cached.json_bytes.? else try copyBytes(a, bytes, request);
                         memo.put(key, .{ .json_bytes = data.encoded[row], .sql_null = false });
                         data.values[row] = .null;
                     } else {
                         if (data.encoded.len != 0) data.encoded[row] = null;
-                        data.values[row] = try clone(a, value.value, 0);
+                        data.values[row] = try clone(a, value.value, 0, request);
                     }
                     data.nulls[row] = value.sql_null;
                 },
@@ -199,7 +225,7 @@ pub const Store = struct {
                     var view: ?sources.sql_array_wire.Borrowed = null;
                     defer if (view) |*owned| owned.deinit();
                     const array = if (value.array) |native| native else decoded: {
-                        view = try sources.sql_array_wire.decodeBorrowed(a, definition.element_type orelse return error.InvalidResult, value.value, .{});
+                        view = try sources.sql_array_wire.decodeBorrowed(a, definition.element_type orelse return error.InvalidResult, value.value, .{ .context = work });
                         break :decoded &view.?.value;
                     };
                     if ((value.array != null and value.value != .null) or array.element_type != definition.element_type) return error.InvalidResult;
@@ -210,13 +236,15 @@ pub const Store = struct {
                             // Shape/type checks above still apply to every cell.
                             values[row] = cached.array.?;
                         } else {
-                            const validated = try array.validate(.{});
-                            values[row] = (try sources.sql_operators.cloneDatum(a, .{ .array = &validated, .sql_null = false })).array.?;
+                            var validation: sources.sql_array_value.Budget = .{ .remaining = (sources.sql_array_value.Limits{}).work, .shared = work };
+                            const validated = try array.validateWithBudget(.{}, &validation);
+                            values[row] = (try sources.sql_operators.cloneDatumWithContext(a, .{ .array = &validated, .sql_null = false }, work)).array.?;
                             memo.put(key, .{ .array = values[row], .sql_null = false });
                         }
                     } else {
-                        const validated = try array.validate(.{});
-                        values[row] = (try sources.sql_operators.cloneDatum(a, .{ .array = &validated, .sql_null = false })).array.?;
+                        var validation: sources.sql_array_value.Budget = .{ .remaining = (sources.sql_array_value.Limits{}).work, .shared = work };
+                        const validated = try array.validateWithBudget(.{}, &validation);
+                        values[row] = (try sources.sql_operators.cloneDatumWithContext(a, .{ .array = &validated, .sql_null = false }, work)).array.?;
                     }
                 },
                 .enumeration => |values| {
@@ -242,7 +270,7 @@ pub const Store = struct {
                     }
                     if (value.array != null or value.numeric != null or value.json_bytes != null or value.frozen_json != null) return error.InvalidResult;
                     const ranges = sources.sql_range_value;
-                    var context: ranges.Context = .{ .alloc = a };
+                    var context: ranges.Context = .{ .alloc = a, .parent = work };
                     const kind = ranges.kindFromType(definition.type) orelse return error.InvalidResult;
                     if (value.range) |range| {
                         if (value.value != .null or range.kind != kind) return error.InvalidResult;
@@ -251,7 +279,7 @@ pub const Store = struct {
                             values[row] = cached.range.?;
                         } else {
                             var canonical = try ranges.canonical(&context, range.*);
-                            values[row] = (try sources.sql_operators.cloneDatum(a, sources.sql_scalar.Datum.typedRange(&canonical))).range().?;
+                            values[row] = (try sources.sql_operators.cloneDatumWithContext(a, sources.sql_scalar.Datum.typedRange(&canonical), work)).range().?;
                             memo.put(key, .{ .range = values[row], .sql_null = false });
                         }
                     } else {
@@ -270,11 +298,11 @@ pub const Store = struct {
                     if (value.numeric) |number| {
                         if (value.value != .null) return error.InvalidResult;
                         const key: PayloadMemo.Key = .{ .pointer = @intFromPtr(number), .length = 0, .kind = .numeric };
-                        values[row] = if (memo.get(key)) |cached| cached.numeric.? else (try sources.sql_operators.cloneDatum(a, .{ .numeric = number, .sql_null = false })).numeric.?;
+                        values[row] = if (memo.get(key)) |cached| cached.numeric.? else (try sources.sql_operators.cloneDatumWithContext(a, .{ .numeric = number, .sql_null = false }, work)).numeric.?;
                         memo.put(key, .{ .numeric = values[row], .sql_null = false });
                     } else {
                         if (value.value != .string) return error.InvalidResult;
-                        var context: sources.sql_numeric_value.Context = .{ .alloc = a };
+                        var context: sources.sql_numeric_value.Context = .{ .alloc = a, .parent = work };
                         const parsed = try sources.sql_numeric_value.parse(&context, value.value.string);
                         const number = try a.create(sources.sql_numeric_value.Value);
                         number.* = parsed.value;
@@ -284,26 +312,42 @@ pub const Store = struct {
             }
         };
         // Publish only after the entire page validates and owns its payloads.
+        if (request) |req| try req.check();
         self.pages.appendAssumeCapacity(page);
         self.columns = definitions;
         self.row_count += count;
     }
 };
 
-fn clone(alloc: std.mem.Allocator, value: std.json.Value, depth: usize) !std.json.Value {
+fn copyBytes(alloc: std.mem.Allocator, bytes: []const u8, request: ?*const backend.Request) ![]u8 {
+    if (request == null) return alloc.dupe(u8, bytes);
+    const result = try alloc.alloc(u8, bytes.len);
+    errdefer alloc.free(result);
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        try request.?.check();
+        const end = @min(bytes.len, offset +| 16384);
+        @memcpy(result[offset..end], bytes[offset..end]);
+        offset = end;
+    }
+    return result;
+}
+
+fn clone(alloc: std.mem.Allocator, value: std.json.Value, depth: usize, request: ?*const backend.Request) !std.json.Value {
+    if (request) |req| try req.check();
     if (depth > 128) return error.ProgramLimitExceeded;
     return switch (value) {
-        .string => |text| .{ .string = try alloc.dupe(u8, text) },
-        .number_string => |text| .{ .number_string = try alloc.dupe(u8, text) },
+        .string => |text| .{ .string = try copyBytes(alloc, text, request) },
+        .number_string => |text| .{ .number_string = try copyBytes(alloc, text, request) },
         .array => |array| blk: {
             var result = std.array_list.Managed(std.json.Value).init(alloc);
-            for (array.items) |element| try result.append(try clone(alloc, element, depth + 1));
+            for (array.items) |element| try result.append(try clone(alloc, element, depth + 1, request));
             break :blk .{ .array = result };
         },
         .object => |object| blk: {
             var result: std.json.ObjectMap = .empty;
             var iterator = object.iterator();
-            while (iterator.next()) |entry| try result.put(alloc, try alloc.dupe(u8, entry.key_ptr.*), try clone(alloc, entry.value_ptr.*, depth + 1));
+            while (iterator.next()) |entry| try result.put(alloc, try copyBytes(alloc, entry.key_ptr.*, request), try clone(alloc, entry.value_ptr.*, depth + 1, request));
             break :blk .{ .object = result };
         },
         else => value,
@@ -701,4 +745,47 @@ test "SQL named enum cursor spools own executable identities and values after pr
     try std.testing.expect((try store.cell(2, 0)).sql_null);
     const column = store.columns.?[0];
     try std.testing.expectEqualStrings("z", try column.enum_view.?.output((try store.cell(0, 0)).enumeration.?));
+}
+
+test "pgwire cancellation during a spool page leaves the published prefix intact" {
+    var budget: Budget = .{ .child = std.testing.allocator, .limit = 128 << 10 };
+    var store = Store.init(&budget);
+    defer store.deinit();
+    const columns = &[_]backend.Column{.{ .name = "n", .type = .integer }};
+    try store.append(.{ .columns = columns, .command_tag = "SELECT", .rows = &.{&.{.{ .integer = 1 }}} }, 10);
+    const Reader = struct {
+        canceled: std.atomic.Value(bool) = .init(false),
+        reads: usize = 0,
+        fn read(raw: *anyopaque, _: std.mem.Allocator, _: usize, _: usize) !backend.Cell {
+            const owner: *@This() = @ptrCast(@alignCast(raw));
+            owner.reads += 1;
+            owner.canceled.store(true, .release);
+            return .{ .value = .{ .integer = 2 }, .sql_null = false };
+        }
+    };
+    var reader: Reader = .{};
+    const req: backend.Request = .{ .statement = "", .limit = 10, .io = std.testing.io, .deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake).addDuration(.{ .clock = .awake, .raw = .fromSeconds(5) }), .cancel_requested = &reader.canceled };
+    const page: backend.Result = .{ .command_tag = "SELECT", .columns = columns, .cells = .{ .context = &reader, .count = 4, .width = 1, .read = Reader.read } };
+    try std.testing.expectError(error.QueryCanceled, store.appendChecked(page, 10, &req));
+    try std.testing.expectEqual(@as(usize, 1), reader.reads);
+    try std.testing.expectEqual(@as(usize, 1), store.row_count);
+    try std.testing.expectEqual(@as(i64, 1), (try store.cell(0, 0)).value.integer);
+}
+
+test "pgwire spool retains native bytea after its source retires" {
+    const Reader = struct {
+        bytes: [3]u8 = .{ 0, 0xff, 1 },
+        fn read(raw: *anyopaque, _: std.mem.Allocator, row: usize, _: usize) !backend.Cell {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return if (row == 0) .{ .bytea = &self.bytes, .sql_null = false } else .{ .sql_null = true };
+        }
+    };
+    var budget: Budget = .{ .child = std.testing.allocator, .limit = 128 << 10 };
+    var spool = Store.init(&budget);
+    defer spool.deinit();
+    var reader: Reader = .{};
+    try spool.append(.{ .columns = &.{.{ .name = "bytes", .type = .bytea }}, .command_tag = "SELECT", .cells = .{ .context = &reader, .count = 2, .width = 1, .read = Reader.read } }, 2);
+    @memset(&reader.bytes, 0);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0xff, 1 }, (try spool.cell(0, 0)).bytea.?);
+    try std.testing.expect((try spool.cell(1, 0)).sql_null);
 }

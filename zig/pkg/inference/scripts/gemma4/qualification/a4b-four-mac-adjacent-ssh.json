@@ -1,0 +1,108 @@
+{
+  "workers": [
+    "local",
+    "Spiderbeetle",
+    "Stinkbug",
+    "Wolfspider"
+  ],
+  "method": "Transport-only comparison using strict host-key verification. Thirty-three serial steps per fresh four-worker chain. Each stage checked the position and its entire deterministic 11,264-byte FP32-sized payload. Decode covers the 32 steps after the first result. The coordinator used the production relay. The peer chain forwarded activations to the next worker and returned the final 12-byte framed token along that chain. No model or GPU compute.",
+  "runs": [
+    {
+      "mode": "coordinator",
+      "decode_rows": 32,
+      "decode_s": 10.434904167000001,
+      "ready_to_last_s": 10.548011,
+      "setup_s": 1.267223875,
+      "launch_to_exit_s": 11.842635750000001,
+      "rep": 0
+    },
+    {
+      "mode": "direct",
+      "decode_rows": 32,
+      "decode_s": 1.5802017080000006,
+      "ready_to_last_s": 1.63289275,
+      "setup_s": 1.843904791,
+      "launch_to_exit_s": 3.8549655830000003,
+      "rep": 0
+    },
+    {
+      "mode": "direct",
+      "decode_rows": 32,
+      "decode_s": 8.0844445,
+      "ready_to_last_s": 8.170423875000001,
+      "setup_s": 2.1482072500000005,
+      "launch_to_exit_s": 10.519154708,
+      "rep": 1
+    },
+    {
+      "mode": "coordinator",
+      "decode_rows": 32,
+      "decode_s": 4.227122040999998,
+      "ready_to_last_s": 4.457072041,
+      "setup_s": 1.6135195839999987,
+      "launch_to_exit_s": 6.279385624999996,
+      "rep": 1
+    },
+    {
+      "mode": "coordinator",
+      "decode_rows": 32,
+      "decode_s": 1.5382011660000003,
+      "ready_to_last_s": 1.7411112909999957,
+      "setup_s": 1.195273499999999,
+      "launch_to_exit_s": 2.9650783749999974,
+      "rep": 2
+    },
+    {
+      "rep": 2,
+      "mode": "direct",
+      "failed": "180-second timeout",
+      "phase": "unresolved"
+    },
+    {
+      "mode": "direct",
+      "decode_rows": 32,
+      "decode_s": 2.737299875,
+      "ready_to_last_s": 2.78333875,
+      "setup_s": 0.8302574580000001,
+      "launch_to_exit_s": 3.704170708,
+      "rep": 3
+    },
+    {
+      "mode": "coordinator",
+      "decode_rows": 32,
+      "decode_s": 4.151784958,
+      "ready_to_last_s": 4.206371375,
+      "setup_s": 0.2505930420000002,
+      "launch_to_exit_s": 4.463603917,
+      "rep": 3
+    },
+    {
+      "mode": "coordinator",
+      "decode_rows": 32,
+      "decode_s": 8.6436775,
+      "ready_to_last_s": 8.694073916,
+      "setup_s": 0.2513815000000008,
+      "launch_to_exit_s": 8.951942833,
+      "rep": 4
+    },
+    {
+      "mode": "direct",
+      "failed": "SSH banner exchange timed out on Stinkbug to Wolfspider before readiness",
+      "rep": 4
+    },
+    {
+      "mode": "direct",
+      "failed": "SSH peer chain returned EOF before readiness",
+      "rep": 5
+    },
+    {
+      "mode": "coordinator",
+      "decode_rows": 32,
+      "decode_s": 5.213827125000002,
+      "ready_to_last_s": 5.271593750000001,
+      "setup_s": 0.24850974999999664,
+      "launch_to_exit_s": 5.528250291999996,
+      "rep": 5
+    }
+  ]
+}

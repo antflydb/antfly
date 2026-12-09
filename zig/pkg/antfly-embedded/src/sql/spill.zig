@@ -370,13 +370,18 @@ pub const Manager = struct {
         }
     }
     fn allocate(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        return allocateMode(false, raw, len, alignment, ra) catch null;
+    }
+
+    pub fn allocateMode(comptime checked: bool, raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) @import("memory_budget.zig").AllocationError![*]u8 {
         const self: *Manager = @ptrCast(@alignCast(raw));
         prepareAllocator(self.allocator(), len);
         @import("memory_budget.zig").AllocationGuard.enter(&self.allocation_mutex);
         defer @import("memory_budget.zig").AllocationGuard.leave();
         self.allocationLock();
         defer self.allocation_mutex.unlock();
-        return self.alloc.rawAlloc(len, alignment, ra);
+        if (checked) return @import("memory_budget.zig").rawAllocChecked(self.alloc, len, alignment, ra);
+        return self.alloc.rawAlloc(len, alignment, ra) orelse error.OutOfMemory;
     }
     fn resizeAllocation(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
         const self: *Manager = @ptrCast(@alignCast(raw));
@@ -460,6 +465,9 @@ pub const Manager = struct {
         if (id >= self.patterns.items.len) return error.InvalidSqlSpill;
         return self.patterns.items[@intCast(id)];
     }
+    pub fn workControl(self: *const Manager) @import("typed_store.zig").WidenControl {
+        return .{ .ptr = self.context, .check = self.checkpoint };
+    }
     pub fn check(self: *Manager) !void {
         try self.checkpoint(self.context);
     }
@@ -530,12 +538,13 @@ pub const Manager = struct {
         // below this boundary can exist without a directory or pattern owner.
         if (self.dir == null and self.pattern_file == null and self.patterns.items.len == 0) {
             self.patterns.deinit(self.allocator());
+            self.patterns = .empty;
             return;
         }
         const protection = self.io.swapCancelProtection(.blocked);
         defer _ = self.io.swapCancelProtection(protection);
         for (self.patterns.items) |pattern| pattern.close(pattern.ptr);
-        self.patterns.deinit(self.alloc);
+        self.patterns.deinit(self.allocator());
         self.patterns = .empty;
         if (self.pattern_file) |file| {
             file.close();
@@ -804,9 +813,9 @@ pub const File = struct {
         const decoded: ?[]u8 = if (frame[24] & 2 != 0) blk: {
             const length = snappy.decodedLen(bytes) catch return error.InvalidSqlSpill;
             if (length > self.manager.max_record_bytes) return error.InvalidSqlSpill;
-            break :blk snappy.decode(a, bytes) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return error.InvalidSqlSpill,
+            break :blk snappy.decodeWithControl(a, bytes, self.manager) catch |err| switch (err) {
+                error.CorruptInput => return error.InvalidSqlSpill,
+                else => return err,
             };
         } else null;
         defer if (decoded) |value| a.free(value);
@@ -2629,9 +2638,9 @@ pub const JoinPayloads = struct {
             try self.file.readRaw(data_offset, encoded);
             const decoded_len = snappy.decodedLen(encoded) catch return error.InvalidSqlSpill;
             if (decoded_len > self.file.manager.max_record_bytes) return error.InvalidSqlSpill;
-            break :blk snappy.decode(owner.arena.allocator(), encoded) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return error.InvalidSqlSpill,
+            break :blk snappy.decodeWithControl(owner.arena.allocator(), encoded, self.file.manager) catch |err| switch (err) {
+                error.CorruptInput => return error.InvalidSqlSpill,
+                else => return err,
             };
         } else blk: {
             const encoded = try owner.arena.allocator().alloc(u8, @intCast(length));
@@ -3444,7 +3453,7 @@ pub const Sequential = struct {
             try file.readRaw(self.read_offset + header.len, encoded);
             const payload = if (header[16] != 0) blk: {
                 if (try snappy.decodedLen(encoded) > file.manager.max_record_bytes) return error.InvalidSqlSpill;
-                break :blk try snappy.decode(owned, encoded);
+                break :blk try snappy.decodeWithControl(owned, encoded, file.manager);
             } else encoded;
             if (std.hash.Wyhash.hash(0, payload) != std.mem.readInt(u64, header[8..16], .little)) return error.InvalidSqlSpill;
             var decoder: Decoder = .{ .borrow_compact = true, .manager = file.manager, .a = owned, .bytes = payload };
@@ -4184,7 +4193,7 @@ pub const Sequential = struct {
             try file.readRaw(physical.* + header.len, encoded);
             const payload = if (header[16] == 1) blk: {
                 if (try snappy.decodedLen(encoded) > file.manager.max_record_bytes) return error.InvalidSqlSpill;
-                break :blk try snappy.decode(owned, encoded);
+                break :blk try snappy.decodeWithControl(owned, encoded, file.manager);
             } else encoded;
             if (std.hash.Wyhash.hash(0, payload) != std.mem.readInt(u64, header[8..16], .little)) return error.InvalidSqlSpill;
             var json_scratch: JsonScratch = .{ .a = @import("memory_budget.zig").reclaimingAllocator(owned) };
@@ -5278,7 +5287,7 @@ pub const Sort = struct {
     pub fn init(a: Allocator, manager: *Manager, orders: []const operators.Order, memory_bytes: usize) Sort {
         _ = a;
         const backing = manager.allocator();
-        return .{ .manager = manager, .a = backing, .orders = orders, .memory_bytes = memory_bytes, .arena = std.heap.ArenaAllocator.init(backing), .values = .init(backing), .keys = .init(backing) };
+        return .{ .manager = manager, .a = backing, .orders = orders, .memory_bytes = memory_bytes, .arena = std.heap.ArenaAllocator.init(backing), .values = .initControlled(backing, .{ .ptr = manager.context, .check = manager.checkpoint }), .keys = .initControlled(backing, .{ .ptr = manager.context, .check = manager.checkpoint }) };
     }
     pub fn deinit(self: *Sort) void {
         for (self.deferred_references[self.deferred_index..self.deferred_count]) |lease| lease.?.release();
@@ -5398,7 +5407,7 @@ pub const Sort = struct {
         var begin: usize = 0;
         while (begin < batch.len()) {
             const end = @min(batch.len(), begin + 64);
-            var lease = @import("typed_store.zig").Store.JsonLease.init(self.a);
+            var lease = @import("typed_store.zig").Store.JsonLease.initControlled(self.a, self.manager.workControl());
             defer lease.deinit();
             var scratch = std.heap.ArenaAllocator.init(self.a);
             defer scratch.deinit();
@@ -5520,8 +5529,8 @@ pub const Sort = struct {
         }
         self.values.deinit();
         self.keys.deinit();
-        self.values = .init(self.a);
-        self.keys = .init(self.a);
+        self.values = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
+        self.keys = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
         self.rows.clearAndFree(self.a);
         _ = self.arena.reset(.free_all);
         self.estimated = 0;
@@ -5830,8 +5839,8 @@ pub const Sort = struct {
                 self.parallel_runs_started += 1;
                 self.arena = .init(self.a);
                 self.rows = .empty;
-                self.values = .init(self.a);
-                self.keys = .init(self.a);
+                self.values = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
+                self.keys = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
                 self.estimated = 0;
                 return;
             }
@@ -5847,8 +5856,8 @@ pub const Sort = struct {
         _ = self.arena.reset(.free_all);
         self.values.deinit();
         self.keys.deinit();
-        self.values = .init(self.a);
-        self.keys = .init(self.a);
+        self.values = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
+        self.keys = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
         self.rows.clearAndFree(self.a);
         self.estimated = 0;
         transferred = true;
@@ -11204,4 +11213,15 @@ test "SQL document read failures survive columnar spill without entering persist
         try std.testing.expectError(error.SqlNumericOutOfRange, held.demand());
         try std.testing.expectEqualStrings("ok", (try block.cell(1, 0)).value.string);
     }
+}
+
+test "SQL memory-only spill manager can retire twice with reserved pattern capacity" {
+    var unused: u8 = 0;
+    var manager = initSearchSpill(std.testing.allocator, undefined, &unused, struct {
+        fn check(_: *anyopaque) !void {}
+    }.check);
+    try manager.patterns.ensureTotalCapacity(manager.allocator(), 4);
+    manager.deinit();
+    try std.testing.expectEqual(@as(usize, 0), manager.patterns.capacity);
+    manager.deinit();
 }

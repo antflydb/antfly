@@ -99,18 +99,18 @@ RACE_SUMMARY = re.compile(
 # attention alternatives so a diagnostic override cannot turn a filter into
 # a no-op by changing the selected implementation.
 ENCODER_KERNELS = (
-    "termite_deberta_attention_f32",
-    "termite_deberta_attention_fused_f32",
-    "termite_take_rows_f32",
+    "antfly_deberta_attention_f32",
+    "antfly_deberta_attention_fused_f32",
+    "antfly_take_rows_f32",
 )
 PII_KERNELS = (
     *ENCODER_KERNELS,
-    "termite_gliner_gru_combine_f32",
-    "termite_concat_lastdim_f32",
-    "termite_gliner_gather_concat_relu_f32",
+    "antfly_gliner_gru_combine_f32",
+    "antfly_concat_lastdim_f32",
+    "antfly_gliner_gather_concat_relu_f32",
 )
 REQUIRED_KERNELS = {
-    "gru": ("termite_gliner_gru_combine_f32",),
+    "gru": ("antfly_gliner_gru_combine_f32",),
     "pii-head": PII_KERNELS,
     "gliguard-head": ENCODER_KERNELS,
     "pii-http": PII_KERNELS,
@@ -517,7 +517,7 @@ def qualify(args, report):
     environment.pop("ANTFLY_GLINER_SPECIALTY_SANITIZER_CASES", None)
     environment.update(
         {
-            "TERMITE_REQUIRE_CUDA_TESTS": "1",
+            "ANTFLY_REQUIRE_CUDA_TESTS": "1",
             "ANTFLY_INFERENCE_REQUIRED_BACKEND": "cuda",
             "ANTFLY_INFERENCE_CUDA_DEBERTA_ATTENTION_MODE": "f32",
             "ANTFLY_CUDA_DEBERTA_GENERATED_TC_AUTO": "0",
@@ -538,7 +538,7 @@ def qualify(args, report):
         if key.startswith(("ANTFLY_GLINER_", "ANTFLY_GLIGUARD"))
         or key
         in (
-            "TERMITE_REQUIRE_CUDA_TESTS",
+            "ANTFLY_REQUIRE_CUDA_TESTS",
             "ANTFLY_INFERENCE_REQUIRED_BACKEND",
             "ANTFLY_INFERENCE_CUDA_DEBERTA_ATTENTION_MODE",
             "ANTFLY_CUDA_DEBERTA_GENERATED_TC_AUTO",
@@ -724,7 +724,7 @@ def main():
     )
     parser.add_argument(
         "--kernel-regex",
-        help="Explicit kernel-name scope, e.g. ^termite_.*; default instruments all kernels including vendor libraries",
+        help="Explicit kernel-name scope, e.g. ^antfly_.*; default instruments all kernels including vendor libraries",
     )
     parser.add_argument(
         "--timeout", type=float, default=1800, help="Seconds per sanitizer lane"

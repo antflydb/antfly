@@ -35,7 +35,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.source_commit }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release ancestry before running package code
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          while read -r ref; do
+            if git merge-base --is-ancestor "$SOURCE_COMMIT" "refs/remotes/origin/${ref#refs/heads/}"; then
+              git checkout --detach "$SOURCE_COMMIT"
+              exit 0
+            fi
+          done < <(jq -r '.lines[] | select(.status == "active") | .trusted_source_refs[]' scripts/release/release-lines.json)
+          echo 'Package source is outside the active release branches' >&2
+          exit 1
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -49,8 +66,9 @@ jobs:
         with:
           python-version: ${{ inputs.python_build }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
+          package-manager-cache: false
           node-version-file: ts/package.json
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -97,6 +115,8 @@ jobs:
           pnpm --filter @antfly/better-auth test:integration
 
       - name: Pack Apache npm packages
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist/embedded-packages/npm
@@ -105,23 +125,26 @@ jobs:
             npm pack --ignore-scripts --pack-destination dist/embedded-packages/npm "./dist/embedded-package-source/ts/packages/$name"
           done
           python scripts/packaging/verify_lite_release.py \
-            --version "${{ inputs.version }}" \
+            --version "$RELEASE_VERSION" \
             --archive-dir dist/release-archives \
             --wheel-dir dist/embedded-packages/python \
             --npm-dir dist/embedded-packages/npm
 
       - name: Seal immutable embedded package snapshot
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
         run: |
           python scripts/release/lite_snapshot.py build \
-            --version "${{ inputs.version }}" \
-            --commit "${{ inputs.source_commit }}" \
+            --version "$RELEASE_VERSION" \
+            --commit "$SOURCE_COMMIT" \
             --npm-dir dist/embedded-packages/npm \
             --wheel-dir dist/embedded-packages/python \
             --out-dir dist/embedded-snapshot
           python scripts/release/lite_snapshot.py verify \
             --snapshot-dir dist/embedded-snapshot \
-            --version "${{ inputs.version }}" \
-            --commit "${{ inputs.source_commit }}"
+            --version "$RELEASE_VERSION" \
+            --commit "$SOURCE_COMMIT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.retain_snapshot

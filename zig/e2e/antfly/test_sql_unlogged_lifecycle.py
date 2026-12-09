@@ -115,25 +115,18 @@ def _restore_failure_context(server):
     )
 
 
-REFERENCE = json.loads(
-    (
+UUID = "00000000-0000-0000-0000-000000000009"
+UNLOGGED_CASE_IDS = ("sql-0362", "sql-0363", "sql-0368", "sql-0569")
+TEMP_CASE_IDS = ("sql-0360", "sql-0361", "sql-0367", "sql-0568")
+
+
+@pytest.fixture(scope="module")
+def persistence_cases():
+    path = (
         REPO_ROOT
         / "pkg/antfly-embedded/src/sql/fixtures/sql_persistence_reference.json"
-    ).read_text()
-)
-CASES = [
-    entry
-    for entry in REFERENCE["entries"]
-    if entry["id"] in {"sql-0362", "sql-0363", "sql-0368", "sql-0569"}
-]
-UUID = "00000000-0000-0000-0000-000000000009"
-
-
-TEMP_CASES = [
-    entry
-    for entry in REFERENCE["entries"]
-    if entry["id"] in {"sql-0360", "sql-0361", "sql-0367", "sql-0568"}
-]
+    )
+    return {entry["id"]: entry for entry in json.loads(path.read_text())["entries"]}
 
 
 def _close_temp_owner(server, owner):
@@ -211,7 +204,7 @@ def _create_temp_original(server, sql, connection, case):
     return owner, table
 
 
-def _prepare_temp_disconnect_and_crash(server, sql, connection):
+def _prepare_temp_disconnect_and_crash(server, sql, connection, cases):
     # Run all four unchanged TEMP originals inside the existing sql-0362
     # process. Its one real SIGKILL below covers all four retained owners.
     sql("CREATE TABLE usage_records(id UUID PRIMARY KEY, status TEXT)")
@@ -219,7 +212,8 @@ def _prepare_temp_disconnect_and_crash(server, sql, connection):
         "INSERT INTO usage_records VALUES ('00000000-0000-0000-0000-000000000001','closed'), ('00000000-0000-0000-0000-000000000002','open'), ('00000000-0000-0000-0000-000000000003','closed')"
     )
     retained = []
-    for case in TEMP_CASES:
+    for case_id in TEMP_CASE_IDS:
+        case = cases[case_id]
         owner, table = _create_temp_original(server, sql, connection, case)
         _close_temp_owner(server, owner)
         closed = requests.post(
@@ -275,8 +269,11 @@ def _check_temp_crash(server, sql, connection, retained):
     )
 
 
-@pytest.mark.parametrize("case", CASES, ids=lambda case: case["id"])
-def test_unlogged_originals_preserve_clean_rows_and_reset_real_process_loss(case):
+@pytest.mark.parametrize("case_id", UNLOGGED_CASE_IDS)
+def test_unlogged_originals_preserve_clean_rows_and_reset_real_process_loss(
+    case_id, persistence_cases
+):
+    case = persistence_cases[case_id]
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     assert Path(binary).is_file(), f"Build the production Debug server first: {binary}"
     server = StandaloneAntflyServer(binary, "127.0.0.1", 0)
@@ -635,7 +632,9 @@ def test_unlogged_originals_preserve_clean_rows_and_reset_real_process_loss(case
                 )
                 assert closed.status_code in (200, 204), closed.text
         temp_crash = (
-            _prepare_temp_disconnect_and_crash(server, sql, connection)
+            _prepare_temp_disconnect_and_crash(
+                server, sql, connection, persistence_cases
+            )
             if case["id"] == "sql-0362"
             else []
         )

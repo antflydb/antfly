@@ -133,6 +133,7 @@ fn executeRequest(ptr: *anyopaque, alloc: std.mem.Allocator, db: *db_mod.DB, req
     const name = tableNameForDb(root, db) orelse return error.ContextSourceTableUnavailable;
     if (ctx.cypherRequest(alloc, request_json)) return executeCypher(alloc, root, db, name, request_json, k);
     if (ctx.sqlRequest(alloc, request_json)) return executeSql(alloc, root, db, request_json, k);
+    try h.query_api.validateStoragePublicQueryRequest(alloc, request_json);
     var semantic = @import("db.zig").LiteSemanticResolver{ .handle = root };
     var owned = try h.query_api.parsePublicQueryRequest(alloc, if (root.lite_profile == .native) semantic.resolver() else null, name, request_json);
     defer owned.deinit(alloc);
@@ -620,7 +621,7 @@ test "capi Lite cross-table context sources: transitive impact and an unavailabl
     // default.summary reads orgs; teams.digest reads default's summaries.
     const summary =
         \\{"name":"summary","kind":"asset","field":"body","content_type":"text/plain",
-        \\ "producer_json":"{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+        \\ "producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}},
         \\ "context_sources":{"organization":{"document":{"table":"orgs","key_from":"/org"},"fields":["voice"],"required":true}}}
     ;
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_enrichment_json(id, .fromSlice(summary)));
@@ -629,7 +630,7 @@ test "capi Lite cross-table context sources: transitive impact and an unavailabl
     defer api.antfly_db_close(teams_handle);
     const digest =
         \\{"name":"digest","kind":"asset","field":"body","content_type":"text/plain",
-        \\ "producer_json":"{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+        \\ "producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}},
         \\ "context_sources":{"members":{"query":{"table":"default","filter_query":{"field":"org","term":{"$source":"/org"}}},"fields":["_artifacts.summary"]}}}
     ;
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_enrichment_json(teams_handle, .fromSlice(digest)));
@@ -727,7 +728,7 @@ test "capi Lite cross-table context sources: cypher members are the statement's 
 
     const declaration =
         \\{"name":"summary","kind":"asset","field":"body","content_type":"text/plain",
-        \\ "producer_json":"{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+        \\ "producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}},
         \\ "context_sources":{"peers":{"query":{"table":"orgs","cypher":{"graph":"g","query":"MATCH (o:Org) WHERE o.tier = $tier RETURN o","parameters":{"tier":{"$source":"/tier"}}}},"fields":["voice"]}}}
     ;
     const added = api.antfly_db_add_enrichment_json(id, .fromSlice(declaration));
@@ -778,7 +779,7 @@ test "capi Lite cross-table context sources invalidate dependents in another tab
 
     const declaration =
         \\{"name":"summary","kind":"asset","field":"body","content_type":"text/plain",
-        \\ "producer_json":"{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+        \\ "producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}},
         \\ "context_sources":{"organization":{"document":{"table":"orgs","key_from":"/org"},"fields":["voice"],"required":true}}}
     ;
     const added = api.antfly_db_add_enrichment_json(id, .fromSlice(declaration));
@@ -829,13 +830,13 @@ test "capi Lite cross-table context sources invalidate dependents in another tab
     defer api.antfly_db_close(orgs_handle);
     const orgsum =
         \\{"name":"orgsum","kind":"asset","field":"voice","content_type":"text/plain",
-        \\ "producer_json":"{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+        \\ "producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}},
         \\ "context_sources":{"root":{"query":{"table":"default","filter_query":{"field":"org","term":{"$source":"/org"}}},"fields":["_artifacts.rootsum"]}}}
     ;
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_enrichment_json(orgs_handle, .fromSlice(orgsum)));
     const rootsum =
         \\{"name":"rootsum","kind":"asset","field":"body","content_type":"text/plain",
-        \\ "producer_json":"{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+        \\ "producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}},
         \\ "context_sources":{"orgs":{"document":{"table":"orgs","key_from":"/org"},"fields":["_artifacts.orgsum"]}}}
     ;
     try std.testing.expect(api.antfly_db_add_enrichment_json(id, .fromSlice(rootsum)) != .ok);

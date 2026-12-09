@@ -2133,7 +2133,9 @@ test "TracingCompute weight resolver supplies traced dtype and shape" {
     const w = try cb.getWeight("w");
     const node_id = TracingCompute.nodeIdFromCT(w);
     const shape = tc.getGraph().node(node_id).output_shape;
-    try std.testing.expect(shape.eq(Shape.init(.f16, &.{ 2, 5 })));
+    // The resolver supplies the shape; traced weights carry the arithmetic
+    // dtype of the trace precision (F32 here), and binding converts storage.
+    try std.testing.expect(shape.eq(Shape.init(.f32, &.{ 2, 5 })));
 }
 
 test "TracingCompute weight resolver propagates missing weights" {

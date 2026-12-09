@@ -69,7 +69,7 @@ def _wait_for_native_indexes_ready(raw, call, debug_logs, name, text, after=None
         # the new revision with the same query instead of continuously
         # competing with publication for owner admission.
         indexes = call("GET", f"/tables/{name}/indexes")
-        assert all(i["status"]["readiness"]["state"] != "failed" for i in indexes), (
+        assert all(i["status"]["readiness_state"] != "failed" for i in indexes), (
             json.dumps(indexes) + debug_logs()
         )
         revision = next(
@@ -80,7 +80,7 @@ def _wait_for_native_indexes_ready(raw, call, debug_logs, name, text, after=None
         if (
             revision is not None
             and revision != after
-            and all(i["status"]["readiness"]["queryable"] for i in indexes)
+            and all(i["status"]["milestones"]["queryable"]["reached"] for i in indexes)
         ):
             if probe(bounded=False).ok:
                 return revision
@@ -820,10 +820,10 @@ def test_logical_identity_mixed_parquet_decimal_precision(tmp_path):
         deadline = time.monotonic() + 90
         while True:
             indexes = call("GET", "/tables/decimals/indexes")
-            assert all(
-                i["status"]["readiness"]["state"] != "failed" for i in indexes
-            ), json.dumps(indexes) + server.debug_logs()
-            if all(i["status"]["readiness"]["queryable"] for i in indexes):
+            assert all(i["status"]["readiness_state"] != "failed" for i in indexes), (
+                json.dumps(indexes) + server.debug_logs()
+            )
+            if all(i["status"]["milestones"]["queryable"]["reached"] for i in indexes):
                 break
             assert time.monotonic() < deadline, (
                 json.dumps(indexes) + server.debug_logs()

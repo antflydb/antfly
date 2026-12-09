@@ -106,10 +106,6 @@ const introducer_mod = @import("../../../introducer.zig");
 const sim_fixture = @import("../../sim_fixture.zig");
 const storage_sim = @import("../../sim_runtime.zig");
 const index_manager_sim_fixture = @import("index_manager_sim_fixture.zig");
-const zig_lmdb = if (builtin.is_test) @import("lmdb_engine") else struct {
-    pub const is_zig_backend = false;
-    pub const sim = struct {};
-};
 
 pub const max_artifact_sources = 64;
 
@@ -2020,7 +2016,7 @@ pub const IndexManager = struct {
         // index pending; the scheduler skips it until this monotonic time.
         // An inline publication that finishes clears it, so a deferred
         // refresh is retried as soon as the view can advance.
-        merge_retry_after_ns: std.atomic.Value(u64) = .init(0),
+        merge_retry_after_ns: platform.atomic.Value(u64) = .init(0),
         merge_refresh_failures: std.atomic.Value(u32) = .init(0),
         // The view is behind the tip: a merge was refused there and its
         // refresh did not run. The next plan refreshes first, and the index
@@ -2029,8 +2025,8 @@ pub const IndexManager = struct {
         // Requests and coverage are generations: a refused merge adds a
         // request, and a refresh covers the requests made before it read the
         // tip. A request made while a refresh prepares stays pending.
-        tip_refresh_requested: std.atomic.Value(u64) = .init(0),
-        tip_refresh_covered: std.atomic.Value(u64) = .init(0),
+        tip_refresh_requested: platform.atomic.Value(u64) = .init(0),
+        tip_refresh_covered: platform.atomic.Value(u64) = .init(0),
 
         // A merge's byte reservation is sized from a point-in-time estimate,
         // but deletion deltas that commit while the merge builds also compete
@@ -3833,36 +3829,57 @@ pub const IndexManager = struct {
         }
     }
 
-    pub fn lockManagedIndexApply(self: *IndexManager, index_ref: ManagedIndexRef) !ManagedIndexApplyGuard {
-        self.catalog_mutex.lockShared();
-        errdefer self.catalog_mutex.unlockShared();
-        const mutex = switch (index_ref.kind) {
+    const ApplyTarget = struct { name: []const u8, kind: ?types.IndexKind };
+
+    fn applyMutexAssumeCatalog(self: *IndexManager, target: ApplyTarget) !*std.atomic.Mutex {
+        const kind = target.kind orelse {
+            if (self.denseIndex(target.name)) |entry| return entry.apply_mutex;
+            if (self.sparseIndex(target.name)) |entry| return entry.apply_mutex;
+            return error.IndexNotFound;
+        };
+        return switch (kind) {
             .full_text => blk: {
-                const entry = self.textIndexEntry(index_ref.name) orelse return error.IndexNotFound;
+                const entry = self.textIndexEntry(target.name) orelse return error.IndexNotFound;
                 break :blk entry.apply_mutex;
             },
             .dense_vector => blk: {
-                const entry = self.denseIndex(index_ref.name) orelse return error.IndexNotFound;
+                const entry = self.denseIndex(target.name) orelse return error.IndexNotFound;
                 break :blk entry.apply_mutex;
             },
             .sparse_vector => blk: {
-                const entry = self.sparseIndex(index_ref.name) orelse return error.IndexNotFound;
+                const entry = self.sparseIndex(target.name) orelse return error.IndexNotFound;
                 break :blk entry.apply_mutex;
             },
             .graph => blk: {
-                const entry = self.graphIndex(index_ref.name) orelse return error.IndexNotFound;
+                const entry = self.graphIndex(target.name) orelse return error.IndexNotFound;
                 break :blk entry.apply_mutex;
             },
             .algebraic => blk: {
-                const entry = self.algebraicIndex(index_ref.name) orelse return error.IndexNotFound;
+                const entry = self.algebraicIndex(target.name) orelse return error.IndexNotFound;
                 break :blk entry.apply_mutex;
             },
         };
-        self.lockAtomicWithBackoff(mutex);
-        return .{
-            .manager = self,
-            .mutex = mutex,
-        };
+    }
+
+    fn lockIndexApply(self: *IndexManager, target: ApplyTarget) !ManagedIndexApplyGuard {
+        while (true) {
+            self.catalog_mutex.lockShared();
+            const mutex = self.applyMutexAssumeCatalog(target) catch |cause| {
+                self.catalog_mutex.unlockShared();
+                return cause;
+            };
+            if (mutex.tryLock()) return .{ .manager = self, .mutex = mutex };
+            // A waiter must not pin the catalog generation needed by a
+            // structural writer. Never retain the mutex pointer across unlock.
+            self.catalog_mutex.unlockShared();
+            self.checkpointIo().sleep(.fromNanoseconds(1), .awake) catch {};
+        }
+    }
+
+    /// The caller keeps the name alive through acquisition. Both the catalog
+    /// entry and apply mutex are resolved anew after each physical wait.
+    pub fn lockManagedIndexApply(self: *IndexManager, index_ref: ManagedIndexRef) !ManagedIndexApplyGuard {
+        return self.lockIndexApply(.{ .name = index_ref.name, .kind = index_ref.kind });
     }
 
     pub const ManagedIndexApplyPlan = struct {
@@ -3891,19 +3908,7 @@ pub const IndexManager = struct {
     }
 
     pub fn lockVectorIndexApply(self: *IndexManager, index_name: []const u8) !ManagedIndexApplyGuard {
-        self.catalog_mutex.lockShared();
-        errdefer self.catalog_mutex.unlockShared();
-        const mutex = if (self.denseIndex(index_name)) |entry|
-            entry.apply_mutex
-        else if (self.sparseIndex(index_name)) |entry|
-            entry.apply_mutex
-        else
-            return error.IndexNotFound;
-        self.lockAtomicWithBackoff(mutex);
-        return .{
-            .manager = self,
-            .mutex = mutex,
-        };
+        return self.lockIndexApply(.{ .name = index_name, .kind = null });
     }
 
     // Keep publication, cleanup, and pointer validation on the same adapter
@@ -17838,12 +17843,12 @@ pub const IndexManager = struct {
     }
 
     pub fn textIndex(self: *IndexManager, name: ?[]const u8) ?*persistent_mod.PersistentIndex {
-        if (name) |index_name| {
+        if (name) |index_name| if (index_name.len > 0) {
             for (self.text_indexes.items) |*entry| {
                 if (std.mem.eql(u8, entry.config.name, index_name)) return &entry.persistent;
             }
             return null;
-        }
+        };
 
         if (self.text_indexes.items.len == 1) return &self.text_indexes.items[0].persistent;
         // Every table (and, since Antfly Lite creation provisions it too,
@@ -18061,9 +18066,11 @@ pub const IndexManager = struct {
     }
 
     pub fn textIndexEntry(self: *IndexManager, name: ?[]const u8) ?*TextIndex {
-        if (name) |index_name| {
+        // An empty name selects the default, as null does: named text lists
+        // without their own index carry "" through the wire.
+        if (name) |index_name| if (index_name.len > 0) {
             return self.textIndexEntryByName(index_name);
-        }
+        };
 
         if (self.text_indexes.items.len == 1) return &self.text_indexes.items[0];
         return self.textIndexEntryByName(full_text_index_defaults.default_full_text_index_name);
@@ -22707,6 +22714,7 @@ pub const IndexManager = struct {
             const snap = entry.persistent.acquireSnapshot();
             stats.active_indexes += 1;
             stats.active_segments +|= snap.segments.len;
+            for (snap.segments) |segment| stats.active_level0_segments += @intFromBool(persistent_mod.isL0SegmentId(segment.id));
             stats.max_active_segments_per_index = @max(stats.max_active_segments_per_index, snap.segments.len);
             if (entry.compaction_pending.load(.acquire)) {
                 stats.pending_indexes += 1;
@@ -22770,6 +22778,7 @@ pub const IndexManager = struct {
         defer snap.release();
         stats.active_indexes = 1;
         stats.active_segments = snap.segments.len;
+        for (snap.segments) |segment| stats.active_level0_segments += @intFromBool(persistent_mod.isL0SegmentId(segment.id));
         stats.max_active_segments_per_index = snap.segments.len;
         if (entry.compaction_pending.load(.acquire)) {
             stats.pending_indexes = 1;
@@ -30585,6 +30594,7 @@ pub const IndexManager = struct {
                 }
                 if (detailed_profile_enabled) memory_after_analyzer_merge = process_memory.snapshot();
 
+                const contribution_cache = self.analysisContributionCache(projection_batch.docs);
                 var start: usize = 0;
                 while (start < projection_batch.docs.len) {
                     const split = try introducer_mod.splitTextDocumentsForBuildBudget(projection_alloc, projection_batch.docs, start, .{
@@ -30605,6 +30615,7 @@ pub const IndexManager = struct {
                         .observed_field_analyzers = &.{},
                     };
                     const build_options = introducer_mod.BuildTextOptions{
+                        .contribution_cache = contribution_cache,
                         .profile = if (metrics_enabled) &text_build_profile else null,
                         .resource_manager = self.resource_manager,
                         .build_memory_target_bytes = target_build_memory_bytes,
@@ -34234,16 +34245,15 @@ pub const IndexManager = struct {
         );
     }
 
-    /// Repair may start from primary rows without any derived vector artifacts.
-    /// Read bounded, sorted waves from the retained source, projecting typed
-    /// vector cells directly. Only artifact-only rows need the scalar fallback;
-    /// finish the borrowed row wave before that fallback can recycle scratch.
-    fn loadDenseRepairPrimaryMatrix(
+    /// Load inline vectors in sorted waves. Finish each borrowed row wave
+    /// before looking up fallback artifacts, which can recycle read scratch.
+    /// When native vectors already filled some slots, visit only the misses.
+    fn loadDenseInlinePrimaryMatrix(
         loader: *DenseVectorLoadContext,
         entry: *DenseIndex,
         session: *DenseVectorLoadSession,
-        vector_ids: []const u64,
         metadata: []const ?[]const u8,
+        misses: ?[]const DenseArtifactReadKey,
         positions: []const usize,
         matrix: []f32,
         scratch: []f32,
@@ -34256,17 +34266,17 @@ pub const IndexManager = struct {
         var schema_views = SchemaViewSet.init(manager);
         defer schema_views.deinit();
         const wave_size = 64;
+        const read_count = if (misses) |unresolved| unresolved.len else metadata.len;
         var offset: usize = 0;
-        while (offset < vector_ids.len) {
-            const wave_count = @min(wave_size, vector_ids.len - offset);
+        while (offset < read_count) {
+            const wave_count = @min(wave_size, read_count - offset);
             var reads: [wave_size]DenseArtifactReadKey = undefined;
             var keys: [wave_size][]const u8 = undefined;
             var values: [wave_size]?[]const u8 = undefined;
-            var fallback: [wave_size]bool = @splat(false);
             var owned: usize = 0;
             defer for (reads[0..owned]) |read| manager.alloc.free(read.key);
             for (0..wave_count) |i| {
-                const slot = offset + i;
+                const slot = if (misses) |unresolved| unresolved[offset + i].position else offset + i;
                 const start = std.math.mul(usize, positions[slot], dims) catch return error.BufferTooSmall;
                 const end = std.math.add(usize, start, dims) catch return error.BufferTooSmall;
                 if (end > matrix.len) return error.BufferTooSmall;
@@ -34281,7 +34291,10 @@ pub const IndexManager = struct {
             std.mem.sort(DenseArtifactReadKey, reads[0..wave_count], {}, DenseArtifactReadKey.lessThan);
             for (reads[0..wave_count], 0..) |read, i| keys[i] = read.key;
             try session.getManySorted(store, keys[0..wave_count], values[0..wave_count]);
-            for (reads[0..wave_count], values[0..wave_count], 0..) |read, maybe_raw, i| {
+            var artifacts: [wave_size]DenseArtifactReadKey = undefined;
+            var artifact_count: usize = 0;
+            defer for (artifacts[0..artifact_count]) |artifact| manager.alloc.free(artifact.key);
+            for (reads[0..wave_count], values[0..wave_count]) |read, maybe_raw| {
                 const vector = if (maybe_raw) |raw|
                     try manager.extractDenseVectorFromStoredAlloc(manager.alloc, read.key, raw, entry.field_name, @intCast(dims), &schema_views)
                 else
@@ -34290,15 +34303,29 @@ pub const IndexManager = struct {
                     defer manager.alloc.free(value);
                     const start = positions[read.position] * dims;
                     _ = transform(index, value, matrix[start..][0..dims]);
-                } else fallback[i] = true;
+                } else {
+                    const key = try denseVectorArtifactKeyForMetadataAlloc(manager.alloc, entry, metadata[read.position].?);
+                    artifacts[artifact_count] = DenseArtifactReadKey.init(key, read.position);
+                    artifact_count += 1;
+                }
             }
-            for (reads[0..wave_count], fallback[0..wave_count]) |read, needed| {
-                if (!needed) continue;
-                const slot = read.position;
-                const vector = try manager.loadDenseVectorArtifactForHbcIntoScratch(store, metadata[slot].?, entry.config.name, session, scratch);
-                if (vector.len != dims) return error.InvalidVectorDimensions;
-                const start = positions[slot] * dims;
-                _ = transform(index, vector, matrix[start..][0..dims]);
+            // All primary row views have been consumed. The fallback lookup
+            // may recycle the session's raw read storage.
+            if (artifact_count != 0) {
+                const artifact_reads = artifacts[0..artifact_count];
+                std.mem.sort(DenseArtifactReadKey, artifact_reads, {}, DenseArtifactReadKey.lessThan);
+                for (artifact_reads, 0..) |artifact, i| keys[i] = artifact.key;
+                try session.getManySorted(store, keys[0..artifact_count], values[0..artifact_count]);
+                for (artifact_reads, values[0..artifact_count]) |artifact, maybe_raw| {
+                    const raw = maybe_raw orelse return error.NotFound;
+                    const vector = enrichment_artifact_codec.decodeDenseEmbeddingViewOrInto(raw, scratch) catch |err| {
+                        if (isRecoverableEmbeddingArtifactError(err)) return error.NotFound;
+                        return err;
+                    };
+                    if (vector.len != dims) return error.InvalidVectorDimensions;
+                    const start = positions[artifact.position] * dims;
+                    _ = transform(index, vector, matrix[start..][0..dims]);
+                }
             }
             offset += wave_count;
         }
@@ -34325,14 +34352,14 @@ pub const IndexManager = struct {
         if (dims == 0) return error.InvalidVectorDimensions;
         if (scratch.len < dims) return error.BufferTooSmall;
 
-        // An explicit replay base still owns previous-vector authority. Only
-        // ordinary source-snapshot construction projects current primary rows.
-        if (replay_base == null and !entry.external and entry.chunk_name == null and
-            entry.embedding_name == null and entry.embedding_names.len == 0)
-        {
+        // An explicit replay base still owns previous-vector authority.
+        const read_inline_primary = replay_base == null and !entry.external and entry.chunk_name == null and
+            entry.embedding_name == null and entry.embedding_names.len == 0;
+
+        if (read_inline_primary) {
             if (active_dense_repair_read) |scope| {
                 if (scope.entry == entry)
-                    return loadDenseRepairPrimaryMatrix(loader, entry, &scope.source, vector_ids, metadata, matrix_positions, matrix, scratch, dims, index, transform);
+                    return loadDenseInlinePrimaryMatrix(loader, entry, &scope.source, metadata, null, matrix_positions, matrix, scratch, dims, index, transform);
             }
         }
 
@@ -34446,41 +34473,67 @@ pub const IndexManager = struct {
             const shard_count = generation.opened.store.manifest.?.shard_count;
             std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
             var remaining_count: usize = 0;
-            for (artifact_reads[0..key_count]) |artifact_read| {
-                const source_sequence = generation.opened.store.covered_source_sequence;
-                const found = generation.opened.getHashed(artifact_read.key, artifact_read.block_hash, source_sequence, null) catch {
-                    artifact_reads[remaining_count] = artifact_read;
-                    remaining_count += 1;
-                    continue;
-                };
-                const value = switch (found) {
-                    .vector => |vector| vector,
-                    .missing, .tombstone => {
+            const LocatedRead = struct { artifact: DenseArtifactReadKey, located: vector_block_store_mod.LocatedValue };
+            var wave: [64]LocatedRead = undefined;
+            var offset: usize = 0;
+            while (offset < key_count) {
+                const end = @min(key_count, offset + wave.len);
+                var wave_count: usize = 0;
+                for (artifact_reads[offset..end]) |artifact_read| {
+                    const found = generation.opened.locateHashed(artifact_read.key, artifact_read.block_hash, generation.opened.store.covered_source_sequence, null) catch null;
+                    if (found == null or found.? != .vector) {
                         artifact_reads[remaining_count] = artifact_read;
                         remaining_count += 1;
                         continue;
-                    },
-                };
-                if (value.dims != dims) {
-                    artifact_reads[remaining_count] = artifact_read;
-                    remaining_count += 1;
-                    continue;
+                    }
+                    wave[wave_count] = .{ .artifact = artifact_read, .located = found.?.vector };
+                    wave_count += 1;
                 }
-                // This key has been satisfied by the immutable vector block
-                // and is removed from the compacted fallback prefix below.
-                // Release it now; the final defer owns only that prefix.
-                manager.alloc.free(artifact_read.key);
-                const slot = artifact_read.position;
-                const matrix_pos = matrix_positions[slot];
-                const matrix_start = std.math.mul(usize, matrix_pos, dims) catch return error.BufferTooSmall;
-                const matrix_end = std.math.add(usize, matrix_start, dims) catch return error.BufferTooSmall;
-                if (matrix_end > matrix.len) return error.BufferTooSmall;
-                const vector = value.vectorView() orelse try value.decodeExactInto(scratch);
-                _ = transform(index, vector, matrix[matrix_start..matrix_end]);
+                // The reference shard and the physical payload can be in
+                // different files. Resolve a bounded wave before paging in
+                // exact vectors, retaining the original matrix destination.
+                generation.opened.orderPayloadReadsByLocation(LocatedRead, wave[0..wave_count]);
+                for (wave[0..wave_count]) |read| {
+                    const artifact_read = read.artifact;
+                    const value = generation.opened.viewExact(read.located) catch {
+                        artifact_reads[remaining_count] = artifact_read;
+                        remaining_count += 1;
+                        continue;
+                    };
+                    if (value.dims != dims) {
+                        artifact_reads[remaining_count] = artifact_read;
+                        remaining_count += 1;
+                        continue;
+                    }
+                    const vector = value.vectorView() orelse value.decodeExactInto(scratch) catch {
+                        artifact_reads[remaining_count] = artifact_read;
+                        remaining_count += 1;
+                        continue;
+                    };
+                    const slot = artifact_read.position;
+                    const matrix_start = matrix_positions[slot] * dims; // Bounds checked above.
+                    _ = transform(index, vector, matrix[matrix_start..][0..dims]);
+                    // Only successful reads leave the fallback prefix. This loop
+                    // has no error exits while the ownership wave_count is being rebuilt.
+                    manager.alloc.free(artifact_read.key);
+                }
+                offset = end;
             }
             if (load_session) |session| session.matrix_generation_vectors += key_count - remaining_count;
             key_count = remaining_count;
             if (key_count == 0) return;
+        }
+
+        if (read_inline_primary) {
+            var local_session: DenseVectorLoadSession = .{
+                .context = loader,
+                .cache_raw_values = false,
+                .cache_vectors = false,
+            };
+            defer local_session.deinit();
+            const session = load_session orelse &local_session;
+            session.useLsmResidency();
+            return loadDenseInlinePrimaryMatrix(loader, entry, session, metadata, artifact_reads[0..key_count], matrix_positions, matrix, scratch, dims, index, transform);
         }
 
         std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
@@ -38727,7 +38780,7 @@ fn parsePublicExecutionConfig(alloc: Allocator, execution_json: []const u8) !typ
     const policy = try enrichment_types.parseExecutionPolicyJson(alloc, execution_json);
     return .{
         .max_output_tokens_per_item = policy.max_output_tokens_per_item,
-        .max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment,
+        .max_encoded_bytes_per_attachment = if (policy.max_encoded_bytes_per_attachment) |value| @as(u64, value) else null,
         .max_ocr_recovery_regions = policy.max_ocr_recovery_regions,
         .batch_items = if (policy.batch_items) |value| std.math.cast(u32, value) orelse return error.InvalidEnrichmentConfig else null,
         .batch_bytes = if (policy.batch_bytes) |value| std.math.cast(u64, value) orelse return error.InvalidEnrichmentConfig else null,
@@ -40587,7 +40640,7 @@ fn parseGraphShorthandAsset(alloc: Allocator, root: std.json.Value) !?enrichment
         if (value != .string) return error.InvalidIndexConfig;
         break :blk value.string;
     } else "";
-    const producer_json = if (artifact.object.get("producer_json")) |value|
+    const producer_json = if (artifact.object.get("producer") orelse artifact.object.get("producer_json")) |value|
         try std.json.Stringify.valueAlloc(alloc, value, .{})
     else
         "";
@@ -43340,16 +43393,6 @@ fn cleanupIndexManagerDir(path: [*:0]const u8) void {
     std.Io.Dir.cwd().deleteTree(io_impl.io(), std.mem.span(path)) catch {};
 }
 
-fn writeIndexManagerReplayArtifactFile(path: []const u8, contents: []const u8) !void {
-    var file = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{});
-    defer file.close(std.testing.io);
-
-    var file_buf: [4096]u8 = undefined;
-    var writer = file.writer(std.testing.io, &file_buf);
-    try writer.interface.writeAll(contents);
-    try writer.end();
-}
-
 fn writeIndexManagerReplayFixtureArtifact(
     alloc: Allocator,
     case_label: []const u8,
@@ -43373,7 +43416,7 @@ fn writeIndexManagerReplayFixtureArtifact(
     );
     defer alloc.free(normalized);
 
-    try writeIndexManagerReplayArtifactFile(path, normalized);
+    try sim_fixture.writeArtifact(std.testing.io, .cwd(), path, normalized, false);
     return path;
 }
 
@@ -43436,7 +43479,7 @@ fn reportReducedIndexManagerSchedule(
         }
     };
 
-    const reduced = try zig_lmdb.sim.reduceFailingSequence(IndexManagerSimAction, alloc, actions, Replayer{
+    const reduced = try sim_fixture.reduceFailingSequence(IndexManagerSimAction, alloc, actions, Replayer{
         .alloc = alloc,
         .case_label = case_label,
     });
@@ -44989,6 +45032,45 @@ test "full text single artifact name accepts textual asset source" {
     try std.testing.expect(entry.chunk_name == null);
     try std.testing.expectEqual(@as(usize, 1), entry.source_artifact_names.len);
     try std.testing.expectEqualStrings("document_units_v1", entry.source_artifact_names[0]);
+}
+
+test "streamed full text projection reuses analyzed text across OCR proof revisions" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, path);
+    defer manager.deinit();
+    try manager.addEnrichment(&store, .{ .name = "units", .kind = .asset, .field = "text" });
+    try manager.addAllNoBackfill(&store, &.{.{
+        .name = "document_text",
+        .kind = .full_text,
+        .config_json = "{\"artifact_name\":\"units\",\"field\":\"text\"}",
+    }});
+
+    const key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, "doc:1", "units", "page-1");
+    defer alloc.free(key);
+    const token = "archivedtranscription ";
+    const text = try alloc.alloc(u8, token.len * 512);
+    defer alloc.free(text);
+    for (0..512) |i| @memcpy(text[i * token.len ..][0..token.len], token);
+
+    var hits_before_last: u64 = 0;
+    for ([_][]const u8{ "{\"verifier\":\"first\"}", "{\"verifier\":\"second\"}", "{\"verifier\":\"third\"}" }, 0..) |proof, i| {
+        if (i == 2) {
+            const cache = manager.analysis_contributions orelse return error.TestUnexpectedResult;
+            hits_before_last = cache.hits.load(.monotonic);
+        }
+        const raw = try std.json.Stringify.valueAlloc(alloc, .{ .text = text, .reader_provenance_json = proof }, .{});
+        defer alloc.free(raw);
+        try store.put(key, raw);
+        try manager.indexTextBatchByNameWithOptions(&store, "document_text", &.{.{ .key = key, .value = raw }}, .{ .defer_text_compaction = true });
+    }
+    const cache = manager.analysis_contributions orelse return error.TestUnexpectedResult;
+    try std.testing.expect(cache.hits.load(.monotonic) > hits_before_last);
 }
 
 test "parseTextConfig accepts multiple artifact sources and rejects mixed aliases" {
@@ -47534,7 +47616,7 @@ test "dense repair read retains source cut across scratch recycling and native g
         scope.source.useLsmResidency();
         try std.testing.expectEqualStrings("old", try scope.source.get(&store, "fixture-payload"));
     }
-    const record = try @import("../derived/derived_types.zig").encodeLogRecord(a, .{ .sequence = 1 });
+    const record = try @import("../derived/change_journal.zig").encodeRecord(a, .{ .sequence = 1 });
     defer a.free(record);
     {
         var batch = try store.beginWriteBatch();
@@ -55415,6 +55497,76 @@ test "dense repair primary matrix projects bounded source-only waves without der
     }
 }
 
+test "dense split matrix reads inline primary vectors before artifact fallback" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/split-matrix", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, path);
+    defer manager.deinit();
+    manager.primary_store = &store;
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "v", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\"}" }});
+    const entry = manager.denseIndex("v").?;
+
+    const primary_key = try internal_keys.documentKeyAlloc(alloc, "inline-only");
+    defer alloc.free(primary_key);
+    try store.put(primary_key, "{\"embedding\":[1,2]}");
+    const mixed_key = try internal_keys.documentKeyAlloc(alloc, "inline-and-artifact");
+    defer alloc.free(mixed_key);
+    try store.put(mixed_key, "{\"embedding\":[3,4]}");
+    const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, &.{ 5, 6 });
+    defer alloc.free(artifact);
+    for ([_][]const u8{ "artifact-only", "inline-and-artifact" }) |doc| {
+        const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, doc, "v");
+        defer alloc.free(key);
+        try store.put(key, artifact);
+    }
+
+    const Transform = struct {
+        fn copy(_: *hbc_mod.HBCIndex, input: []const f32, output: []f32) []const f32 {
+            @memcpy(output, input);
+            return output;
+        }
+    };
+    const ctx = entry.vector_loader_context.?;
+    var session: IndexManager.DenseVectorLoadSession = .{ .context = ctx };
+    defer session.deinit();
+    IndexManager.active_dense_vector_load_session = &session;
+    defer IndexManager.active_dense_vector_load_session = null;
+    var matrix: [6]f32 = undefined;
+    var scratch: [2]f32 = undefined;
+    try IndexManager.loadDenseVectorsForHbcBatchIntoTransformedMatrixWithReplay(
+        ctx,
+        &.{ 1, 2, 3 },
+        &.{ "inline-only", "artifact-only", "inline-and-artifact" },
+        &.{ 2, 0, 1 },
+        &matrix,
+        &scratch,
+        2,
+        entry.index,
+        Transform.copy,
+        true,
+    );
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 3, 4, 1, 2 }, &matrix);
+    try std.testing.expectEqual(@as(u64, 2), session.raw_batch_reads);
+    try std.testing.expectEqual(@as(u64, 0), session.raw_scalar_reads);
+    try std.testing.expectError(error.NotFound, IndexManager.loadDenseVectorsForHbcBatchIntoTransformedMatrixWithReplay(
+        ctx,
+        &.{4},
+        &.{"missing"},
+        &.{0},
+        &matrix,
+        &scratch,
+        2,
+        entry.index,
+        Transform.copy,
+        true,
+    ));
+}
+
 test "replay matrix reads exact native base plus captured updates and fences deletes and newer generations" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -59317,4 +59469,77 @@ test "resolver backfill descriptors retain staged routing and revisions within p
     }
     try std.testing.expect(!selected[0].sharesRoutingDomain(selected[1]));
     try std.testing.expectEqualStrings("next_graph", selected[1].replacement_index);
+}
+
+fn managedApplyTestManager() IndexManager {
+    var manager: IndexManager = undefined;
+    manager.io = std.testing.io;
+    manager.catalog_mutex = .{ .io = std.testing.io };
+    manager.text_indexes = .empty;
+    manager.dense_indexes = .empty;
+    manager.sparse_indexes = .empty;
+    manager.graph_indexes = .empty;
+    manager.algebraic_indexes = .empty;
+    return manager;
+}
+
+test "controlled managed index default apply wait permits catalog replacement" {
+    if (builtin.single_threaded or is_hostless) return error.SkipZigTest;
+    const io = std.testing.io;
+    var manager = managedApplyTestManager();
+    var old: std.atomic.Mutex = .unlocked;
+    var replacement: std.atomic.Mutex = .unlocked;
+    var entries: [1]IndexManager.TextIndex = undefined;
+    entries[0].config.name = "idx";
+    entries[0].apply_mutex = &old;
+    manager.text_indexes.items = &entries;
+    manager.text_indexes.capacity = 1;
+    const F = struct {
+        manager: *IndexManager,
+        io: std.Io,
+        picked: ?*std.atomic.Mutex = null,
+        failure: ?anyerror = null,
+        done: std.Io.Event = .unset,
+        fn run(self: *@This()) void {
+            var guard = self.manager.lockManagedIndexApply(.{ .name = "idx", .kind = .full_text }) catch |cause| {
+                self.failure = cause;
+                self.done.set(self.io);
+                return;
+            };
+            self.picked = guard.mutex;
+            guard.unlock();
+            self.done.set(self.io);
+        }
+    };
+    try std.testing.expect(old.tryLock());
+    var old_held = true;
+    defer if (old_held) old.unlock();
+    var f: F = .{ .manager = &manager, .io = io };
+    var future = try io.concurrent(F.run, .{&f});
+    defer {
+        if (old_held) {
+            old.unlock();
+            old_held = false;
+        }
+        future.await(io);
+    }
+    const test_deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    // Two catalog acquisitions prove the waiter has retried the busy apply
+    // mutex, rather than merely being delayed before entering the method.
+    while (manager.catalog_mutex.shared_lock_calls.load(.acquire) < 2) {
+        if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, test_deadline)) return error.TestUnexpectedResult;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    while (!manager.catalog_mutex.tryLockExclusive()) {
+        if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, test_deadline)) return error.TestUnexpectedResult;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    entries[0].apply_mutex = &replacement;
+    manager.catalog_mutex.unlockExclusive();
+    try f.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try std.testing.expect(f.failure == null);
+    try std.testing.expect(f.picked.? == &replacement);
+    // The original apply owner has not released; progress required a fresh
+    // catalog lookup and must never wait on its retired mutex pointer.
+    try std.testing.expect(old_held);
 }

@@ -27,9 +27,9 @@ struct Params {
 
 @compute @workgroup_size(256)
 fn add(
-    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
 ) {
-    let i = gid.x;
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     Out[i] = A[i] + B[i];
 }

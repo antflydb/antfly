@@ -1,0 +1,76 @@
+{
+  "host": "Wolfspider M4 Max",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "native_sha256": "7d6594cb0e06052a8d7af626e9633c8b9991d7793bf29d4e2665099e1894e91b",
+  "cache_dtype": "F16",
+  "model_cache": "GGUF read through before each fresh process",
+  "arms": {
+    "plain": "resident eager public CLI without Metal environment overrides",
+    "both": "explicit prepared decode and high-memory kernels",
+    "pinned": "llama-completion"
+  },
+  "prompt_tokens": 3750,
+  "output_tokens": 512,
+  "runs": [
+    {
+      "case": "long",
+      "cap": 512,
+      "rep": 0,
+      "arm": "both",
+      "prefill_ms": 14645.0,
+      "decode_ms": 6588.0,
+      "fresh_s": 21.632258041994646,
+      "ids_sha256_le_i32": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf"
+    },
+    {
+      "case": "long",
+      "cap": 512,
+      "rep": 0,
+      "arm": "pinned",
+      "prefill_ms": 3077.68,
+      "decode_ms": 5467.04,
+      "fresh_s": 9.68513112491928
+    },
+    {
+      "case": "long",
+      "cap": 512,
+      "rep": 0,
+      "arm": "plain",
+      "prefill_ms": 15607.0,
+      "decode_ms": 66959.0,
+      "fresh_s": 82.93372637499124,
+      "ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9"
+    },
+    {
+      "case": "long",
+      "cap": 512,
+      "rep": 1,
+      "arm": "both",
+      "prefill_ms": 14662.0,
+      "decode_ms": 6585.0,
+      "fresh_s": 21.62649816717021,
+      "ids_sha256_le_i32": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf"
+    },
+    {
+      "case": "long",
+      "cap": 512,
+      "rep": 1,
+      "arm": "pinned",
+      "prefill_ms": 3074.31,
+      "decode_ms": 5465.64,
+      "fresh_s": 9.756467165891081
+    },
+    {
+      "case": "long",
+      "cap": 512,
+      "rep": 1,
+      "arm": "plain",
+      "prefill_ms": 15603.0,
+      "decode_ms": 67087.0,
+      "fresh_s": 83.0444227498956,
+      "ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9"
+    }
+  ],
+  "matching_prefix_tokens": 17,
+  "matching_positions": 475
+}

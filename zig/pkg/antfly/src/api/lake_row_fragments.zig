@@ -1900,7 +1900,7 @@ test "external lake logical fragments split oversized radix leaves without physi
     var reads: u64 = 0;
     var writes: u64 = 0;
     var pages: Pages = .{ .domain = store.upload_scope.?.domain, .attempt = store.upload_scope.?.attempt, .artifacts = &store, .remaining_read_bytes = &reads, .remaining_write_bytes = &writes, .streaming = true };
-    var builder = try identity.Builder.init(a, &manager, &.{"physical"}, 64 * 1024, .{ .source = "source", .snapshot = "one" });
+    const builder = try @import("lake_row_identity_delta.zig").Builder.create(a, &manager, &pages, &.{"physical"}, null, null, &.{}, "source", "one");
     defer builder.deinit();
     for (0..max_rows + 1) |row| {
         var id: [32]u8 = @splat(3);
@@ -1908,7 +1908,7 @@ test "external lake logical fragments split oversized radix leaves without physi
         std.mem.writeInt(u64, id[24..32], row, .big);
         try builder.add(.{ .id = id, .values = @splat(4) }, .{ .file = 0, .group = 0, .row = row });
     }
-    const root = try builder.finish(&pages, "source", "one", @splat(1), @splat(2), @splat(3));
+    const root = try builder.finish(@splat(1), @splat(2), @splat(3));
     var self: Build = .{ .a = a, .arena = .init(a), .physical = undefined, .store = store, .root = root, .schemas = .init(a), .context = .{ .io = std.testing.io }, .token = .none };
     defer self.arena.deinit();
     defer self.schemas.deinit();

@@ -800,7 +800,7 @@ def test_runtime_entity_curation_preserves_future_promotion(
 
     def graph_complete():
         status = api.get(f"/tables/{source}/indexes/knowledge")["status"]
-        return status["readiness"]["complete"]
+        return status["milestones"]["complete"]["reached"]
 
     assert wait_until(graph_complete, timeout_s=30), api.get(
         f"/tables/{source}/indexes/knowledge"

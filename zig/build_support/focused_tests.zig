@@ -47,6 +47,9 @@ pub fn aggregationModule(b: *std.Build, target: std.Build.ResolvedTarget, optimi
     root.addImport("antfly_platform", platform);
     root.addImport("antfly_runtime_abi", runtime);
     root.addImport("antfly_cancellation", cancellation);
+    const scraping = module(b, "lib/scraping/src/mod.zig", target, optimize);
+    scraping.addImport("objectstore", module(b, "lib/objectstore/src/root.zig", target, optimize));
+    root.addImport("antfly_scraping", scraping);
     root.addImport("antfly_reranking", reranking);
     root.addImport("antfly_regex", regex);
     root.addImport("antfly_sql_regex", sql_regex);

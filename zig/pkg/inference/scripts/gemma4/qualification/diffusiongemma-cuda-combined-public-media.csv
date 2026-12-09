@@ -1,0 +1,4 @@
+case,prompt_tokens,output_tokens,passes,first_visible_s,wall_s,peak_owned_cuda_bytes,peak_rss_bytes,full_logit_words,differing_words,relative_l2,matched_argmax,answer_correct,answer
+invoice,287,15,2,76.1,76.693,15555649144,7320903680,67108864,66695465,0.29393659375795805,256,True,The invoice number is 12345.
+forward,307,27,5,165.806,166.57,15394074448,7320387584,67108864,66527753,0.30024796456277847,250,True,The four colors in order are: 1. Red 2. Yellow 3. Green 4. Blue
+reverse,307,27,3,123.137,123.752,15394175824,7316762624,67108864,66525619,0.27672399374825885,249,True,The four colors in order are: 1. Blue 2. Green 3. Yellow 4. Red

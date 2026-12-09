@@ -25,7 +25,6 @@ The commands below preserve the former workload defaults. Replace the arguments 
 | `bench-tokenizer` | `./zig-out/bin/tokenizer_benchmark` |
 | `bench-subgroup-scan` | `./zig-out/bin/bench-subgroup-scan` |
 | `vector-projection-bounds-bench` | `./zig-out/bin/vector_projection_bounds_bench` |
-| `db-split-bench` | `./zig-out/bin/db_split_bench` |
 | `antfly-storage-bench` | `./zig-out/bin/storage_bench ingest --docs 5000 --dims 1536 --batch-size 500 --sync-level write --status-probe-every 1 --max-dense-lsm-run-bytes 1073741824 --max-dense-l0-runs 64 --max-status-probe-ns 500000000` |
 | `dense-profile-summary` | `./zig-out/bin/dense_profile_summary` |
 | `dense-stack-bench` | `./zig-out/bin/dense_stack_bench` |
@@ -43,7 +42,6 @@ The commands below preserve the former workload defaults. Replace the arguments 
 | `lib-image-bench` | `./zig-out/bin/lib-image-bench image-decode-suite 25` |
 | `lib-pdf-bench` | `./zig-out/bin/lib-pdf-bench suite lib/pdf/testdata/simple_text_fixture.pdf 25` |
 | `lib-sql-parser-bench` | `./zig-out/bin/lib-sql-parser-bench` |
-| `lmdb-commit-compare` | `./zig-out/bin/lmdb_commit_compare` |
 | `lsm-backend-bench` | `./zig-out/bin/lsm_backend_bench --samples 3 --keys 20000 --value-size 128 --hit-repeats 5 --miss-repeats 5 --short-scan-len 64 --short-scan-repeats 16 --full-scan-repeats 5 --reopen-repeats 5 --mixed-repeats 3 --storage host --cache both` |
 | `lsm-backend-bench-compare` | `./zig-out/bin/lsm_backend_bench_compare --before /tmp/lsm-before.jsonl --after /tmp/lsm-after.jsonl` |
 | `lsm-write-bench` | `./zig-out/bin/lsm_write_bench --samples 3 --keys 20000 --hot-keys 1000 --overwrite-rounds 20 --value-size 128 --batch-size 1000 --storage host --mode both` |
@@ -71,7 +69,6 @@ The commands below preserve the former workload defaults. Replace the arguments 
 | `storage-fixture-promote` | `./zig-out/bin/storage_fixture_promote` |
 | `text-segment-write-bench` | `./zig-out/bin/text_segment_write_bench --samples 3 --docs 20000 --batch-size 1000 --terms-per-doc 12 --merge-width 8 --storage host` |
 | `wand-skip-bench` | `./zig-out/bin/wand_skip_bench` |
-| `lmdb-bench` | Builds both `lmdb_bench_c` and `lmdb_bench_zig`; their invocation presets are below. |
 
 ## DB lifecycle workloads
 
@@ -125,7 +122,6 @@ These former public run targets are now arguments to the installed binaries. Bui
 | `bench-bge-m3-native-managed-e2e` | `quickstart-bench` | `./zig-out/bin/quickstart_bench --mode standalone-wiki --model BAAI/bge-m3 --dims 1024 --backend native --chunk-tokens 200 --batch-size 8` |
 | `bench-image` | `lib-image-bench` | `./zig-out/bin/lib-image-bench image-decode-suite 25` |
 | `bench-pdf` | `lib-pdf-bench` | `./zig-out/bin/lib-pdf-bench suite lib/pdf/testdata/simple_text_fixture.pdf 25` |
-| `db-split-bench-repeat` | `db-split-bench` | `./zig-out/bin/db_split_bench --samples 5` |
 | `derived-log-bench` | `antfly-storage-db-derived-bench` | `./zig-out/bin/derived_log_bench` |
 | `derived-log-bench-adaptive` | `antfly-storage-db-derived-bench` | `./zig-out/bin/derived_log_bench --adaptive` |
 | `derived-log-bench-adaptive-repeat` | `antfly-storage-db-derived-bench` | `./zig-out/bin/derived_log_bench --samples 5 --adaptive` |
@@ -144,7 +140,6 @@ These former public run targets are now arguments to the installed binaries. Bui
 | `docid-doc-set-bench` | `antfly-storage-bench` | `./zig-out/bin/storage_bench doc-set --samples 1 --repeats 16 --small 32 --medium 1024 --large 16384` |
 | `docid-query-bench` | `antfly-storage-bench` | `./zig-out/bin/storage_bench query --docs 4096 --queries 16 --repeats 8 --filter-size 256 --limit 32` |
 | `docid-write-bench` | `antfly-storage-bench` | `./zig-out/bin/storage_bench write --docs 512 --batch-size 128 --body-repeat 1` |
-| `lmdb-fixture-promote` | `storage-fixture-promote` | `./zig-out/bin/storage_fixture_promote` |
 | `split-bench-repeat` | `split-bench` | `./zig-out/bin/split_bench --samples 5` |
 | `wal-bench` | `antfly-storage-wal-bench` | `./zig-out/bin/wal_bench` |
 | `wal-bench-adaptive` | `antfly-storage-wal-bench` | `./zig-out/bin/wal_bench --adaptive` |
@@ -161,14 +156,6 @@ These former public run targets are now arguments to the installed binaries. Bui
 | `wal-bench-worker` | `antfly-storage-wal-bench` | `./zig-out/bin/wal_bench --worker-thread` |
 | `wal-bench-worker-repeat` | `antfly-storage-wal-bench` | `./zig-out/bin/wal_bench --samples 5 --worker-thread` |
 | `wal-bench-worker-repeat-stress` | `antfly-storage-wal-bench` | `./zig-out/bin/wal_bench --samples 5 --worker-thread --sync-delay-us 2000` |
-| `lmdb-bench` | `lmdb-bench` | `./zig-out/bin/lmdb_bench_c --cycles 8 --keys 512 --dups 32 --named-keys 128` |
-| `lmdb-bench` | `lmdb-bench` | `./zig-out/bin/lmdb_bench_zig --cycles 8 --keys 512 --dups 32 --named-keys 128` |
-| `lmdb-bench-worker` | `lmdb-bench` | `./zig-out/bin/lmdb_bench_zig --cycles 8 --keys 512 --dups 32 --named-keys 128 --worker-thread` |
-| `lmdb-bench-async` | `lmdb-bench` | `./zig-out/bin/lmdb_bench_zig --cycles 8 --keys 512 --dups 32 --named-keys 128 --async-io` |
-| `lmdb-bench-adaptive` | `lmdb-bench` | `./zig-out/bin/lmdb_bench_zig --cycles 8 --keys 512 --dups 32 --named-keys 128 --adaptive` |
-| `lmdb-bench-repeat` | `lmdb-bench` | `./zig-out/bin/lmdb_bench_c --samples 5 --cycles 8 --keys 512 --dups 32 --named-keys 128` |
-| `lmdb-bench-repeat` | `lmdb-bench` | `./zig-out/bin/lmdb_bench_zig --samples 5 --cycles 8 --keys 512 --dups 32 --named-keys 128` |
-| `lmdb-bench-mmap` | `lmdb-bench` | `./zig-out/bin/lmdb_bench_zig --cycles 8 --keys 512 --dups 32 --named-keys 128 --write-map --map-async` |
 
 ## DB query comparisons
 
@@ -259,6 +246,6 @@ zig build antfly-storage-bench
 ## Threaded versus Evented storage I/O
 
 See [Evented qualification and comparison commands](lib/platform/EVENTED.md)
-for the positional I/O benchmark and optional LMDB async commit comparison.
+for the positional I/O benchmark.
 The runner saves raw samples, median elapsed times, backend identity, and host
 metadata; production storage defaults remain Threaded.

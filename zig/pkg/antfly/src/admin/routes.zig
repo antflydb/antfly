@@ -29,11 +29,7 @@ pub const raft_quarantines = raft ++ "/quarantines";
 pub const raft_groups = raft ++ "/groups";
 pub const raft_group_quarantine_suffix = "/quarantine";
 pub const raft_group_quarantine_resume_suffix = raft_group_quarantine_suffix ++ "/resume";
-// Canonical admin control-plane paths (v0.3+). `/admin/v1/ha/...` and
-// `/ha/v1/...` remain supported as aliases for one minor release; see
-// `zig/HOT_STANDBY.md` "Naming". `legacyAdminPathAlloc`/`canonicalAdminPathAlloc`
-// below translate between the two spellings for callers that need to accept or
-// emit both.
+// Public standby control-plane routes.
 pub const standby = base ++ "/standby";
 pub const standby_primary_status = standby ++ "/primary/status";
 pub const standby_watchdog_proof = standby ++ "/watchdog-proof";
@@ -96,75 +92,7 @@ pub const hot_standby_rejoin_assess = standby_rejoin_assess;
 pub const hot_standby_rejoin_rewind = standby_rejoin_rewind;
 pub const hot_standby_rejoin_reseed = standby_rejoin_reseed;
 
-/// Legacy `/admin/v1/ha` prefix, accepted as an alias for `standby` above.
-pub const legacy_standby_prefix = base ++ "/ha";
-
-/// Canonical unauthenticated health-surface base (`/standby/v1/...`), and its
-/// legacy `/ha/v1` alias. These sit outside `base` (`/admin/v1`) entirely; see
-/// `storage/hot_standby/http_admin.zig`'s `Routes`.
 pub const standby_v1_base = "/standby/v1";
-pub const legacy_standby_v1_base = "/ha/v1";
-
-const AdminPrefixMapping = struct {
-    legacy: []const u8,
-    canonical: []const u8,
-};
-
-const admin_prefix_mappings = [_]AdminPrefixMapping{
-    .{ .legacy = legacy_standby_prefix, .canonical = standby },
-    .{ .legacy = legacy_standby_v1_base, .canonical = standby_v1_base },
-};
-
-/// Routes whose legacy spelling is not a plain prefix swap: the standby-role
-/// routes dropped their now-redundant `/standby` segment when the prefix
-/// became `/standby`, so `/admin/v1/ha/standby/status` maps to
-/// `/admin/v1/standby/status`, not `/admin/v1/standby/standby/status`.
-const admin_exact_mappings = [_]AdminPrefixMapping{
-    .{ .legacy = legacy_standby_prefix ++ "/standby/status", .canonical = standby_status },
-    .{ .legacy = legacy_standby_prefix ++ "/standby/bootstrap", .canonical = standby_bootstrap },
-    .{ .legacy = legacy_standby_prefix ++ "/standby/upstream", .canonical = standby_upstream },
-};
-
-fn matchesPrefixBoundary(path: []const u8, prefix: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, prefix)) return false;
-    return path.len == prefix.len or path[prefix.len] == '/';
-}
-
-/// If `path` starts with a legacy admin-surface prefix (`/admin/v1/ha` or
-/// `/ha/v1`), returns a newly allocated path with that prefix swapped for its
-/// canonical spelling (`/admin/v1/standby` or `/standby/v1`). Returns `null`
-/// (no allocation) when `path` does not match a legacy prefix, which includes
-/// paths that are already canonical.
-pub fn canonicalAdminPathAlloc(alloc: Allocator, path: []const u8) !?[]u8 {
-    inline for (admin_exact_mappings) |mapping| {
-        if (std.mem.eql(u8, path, mapping.legacy)) return try alloc.dupe(u8, mapping.canonical);
-    }
-    inline for (admin_prefix_mappings) |mapping| {
-        if (matchesPrefixBoundary(path, mapping.legacy)) {
-            const suffix = path[mapping.legacy.len..];
-            return try std.fmt.allocPrint(alloc, "{s}{s}", .{ mapping.canonical, suffix });
-        }
-    }
-    return null;
-}
-
-/// The inverse of `canonicalAdminPathAlloc`: if `path` starts with a canonical
-/// admin-surface prefix, returns a newly allocated path with that prefix
-/// swapped for its legacy spelling. Used by clients that need to retry a
-/// canonical request against an older server. Returns `null` when `path` does
-/// not match a canonical prefix.
-pub fn legacyAdminPathAlloc(alloc: Allocator, path: []const u8) !?[]u8 {
-    inline for (admin_exact_mappings) |mapping| {
-        if (std.mem.eql(u8, path, mapping.canonical)) return try alloc.dupe(u8, mapping.legacy);
-    }
-    inline for (admin_prefix_mappings) |mapping| {
-        if (matchesPrefixBoundary(path, mapping.canonical)) {
-            const suffix = path[mapping.canonical.len..];
-            return try std.fmt.allocPrint(alloc, "{s}{s}", .{ mapping.legacy, suffix });
-        }
-    }
-    return null;
-}
 
 pub fn replicationSlotPathAlloc(alloc: Allocator, slot_name: []const u8) ![]u8 {
     const escaped = try percentEncodePathSegmentAlloc(alloc, slot_name);
@@ -287,38 +215,6 @@ test "admin routes define standby control-plane paths" {
     try std.testing.expectEqualStrings("/admin/v1/standby/rejoin/assess", hot_standby_rejoin_assess);
     try std.testing.expectEqualStrings("/admin/v1/standby/rejoin/rewind", hot_standby_rejoin_rewind);
     try std.testing.expectEqualStrings("/admin/v1/standby/rejoin/reseed", hot_standby_rejoin_reseed);
-}
-
-test "admin routes translate between canonical and legacy admin path spellings" {
-    const alloc = std.testing.allocator;
-
-    {
-        const canonical = (try canonicalAdminPathAlloc(alloc, "/admin/v1/ha/primary/status")).?;
-        defer alloc.free(canonical);
-        try std.testing.expectEqualStrings(standby_primary_status, canonical);
-    }
-    {
-        const canonical = (try canonicalAdminPathAlloc(alloc, "/ha/v1/health")).?;
-        defer alloc.free(canonical);
-        try std.testing.expectEqualStrings("/standby/v1/health", canonical);
-    }
-    // Already-canonical or unrelated paths are left alone (no allocation).
-    try std.testing.expect(try canonicalAdminPathAlloc(alloc, standby_primary_status) == null);
-    try std.testing.expect(try canonicalAdminPathAlloc(alloc, "/admin/v1/maintenance/check") == null);
-    // A prefix match requires a path-segment boundary, not just a string prefix.
-    try std.testing.expect(try canonicalAdminPathAlloc(alloc, "/admin/v1/hazard") == null);
-
-    {
-        const legacy = (try legacyAdminPathAlloc(alloc, standby_fence)).?;
-        defer alloc.free(legacy);
-        try std.testing.expectEqualStrings("/admin/v1/ha/fence", legacy);
-    }
-    {
-        const legacy = (try legacyAdminPathAlloc(alloc, "/standby/v1/ready")).?;
-        defer alloc.free(legacy);
-        try std.testing.expectEqualStrings("/ha/v1/ready", legacy);
-    }
-    try std.testing.expect(try legacyAdminPathAlloc(alloc, "/admin/v1/ha/fence") == null);
 }
 
 test "admin routes define storage-neutral maintenance paths" {

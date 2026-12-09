@@ -327,6 +327,7 @@ pub const HealthSource = struct {
         }
 
         if (self.server.server.owned_public_http_server) |public_api| {
+            if (public_api.pgwireStats()) |pool| try pool.writePrometheus(writer);
             const query = public_api.queryAdmissionStats();
             const write = public_api.writeAdmissionStats();
             const inference = public_api.inferenceAdmissionStats();
@@ -1056,7 +1057,7 @@ pub fn runFromIterator(
     else
         null;
     defer if (loaded_config) |*cfg| cfg.deinit();
-    antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.tls else null) catch |err| {
+    antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.server_tls_configured else false) catch |err| {
         std.log.err("metadata startup rejected configured tls: built-in server TLS is unsupported; terminate TLS at a trusted reverse proxy", .{});
         return err;
     };
@@ -1319,7 +1320,8 @@ pub fn runFromIterator(
     defer server.deinitWithDeadline(supervisor.deadline());
     if (secret_store_initialized) {
         if (secret_store.native_config) |native| {
-            native_secrets = try @import("secret_store.zig").Store.init(alloc, setup_io.io(), native.value.scope, native_keys.provider(), .{ .service = server.server.svc });
+            native_secrets = try @import("secret_store.zig").Store.init(alloc, setup_io.io(), native.value.scope, native_keys.provider(), .{ .service = server.server.svc, .forwarding = .{ .io = setup_io.io(), .keys = native_keys.provider(), .scope = native.value.scope } });
+            if (server.server.owned_admin_http_server) |admin| admin.secret_publication = &native_secrets.?.backend;
             const handle = native_secrets.?.nativeStore();
             secret_store.attachNative(handle.source, handle.writer);
         }
@@ -1422,6 +1424,9 @@ pub fn runFromIterator(
             return supervisor.fail("metadata", "raft-progress", err);
         };
     }
+    // Keep the Raft driver alive until already-admitted SQL can publish its
+    // terminal outcome. The deferred teardown joins the driver afterwards.
+    server.server.drainSqlConnections(supervisor.deadline());
 }
 
 fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConfig {

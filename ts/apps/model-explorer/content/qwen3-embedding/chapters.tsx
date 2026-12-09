@@ -171,11 +171,11 @@ export function Qwen3EmbeddingChapters({ spec }: ChaptersProps) {
           </p>
           <p>
             <EnvFlagChip
-              name="TERMITE_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_Q16"
+              name="ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_Q16"
               defaultOn={false}
             />{" "}
             <EnvFlagChip
-              name="TERMITE_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_F16KV"
+              name="ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_F16KV"
               defaultOn={false}
             />
           </p>

@@ -95,11 +95,15 @@ const ByteLevelPretokenizer = enum {
     /// Qwen3-VL. ByteLevel itself has `use_regex=false`; the preceding Split
     /// owns the pretoken boundaries.
     qwen,
+    qwen_with_marks,
     unicode_cased,
 };
 
 const qwen_byte_level_split_regex =
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+pub const qwen_marks_byte_level_split_regex =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 pub const unicode_cased_byte_level_split_regex =
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
@@ -198,6 +202,8 @@ pub const HfTokenizer = struct {
     cache_resource_budget: ?BpeCacheResourceBudget,
     end_of_word_suffix: []const u8,
     byte_fallback: bool,
+    /// GGUF distinguishes BYTE and NORMAL pieces even when their spelling matches.
+    typed_byte_ids: ?TypedByteFallback = null,
     // Unigram fields
     unigram_vocab: std.ArrayListUnmanaged(UnigramPiece),
     unigram_unk_id: i32,
@@ -213,6 +219,13 @@ pub const HfTokenizer = struct {
     metaspace_replacement: []const u8,
     // Owned strings storage — freed on deinit.
     arena_strings: std.ArrayListUnmanaged([]const u8),
+    string_storage: []u8,
+    string_storage_used: usize,
+
+    const TypedByteFallback = struct {
+        by_id: std.AutoHashMapUnmanaged(i32, void) = .empty,
+        by_byte: [256]i32 = @splat(-1),
+    };
 
     const UnigramPiece = struct {
         token: []const u8,
@@ -941,6 +954,9 @@ pub const HfTokenizer = struct {
         /// implemented. Generic loaders retain their existing compatibility
         /// behavior for legacy profiles such as SentencePiece Precompiled.
         strict_unigram_normalizer: bool = false,
+        /// Importers with known string table sizes can allocate the table
+        /// payload once. Additional strings retain normal ownership.
+        string_storage_bytes: usize = 0,
     };
 
     pub fn loadFromBytesWithOptions(allocator: std.mem.Allocator, json_bytes: []const u8, options: LoadOptions) !*HfTokenizer {
@@ -960,7 +976,12 @@ pub const HfTokenizer = struct {
         });
         defer parsed.deinit();
 
-        const root = parsed.value;
+        return loadFromValue(allocator, parsed.value, options);
+    }
+
+    /// Build from a borrowed tokenizer configuration. Strings retained for
+    /// encoding or decoding are copied before this function returns.
+    pub fn loadFromValue(allocator: std.mem.Allocator, root: std.json.Value, options: LoadOptions) !*HfTokenizer {
         if (root != .object) return error.InvalidTokenizerJson;
 
         const self = try allocator.create(HfTokenizer);
@@ -1016,8 +1037,13 @@ pub const HfTokenizer = struct {
             .metaspace_split = true,
             .metaspace_replacement = "\xe2\x96\x81", // ▁ (U+2581) in UTF-8
             .arena_strings = .empty,
+            .string_storage = &.{},
+            .string_storage_used = 0,
         };
         errdefer self.deinitSelf();
+        if (options.string_storage_bytes != 0) {
+            self.string_storage = allocator.alloc(u8, options.string_storage_bytes) catch &.{};
+        }
         self.added_trie = try AddedTokenTrie.init(allocator);
         self.unigram_trie = try VocabTrie.init(allocator);
 
@@ -1121,6 +1147,12 @@ pub const HfTokenizer = struct {
         self: *HfTokenizer,
         bytes: []const u8,
     ) ![]const u8 {
+        if (self.string_storage.len - self.string_storage_used >= bytes.len) {
+            const dest = self.string_storage[self.string_storage_used..][0..bytes.len];
+            @memcpy(dest, bytes);
+            self.string_storage_used += bytes.len;
+            return dest;
+        }
         return self.adoptArenaString(try self.allocator.dupe(u8, bytes));
     }
 
@@ -1207,6 +1239,7 @@ pub const HfTokenizer = struct {
         const regex = pattern.object.get("Regex") orelse return .gpt2;
         if (regex != .string) return .gpt2;
         if (std.mem.eql(u8, regex.string, qwen_byte_level_split_regex)) return .qwen;
+        if (std.mem.eql(u8, regex.string, qwen_marks_byte_level_split_regex)) return .qwen_with_marks;
         if (std.mem.eql(u8, regex.string, unicode_cased_byte_level_split_regex)) return .unicode_cased;
         return .gpt2;
     }
@@ -7270,15 +7303,7 @@ pub const HfTokenizer = struct {
                 } else if (self.vocab.get(bytes)) |id| {
                     try ids.append(allocator, id);
                 } else if (self.byte_fallback) {
-                    for (bytes) |byte| {
-                        var hex_buf: [6]u8 = undefined;
-                        const hex = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{byte}) catch continue;
-                        if (self.vocab.get(hex)) |id| {
-                            try ids.append(allocator, id);
-                        } else {
-                            try ids.append(allocator, self.special.unk_id);
-                        }
-                    }
+                    try self.appendBpeFallbackBytes(allocator, ids, bytes);
                 } else {
                     try ids.append(allocator, self.special.unk_id);
                 }
@@ -7347,18 +7372,7 @@ pub const HfTokenizer = struct {
             const end_cp = @min(start + cp_len, word.len);
             const piece = word[start..end_cp];
             if (self.byte_fallback) {
-                for (piece) |byte| {
-                    var buf: [6]u8 = undefined;
-                    const hex = std.fmt.bufPrint(&buf, "<0x{X:0>2}>", .{byte}) catch {
-                        try ids.append(allocator, self.special.unk_id);
-                        continue;
-                    };
-                    if (self.vocab.get(hex)) |id| {
-                        try ids.append(allocator, id);
-                    } else {
-                        try ids.append(allocator, self.special.unk_id);
-                    }
-                }
+                try self.appendBpeFallbackBytes(allocator, ids, piece);
             } else {
                 try ids.append(allocator, self.special.unk_id);
             }
@@ -7398,18 +7412,7 @@ pub const HfTokenizer = struct {
             if (self.vocab.get(piece)) |id| {
                 try ids.append(allocator, id);
             } else if (self.byte_fallback) {
-                for (piece) |byte| {
-                    var buf: [6]u8 = undefined;
-                    const hex = std.fmt.bufPrint(&buf, "<0x{X:0>2}>", .{byte}) catch {
-                        try ids.append(allocator, self.special.unk_id);
-                        continue;
-                    };
-                    if (self.vocab.get(hex)) |id| {
-                        try ids.append(allocator, id);
-                    } else {
-                        try ids.append(allocator, self.special.unk_id);
-                    }
-                }
+                try self.appendBpeFallbackBytes(allocator, ids, piece);
             } else {
                 try ids.append(allocator, self.special.unk_id);
             }
@@ -7755,24 +7758,10 @@ pub const HfTokenizer = struct {
             try ids.append(allocator, id);
             return;
         }
-        if (self.byte_fallback) {
-            var complete = true;
-            for (piece) |byte| {
-                var buffer: [6]u8 = undefined;
-                const key = try std.fmt.bufPrint(&buffer, "<0x{X:0>2}>", .{byte});
-                if (!self.vocab.contains(key)) {
-                    complete = false;
-                    break;
-                }
-            }
-            if (complete) {
-                for (piece) |byte| {
-                    var buffer: [6]u8 = undefined;
-                    const key = try std.fmt.bufPrint(&buffer, "<0x{X:0>2}>", .{byte});
-                    try ids.append(allocator, self.vocab.get(key).?);
-                }
-                return;
-            }
+        if (self.byte_fallback) fallback: {
+            for (piece) |byte| if (self.byteFallbackId(byte) == null) break :fallback;
+            for (piece) |byte| try ids.append(allocator, self.byteFallbackId(byte).?);
+            return;
         }
         try ids.append(allocator, self.unigram_unk_id);
     }
@@ -7881,20 +7870,48 @@ pub const HfTokenizer = struct {
     // Decoding
     // =====================================================================
 
-    fn byteFallbackValue(self: *const HfTokenizer, token: []const u8) ?u8 {
-        if (!self.byte_fallback or token.len != 6 or !std.mem.startsWith(u8, token, "<0x") or token[5] != '>') return null;
+    fn parseByteFallbackPiece(token: []const u8) ?u8 {
+        if (token.len != 6 or !std.mem.startsWith(u8, token, "<0x") or token[5] != '>') return null;
         return std.fmt.parseInt(u8, token[3..5], 16) catch null;
+    }
+
+    pub fn registerTypedByteFallback(self: *HfTokenizer, id: i32, token: []const u8) !void {
+        const byte = parseByteFallbackPiece(token) orelse return;
+        const typed = &self.typed_byte_ids.?;
+        try typed.by_id.put(self.allocator, id, {});
+        typed.by_byte[byte] = id;
+    }
+
+    fn byteFallbackId(self: *const HfTokenizer, byte: u8) ?i32 {
+        if (self.typed_byte_ids) |*typed| {
+            const id = typed.by_byte[byte];
+            return if (id >= 0) id else null;
+        }
+        var hex_buf: [6]u8 = undefined;
+        const hex = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{byte}) catch unreachable;
+        return self.vocab.get(hex);
+    }
+
+    fn appendBpeFallbackBytes(self: *const HfTokenizer, allocator: std.mem.Allocator, ids: *std.ArrayListUnmanaged(i32), bytes: []const u8) !void {
+        for (bytes) |byte| try ids.append(allocator, self.byteFallbackId(byte) orelse self.special.unk_id);
+    }
+
+    fn byteFallbackValue(self: *const HfTokenizer, id: i32, token: []const u8) ?u8 {
+        if (!self.byte_fallback) return null;
+        const byte = parseByteFallbackPiece(token) orelse return null;
+        if (self.typed_byte_ids) |*typed| if (!typed.by_id.contains(id)) return null;
+        return byte;
     }
     fn tokenPieceForVTable(self: *HfTokenizer, allocator: std.mem.Allocator, id: i32) ?Tokenizer.TokenPiece {
         const bytes = self.tokenBytes(allocator, id) catch return null;
-        const fallback = if (self.id_to_token.get(id)) |token| self.byteFallbackValue(token) != null else false;
+        const fallback = if (self.id_to_token.get(id)) |token| self.byteFallbackValue(id, token) != null else false;
         return .{ .bytes = bytes, .is_byte_fallback = fallback };
     }
 
     fn tokenBytes(self: *HfTokenizer, allocator: std.mem.Allocator, id: i32) ![]u8 {
         const token = self.id_to_token.get(id) orelse return allocator.dupe(u8, "");
         if (self.added_tokens.contains(token)) return allocator.dupe(u8, "");
-        if (self.byteFallbackValue(token)) |byte| return allocator.dupe(u8, &.{byte});
+        if (self.byteFallbackValue(id, token)) |byte| return allocator.dupe(u8, &.{byte});
         var result = std.ArrayListUnmanaged(u8).empty;
         errdefer result.deinit(allocator);
         switch (self.model_type) {
@@ -7936,10 +7953,22 @@ pub const HfTokenizer = struct {
         var result = std.ArrayListUnmanaged(u8).empty;
         errdefer result.deinit(allocator);
 
+        const metaspace = self.model_type == .unigram or
+            (self.model_type == .bpe and (self.pre_tokenizer_type == .metaspace or self.replace_space_with != null));
+        var normalized_end: usize = 0;
         for (token_ids) |id| {
             if (self.id_to_token.get(id)) |token| {
                 // Skip special tokens in decode output
                 if (self.added_tokens.contains(token)) continue;
+
+                if (self.byteFallbackValue(id, token)) |byte| {
+                    // Only vocabulary text goes through metaspace normalization.
+                    // A literal scalar assembled from bytes (including ▁) stays intact.
+                    if (metaspace) result.items.len = normalized_end + replaceMetaspaceInPlace(result.items[normalized_end..], self.metaspace_replacement, at_start and normalized_end == 0);
+                    try result.append(allocator, byte);
+                    normalized_end = result.items.len;
+                    continue;
+                }
 
                 switch (self.model_type) {
                     .word_piece => {
@@ -7974,16 +8003,7 @@ pub const HfTokenizer = struct {
             }
         }
 
-        // For metaspace/unigram or BPE with ▁ normalizer: replace ▁ with spaces and strip leading space
-        if (self.model_type == .unigram or
-            (self.model_type == .bpe and self.pre_tokenizer_type == .metaspace) or
-            (self.model_type == .bpe and self.replace_space_with != null))
-        {
-            const cleaned = try replaceMetaspaceWithPrefix(allocator, result.items, self.metaspace_replacement, at_start);
-            result.deinit(allocator);
-            return cleaned;
-        }
-
+        if (metaspace) result.items.len = normalized_end + replaceMetaspaceInPlace(result.items[normalized_end..], self.metaspace_replacement, at_start and normalized_end == 0);
         return try result.toOwnedSlice(allocator);
     }
 
@@ -8037,10 +8057,12 @@ pub const HfTokenizer = struct {
             allocator.free(s);
         }
         self.arena_strings.deinit(allocator);
+        allocator.free(self.string_storage);
         if (self.template_prepend_ids.len > 0) allocator.free(self.template_prepend_ids);
         if (self.template_append_ids.len > 0) allocator.free(self.template_append_ids);
         self.vocab.deinit(allocator);
         self.id_to_token.deinit(allocator);
+        if (self.typed_byte_ids) |*typed| typed.by_id.deinit(allocator);
         self.added_tokens.deinit(allocator);
         self.special_token_ids.deinit(allocator);
         self.added_trie.deinit(allocator);
@@ -8529,21 +8551,32 @@ fn qwenContractionLen(text: []const u8) ?usize {
     return null;
 }
 
+// Qwen4 includes Unicode combining marks in word runs. Keep older
+// tokenizer signatures on their original classification.
+fn splitCharAt(comptime word_marks: bool, text: []const u8, pos: usize) Gpt2Char {
+    const c = gpt2CharAt(text, pos);
+    if (word_marks and c.class == .other and c.len > 1) {
+        const cp = std.unicode.utf8Decode(text[pos..][0..c.len]) catch return c;
+        if (unicode_classes.caseOverride(cp) == .mark) return .{ .class = .letter, .len = c.len };
+    }
+    return c;
+}
+
 /// Return the next boundary for Qwen3-VL's exact Split regex. Keeping this
 /// scanner separate from GPT-2 is important: Qwen emits one numeric codepoint
 /// per pretoken, permits one non-CR/LF prefix before a letter run, and attaches
 /// CR/LF runs to preceding punctuation. Those distinctions change BPE merges.
-fn qwenPreTokenEnd(text: []const u8, start: usize) usize {
+fn qwenPreTokenEnd(comptime word_marks: bool, text: []const u8, start: usize) usize {
     std.debug.assert(start < text.len);
     if (qwenContractionLen(text[start..])) |contraction_len| {
         return start + contraction_len;
     }
 
-    const first = gpt2CharAt(text, start);
+    const first = splitCharAt(word_marks, text, start);
     if (first.class == .letter) {
         var end = start + first.len;
         while (end < text.len) {
-            const next = gpt2CharAt(text, end);
+            const next = splitCharAt(word_marks, text, end);
             if (next.class != .letter) break;
             end += next.len;
         }
@@ -8555,11 +8588,11 @@ fn qwenPreTokenEnd(text: []const u8, start: usize) usize {
     if (text[start] != '\r' and text[start] != '\n' and
         first.class != .number and next_start < text.len)
     {
-        const next = gpt2CharAt(text, next_start);
+        const next = splitCharAt(word_marks, text, next_start);
         if (next.class == .letter) {
             var end = next_start + next.len;
             while (end < text.len) {
-                const letter = gpt2CharAt(text, end);
+                const letter = splitCharAt(word_marks, text, end);
                 if (letter.class != .letter) break;
                 end += letter.len;
             }
@@ -8570,21 +8603,21 @@ fn qwenPreTokenEnd(text: []const u8, start: usize) usize {
     // \p{N} intentionally matches exactly one Unicode numeric codepoint.
     if (first.class == .number) return next_start;
 
-    return splitPunctuationOrSpaceEnd(text, start, first, false);
+    return splitPunctuationOrSpaceEnd(word_marks, text, start, first, false);
 }
 
-fn splitPunctuationOrSpaceEnd(text: []const u8, start: usize, first: Gpt2Char, slash_tail: bool) usize {
+fn splitPunctuationOrSpaceEnd(comptime word_marks: bool, text: []const u8, start: usize, first: Gpt2Char, slash_tail: bool) usize {
     const next_start = start + first.len;
     var punctuation_start = start;
     if (text[start] == ' ' and next_start < text.len and
-        gpt2CharAt(text, next_start).class == .other)
+        splitCharAt(word_marks, text, next_start).class == .other)
     {
         punctuation_start = next_start;
     }
-    if (gpt2CharAt(text, punctuation_start).class == .other) {
+    if (splitCharAt(word_marks, text, punctuation_start).class == .other) {
         var end = punctuation_start;
         while (end < text.len) {
-            const punctuation = gpt2CharAt(text, end);
+            const punctuation = splitCharAt(word_marks, text, end);
             if (punctuation.class != .other) break;
             end += punctuation.len;
         }
@@ -8601,7 +8634,7 @@ fn splitPunctuationOrSpaceEnd(text: []const u8, start: usize, first: Gpt2Char, s
         else
             null;
         while (end < text.len) {
-            const whitespace = gpt2CharAt(text, end);
+            const whitespace = splitCharAt(word_marks, text, end);
             if (whitespace.class != .whitespace) break;
             if (text[end] == '\r' or text[end] == '\n') {
                 last_crlf_end = end + whitespace.len;
@@ -8713,13 +8746,14 @@ fn unicodeCasedPreTokenEnd(text: []const u8, start: usize) usize {
         }
         return end;
     }
-    return splitPunctuationOrSpaceEnd(text, start, first, true);
+    return splitPunctuationOrSpaceEnd(false, text, start, first, true);
 }
 
 fn byteLevelSplitEnd(mode: ByteLevelPretokenizer, text: []const u8, start: usize) usize {
     return switch (mode) {
         .gpt2 => gpt2PreTokenEnd(text, start),
-        .qwen => qwenPreTokenEnd(text, start),
+        .qwen => qwenPreTokenEnd(false, text, start),
+        .qwen_with_marks => qwenPreTokenEnd(true, text, start),
         .unicode_cased => unicodeCasedPreTokenEnd(text, start),
     };
 }
@@ -9509,24 +9543,29 @@ fn replaceMetaspace(allocator: std.mem.Allocator, text: []const u8, replacement:
     return replaceMetaspaceWithPrefix(allocator, text, replacement, true);
 }
 fn replaceMetaspaceWithPrefix(allocator: std.mem.Allocator, text: []const u8, replacement: []const u8, strip_leading: bool) ![]u8 {
-    var result = std.ArrayListUnmanaged(u8).empty;
-    errdefer result.deinit(allocator);
-    var i: usize = 0;
-    var at_start = strip_leading;
-    while (i < text.len) {
-        if (i + replacement.len <= text.len and std.mem.eql(u8, text[i .. i + replacement.len], replacement)) {
-            if (!at_start) {
-                try result.append(allocator, ' ');
+    const bytes = try allocator.dupe(u8, text);
+    errdefer allocator.free(bytes);
+    return allocator.realloc(bytes, replaceMetaspaceInPlace(bytes, replacement, strip_leading));
+}
+
+fn replaceMetaspaceInPlace(bytes: []u8, replacement: []const u8, strip_leading: bool) usize {
+    if (replacement.len == 0) return bytes.len;
+    var read: usize = 0;
+    var written: usize = 0;
+    while (read < bytes.len) {
+        if (std.mem.startsWith(u8, bytes[read..], replacement)) {
+            if (read != 0 or !strip_leading) {
+                bytes[written] = ' ';
+                written += 1;
             }
-            i += replacement.len;
-            at_start = false;
+            read += replacement.len;
         } else {
-            try result.append(allocator, text[i]);
-            i += 1;
-            at_start = false;
+            bytes[written] = bytes[read];
+            written += 1;
+            read += 1;
         }
     }
-    return try result.toOwnedSlice(allocator);
+    return written;
 }
 
 fn unicodeToByte(cp: u21) ?u8 {
@@ -12614,6 +12653,25 @@ test "isolated Sequence Split preserves Qwen whitespace through ByteLevel" {
     try std.testing.expectEqualStrings("Okay let see\n", text);
 }
 
+test "Qwen4 split keeps combining marks and repeated newlines in the release token boundaries" {
+    const a = std.testing.allocator;
+    const spec = try std.json.Stringify.valueAlloc(a, .{ .behavior = "Isolated", .invert = false, .pattern = .{ .Regex = qwen_marks_byte_level_split_regex } }, .{});
+    defer a.free(spec);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, spec, .{});
+    defer parsed.deinit();
+    const mode = HfTokenizer.splitByteLevelPretokenizer(parsed.value.object);
+    try std.testing.expectEqual(ByteLevelPretokenizer.qwen_with_marks, mode);
+    const input = "a\u{301} ?!\u{301}x\n\n56";
+    const expected = [_][]const u8{ "a\u{301}", " ?!", "\u{301}x", "\n\n", "5", "6" };
+    var at: usize = 0;
+    for (expected) |part| {
+        const end = byteLevelSplitEnd(mode, input, at);
+        try std.testing.expectEqualStrings(part, input[at..end]);
+        at = end;
+    }
+    try std.testing.expectEqual(input.len, at);
+}
+
 test "Qwen ByteLevel Split scanner matches reference regex boundaries" {
     const input = "We'RE QWEN42?\n<Document: Mars>\tOK  tail\r\n  ";
     const expected = [_][]const u8{
@@ -12636,7 +12694,7 @@ test "Qwen ByteLevel Split scanner matches reference regex boundaries" {
 
     var start: usize = 0;
     for (expected) |piece| {
-        const end = qwenPreTokenEnd(input, start);
+        const end = qwenPreTokenEnd(false, input, start);
         try std.testing.expectEqualStrings(piece, input[start..end]);
         start = end;
     }
@@ -12945,6 +13003,9 @@ test "raw token bytes retain metaspace and split byte fallback without sequence 
     const byte = try tokenizer.tokenBytes(a, 5);
     defer a.free(byte);
     try std.testing.expectEqualSlices(u8, &.{0xc3}, byte);
+    const joined = try tokenizer.decode(a, &.{ 2, 5, 6, 2 });
+    defer a.free(joined);
+    try std.testing.expectEqualStrings("1é 1", joined);
 }
 
 const ordered_wordpiece_model =

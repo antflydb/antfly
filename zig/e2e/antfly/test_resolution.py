@@ -110,23 +110,21 @@ DOCUMENTS_INDEXES = {
                 "resolution_artifact": "resolution_v1",
                 "key_template": "{{ lower _entity.label }}/{{ slug _entity.text }}",
                 "candidate_search": "prefix",
-                "scorer_json": json.dumps(
-                    {
-                        "comparisons": [
-                            {
-                                "name": "name",
-                                "left": "canonical_text",
-                                "right": "canonical_name",
-                                "levels": [
-                                    {"when": "exact", "weight": 8.0},
-                                    {"else": True, "weight": -6.0},
-                                ],
-                            }
-                        ],
-                        "combine": {"bias": -3.0},
-                        "decision": {"match": 0.9},
-                    }
-                ),
+                "scorer": {
+                    "comparisons": [
+                        {
+                            "name": "name",
+                            "left": "canonical_text",
+                            "right": "canonical_name",
+                            "levels": [
+                                {"when": "exact", "weight": 8.0},
+                                {"else": True, "weight": -6.0},
+                            ],
+                        }
+                    ],
+                    "combine": {"bias": -3.0},
+                    "decision": {"match": 0.9},
+                },
                 "config_generation": 1,
             }
         ],

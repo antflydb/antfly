@@ -20,7 +20,7 @@ const runtime_mod = @import("../background_runtime.zig");
 /// data preparation and publication fences; server upload policy is already
 /// supplied through its separate dispatcher.
 pub const Owner = struct {
-    pub const Work = enum { upload, baseline, producer, footprint, repair, column, index, authority, row_heap, replay_retirement, source_consolidation };
+    pub const Work = enum { upload, baseline, producer, footprint, repair, column, index, authority, row_heap, replay_retirement, source_checkpoint, source_consolidation };
     pub const Activity = struct {
         artifacts: bool = false,
         producers: bool = false,
@@ -43,7 +43,9 @@ pub const Owner = struct {
     lifecycle_mutex: std.atomic.Mutex = .unlocked,
     future: ?runtime_mod.MaintenanceScheduler.Handle = null,
     stopping: std.atomic.Value(bool) = .init(false),
+    retirement: runtime_mod.MaintenanceScheduler.Retirement = .{},
     repair_retry_after_ns: u64 = 0,
+    source_checkpoint_retry_after_ns: u64 = 0,
     source_consolidation_retry_after_ns: u64 = 0,
     pub const idle_poll_ns: u64 = 5 * std.time.ns_per_s;
     pub const active_poll_ns: u64 = 100 * std.time.ns_per_ms;
@@ -78,16 +80,7 @@ pub const Owner = struct {
     pub fn stop(self: *Owner, runtime: *runtime_mod.BackendRuntime) void {
         self.lock();
         self.stopping.store(true, .release);
-        var future = self.future;
-        self.future = null;
-        self.lifecycle_mutex.unlock();
-        // The callback may invoke another local lifecycle operation. Join
-        // outside admission so its completion cannot deadlock shutdown.
-        if (future) |*task| {
-            if (runtime.io()) |io| task.await(io);
-        }
-        self.lock();
-        self.lifecycle_mutex.unlock();
+        self.retirement.stopLocked(&self.future, &self.lifecycle_mutex, runtime.io(), false);
     }
     fn scheduledStep(self: *Owner) ?u64 {
         return self.step(self.port);
@@ -95,27 +88,43 @@ pub const Owner = struct {
     pub fn step(self: *Owner, port: Port) ?u64 {
         if (self.stopping.load(.acquire)) return null;
         self.run(port);
+        if (self.stopping.load(.acquire)) return null;
         return self.delayMs(port.now(port.ptr), port.activity(port.ptr));
     }
     pub fn delayMs(self: *const Owner, now_ns: u64, activity: Activity) u64 {
         const active = (now_ns >= self.repair_retry_after_ns and activity.artifacts) or activity.producers or activity.indexes or activity.columns or activity.row_heap;
-        if (activity.background_checkpoint and activity.scan_pause_ns == null and !active) return 50;
+        if (activity.background_checkpoint and now_ns >= self.source_checkpoint_retry_after_ns and activity.scan_pause_ns == null and !active) return 50;
         return std.math.divCeil(u64, activity.scan_pause_ns orelse if (active) active_poll_ns else idle_poll_ns, std.time.ns_per_ms) catch unreachable;
     }
     pub fn run(self: *Owner, port: Port) void {
         if (!port.ready(port.ptr)) return;
+        if (self.stopping.load(.acquire)) return;
+        if (port.now(port.ptr) >= self.source_checkpoint_retry_after_ns) {
+            _ = port.run(port.ptr, .source_checkpoint) catch |err| failed: {
+                self.source_checkpoint_retry_after_ns = port.now(port.ptr) +| idle_poll_ns;
+                switch (err) {
+                    error.Canceled, error.NotLeader, error.ResourceBudgetExceeded => {},
+                    else => std.log.warn("source vector checkpoint failed: {s}", .{@errorName(err)}),
+                }
+                break :failed false;
+            };
+        }
+        if (self.stopping.load(.acquire)) return;
         _ = port.run(port.ptr, .upload) catch |err| switch (err) {
             error.NotLeader, error.Canceled, error.ResourceLimitExceeded, error.ResourceBudgetExceeded, error.ArtifactCatalogDrift => {},
             else => std.log.warn("artifact upload recovery failed: {s}", .{@errorName(err)}),
         };
+        if (self.stopping.load(.acquire)) return;
         _ = port.run(port.ptr, .authority) catch |err| switch (err) {
             error.NotLeader, error.ReadOnly, error.Canceled, error.WriterLocked, error.OnlineSourcePinPending, error.ResourceBudgetExceeded, error.DocumentAuthorityCursorChanged, error.PortableRuntimeActivationPending => {},
             else => std.log.warn("document authority cache migration failed: {s}", .{@errorName(err)}),
         };
+        if (self.stopping.load(.acquire)) return;
         _ = port.run(port.ptr, .row_heap) catch |err| switch (err) {
             error.NotLeader, error.ReadOnly, error.Canceled, error.WriterLocked, error.StorageBusy, error.PortableRuntimeActivationPending => {},
             else => std.log.warn("physical row collection failed: {s}", .{@errorName(err)}),
         };
+        if (self.stopping.load(.acquire)) return;
         _ = port.run(port.ptr, .baseline) catch |err| blk: {
             port.failed(port.ptr, .baseline);
             switch (err) {
@@ -124,10 +133,12 @@ pub const Owner = struct {
             }
             break :blk false;
         };
+        if (self.stopping.load(.acquire)) return;
         _ = port.run(port.ptr, .producer) catch |err| switch (err) {
             error.NotLeader, error.Canceled, error.ResourceLimitExceeded, error.ResourceBudgetExceeded, error.ArtifactCatalogDrift, error.EnrichmentSourceChanged, error.OnlineSourcePinPending, error.WriterLocked => {},
             else => std.log.warn("artifact producer scheduling failed: {s}", .{@errorName(err)}),
         };
+        if (self.stopping.load(.acquire)) return;
         _ = port.run(port.ptr, .footprint) catch |err| blk: {
             // A prepared source pin and writer contention are temporary. Keep
             // the normal idle retry cadence instead of spinning on a fence.
@@ -141,6 +152,7 @@ pub const Owner = struct {
         // A failed optional rewrite has its own retry deadline. The repair
         // lane must still be able to advance source replay and collection.
         if (port.now(port.ptr) >= self.source_consolidation_retry_after_ns) {
+            if (self.stopping.load(.acquire)) return;
             _ = port.run(port.ptr, .source_consolidation) catch |err| failed: {
                 self.source_consolidation_retry_after_ns = port.now(port.ptr) +| idle_poll_ns;
                 switch (err) {
@@ -151,6 +163,7 @@ pub const Owner = struct {
             };
         }
         if (port.now(port.ptr) >= self.repair_retry_after_ns) {
+            if (self.stopping.load(.acquire)) return;
             _ = port.run(port.ptr, .repair) catch |err| failed: {
                 if (err == error.PortableRuntimeActivationPending) return;
                 self.repair_retry_after_ns = port.now(port.ptr) +| idle_poll_ns;
@@ -160,10 +173,12 @@ pub const Owner = struct {
         }
         // Drain a time/range budget, then yield to other owner work. A
         // backlog uses the active cadence rather than the idle poll.
+        if (self.stopping.load(.acquire)) return;
         _ = port.run(port.ptr, .column) catch |err| switch (err) {
             error.Canceled, error.PreparedGenerationChanged, error.ResourceBudgetExceeded => {},
             else => std.log.warn("relational column maintenance failed: {s}", .{@errorName(err)}),
         };
+        if (self.stopping.load(.acquire)) return;
         _ = port.run(port.ptr, .index) catch |err| switch (err) {
             error.Canceled, error.PreparedGenerationChanged, error.IntentConflict, error.ResourceBudgetExceeded, error.PortableRuntimeActivationPending, error.IndexNotFound => {},
             else => std.log.warn("relational index maintenance failed: {s}", .{@errorName(err)}),
@@ -172,6 +187,7 @@ pub const Owner = struct {
         // background slice here. `error.NotLeader`/`error.ReadOnly` mean a
         // non-owner (hosted: not the Raft leader; standalone: read-only)
         // correctly skipped its turn, not a failure.
+        if (self.stopping.load(.acquire)) return;
         _ = port.run(port.ptr, .replay_retirement) catch |err| switch (err) {
             error.NotLeader, error.ReadOnly, error.Canceled, error.RetirementRequiresOwner => {},
             else => std.log.warn("replay journal retirement failed: {s}", .{@errorName(err)}),
@@ -220,12 +236,13 @@ test "independent maintenance gates all work and yields activation contention" {
     try std.testing.expectEqual(@as(usize, 0), fixture.calls.items.len);
     fixture.admitted = true;
     owner.run(port);
-    try std.testing.expectEqualSlices(Owner.Work, &.{ .upload, .authority, .row_heap, .baseline, .producer, .footprint, .source_consolidation, .repair }, fixture.calls.items);
+    try std.testing.expectEqualSlices(Owner.Work, &.{ .source_checkpoint, .upload, .authority, .row_heap, .baseline, .producer, .footprint, .source_consolidation, .repair }, fixture.calls.items);
     try std.testing.expectEqual(@as(u64, 10) + Owner.idle_poll_ns, owner.source_consolidation_retry_after_ns);
     try std.testing.expectEqual(@as(u64, 0), owner.repair_retry_after_ns);
     fixture.calls.clearRetainingCapacity();
+    owner.repair_retry_after_ns = 20;
     owner.run(port);
-    try std.testing.expectEqualSlices(Owner.Work, &.{ .upload, .authority, .row_heap, .baseline, .producer, .footprint, .repair }, fixture.calls.items);
+    try std.testing.expectEqualSlices(Owner.Work, &.{ .source_checkpoint, .upload, .authority, .row_heap, .baseline, .producer, .footprint, .column, .index, .replay_retirement }, fixture.calls.items);
 }
 
 test "independent maintenance joins callbacks outside its lifecycle lock" {
@@ -343,4 +360,88 @@ test "independent maintenance admission wakes its existing registration during a
     fixture.release.set(io);
     try fixture.repeated.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try std.testing.expectEqual(@as(u64, 17), owner.repair_retry_after_ns);
+}
+
+test "independent maintenance concurrent shutdown callers both join physical callback retirement" {
+    const builtin = @import("builtin");
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    var runtime = try runtime_mod.BackendRuntimeHandle.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+    const io = runtime.ptr().io().?;
+    var owner: Owner = .{};
+    const Fixture = struct {
+        io: std.Io,
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        retired: std.atomic.Value(bool) = .init(false),
+        later_stages: std.atomic.Value(usize) = .init(0),
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn ready(_: *anyopaque) bool {
+            return true;
+        }
+        fn run(raw: *anyopaque, work: Owner.Work) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (work == .source_checkpoint) {
+                self.entered.set(self.io);
+                self.release.waitUncancelable(self.io);
+                self.retired.store(true, .release);
+            } else _ = self.later_stages.fetchAdd(1, .acq_rel);
+            return false;
+        }
+        fn failed(_: *anyopaque, _: Owner.Work) void {}
+        fn activity(_: *anyopaque) Owner.Activity {
+            return .{};
+        }
+    };
+    const Stopper = struct {
+        owner: *Owner,
+        runtime: *runtime_mod.BackendRuntime,
+        returned: std.atomic.Value(bool) = .init(false),
+        fn stop(self: *@This()) void {
+            self.owner.stop(self.runtime);
+            self.returned.store(true, .release);
+        }
+    };
+    var fixture: Fixture = .{ .io = io };
+    defer owner.stop(runtime.ptr());
+    // Always release the callback before joining stoppers, even if a bounded
+    // observation fails. A regression must fail rather than strand shutdown.
+    owner.start(.{ .ptr = &fixture, .runtime = runtime.ptr(), .now = Fixture.now, .ready = Fixture.ready, .run = Fixture.run, .failed = Fixture.failed, .activity = Fixture.activity });
+    const deadline = @import("antfly_platform").time.monotonicNs() + 5 * std.time.ns_per_s;
+    defer fixture.release.set(io);
+    while (!fixture.entered.isSet() and @import("antfly_platform").time.monotonicNs() < deadline)
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    try std.testing.expect(fixture.entered.isSet());
+    var first: Stopper = .{ .owner = &owner, .runtime = runtime.ptr() };
+    const first_thread = try std.Thread.spawn(.{}, Stopper.stop, .{&first});
+    defer first_thread.join();
+    defer fixture.release.set(io);
+    while (!owner.stopping.load(.acquire) and @import("antfly_platform").time.monotonicNs() < deadline)
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    try std.testing.expect(owner.stopping.load(.acquire));
+    var second: Stopper = .{ .owner = &owner, .runtime = runtime.ptr() };
+    const second_thread = try std.Thread.spawn(.{}, Stopper.stop, .{&second});
+    defer second_thread.join();
+    defer fixture.release.set(io);
+    while (@atomicLoad(std.Io.Event, &owner.retirement.joined, .acquire) != .waiting and
+        !second.returned.load(.acquire) and @import("antfly_platform").time.monotonicNs() < deadline)
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    // The second caller really reached the retirement wait; this is not an
+    // inference from an arbitrary sleep while a thread might be unscheduled.
+    try std.testing.expectEqual(std.Io.Event.waiting, @atomicLoad(std.Io.Event, &owner.retirement.joined, .acquire));
+    try std.testing.expect(!first.returned.load(.acquire));
+    try std.testing.expect(!second.returned.load(.acquire));
+    try std.testing.expect(!fixture.retired.load(.acquire));
+    const scheduler = try runtime.ptr().maintenanceScheduler();
+    const held = scheduler.snapshot();
+    try std.testing.expectEqual(@as(usize, 0), held.registrations);
+    try std.testing.expectEqual(@as(usize, 1), held.active);
+    fixture.release.set(io);
+    owner.retirement.joined.waitUncancelable(io);
+    try std.testing.expect(fixture.retired.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), fixture.later_stages.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), scheduler.snapshot().active);
+    owner.stop(runtime.ptr());
 }

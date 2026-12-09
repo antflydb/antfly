@@ -203,11 +203,8 @@ These receipts live in the catalog's separate `construction` field. They never
 satisfy a serving declaration, and final publication rejects a nonempty
 construction set. Saving uses the active lease and catalog fence. Both ordinary
 and resumable GC retain the receipt, its file identities, and its authenticated
-file/chunk tree. Protocol 103 carries construction receipts; protocols 97–102 remain
-readable for prior serving generations and cannot carry the new work field.
-An unfinished attempt carrying an older protocol must renew its publication fence
-under protocol 103 before building new artifacts. The worker rejects the old
-attempt rather than publishing expanded artifacts with an older reader contract.
+file/chunk tree. Protocol 103 covers both published generations and construction
+receipts. A worker can resume a v0.3.x checkpoint after it acquires the build lease.
 
 A crash within source preparation repeats that source phase; a crash within
 clustering reconstructs the root partition from durable exact vectors and repeats

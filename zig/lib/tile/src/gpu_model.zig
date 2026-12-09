@@ -531,6 +531,33 @@ pub fn nativeMetalExport(comptime name: []const u8, comptime buffers: []const Na
     return l.kernel(name, 0, args, attributes) ++ body ++ "}\n";
 }
 
+/// By-value CUDA launch record shared with Zig callers. Restrict the emitted
+/// layout to plain U32 extents so the driver can pass the extern struct as-is.
+pub fn cudaShape(comptime name: []const u8, comptime Shape: type) []const u8 {
+    const info = @typeInfo(Shape).@"struct";
+    if (info.layout != .@"extern") @compileError("CUDA shape requires an extern struct");
+    if (@sizeOf(Shape) != 4 * info.field_names.len or @alignOf(Shape) != @alignOf(u32))
+        @compileError("CUDA shape must use the natural U32 layout");
+    var fields: []const [2][]const u8 = &.{};
+    for (info.field_names) |field| {
+        if (@FieldType(Shape, field) != u32) @compileError("CUDA shape extent must be U32");
+        fields = fields ++ .{[2][]const u8{ "uint", field }};
+    }
+    return structDecl(.{ .lang = .cuda }, name, fields);
+}
+
+pub fn nativeCudaExport(comptime name: []const u8, comptime threads: u32, comptime buffers: []const NativeBuffer, comptime params_type: []const u8, comptime body: []const u8) []const u8 {
+    const l: L = .{ .lang = .cuda };
+    var args: []const []const u8 = &.{};
+    for (buffers, 0..) |buffer, slot| {
+        args = args ++ .{if (buffer.writable)
+            fmt("{s} *{s}", .{ cudaTy(buffer.element), buffer.name })
+        else
+            l.inAliased(buffer.element, buffer.name, slot)};
+    }
+    return l.kernel(name, threads, args ++ .{l.params(params_type, buffers.len)}, &.{}) ++ body ++ "}\n";
+}
+
 pub const RotaryPlane = struct { input: []const u8, output: []const u8, prefix: []const u8 = "" };
 pub fn nativeMetalRotary(comptime name: []const u8, comptime planes: []const RotaryPlane) []const u8 {
     if (planes.len == 0) @compileError("rotary program requires an output plane");
@@ -553,7 +580,7 @@ pub fn nativeMetalRotary(comptime name: []const u8, comptime planes: []const Rot
     for (planes) |p| buffers = buffers ++ [_]NativeBuffer{.{ .name = p.output, .writable = true }};
     const body = "    uint total = p.total_chunks * p.head_dim; if (gid >= total) return; uint chunk = gid / p.head_dim; uint d = gid - chunk * p.head_dim; uint base = chunk * p.head_dim;\n" ++
         "    if (p.rope_dim < 2u) { " ++ copies ++ "return; }\n    uint idx0 = 0u; uint idx1 = 0u; uint j = 0u;\n" ++
-        "    if (!termite_rope_pair_indices(d, p.head_dim, p.rope_dim, p.consecutive_pairs, idx0, idx1, j)) { " ++ copies ++ "return; }\n" ++
+        "    if (!antfly_rope_pair_indices(d, p.head_dim, p.rope_dim, p.consecutive_pairs, idx0, idx1, j)) { " ++ copies ++ "return; }\n" ++
         "    float pos = float(positions[chunk]); float freq = 1.0f / pow(p.theta, float(2u * j) / float(p.rope_dim)); float angle = pos * p.freq_scale * freq; float cos_val = cos(angle); float sin_val = sin(angle);\n" ++ loads ++
         "    if (d == idx0) { " ++ lower ++ "} else if (d == idx1) { " ++ upper ++ "} else { " ++ copies ++ "}\n";
     // A single optional policy specializes regular integer indexing. The
@@ -574,7 +601,7 @@ pub fn nativeMetalRotary(comptime name: []const u8, comptime planes: []const Rot
         const new_chunk = "uint chunk = antfly_rope_effective_position_policy == 0 ? gid / p.head_dim : antfly_rope_divide_u32(gid, p.head_dim, positions[7], positions[8]);";
         const chunk_index = std.mem.indexOf(u8, positioned_body, old_chunk).?;
         const specialized_body = positioned_body[0..chunk_index] ++ new_chunk ++ positioned_body[chunk_index + old_chunk.len ..];
-        return policies ++ nativeMetalExport(name, buffers, "termite_metal_rope_params", &.{"uint gid [[thread_position_in_grid]]"}, specialized_body);
+        return policies ++ nativeMetalExport(name, buffers, "antfly_metal_rope_params", &.{"uint gid [[thread_position_in_grid]]"}, specialized_body);
     }
-    return nativeMetalExport(name, buffers, "termite_metal_rope_params", &.{"uint gid [[thread_position_in_grid]]"}, body);
+    return nativeMetalExport(name, buffers, "antfly_metal_rope_params", &.{"uint gid [[thread_position_in_grid]]"}, body);
 }

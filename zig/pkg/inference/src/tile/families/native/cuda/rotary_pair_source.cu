@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_rotary_pair_i32_bf16_source
+// native-program:entry antfly_rotary_pair_i32_bf16_source
 #include "../kernels/rotary_program.cuh"
-extern "C" __global__ void termite_rotary_pair_i32_bf16_source(
+extern "C" __global__ void antfly_rotary_pair_i32_bf16_source(
     ANTFLY_CUDA_ROTARY_PAIR_I32_BF16_SOURCE_PARAMS) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
@@ -29,4 +29,18 @@ extern "C" __global__ void termite_rotary_pair_i32_bf16_source(
         __bfloat162float(k[base + pair]), __bfloat162float(k[base + 16u + pair]), c, s, d >= 16u);
     qo[i] = __float2bfloat16_rn(__fmul_rn(qv, scale));
     ko[i] = __float2bfloat16_rn(kv);
+}
+
+// native-program:entry antfly_rotary_table_products_bf16_f32
+extern "C" __global__ void antfly_rotary_table_products_bf16_f32(
+    float* output, const float* input, const float* cosine, const float* signed_sine,
+    unsigned count, unsigned heads, unsigned dim) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const unsigned head = i / dim, lane = i % dim, half = dim / 2;
+    const unsigned table = (head / heads) * dim + lane;
+    const bool upper = lane >= half;
+    const unsigned lo = head * dim + (upper ? lane - half : lane);
+    const float s = signed_sine[upper ? table : table + half];
+    output[i] = antfly_rotary_component<antfly_rotary_products::bf16_source>(input[lo], input[lo + half], cosine[table], s, upper);
 }

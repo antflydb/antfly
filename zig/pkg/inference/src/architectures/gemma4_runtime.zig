@@ -38,8 +38,14 @@ pub fn shouldSkipSharedDecoderPrewarm(config: gpt_mod.Config) bool {
 }
 
 pub fn isQualifiedA4bArchitecture(config: gpt_mod.Config) bool {
+    return !config.isMultimodal() and hasQualifiedA4bDecoder(config);
+}
+
+/// A projected image or video changes the prefill rows. The language decoder
+/// still owns the same routed experts after projection.
+pub fn hasQualifiedA4bDecoder(config: gpt_mod.Config) bool {
     if (config.family != .gemma or !config.usesMoe()) return false;
-    if (config.gemma4_mtp_assistant or config.isMultimodal() or config.num_shared_experts != 1) return false;
+    if (config.gemma4_mtp_assistant or config.num_shared_experts != 1) return false;
     const moe_layer_count = std.math.cast(u16, config.num_hidden_layers) orelse return false;
     const expert_count = std.math.cast(u16, config.num_local_experts) orelse return false;
     const top_k = std.math.cast(u8, config.num_experts_per_tok) orelse return false;
@@ -54,7 +60,7 @@ pub fn isQualifiedA4bArchitecture(config: gpt_mod.Config) bool {
 }
 
 pub fn supportsRuntimeConfig(config: gpt_mod.Config) bool {
-    return config.family == .gemma and (!config.usesMoe() or isQualifiedA4bArchitecture(config));
+    return config.family == .gemma and (!config.usesMoe() or hasQualifiedA4bDecoder(config));
 }
 
 /// The existing prepared whole-frame decoder owns dense FFNs. Qualified A4B
@@ -69,16 +75,16 @@ pub fn supportsPreparedDenseRuntimeConfig(config: gpt_mod.Config) bool {
 /// Apple Silicon systems to retain all packed experts and backend descriptors.
 pub fn supportsPreparedA4bRuntimeConfig(config: gpt_mod.Config) bool {
     if (!isQualifiedA4bArchitecture(config)) return false;
-    if (getenvBool("TERMITE_METAL_DISABLE_A4B_PREPARED_DECODE")) return false;
+    if (getenvBool("ANTFLY_METAL_DISABLE_A4B_PREPARED_DECODE")) return false;
     // Keep the backend-owned A4B frame independent from the qualified
     // high-memory bundle until its token-level parity gate passes.  This also
     // gives us a stable, same-binary rollback/control lane while iterating on
     // the frame implementation.
-    return getenvBool("TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE");
+    return @import("../util/a4b_feature_flags.zig").resident_decode_request or getenvBool("ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE");
 }
 
 pub fn wholeFramePrefillExplicitlyDisabled() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK");
+    return getenvBool("ANTFLY_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK");
 }
 
 pub fn supportsWholeFramePrefill(config: gpt_mod.Config, configured_layer_count: usize) bool {
@@ -103,6 +109,12 @@ test "Gemma4 runtime admits only the qualified A4B architecture" {
     try std.testing.expect(supportsRuntimeConfig(config));
     try std.testing.expect(!supportsPreparedDenseRuntimeConfig(config));
 
+    config.image_token_index = 258880;
+    config.mm_tokens_per_image = 280;
+    try std.testing.expect(hasQualifiedA4bDecoder(config));
+    try std.testing.expect(supportsRuntimeConfig(config));
+    try std.testing.expect(!isQualifiedA4bArchitecture(config));
+
     config.num_local_experts = 64;
     try std.testing.expect(!isQualifiedA4bArchitecture(config));
     try std.testing.expect(!supportsRuntimeConfig(config));
@@ -111,7 +123,7 @@ test "Gemma4 runtime admits only the qualified A4B architecture" {
 }
 
 pub fn preparedLayers(configured_layers: usize) usize {
-    const value = c_std.getenv("TERMITE_METAL_WHOLE_TOKEN_GATED_LAYERS") orelse return configured_layers;
+    const value = c_std.getenv("ANTFLY_METAL_WHOLE_TOKEN_GATED_LAYERS") orelse return configured_layers;
     const parsed = std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch return configured_layers;
     return @min(configured_layers, parsed);
 }

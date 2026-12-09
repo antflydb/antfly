@@ -384,7 +384,6 @@ fn optionalUnavailable(err: anyerror) bool {
 /// Every original artifact stays independently rooted. The new bundles contain
 /// copies, so legacy/missing/corrupt cache seeds never weaken serving authority.
 pub fn publish(a: A, store: *stores.ArtifactStore, publication: catalog.Publication, declarations: []const local.serverless_segment_sidecar_manifest.DeclaredArtifact, context: Context, token: Token) ![]const catalog.OpeningBundle {
-    if (publication.reader_protocol < 98) return &.{};
     var arena = std.heap.ArenaAllocator.init(local.sql_memory_budget.reclaimingAllocator(a));
     defer arena.deinit();
     const sa = arena.allocator();
@@ -407,7 +406,7 @@ pub fn publish(a: A, store: *stores.ArtifactStore, publication: catalog.Publicat
             out.provider_generation = try a.dupe(u8, record.generation);
         };
     }
-    if (publication.reader_protocol >= 99 and result.len != 0 and producer.locators.entries.items.len != 0) {
+    if (result.len != 0 and producer.locators.entries.items.len != 0) {
         const locators = try a.alloc(catalog.ProviderLocator, producer.locators.entries.items.len);
         var copied: usize = 0;
         errdefer {

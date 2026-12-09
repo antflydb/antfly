@@ -8,5 +8,6 @@ export async function inspectBundle(files, precision, signal) {
     architecture: "span",
     precision: precision ?? "fp32",
     bytes: 16,
+    ...globalThis.inferenceFixture.info,
   };
 }

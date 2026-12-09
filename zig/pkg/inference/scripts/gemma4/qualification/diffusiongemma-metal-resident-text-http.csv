@@ -1,0 +1,5 @@
+case,http_status,prompt_tokens,completion_tokens,visible_text,first_content_s,end_to_end_s
+complete,200,22,5,Paris,,187.727451
+stream,200,22,5,Paris,86.741116,86.743631
+retry,200,22,5,Paris,,121.849896
+limited,200,22,1,,,100.717678

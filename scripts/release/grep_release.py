@@ -31,7 +31,7 @@ import time
 
 from release_channels import is_canonical_tag
 
-PREFIX = "antfly-grep/"
+PREFIX = "grepaf/"
 REQUEST_WORKFLOW = ".github/workflows/grep-release-request.yml"
 CONTROL_PATHS = (
     REQUEST_WORKFLOW,
@@ -67,14 +67,12 @@ IDENTITY_FIELDS = {
 
 def version(tag: str) -> str:
     if not tag.startswith(PREFIX) or not is_canonical_tag(tag[len(PREFIX) :]):
-        raise ValueError(
-            "expected antfly-grep/vX.Y.Z or antfly-grep/vX.Y.Z-{alpha,beta,rc}.N"
-        )
+        raise ValueError("expected grepaf/vX.Y.Z or grepaf/vX.Y.Z-{alpha,beta,rc}.N")
     return tag[len(PREFIX) + 1 :]
 
 
 def filename(release_version: str, suffix: str) -> str:
-    return f"antfly-grep_{release_version}_{suffix}.tar.gz"
+    return f"grepaf_{release_version}_{suffix}.tar.gz"
 
 
 def matrix() -> dict:
@@ -111,7 +109,7 @@ def validate_identity(identity: dict) -> None:
     if type(identity["schema_version"]) is not int or identity["schema_version"] != 1:
         raise ValueError("unsupported grep identity")
     if (
-        identity["product"] != "antfly-grep"
+        identity["product"] != "grepaf"
         or version(identity["tag"]) != identity["version"]
     ):
         raise ValueError("grep version mismatch")
@@ -168,7 +166,7 @@ def resolve(
 ) -> dict:
     trigger = event["workflow_run"]
     if (
-        trigger.get("name") != "Grep release request"
+        trigger.get("name") != "grepaf release request"
         or trigger.get("path") != REQUEST_WORKFLOW
         or trigger.get("event") != "push"
         or trigger.get("conclusion") != "success"
@@ -190,7 +188,7 @@ def resolve(
     git(repo, "fetch", "--no-tags", "origin", f"refs/heads/{default_branch}")
     identity = {
         "schema_version": 1,
-        "product": "antfly-grep",
+        "product": "grepaf",
         "tag": request["tag"],
         "version": release_version,
         "source_commit": request["source_commit"],
@@ -244,7 +242,7 @@ def verify_archive(path: Path, identity: dict, target: str) -> None:
             if total > 512 * 1024 * 1024:
                 raise ValueError("grep archive expands beyond size limit")
             if parts.parts[0] not in {
-                "antfly-grep",
+                "grepaf",
                 "install.sh",
                 "README.md",
                 "LICENSE",
@@ -256,33 +254,31 @@ def verify_archive(path: Path, identity: dict, target: str) -> None:
                 raise ValueError("non-grep content in standalone archive")
             members[name] = member
         required = (
-            "antfly-grep",
+            "grepaf",
             "install.sh",
             "LICENSE",
             "THIRD_PARTY_NOTICES.md",
-            "share/antfly-grep/build.json",
-            "share/antfly-grep/schema/tables-v1.json",
-            "completions/antfly-grep.bash",
-            "completions/antfly-grep.zsh",
-            "completions/antfly-grep.fish",
-            "share/man/man1/antfly-grep.1",
+            "share/grepaf/build.json",
+            "share/grepaf/schema/tables-v1.json",
+            "completions/grepaf.bash",
+            "completions/grepaf.zsh",
+            "completions/grepaf.fish",
+            "share/man/man1/grepaf.1",
         )
         if any(name not in members or not members[name].isfile() for name in required):
             raise ValueError("incomplete grep archive")
-        if any(
-            not members[name].mode & 0o111 for name in ("antfly-grep", "install.sh")
-        ):
+        if any(not members[name].mode & 0o111 for name in ("grepaf", "install.sh")):
             raise ValueError("grep binary/installer is not executable")
-        metadata_member = members["share/antfly-grep/build.json"]
+        metadata_member = members["share/grepaf/build.json"]
         if metadata_member.size > 1024 * 1024:
             raise ValueError("oversized grep build metadata")
         with archive.extractfile(metadata_member) as stream:
             metadata = json.load(stream)
-        with archive.extractfile(members["antfly-grep"]) as stream:
+        with archive.extractfile(members["grepaf"]) as stream:
             binary_hash = hashlib.file_digest(stream, "sha256").hexdigest()
         expected = {
             "schema_version": 1,
-            "binary": "antfly-grep",
+            "binary": "grepaf",
             "sha256": binary_hash,
             "version": identity["version"],
             "target": target,
@@ -302,9 +298,9 @@ def smoke(path: Path, identity: dict, target: str, work: Path) -> None:
             archive.extractall(extracted, filter="data")
         prefix = root / "installed prefix"
         run(["sh", str(extracted / "install.sh"), "--prefix", str(prefix)], timeout=30)
-        binary = str(prefix / "bin/antfly-grep")
+        binary = str(prefix / "bin/grepaf")
         reported = run([binary, "--version"], timeout=30).splitlines()[0]
-        if reported != f"antfly-grep {identity['version']}":
+        if reported != f"grepaf {identity['version']}":
             raise ValueError("installed grep version mismatch")
         run([binary, "--help"], timeout=30)
         sample = root / "sample.txt"
@@ -331,11 +327,11 @@ def smoke(path: Path, identity: dict, target: str, work: Path) -> None:
         if missing.returncode != 1:
             raise ValueError("installed grep miss did not return 1")
         for name in (
-            "share/man/man1/antfly-grep.1",
-            "share/antfly-grep/schema/tables-v1.json",
-            "share/bash-completion/completions/antfly-grep",
-            "share/zsh/site-functions/_antfly-grep",
-            "share/fish/vendor_completions.d/antfly-grep.fish",
+            "share/man/man1/grepaf.1",
+            "share/grepaf/schema/tables-v1.json",
+            "share/bash-completion/completions/grepaf",
+            "share/zsh/site-functions/_grepaf",
+            "share/fish/vendor_completions.d/grepaf.fish",
         ):
             if not (prefix / name).is_file():
                 raise ValueError(f"missing installed grep asset: {name}")
@@ -360,11 +356,11 @@ def seal(directory: Path, identity: dict) -> dict:
             }
         )
     manifest = {**identity, "assets": assets}
-    (directory / "grep-release.json").write_text(
+    (directory / "grepaf-release.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n"
     )
     (directory / "grep-release-identity.json").unlink()
-    names = sorted([*expected, "grep-release.json"])
+    names = sorted([*expected, "grepaf-release.json"])
     (directory / "SHA256SUMS").write_text(
         "".join(f"{digest(directory / name)}  {name}\n" for name in names)
     )
@@ -372,7 +368,7 @@ def seal(directory: Path, identity: dict) -> dict:
 
 
 def verify_bundle(directory: Path) -> dict:
-    manifest = read_json(directory / "grep-release.json")
+    manifest = read_json(directory / "grepaf-release.json")
     identity = {key: value for key, value in manifest.items() if key != "assets"}
     validate_identity(identity)
     expected_assets = [
@@ -386,7 +382,7 @@ def verify_bundle(directory: Path) -> dict:
         or [(a.get("name"), a.get("target")) for a in assets] != expected_assets
     ):
         raise ValueError("grep release platform set mismatch")
-    expected_files = {"grep-release.json", "SHA256SUMS"} | {
+    expected_files = {"grepaf-release.json", "SHA256SUMS"} | {
         name for name, _ in expected_assets
     }
     if {p.name for p in directory.iterdir()} != expected_files:
@@ -457,12 +453,12 @@ def publish(directory: Path, repository: str, identity: dict) -> None:
             {
                 "tag_name": identity["tag"],
                 "target_commitish": identity["source_commit"],
-                "name": f"Antfly Grep {identity['version']}",
+                "name": f"grepaf {identity['version']}",
                 "draft": True,
                 "prerelease": prerelease,
                 "make_latest": "false",
                 "body": (
-                    f"Standalone antfly-grep {identity['version']}.\n\n"
+                    f"Standalone grepaf {identity['version']}.\n\n"
                     f"Source: {identity['source_commit']}\n"
                     f"Build: https://github.com/{repository}/actions/runs/{identity['build_run_id']}\n\n"
                     "Verify SHA256SUMS, extract your platform archive, and run "

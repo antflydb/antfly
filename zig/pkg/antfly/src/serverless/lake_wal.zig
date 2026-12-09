@@ -43,9 +43,18 @@ pub const Store = struct {
         try self.context.ensureActive();
         var client = self.client;
         client.allocator = a;
-        const bucket = try a.dupe(u8, self.bucket);
-        errdefer a.free(bucket);
-        var wal: ObjectWal = .{ .alloc = a, .client = client, .owns_client = false, .bucket = bucket, .prefix = try a.dupe(u8, self.prefix), .cancellation = catalog.types.contextCancellation(&self.context) };
+        var wal: ObjectWal = init: {
+            const bucket = try a.dupe(u8, self.bucket);
+            errdefer a.free(bucket);
+            break :init .{
+                .alloc = a,
+                .client = client,
+                .owns_client = false,
+                .bucket = bucket,
+                .prefix = try a.dupe(u8, self.prefix),
+                .cancellation = catalog.types.contextCancellation(&self.context),
+            };
+        };
         errdefer wal.deinit();
         // Unmarked, nonempty prefixes fail closed. Pre-release lake state must
         // be exported/rebuilt into a fresh incarnation, never silently hidden.
@@ -436,10 +445,38 @@ test "external lake unified WAL shares indexed records and rejects an unmarked l
     var old = try client.putObject("archive", "old/tail.json", "{\"lsn\":7}", .{});
     defer old.deinit(a);
     const legacy: Store = .{ .client = client, .bucket = "archive", .prefix = "old" };
-    try std.testing.expectError(error.ManagedWalMigrationRequired, legacy.watermark(ca));
+    try std.testing.expectError(error.ManagedWalMigrationRequired, legacy.watermark(a));
     var listed = try client.listObjects("archive", .{ .prefix = "old/" });
     defer listed.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), listed.entries.len);
+}
+
+test "external lake unified WAL releases the opened store when the final checkpoint cancels" {
+    const a = std.testing.allocator;
+    var memory = objectstore.MemoryClient.init(a);
+    defer memory.deinit();
+    var store: Store = .{ .client = memory.client(), .bucket = "archive", .prefix = "late-cancel" };
+    var initial = try store.open(a, true);
+    initial.deinit();
+    const Probe = struct {
+        calls: usize = 0,
+        cancel_at: ?usize = null,
+        fn check(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.cancel_at == self.calls) return error.Cancelled;
+        }
+    };
+    var probe: Probe = .{};
+    store.context.checkpoint = .{ .ptr = &probe, .check = Probe.check };
+    var opened = try store.open(a, false);
+    opened.deinit();
+    try std.testing.expect(probe.calls >= 2);
+    probe = .{ .cancel_at = probe.calls };
+    try std.testing.expectError(error.Cancelled, store.open(a, false));
+    store.context.checkpoint = null;
+    var reopened = try store.open(a, false);
+    reopened.deinit();
 }
 
 test "external lake unified WAL admission reuses format HEAD and receipt observation" {

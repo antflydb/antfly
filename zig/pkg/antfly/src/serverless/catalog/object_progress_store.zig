@@ -30,8 +30,6 @@ fn transportCancellationRequested(raw: *const anyopaque) bool {
 const work_lease = @import("../build/work_lease.zig");
 const ObjectWorkLeaseStore = @import("../build/object_work_lease_store.zig").ObjectWorkLeaseStore;
 
-const retired_head_doc_offset = std.math.maxInt(u64);
-
 pub const ObjectProgressStore = struct {
     alloc: std.mem.Allocator,
     client: objectstore.Client,
@@ -333,125 +331,6 @@ pub const ObjectProgressStore = struct {
         return try self.compareAndSwap(key, expected, floor);
     }
 
-    pub fn getEnrichmentHeadVersion(self: *ObjectProgressStore, namespace: []const u8) !?u64 {
-        const key = try keyAlloc(self.alloc, self.prefix, namespace, "ENRICHMENT_HEAD_VERSION");
-        defer self.alloc.free(key);
-        return self.tryReadValue(key);
-    }
-
-    pub fn compareAndSwapEnrichmentHeadVersion(self: *ObjectProgressStore, namespace: []const u8, expected: ?u64, head_version: u64) !bool {
-        const key = try keyAlloc(self.alloc, self.prefix, namespace, "ENRICHMENT_HEAD_VERSION");
-        defer self.alloc.free(key);
-        return try self.compareAndSwap(key, expected, head_version);
-    }
-
-    pub fn getEnrichmentStage(self: *ObjectProgressStore, namespace: []const u8) !?u64 {
-        const key = try keyAlloc(self.alloc, self.prefix, namespace, "ENRICHMENT_STAGE");
-        defer self.alloc.free(key);
-        return self.tryReadValue(key);
-    }
-
-    pub fn compareAndSwapEnrichmentStage(self: *ObjectProgressStore, namespace: []const u8, expected: ?u64, stage: u64) !bool {
-        const key = try keyAlloc(self.alloc, self.prefix, namespace, "ENRICHMENT_STAGE");
-        defer self.alloc.free(key);
-        return try self.compareAndSwap(key, expected, stage);
-    }
-
-    pub fn getEnrichmentDocOffset(self: *ObjectProgressStore, namespace: []const u8) !?u64 {
-        const key = try keyAlloc(self.alloc, self.prefix, namespace, "ENRICHMENT_DOC_OFFSET");
-        defer self.alloc.free(key);
-        return self.tryReadValue(key);
-    }
-
-    pub fn compareAndSwapEnrichmentDocOffset(self: *ObjectProgressStore, namespace: []const u8, expected: ?u64, doc_offset: u64) !bool {
-        const key = try keyAlloc(self.alloc, self.prefix, namespace, "ENRICHMENT_DOC_OFFSET");
-        defer self.alloc.free(key);
-        return try self.compareAndSwap(key, expected, doc_offset);
-    }
-
-    pub fn getEnrichmentStageHeadVersion(self: *ObjectProgressStore, namespace: []const u8, stage: catalog_types.EnrichmentStage) !?u64 {
-        const key = try enrichmentStageKeyAlloc(self.alloc, self.prefix, namespace, stage, "HEAD_VERSION");
-        defer self.alloc.free(key);
-        return self.tryReadValue(key);
-    }
-
-    pub fn compareAndSwapEnrichmentStageHeadVersion(
-        self: *ObjectProgressStore,
-        namespace: []const u8,
-        stage: catalog_types.EnrichmentStage,
-        expected: ?u64,
-        head_version: u64,
-    ) !bool {
-        if (expected) |current| {
-            if (head_version < current) return false;
-        }
-        const key = try enrichmentStageKeyAlloc(self.alloc, self.prefix, namespace, stage, "HEAD_VERSION");
-        defer self.alloc.free(key);
-        return try self.compareAndSwap(key, expected, head_version);
-    }
-
-    pub fn getEnrichmentStageDocOffset(self: *ObjectProgressStore, namespace: []const u8, stage: catalog_types.EnrichmentStage) !?u64 {
-        const key = try enrichmentStageKeyAlloc(self.alloc, self.prefix, namespace, stage, "DOC_OFFSET");
-        defer self.alloc.free(key);
-        return self.tryReadValue(key);
-    }
-
-    pub fn compareAndSwapEnrichmentStageDocOffset(
-        self: *ObjectProgressStore,
-        namespace: []const u8,
-        stage: catalog_types.EnrichmentStage,
-        expected: ?u64,
-        doc_offset: u64,
-    ) !bool {
-        const key = try enrichmentStageKeyAlloc(self.alloc, self.prefix, namespace, stage, "DOC_OFFSET");
-        defer self.alloc.free(key);
-        return try self.compareAndSwap(key, expected, doc_offset);
-    }
-
-    pub fn getEnrichmentStageHeadDocOffset(
-        self: *ObjectProgressStore,
-        namespace: []const u8,
-        stage: catalog_types.EnrichmentStage,
-        head_version: u64,
-    ) !?u64 {
-        const key = try enrichmentStageHeadOffsetKeyAlloc(self.alloc, self.prefix, namespace, stage, head_version);
-        defer self.alloc.free(key);
-        const value = try self.tryReadValue(key);
-        return if (value == retired_head_doc_offset) null else value;
-    }
-
-    pub fn compareAndSwapEnrichmentStageHeadDocOffset(
-        self: *ObjectProgressStore,
-        namespace: []const u8,
-        stage: catalog_types.EnrichmentStage,
-        head_version: u64,
-        expected: ?u64,
-        doc_offset: u64,
-    ) !bool {
-        if (doc_offset == retired_head_doc_offset) return error.InvalidEnrichmentDocOffset;
-        const key = try enrichmentStageHeadOffsetKeyAlloc(self.alloc, self.prefix, namespace, stage, head_version);
-        defer self.alloc.free(key);
-        return try self.compareAndSwap(key, expected, doc_offset);
-    }
-
-    pub fn deleteEnrichmentStageHeadDocOffset(
-        self: *ObjectProgressStore,
-        namespace: []const u8,
-        stage: catalog_types.EnrichmentStage,
-        head_version: u64,
-    ) !void {
-        const key = try enrichmentStageHeadOffsetKeyAlloc(self.alloc, self.prefix, namespace, stage, head_version);
-        defer self.alloc.free(key);
-        // Keep a same-key tombstone so a stale null-expected CAS cannot
-        // resurrect progress after retention removes the manifest. The
-        // conditional put also composes across runtime processes.
-        while (true) {
-            const current = try self.tryReadValue(key);
-            if (current == retired_head_doc_offset) return;
-            if (try self.compareAndSwap(key, current, retired_head_doc_offset)) return;
-        }
-    }
-
     pub fn getEnrichmentStageProgress(
         self: *ObjectProgressStore,
         namespace: []const u8,
@@ -526,11 +405,6 @@ pub const ObjectProgressStore = struct {
         return true;
     }
 
-    fn readValue(self: *ObjectProgressStore, key: []const u8) !u64 {
-        const maybe = try self.tryReadValue(key);
-        return maybe orelse error.FileNotFound;
-    }
-
     fn tryReadValue(self: *ObjectProgressStore, key: []const u8) !?u64 {
         const current = try self.tryReadCurrent(self.alloc, key);
         defer if (current) |*entry| if (entry.revision) |revision| freeRevision(self.alloc, revision);
@@ -593,15 +467,11 @@ pub const ObjectProgressStore = struct {
         const trimmed = std.mem.trim(u8, result.body, " \t\r\n");
         var record: head_coordination.Record = undefined;
         var owned_owner_id: ?[]u8 = null;
-        if (trimmed.len != 0 and trimmed[0] == '{') {
-            // Transitional compatibility with the short-lived JSON-body
-            // format. The next successful write migrates it back to the
-            // legacy-readable decimal-plus-whitespace representation.
-            var parsed = try std.json.parseFromSlice(head_coordination.Record, self.alloc, trimmed, .{
-                .ignore_unknown_fields = false,
-            });
+        const body_head = std.fmt.parseInt(u64, trimmed, 10) catch return error.InvalidHeadCoordinationRecord;
+        if (try head_coordination.parseContentTypeAlloc(self.alloc, result.metadata.content_type)) |parsed_value| {
+            var parsed = parsed_value;
             defer parsed.deinit();
-            if (!head_coordination.valid(parsed.value))
+            if (!head_coordination.valid(parsed.value) or parsed.value.head_version != body_head)
                 return error.InvalidHeadCoordinationRecord;
             if (parsed.value.owner_id) |owner_id| {
                 owned_owner_id = try self.alloc.dupe(u8, owner_id);
@@ -609,20 +479,7 @@ pub const ObjectProgressStore = struct {
             record = parsed.value;
             record.owner_id = owned_owner_id;
         } else {
-            const body_head = try std.fmt.parseInt(u64, trimmed, 10);
-            if (try head_coordination.parseContentTypeAlloc(self.alloc, result.metadata.content_type)) |parsed_value| {
-                var parsed = parsed_value;
-                defer parsed.deinit();
-                if (!head_coordination.valid(parsed.value) or parsed.value.head_version != body_head)
-                    return error.InvalidHeadCoordinationRecord;
-                if (parsed.value.owner_id) |owner_id| {
-                    owned_owner_id = try self.alloc.dupe(u8, owner_id);
-                }
-                record = parsed.value;
-                record.owner_id = owned_owner_id;
-            } else {
-                record = head_coordination.Record.fromLegacyHead(body_head);
-            }
+            record = head_coordination.Record.fromLegacyHead(body_head);
         }
         errdefer if (owned_owner_id) |owner_id| self.alloc.free(owner_id);
         return .{
@@ -672,19 +529,6 @@ pub const ObjectProgressStore = struct {
         .get_manifest_read_deadline = erasedGetManifestReadDeadline,
         .compare_and_swap_manifest_read_deadline = erasedCompareAndSwapManifestReadDeadline,
         .prune_manifest_read_deadlines = erasedPruneManifestReadDeadlines,
-        .get_enrichment_head_version = erasedGetEnrichmentHeadVersion,
-        .compare_and_swap_enrichment_head_version = erasedCompareAndSwapEnrichmentHeadVersion,
-        .get_enrichment_stage = erasedGetEnrichmentStage,
-        .compare_and_swap_enrichment_stage = erasedCompareAndSwapEnrichmentStage,
-        .get_enrichment_doc_offset = erasedGetEnrichmentDocOffset,
-        .compare_and_swap_enrichment_doc_offset = erasedCompareAndSwapEnrichmentDocOffset,
-        .get_enrichment_stage_head_version = erasedGetEnrichmentStageHeadVersion,
-        .compare_and_swap_enrichment_stage_head_version = erasedCompareAndSwapEnrichmentStageHeadVersion,
-        .get_enrichment_stage_doc_offset = erasedGetEnrichmentStageDocOffset,
-        .compare_and_swap_enrichment_stage_doc_offset = erasedCompareAndSwapEnrichmentStageDocOffset,
-        .get_enrichment_stage_head_doc_offset = erasedGetEnrichmentStageHeadDocOffset,
-        .compare_and_swap_enrichment_stage_head_doc_offset = erasedCompareAndSwapEnrichmentStageHeadDocOffset,
-        .delete_enrichment_stage_head_doc_offset = erasedDeleteEnrichmentStageHeadDocOffset,
         .get_enrichment_stage_progress = erasedGetEnrichmentStageProgress,
         .compare_and_swap_enrichment_stage_progress = erasedCompareAndSwapEnrichmentStageProgress,
     };
@@ -797,106 +641,6 @@ pub const ObjectProgressStore = struct {
         return try self.compareAndSwapManifestGcFloor(namespace, expected, floor);
     }
 
-    fn erasedGetEnrichmentHeadVersion(ptr: *anyopaque, namespace: []const u8) !?u64 {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.getEnrichmentHeadVersion(namespace);
-    }
-
-    fn erasedCompareAndSwapEnrichmentHeadVersion(ptr: *anyopaque, namespace: []const u8, expected: ?u64, head_version: u64) !bool {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.compareAndSwapEnrichmentHeadVersion(namespace, expected, head_version);
-    }
-
-    fn erasedGetEnrichmentStage(ptr: *anyopaque, namespace: []const u8) !?u64 {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.getEnrichmentStage(namespace);
-    }
-
-    fn erasedCompareAndSwapEnrichmentStage(ptr: *anyopaque, namespace: []const u8, expected: ?u64, stage: u64) !bool {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.compareAndSwapEnrichmentStage(namespace, expected, stage);
-    }
-
-    fn erasedGetEnrichmentDocOffset(ptr: *anyopaque, namespace: []const u8) !?u64 {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.getEnrichmentDocOffset(namespace);
-    }
-
-    fn erasedCompareAndSwapEnrichmentDocOffset(ptr: *anyopaque, namespace: []const u8, expected: ?u64, doc_offset: u64) !bool {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.compareAndSwapEnrichmentDocOffset(namespace, expected, doc_offset);
-    }
-
-    fn erasedGetEnrichmentStageHeadVersion(ptr: *anyopaque, namespace: []const u8, stage_id: u8) !?u64 {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.getEnrichmentStageHeadVersion(namespace, @fromBackingInt(stage_id));
-    }
-
-    fn erasedCompareAndSwapEnrichmentStageHeadVersion(
-        ptr: *anyopaque,
-        namespace: []const u8,
-        stage_id: u8,
-        expected: ?u64,
-        head_version: u64,
-    ) !bool {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.compareAndSwapEnrichmentStageHeadVersion(namespace, @fromBackingInt(stage_id), expected, head_version);
-    }
-
-    fn erasedGetEnrichmentStageDocOffset(ptr: *anyopaque, namespace: []const u8, stage_id: u8) !?u64 {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.getEnrichmentStageDocOffset(namespace, @fromBackingInt(stage_id));
-    }
-
-    fn erasedCompareAndSwapEnrichmentStageDocOffset(
-        ptr: *anyopaque,
-        namespace: []const u8,
-        stage_id: u8,
-        expected: ?u64,
-        doc_offset: u64,
-    ) !bool {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.compareAndSwapEnrichmentStageDocOffset(namespace, @fromBackingInt(stage_id), expected, doc_offset);
-    }
-
-    fn erasedGetEnrichmentStageHeadDocOffset(
-        ptr: *anyopaque,
-        namespace: []const u8,
-        stage_id: u8,
-        head_version: u64,
-    ) !?u64 {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.getEnrichmentStageHeadDocOffset(namespace, @fromBackingInt(stage_id), head_version);
-    }
-
-    fn erasedCompareAndSwapEnrichmentStageHeadDocOffset(
-        ptr: *anyopaque,
-        namespace: []const u8,
-        stage_id: u8,
-        head_version: u64,
-        expected: ?u64,
-        doc_offset: u64,
-    ) !bool {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.compareAndSwapEnrichmentStageHeadDocOffset(
-            namespace,
-            @fromBackingInt(stage_id),
-            head_version,
-            expected,
-            doc_offset,
-        );
-    }
-
-    fn erasedDeleteEnrichmentStageHeadDocOffset(
-        ptr: *anyopaque,
-        namespace: []const u8,
-        stage_id: u8,
-        head_version: u64,
-    ) !void {
-        const self: *ObjectProgressStore = @ptrCast(@alignCast(ptr));
-        return try self.deleteEnrichmentStageHeadDocOffset(namespace, @fromBackingInt(stage_id), head_version);
-    }
-
     fn erasedGetEnrichmentStageProgress(
         ptr: *anyopaque,
         namespace: []const u8,
@@ -955,18 +699,6 @@ fn enrichmentStageKeyAlloc(
 ) ![]u8 {
     if (prefix.len == 0) return try std.fmt.allocPrint(alloc, "{s}/ENRICHMENT/{s}/{s}", .{ namespace, stageLeaf(stage), suffix });
     return try std.fmt.allocPrint(alloc, "{s}/{s}/ENRICHMENT/{s}/{s}", .{ prefix, namespace, stageLeaf(stage), suffix });
-}
-
-fn enrichmentStageHeadOffsetKeyAlloc(
-    alloc: std.mem.Allocator,
-    prefix: []const u8,
-    namespace: []const u8,
-    stage: catalog_types.EnrichmentStage,
-    head_version: u64,
-) ![]u8 {
-    const suffix = try std.fmt.allocPrint(alloc, "DOC_OFFSETS/{d}", .{head_version});
-    defer alloc.free(suffix);
-    return try enrichmentStageKeyAlloc(alloc, prefix, namespace, stage, suffix);
 }
 
 fn lockAtomic(mutex: *std.atomic.Mutex) void {
@@ -1097,18 +829,6 @@ test "serverless objectstore-backed progress store supports atomic stage CAS ove
     try std.testing.expect(try store.compareAndSwapHead("docs", null, 1));
     try std.testing.expectEqual(@as(u64, 1), try store.getHead("docs"));
     try std.testing.expect(try store.compareAndSwapGcWatermark("docs", null, 10));
-    try std.testing.expect(try store.compareAndSwapEnrichmentHeadVersion("docs", null, 1));
-    try std.testing.expect(try store.compareAndSwapEnrichmentStage("docs", null, 2));
-    try std.testing.expect(try store.compareAndSwapEnrichmentDocOffset("docs", null, 3));
-    try std.testing.expect(try store.compareAndSwapEnrichmentStageHeadVersion("docs", .chunk_embeddings, null, 4));
-    try std.testing.expect(!(try store.compareAndSwapEnrichmentStageHeadVersion("docs", .chunk_embeddings, 4, 3)));
-    try std.testing.expect(try store.compareAndSwapEnrichmentStageDocOffset("docs", .chunk_embeddings, null, 5));
-    try std.testing.expect(try store.compareAndSwapEnrichmentStageHeadDocOffset("docs", .chunk_embeddings, 4, 5, 6));
-    try std.testing.expectEqual(@as(?u64, 6), try store.getEnrichmentStageHeadDocOffset("docs", .chunk_embeddings, 4));
-    try std.testing.expectEqual(@as(?u64, null), try store.getEnrichmentStageHeadDocOffset("docs", .chunk_embeddings, 5));
-    try store.deleteEnrichmentStageHeadDocOffset("docs", .chunk_embeddings, 4);
-    try std.testing.expectEqual(@as(?u64, null), try store.getEnrichmentStageHeadDocOffset("docs", .chunk_embeddings, 4));
-    try std.testing.expect(!(try store.compareAndSwapEnrichmentStageHeadDocOffset("docs", .chunk_embeddings, 4, null, 0)));
     const first = progress_store.EnrichmentStageProgress{ .head_version = 4, .doc_offset = 6 };
     try std.testing.expect(try store.compareAndSwapEnrichmentStageProgress("docs", .chunk_embeddings, null, first));
     const next = progress_store.EnrichmentStageProgress{ .head_version = 5, .doc_offset = 0 };

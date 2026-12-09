@@ -215,7 +215,7 @@ def test_parquet_attachment_survives_restart_and_streams_over_pgwire(
                 status = resource["status"]
                 if status.get("published_revision") is not None:
                     return status["published_revision"]
-                assert status["readiness"]["state"] != "failed", (
+                assert status["readiness_state"] != "failed", (
                     json.dumps(resource) + "\n" + server.debug_logs()
                 )
                 assert time.monotonic() < deadline, (
@@ -228,13 +228,13 @@ def test_parquet_attachment_survives_restart_and_streams_over_pgwire(
         assert artifact_root.exists()
         aggregate_generation = await_publication("exact_stats")
         stats_resource = request("GET", "/tables/lake_events/indexes/exact_stats")
-        assert stats_resource["status"]["readiness"]["queryable"], (
+        assert stats_resource["status"]["milestones"]["queryable"]["reached"], (
             json.dumps(stats_resource) + "\n" + server.debug_logs()
         )
         listed = request("GET", "/tables/lake_events/indexes")
         assert next(item for item in listed if item["config"]["name"] == "exact_stats")[
             "status"
-        ]["readiness"]["queryable"]
+        ]["milestones"]["queryable"]["reached"]
         # Adding an index publishes the entire desired definition atomically.
         published_generation = await_publication()
         amount_sum = sum(range(count))
@@ -866,10 +866,11 @@ def test_inline_aggregate_catalog_exceeds_legacy_declaration_limit(tmp_path):
             assert response.ok, response.text
             resources = response.json()
             assert all(
-                item["status"]["readiness"]["state"] != "failed" for item in resources
+                item["status"]["readiness_state"] != "failed" for item in resources
             ), str(resources) + server.debug_logs()
             if len(resources) == 5 and all(
-                item["status"]["readiness"]["queryable"] for item in resources
+                item["status"]["milestones"]["queryable"]["reached"]
+                for item in resources
             ):
                 break
             assert time.monotonic() < deadline, str(resources) + server.debug_logs()
@@ -1022,10 +1023,11 @@ def test_inline_aggregate_catalog_exceeds_legacy_declaration_limit(tmp_path):
             assert response.ok, response.text
             resources = response.json()
             assert all(
-                item["status"]["readiness"]["state"] != "failed" for item in resources
+                item["status"]["readiness_state"] != "failed" for item in resources
             ), str(resources) + server.debug_logs()
             if len(resources) == 6 and all(
-                item["status"]["readiness"]["queryable"] for item in resources
+                item["status"]["milestones"]["queryable"]["reached"]
+                for item in resources
             ):
                 break
             assert time.monotonic() < deadline, str(resources) + server.debug_logs()
@@ -1131,17 +1133,17 @@ def test_native_remote_ordered_index_exact_bounds_and_restart(tmp_path, covering
         while True:
             resource = call("GET", "/tables/lake_ordered/indexes/amount_idx")
             status = resource["status"]
-            if status["readiness"]["queryable"]:
+            if status["milestones"]["queryable"]["reached"]:
                 break
-            assert status["readiness"]["state"] != "failed", (
+            assert status["readiness_state"] != "failed", (
                 str(resource) + server.debug_logs()
             )
             assert time.monotonic() < deadline, str(resource) + server.debug_logs()
             time.sleep(0.1)
         listed = call("GET", "/tables/lake_ordered/indexes")
         assert next(i for i in listed if i["config"]["name"] == "amount_idx")["status"][
-            "readiness"
-        ]["queryable"]
+            "milestones"
+        ]["queryable"]["reached"]
         version = resource["config"].get("schema_version", None)
         primary = call(
             "POST",
@@ -1412,7 +1414,7 @@ def test_native_remote_text_corpus_scores_filters_and_restart(tmp_path):
         deadline = time.monotonic() + 60
         while True:
             resource = call("GET", "/tables/lake_text/indexes/body_text")
-            if resource["status"]["readiness"]["queryable"]:
+            if resource["status"]["milestones"]["queryable"]["reached"]:
                 break
             assert time.monotonic() < deadline, str(resource) + server.debug_logs()
             time.sleep(0.1)
@@ -2009,10 +2011,11 @@ def test_native_remote_signed_timestamp_index(tmp_path, covering):
         deadline = time.monotonic() + 60
         while True:
             resource = call("GET", "/tables/lake_epoch/indexes/ts_idx")
-            readiness = resource["status"]["readiness"]
-            if readiness["queryable"]:
+            if resource["status"]["milestones"]["queryable"]["reached"]:
                 break
-            assert readiness["state"] != "failed", str(resource) + server.debug_logs()
+            assert resource["status"]["readiness_state"] != "failed", (
+                str(resource) + server.debug_logs()
+            )
             assert time.monotonic() < deadline, str(resource) + server.debug_logs()
             time.sleep(0.1)
         assert call("POST", "/sql", {"statement": statement})["rows"] == expected
@@ -2159,10 +2162,12 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             while True:
                 resources = call("GET", "/tables/incremental/indexes")
                 assert all(
-                    item["status"]["readiness"]["state"] != "failed"
-                    for item in resources
+                    item["status"]["readiness_state"] != "failed" for item in resources
                 ), str(resources) + server.debug_logs()
-                if all(item["status"]["readiness"]["queryable"] for item in resources):
+                if all(
+                    item["status"]["milestones"]["queryable"]["reached"]
+                    for item in resources
+                ):
                     return
                 assert time.monotonic() < deadline, str(resources) + server.debug_logs()
                 time.sleep(0.1)
@@ -2579,7 +2584,7 @@ def test_native_nullable_parquet_columns_and_projected_hydration(tmp_path, mode)
         deadline = time.monotonic() + 60
         while True:
             status = call("GET", "/tables/nullable/indexes/body_text")["status"]
-            if status["readiness"]["queryable"]:
+            if status["milestones"]["queryable"]["reached"]:
                 break
             assert time.monotonic() < deadline, str(status) + server.debug_logs()
             time.sleep(0.1)
@@ -2691,7 +2696,12 @@ def test_vector_only_remote_table_supports_index_independent_queries(
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             status = call("GET", "/tables/vector_only/indexes/dense_native")
-            if status.get("status", {}).get("readiness", {}).get("queryable"):
+            if (
+                status.get("status", {})
+                .get("milestones", {})
+                .get("queryable", {})
+                .get("reached")
+            ):
                 break
             time.sleep(0.1)
         else:
@@ -2788,7 +2798,7 @@ def test_native_remote_large_hydration_and_residual_filter(tmp_path):
         deadline = time.monotonic() + 180
         while True:
             resource = call("GET", "/tables/large_selection/indexes/body_text")
-            if resource["status"]["readiness"]["queryable"]:
+            if resource["status"]["milestones"]["queryable"]["reached"]:
                 break
             assert time.monotonic() < deadline, str(resource) + server.debug_logs()
             time.sleep(0.1)
@@ -3009,7 +3019,7 @@ def test_native_remote_indexed_metadata_predicates_above_id_list_limit(tmp_path)
         deadline = time.monotonic() + 600
         while True:
             resource = call("GET", "/tables/indexed_predicates/indexes/body_text")
-            if resource["status"]["readiness"]["queryable"]:
+            if resource["status"]["milestones"]["queryable"]["reached"]:
                 break
             assert time.monotonic() < deadline, str(resource) + server.debug_logs()
             time.sleep(0.1)
@@ -3895,8 +3905,8 @@ def test_remote_ordered_scan_budget_counts_rows_without_text_ordinals(tmp_path):
         )
         deadline = time.monotonic() + 120
         while not call("GET", "/tables/physical_budget/indexes/body_text")["status"][
-            "readiness"
-        ]["queryable"]:
+            "milestones"
+        ]["queryable"]["reached"]:
             assert time.monotonic() < deadline, server.debug_logs()
             time.sleep(0.1)
         result = call(
@@ -4014,8 +4024,8 @@ def test_native_sparse_metadata_filters_preserve_quantized_scores_and_ranking(tm
         )
         deadline = time.monotonic() + 90
         while not call("GET", "/tables/review_sparse/indexes/sparse_native")["status"][
-            "readiness"
-        ]["queryable"]:
+            "milestones"
+        ]["queryable"]["reached"]:
             assert time.monotonic() < deadline
             time.sleep(0.1)
         base = {
@@ -4234,10 +4244,10 @@ def test_optional_term_directory_refresh_preserves_unchanged_parquet_matches(tmp
             while True:
                 resources = call("GET", "/tables/directory/indexes")
                 assert all(
-                    r["status"]["readiness"]["state"] != "failed" for r in resources
+                    r["status"]["readiness_state"] != "failed" for r in resources
                 ), str(resources) + server.debug_logs()
                 if resources and all(
-                    r["status"]["readiness"]["queryable"] for r in resources
+                    r["status"]["milestones"]["queryable"]["reached"] for r in resources
                 ):
                     return
                 assert time.monotonic() < deadline, str(resources) + server.debug_logs()
@@ -4379,11 +4389,11 @@ def test_dynamic_join_uses_bounded_native_index_seeks(tmp_path, covering):
         deadline = time.monotonic() + 90
         while True:
             resources = call("GET", "/tables/join_probe/indexes")
-            assert all(
-                r["status"]["readiness"]["state"] != "failed" for r in resources
-            ), str(resources) + server.debug_logs()
+            assert all(r["status"]["readiness_state"] != "failed" for r in resources), (
+                str(resources) + server.debug_logs()
+            )
             if resources and all(
-                r["status"]["readiness"]["queryable"] for r in resources
+                r["status"]["milestones"]["queryable"]["reached"] for r in resources
             ):
                 break
             assert time.monotonic() < deadline, str(resources) + server.debug_logs()
@@ -4579,11 +4589,11 @@ def test_numeric_dynamic_join_uses_exact_covering_index(tmp_path, physical_type)
         deadline = time.monotonic() + 90
         while True:
             resources = call("GET", "/tables/numeric_probe/indexes")
-            assert all(
-                r["status"]["readiness"]["state"] != "failed" for r in resources
-            ), str(resources) + server.debug_logs()
+            assert all(r["status"]["readiness_state"] != "failed" for r in resources), (
+                str(resources) + server.debug_logs()
+            )
             if resources and all(
-                r["status"]["readiness"]["queryable"] for r in resources
+                r["status"]["milestones"]["queryable"]["reached"] for r in resources
             ):
                 break
             assert time.monotonic() < deadline, str(resources) + server.debug_logs()
@@ -4769,10 +4779,10 @@ def test_numeric_algebraic_materializations_keep_exact_groups_and_inputs(
         deadline = time.monotonic() + 90
         while True:
             resource = call("GET", "/tables/numeric_groups/indexes/stats")
-            assert resource["status"]["readiness"]["state"] != "failed", (
+            assert resource["status"]["readiness_state"] != "failed", (
                 str(resource) + server.debug_logs()
             )
-            if resource["status"]["readiness"]["queryable"]:
+            if resource["status"]["milestones"]["queryable"]["reached"]:
                 break
             assert time.monotonic() < deadline, str(resource) + server.debug_logs()
             time.sleep(0.1)
@@ -4966,28 +4976,28 @@ def test_broad_native_text_windows_preserve_scores_ties_counts_and_hydration(
         deadline = time.monotonic() + 120
         while True:
             resource = call("GET", "/tables/paged_text/indexes/body_text")
-            assert resource["status"]["readiness"]["state"] != "failed", (
+            assert resource["status"]["readiness_state"] != "failed", (
                 str(resource) + server.debug_logs()
             )
             sortable = call("GET", "/tables/paged_text/indexes/all_text")
-            assert sortable["status"]["readiness"]["state"] != "failed", (
+            assert sortable["status"]["readiness_state"] != "failed", (
                 str(sortable) + server.debug_logs()
             )
             stored = call("GET", "/tables/paged_text/indexes/stored_text")
             assert stored["config"]["store_source"] is True, stored
-            assert stored["status"]["readiness"]["state"] != "failed", (
+            assert stored["status"]["readiness_state"] != "failed", (
                 str(stored) + server.debug_logs()
             )
             sparse = call("GET", "/tables/paged_text/indexes/sparse_native")
-            assert sparse["status"]["readiness"]["state"] != "failed", (
+            assert sparse["status"]["readiness_state"] != "failed", (
                 str(sparse) + server.debug_logs()
             )
             profile_index = call("GET", "/tables/profile_text/indexes/body_text")
-            assert profile_index["status"]["readiness"]["state"] != "failed", (
+            assert profile_index["status"]["readiness_state"] != "failed", (
                 str(profile_index) + server.debug_logs()
             )
             if all(
-                item["status"]["readiness"]["queryable"]
+                item["status"]["milestones"]["queryable"]["reached"]
                 for item in (resource, sortable, stored, sparse, profile_index)
             ):
                 break
@@ -5654,8 +5664,8 @@ def test_remote_transform_dependencies_bound_wide_candidate_sources(tmp_path):
         deadline = time.monotonic() + 120
         while True:
             index = call("GET", "/tables/wide_transform/indexes/body_text").json()
-            assert index["status"]["readiness"]["state"] != "failed", index
-            if index["status"]["readiness"]["queryable"]:
+            assert index["status"]["readiness_state"] != "failed", index
+            if index["status"]["milestones"]["queryable"]["reached"]:
                 break
             assert time.monotonic() < deadline, str(index) + server.debug_logs()
             time.sleep(0.1)
@@ -5790,8 +5800,8 @@ def test_published_parquet_skewed_files_share_row_groups_and_stream_in_order(tmp
         deadline = time.monotonic() + 180
         while True:
             index = call("GET", "/tables/skew_scan/indexes/body_text")
-            assert index["status"]["readiness"]["state"] != "failed", index
-            if index["status"]["readiness"]["queryable"]:
+            assert index["status"]["readiness_state"] != "failed", index
+            if index["status"]["milestones"]["queryable"]["reached"]:
                 break
             assert time.monotonic() < deadline, str(index) + server.debug_logs()
             time.sleep(0.1)
@@ -6698,11 +6708,10 @@ def test_native_configuration_cohorts_and_group_directories_survive_restart(
         for name in (*text_names, "stats"):
             while True:
                 resource = call("GET", f"/tables/native_cohorts/indexes/{name}")
-                readiness = resource["status"]["readiness"]
-                assert readiness["state"] != "failed", (
+                assert resource["status"]["readiness_state"] != "failed", (
                     str(resource) + server.debug_logs()
                 )
-                if readiness["queryable"]:
+                if resource["status"]["milestones"]["queryable"]["reached"]:
                     break
                 assert time.monotonic() < deadline, str(resource) + server.debug_logs()
                 time.sleep(0.1)

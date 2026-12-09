@@ -1,0 +1,17 @@
+mode,clip,tokens,trial,split,ids_i32le_sha256,matched_forced,first_four_colors_correct,answer,count,matching_distinct_stock,decode_ms,process_s,prompt_positions,prompt_i64le_sha256,dispatch,matching_ordered_positions,source,time_mode,warp_split_activation_logged
+quality,forward,16,0,0,0b3d9efb477b7eaf562f9690a42c2f2df47d866efd449341e72104ea71c3a0ed,,True,"Red, Blue, Yellow, Green<turn|><turn|>
+
+thought
+<channel|>Red,",16,0,299,7.2052,1757,66cd74aa09ff953003a332b873a55da60e103ec1e8dcfd0e0b4fecd06859aec7,"{""graph_capture_persistent_replays"": 11, ""launch_attention_gqa_decode_score_prework_serial"": 120, ""launch_attention_gqa_decode_score_prework_serial_hd256"": 100, ""launch_attention_gqa_decode_score_prework_serial_hd512"": 20}",16,standalone:fused-spatial-rms-rope,diagnostic_stage_logging,0
+quality,forward,16,0,1,0b3d9efb477b7eaf562f9690a42c2f2df47d866efd449341e72104ea71c3a0ed,,True,"Red, Blue, Yellow, Green<turn|><turn|>
+
+thought
+<channel|>Red,",16,0,211,6.64879,1757,66cd74aa09ff953003a332b873a55da60e103ec1e8dcfd0e0b4fecd06859aec7,"{""graph_capture_persistent_replays"": 11}",16,standalone:fused-spatial-rms-rope,diagnostic_stage_logging,1
+quality,reverse,16,0,0,87081939daf3e8ad5df027973edf260f934ecff357ea9fa007fb7309860f6f23,,True,"Green, Yellow, Blue, Red<turn|><turn|>
+
+thought
+<channel|>Green,",16,0,284,6.64406,1757,66cd74aa09ff953003a332b873a55da60e103ec1e8dcfd0e0b4fecd06859aec7,"{""graph_capture_persistent_replays"": 11, ""launch_attention_gqa_decode_score_prework_serial"": 120, ""launch_attention_gqa_decode_score_prework_serial_hd256"": 100, ""launch_attention_gqa_decode_score_prework_serial_hd512"": 20}",16,standalone:fused-spatial-rms-rope,diagnostic_stage_logging,0
+quality,reverse,16,0,1,87081939daf3e8ad5df027973edf260f934ecff357ea9fa007fb7309860f6f23,,True,"Green, Yellow, Blue, Red<turn|><turn|>
+
+thought
+<channel|>Green,",16,0,212,6.6391,1757,66cd74aa09ff953003a332b873a55da60e103ec1e8dcfd0e0b4fecd06859aec7,"{""graph_capture_persistent_replays"": 11}",16,standalone:fused-spatial-rms-rope,diagnostic_stage_logging,1

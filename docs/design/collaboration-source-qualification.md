@@ -8,7 +8,7 @@ release approval or evidence of a completed live sync.
 
 | Surface | Result |
 | --- | --- |
-| Portable sources | Full `go test -race ./...` passes, including the native `antfly-grep` contract |
+| Portable sources | Full `go test -race ./...` passes, including the native `grepaf` contract |
 | Colony | Full `go test ./...` passes; successful Google/Slack/Discord OAuth callbacks and Google partial-consent preservation additionally pass |
 | Cloud CLI and Go SDK | Full Go suite passes, including authorize → connected → resources → preview → create → queue for each provider |
 | Dashboard | Both source setup tests pass; TypeScript check passes |
@@ -94,7 +94,7 @@ browser, then `connections resources CONNECTION_ID --resource discord` and selec
 channels for preview/add. No bot token or guild ID should be entered by the user.
 
 Wait for an actual successful run and a searchable catalog publication. With normal
-Cloud context, run `antfly-grep --cloud --files`, then search the source alias for a
+Cloud context, run `grepaf --source all --files`, then search the source alias for a
 known message and attachment phrase. Confirm provenance and parent links. Repeat
 after a message/event edit and attachment removal; confirm old content disappears
 without affecting sibling sources. Revoke provider access and verify the source

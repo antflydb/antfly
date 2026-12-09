@@ -17,8 +17,8 @@ const program = @import("../../native_program.zig");
 const f = @import("antfly_tile").fexpr;
 pub const source_0 = program.render(
     \\// Exact gate_up publish phase; original arrays, nesting and barriers stay native.
-    \\#define TERMITE_MSL_BF16_GATE_UP_PUBLISH \
-    \\    "    TERMITE_FOR_UNROLL(uint r=0;r<2u;r++)TERMITE_FOR_UNROLL(uint c=0;c<2u;c++){\n" \
+    \\#define ANTFLY_MSL_BF16_GATE_UP_PUBLISH \
+    \\    "    ANTFLY_FOR_UNROLL(uint r=0;r<2u;r++)ANTFLY_FOR_UNROLL(uint c=0;c<2u;c++){\n" \
     \\    "        simdgroup_store(ag[r*2u+c],shared+(sr+r*8u)*32u+sc+c*8u,32u);\n" \
     \\    "        simdgroup_store(au[r*2u+c],shared+2048u+(sr+r*8u)*32u+sc+c*8u,32u);\n" \
     \\    "    }\n" \
@@ -32,6 +32,6 @@ pub const source_0 = program.render(
     \\    "    }\n"
     \\
 , .{
-    .activation = f.Emission{ .expr = f.acc.siluOf(), .source = .{ .silu = "termite_silu", .expand_silu = false }, .inputs = .{ .value = "gate", .bias = "", .gate = "", .residual = "" } },
+    .activation = f.Emission{ .expr = f.acc.siluOf(), .source = .{ .silu = "antfly_silu", .expand_silu = false }, .inputs = .{ .value = "gate", .bias = "", .gate = "", .residual = "" } },
     .multiply = f.Emission{ .expr = f.acc.times(.gate), .source = .{ .compact = true }, .inputs = .{ .value = "y", .bias = "", .gate = "up", .residual = "" } },
 });

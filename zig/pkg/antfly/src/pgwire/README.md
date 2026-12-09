@@ -345,6 +345,78 @@ Execute must preserve that shape, apply authorization on every resolution, and
 return its real transaction status. It must not infer that a canceled client
 request means an already committed mutation was rolled back.
 
+During a planned stop, the pgwire listener closes to new connections. Idle
+sessions and queued transactions receive a fatal `57P01` and can reconnect.
+Admitted transactions can commit or roll back within the remaining process
+shutdown deadline. An extended-query cycle can finish through Sync. Trusted
+gateways continue reading the completion witness after the fatal error. When
+the deadline expires, the server cancels and joins outstanding owners. A
+missing witness or an interrupted COMMIT still requires reconciliation.
+
+The density harness accepts `--two-tenant` to compare one authenticated
+principal's fixed-rate queries with another principal occupying all transaction
+slots. It reports time to first success, successful offer-to-completion latency,
+and refusals at the busy principal's waiter limit and with one fewer busy
+waiter. With no per-principal cap, those cases fill the global queue and leave
+one place free, respectively.
+
+The slot-turnover experiment runs two independent open-loop producers against
+the native standalone listener. One authenticated user offers transactions from
+16 connections and another offers one transaction every 500 ms across two connections. Each successful
+extended-query cycle holds one of four slots for 40 ms after BindComplete, then
+executes SELECT 1 and releases the slot at Sync. Eight waiter
+places are available. The benchmark rotates the order of four policies across
+rounds: FIFO, a per-principal ceiling of four waiters, round-robin grants across
+queued principals, and both changes together. Every policy can use every free
+slot. Each JSON result includes both principals' queue refusals, SQL execution
+errors by SQLSTATE, and local offer drops,
+successful offer-to-completion latency, total completed transactions per second,
+and mean idle slots calculated from cumulative native slot holding time. Throughput
+and occupancy cover the first offer through the last reply, including queue drain.
+Successful latency percentiles include only completed queries. Server errors
+are counted after Sync confirms that the connection returned to idle.
+
+To reproduce from the repository root in a worktree:
+
+```sh
+git apply zig/e2e/antfly/fixtures/pgwire_turnover.patch
+(cd zig && zig build antfly -Doptimize=Debug -Dstrip=true -j2)
+PYTHONPATH=zig/scripts uv run --project zig/e2e/antfly --with 'psycopg[binary]' \
+  python zig/e2e/antfly/bench_pgwire_turnover.py --binary zig/zig-out/bin/antfly
+git apply -R zig/e2e/antfly/fixtures/pgwire_turnover.patch
+```
+
+The patch enables the experimental disciplines and slot-time instrumentation
+in the benchmark binary. A normal build grants slots in FIFO order.
+When the waiter limit is 8 through 32, no authenticated principal can
+occupy more than the waiter limit minus two places.
+
+Add `--admission-experiment --rounds 3 --queries 12` to compare FIFO, the
+scan-based cap, and an equally sized cap backed by a preallocated waiter
+counter. All three grant execution slots in FIFO order. The matrix uses four
+slots and eight waiter places with 2 ms and 40 ms client holds. The single-user
+and two-user overload cases offer 160 queries/s from the busy user. The mixed
+control offers about 21 queries/s from the busy user. In both two-user cases,
+the low-rate user offers two queries/s. Each scenario runs every policy once
+per round, rotating their order. Use `--workload` and `--hold` to select an
+individual scenario.
+
+Each record includes the total and mean mutex acquisition and hold times across
+slot acquisition, wait, and release. The timed sections exclude condition
+waits and include time spent waking the next waiter. Native error names for
+40001 and XX000 are counted by SQLSTATE and frontend stage in the same record.
+Use successful p99 together with refusal and failure counts. Compare median
+total throughput against FIFO within each scenario.
+
+Use `--headroom-experiment --rounds 3 --hold long --queries 12` to compare
+FIFO, the scan-based half-cap, and the scan-based two-place headroom policy.
+The headroom matrix uses eight and 32 waiter places by default. All 40 busy
+workload sockets authenticate as the same principal, so they share the cap.
+They offer 400 queries/s in the single-principal and overload workloads, and
+about 21 queries/s in the mixed control. Both two-principal workloads offer two
+queries/s from the second principal. Each trial reports peak native queue
+depth and cap refusals to distinguish saturation from an underloaded queue.
+
 Native results can retain an owner release hook, which runs before the portal
 arena is reclaimed. This avoids a second full row copy while charging the native
 arena to the connection budget. The adapter joins native work before returning
@@ -408,12 +480,10 @@ envelope. Materialized SELECT and mutation RETURNING results use the same typed
 sink as blocking SQL operators. The result owner keeps cells alive until the
 protocol releases the result. HTTP SQL continues to request public JSON results.
 
-Private retained-read paging negotiates `application/vnd.antfly.sql-page.v2`
-through Accept. New peers exchange bounded native column blocks, preserving
+Private retained-read clients send `Accept: application/vnd.antfly.sql-page.v2`
+to select native paging on v0.3.x owners. Peers exchange bounded native column blocks, preserving
 array bounds, exact NUMERIC, missing fields, SQL NULL, JSON null, schema epochs,
-sequence numbers, and primary digests. Control messages and authentication are
-unchanged. An older owner can ignore Accept and return its existing JSON page;
-an older coordinator receives that legacy page shape from a new owner. SQL
+sequence numbers, and primary digests. Control messages use JSON. SQL
 requires a retained-read provider; a TableReadSource that implements only public
 NDJSON scans must add the native read capability before serving SQL. Public
 HTTP scan support alone cannot provide statement snapshot semantics.
@@ -426,9 +496,8 @@ stream can outlive its opening request.
 Retained pages keep decoded column blocks behind cell accessors. Coordinated
 merging leases source pages instead of deep-copying their payloads; output pages
 can survive cursor closure. Field mappings are compiled once per source layout.
-Peers negotiate ARP2/NCB2 for compact array payloads. ARP1/NCB1 is unchanged for
-old clients; a new client accepts the existing JSON response when an old owner
-ignores its v2 Accept header. Internal temporary spill records use compact
+ARP2 pages carry NCB2 blocks for compact array payloads. Internal temporary
+spill records use compact
 arrays too, borrowing only leased/page-owned input bytes.
 
 Primitive and text SQL arrays retain canonical storage bytes, with

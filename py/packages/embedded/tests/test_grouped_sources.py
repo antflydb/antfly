@@ -129,52 +129,50 @@ def test_grouped_sources_drive_downstream_graph(
                         "kind": "asset",
                         "source_artifact_name": "turns",
                         "content_type": "application/json",
-                        "producer_json": json.dumps(
-                            {
-                                "type": "generator",
-                                "config": {
-                                    "generator": {
-                                        "provider": "openai",
-                                        "api_key": "fixture",
-                                        "model": "gpt-4.1",
-                                        "url": f"http://127.0.0.1:{server.server_port}/v1",
-                                    },
-                                    "output_schema": {
-                                        "type": "object",
-                                        "properties": {
-                                            "entities": {
-                                                "type": "array",
-                                                "items": {
-                                                    "type": "object",
-                                                    "properties": {
-                                                        "id": {"type": "string"},
-                                                        "text": {"type": "string"},
-                                                        "label": {"type": "string"},
-                                                    },
-                                                    "required": ["id", "text", "label"],
-                                                    "additionalProperties": False,
+                        "producer": {
+                            "type": "generator",
+                            "config": {
+                                "generator": {
+                                    "provider": "openai",
+                                    "api_key": "fixture",
+                                    "model": "gpt-4.1",
+                                    "url": f"http://127.0.0.1:{server.server_port}/v1",
+                                },
+                                "output_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "entities": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "id": {"type": "string"},
+                                                    "text": {"type": "string"},
+                                                    "label": {"type": "string"},
                                                 },
-                                            },
-                                            "relations": {
-                                                "type": "array",
-                                                "items": {
-                                                    "type": "object",
-                                                    "properties": {
-                                                        "source": {"type": "string"},
-                                                        "target": {"type": "string"},
-                                                        "type": {"type": "string"},
-                                                    },
-                                                    "required": ["source", "target", "type"],
-                                                    "additionalProperties": False,
-                                                },
+                                                "required": ["id", "text", "label"],
+                                                "additionalProperties": False,
                                             },
                                         },
-                                        "required": ["entities", "relations"],
-                                        "additionalProperties": False,
+                                        "relations": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "source": {"type": "string"},
+                                                    "target": {"type": "string"},
+                                                    "type": {"type": "string"},
+                                                },
+                                                "required": ["source", "target", "type"],
+                                                "additionalProperties": False,
+                                            },
+                                        },
                                     },
+                                    "required": ["entities", "relations"],
+                                    "additionalProperties": False,
                                 },
-                            }
-                        ),
+                            },
+                        },
                     }
                 )
                 table.add_index(

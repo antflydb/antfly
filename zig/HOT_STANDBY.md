@@ -649,7 +649,7 @@ requires `Authorization: Bearer <token>` on typed `/admin/v1/standby` routes. He
 checks and node-to-node `/internal/v1` replication traffic are separate from
 this control-plane auth path. The operator should read its outbound bearer token
 from `spec.highAvailability.admin.tokenEnvVar`, defaulting to
-`ANTFLY_HA_ADMIN_TOKEN`, and the Antfly pods should receive the same token
+`ANTFLY_STANDBY_ADMIN_TOKEN`, and the Antfly pods should receive the same token
 through `spec.highAvailability.runtime.adminTokenEnvVar`, with pod injection
 from `spec.highAvailability.runtime.adminTokenSecretRef` or `spec.standalone.envFrom`.
 When `adminTokenSecretRef` is used, the referenced Secret key should be required
@@ -658,15 +658,12 @@ should inject both process environments from Secrets; the operator should not
 need direct Secret read permissions merely to call the HA admin API.
 For human or break-glass operations, `antfly standby --admin-url <url> <command>`
 resolves the bearer token from the environment variable named by
-`--admin-token-env` (default `ANTFLY_STANDBY_ADMIN_TOKEN`, falling back to
-`ANTFLY_HA_ADMIN_TOKEN`, when one of those variables is set) and sends it to
-the typed admin routes. `ANTFLY_STANDBY_ADMIN_URL` (falling back to
-`ANTFLY_HA_ADMIN_URL`) supplies the default admin URL when no target flag is
+`--admin-token-env` (default `ANTFLY_STANDBY_ADMIN_TOKEN`) and sends it to
+the typed admin routes. `ANTFLY_STANDBY_ADMIN_URL` supplies the default admin URL when no target flag is
 given. On the node itself, `antfly standby --data-dir <dir> <command>` opens
 the local hot-standby state under `<dir>/standby/` (or a pre-0.3 `<dir>/ha/`
 tree) directly and reads the log identity from the files, so no path or
-identity flags are needed. The `--ha-url`, `--ha-token-env`, and `--ha-*`
-identity spellings remain accepted as aliases, and the `--` separator before
+identity flags are needed. The `--` separator before
 the command is optional. Do not add a raw token CLI flag; tokens should not be
 exposed through process argv.
 If the operator ever uses a CLI-backed HA admin Job for compatibility or
@@ -674,7 +671,7 @@ pod-local workflows against an authenticated admin endpoint, it should pass
 `--admin-token-env` only when `spec.highAvailability.admin.tokenEnvVar` is
 explicitly configured and should inject that variable into the Job with
 `spec.highAvailability.admin.envFrom`. Direct operator SDK calls may continue to
-default to `ANTFLY_HA_ADMIN_TOKEN` from the operator process environment.
+default to `ANTFLY_STANDBY_ADMIN_TOKEN` from the operator process environment.
 
 The admin API is node-local even though it is typed and operator-facing. The
 operator must choose the target node deliberately:
@@ -851,105 +848,15 @@ tests, black-box e2e, operator e2e, and crash/simulation coverage.
 
 ## Operator CLI and Configuration
 
-This section records the design of the `antfly standby` command (`antfly ha`
-is a deprecated alias) and the `hot_standby` config section (the deprecated
-`ha` key is still read) as they exist after the v0.3 naming pass. The goal was
-the PostgreSQL shape: identity and paths are written once, tools derive
-everything else from the data directory or the config file, and the verbs an
-operator types match the vocabulary of `pg_ctl promote`, `pg_rewind`, `repmgr
-standby follow`, and `patronictl switchover`. The four availability modes are
-summarized in `STORAGE.md`, and hot standby is the only one with
-hand-operated verbs.
-
-### Naming
-
-The command, config section, and admin API used the noun `ha` through v0.2.x.
-That was ambiguous: Raft replication, Lite's fsync durability, and serverless
-object storage are also availability stories, and `STORAGE.md` lists all four.
-This release renames the surface to **`standby`**:
-
-| Surface | Before | Now |
-|---|---|---|
-| CLI | `antfly ha` | `antfly standby` (`ha` kept as a hidden alias for one minor) |
-| Config section | `ha:` | `hot_standby:` (covers both roles; PostgreSQL's `hot_standby` is the precedent; `ha:` is still read) |
-| Admin API | `/admin/v1/ha/...`, `/ha/v1/health`, `/ha/v1/ready` | `/admin/v1/standby/...`, `/standby/v1/health`, `/standby/v1/ready`; old paths served as aliases for one minor |
-| Schemas and SDKs | `HAIdentity`, `HAFenceReceipt`, `HAStandbySnapshot`, ... | `StandbyIdentity`, `StandbyFenceReceipt`, `StandbySnapshot`, ... |
-| Operator CRD | `spec.highAvailability` | unchanged; a CRD field rename needs a new API version and conversion, and `highAvailability` remains a sensible umbrella |
-| Admin token env | `ANTFLY_HA_ADMIN_TOKEN` | `ANTFLY_STANDBY_ADMIN_TOKEN` added as the preferred name; `ANTFLY_HA_ADMIN_TOKEN` still works as a fallback |
-| Metrics | subsystem `ha` | `standby`, dual-emitted during the deprecation window |
-| Internal replication API | `/internal/v1/ha/replication/...`, `HAIdentity`, `HAReplicationFrame`, ... | `/internal/v1/standby/replication/...`, `StandbyIdentity`, `StandbyReplicationFrame`, ...; the old prefix is served as an alias and a new standby falls back to it once when its primary still runs 0.2, so either side may be upgraded first |
-| Internal package | `storage/ha` | `storage/hot_standby` (`storage.hot_standby` in Zig; test names and build steps follow: `antfly-storage-hot-standby-test`) |
-| Server flags | `antfly standalone --ha-primary-log`, `--ha-standby-log`, `--ha-cluster-id`, ... | `--hot-standby-primary-log`, `--hot-standby-log`, `--hot-standby-cluster-id`, ...: `--ha-standby-X` becomes `--hot-standby-X` (the role segment collapses like the routes), `--ha-primary-X` becomes `--hot-standby-primary-X`, every other `--ha-X` becomes `--hot-standby-X`; the `--ha-*` spellings stay as aliases for one minor and the operator keeps generating them until its minimum server has the new ones |
-| Data directory | `<data-dir>/ha/{primary.wal,slots,standby.wal,standby-progress.wal,fence.wal}` | `<data-dir>/standby/{primary.wal,slots,log.wal,progress.wal,fence.wal}`; `antfly standby --data-dir` prefers the new tree and falls back to an existing `ha/` tree; a 0.3 server migrates an `ha/` tree to `standby/` once at startup when its flags point at the new tree, and the operator switches a cluster's default pod paths to `/antflydb/standby/` once it has seen the cluster's nodes speak the 0.3 admin API (`status.haStatus.dataLayout`) |
-| Server metrics | `antfly_ha_*` | `antfly_standby_*`, dual-emitted with the old names for one minor |
-| OpenAPI tags | `ha`, `ha-replication` ("HA Replication") | `standby`, `standby-replication` ("Hot Standby", "Hot Standby Replication") |
-| Config schemas | `HotStandbyPrimaryRoleConfig`, `HotStandbyStandbyRoleConfig` | `HotStandbyPrimaryConfig`, `HotStandbyStandbyConfig` (mirror the `hot_standby.primary` / `hot_standby.standby` keys) |
-| Command source | `cmd/ha.zig`, `antfly.ha`, test root `ha cmd` | `cmd/standby.zig`, `antfly.hot_standby`, test root `standby cmd` |
-
-`replication` was considered and rejected because it already names three
-different things in Antfly: `replication_factor` (Raft replicas of a shard),
-`replication_sources` and the `ReplicationSource*` schemas (CDC from
-PostgreSQL), and the replication slots and log of this feature. A user who
-sets `replication_sources` on a table and then runs `antfly replication
-status` would reasonably assume they are the same mechanism. `standby` is the
-one noun nothing else uses, it is what PostgreSQL's documentation calls the
-feature, and it already matches the CRD (`spec.highAvailability.standbys`),
-the schemas, and this document's filename. The verbs read as they do in
-repmgr: `antfly standby promote`, `antfly standby follow`, `antfly standby
-switchover`.
-
-### Compatibility
-
-The old CLI name (`antfly ha`), the old config key (`ha:`), the old admin API
-paths (`/admin/v1/ha/...`, `/ha/v1/health`, `/ha/v1/ready`), and the old
-environment variable names (`ANTFLY_HA_ADMIN_URL`, `ANTFLY_HA_ADMIN_TOKEN`)
-all continue to work for one minor release and are scheduled for removal in
-0.4. Every client negotiates rather than assuming: the CLI, a replicating
-standby, and the Kubernetes operator (Go SDK `PathStyleAuto`, the operator's
-`--standby-admin-path-style=auto` default) send the canonical path first and fall
-back to the old spelling once on an unrouted 404, remembering the answer per
-peer. Either side of a primary/standby pair, or of an operator/server pair,
-can therefore be upgraded first. The operator reads its own token from
-`ANTFLY_STANDBY_ADMIN_TOKEN` with `ANTFLY_HA_ADMIN_TOKEN` as the fallback; the
-variable it injects into managed pods keeps the old default name, because that
-is a CRD-visible default and renaming it would roll every cluster.
+Use the v0.4 standby command and server flags. Set the operator and pod admin token environments before rolling the server. The [v0.4 migration record](../docs/design/v04-public-contract.md) lists the public renames and the mixed-version replication and disk upgrade contracts.
 
 ### Target resolution
 
-Every `antfly standby` invocation (`antfly ha` is a deprecated alias) resolves
-exactly one target before the verb runs. Local targets open the node's WAL,
-slot store, and fence store directly and are meant for a stopped node or
-break-glass repair; remote targets speak to a running node's
-`/admin/v1/standby` API (the old `/admin/v1/ha` path is served as an alias)
-and are the normal path. Precedence, highest first:
+1. Pass an explicit remote target with `--admin-url`, or open local WALs with `--data-dir` or explicit local handles.
+2. Set `ANTFLY_STANDBY_ADMIN_URL` for the default remote target. Set `ANTFLY_STANDBY_ADMIN_TOKEN` or pass the variable's name with `--admin-token-env`.
+3. Pass `--config` to read `hot_standby.admin.url`, paths and identity from the server configuration.
 
-1. Explicit flags: `--admin-url` (remote) or any local handle flag
-   (`--primary-log`, `--standby-log`, `--fence-wal`, ...). The `--ha-*` spellings
-   are accepted as aliases.
-2. Environment: `ANTFLY_STANDBY_ADMIN_URL` (falling back to the deprecated
-   `ANTFLY_HA_ADMIN_URL`) supplies a remote target when no flag chose one;
-   `ANTFLY_STANDBY_ADMIN_TOKEN` (falling back to `ANTFLY_HA_ADMIN_TOKEN`), when
-   set, supplies the token variable for any remote target that lacks
-   `--admin-token-env`. This follows the `ANTFLY_URL`/`ANTFLY_TOKEN` convention
-   of the data-plane CLI.
-3. Config file: `--config <file>` reads the server's `hot_standby` section (the
-   deprecated `ha` section is still read). If it names
-   `hot_standby.admin.url`, the command is remote, because a node with a
-   configured admin endpoint is expected to be running and to own its files.
-   Otherwise the section's paths and identity become local handles.
-   `hot_standby.admin.token_env` fills the token variable for any remote
-   target.
-4. Data directory: `--data-dir <dir>` opens whatever HA state exists under
-   `<dir>/ha/` (see the layout below). Nothing is created; a directory with no
-   HA state is an error rather than an empty database.
-
-Local handles and `--data-dir` always win over a remote default, so a
-configured or environment-supplied admin URL can never turn a local-file
-command into an HTTP call by surprise. Raw token flags (`--admin-token`,
-`--token`, `--*-token-file`) are refused at parse time; tokens reach the CLI
-only through the environment. The literal `--` before the verb, which older
-scripts and the operator's generated command lines still emit, is accepted and
-ignored.
+Explicit local targets take precedence over remote defaults. The local command can open files in both the current and legacy directory layouts.
 
 ### Identity
 
@@ -1001,28 +908,7 @@ finishes it. Paths whose parent is not named `standby` are never touched, so
 custom layouts are unaffected. `antfly standby --data-dir` never migrates; it
 only reads.
 
-The Kubernetes operator drives the switch. It records the layout it renders
-into pod arguments in `status.haStatus.dataLayout` (`ha` or `standby`) and
-never moves it back. Because a status write can fail after the StatefulSet was
-already updated, the rendered StatefulSet is the source of truth: the pod
-template carries the annotation `antfly.io/hot-standby-data-layout`, written
-in the same update as the arguments, and an undecided status is recovered
-from that annotation (or from `/antflydb/standby/` in the rendered arguments)
-before the operator would ever fall back to `ha`. A brand-new cluster gets
-`standby` immediately, where brand-new means no StatefulSet AND no surviving
-volume claim (a PVC named `<claim template>-<StatefulSet>-<ordinal>` carrying
-the cluster's `app.kubernetes.io/instance` label): a StatefulSet can be deleted
-and recreated while its volume, and the `ha/` tree on it, survive. An existing
-cluster, or a surviving volume, stays on `ha` until the operator's admin
-client has negotiated the canonical `/admin/v1/standby` path style with one of
-its nodes, which proves the nodes run a server that has the migration; it then
-flips the status, emits a `HotStandbyLayoutStandby` event, and the next pod
-rollout carries the new paths, at which point each node migrates its own
-volume on start. Explicit
-`spec.highAvailability.runtime.*Path` overrides are rendered as given and are
-never migrated by the operator. Server flags stay on the `--ha-*` spellings in
-generated arguments until the operator's minimum server is 0.3, because every
-supported server accepts those.
+Colony renders the canonical volume paths for both supported server versions. Explicit runtime paths take precedence.
 
 Role is inferred from which files exist: primary if `primary.wal` and `slots`
 are present, standby if `log.wal` and `progress.wal` (or their legacy names)
@@ -1036,9 +922,7 @@ same lock; `rewind` runs against a stopped node with an explicit
 ### The `hot_standby` config section
 
 `specs/openapi/antfly/config.yaml` defines `HotStandbyConfig`, mirrored
-one-to-one onto the `antfly standalone --hot-standby-*` flags (the `--ha-*`
-spellings remain aliases for one minor release). The section is named
-`hot_standby:`; the deprecated `ha:` key is still read for one minor release:
+one-to-one onto the `antfly standalone --hot-standby-*` flags.
 
 ```yaml
 hot_standby:
@@ -1145,7 +1029,7 @@ catches up, or promote with `force` knowingly. The CLI prints each step's
 typed receipt so the sequence is auditable, and `--dry-run` stops after
 preflight. Two limits remain and are listed under Open work: the demoted
 primary keeps running in the primary role until it is restarted with
-`ha.standby.*` configuration (the operator does this by rolling the pod), at
+`hot_standby.standby.*` configuration (the operator does this by rolling the pod), at
 which point its pending rewind runs, and the Kubernetes operator does not yet
 plan a switchover itself.
 
@@ -1413,7 +1297,7 @@ decoding go through the SDK wrapper.
 
 Authenticated admin endpoints work by having the operator read a bearer token
 from a configured process environment variable, defaulting to
-`ANTFLY_HA_ADMIN_TOKEN`, injected into the operator pod from a Secret without
+`ANTFLY_STANDBY_ADMIN_TOKEN`, injected into the operator pod from a Secret without
 requiring broad direct Secret read permissions. Runtime-side admin auth is
 passed via `--admin-token-env` from
 `spec.highAvailability.runtime.adminTokenEnvVar`; Antfly pods receive the same
@@ -1608,17 +1492,13 @@ described in [Implementation](#implementation):
   the Colony operator HA runbook, but further work to
   make edge cases boring (for example, richer degraded-state guidance) can
   continue without changing the core contract.
-- **Operator flag spellings**: the operator still generates the `--ha-*`
-  server flags (aliases every supported server accepts). Switch to
-  `--hot-standby-*` once the operator's minimum server is 0.3; the data layout
-  already switches per cluster via `status.haStatus.dataLayout`.
 - **Operator-planned switchover**: `antfly standby switchover` composes the planned
   sequence from typed routes, but the Kubernetes operator still plans only
   failover; a `spec`-driven planned switchover that reuses the same steps and
   the new `standby/upstream` route is the next automation step.
 - **Role change without restart**: a demoted primary stays in the primary
   role, still owning its replication log, until it restarts with
-  `ha.standby.*` configuration; only then can its rewind run. A runtime role
+  `hot_standby.standby.*` configuration; only then can its rewind run. A runtime role
   switch would need the promotion handoff machinery to run in reverse and a
   way to hand the log from the primary owner to the rewind path.
 - **Drain endpoint**: the switchover relies on fencing to stop writes and then

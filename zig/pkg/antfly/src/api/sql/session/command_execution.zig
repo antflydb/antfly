@@ -132,7 +132,12 @@ pub const Controller = struct {
             try self.check();
             var owned = try self.load(a);
             defer owned.deinit();
-            if (owned.value.recovery or owned.value.phase == .retired) return error.SqlConnectionNotFound;
+            if (owned.value.recovery or owned.value.phase == .retired) {
+                if (owned.value.failure) |failure| return switch (failure) {
+                    inline else => |tag| @field(anyerror, @tagName(tag)),
+                };
+                return error.SqlConnectionNotFound;
+            }
             if (owned.value.phase == .idle and owned.value.pending == null) return;
             if (owned.value.phase != .registering and !(owned.value.body_skipped and (owned.value.phase == .beginning or owned.value.phase == .finishing)) and !(owned.value.phase == .idle and owned.value.pending != null and owned.value.pending.?.operation == .renew)) return error.SqlConnectionBusy;
             try self.advance(a, owned.value);
@@ -347,16 +352,23 @@ pub const Loan = struct {
 pub const Native = struct {
     server: *@import("../../http_server.zig").ApiHttpServer,
     context: @import("antfly_local_sources").api_operation.RequestContext,
+    pub fn enroll(self: *Native, a: A, owner: Controller, database: []const u8) !void {
+        const prior_context = self.context;
+        defer self.context = prior_context;
+        self.context = try foregroundContext(prior_context);
+        try owner.enroll(a, database);
+    }
+
     pub fn awaitRetirement(self: *Native, a: A, controller_value: Controller) !void {
         const prior_context = self.context;
         defer self.context = prior_context;
-        self.context = try retirementContext(prior_context);
+        self.context = try foregroundContext(prior_context);
         try controller_value.awaitRetirement(a);
     }
-    fn retirementContext(request: @import("antfly_local_sources").api_operation.RequestContext) !@import("antfly_local_sources").api_operation.RequestContext {
+    fn foregroundContext(request: @import("antfly_local_sources").api_operation.RequestContext) !@import("antfly_local_sources").api_operation.RequestContext {
         var context = try request.platformDeadline();
         context.deadline_io = null;
-        // Normalize once for the whole close; individual child RPCs cannot
+        // Normalize once for the whole foreground operation; individual child RPCs cannot
         // renew this budget. Requests without a deadline get a bounded fallback.
         context.deadline_ns = context.deadline_ns orelse
             (@import("antfly_platform").time.monotonicNs() +|
@@ -377,8 +389,9 @@ pub const Native = struct {
     }
     fn controlContext(self: *Native) !@import("antfly_local_sources").api_operation.RequestContext {
         var context = try self.context.platformDeadline();
-        const deadline = @import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s;
-        context.deadline_ns = @min(context.deadline_ns orelse deadline, deadline);
+        // Enrollment and retirement already own an absolute deadline. A child
+        // lock admission queues on that same budget under concurrent opens.
+        context.deadline_ns = context.deadline_ns orelse (@import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s);
         return context;
     }
     fn retireTemporary(raw: *anyopaque, a: A, prior: source.Record) anyerror!source.TemporaryProgress {
@@ -411,11 +424,13 @@ pub const Native = struct {
 test "SQL relation lifetime foreground close retains an absolute inherited deadline and bounds missing budgets" {
     const time = @import("antfly_platform").time;
     const before = time.monotonicNs();
-    const inherited = before +| std.time.ns_per_s;
-    const request = try Native.retirementContext(.{ .deadline_ns = inherited });
+    const inherited = before +| 5 * std.time.ns_per_s;
+    const request = try Native.foregroundContext(.{ .deadline_ns = inherited });
     try std.testing.expectEqual(@as(?u64, inherited), request.deadline_ns);
+    var native: Native = .{ .server = undefined, .context = request };
+    try std.testing.expectEqual(request.deadline_ns, (try native.controlContext()).deadline_ns);
     const io = std.testing.io;
-    const fallback = try Native.retirementContext(.{ .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io) });
+    const fallback = try Native.foregroundContext(.{ .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io) });
     try std.testing.expect(fallback.deadline_io == null);
     const budget = @as(u64, (@import("../../../pgwire/protocol.zig").Limits{}).statement_timeout_ms) * std.time.ns_per_ms;
     try std.testing.expect(fallback.deadline_ns.? >= before +| budget);
@@ -442,7 +457,7 @@ pub const Request = struct {
             defer connection.deinit();
             // Publish registration before taking a body. Lost registration
             // replies may resume only native control, never execute SQL twice.
-            try owner.enroll(server.alloc, connection.value.database);
+            try self.native.enroll(server.alloc, owner, connection.value.database);
         }
         try server.ensureSqlCommandUpkeep();
         var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(std.crypto.hash.Blake3.init(.{}), &.{});

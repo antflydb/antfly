@@ -189,7 +189,7 @@ pub fn storageEligible(req: anytype) bool {
 }
 pub fn sourceStorageEligible(req: anytype) bool {
     return req.include_stored and
-        req.document_authority_mode == .none and req.return_mode == .parent and
+        req.document_authority_mode == .none and (req.return_mode == .parent or req.return_mode == .member) and
         !req.hasHitEvaluation() and req.evaluation_json.len == 0 and
         req.reranker == null and req.pruner == null and req.highlight == null and
         req.graph_queries.len == 0 and req.graph_metric_queries.len == 0 and req.graph_metric_rerank == null and

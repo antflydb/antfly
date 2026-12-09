@@ -133,13 +133,13 @@ func TestSourceNativeMultimodalIntegration(t *testing.T) {
 			origin.Config.Handler = service
 			publisher := &Publisher{Endpoint: endpoint, Client: &http.Client{Transport: smokeDiagnosticTransport{t}}}
 			producer, _ := json.Marshal(map[string]any{"type": "document_extraction", "config": test.config})
-			enrichments := []any{map[string]any{"name": "native_units", "kind": "asset", "template": "{{content.resource.uri}}", "content_type": "application/json", "producer_json": string(producer)}}
+			enrichments := []any{map[string]any{"name": "native_units", "kind": "asset", "template": "{{content.resource.uri}}", "content_type": "application/json", "producer": json.RawMessage(producer)}}
 			artifact := "native_units"
 			if test.name == "summary" {
 				artifact = "summaries"
-				enrichments = []any{map[string]any{"name": "native_units", "kind": "asset", "template": "{{content.text}}", "producer_json": `{"type":"copy"}`}}
+				enrichments = []any{map[string]any{"name": "native_units", "kind": "asset", "template": "{{content.text}}", "producer": json.RawMessage(`{"type":"copy"}`)}}
 				summaryProducer, _ := json.Marshal(map[string]any{"type": "generator", "config": map[string]any{"generator": map[string]any{"provider": "openai", "model": "gpt-4o-mini", "url": inference.URL + "/v1", "api_key": "fixture"}, "output": "json_schema", "output_schema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}, "required": []string{"text"}, "additionalProperties": false}}})
-				enrichments = append(enrichments, map[string]any{"name": artifact, "kind": "asset", "source_artifact_name": "native_units", "content_type": "application/json", "producer_json": string(summaryProducer)})
+				enrichments = append(enrichments, map[string]any{"name": artifact, "kind": "asset", "source_artifact_name": "native_units", "content_type": "application/json", "producer": json.RawMessage(summaryProducer)})
 			}
 			_, err = publisher.call(t.Context(), "POST", tablePath(table), map[string]any{"num_shards": 1, "indexes": map[string]any{"unit_text": map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": artifact, "field": "text"}}, "enrichments": enrichments}}})
 
@@ -173,9 +173,9 @@ func TestSourceNativeMultimodalIntegration(t *testing.T) {
 				require.NoError(t, json.Unmarshal([]byte(detail.ManifestJSON), &state))
 				require.Equal(t, 1, state.IncompleteUnits)
 				file := filepath.Join(t.TempDir(), "grep.json")
-				config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{"user:self"}, "tables": []any{map[string]any{"name": test.name, "table": table, "fields": CanonicalDocumentFields(), "streams": []TextStream{{Name: test.name, Artifact: "native_units", Index: "unit_text", Field: "text", Default: true}}}}}
+				config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{"user:self"}, "tables": []any{map[string]any{"name": test.name, "table": table, "fields": CanonicalDocumentFields(), "streams": []SearchStream{{Name: test.name, Artifact: "native_units", Index: "unit_text", Field: "text", Default: true}}}}}
 				require.NoError(t, writeJSON(file, config, 1<<20))
-				if binary := os.Getenv("ANTFLY_GREP_TEST_BINARY"); binary != "" {
+				if binary := os.Getenv("GREPAF_TEST_BINARY"); binary != "" {
 					output, err := exec.CommandContext(t.Context(), binary, "--table-config", file, "--json", test.term).CombinedOutput()
 					var exit *exec.ExitError
 					require.ErrorAs(t, err, &exit, string(output))
@@ -189,17 +189,19 @@ func TestSourceNativeMultimodalIntegration(t *testing.T) {
 					return false
 				}
 				var status struct {
-					Status struct{ Readiness struct{ Complete bool } }
+					Status struct {
+						Milestones struct{ Complete struct{ Reached bool } }
+					}
 				}
-				return json.Unmarshal(raw, &status) == nil && status.Status.Readiness.Complete
+				return json.Unmarshal(raw, &status) == nil && status.Status.Milestones.Complete.Reached
 			}, 90*time.Second, 250*time.Millisecond)
 			if test.name == "summary" {
 				require.Positive(t, summaries.Load(), "native generation must actually run")
 			}
 
-			if binary := os.Getenv("ANTFLY_GREP_TEST_BINARY"); binary != "" {
+			if binary := os.Getenv("GREPAF_TEST_BINARY"); binary != "" {
 				file := filepath.Join(t.TempDir(), "grep.json")
-				config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{"user:self"}, "page_size": 1, "tables": []any{map[string]any{"name": test.name, "table": table, "fields": CanonicalDocumentFields(), "source_filter": json.RawMessage(SourceFilter(source.ID)), "streams": []TextStream{{Name: test.name, Artifact: artifact, Index: "unit_text", Field: "text", Purpose: test.purpose, Default: true, Generated: test.name == "image" || test.name == "summary", Boundary: "unit", LocationField: "provenance"}}}}}
+				config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{"user:self"}, "page_size": 1, "tables": []any{map[string]any{"name": test.name, "table": table, "fields": CanonicalDocumentFields(), "source_filter": json.RawMessage(SourceFilter(source.ID)), "streams": []SearchStream{{Name: test.name, Artifact: artifact, Index: "unit_text", Field: "text", Purpose: test.purpose, Default: true, Generated: test.name == "image" || test.name == "summary", Boundary: "unit", LocationField: "provenance"}}}}}
 				require.NoError(t, writeJSON(file, config, 1<<20))
 				output, err := exec.CommandContext(t.Context(), binary, "--table-config", file, "--json", test.term).CombinedOutput()
 				require.NoError(t, err, string(output))

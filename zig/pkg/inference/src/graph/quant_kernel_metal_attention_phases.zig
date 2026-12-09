@@ -27,7 +27,7 @@ pub const Owner = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         for (phases) |phase| {
-            try out.appendSlice(allocator, "#define TERMITE_MSL_ATTENTION_");
+            try out.appendSlice(allocator, "#define ANTFLY_MSL_ATTENTION_");
             for (phase.name) |c| try out.append(allocator, std.ascii.toUpper(c));
             try out.appendSlice(allocator, " \\\n");
             const quoted = try gpu.quoteMetalIndented(allocator, phase.source, 4);

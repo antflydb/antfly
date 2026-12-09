@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Advanced search examples for Antfly SDK."""
 
-from typing import cast
-
 from antfly import AntflyClient
 from antfly.client_generated.models.query_hits_total import QueryHitsTotal
 from antfly.client_generated.models.query_hits_total_relation import QueryHitsTotalRelation
@@ -29,24 +27,30 @@ def main():
     # Create articles table with vector index
     client.create_table(
         name="articles",
-        num_shards=2,
+        num_shards=1,
         indexes={
+            "article_text": {"type": "full_text"},
             "content_embedding": {
+                "type": "embeddings",
+                "field": "content",
                 "dimension": 384,
-                "embedder_config": {"provider": "openai", "model": "text-embedding-3-small"},
-            }
+                "embedder": {"provider": "openai", "model": "text-embedding-3-small", "dimensions": 384},
+            },
         },
         schema={
-            "key": "article_id",
-            "document_types": {
+            "default_type": "article",
+            "document_schemas": {
                 "article": {
-                    "fields": {
-                        "title": {"type": "string"},
-                        "content": {"type": "string"},
-                        "author": {"type": "keyword"},
-                        "tags": {"type": "array"},
-                        "published_date": {"type": "time"},
-                        "views": {"type": "int"},
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string"},
+                            "content": {"type": "string"},
+                            "author": {"type": "string", "x-antfly-types": ["keyword"]},
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                            "published_date": {"type": "string", "format": "date-time"},
+                            "views": {"type": "integer", "x-antfly-field": {"type": "number", "sortable": True}},
+                        },
                     }
                 }
             },
@@ -56,6 +60,7 @@ def main():
     # Insert articles
     client.batch(
         table="articles",
+        sync_level="full_index",
         inserts={
             "article:001": {
                 "title": "Introduction to Machine Learning",
@@ -86,35 +91,35 @@ def main():
 
     # Full-text search
     print("\n1. Full-text search for 'neural networks':")
-    results = client.query(
-        table="articles", full_text_search={"query": "neural networks", "fields": ["title", "content"]}, limit=5
-    )
+    results = client.query(table="articles", full_text_search={"match": "neural networks", "field": "content"}, limit=5)
     print_results(results)
 
     # Faceted search
     print("\n2. Search with facets (aggregations):")
     results = client.query(
         table="articles",
-        full_text_search={"query": "ai"},
-        facets={"authors": {"field": "author", "size": 10}, "tags": {"field": "tags", "size": 20}},
+        aggregations={
+            "authors": {"type": "terms", "field": "author", "size": 10},
+            "tags": {"type": "terms", "field": "tags", "size": 20},
+        },
         limit=10,
     )
     print_results(results)
     if not isinstance(results.responses, Unset):
         result = results.responses[0]
-        if result.facets:
+        if not isinstance(result.aggregations, Unset):
             print("  Facets:")
-            for facet_name, facet_data in result.facets.additional_properties.items():
-                print(f"    {facet_name}:")
-                if facet_data.terms:
-                    for term in facet_data.terms:
-                        print(f"      - {term.term}: {term.count}")
+            for name, aggregation in result.aggregations.additional_properties.items():
+                print(f"    {name}:")
+                if not isinstance(aggregation.buckets, Unset):
+                    for bucket in aggregation.buckets:
+                        print(f"      - {bucket.key}: {bucket.doc_count}")
 
     # Range queries
     print("\n3. Articles with high view count (>1000):")
     results = client.query(
         table="articles",
-        filter_query={"range": {"views": {"min": 1000}}},
+        filter_query={"range": {"field": "views", "min": 1000, "inclusive_min": False}},
         order_by=[{"field": "views", "desc": True}],  # Descending order
         limit=10,
     )
@@ -134,7 +139,7 @@ def main():
     print("\n5. Hybrid search (full-text + semantic):")
     results = client.query(
         table="articles",
-        full_text_search={"query": "machine learning"},
+        full_text_search={"match": "machine learning", "field": "content"},
         semantic_search="practical applications of AI",
         indexes=["content_embedding"],
         limit=5,
@@ -155,7 +160,7 @@ def print_results(results):
             print(f"  Found {format_hits_total(result.hits.total)} results:")
             for i, hit in enumerate(result.hits.hits, 1):
                 if not isinstance(hit.field_source, Unset):
-                    source = cast(dict, hit.field_source)
+                    source = hit.field_source.additional_properties
                     print(f"    {i}. {source.get('title')} (score: {hit.field_score:.3f})")
                     print(f"       Author: {source.get('author')}, Views: {source.get('views')}")
         else:

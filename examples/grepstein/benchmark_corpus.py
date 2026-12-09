@@ -163,7 +163,7 @@ def run(args):
                                 "kind": "asset",
                                 "field": "url",
                                 "content_type": "application/json",
-                                "producer_json": json.dumps(producer),
+                                "producer": producer,
                             },
                             {
                                 "name": "document_chunks_v1",

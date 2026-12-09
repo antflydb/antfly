@@ -27,13 +27,11 @@ class PrivacyScan:
         reprocessed (int | Unset): Documents scheduled for inspection; processing verifies current receipts and
             publication before success.
         failed (int | Unset):
-        next_key (None | str | Unset): Reserved internal checkpoint; omitted from public scan status.
         skipped (int | Unset):
         last_error (None | str | Unset):
         consecutive_errors (int | Unset):
         retry_after_millis (int | Unset):
         updated_at_millis (int | Unset):
-        verification_cursor (None | str | Unset): Reserved internal checkpoint; omitted from public scan status.
         verification_current (int | Unset):
         verification_pending (int | Unset):
         verification_failed (int | Unset):
@@ -48,13 +46,11 @@ class PrivacyScan:
     scanned: int | Unset = UNSET
     reprocessed: int | Unset = UNSET
     failed: int | Unset = UNSET
-    next_key: None | str | Unset = UNSET
     skipped: int | Unset = UNSET
     last_error: None | str | Unset = UNSET
     consecutive_errors: int | Unset = UNSET
     retry_after_millis: int | Unset = UNSET
     updated_at_millis: int | Unset = UNSET
-    verification_cursor: None | str | Unset = UNSET
     verification_current: int | Unset = UNSET
     verification_pending: int | Unset = UNSET
     verification_failed: int | Unset = UNSET
@@ -75,12 +71,6 @@ class PrivacyScan:
 
         failed = self.failed
 
-        next_key: None | str | Unset
-        if isinstance(self.next_key, Unset):
-            next_key = UNSET
-        else:
-            next_key = self.next_key
-
         skipped = self.skipped
 
         last_error: None | str | Unset
@@ -94,12 +84,6 @@ class PrivacyScan:
         retry_after_millis = self.retry_after_millis
 
         updated_at_millis = self.updated_at_millis
-
-        verification_cursor: None | str | Unset
-        if isinstance(self.verification_cursor, Unset):
-            verification_cursor = UNSET
-        else:
-            verification_cursor = self.verification_cursor
 
         verification_current = self.verification_current
 
@@ -136,8 +120,6 @@ class PrivacyScan:
             field_dict["reprocessed"] = reprocessed
         if failed is not UNSET:
             field_dict["failed"] = failed
-        if next_key is not UNSET:
-            field_dict["next_key"] = next_key
         if skipped is not UNSET:
             field_dict["skipped"] = skipped
         if last_error is not UNSET:
@@ -148,8 +130,6 @@ class PrivacyScan:
             field_dict["retry_after_millis"] = retry_after_millis
         if updated_at_millis is not UNSET:
             field_dict["updated_at_millis"] = updated_at_millis
-        if verification_cursor is not UNSET:
-            field_dict["verification_cursor"] = verification_cursor
         if verification_current is not UNSET:
             field_dict["verification_current"] = verification_current
         if verification_pending is not UNSET:
@@ -180,15 +160,6 @@ class PrivacyScan:
 
         failed = d.pop("failed", UNSET)
 
-        def _parse_next_key(data: object) -> None | str | Unset:
-            if data is None:
-                return data
-            if isinstance(data, Unset):
-                return data
-            return cast(None | str | Unset, data)
-
-        next_key = _parse_next_key(d.pop("next_key", UNSET))
-
         skipped = d.pop("skipped", UNSET)
 
         def _parse_last_error(data: object) -> None | str | Unset:
@@ -205,15 +176,6 @@ class PrivacyScan:
         retry_after_millis = d.pop("retry_after_millis", UNSET)
 
         updated_at_millis = d.pop("updated_at_millis", UNSET)
-
-        def _parse_verification_cursor(data: object) -> None | str | Unset:
-            if data is None:
-                return data
-            if isinstance(data, Unset):
-                return data
-            return cast(None | str | Unset, data)
-
-        verification_cursor = _parse_verification_cursor(d.pop("verification_cursor", UNSET))
 
         verification_current = d.pop("verification_current", UNSET)
 
@@ -252,13 +214,11 @@ class PrivacyScan:
             scanned=scanned,
             reprocessed=reprocessed,
             failed=failed,
-            next_key=next_key,
             skipped=skipped,
             last_error=last_error,
             consecutive_errors=consecutive_errors,
             retry_after_millis=retry_after_millis,
             updated_at_millis=updated_at_millis,
-            verification_cursor=verification_cursor,
             verification_current=verification_current,
             verification_pending=verification_pending,
             verification_failed=verification_failed,

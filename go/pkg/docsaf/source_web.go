@@ -622,11 +622,7 @@ func (ws *WebSource) Traverse(ctx context.Context) (<-chan ContentItem, <-chan e
 					return
 				}
 
-				// Skip fragment-only links, javascript, mailto, tel
-				if strings.HasPrefix(link, "#") ||
-					strings.HasPrefix(link, "javascript:") ||
-					strings.HasPrefix(link, "mailto:") ||
-					strings.HasPrefix(link, "tel:") {
+				if strings.HasPrefix(link, "#") {
 					return
 				}
 
@@ -641,7 +637,7 @@ func (ws *WebSource) Traverse(ctx context.Context) (<-chan ContentItem, <-chan e
 
 				// Parse URL to check path
 				parsedURL, err := url.Parse(normalizedURL)
-				if err != nil {
+				if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
 					return
 				}
 

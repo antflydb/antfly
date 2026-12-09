@@ -601,7 +601,10 @@ fn alterSchema(server: *server_mod.ApiHttpServer, identity: ?server_mod.Authenti
         ddl.schema_change.?.create_index.name
     else
         null;
-    var receipt: ?catalog.DdlReceipt = if (activation_required or retirement or ddl.concurrently) try newReceipt(alloc, target, table.table_id, if (ddl.concurrently) std.math.add(u32, native.version, 1) catch return error.SqlLimitExceeded else native.version) else null;
+    // A synchronous client may issue DML immediately after CommandComplete.
+    // Local lock enrollment waits for retirement of the predecessor read layout.
+    const wait_for_cutover = allocators.completion == .until_deadline and definition.storage_engine == .local and native.external_base_source == null;
+    var receipt: ?catalog.DdlReceipt = if (activation_required or retirement or ddl.concurrently or wait_for_cutover) try newReceipt(alloc, target, table.table_id, if (ddl.concurrently) std.math.add(u32, native.version, 1) catch return error.SqlLimitExceeded else native.version) else null;
     errdefer if (receipt) |value| {
         alloc.free(value.database);
         alloc.free(value.namespace);
@@ -1664,7 +1667,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
                     error.CatalogAlreadyExists, error.TableAlreadyExists => if (create.if_not_exists) return .{} else return err,
                     else => return err,
                 };
-                if (bound) |objects| try objects.validateCreatePlan(a, plan);
+                if (bound) |objects| try objects.validateCreatePlan(a, plan, generated);
                 var receipt = try newReceipt(alloc, target, plan.child.table_id, 0);
                 errdefer {
                     alloc.free(receipt.database);

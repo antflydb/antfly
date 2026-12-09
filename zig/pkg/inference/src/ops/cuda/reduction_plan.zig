@@ -51,11 +51,24 @@ pub const Config = extern struct {
     factor: f32 = 1,
 };
 
+pub const WarpOrder = enum { ascending, descending };
+
 pub const Plan = struct {
+    row_warp_order: WarpOrder = .ascending,
     config: Config,
     block: [2]u32,
     grid: u32,
     scratch_bytes: usize,
+
+    /// Only a single CTA reducing a vectorized contiguous row uses this schedule.
+    /// Multi-CTA and strided reductions retain their original arithmetic.
+    pub fn withRowWarpOrder(self: Plan, order: WarpOrder) Plan {
+        var plan = self;
+        const c = plan.config;
+        if (c.rank == 2 and c.mask == 2 and c.vector_input == 1 and c.input_y == 0 and c.ctas == 1)
+            plan.row_warp_order = order;
+        return plan;
+    }
 
     pub fn init(shape: []const i64, axes: []const u8, mean: bool, device: Device) !Plan {
         try device.validate();
@@ -186,4 +199,15 @@ test "CUDA reference reduction plans cover vectorization global staging and inva
     try std.testing.expectError(error.InvalidResidentProgramShape, Plan.init(&.{ 2, 0 }, &.{0}, false, device));
     try std.testing.expectError(error.ResourceLimitExceeded, Plan.init(&.{ 65536, 65536 }, &.{0}, false, device));
     try std.testing.expectError(error.InvalidCudaReductionDevice, Plan.init(&.{2}, &.{0}, false, .{ .multiprocessors = 0, .max_threads_per_multiprocessor = 1536 }));
+}
+
+test "CUDA row warp order is selected only for a contiguous single-CTA reduction" {
+    const device = Device{ .multiprocessors = 48, .max_threads_per_multiprocessor = 1536 };
+    const inner = try Plan.init(&.{ 6, 2048 }, &.{1}, true, device);
+    try std.testing.expectEqual(WarpOrder.ascending, inner.row_warp_order);
+    try std.testing.expectEqual(WarpOrder.descending, inner.withRowWarpOrder(.descending).row_warp_order);
+    const outer = try Plan.init(&.{ 6, 2048 }, &.{0}, false, device);
+    try std.testing.expectEqual(WarpOrder.ascending, outer.withRowWarpOrder(.descending).row_warp_order);
+    const split = try Plan.init(&.{ 6, 131072 }, &.{1}, true, device);
+    try std.testing.expectEqual(WarpOrder.ascending, split.withRowWarpOrder(.descending).row_warp_order);
 }

@@ -17,10 +17,12 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 | Paged causal prefill | `src/ops/cuda/prototypes/paged_causal_prefill_f16.py`, `kernels.zig` | SM121 D256 full prefix or positioned 256-row packets with independent query/output and logical cache extents, 4:1 query/KV grouping, 64×64 tiles, F32 query rounded to F16, F32 softmax and output, F16 probability operand, token-major dense or page-16 F16 K/V |
 | BF16 online attention | `src/ops/cuda/kernels/encoder_multimodal_programs.cuh`, `kernels/row_program.cuh` | Flash versus efficient key traversal, K8/K16 accumulation, independent query/key-prefix validity, post-dot scale, unnormalized probability storage and F32 denominator/output epilogue |
 | Paired value/index maximum | `antfly_tile.native_statistics.Tree` (`indexed`) | Unordered F32 comparisons, exact ties by lower U32 index, caller-owned seeds/suppression, rhs/lhs load order, halving stages and barriers; warp and top-k folds remain separate |
+| Wide F32 row argmax | `ops/cuda/row_selection_stats.zig`, `kernels/scalar_argmax_fold.cuh` and the existing pair reducer | SM121, 1–32 rows of 248,320 columns, 4,096-column tiles, exact scalar sentinel/ties and suppression. The captured decoder reuses its projection staging after the head GEMM. |
 | Row statistics and normalization | `src/ops/cuda/kernels/row_program.cuh` | Warp/block, shared tree, contiguous vector/scalar four-accumulator and fixed-256 warp-finish reductions; reciprocal versus division mean, source row grouping and publication dtype |
+| Resident FP32 training sums and means | `src/ops/cuda/reduction_plan.zig`, `src/ops/cuda/artifacts/gliner25_training_math.cu` | The planner can select descending warp shuffles for single-CTA vectorized rows. The separate row image keeps the GLiNER training image fingerprint stable for checkpoint resume. |
 | Local relative attention | `src/ops/cuda/kernels/local_relative_attention_program.cuh` | Combined versus independent F32 dots, query-scale association, serial versus butterfly softmax, causal windows and segmented validity; BF16 projection stores belong to the callers |
 | Rotary products and axes | `src/ops/cuda/kernels/rotary_program.cuh` and Metal rotary helpers | Axis-local versus head-wide halves, product rounding, frequency evaluation and upper-product order |
-| MPP projection | `antfly_mpp_affine`, `antfly_mpp_split_projection`, `TERMITE_MSL_MPP_GATE_PROGRAM` in `metal_kernels.m` | Rows/columns, SIMD groups, split-K, projection planes, F32/BF16 storage and finite-gate epilogue |
+| MPP projection | `antfly_mpp_affine`, `antfly_mpp_split_projection`, `ANTFLY_MSL_MPP_GATE_PROGRAM` in `metal_kernels.m` | Rows/columns, SIMD groups, split-K, projection planes, F32/BF16 storage and finite-gate epilogue |
 | Gated delta recurrence | `metal_gdn_source.h`, `prototypes/gated_delta_recurrent.cu` | Register/shared staging, history ownership, epsilon placement and state-update schedule |
 | Dense decoder tile attention | `ANTFLY_MSL_DENSE_Q16_*` and causal-score phases in `metal_kernels.m` | One/two-head ownership, direct half-device loads, staged tails and diagonal publication |
 | Eight-query scalar SIMD attention | `ANTFLY_MSL_Q8_*` in `metal_kernels.m` | Fixed-256 versus tail tiles, token/head-major layout, mask and zero-denominator policies; identical staged shader phases |
@@ -29,10 +31,11 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 | Range/segment training attention | `range_attention_reference.zig`, `segment_training_attention.zig`, Metal segment fragments | Mask/control layout, replay/dropout, orientation, tile geometry and gradient ownership |
 | Relative training attention | `kernels/relative_attention_training.cuh`, `relative_attention_tensor_*` and the GPU training renderer | Relative terms, bucket layout, deterministic replay and distinct tensor-core schedules |
 | Causal relative GQA with sinks | `kernels/causal_relative_gqa.cuh`, `prototypes/causal_relative_gqa_training.cu` | Window and distance semantics shared with paged inference, F32 normalizers, query/key ownership and ordered warp reduction, single-tile BF16 weight and context publication with per-query-head value gradients |
+| Metal sequence training and adjoints | `src/tile/families/native/metal/sequence_training.metal`, `src/finetune/sequence_metal_tape.zig` | Row-major matrices with explicit transpose flags, FP32 cotangent accumulation, BF16 stores, full-sequence causal grouped attention with sinks and relative bias, stable route IDs, and the serving NVFP4/MXFP8 weight decoder |
 | Frozen residual mix and head normalization adjoints | `prototypes/residual_block_mix_bf16.cu`, `prototypes/head_norm_bf16.cu` | Scaled and normalized source values, softmax and controller-gate cotangents, interleaved RMS pairs, clipping branches, F32 gradient publication and frozen BF16 scales |
-| Frozen block-scaled expert training | `kernels/block_scaled_weight_decode_bf16.cuh`, `kernels/routed_swiglu.cuh`, `prototypes/routed_block_scaled_projection.cu` | Bounded BF16 weight expansion, NVFP4/MXFP8 scale ordering, gate/up row order, fixed top-k IDs, and router and expert input adjoints |
+| Frozen block-scaled expert training | `kernels/block_scaled_weight_decode_bf16.cuh`, `kernels/routed_swiglu.cuh`, `prototypes/routed_block_scaled_projection.cu`, `src/tile/families/native/metal/routed_block_scaled_projection.metal` | Bounded BF16 weight expansion, NVFP4/MXFP8 scale ordering, gate/up row order, fixed top-k IDs, and router and expert input adjoints |
 | Fused FP32 AdamW | `prototypes/adamw_f32.cu` | FP32 weights, moments, bias corrections and decoupled weight decay for native adapter updates |
-| Softcapped sparse cross-entropy | `prototypes/softcapped_cross_entropy_f32.cu` | F32 log-sum-exp, vocabulary target indexing, mean reduction and tanh VJP |
+| Softcapped sparse cross-entropy | `prototypes/softcapped_cross_entropy_f32.cu`, `src/tile/families/native/metal/elementwise_direct.metal` | F32 log-sum-exp, vocabulary target indexing, mean reduction and tanh VJP |
 | Dense attention physical storage | `src/ops/kernel_geometry.zig` (`DenseAttentionLayout`) | Token-major 2D and head-major 3D/4D contracts; reject mixed layouts and preserve backend compatibility defaults |
 | CPU online attention rows | `linalg.attention.updateOnlineRow` | Conditional/scalar/SIMD maxima, empty-tile handling, rescale guards, vector width and statistic read/store order |
 | CPU causal query tiles | `linalg.attention.flashCausalAttentionHostInto` | Original tile sizes, packed strides, alignment and reduction order; explicit scratch and destination; ordinary empty shapes retain compatibility |
@@ -203,6 +206,13 @@ or padding its row count can select a different reduction even with identical
 values and accumulation dtype. Qualify these transformations on identical
 inputs before treating them as interchangeable. Graph reuse must preserve the
 selected numerical schedule as well as physical buffer capacity.
+
+Inkling Mini's packed projections select a short-row reduction by expert
+occupancy. Dense projections use the logical causal row count during paged
+decode and checkpoint recomputation. Test both sides of a schedule boundary
+with cancellation-sensitive operands. For attention-residual mixing, test the
+FP32 mixed value and its normalized BF16 output. The second cast can hide a
+change in source normalization, softmax or weighted accumulation.
 
 Treat BF16 stores between operations as explicit numerical boundaries, including
 preprocessing and normalization. Widening a stored BF16 value to F32 does not

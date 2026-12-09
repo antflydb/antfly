@@ -1,1 +1,89 @@
-{"responses":[{"resolved_indexes":["full_text_index_v0","body_text-baf52c51eb12b510a264c1bf23242d21"],"hits":{"total":{"value":1,"relation":"exact"},"hits":[{"_id":"source://job/11111111-1111-4111-8111-111111111111/records/45265aa75614354cf4a24a81c7b43fdf54248c18ae1008941a57d6ad802486bb","_score":0.5753642320632935,"_source":{"source":{"uri":"https://contoso.sharepoint.com/sites/team/Documents/page-fifteen.pdf","path":"page-fifteen.pdf","revision":"6ef923f93dc0456e0623921fabd83446aa7a7b3df356d795292af21894d25ee9"},"metadata":{"connection_id":"docs","content_revision":"quickxor:rVVNQuBgiaxT6nE8BTVCESGPiZ0=:4425","drive_id":"drive","extraction_version":"microsoft-text-v1","file_id":"file","identity":"m365://job/11111111-1111-4111-8111-111111111111/drive/drive/file","mime_type":"application/pdf","modified_at":"","native_size":4425,"provider":"microsoft_365","relative_key":"drive/drive/file","resource":"drive","sha256":"fd03c34528e9b292370d1660ba6eb2fa19f919952d9424ed08e1b78b27a8ba5d","site_id":"contoso.sharepoint.com,site,web","source_id":"11111111-1111-4111-8111-111111111111"}},"hierarchy":{"level":"source","parent_doc_key":"source://job/11111111-1111-4111-8111-111111111111/records/45265aa75614354cf4a24a81c7b43fdf54248c18ae1008941a57d6ad802486bb","matched_artifact":{"name":"body_units-2f25d945907763f95e4219529af1395b","kind":"asset"},"ancestors":{"source":{"id":"source://job/11111111-1111-4111-8111-111111111111/records/45265aa75614354cf4a24a81c7b43fdf54248c18ae1008941a57d6ad802486bb"}},"matches":[{"_id":"af1:asset:c291cmNlOi8vam9iLzExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMS9yZWNvcmRzLzQ1MjY1YWE3NTYxNDM1NGNmNGEyNGE4MWM3YjQzZmRmNTQyNDhjMThhZTEwMDg5NDFhNTdkNmFkODAyNDg2YmI:Ym9keV91bml0cy0yZjI1ZDk0NTkwNzc2M2Y5NWU0MjE5NTI5YWYxMzk1Yg","_score":0.5753642320632935,"_source":{"$":"Ordinary page 1\n\fOrdinary page 2\n\fOrdinary page 3\n\fOrdinary page 4\n\fOrdinary page 5\n\fOrdinary page 6\n\fOrdinary page 7\n\fOrdinary page 8\n\fOrdinary page 9\n\fOrdinary page 10\n\fOrdinary page 11\n\fOrdinary page 12\n\fOrdinary page 13\n\fOrdinary page 14\n\forbitalquartz fifteenthpage\n\f"},"hierarchy":{"level":"artifact","parent_doc_key":"source://job/11111111-1111-4111-8111-111111111111/records/45265aa75614354cf4a24a81c7b43fdf54248c18ae1008941a57d6ad802486bb","artifact":{"name":"body_units-2f25d945907763f95e4219529af1395b","kind":"asset","revision":"sha256:b6dba9ef38d8aed6d35e8adcdc731019661580a422a3bbf53c4c0ec90b64696c"},"ancestors":{"source":{"id":"source://job/11111111-1111-4111-8111-111111111111/records/45265aa75614354cf4a24a81c7b43fdf54248c18ae1008941a57d6ad802486bb"}}}}]}}],"max_score":0.5753642320632935},"took":0,"status":200,"table":"microsoft_m1_1796075121620872000"}],"source_search":{"consistency":"unretained","generated":false,"index":"body_text-baf52c51eb12b510a264c1bf23242d21","mode":"full_text","purpose":"","source_id":"11111111-1111-4111-8111-111111111111","stream":"body"}}
+{
+  "responses": [
+    {
+      "resolved_indexes": ["full_text_index_v0", "body_text-baf52c51eb12b510a264c1bf23242d21"],
+      "hits": {
+        "total": { "value": 1, "relation": "exact" },
+        "hits": [
+          {
+            "_id": "source://job/11111111-1111-4111-8111-111111111111/records/45265aa75614354cf4a24a81c7b43fdf54248c18ae1008941a57d6ad802486bb",
+            "_score": 0.5753642320632935,
+            "_source": {
+              "source": {
+                "uri": "https://contoso.sharepoint.com/sites/team/Documents/page-fifteen.pdf",
+                "path": "page-fifteen.pdf",
+                "revision": "6ef923f93dc0456e0623921fabd83446aa7a7b3df356d795292af21894d25ee9"
+              },
+              "metadata": {
+                "connection_id": "docs",
+                "content_revision": "quickxor:rVVNQuBgiaxT6nE8BTVCESGPiZ0=:4425",
+                "drive_id": "drive",
+                "extraction_version": "microsoft-text-v1",
+                "file_id": "file",
+                "identity": "m365://job/11111111-1111-4111-8111-111111111111/drive/drive/file",
+                "mime_type": "application/pdf",
+                "modified_at": "",
+                "native_size": 4425,
+                "provider": "microsoft_365",
+                "relative_key": "drive/drive/file",
+                "resource": "drive",
+                "sha256": "fd03c34528e9b292370d1660ba6eb2fa19f919952d9424ed08e1b78b27a8ba5d",
+                "site_id": "contoso.sharepoint.com,site,web",
+                "source_id": "11111111-1111-4111-8111-111111111111"
+              }
+            },
+            "hierarchy": {
+              "level": "source",
+              "parent_doc_key": "source://job/11111111-1111-4111-8111-111111111111/records/45265aa75614354cf4a24a81c7b43fdf54248c18ae1008941a57d6ad802486bb",
+              "matched_artifact": {
+                "name": "body_units-2f25d945907763f95e4219529af1395b",
+                "kind": "asset"
+              },
+              "ancestors": {
+                "source": {
+                  "id": "source://job/11111111-1111-4111-8111-111111111111/records/45265aa75614354cf4a24a81c7b43fdf54248c18ae1008941a57d6ad802486bb"
+                }
+              },
+              "matches": [
+                {
+                  "_id": "af1:asset:c291cmNlOi8vam9iLzExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMS9yZWNvcmRzLzQ1MjY1YWE3NTYxNDM1NGNmNGEyNGE4MWM3YjQzZmRmNTQyNDhjMThhZTEwMDg5NDFhNTdkNmFkODAyNDg2YmI:Ym9keV91bml0cy0yZjI1ZDk0NTkwNzc2M2Y5NWU0MjE5NTI5YWYxMzk1Yg",
+                  "_score": 0.5753642320632935,
+                  "_source": {
+                    "$": "Ordinary page 1\n\fOrdinary page 2\n\fOrdinary page 3\n\fOrdinary page 4\n\fOrdinary page 5\n\fOrdinary page 6\n\fOrdinary page 7\n\fOrdinary page 8\n\fOrdinary page 9\n\fOrdinary page 10\n\fOrdinary page 11\n\fOrdinary page 12\n\fOrdinary page 13\n\fOrdinary page 14\n\forbitalquartz fifteenthpage\n\f"
+                  },
+                  "hierarchy": {
+                    "level": "artifact",
+                    "parent_doc_key": "source://job/11111111-1111-4111-8111-111111111111/records/45265aa75614354cf4a24a81c7b43fdf54248c18ae1008941a57d6ad802486bb",
+                    "artifact": {
+                      "name": "body_units-2f25d945907763f95e4219529af1395b",
+                      "kind": "asset",
+                      "revision": "sha256:b6dba9ef38d8aed6d35e8adcdc731019661580a422a3bbf53c4c0ec90b64696c"
+                    },
+                    "ancestors": {
+                      "source": {
+                        "id": "source://job/11111111-1111-4111-8111-111111111111/records/45265aa75614354cf4a24a81c7b43fdf54248c18ae1008941a57d6ad802486bb"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "max_score": 0.5753642320632935
+      },
+      "took": 0,
+      "status": 200,
+      "table": "microsoft_m1_1796075121620872000"
+    }
+  ],
+  "source_search": {
+    "consistency": "unretained",
+    "generated": false,
+    "index": "body_text-baf52c51eb12b510a264c1bf23242d21",
+    "mode": "full_text",
+    "purpose": "",
+    "source_id": "11111111-1111-4111-8111-111111111111",
+    "stream": "body"
+  }
+}

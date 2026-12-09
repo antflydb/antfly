@@ -81,7 +81,9 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 135 certifies superseded suffixes using the applied Raft term.
 // Version 140 exposes resolver publication admission in replay status.
 // Version 141 distinguishes deferred graph installation from an admitted write plan.
-pub const abi_version: u32 = 141;
+/// Reconciliation returns whether a durably advanced repair is ready for another slice.
+// The immutable state header and DB maintenance owners have new lifetime metadata.
+pub const abi_version: u32 = 143;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -578,6 +580,7 @@ pub const MetadataProjectionKind = enum(u32) {
     /// Raw binary schema-publication command; read-only preflight returns JSON
     /// acceptance intent. No ASVI frame is escaped into a JSON envelope.
     schema_validation_preflight = 82,
+    verify_query_catalog_indexes = 83,
 };
 
 pub const MetadataHABindRequest = extern struct {
@@ -1790,6 +1793,7 @@ pub const ReconcileResult = extern struct {
     repair_paused: u64 = 0,
     repair_busy: u64 = 0,
     repair_disk_waits: u64 = 0,
+    repair_continuation: u64 = 0,
     next_retry_at_ms: u64 = 0,
     restore_repair_attempted: u64 = 0,
     restore_repair_progressed: u64 = 0,
@@ -2193,6 +2197,7 @@ pub extern fn antfly_storage_system_store_close(store: ?*anyopaque) callconv(.c)
 pub extern fn antfly_storage_system_store_sync(store: ?*anyopaque, force: u8) callconv(.c) Status;
 pub extern fn antfly_storage_system_store_begin_read(store: ?*anyopaque, out_txn: *?*anyopaque) callconv(.c) Status;
 pub extern fn antfly_storage_system_store_begin_current_scan(store: ?*anyopaque, out_txn: *?*anyopaque) callconv(.c) Status;
+pub extern fn antfly_storage_system_store_writes_serialized(store: ?*anyopaque) callconv(.c) u8;
 pub extern fn antfly_storage_system_store_begin_write(store: ?*anyopaque, out_txn: *?*anyopaque) callconv(.c) Status;
 pub extern fn antfly_storage_system_read_get(txn: ?*anyopaque, key: BorrowedBytes, out_value: *BorrowedBytes) callconv(.c) Status;
 pub extern fn antfly_storage_system_read_open_cursor(txn: ?*anyopaque, out_cursor: *?*anyopaque) callconv(.c) Status;

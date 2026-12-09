@@ -25,7 +25,7 @@ env:
 jobs:
   prepare-release-promotion:
     name: Authenticate, seal, and restore release bundle
-    if: ${{ github.event_name == 'repository_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event_name == 'repository_dispatch' || github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.event == 'workflow_run' }}
     runs-on: arc-antfly-standard
     # Coordinate immutable R2 publication with retention. Human approvals and
     # registry publication happen later and never hold this global storage lock.
@@ -625,7 +625,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare-release-promotion.outputs.promotion_controller_commit }}
+          ref: ${{ github.sha }}
       - uses: ./.github/actions/restore-release-scope
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -683,7 +683,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare-release-promotion.outputs.promotion_controller_commit }}
+          ref: ${{ github.sha }}
       - name: Load pinned toolchain policy
         id: toolchain
         uses: ./.github/actions/load-toolchain-policy
@@ -699,7 +699,7 @@ jobs:
           scope: cli
           path: dist/cli-snapshot
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ts/package.json
           registry-url: https://registry.npmjs.org/
@@ -728,7 +728,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare-release-promotion.outputs.promotion_controller_commit }}
+          ref: ${{ github.sha }}
       - name: Sample ARC runner disk use
         uses: ./.github/actions/runner-disk-audit
       - name: Load pinned toolchain policy
@@ -821,7 +821,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare-release-promotion.outputs.promotion_controller_commit }}
+          ref: ${{ github.sha }}
       - name: Sample ARC runner disk use
         uses: ./.github/actions/runner-disk-audit
       - uses: ./.github/actions/setup-github-cli
@@ -912,7 +912,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare-release-promotion.outputs.promotion_controller_commit }}
+          ref: ${{ github.sha }}
       - name: Sample ARC runner disk use
         uses: ./.github/actions/runner-disk-audit
       - name: Load pinned toolchain policy
@@ -1018,7 +1018,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare-release-promotion.outputs.promotion_controller_commit }}
+          ref: ${{ github.sha }}
       - name: Sample ARC runner disk use
         uses: ./.github/actions/runner-disk-audit
       - name: Load pinned toolchain policy
@@ -1106,7 +1106,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare-release-promotion.outputs.promotion_controller_commit }}
+          ref: ${{ github.sha }}
       - name: Sample ARC runner disk use
         uses: ./.github/actions/runner-disk-audit
       - name: Load pinned toolchain policy
@@ -1269,7 +1269,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare-release-promotion.outputs.promotion_controller_commit }}
+          ref: ${{ github.sha }}
       - name: Sample ARC runner disk use
         uses: ./.github/actions/runner-disk-audit
       - uses: ./.github/actions/setup-github-cli
@@ -1313,7 +1313,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare-release-promotion.outputs.promotion_controller_commit }}
+          ref: ${{ github.sha }}
       - name: Sample ARC runner disk use
         uses: ./.github/actions/runner-disk-audit
       - name: Load pinned toolchain policy

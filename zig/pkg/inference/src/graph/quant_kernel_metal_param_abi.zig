@@ -50,7 +50,7 @@ pub fn fields(comptime name: []const u8) []const u8 {
     };
 }
 pub fn declaration(comptime name: []const u8) []const u8 {
-    return comptime "struct termite_metal_" ++ name ++ "_params { " ++ fields(name) ++ " };";
+    return comptime "struct antfly_metal_" ++ name ++ "_params { " ++ fields(name) ++ " };";
 }
 pub const header_path = "src/backends/metal_param_abi.h";
 pub fn renderHeader(allocator: std.mem.Allocator) ![]u8 {
@@ -58,12 +58,12 @@ pub fn renderHeader(allocator: std.mem.Allocator) ![]u8 {
     errdefer e.bytes.deinit(allocator);
     try e.raw(@import("../tile/source_boundary.zig").apache_header);
     try e.raw("#pragma once\n\n// quant-kernel-codegen:begin scalar Metal ABI (do not edit)\n");
-    for (spellings) |s| try e.add("#define TERMITE_METAL_ABI_C_{s} {s}\n", .{ s.tag, s.c });
-    for (spellings) |s| try e.add("#define TERMITE_METAL_ABI_MSL_{s} \"{s}\"\n", .{ s.tag, s.metal });
+    for (spellings) |s| try e.add("#define ANTFLY_METAL_ABI_C_{s} {s}\n", .{ s.tag, s.c });
+    for (spellings) |s| try e.add("#define ANTFLY_METAL_ABI_MSL_{s} \"{s}\"\n", .{ s.tag, s.metal });
     try e.raw(factory);
     for (layouts) |record| {
         if (record.note.len != 0) try e.add("{s}\n", .{record.note});
-        try e.add("#define TERMITE_METAL_ABI_FIELDS_{s}(F) \\\n    ", .{record.name});
+        try e.add("#define ANTFLY_METAL_ABI_FIELDS_{s}(F) \\\n    ", .{record.name});
         var column: usize = 4;
         for (record.groups) |group| {
             var words = std.mem.tokenizeScalar(u8, names(group), ' ');
@@ -87,16 +87,16 @@ pub fn renderHeader(allocator: std.mem.Allocator) ![]u8 {
     return e.bytes.toOwnedSlice(allocator);
 }
 const factory =
-    \\#define TERMITE_METAL_ABI_FIELD_C(Type, Field) TERMITE_METAL_ABI_C_##Type Field;
-    \\#define TERMITE_METAL_ABI_FIELD_MSL(Type, Field) TERMITE_METAL_ABI_MSL_##Type " " #Field "; "
-    \\#define TERMITE_METAL_ABI_FIELDS(Name, F) TERMITE_METAL_ABI_FIELDS_##Name(F)
-    \\#define TERMITE_METAL_ABI_DECLARE(Name) \
-    \\    typedef struct { TERMITE_METAL_ABI_FIELDS(Name, TERMITE_METAL_ABI_FIELD_C) } termite_metal_##Name##_params;
-    \\#define TERMITE_METAL_ABI_DECLARE_TAGGED(Name) \
-    \\    typedef struct termite_metal_##Name##_params { TERMITE_METAL_ABI_FIELDS(Name, TERMITE_METAL_ABI_FIELD_C) } termite_metal_##Name##_params;
-    \\#define TERMITE_METAL_ABI_MSL(Name) \
-    \\    "struct termite_metal_" #Name "_params { " \
-    \\    TERMITE_METAL_ABI_FIELDS(Name, TERMITE_METAL_ABI_FIELD_MSL) "};\n"
+    \\#define ANTFLY_METAL_ABI_FIELD_C(Type, Field) ANTFLY_METAL_ABI_C_##Type Field;
+    \\#define ANTFLY_METAL_ABI_FIELD_MSL(Type, Field) ANTFLY_METAL_ABI_MSL_##Type " " #Field "; "
+    \\#define ANTFLY_METAL_ABI_FIELDS(Name, F) ANTFLY_METAL_ABI_FIELDS_##Name(F)
+    \\#define ANTFLY_METAL_ABI_DECLARE(Name) \
+    \\    typedef struct { ANTFLY_METAL_ABI_FIELDS(Name, ANTFLY_METAL_ABI_FIELD_C) } antfly_metal_##Name##_params;
+    \\#define ANTFLY_METAL_ABI_DECLARE_TAGGED(Name) \
+    \\    typedef struct antfly_metal_##Name##_params { ANTFLY_METAL_ABI_FIELDS(Name, ANTFLY_METAL_ABI_FIELD_C) } antfly_metal_##Name##_params;
+    \\#define ANTFLY_METAL_ABI_MSL(Name) \
+    \\    "struct antfly_metal_" #Name "_params { " \
+    \\    ANTFLY_METAL_ABI_FIELDS(Name, ANTFLY_METAL_ABI_FIELD_MSL) "};\n"
     \\
 ;
 
@@ -117,7 +117,7 @@ const layouts = [_]Layout{
         .{ .uint32 = "has_expert_scale reserved0 reserved1 reserved2" },
     } },
     .{ .name = "moe_scatter", .groups = &.{
-        .{ .uint32 = "base_rows route_rows dim reserved" },
+        .{ .uint32 = "base_rows route_rows dim zero_base" },
     } },
     .{ .name = "key_scores", .groups = &.{
         .{ .uint32 = "q_len block_tokens num_heads num_kv_heads head_dim key_row_bytes" },

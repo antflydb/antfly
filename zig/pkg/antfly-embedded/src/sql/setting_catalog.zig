@@ -361,6 +361,27 @@ pub const parseValue = durable.parseValue;
 
 /// Deep-owned immutable input to binding and evaluation. Keep one View alive
 /// through all bound programs and remote read requests for the statement.
+pub const PgColumnInfo = struct {
+    relation: u32,
+    ordinal: u16,
+    namespace: []const u8,
+    table: []const u8,
+    column: []const u8,
+    sequence: ?[]const u8,
+    description: ?[]const u8,
+};
+
+pub fn quotePgIdentifier(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    const token = @import("sql_parser").token;
+    const bare = name.len > 0 and (std.ascii.isLower(name[0]) or name[0] == '_') and for (name) |c| {
+        if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '_') break false;
+    } else true;
+    if (bare and (if (token.keywordFromIdentifier(name)) |k| token.keywordClass(k) == .unreserved else true)) return name;
+    const escaped = try std.mem.replaceOwned(u8, a, name, "\"", "\"\"");
+    defer a.free(escaped);
+    return std.fmt.allocPrint(a, "\"{s}\"", .{escaped});
+}
+
 pub const View = struct {
     arena: std.heap.ArenaAllocator,
     scope: Scope,
@@ -372,6 +393,10 @@ pub const View = struct {
     values: []const Value,
     by_id: std.AutoHashMapUnmanaged(u64, usize),
     by_name: std.StringHashMapUnmanaged(usize),
+    namespace_usage: std.StringHashMapUnmanaged(void) = .empty,
+    column_comments: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
+    sequence_columns: std.AutoHashMapUnmanaged(u32, std.StringHashMapUnmanaged(?[]const u8)) = .empty,
+    known_relations: std.StringHashMapUnmanaged(u32) = .empty,
     schema_search_path: ?[]const []const u8 = null,
     snapshot_lsn: ?u64 = null,
     transaction_xid: ?u64 = null,
@@ -447,6 +472,41 @@ pub const View = struct {
             .role_principal = if (scope.role_principal) |role| try alloc.dupe(u8, role) else null,
         };
         return .{ .arena = arena, .scope = owned_scope, .epoch = raw.epoch, .definitions = definitions, .values = values, .by_id = by_id, .by_name = by_name };
+    }
+
+    pub fn capturePgCatalog(self: *View, namespaces: []const []const u8, columns: []const PgColumnInfo) !void {
+        const a = self.arena.allocator();
+        for (namespaces) |name| try self.namespace_usage.put(a, try a.dupe(u8, name), {});
+        for (columns) |column| {
+            if (column.description) |description| try self.column_comments.put(a, (@as(u64, column.relation) << 32) | column.ordinal, try a.dupe(u8, description));
+            const relation = try self.sequence_columns.getOrPut(a, column.relation);
+            if (!relation.found_existing) {
+                relation.value_ptr.* = .empty;
+                const qualified = try std.fmt.allocPrint(a, "{s}.{s}", .{ try quotePgIdentifier(a, column.namespace), try quotePgIdentifier(a, column.table) });
+                try self.known_relations.put(a, qualified, column.relation);
+            }
+            const sequence = if (column.sequence) |name| try a.dupe(u8, name) else null;
+            try relation.value_ptr.put(a, try a.dupe(u8, column.column), sequence);
+        }
+    }
+
+    pub fn serialSequence(self: View, a: std.mem.Allocator, relation: []const u8, column: []const u8) !?[]const u8 {
+        // The qualified output of quote_ident is the normal catalog join path.
+        if (self.known_relations.get(relation)) |oid| return self.sequence_columns.get(oid).?.get(column) orelse error.UnknownColumn;
+        const lexer = @import("sql_parser").lexer;
+        var tokens = try lexer.tokenizeAlloc(a, relation);
+        defer lexer.freeTokens(a, &tokens);
+        const parts = tokens.items;
+        if ((parts.len != 1 and parts.len != 3) or parts[0].kind != .identifier or
+            (parts.len == 3 and (parts[1].kind != .dot or parts[2].kind != .identifier))) return error.InvalidSqlParameters;
+        const last = parts[parts.len - 1];
+        const table = if (last.owned) last.text else try std.ascii.allocLowerString(a, last.text);
+        const namespaces = if (parts.len == 3) &[_][]const u8{if (parts[0].owned) parts[0].text else try std.ascii.allocLowerString(a, parts[0].text)} else self.schema_search_path orelse return error.SettingCatalogUnavailable;
+        for (namespaces) |namespace| {
+            const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ try quotePgIdentifier(a, namespace), try quotePgIdentifier(a, table) });
+            if (self.known_relations.get(name)) |oid| return self.sequence_columns.get(oid).?.get(column) orelse error.UnknownColumn;
+        }
+        return error.TableNotFound;
     }
 
     pub fn setSchemaSearchPath(self: *View, names: []const []const u8) !void {
@@ -765,6 +825,25 @@ test "SQL current_setting evaluates from one authorized pinned view" {
     var result = try runtime.execute(std.testing.allocator, with_capture, &compiled, &.{}, .{});
     defer result.deinit();
     try std.testing.expectEqualStrings("alice-tenant", result.output.rows[0][0].string);
+    with_capture.setting_capture.?.namespace_usage = &.{"app"};
+    with_capture.setting_capture.?.schema_search_path = &.{"app"};
+    with_capture.setting_capture.?.pg_columns = &.{ .{ .relation = 17001, .ordinal = 1, .namespace = "app", .table = "Mixed.Table", .column = "id", .sequence = "app.sequence_1", .description = "key" }, .{ .relation = 17001, .ordinal = 2, .namespace = "app", .table = "Mixed.Table", .column = "other", .sequence = null, .description = null } };
+    var metadata = try compiler.compile(std.testing.allocator,
+        \\SELECT has_schema_privilege('app', 'USAGE'), has_schema_privilege('hidden', 'usage'),
+        \\       pg_catalog.col_description(17001, 1), col_description(17001, 2),
+        \\       pg_get_serial_sequence('app.' || quote_ident('Mixed.Table'), 'id'),
+        \\       pg_get_serial_sequence('"Mixed.Table"', 'other')
+    , .{});
+    defer metadata.deinit();
+    try std.testing.expect(metadata.uses_pg_column_info and metadata.uses_namespace_usage);
+    var projected = try runtime.execute(std.testing.allocator, with_capture, &metadata, &.{}, .{});
+    defer projected.deinit();
+    const fields = projected.output.rows[0];
+    try std.testing.expect(fields[0].bool and !fields[1].bool);
+    try std.testing.expectEqualStrings("key", fields[2].string);
+    try std.testing.expect(fields[3] == .null);
+    try std.testing.expectEqualStrings("app.sequence_1", fields[4].string);
+    try std.testing.expect(fields[5] == .null);
     var wal = try compiler.compile(std.testing.allocator, "SELECT CASE pg_is_in_recovery() WHEN 't' THEN pg_last_wal_receive_lsn() ELSE pg_catalog.pg_current_wal_lsn() END, pg_last_wal_receive_lsn() IS NULL", .{});
     defer wal.deinit();
     try std.testing.expect(wal.uses_snapshot_lsn);
@@ -904,7 +983,7 @@ test "SQL native sync control shares overlays savepoints and immutable definitio
         }
     };
     try Fixture.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "SQL database defaults owned views retain managed role authority and reject substituted snapshots" {

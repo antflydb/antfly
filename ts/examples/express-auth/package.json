@@ -4,13 +4,15 @@
   "type": "module",
   "scripts": {
     "build": "esbuild client.ts --bundle --format=esm --outfile=public/client.js",
+    "test": "node --test auth.config.test.mjs",
     "start": "node --env-file-if-exists=.env server.ts"
   },
   "dependencies": {
     "@antfly/better-auth": "workspace:*",
     "@antfly/embedded": "workspace:*",
     "better-auth": "1.7.14",
-    "express": "^5.1.0"
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.7.5"
   },
   "devDependencies": {
     "esbuild": "^0.25.12"

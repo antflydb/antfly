@@ -36,21 +36,24 @@ func TestCorpusV1BindingUpgradePreservesAcceptedCheckpoints(t *testing.T) {
 	}
 	text := indexes[corpusTextIndex].(map[string]any)
 	asset := text["enrichments"].([]any)[0].(map[string]any)
-	original := asset["producer_json"]
+	original := asset["producer"]
+	originalBytes, _ := json.Marshal(original)
 	var producer map[string]any
-	if err := json.Unmarshal([]byte(original.(string)), &producer); err != nil {
+	if err := json.Unmarshal(originalBytes, &producer); err != nil {
 		t.Fatal(err)
 	}
 	reader := producer["config"].(map[string]any)["ocr"].(map[string]any)["reader"].(map[string]any)
 	reader["max_tokens"] = 8192
 	encoded, _ := json.Marshal(producer)
+	delete(asset, "producer")
 	asset["producer_json"] = string(encoded)
 	execution := asset["execution"]
 	delete(asset, "execution")
 	raw, _ := json.Marshal([]any{text, 25})
 	sum := sha256.Sum256(raw)
 	legacy := "grepstein-corpus-v1:" + hex.EncodeToString(sum[:])
-	asset["producer_json"] = original
+	delete(asset, "producer_json")
+	asset["producer"] = original
 	asset["execution"] = execution
 	checkpoint := []byte(`{"complete":true,"binding":"accepted-original-binding","records":42}`)
 	if err := os.WriteFile(filepath.Join(state, "load.json"), checkpoint, 0600); err != nil {
@@ -80,8 +83,7 @@ func TestCorpusV1BindingUpgradePreservesAcceptedCheckpoints(t *testing.T) {
 	}
 	reader["model"] = "reader-v2"
 	delete(reader, "max_tokens")
-	changed, _ := json.Marshal(producer)
-	asset["producer_json"] = string(changed)
+	asset["producer"] = producer
 	if _, err = verify("table-1"); err == nil {
 		t.Fatal("accepted a changed model")
 	}

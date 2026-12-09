@@ -39,6 +39,25 @@ pub fn main(init: std.process.Init) !void {
         return BenchError.InvalidArguments;
     };
 
+    if (std.mem.eql(u8, subcommand, "xref-open")) {
+        const path = args.next() orelse return BenchError.InvalidArguments;
+        const iterations = try parseIterations(args.next(), 25);
+        if (iterations == 0 or args.next() != null) return BenchError.InvalidArguments;
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, alloc, .limited(max_pdf_input_bytes));
+        defer alloc.free(bytes);
+        var total_ns: u64 = 0;
+        var entries: usize = 0;
+        for (0..iterations) |_| {
+            const start = monotonicNowNs();
+            var document = try pdf.reader.Reader.init(alloc, bytes);
+            total_ns += monotonicNowNs() - start;
+            entries = document.xref_entries.len;
+            document.deinit();
+        }
+        std.debug.print("entries={d} iterations={d} mean_open_ns={d}\n", .{ entries, iterations, total_ns / iterations });
+        return;
+    }
+
     if (std.mem.eql(u8, subcommand, "sampling-report")) {
         const path = args.next() orelse return BenchError.InvalidArguments;
         const dpi = std.math.cast(u16, try parseIterations(args.next(), 150)) orelse return BenchError.InvalidArguments;
@@ -129,6 +148,7 @@ pub fn main(init: std.process.Init) !void {
 fn printUsage(argv0: []const u8) void {
     std.debug.print(
         \\usage:
+        \\  {s} xref-open <pdf-path> [iterations=25]
         \\  {s} suite <pdf-path> [iterations]
         \\  {s} extract-text <pdf-path> [iterations]
         \\  {s} sampling-report <pdf-path> [dpi=150] [iterations=3] [output-prefix]
@@ -139,7 +159,7 @@ fn printUsage(argv0: []const u8) void {
         \\  {s} dump-text <pdf-path> <output-path> [source|page|visible]
         \\  {s} dump-analysis <pdf-path> <output-json-path> [source|page|visible]
         \\
-    , .{ argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0 });
+    , .{ argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0 });
 }
 
 /// Deterministic CPU render/encode comparison; reader accuracy and HTTP/GPU

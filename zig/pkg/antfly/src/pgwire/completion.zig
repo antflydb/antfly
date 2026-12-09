@@ -69,19 +69,22 @@ pub const Completion = struct {
             self.unknown = true;
             return;
         } else null;
-        const receipt = if (ddl) |value| alloc.dupe(u8, value) catch {
+        const owned_ddl = if (ddl) |value| alloc.dupe(u8, value) catch {
             if (id) |v| alloc.free(v);
             self.unknown = true;
             return;
         } else null;
-        self.outcomes.append(alloc, .{ .transaction_id = id, .ddl_receipt_json = receipt }) catch {
+        self.outcomes.append(alloc, .{ .transaction_id = id, .ddl_receipt_json = owned_ddl }) catch {
             if (id) |v| alloc.free(v);
-            if (receipt) |v| alloc.free(v);
+            if (owned_ddl) |v| alloc.free(v);
             self.unknown = true;
         };
     }
+    pub fn receipt(self: *const Completion) Receipt {
+        return .{ .unknown = self.unknown, .outcomes = self.outcomes.items };
+    }
     pub fn encode(self: Completion, alloc: std.mem.Allocator) ![]u8 {
-        return std.json.Stringify.valueAlloc(alloc, Receipt{ .unknown = self.unknown, .outcomes = self.outcomes.items }, .{});
+        return std.json.Stringify.valueAlloc(alloc, self.receipt(), .{});
     }
     pub fn deinit(self: *Completion, alloc: std.mem.Allocator) void {
         if (self.capacity.release) |release| release(self.capacity.context.?, self.capacity.remaining);

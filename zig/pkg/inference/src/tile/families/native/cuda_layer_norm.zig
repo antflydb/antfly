@@ -16,12 +16,12 @@
 //! Qualified native program instances and specialization exports.
 
 pub const source_0 =
-    \\extern "C" __global__ void termite_layer_norm_f32(ANTFLY_CUDA_LAYER_NORM_PARAMS) {
-    \\    termite_layer_norm_impl<false>(dst, input, nullptr, gamma, beta, rows, dim, eps);
+    \\extern "C" __global__ void antfly_layer_norm_f32(ANTFLY_CUDA_LAYER_NORM_PARAMS) {
+    \\    antfly_layer_norm_impl<false>(dst, input, nullptr, gamma, beta, rows, dim, eps);
     \\}
     \\
-    \\extern "C" __global__ void termite_add_layer_norm_f32(ANTFLY_CUDA_ADD_LAYER_NORM_PARAMS) {
-    \\    termite_layer_norm_impl<true>(dst, a, b, gamma, beta, rows, dim, eps);
+    \\extern "C" __global__ void antfly_add_layer_norm_f32(ANTFLY_CUDA_ADD_LAYER_NORM_PARAMS) {
+    \\    antfly_layer_norm_impl<true>(dst, a, b, gamma, beta, rows, dim, eps);
     \\}
     \\
 ;
@@ -29,7 +29,7 @@ pub const source_0 =
 /// The existing shared row-statistics body retains its 256-lane moments
 /// tree; this export changes only the residual load and two-output epilogue.
 pub const source_1 =
-    \\extern "C" __global__ void termite_add_layer_norm_sum_f32(
+    \\extern "C" __global__ void antfly_add_layer_norm_sum_f32(
     \\    float* dst, float* sum_out, const float* a, const float* b,
     \\    const float* gamma, const float* beta, unsigned rows, unsigned dim, float eps) {
     \\    const unsigned row = blockIdx.x;

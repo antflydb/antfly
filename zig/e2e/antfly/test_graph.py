@@ -155,7 +155,9 @@ def dag_raft_api(monkeypatch, request):
 
 
 @pytest.mark.fresh_antfly_process
-def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting(dag_raft_api):
+def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting(
+    dag_raft_api,
+):
     api = dag_raft_api
     table = f"dag_taxonomy_{time.time_ns()}"
     _create_stateful_table(api, table, num_shards=2)
@@ -206,9 +208,9 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
     inverse = api._request(
         "POST", path, {"inserts": {remote: {"parents": root, "needs": root}}}
     )
-    assert (
-        inverse.status_code == 409 and inverse.json()["code"] == "graph_cycle"
-    ), inverse.text
+    assert inverse.status_code == 409 and inverse.json()["code"] == "graph_cycle", (
+        inverse.text
+    )
     assert accepted["inserted"] == 2
     opposite = api._request("POST", path, {"inserts": {root: {"parents": remote}}})
     assert opposite.status_code == 409, opposite.text
@@ -570,7 +572,9 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
                     response.raise_for_status()
                 return response
 
-            result = wait_until(attempt, timeout_s=60, ready_when=lambda r: r is not None)
+            result = wait_until(
+                attempt, timeout_s=60, ready_when=lambda r: r is not None
+            )
             assert result is not None, cluster.debug_logs()
             return result
 
@@ -587,14 +591,23 @@ def test_stateful_dag_activation_reports_preexisting_cycle(dag_raft_api):
     api = dag_raft_api
     table = f"dag_cycle_{time.time_ns()}"
     _create_stateful_table(api, table, num_shards=2)
-    _batch_write_stateful(api, table, inserts={
-        "00-node": {"parents": "f0-node"},
-        "f0-node": {"parents": "00-node"},
-    })
-    _create_index(api, table, "taxonomy", {
-        "type": "graph",
-        "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
-    })
+    _batch_write_stateful(
+        api,
+        table,
+        inserts={
+            "00-node": {"parents": "f0-node"},
+            "f0-node": {"parents": "00-node"},
+        },
+    )
+    _create_index(
+        api,
+        table,
+        "taxonomy",
+        {
+            "type": "graph",
+            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+        },
+    )
 
     def failure():
         response = api._request("GET", f"/tables/{table}/indexes/taxonomy")
@@ -602,20 +615,22 @@ def test_stateful_dag_activation_reports_preexisting_cycle(dag_raft_api):
             return None
         response.raise_for_status()
         status = response.json()["status"]
-        if status["readiness"]["state"] == "failed":
+        if status["readiness_state"] == "failed":
             return status
         return None
 
     status = wait_until(failure, timeout_s=120, interval_s=0.5)
     assert status is not None
-    assert not status["readiness"]["queryable"]
+    assert not status["milestones"]["queryable"]["reached"]
     assert "graph_cycle" in status["error"]
     assert "00-node" not in status["error"]
     assert "f0-node" not in status["error"]
     listed = api._request("GET", f"/tables/{table}/indexes")
     listed.raise_for_status()
-    taxonomy = next(index for index in listed.json() if index["config"]["name"] == "taxonomy")
-    assert taxonomy["status"]["readiness"] == status["readiness"]
+    taxonomy = next(
+        index for index in listed.json() if index["config"]["name"] == "taxonomy"
+    )
+    assert taxonomy["status"]["milestones"] == status["milestones"]
     assert taxonomy["status"]["error"] == status["error"]
 
 
@@ -1512,6 +1527,27 @@ def test_serverless_graph_pattern_two_hop_and_documents(serverless_api):
     assert count_result is not None
     assert count_result["aggregates"]["rows"] == {"value": "1", "exact": True}
 
+    # Exercise both the root and intermediate admission filters on the same path.
+    for alias in ("a", "b"):
+        nodes = {
+            **two_hop_match["nodes"],
+            alias: {"filter": {"term": "denied", "path": "/title"}},
+        }
+        query = {
+            "graph_queries": {
+                "restricted": {
+                    "index": "graph_idx",
+                    "match": {**two_hop_match, "nodes": nodes},
+                    "return": {"bindings": ["a", "b", "c"], "limit": 10},
+                }
+            }
+        }
+        restricted = _query_graph_result(
+            serverless_api, table_name, query, "restricted"
+        )
+        assert restricted is not None
+        assert restricted.get("rows", []) == []
+
 
 def test_serverless_graph_pattern_optional_inequality_and_antijoin(serverless_api):
     """Cover storage-specific serverless integration for the hardest MATCH shapes."""
@@ -1745,38 +1781,34 @@ def test_multi_batch_graph_push_preserves_boundary_error_and_existing_edges(back
     )
     assert seeded["inserted"] == 3
 
-    # Transaction intents cannot yet carry projected graph deltas. The
-    # distributed unit must preserve this exact storage-domain error across the
-    # stable runtime ABI so the public handler rejects the request as 400.
-    response = backup_api._request(
-        "POST",
-        "/batch",
-        {
-            "tables": {
-                table_name: {
-                    "transforms": [
-                        {
-                            "key": "doc-a",
-                            "operations": [
-                                {
-                                    "op": "$set",
-                                    "path": "title",
-                                    "value": "must-not-commit",
-                                },
-                                {
-                                    "op": "$push",
-                                    "path": "$._edges.graph_idx.knows",
-                                    "value": {"target": "doc-c", "weight": 2.0},
-                                },
-                            ],
-                        }
-                    ],
-                    "sync_level": "full_index",
-                }
-            },
-            "sync_level": "full_index",
+    # A malformed edge must reject the entire batch, including the valid
+    # title update that precedes it. A valid push on this route can commit.
+    batch = {
+        "tables": {
+            table_name: {
+                "transforms": [
+                    {
+                        "key": "doc-a",
+                        "operations": [
+                            {
+                                "op": "$set",
+                                "path": "title",
+                                "value": "must-not-commit",
+                            },
+                            {
+                                "op": "$push",
+                                "path": "$._edges.graph_idx.knows",
+                                "value": {"weight": 2.0},
+                            },
+                        ],
+                    }
+                ],
+                "sync_level": "full_index",
+            }
         },
-    )
+        "sync_level": "full_index",
+    }
+    response = backup_api._request("POST", "/batch", batch)
     assert response.status_code == 400, response.text
     assert backup_api.lookup_key(table_name, "doc-a")["title"] == "alpha"
 
@@ -1802,6 +1834,22 @@ def test_multi_batch_graph_push_preserves_boundary_error_and_existing_edges(back
     )
     assert neighbor_result is not None
     assert [node["key"] for node in neighbor_result["nodes"]] == ["doc-b"]
+
+    operations = batch["tables"][table_name]["transforms"][0]["operations"]
+    operations[0]["value"] = "updated"
+    operations[1]["value"]["target"] = "doc-c"
+    committed = backup_api._request("POST", "/batch", batch)
+    assert committed.status_code == 201, committed.text
+    assert backup_api.lookup_key(table_name, "doc-a")["title"] == "updated"
+    updated = _wait_for_graph_result(
+        backup_api,
+        table_name,
+        neighbors_payload,
+        "neighbors",
+        lambda result: len(result.get("nodes", [])) == 2,
+    )
+    assert updated is not None
+    assert {node["key"] for node in updated["nodes"]} == {"doc-b", "doc-c"}
 
 
 def test_stateful_graph_field_edges_extract_and_update(backup_api):
@@ -3065,3 +3113,277 @@ def test_stateful_graph_pattern_max_results_limit(backup_api):
         "rows": {"value": "5", "exact": True},
         "neighbors": {"value": "5", "exact": True},
     }
+
+
+def test_stateful_stage_shaped_query_fuses_traversal_retrievers(backup_api):
+    """`retrievers`, `fusion` and `graph` lower onto the executor (query-api.md)."""
+    table_name = f"graph_stages_{time.time_ns()}"
+    created = _create_stateful_table(backup_api, table_name, num_shards=1)
+    assert created["name"] == table_name
+    assert_created_index(
+        _create_index(
+            backup_api,
+            table_name,
+            "graph_idx",
+            {"name": "graph_idx", "type": "graph", "edge_types": [{"name": "cites"}]},
+        ),
+        "graph_idx",
+        "graph",
+    )
+    batch = _batch_write_stateful(
+        backup_api,
+        table_name,
+        inserts={
+            "doc-a": {
+                "title": "alpha",
+                "_edges": {"graph_idx": {"cites": [{"target": "doc-b"}]}},
+            },
+            "doc-b": {
+                "title": "beta",
+                "_edges": {"graph_idx": {"cites": [{"target": "doc-c"}]}},
+            },
+            "doc-c": {"title": "gamma"},
+        },
+        sync_level="full_index",
+    )
+    assert batch["inserted"] == 3
+
+    def hit_ids(result):
+        return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+    # A traversal retriever fuses the documents reached from the text hit.
+    fused_payload = {
+        "retrievers": {
+            "text": {"text": {"query": {"match": {"field": "title", "text": "alpha"}}}},
+            "near": {
+                "traverse": {
+                    "index": "graph_idx",
+                    "start": {"result_ref": "$retrievers.text", "limit": 1},
+                    "edge_types": ["cites"],
+                    "max_depth": 2,
+                }
+            },
+        },
+        "fusion": {"method": "rrf", "weights": {"text": 1, "near": 1}},
+        "execution": {"timeout_ms": 30000},
+        "limit": 10,
+    }
+    fused = wait_until(
+        lambda: (
+            result
+            if (result := _try_query_table(backup_api, table_name, fused_payload))
+            is not None
+            and {"doc-b", "doc-c"} <= set(hit_ids(result))
+            else None
+        ),
+        timeout_s=120.0,
+        interval_s=0.5,
+    )
+    if fused is None:
+        # Surface the response or error the wait loop discarded.
+        try:
+            detail = backup_api.query_table(table_name, fused_payload)
+        except requests.RequestException as err:
+            detail = err
+        raise AssertionError(
+            f"traversal retriever never fused reached documents: {detail}"
+        )
+    ids = hit_ids(fused)
+    assert ids[0] == "doc-a", ids
+    # One hop scores 1/2 and two hops 1/3, so doc-b outranks doc-c.
+    assert ids.index("doc-b") < ids.index("doc-c"), ids
+
+    # Several text retrievers fuse as separate lists.
+    multi_payload = {
+        "retrievers": {
+            "first": {
+                "text": {"query": {"match": {"field": "title", "text": "alpha"}}}
+            },
+            "second": {
+                "text": {"query": {"match": {"field": "title", "text": "beta"}}}
+            },
+        },
+        "fusion": {"weights": {"first": 2, "second": 1}},
+        "limit": 10,
+    }
+    multi = backup_api.query_table(table_name, multi_payload)
+    assert hit_ids(multi)[:2] == ["doc-a", "doc-b"], hit_ids(multi)
+
+    # A retriever's own filter narrows only its list.
+    filtered_payload = {
+        "retrievers": {
+            "first": {
+                "text": {"query": {"match": {"field": "title", "text": "alpha"}}},
+                "filter": {"term": {"field": "title", "value": "no such title"}},
+            },
+            "second": {
+                "text": {"query": {"match": {"field": "title", "text": "beta"}}}
+            },
+        },
+        "limit": 10,
+    }
+    filtered = backup_api.query_table(table_name, filtered_payload)
+    assert hit_ids(filtered) == ["doc-b"], hit_ids(filtered)
+
+    # `graph` and `$hits` are the stage spellings of `graph_queries` and
+    # `$query_results`; `query` beside retrievers only filters.
+    graph_payload = {
+        "query": {
+            "bool": {"must_not": [{"term": {"field": "title", "value": "gamma"}}]}
+        },
+        "retrievers": {
+            "text": {"text": {"query": {"match": {"field": "title", "text": "alpha"}}}}
+        },
+        "graph": {
+            "next": {
+                "index": "graph_idx",
+                "traverse": {
+                    "start": {"result_ref": "$hits", "limit": 1},
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                },
+            }
+        },
+        "limit": 10,
+    }
+    graph_result = _wait_for_graph_result(
+        backup_api,
+        table_name,
+        graph_payload,
+        "next",
+        lambda result: [node["key"] for node in result.get("nodes", [])] == ["doc-b"],
+        timeout_s=120.0,
+        interval_s=0.5,
+    )
+    assert graph_result is not None
+
+    # Mixing a stage with the field it replaces is a 400.
+    with pytest.raises(requests.HTTPError) as mixed:
+        backup_api.query_table(
+            table_name,
+            {"fusion": {"method": "rrf"}, "merge_config": {"strategy": "rrf"}},
+        )
+    assert mixed.value.response.status_code == 400, mixed.value.response.text
+
+
+def test_stateful_stage_shaped_query_fuses_traversal_retrievers_across_shards(
+    backup_api,
+):
+    """The coordinator path (docs/design/query-api.md "Implementation"):
+
+    a `traverse` retriever seeded from the global start list, reaching nodes
+    on any shard, and fused globally with the other lists. With a single
+    shard this is the same executor path as
+    `test_stateful_stage_shaped_query_fuses_traversal_retrievers`; here the
+    table has several shards, so the seed and most of the reached documents
+    are virtually certain to land on different shards.
+    """
+    table_name = f"graph_stages_xshard_{time.time_ns()}"
+    created = _create_stateful_table(backup_api, table_name, num_shards=3)
+    assert created["name"] == table_name
+    assert_created_index(
+        _create_index(
+            backup_api,
+            table_name,
+            "graph_idx",
+            {"name": "graph_idx", "type": "graph", "edge_types": [{"name": "cites"}]},
+        ),
+        "graph_idx",
+        "graph",
+    )
+
+    leaf_ids = [f"leaf-{i}" for i in range(18)]
+    inserts = {
+        "seed": {
+            "title": "alpha",
+            "_edges": {
+                "graph_idx": {
+                    "cites": [{"target": leaf} for leaf in leaf_ids]
+                    + [{"target": "blocked-leaf"}]
+                }
+            },
+        },
+        "blocked-leaf": {"title": "gamma", "blocked": True},
+    }
+    for leaf in leaf_ids:
+        inserts[leaf] = {"title": "gamma", "blocked": False}
+    batch = _batch_write_stateful(
+        backup_api, table_name, inserts=inserts, sync_level="full_index"
+    )
+    assert batch["inserted"] == len(inserts)
+
+    def hit_ids(result):
+        return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+    def traversal_payload(extra_query=None):
+        payload = {
+            "retrievers": {
+                "text": {
+                    "text": {"query": {"match": {"field": "title", "text": "alpha"}}}
+                },
+                "near": {
+                    "traverse": {
+                        "index": "graph_idx",
+                        "start": {"result_ref": "$retrievers.text", "limit": 1},
+                        "edge_types": ["cites"],
+                        "max_depth": 1,
+                    }
+                },
+            },
+            "fusion": {"method": "rrf", "weights": {"text": 1, "near": 1}},
+            "execution": {"timeout_ms": 30000},
+            "limit": 50,
+        }
+        if extra_query is not None:
+            payload["query"] = extra_query
+        return payload
+
+    # Every leaf -- almost all on a different shard than the seed -- is
+    # reached and fused into one globally ranked result, alongside the
+    # blocked leaf which no filter excludes yet.
+    fused_payload = traversal_payload()
+    fused = wait_until(
+        lambda: (
+            result
+            if (result := _try_query_table(backup_api, table_name, fused_payload))
+            is not None
+            and {"seed", "blocked-leaf", *leaf_ids} <= set(hit_ids(result))
+            else None
+        ),
+        timeout_s=120.0,
+        interval_s=0.5,
+    )
+    if fused is None:
+        try:
+            detail = backup_api.query_table(table_name, fused_payload)
+        except requests.RequestException as err:
+            detail = err
+        raise AssertionError(
+            "cross-shard traversal retriever never fused every reached "
+            f"document: {detail}"
+        )
+    # The seed leads the text list and the first leaf (by id) leads the
+    # traversal list; under RRF they tie for the top score, and ties order by id.
+    top = fused["responses"][0]["hits"]["hits"]
+    assert top[0]["_score"] == top[1]["_score"], top[:2]
+    assert {top[0]["_id"], top[1]["_id"]} == {"seed", "blocked-leaf"}, hit_ids(fused)
+
+    # A `query` filter excludes a reached document across shards exactly as
+    # it does within one shard: the blocked leaf never appears, while every
+    # other leaf -- reached through the same traversal -- still does.
+    filtered_payload = traversal_payload(
+        {"bool": {"must_not": [{"term": {"field": "blocked", "value": True}}]}}
+    )
+    filtered = wait_until(
+        lambda: (
+            result
+            if (result := _try_query_table(backup_api, table_name, filtered_payload))
+            is not None
+            and {"seed", *leaf_ids} <= set(hit_ids(result))
+            else None
+        ),
+        timeout_s=120.0,
+        interval_s=0.5,
+    )
+    assert filtered is not None
+    assert "blocked-leaf" not in hit_ids(filtered), hit_ids(filtered)

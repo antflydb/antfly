@@ -603,6 +603,9 @@ pub const NamedTypeResolver = struct {
     resolve: *const fn (*anyopaque, Allocator, ast.Name) anyerror!Type,
 };
 pub const BindLimits = struct {
+    /// Borrowed during binding, including evaluation of constant inputs.
+    checkpoint: ?*const fn (?*anyopaque) anyerror!void = null,
+    checkpoint_context: ?*anyopaque = null,
     named_types: ?NamedTypeResolver = null,
     routines: ?@import("routine_bindings.zig").Resolver = null,
     nodes: usize = 8192,
@@ -851,13 +854,17 @@ pub const Function = enum {
     current_schemas,
     pg_current_wal_lsn,
     pg_current_xact_id,
+    quote_ident,
+    col_description,
+    has_schema_privilege,
+    pg_get_serial_sequence,
     pg_get_expr,
 
     pub fn volatility(self: Function) Volatility {
         if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
         return switch (self) {
             .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
-            .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .pg_current_wal_lsn => .stable,
+            .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,
             else => .immutable,
         };
     }
@@ -1804,6 +1811,10 @@ pub const Program = struct {
                 .pg_current_xact_id,
                 .@"$current_timestamp",
                 .pg_get_expr,
+                .quote_ident,
+                .col_description,
+                .has_schema_privilege,
+                .pg_get_serial_sequence,
                 .@"$single",
                 .trunc,
                 .sign,
@@ -1940,7 +1951,12 @@ pub const Program = struct {
                     .typed_parameters = self.preparedValues(),
                     .constant_preparation = true,
                     .input_validation = input_validation,
-                    .limits = .{ .steps = pool.remaining, .output_bytes = @min(@import("resource_limits.zig").default_memory_bytes, pool.memory.limit -| pool.memory.footprint()) },
+                    .limits = .{
+                        .steps = pool.remaining,
+                        .output_bytes = @min(@import("resource_limits.zig").default_memory_bytes, pool.memory.limit -| pool.memory.footprint()),
+                        .checkpoint = limits.checkpoint,
+                        .checkpoint_context = limits.checkpoint_context,
+                    },
                 };
                 const value = context.runDatum(@intCast(index), 0) catch |err| {
                     pool.remaining -|= context.usedSteps();
@@ -1981,7 +1997,13 @@ pub const Program = struct {
             if (quantified and (array.cardinality() < 32 or array.element_type == .numeric)) continue;
             if (pool.memory.isExhausted() or pool.remaining == 0 or pool.memory.footprint() >= pool.memory.limit) break;
             const index = try a.create(arrays.Membership);
-            var work: arrays.Budget = .{ .remaining = pool.remaining };
+            var owner: @import("numeric/value.zig").Context = .{
+                .alloc = pool.memory.allocator(),
+                .remaining = pool.remaining,
+                .checkpoint = limits.checkpoint,
+                .ptr = limits.checkpoint_context,
+            };
+            var work: arrays.Budget = .{ .remaining = pool.remaining, .shared = if (limits.checkpoint != null) &owner else null };
             index.* = arrays.Membership.initBorrowedWithBudget(pool.memory.allocator(), array.*, .{
                 .bytes = pool.memory.limit,
             }, pool.memory.limit -| pool.memory.footprint(), &work) catch |err| {
@@ -2574,7 +2596,14 @@ fn bindDescriptors(alloc: Allocator, expression: *const ast.Scalar, columns: []c
     errdefer alloc.destroy(arena);
     arena.* = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
+    // Name and inference indexes are used only during compilation. Release
+    // their fallback allocations as soon as the program has been emitted.
+    var buffer: [2048]u8 = undefined;
+    var scratch: std.heap.BufferFirstAllocator = .init(&buffer, @import("memory_budget.zig").reclaimingAllocator(alloc));
     var binder: Binder = .{ .alloc = arena.allocator(), .columns = columns, .limits = limits, .settings = settings, .typed_parameters = typed_parameters, .assignment_target = expected };
+    binder.index_allocator = scratch.allocator();
+    defer binder.names.deinit(scratch.allocator());
+    defer binder.inferred.deinit(scratch.allocator());
     try binder.registerColumns();
     @memcpy(binder.parameters[0..parameter_hints.len], parameter_hints);
     for (parameter_hints) |descriptor| binder.enum_inputs = binder.enum_inputs or descriptor.enum_view != null;
@@ -3225,6 +3254,18 @@ test "SQL constant preparation owns adopted regions and unwinds every allocation
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Faults.run, .{});
+}
+
+test "SQL binding releases constant input storage on request cancellation" {
+    const digits: [4096]u8 = @splat('7');
+    var parsed = try @import("compiler.zig").compileScalar(std.testing.allocator, "'" ++ digits ++ "'::numeric", .{});
+    defer parsed.deinit();
+    const Cancel = struct {
+        fn check(_: ?*anyopaque) anyerror!void {
+            return error.QueryCanceled;
+        }
+    };
+    try std.testing.expectError(error.QueryCanceled, bind(std.testing.allocator, parsed.expression, &.{}, &.{}, .{ .checkpoint = Cancel.check }));
 }
 
 test "SQL constant cache exhaustion stops speculative allocation without hiding backing faults" {
@@ -4144,7 +4185,8 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .array_positions, .array_remove, .array_append, .array_prepend, .array_cat => count == 2,
         .array_replace, .@"$series_step" => count == 3,
         .pg_current_wal_lsn, .pg_current_xact_id => count == 0,
-        .pg_get_expr => count == 2,
+        .quote_ident => count == 1,
+        .pg_get_expr, .has_schema_privilege, .pg_get_serial_sequence, .col_description => count == 2,
         .@"$like_escape" => count == 4,
         .@"$contains", .@"$overlaps", .@"$json_path", .@"$json_path_text", .jsonb_exists, .jsonb_exists_any, .jsonb_exists_all => count == 2,
         .array_to_string => count == 2 or count == 3,
@@ -4177,6 +4219,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
 
 const Binder = struct {
     alloc: Allocator,
+    index_allocator: ?Allocator = null,
     columns: []const Column,
     limits: BindLimits,
     names: std.StringHashMapUnmanaged(u32) = .empty,
@@ -4259,7 +4302,7 @@ const Binder = struct {
     }
     fn registerName(self: *Binder, name: []const u8, ordinal: usize) !void {
         if (self.names.count() >= self.limits.nodes) return error.SqlProgramLimitExceeded;
-        const entry = try self.names.getOrPut(self.alloc, name);
+        const entry = try self.names.getOrPut(self.index_allocator orelse self.alloc, name);
         if (entry.found_existing and entry.value_ptr.* != ordinal) return error.AmbiguousSqlColumn;
         entry.value_ptr.* = @intCast(ordinal);
     }
@@ -4267,6 +4310,7 @@ const Binder = struct {
     fn infer(self: *Binder, expression: *const ast.Scalar, depth: usize) anyerror!Type {
         if (depth >= self.limits.depth) return error.SqlProgramLimitExceeded;
         if (self.inferred.get(expression)) |cached| return cached;
+        if (self.inferred.count() % 128 == 127) if (self.limits.checkpoint) |check| try check(self.limits.checkpoint_context);
         if (self.inferred.count() >= self.limits.nodes) return error.SqlProgramLimitExceeded;
         const result: Type = switch (expression.*) {
             .literal => |value| if (value == .parameter) blk: {
@@ -4744,6 +4788,13 @@ const Binder = struct {
                     }
                     break :blk .{ .kind = .array, .nullable = false, .element_type = kind, .numeric_modifier = try self.commonModifier(call.args, depth) };
                 }
+                if (function == .quote_ident or function == .has_schema_privilege or function == .pg_get_serial_sequence or function == .col_description) {
+                    for (call.args) |arg| {
+                        const ty = try self.infer(arg, depth + 1);
+                        if (ty.kind != null and ty.kind != (if (function == .col_description) ast.ColumnType.integer else .string)) return error.SqlUndefinedFunction;
+                    }
+                    break :blk if (function == .has_schema_privilege) .{ .kind = .boolean, .nullable = true } else .{ .kind = .string, .element_type = .text, .nullable = true };
+                }
                 if (function == .current_schemas) {
                     const include_implicit = try self.infer(call.args[0], depth + 1);
                     if (include_implicit.kind != null and include_implicit.kind != .boolean) return error.SqlUndefinedFunction;
@@ -5032,7 +5083,7 @@ const Binder = struct {
                 break :blk .{ .kind = .boolean, .nullable = merged.nullable };
             },
         };
-        try self.inferred.put(self.alloc, expression, result);
+        try self.inferred.put(self.index_allocator orelse self.alloc, expression, result);
         return result;
     }
 
@@ -5052,7 +5103,7 @@ const Binder = struct {
             }
         }
         try self.explicit_arrays.put(self.alloc, expression, element);
-        try self.inferred.put(self.alloc, expression, .{ .kind = .array, .nullable = false, .element_type = element });
+        try self.inferred.put(self.index_allocator orelse self.alloc, expression, .{ .kind = .array, .nullable = false, .element_type = element });
     }
 
     fn compile(self: *Binder, expression: *const ast.Scalar, expected: ?ast.ColumnType, depth: usize) anyerror!u32 {
@@ -5401,6 +5452,8 @@ const Binder = struct {
                     .to_timestamp => .number,
                     .@"$current_timestamp", .@"$series_step" => .integer,
                     .current_schemas => .boolean,
+                    .quote_ident, .pg_get_serial_sequence, .has_schema_privilege => .string,
+                    .col_description => .integer,
                     .concat => null,
                     .to_jsonb, .jsonb_build_object, .value_identity, .is_missing => null,
                     .jsonb_extract_path_text, .jsonb_extract_path => if (i == 0) .json else .string,
@@ -5509,6 +5562,7 @@ const Binder = struct {
     }
 
     fn compileTypedContext(self: *Binder, expression: *const ast.Scalar, expected: ?ast.ColumnType, array_element: ?arrays.ElementType, temporal_kind: ?@import("temporal/value.zig").Kind, depth: usize) anyerror!u32 {
+        if (self.instructions.items.len % 128 == 127) if (self.limits.checkpoint) |check| try check(self.limits.checkpoint_context);
         if (depth >= self.limits.depth or self.instructions.items.len >= self.limits.nodes) return error.SqlProgramLimitExceeded;
         if (expression.* == .cast and expression.cast.type == .number and expression.cast.element_type != null and builtin_cast.floating(expression.cast.element_type.?)) {
             const operand = expression.cast.operand;
@@ -6891,6 +6945,24 @@ const Evaluator = struct {
                         };
                         break :blk if (accepted) |value| Datum.json(.{ .bool = value }) else .{};
                     },
+                    .quote_ident, .col_description, .has_schema_privilege, .pg_get_serial_sequence => {
+                        const first = try self.runDatum(call.args[0], depth + 1);
+                        if (first.sql_null) break :blk .{};
+                        if (call.function == .quote_ident) break :blk Datum.json(.{ .string = try setting_catalog.quotePgIdentifier(self.alloc, first.value.string) });
+                        const second = try self.runDatum(call.args[1], depth + 1);
+                        if (second.sql_null) break :blk .{};
+                        const view = self.program.settings orelse return error.SettingCatalogUnavailable;
+                        if (call.function == .has_schema_privilege) {
+                            if (!std.ascii.eqlIgnoreCase(second.value.string, "USAGE")) return error.SqlInvalidParameterValue;
+                            break :blk Datum.json(.{ .bool = view.namespace_usage.contains(first.value.string) });
+                        }
+                        const value = if (call.function == .col_description) value: {
+                            const oid = std.math.cast(u32, first.value.integer) orelse break :blk .{};
+                            const ordinal = std.math.cast(u16, second.value.integer) orelse break :blk .{};
+                            break :value view.column_comments.get((@as(u64, oid) << 32) | ordinal);
+                        } else try view.serialSequence(self.alloc, first.value.string, second.value.string);
+                        break :blk if (value) |str| Datum.json(.{ .string = try self.alloc.dupe(u8, str) }) else .{};
+                    },
                     .pg_get_expr => {
                         const expression_value = try self.runDatum(call.args[0], depth + 1);
                         const relation = try self.runDatum(call.args[1], depth + 1);
@@ -8203,17 +8275,21 @@ const Evaluator = struct {
         if (regexFunction(function)) |regex| {
             const lease = if (self.limits.regex_execution) |owner| try owner.acquire() else null;
             defer if (lease) |owned| owned.deinit();
-            var fallback: regex_functions.Session = undefined;
-            const session = if (lease) |owned| owned.session() else self.limits.regex_session orelse blk: {
-                fallback = regex_functions.Session.init(self.alloc, .{}, 16 * 1024 * 1024);
-                break :blk &fallback;
-            };
-            defer if (lease == null and self.limits.regex_session == null) fallback.deinit();
             var budget: regex_functions.Budget = .{ .remaining = self.limits.pattern_steps -| self.pattern_steps, .checkpoint = self.limits.regex_checkpoint, .ptr = self.limits.regex_context, .checkpoint_interval = 256 };
             const initial = budget.remaining;
             defer self.pattern_steps += initial - budget.remaining;
-            const value = regex_functions.evaluate(self.alloc, session, regex, values[0..args.len], self.limits.output_bytes -| self.outputBytes().*, &budget) catch |err|
-                return if (self.limits.regex_execution) |owner| owner.mapError(err) else err;
+            const maximum = self.limits.output_bytes -| self.outputBytes().*;
+            const value = if (lease) |owned|
+                try owned.evaluate(self.alloc, regex, values[0..args.len], maximum, &budget)
+            else blk: {
+                var fallback: regex_functions.Session = undefined;
+                const session = self.limits.regex_session orelse init: {
+                    fallback = regex_functions.Session.init(self.alloc, .{}, 16 * 1024 * 1024);
+                    break :init &fallback;
+                };
+                defer if (self.limits.regex_session == null) fallback.deinit();
+                break :blk try regex_functions.evaluate(self.alloc, session, regex, values[0..args.len], maximum, &budget);
+            };
             if (value == .string) try self.charge(value.string.len);
             return value;
         }

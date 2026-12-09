@@ -23,7 +23,8 @@
 // Each workgroup computes one output row for one (batch, head, query_position).
 // Dispatch: (num_heads, batch, dec_seq) workgroups.
 //
-// Max enc_seq: 512 (limited by workgroup shared memory).
+// Max enc_seq: 2048 for the row kernel. The D64 tiled schedule uses bounded
+// online-softmax scratch, independent of the live query/key lengths.
 
 struct Params {
     dec_seq: u32,
@@ -42,7 +43,7 @@ struct Params {
 @group(0) @binding(5) var<uniform> params: Params;
 
 const WG: u32 = 256u;
-const MAX_SEQ: u32 = 512u;
+const MAX_SEQ: u32 = 2048u;
 
 var<workgroup> scores: array<f32, MAX_SEQ>;
 var<workgroup> reduce_buf: array<f32, WG>;
@@ -95,6 +96,8 @@ fn cross_attention(
         workgroupBarrier();
     }
     let row_max = reduce_buf[0];
+    // Capture the reduction before another SIMD group reuses its storage.
+    workgroupBarrier();
 
     // ---- Step 3: exp(score - max) and partial sum ----
     var local_sum: f32 = 0.0;
@@ -134,5 +137,137 @@ fn cross_attention(
             acc += scores[vi] * V[(b * ES + vi) * k_stride + h * D + d];
         }
         out[out_base + d] = acc;
+    }
+}
+
+// Sixteen queries share coalesced 32-key tiles. Reuse the K staging for V
+// after producing probabilities; total workgroup storage is 14,848 bytes.
+// This is the same token-major attention contract as cross_attention, with
+// D64 selected by the dispatcher (no model-specific arithmetic or ABI).
+var<workgroup> tile_q: array<vec4<f32>, 256>;
+var<workgroup> tile_kv: array<vec4<f32>, 512>;
+var<workgroup> tile_scores: array<f32, 512>;
+var<workgroup> tile_reduce: array<f32, 128>;
+
+@compute @workgroup_size(128)
+fn cross_attention_tiled64(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let h = wg_id.x;
+    let b = wg_id.y;
+    let q_start = wg_id.z * 16u;
+    let row = tid / 8u;
+    let lane = tid % 8u;
+    let qi = q_start + row;
+    let stride = params.num_heads * 64u;
+    let negative = -3.402823466e+38;
+
+    for (var i = tid; i < 256u; i += 128u) {
+        let q = q_start + i / 16u;
+        let base = (b * params.dec_seq + q) * stride + h * 64u + (i % 16u) * 4u;
+        var value = vec4<f32>(0.0);
+        if (q < params.dec_seq) {
+            value = vec4<f32>(Q[base], Q[base + 1u], Q[base + 2u], Q[base + 3u]);
+        }
+        tile_q[i] = value;
+    }
+
+    var row_max = negative;
+    var row_sum = 0.0;
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    for (var start = 0u; start < params.enc_seq; start += 32u) {
+        for (var i = tid; i < 512u; i += 128u) {
+            let key = start + i / 16u;
+            let base = (b * params.enc_seq + key) * stride + h * 64u + (i % 16u) * 4u;
+            var value = vec4<f32>(0.0);
+            if (key < params.enc_seq) {
+                value = vec4<f32>(K[base], K[base + 1u], K[base + 2u], K[base + 3u]);
+            }
+            tile_kv[i] = value;
+        }
+        workgroupBarrier();
+
+        var local_max = negative;
+        for (var key = lane; key < 32u; key += 8u) {
+            var score = negative;
+            if (start + key < params.enc_seq) {
+                if (params.has_mask == 0u || enc_mask[b * params.enc_seq + start + key] != 0u) {
+                    score = 0.0;
+                    for (var d = 0u; d < 16u; d++) {
+                        score += dot(tile_q[row * 16u + d], tile_kv[key * 16u + d]);
+                    }
+                    score *= params.scale;
+                }
+            }
+            tile_scores[row * 32u + key] = score;
+            local_max = max(local_max, score);
+        }
+        tile_reduce[tid] = local_max;
+        workgroupBarrier();
+        for (var s = 4u; s > 0u; s >>= 1u) {
+            if (lane < s) {
+                tile_reduce[tid] = max(tile_reduce[tid], tile_reduce[tid + s]);
+            }
+            workgroupBarrier();
+        }
+        let next_max = max(row_max, tile_reduce[row * 8u]);
+        let rescale = exp(row_max - next_max);
+        workgroupBarrier();
+
+        var local_sum = 0.0;
+        for (var key = lane; key < 32u; key += 8u) {
+            var probability = 0.0;
+            if (start + key < params.enc_seq) {
+                if (params.has_mask == 0u || enc_mask[b * params.enc_seq + start + key] != 0u) {
+                    probability = exp(tile_scores[row * 32u + key] - next_max);
+                }
+            }
+            tile_scores[row * 32u + key] = probability;
+            local_sum += probability;
+        }
+        tile_reduce[tid] = local_sum;
+        workgroupBarrier();
+        for (var s = 4u; s > 0u; s >>= 1u) {
+            if (lane < s) { tile_reduce[tid] += tile_reduce[tid + s]; }
+            workgroupBarrier();
+        }
+        row_sum = row_sum * rescale + tile_reduce[row * 8u];
+        row_max = next_max;
+
+        for (var i = tid; i < 512u; i += 128u) {
+            let key = start + i / 16u;
+            let base = (b * params.enc_seq + key) * stride + h * 64u + (i % 16u) * 4u;
+            var value = vec4<f32>(0.0);
+            if (key < params.enc_seq && (params.has_mask == 0u || enc_mask[b * params.enc_seq + key] != 0u)) {
+                value = vec4<f32>(V[base], V[base + 1u], V[base + 2u], V[base + 3u]);
+            }
+            tile_kv[i] = value;
+        }
+        workgroupBarrier();
+
+        acc0 *= rescale;
+        acc1 *= rescale;
+        for (var key = 0u; key < 32u; key++) {
+            let probability = tile_scores[row * 32u + key];
+            acc0 += probability * tile_kv[key * 16u + lane];
+            acc1 += probability * tile_kv[key * 16u + lane + 8u];
+        }
+        workgroupBarrier();
+    }
+
+    if (qi < params.dec_seq) {
+        let base = (b * params.dec_seq + qi) * stride + h * 64u + lane * 4u;
+        let result0 = acc0 / max(row_sum, 1e-12);
+        let result1 = acc1 / max(row_sum, 1e-12);
+        out[base] = result0.x;
+        out[base + 1u] = result0.y;
+        out[base + 2u] = result0.z;
+        out[base + 3u] = result0.w;
+        out[base + 32u] = result1.x;
+        out[base + 33u] = result1.y;
+        out[base + 34u] = result1.z;
+        out[base + 35u] = result1.w;
     }
 }

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "qualification": "Experimental throughput profiles measured on DGX Spark GB10 SM12.1. Original checkpoint weights and numerical tolerances. Accuracy coverage is limited to three synthetic pages; no vLLM performance parity claim. Operator environment overrides profile defaults. Memory and request-admission limits are not changed. cuDNN must be available on the dynamic library search path.",
+  "qualification": "Experimental throughput profiles measured on DGX Spark GB10 SM12.1. Original checkpoint weights and numerical tolerances. Qualification workloads and precision differ by profile. Operator environment overrides profile defaults. Memory and request-admission limits are not changed. cuDNN must be available on the dynamic library search path.",
   "profiles": {
     "lighton08": {
       "environment": {
@@ -85,19 +85,21 @@
         "ANTFLY_LIGHTONOCR3_VISION_LATE_SEAL": "1",
         "ANTFLY_LIGHTONOCR3_VISION_WAIT_US": "1000",
         "ANTFLY_LIGHTONOCR3_WAIT_FOR_PREFILL_PEERS": "0",
-        "TERMITE_CUDA_ENABLE_QWEN35_RECURRENT_CORE": "1",
+        "ANTFLY_CUDA_ENABLE_QWEN35_RECURRENT_CORE": "1",
         "ANTFLY_CUDA_ENABLE_LIGHTON_BF16_PROJECTION_OUTPUTS": "0",
         "ANTFLY_LIGHTONOCR3_PHYSICAL128": "1",
         "ANTFLY_LIGHTONOCR3_COMPACT_KV": "1",
         "ANTFLY_CUDA_ENABLE_OCR_PINNED_INPUTS": "1",
         "ANTFLY_LIGHTONOCR3_GPU_TOKEN_BURST_WIDTH": "4",
+        "ANTFLY_INFERENCE_CUDA_VERIFIED_GREEDY_PAIR": "1",
         "ANTFLY_CUDA_LIGHTON_PRECISION_PROFILE": "bf16_vision"
       },
-      "qualification": "Experimental CUDA profile with original F32 recurrent state, compact attention-layer KV ownership and a bounded 128-row cohort; transport packets stay at most 64 rows. Full-output qualification covers three synthetic fixtures. SM12.1 keeps vision-block activations BF16; patch embedding, final merger, decode outputs and recurrent state remain F32. Set ANTFLY_CUDA_LIGHTON_PRECISION_PROFILE=f32 for the original vision path."
+      "qualification": "Experimental CUDA profile with original F32 recurrent state, compact attention-layer KV ownership and a bounded 128-row cohort; transport packets stay at most 64 rows. The 0.8B verified decode path was measured on a dense table and four ordinary documents at one and 16 clients on GB10. SM12.1 keeps vision-block activations BF16; patch embedding, final merger, decode outputs and recurrent state remain F32. Set ANTFLY_CUDA_LIGHTON_PRECISION_PROFILE=f32 for the original vision path."
     },
     "lighton4b": {
       "extends": "lighton08",
       "environment": {
+        "ANTFLY_INFERENCE_CUDA_VERIFIED_GREEDY_PAIR": "0",
         "ANTFLY_CUDA_ENABLE_LIGHTON_ATTENTION_CHUNK128": "1",
         "ANTFLY_LIGHTONOCR3_VISION_BATCH_ITEMS": "8",
         "ANTFLY_LIGHTONOCR3_PREFILL_QUERY_CHUNK_ROWS": "256",

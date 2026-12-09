@@ -40,7 +40,7 @@ const node_identity = @import("node_identity.zig");
 const work_budget_mod = @import("work_budget.zig");
 const edge_stream = @import("edge_stream.zig");
 
-const GraphIndexEdgeReader = struct {
+pub const GraphIndexEdgeReader = struct {
     graph_index: *GraphIndex,
     now_ns: u64,
 

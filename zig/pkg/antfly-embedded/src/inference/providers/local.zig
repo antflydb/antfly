@@ -956,7 +956,7 @@ pub const Provider = struct {
 
         const url = try std.fmt.allocPrint(self.allocator, "{s}/generate", .{self.base_url});
         defer self.allocator.free(url);
-        const json_body = try inference.chatRequestJsonWithOptionsAlloc(self.allocator, model, messages, .termite_native, .{
+        const json_body = try inference.chatRequestJsonWithOptionsAlloc(self.allocator, model, messages, .antfly_native, .{
             .response_format_json = self.response_format_json,
             .logprobs = self.logprobs,
             .top_logprobs = 64,
@@ -1044,9 +1044,7 @@ pub const Provider = struct {
     }
 
     /// Rerank `texts`, one per document. `parts`, when non-null, holds each
-    /// document's ordered content parts and may carry media. Servers that
-    /// advertise `rerank_documents_v1` receive `documents`; older servers
-    /// receive the text-only `prompts`, and media is rejected for them.
+    /// document's ordered content parts. Media requires advertised document support.
     pub fn rerankDocuments(
         self: *Provider,
         alloc: std.mem.Allocator,
@@ -1057,16 +1055,7 @@ pub const Provider = struct {
     ) !inference.RerankResult {
         if (parts) |documents| if (documents.len != texts.len) return error.InvalidArguments;
         const has_media = rerankDocumentsHaveMedia(parts);
-        if (!self.rerank_documents) {
-            if (has_media) return error.RerankerMediaUnsupported;
-            const json_body = try httpx.json.Json.stringify(self.allocator, struct {
-                model: []const u8,
-                query: []const u8,
-                prompts: []const []const u8,
-            }{ .model = model, .query = query, .prompts = texts });
-            defer self.allocator.free(json_body);
-            return self.rerankBody(alloc, self.controlledJsonRequest(json_body, null), texts.len, false);
-        }
+        if (has_media and !self.rerank_documents) return error.RerankerMediaUnsupported;
         var has_binary = false;
         if (parts) |documents| for (documents) |document| {
             if (hasBinaryPart(document)) has_binary = true;

@@ -265,7 +265,7 @@ def test_bulk_dense_replay_and_reopen(batch_size, storage_engine):
                 )
                 if (
                     state.get("backfill_state") == "failed"
-                    or state.get("readiness", {}).get("state") == "failed"
+                    or state.get("readiness_state") == "failed"
                     or now - graph_progress_at >= 60
                 ):
                     raise AssertionError(

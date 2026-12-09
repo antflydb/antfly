@@ -426,15 +426,12 @@ pub const Enforcer = struct {
         if (std.mem.eql(u8, subject, policy_subject)) return true;
         var queue = std.ArrayList([]const u8).empty;
         defer queue.deinit(self.alloc);
+        // Both the subject and the policy fields outlive this traversal.
         var visited = std.StringHashMapUnmanaged(void){};
-        defer {
-            var it = visited.iterator();
-            while (it.next()) |entry| self.alloc.free(entry.key_ptr.*);
-            visited.deinit(self.alloc);
-        }
+        defer visited.deinit(self.alloc);
 
         try queue.append(self.alloc, subject);
-        try visited.put(self.alloc, try self.alloc.dupe(u8, subject), {});
+        try visited.put(self.alloc, subject, {});
         var index: usize = 0;
         while (index < queue.items.len) : (index += 1) {
             const current = queue.items[index];
@@ -443,9 +440,7 @@ pub const Enforcer = struct {
                 if (rule.fields.len < 2) continue;
                 if (!std.mem.eql(u8, current, rule.fields[0])) continue;
                 if (std.mem.eql(u8, rule.fields[1], policy_subject)) return true;
-                if (visited.contains(rule.fields[1])) continue;
-                const owned = try self.alloc.dupe(u8, rule.fields[1]);
-                try visited.put(self.alloc, owned, {});
+                if ((try visited.getOrPut(self.alloc, rule.fields[1])).found_existing) continue;
                 try queue.append(self.alloc, rule.fields[1]);
             }
         }
@@ -593,6 +588,21 @@ test "enforcer matches direct and grouped policies" {
     try std.testing.expect(try enforcer.enforce("alice", "table", "docs", "read"));
     try std.testing.expect(!(try enforcer.enforce("alice", "table", "docs", "write")));
     try std.testing.expect(try enforcer.enforce("bob", "table", "docs", "write"));
+    try std.testing.expect(try enforcer.addNamedPolicies("g", &.{
+        &.{ "intern", "bob" },
+        &.{ "reader", "intern" },
+    }));
+    // Share the immutable policy fixture while injecting failures only into
+    // the transient traversal. A cycle also exercises key deduplication.
+    const Trial = struct {
+        fn run(scratch: Allocator, original: *const Enforcer) !void {
+            var view = original.*;
+            view.alloc = scratch;
+            try std.testing.expect(try view.enforce("intern", "table", "docs", "write"));
+            try std.testing.expect(!try view.enforce("intern", "table", "docs", "read"));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(alloc, Trial.run, .{&enforcer});
 }
 
 test "enforcer remove filtered policy mirrors Go user deletion shape" {

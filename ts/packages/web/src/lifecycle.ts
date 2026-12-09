@@ -41,6 +41,7 @@ export type InferenceState = Readonly<{
     | "extract"
     | "decide"
     | "embed"
+    | "transcribe"
     | "validate-extraction"
     | "validate-decision"
     | "validate-embedding"

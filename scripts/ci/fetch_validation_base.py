@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 
 def fetch_environment():
@@ -79,7 +80,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", nargs="?", default="")
     args = parser.parse_args()
-    fetch_base(args.base)
+    try:
+        fetch_base(args.base)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+        env_file = os.environ.get("GITHUB_ENV")
+        if not env_file:
+            raise
+        # The base only narrows the test selection. Both workflow consumers
+        # support running every scope when an exact comparison is unavailable.
+        with Path(env_file).open("a", encoding="utf-8") as output:
+            output.write("VALIDATION_FORCE_ALL=true\n")
+        print(
+            f"Could not fetch validation base ({type(exc).__name__}). Running all scopes.",
+            file=sys.stderr,
+        )
 
 
 if __name__ == "__main__":

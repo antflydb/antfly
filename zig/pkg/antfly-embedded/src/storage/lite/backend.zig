@@ -435,6 +435,10 @@ pub const Handle = struct {
             errdefer self.allocator.destroy(runtime_store);
             runtime_store.* = try self.native_docstore.?.runtimeStoreWithPrefix(self.allocator, key_prefix);
             errdefer runtime_store.deinit();
+            // Publish one gate for every opener of the durable SQL session
+            // namespace. Ordinary table writers keep native group commit.
+            if (std.mem.eql(u8, canonical_namespace, "system/api-transaction-sessions"))
+                runtime_store.write_gate = &self.native_docstore.?.session_write_mutex;
             try self.namespace_runtimes.putNoClobber(self.allocator, name, .{
                 .name = name,
                 .key_prefix = key_prefix,
@@ -1802,6 +1806,11 @@ test "lite backend namespaced db options isolate tables in one file" {
     const runtime_a = try handle.runtimeStoreForNamespace("table/a");
     try std.testing.expect(runtime_a == try handle.runtimeStoreForNamespace("table/a"));
     try std.testing.expectEqual(@as(usize, 2), handle.namespace_runtimes.count());
+    // A document facade adopts any advertised gate, so advertising one here
+    // would serialize ordinary table writes even through a direct open.
+    try std.testing.expect(runtime_a.writeSerialization() == .unsupported);
+    const sessions = try handle.runtimeStoreForNamespace("system/api-transaction-sessions");
+    try std.testing.expect(sessions.writeSerialization() == .intrinsic);
     var db_a = try db_mod.DB.open(allocator, logical_path_a, opts_a);
     defer db_a.close();
     var db_b = try db_mod.DB.open(allocator, logical_path_b, opts_b);

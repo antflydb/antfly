@@ -747,7 +747,7 @@ fn preparedFilterAllocationScenario(alloc: Allocator) !void {
 }
 
 test "relationship predicates preparation cloning and projection clean up every failed allocation" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, preparedFilterAllocationScenario, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, preparedFilterAllocationScenario, .{});
 }
 
 test "relationship predicates project overlapping paths and shared array leaves once" {

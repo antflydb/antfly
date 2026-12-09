@@ -213,7 +213,7 @@ def _algebraic_aggregations(stateful_api, table_name: str) -> dict:
     return responses[0].get("aggregations", {})
 
 
-def test_ready_index_status_uses_current_milestones_and_v020_fallback():
+def test_ready_index_status_uses_current_milestones_and_v03_observations():
     ready_status = {
         "status": {
             "rebuilding": False,
@@ -276,6 +276,13 @@ def test_ready_index_status_uses_current_milestones_and_v020_fallback():
         is complete_status["status"]
     )
 
+    current = json.loads(json.dumps(complete_status))
+    observation = current["status"].pop("readiness")
+    current["status"].update(readiness_state=observation["state"], pending_reasons=[])
+    assert ready_index_status(current, until="complete") is current["status"]
+    current["status"].update(published_revision=10, target_revision=11)
+    assert ready_index_status(current, until="complete") is None
+
     canonical_without_receipt = json.loads(json.dumps(complete_status))
     assert (
         ready_index_status(canonical_without_receipt, until="complete")
@@ -327,11 +334,11 @@ def test_ready_index_status_uses_current_milestones_and_v020_fallback():
     del legacy_ready["status"]["milestones"]
     assert ready_index_status(legacy_ready, until="complete") is legacy_ready["status"]
     assert ready_index_status(legacy_ready, until="queryable") is legacy_ready["status"]
-    v020_ready = json.loads(json.dumps(legacy_ready))
-    del v020_ready["status"]["readiness"]
-    v020_ready["status"]["backfill_state"] = "ready"
-    assert ready_index_status(v020_ready, until="complete") is v020_ready["status"]
-    assert ready_index_status(v020_ready, until="queryable") is v020_ready["status"]
+    missing_observation = json.loads(json.dumps(legacy_ready))
+    del missing_observation["status"]["readiness"]
+    missing_observation["status"]["backfill_state"] = "ready"
+    assert ready_index_status(missing_observation, until="complete") is None
+    assert ready_index_status(missing_observation, until="queryable") is None
     legacy_not_queryable = json.loads(json.dumps(legacy_ready))
     legacy_not_queryable["status"]["readiness"]["queryable"] = False
     assert ready_index_status(legacy_not_queryable, until="queryable") is None
@@ -616,9 +623,7 @@ def test_stateful_table_registers_public_artifact_enrichment_for_default_full_te
                 "kind": "asset",
                 "field": "url",
                 "content_type": "application/json",
-                "producer_json": json.dumps(
-                    {"type": "document_extraction", "config": {}}
-                ),
+                "producer": {"type": "document_extraction", "config": {}},
             },
         )
         == {}
@@ -734,9 +739,7 @@ def test_stateful_table_cleans_document_full_text_inline_enrichments_on_index_de
                         "kind": "asset",
                         "field": "url",
                         "content_type": "application/json",
-                        "producer_json": json.dumps(
-                            {"type": "document_extraction", "config": {}}
-                        ),
+                        "producer": {"type": "document_extraction", "config": {}},
                     },
                     {
                         "name": "document_chunks_v1",
@@ -1077,6 +1080,64 @@ def test_stateful_back_to_back_external_embedding_indexes_admit_immediate_batch(
         assert _response_hit_ids(result) == ["doc:a"]
 
 
+@pytest.mark.parametrize("chunked", [False, True], ids=["document", "chunked"])
+def test_field_embeddings_ready_with_missing_source(
+    backup_api, openai_embedder, chunked
+):
+    table = f"optional_field_{time.time_ns()}"
+    index = "body_vectors"
+    backup_api.create_table(table, num_shards=1)
+    config = {
+        "type": "embeddings",
+        "field": "body",
+        "dimension": 3,
+        "embedder": {
+            "provider": "openai",
+            "model": "text-embedding-3-small",
+            "url": openai_embedder,
+        },
+    }
+    if chunked:
+        config["chunker"] = {
+            "provider": "antfly",
+            "model": "fixed",
+            "text": {"target_tokens": 64, "overlap_tokens": 0},
+        }
+    backup_api.create_index(table, index, config)
+    backup_api.batch_write(
+        table,
+        inserts={
+            "a": {"body": "alpha"},
+            "b": {"body": "beta"},
+            "c": {"title": "no body"},
+        },
+        sync_level="write",
+    )
+    ready = wait_until(
+        lambda: _ready_index(backup_api, table, index, expected_docs=2),
+        timeout_s=30.0,
+        interval_s=0.25,
+    )
+    assert ready is not None, backup_api.get_index(table, index)
+    assert ready["readiness_state"] == "ready"
+    assert ready["pending_reasons"] == []
+    coverage = ready["source_coverage"]
+    assert coverage["policy"] == "partial"
+    assert coverage["total"] == 3
+    assert coverage["covered"] == 2
+    assert coverage["skipped"] == 1
+    assert coverage["failed"] == 0
+    assert coverage["healthy"] is True
+    result = backup_api.query_table(
+        table, {"semantic_search": "alpha", "indexes": [index], "limit": 3}
+    )
+    hits = result["responses"][0]["hits"]["hits"]
+    source_ids = {
+        hit.get("hierarchy", {}).get("parent_doc_key") or hit["_id"] for hit in hits
+    }
+    assert source_ids == {"a", "b"}, hits
+
+
 def test_stateful_managed_embeddings_replay_tail_converges_without_probe_write(
     stateful_api,
     openai_embedder,
@@ -1096,6 +1157,7 @@ def test_stateful_managed_embeddings_replay_tail_converges_without_probe_write(
                 "name": index_name,
                 "type": "embeddings",
                 "field": "semantic_content",
+                "coverage_policy": "strict",
                 "dimension": 3,
                 "embedder": {
                     "provider": "openai",
@@ -1168,7 +1230,7 @@ def test_stateful_managed_embeddings_replay_tail_converges_without_probe_write(
     converged = wait_until(converged_replay_status, timeout_s=12.0, interval_s=0.1)
     assert converged is not None, json.dumps(latest_status, indent=2, sort_keys=True)
 
-    # The default strict policy reports the three field-less documents as
+    # The strict policy reports the three field-less documents as
     # settled but uncovered. It must not rewrite the authoritative replay
     # ledger into fake pending work or imply that a worker is still active.
     source_coverage = converged["source_coverage"]
@@ -1760,10 +1822,9 @@ def test_stateful_managed_embeddings_status_reports_partial_retrying_backfill_af
     assert partial["backfill_state"] == "retrying"
     assert partial["backfill_active"] is True
     assert partial["backfill_progress"] < 1.0
-    readiness = partial["readiness"]
-    assert readiness["state"] != "failed"
-    assert readiness["complete"] is False
-    assert "coverage" in readiness["pending_reasons"]
+    assert partial["readiness_state"] != "failed"
+    assert partial["milestones"]["complete"]["reached"] is False
+    assert "coverage" in partial["pending_reasons"]
     # Replay and managed enrichment coverage are independent axes. The write
     # log may be fully consumed while retryable provider work still leaves the
     # derived index partially covered.

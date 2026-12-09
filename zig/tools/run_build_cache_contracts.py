@@ -27,6 +27,9 @@ HOST_GENERATOR = (
 )
 
 
+RUNTIME_SHARDS = tuple(f"runtime-{index}" for index in range(1, 5))
+
+
 def cases(suite: unittest.TestSuite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):
@@ -59,12 +62,12 @@ def select(shard: str) -> unittest.TestSuite:
             raise RuntimeError(f"unassigned cache contract: {name}")
     if len(owners) != len(all_cases):
         raise RuntimeError("duplicate cache contract discovered")
-    owner = "runtime" if shard in {"runtime-1", "runtime-2"} else shard
+    owner = "runtime" if shard in RUNTIME_SHARDS else shard
     selected = [case for case in all_cases if owners[case.id()] == owner]
-    if shard in {"runtime-1", "runtime-2"}:
+    if shard in RUNTIME_SHARDS:
         # Interleave the ordered runtime contracts so expensive native builds
-        # and checkpoint fixtures are spread across both runners.
-        selected = selected[int(shard[-1]) - 1 :: 2]
+        # and checkpoint fixtures are spread across the runners.
+        selected = selected[RUNTIME_SHARDS.index(shard) :: len(RUNTIME_SHARDS)]
     if not selected:
         raise RuntimeError(f"{shard}: no cache contracts selected")
     return unittest.TestSuite(selected)
@@ -72,9 +75,7 @@ def select(shard: str) -> unittest.TestSuite:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "shard", choices=("runtime", "runtime-1", "runtime-2", "storage")
-    )
+    parser.add_argument("shard", choices=("runtime", *RUNTIME_SHARDS, "storage"))
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
     suite = select(args.shard)

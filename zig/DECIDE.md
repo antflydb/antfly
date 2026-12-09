@@ -1,7 +1,7 @@
 # Decision API implementation
 
-Standalone inference decisions use `POST /decisions` and `/ai/v1/decisions`
-on the standalone server. The authoritative schemas live in
+Standalone inference accepts both `POST /decisions` and `POST /decide` under
+the `/ai/v1` and `/ml/v1` prefixes. The authoritative schemas live in
 [`specs/openapi/ai/decision.yaml`](../specs/openapi/ai/decision.yaml), and
 [`docs/reference/decisions.md`](../docs/reference/decisions.md) documents requests,
 responses, provider configuration and examples.

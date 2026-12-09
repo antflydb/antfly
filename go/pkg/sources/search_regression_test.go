@@ -283,3 +283,25 @@ func TestReadinessBoundsAggregateMetadata(t *testing.T) {
 	require.LessOrEqual(t, client.calls.Load(), int32(24))
 	require.Zero(t, client.active.Load())
 }
+
+func TestNativeIndexMilestonesAndVersion03Observations(t *testing.T) {
+	legacy := `{"readiness":{"state":"ready","queryable":true,"complete":true,"sources":[{"artifact":"pages","complete":true}]}}`
+	mixed := `{"milestones":{"queryable":{"reached":true},"complete":{"reached":false}},"readiness":{"state":"queryable_partial","queryable":true,"complete":true,"sources":[{"artifact":"pages","complete":true}]}}`
+	current := `{"milestones":{"queryable":{"reached":true},"complete":{"reached":true}},"readiness_state":"ready","sources":[{"artifact":"pages","complete":true}],"published_revision":9007199254740992}`
+	for _, tc := range []struct {
+		status   string
+		complete bool
+	}{{legacy, true}, {mixed, false}, {current, true}} {
+		index, err := decodeSearchIndex([]byte(`{"config":{},"status":` + tc.status + `}`))
+		require.NoError(t, err)
+		require.True(t, index.Status.Readiness.Queryable)
+		require.Equal(t, tc.complete, index.Status.Readiness.Complete)
+		require.Len(t, index.Status.Readiness.Sources, 1)
+		require.Equal(t, "pages", index.Status.Readiness.Sources[0].Artifact)
+	}
+	first, err := decodeSearchIndex([]byte(`{"config":{},"status":` + current + `}`))
+	require.NoError(t, err)
+	second, err := decodeSearchIndex([]byte(`{"config":{},"status":` + strings.Replace(current, "9007199254740992", "9007199254740993", 1) + `}`))
+	require.NoError(t, err)
+	require.NotEqual(t, first.Status.fence, second.Status.fence)
+}

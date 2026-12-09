@@ -52,7 +52,7 @@ interface UserListItem {
 
 export function UsersPage() {
   const { apiUrl } = useApiConfig();
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, credentials } = useAuth();
   const [users, setUsers] = useState<UserListItem[]>([]);
   const [selectedUser, setSelectedUser] = useState<string | null>(null);
   const [permissions, setPermissions] = useState<Permission[]>([]);
@@ -81,22 +81,10 @@ export function UsersPage() {
   const [newPasswordValue, setNewPasswordValue] = useState("");
   const [passwordChangeError, setPasswordChangeError] = useState("");
 
-  // Create SDK client with stored credentials
-  const client = useMemo(() => {
-    const stored = localStorage.getItem("antfly_auth");
-    if (!stored) {
-      return new AntflyClient({ baseUrl: apiUrl });
-    }
-    try {
-      const { username, password } = JSON.parse(stored);
-      return new AntflyClient({
-        baseUrl: apiUrl,
-        auth: { username, password },
-      });
-    } catch {
-      return new AntflyClient({ baseUrl: apiUrl });
-    }
-  }, [apiUrl]);
+  const client = useMemo(
+    () => new AntflyClient({ baseUrl: apiUrl, ...(credentials ? { auth: credentials } : {}) }),
+    [apiUrl, credentials]
+  );
 
   // Fetch users list
   const fetchUsers = useCallback(async () => {

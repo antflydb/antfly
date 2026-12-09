@@ -5,6 +5,7 @@ import pytest
 from fix_generated_client import (
     EMBED_REQUEST,
     FILES,
+    KEYWORD_ONLY_FIELDS,
     NDJSON_HEADER,
     NDJSON_RESPONSE,
     RELATIONAL_QUERY,
@@ -17,7 +18,7 @@ from fix_generated_client import (
 
 
 def write_generated_files(root: Path, signature_count: int) -> None:
-    signature = "body: StatefulQueryRequest | File | Unset = UNSET"
+    signature = "body: QueryRequest | File | Unset = UNSET"
     for relative in FILES:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -32,18 +33,20 @@ def write_generated_files(root: Path, signature_count: int) -> None:
             ]
         )
     )
-    for operation in WRITE_OPERATIONS:
+    for operation, statuses in WRITE_OPERATIONS.items():
         path = root / f"api/data_operations/{operation}.py"
         path.parent.mkdir(parents=True, exist_ok=True)
+        responses = {403: "TransactionWriteError", 500: "Error", 503: "TransactionWriteError"}
+        responses[409] = (
+            "GraphConstraintWriteError"
+            if operation in {"batch_write", "batch_namespace_table"}
+            else "TransactionSessionCommitResponse"
+        )
         path.write_text(
             "def parse(response) -> Error | TransactionWriteError:\n"
-            "    if response.status_code == 403:\n        return TransactionWriteError.from_dict(response.json())\n"
-            "    if response.status_code == 500:\n        return Error.from_dict(response.json())\n"
-            "    if response.status_code == 503:\n        return TransactionWriteError.from_dict(response.json())\n"
-            + (
-                "    if response.status_code == 409:\n        return TransactionSessionCommitResponse.from_dict(response.json())\n"
-                if operation in {"multi_batch_write", "commit_transaction", "commit_transaction_session"}
-                else ""
+            + "".join(
+                f"    if response.status_code == {status}:\n        return {responses[status]}.from_dict(response.json())\n"
+                for status in statuses
             )
         )
     path = root / SCOPED_MERGE
@@ -82,6 +85,9 @@ def write_generated_files(root: Path, signature_count: int) -> None:
         "        input_ = _parse_input_(src_dict['input'])\n"
     )
 
+    for model, fields in KEYWORD_ONLY_FIELDS.items():
+        (root / f"models/{model}.py").write_text("".join(f"    {name}: str | Unset = UNSET\n" for name in fields))
+
 
 def test_required_ndjson_body_is_not_made_optional(tmp_path: Path) -> None:
     write_generated_files(tmp_path, signature_count=5)
@@ -90,8 +96,13 @@ def test_required_ndjson_body_is_not_made_optional(tmp_path: Path) -> None:
 
     for relative in FILES:
         source = (tmp_path / relative).read_text()
-        assert source.count("body: StatefulQueryRequest | File") == 5
+        assert source.count("body: QueryRequest | File") == 5
         assert "Unset = UNSET" not in source
+    for operation, statuses in WRITE_OPERATIONS.items():
+        source = (tmp_path / f"api/data_operations/{operation}.py").read_text()
+        assert source.count("return response.text") == len(statuses)
+        for status in statuses:
+            assert f'if response.status_code == {status}:\n        if response.headers.get("content-type"' in source
     dictate_source = (tmp_path / "api/default/dictate.py").read_text()
     assert dictate_source.count("body: InferenceDictateRequest | File") == 5
     assert "Unset = UNSET" not in dictate_source

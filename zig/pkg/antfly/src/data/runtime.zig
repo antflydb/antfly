@@ -3024,6 +3024,9 @@ pub const HealthSource = struct {
             http_server.requestStats()
         else
             antfly.public_api.ApiHttpServer.RequestStats{};
+        if (self.data_server.http_server) |*http_server| {
+            if (http_server.pgwireStats()) |pool| try pool.writePrometheus(writer);
+        }
         const inference_admission_stats = if (self.data_server.http_server) |*http_server|
             http_server.inferenceAdmissionStats()
         else
@@ -3377,7 +3380,7 @@ pub const HealthSource = struct {
             ds.hot_standby_cfg.internal_primary;
         const standby = if (ctx) |replication_ctx| replication_ctx.standby else null;
 
-        try appendDualHotStandbyMetric(writer, "antfly_standby_runtime_configured", "gauge", "Whether this data runtime has any HA role configured", if (primary != null or standby != null) 1 else 0);
+        try health_metrics.appendPromMetric(writer, "antfly_standby_runtime_configured", "gauge", "Whether this data runtime has any HA role configured", if (primary != null or standby != null) 1 else 0);
 
         if (primary) |handle| {
             var snapshot = try antfly.hot_standby.status.primarySnapshot(ds.alloc, handle, ds.hot_standby_cfg.primary_retention_policy, ds.hot_standby_cfg.primary_sync_policy);
@@ -3389,14 +3392,14 @@ pub const HealthSource = struct {
             try writer.print("{s}", .{text});
         }
 
-        try appendDualHotStandbyMetric(writer, "antfly_standby_primary_mirror_last_lsn", "gauge", "Last HA replication LSN mirrored by this data runtime", ds.hot_standby_primary_mirror_last_lsn.load(.acquire));
-        try appendDualHotStandbyMetric(writer, "antfly_standby_primary_mirror_failures_total", "counter", "HA primary replication mirror failures observed by this data runtime", ds.hot_standby_primary_mirror_failure_count.load(.acquire));
-        try appendDualHotStandbyMetric(writer, "antfly_standby_primary_sync_rejects_total", "counter", "HA synchronous commit decisions rejected before local commit", ds.hot_standby_primary_mirror_sync_reject_count.load(.acquire));
-        try appendDualHotStandbyMetric(writer, "antfly_standby_primary_sync_waits_total", "counter", "HA synchronous commit waits observed by this data runtime", ds.hot_standby_primary_mirror_sync_wait_count.load(.acquire));
-        try appendDualHotStandbyMetric(writer, "antfly_standby_primary_sync_degraded_total", "counter", "HA synchronous commit decisions degraded to async by policy", ds.hot_standby_primary_mirror_sync_degraded_count.load(.acquire));
-        try appendDualStandbyRoleMetric(writer, "antfly_standby_replication_failures_total", "counter", "HA standby replication rounds that exited early with an error", ds.hot_standby_standby_replication_failure_count.load(.acquire));
-        try appendDualStandbyRoleMetric(writer, "antfly_standby_replication_last_attempt_ns", "gauge", "Monotonic timestamp for the most recent HA standby replication attempt", ds.hot_standby_standby_replication_last_attempt_ns.load(.acquire));
-        try appendDualStandbyRoleMetric(writer, "antfly_standby_replication_last_success_ns", "gauge", "Monotonic timestamp for the most recent successful HA standby replication round", ds.hot_standby_standby_replication_last_success_ns.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_primary_mirror_last_lsn", "gauge", "Last HA replication LSN mirrored by this data runtime", ds.hot_standby_primary_mirror_last_lsn.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_primary_mirror_failures_total", "counter", "HA primary replication mirror failures observed by this data runtime", ds.hot_standby_primary_mirror_failure_count.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_primary_sync_rejects_total", "counter", "HA synchronous commit decisions rejected before local commit", ds.hot_standby_primary_mirror_sync_reject_count.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_primary_sync_waits_total", "counter", "HA synchronous commit waits observed by this data runtime", ds.hot_standby_primary_mirror_sync_wait_count.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_primary_sync_degraded_total", "counter", "HA synchronous commit decisions degraded to async by policy", ds.hot_standby_primary_mirror_sync_degraded_count.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_replication_failures_total", "counter", "HA standby replication rounds that exited early with an error", ds.hot_standby_standby_replication_failure_count.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_replication_last_attempt_ns", "gauge", "Monotonic timestamp for the most recent HA standby replication attempt", ds.hot_standby_standby_replication_last_attempt_ns.load(.acquire));
+        try health_metrics.appendPromMetric(writer, "antfly_standby_replication_last_success_ns", "gauge", "Monotonic timestamp for the most recent successful HA standby replication round", ds.hot_standby_standby_replication_last_success_ns.load(.acquire));
 
         if (standby) |handle| {
             const upstream_lsn = if (ds.hot_standby_cfg.standby_replication != null)
@@ -3451,59 +3454,6 @@ pub const HealthSource = struct {
 fn ageSinceNs(now_ns: u64, built_at_ns: u64) u64 {
     if (built_at_ns == 0 or now_ns < built_at_ns) return 0;
     return now_ns - built_at_ns;
-}
-
-/// Appends a scalar HA/hot-standby metric under both its canonical
-/// `antfly_standby_...` name and, for one minor release, the legacy
-/// `antfly_ha_...` alias (see `HOT_STANDBY.md` "Naming" > "Server metrics").
-/// The legacy name is derived from `canonical_name` by a straight prefix
-/// swap, mirroring `storage/hot_standby/metrics.zig`.
-/// Standby-role series dropped the role segment when the prefix became
-/// `antfly_standby_`, so their legacy spelling re-inserts `standby_`.
-const LegacyMetricRole = enum { plain, standby_role };
-
-fn appendDualHotStandbyMetric(
-    writer: *std.Io.Writer,
-    canonical_name: []const u8,
-    metric_type: []const u8,
-    help: []const u8,
-    value: u64,
-) !void {
-    try appendDualHotStandbyMetricWithRole(writer, canonical_name, metric_type, help, value, .plain);
-}
-
-fn appendDualStandbyRoleMetric(
-    writer: *std.Io.Writer,
-    canonical_name: []const u8,
-    metric_type: []const u8,
-    help: []const u8,
-    value: u64,
-) !void {
-    try appendDualHotStandbyMetricWithRole(writer, canonical_name, metric_type, help, value, .standby_role);
-}
-
-fn appendDualHotStandbyMetricWithRole(
-    writer: *std.Io.Writer,
-    canonical_name: []const u8,
-    metric_type: []const u8,
-    help: []const u8,
-    value: u64,
-    role: LegacyMetricRole,
-) !void {
-    const canonical_prefix = "antfly_standby_";
-    const legacy_prefix = "antfly_ha_";
-    std.debug.assert(std.mem.startsWith(u8, canonical_name, canonical_prefix));
-
-    try health_metrics.appendPromMetric(writer, canonical_name, metric_type, help, value);
-
-    var legacy_name_buf: [128]u8 = undefined;
-    const legacy_name = switch (role) {
-        .plain => try std.fmt.bufPrint(&legacy_name_buf, "{s}{s}", .{ legacy_prefix, canonical_name[canonical_prefix.len..] }),
-        .standby_role => try std.fmt.bufPrint(&legacy_name_buf, "{s}standby_{s}", .{ legacy_prefix, canonical_name[canonical_prefix.len..] }),
-    };
-    var legacy_help_buf: [256]u8 = undefined;
-    const legacy_help = try std.fmt.bufPrint(&legacy_help_buf, "{s} (deprecated alias of {s})", .{ help, canonical_name });
-    try health_metrics.appendPromMetric(writer, legacy_name, metric_type, legacy_help, value);
 }
 
 fn writeLsmMaintenanceSnapshotMetrics(writer: *std.Io.Writer, snapshot: HealthSource.CachedLsmMaintenanceStats) !void {
@@ -4139,36 +4089,7 @@ fn writeResourceMetricFamily(
     help: []const u8,
 ) !void {
     try health_metrics.appendPromMetricHeader(writer, name, metric_type, help);
-    inline for (.{
-        resource_manager_mod.Slice.lsm_block_table_cache,
-        resource_manager_mod.Slice.lsm_compaction_work,
-        resource_manager_mod.Slice.lsm_table_builder_working_set,
-        resource_manager_mod.Slice.lsm_in_memory_state,
-        resource_manager_mod.Slice.lsm_wal_write_working_set,
-        resource_manager_mod.Slice.hbc_node_metadata_cache,
-        resource_manager_mod.Slice.dense_search_working_set,
-        resource_manager_mod.Slice.dense_apply_working_set,
-        resource_manager_mod.Slice.dense_routing_working_set,
-        resource_manager_mod.Slice.derived_replay_window,
-        resource_manager_mod.Slice.full_text_pending_segments,
-        resource_manager_mod.Slice.full_text_build_working_set,
-        resource_manager_mod.Slice.full_text_segment_residency,
-        resource_manager_mod.Slice.derived_backlog,
-        resource_manager_mod.Slice.text_merge_buffers,
-        resource_manager_mod.Slice.algebraic_tensor_accumulators,
-        resource_manager_mod.Slice.lite_native_page_cache,
-        resource_manager_mod.Slice.lite_native_link_cache,
-        resource_manager_mod.Slice.lite_docstore_snapshot_cache,
-        resource_manager_mod.Slice.inference_prompt_cache,
-        resource_manager_mod.Slice.inference_tokenizer_cache,
-        resource_manager_mod.Slice.inference_model_residency,
-        resource_manager_mod.Slice.inference_kv_working_set,
-        resource_manager_mod.Slice.inference_scratch_working_set,
-        resource_manager_mod.Slice.dense_repair_working_set,
-        resource_manager_mod.Slice.shard_transition_working_set,
-        resource_manager_mod.Slice.relational_preparation_working_set,
-        resource_manager_mod.Slice.dense_vector_block_build_working_set,
-    }) |slice| {
+    for (std.enums.values(resource_manager_mod.Slice)) |slice| {
         const stats = snapshot.slices[@backingInt(slice)];
         try health_metrics.appendPromSampleLabeled(writer, name, &.{
             .{ .name = "slice", .value = slice.name() },
@@ -4204,7 +4125,6 @@ fn writeLsmCacheMetrics(writer: *std.Io.Writer, stats: lsm_backend_mod.CacheStat
     try writeLsmCacheKindMetricFamily(writer, stats, .evictions, "antfly_lsm_cache_evictions_total", "counter", "Shared LSM cache evictions");
     try writeLsmCacheKindMetricFamily(writer, stats, .invalidations, "antfly_lsm_cache_invalidations_total", "counter", "Shared LSM cache invalidations");
     try writeLsmCacheKindMetricFamily(writer, stats, .waits, "antfly_lsm_cache_waits_total", "counter", "Shared LSM cache pending-load waits");
-    try writeLsmCacheKindMetricFamily(writer, stats, .used_bytes, "antfly_lsm_cache_kind_used_bytes", "gauge", "Shared LSM cache resident bytes by entry kind");
     try writeLsmCacheKindMetricFamily(writer, stats, .peak_used_bytes, "antfly_lsm_cache_kind_peak_used_bytes", "gauge", "Lifetime peak shared LSM cache resident bytes by entry kind");
 }
 
@@ -6784,9 +6704,17 @@ pub const DataServer = struct {
         catalog_token: runtime_status.TableRuntimeSnapshotCache.CatalogToken,
         snapshots: []runtime_status.TableRuntimeSnapshot,
 
+        fn publish(self: *@This(), alloc: std.mem.Allocator, cache: *runtime_status.TableRuntimeSnapshotCache) !runtime_status.TableRuntimeSnapshotCache.RefreshResult {
+            const snapshots = self.snapshots;
+            self.snapshots = &.{};
+            defer alloc.free(snapshots);
+            return cache.publishRefresh(&self.catalog_token, snapshots);
+        }
+
         pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
             self.catalog_token.deinit();
-            if (self.snapshots.len > 0) alloc.free(self.snapshots);
+            for (self.snapshots) |*snapshot| snapshot.deinit(alloc);
+            alloc.free(self.snapshots);
             self.* = undefined;
         }
     };
@@ -6998,7 +6926,7 @@ pub const DataServer = struct {
         }
         _ = self.read_source.withLocalReadSource(owner_source.readSource());
         self.read_source.resident_db = null;
-        _ = self.write_source.withLocalWriteSource(owner_source.writeSource());
+        _ = self.write_source.withLocalWriteSource(owner_source.pairedWriteSource());
         _ = self.write_source.withInitialChildRetirementReader(.{ .ptr = self, .read = readInitialChildRetirementObservation });
         _ = self.write_source.withStorageSnapshotSource(owner_source.snapshotSource());
         _ = self.write_source.withStorageMaintenanceSource(owner_source.maintenanceSource());
@@ -7205,7 +7133,7 @@ pub const DataServer = struct {
         if (self.group_source_running.swap(true, .acq_rel)) return;
         var scheduled = false;
         defer if (!scheduled) self.group_source_running.store(false, .release);
-        const deadline = self.write_source.catalog.budget(null).nowNs() +| 100 * std.time.ns_per_ms;
+        const deadline = self.group_source_sweep.roundDeadline(self.write_source.catalog.budget(null).nowNs()) orelse return;
         for (0..8) |_| {
             const visit = (try self.group_source_sweep.next(self.alloc, self.write_source.catalog, deadline)) orelse {
                 self.group_source_retry_at_ns.store(self.backgroundMonotonicNs() +| std.time.ns_per_s, .release);
@@ -7362,7 +7290,7 @@ pub const DataServer = struct {
         var scheduled = false;
         defer if (!scheduled) self.graph_cleanup_running.store(false, .release);
         const catalog = self.write_source.catalog;
-        const deadline = catalog.budget(null).nowNs() +| 100 * std.time.ns_per_ms;
+        const deadline = self.graph_cleanup_sweep.roundDeadline(catalog.budget(null).nowNs()) orelse return;
         for (0..8) |_| {
             const visit = (try self.graph_cleanup_sweep.next(self.alloc, catalog, deadline)) orelse {
                 // An empty/completed pass is not a request to reopen the same
@@ -7432,7 +7360,7 @@ pub const DataServer = struct {
         try cancellation.check();
         const catalog = self.write_source.catalog;
         const deadline = catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
-        const snapshot = try @import("../api/table_catalog.zig").routedGroupIdSnapshotUntil(self.alloc, catalog, table_name, group_id, catalog.deadlineFrom(.{ .deadline_ns = deadline }));
+        const snapshot = try @import("../api/table_catalog.zig").routedGroupIdSnapshotUntil(self.alloc, catalog, table_name, group_id, deadline);
         const fence = snapshot.fence() orelse return error.TopologyChanged;
         const identity = fence.route.identity_namespace;
         var namespace: [24]u8 = undefined;
@@ -8799,7 +8727,7 @@ pub const DataServer = struct {
         var scheduled = false;
         defer if (!scheduled) self.context_maintenance_running.store(false, .release);
         const catalog = self.write_source.catalog;
-        const deadline = catalog.budget(null).nowNs() +| 100 * std.time.ns_per_ms;
+        const deadline = self.context_maintenance_sweep.roundDeadline(catalog.budget(null).nowNs()) orelse return;
         for (0..8) |_| {
             const visit = (try self.context_maintenance_sweep.next(self.alloc, catalog, deadline)) orelse {
                 if (self.context_idle_sweep) self.context_sweep_needed = false;
@@ -8903,7 +8831,7 @@ pub const DataServer = struct {
         var scheduled = false;
         defer if (!scheduled) self.leann_replication_running.store(false, .release);
         const catalog = self.write_source.catalog;
-        const deadline = catalog.budget(null).nowNs() +| 100 * std.time.ns_per_ms;
+        const deadline = self.leann_replication_sweep.roundDeadline(catalog.budget(null).nowNs()) orelse return;
         for (0..8) |_| {
             const visit = (try self.leann_replication_sweep.next(self.alloc, catalog, deadline)) orelse return;
             lockAtomic(&self.data_raft_mutex);
@@ -9311,6 +9239,7 @@ pub const DataServer = struct {
         // the owner stores a value copy, not a reference to read_source.
         if (comptime linked_storage) {
             const owner_source = try self.ensureKernelOwnerSource();
+            owner_source.standalone_snapshot_owner = self.data_raft == null and api_server_cfg.deployment_mode == .standalone and self.hotStandbyReadGate() == null;
             _ = owner_source.withReadSafetyBarrier(self.read_source.read_safety_barrier);
             // TableReadSource snapshots its remote-fence capability when it
             // is constructed. The owner was first created before startup
@@ -17452,7 +17381,7 @@ pub const DataServer = struct {
             _ = try DagInventory.planDagActivationPublication(scratch, manifest, catalog, targets, progress.owner_epoch);
             const source_catalog = self.write_source.catalog;
             const deadline = source_catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
-            var footprint = try @import("../api/table_catalog.zig").routedSpanSnapshotUntil(scratch, source_catalog, table_name, "", "", source_catalog.deadlineFrom(.{ .deadline_ns = deadline }));
+            var footprint = try @import("../api/table_catalog.zig").routedSpanSnapshotUntil(scratch, source_catalog, table_name, "", "", deadline);
             defer footprint.deinit(scratch);
             if (footprint.table_id != route.fence.table_id or footprint.topology_epoch != route.fence.topology_epoch or
                 footprint.catalog_revision != route.fence.catalog_revision or footprint.metadata_group_id != route.fence.metadata_group_id or
@@ -18034,6 +17963,8 @@ pub const DataServer = struct {
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.document_reader_provenance_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_document_reader_provenance_protocol_version);
         if (carriesSeedPreparation(req) or antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.artifact_seed_protocol) or try hasExplicitSeedMembers(alloc, req))
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
         if (forwarding.graphTransactionProtocol(req)) |version| required = @max(required, version);
@@ -25968,10 +25899,11 @@ pub const DataServer = struct {
         const remote_metadata = self.remote_metadata orelse return;
         const registration = self.store_registration orelse return;
         self.store_root_last_probe_at_ms.store(self.backgroundMonotonicMs(), .release);
-        const root_ready = try remote_metadata.storeRootReadiness();
+        const activated_version = try remote_metadata.storeRootActivatedVersion();
+        const root_ready = activated_version != 0;
         // Store identity must be able to bootstrap before a newly introduced
         // runtime-status envelope is activated. Advertise the dense-native
-        // capability only after metadata has durably selected the framed V16
+        // capability only after metadata has durably selected the framed V17
         // profile; the ordinary status heartbeat then upgrades this record and
         // participates in the separate dense-authority capability floor.
         // Key enrollment is immutable for a physical root. Read the prior
@@ -26024,15 +25956,16 @@ pub const DataServer = struct {
             uri
         else
             "";
+        const capabilities = storeCapabilitiesForMetadata(@min(activated_version, protocol_snapshot.status.table_topology_protocol_version));
         var record: antfly.metadata.table_manager.StoreRecord = .{
             .store_id = registration.store_id,
             .node_id = registration.node_id,
             .reporter_incarnation = try self.reporterIncarnation(),
             .replica_root_incarnation = root_incarnation,
             .replica_root_public_key = public_key,
-            .artifact_sources_protocol_version = antfly.metadata.table_manager.artifact_sources_protocol_version,
-            .native_generation_restore_version = antfly.metadata.table_manager.native_generation_restore_protocol_version,
-            .relational_topology_protocol_version = if (self.data_raft != null) antfly.metadata.table_manager.relational_topology_protocol_version else 0,
+            .artifact_sources_protocol_version = capabilities.artifact_sources,
+            .native_generation_restore_version = capabilities.native_restore,
+            .relational_topology_protocol_version = if (self.data_raft != null) capabilities.relational else 0,
             .schema_reader = schema_reader,
             .dense_native_storage_protocol_version = dense_native_capability,
             .api_url = api_url,
@@ -26805,21 +26738,22 @@ pub const DataServer = struct {
                 antfly.metadata.table_manager.dense_native_storage_protocol_version,
         );
         const reporter_incarnation = try self.reporterIncarnation();
-        if (runtimeStatusReadyForStoreRegistration(snapshot.status.runtime_status_protocol_ready_version) and
-            (!storeReporterIncarnationVisible(
-                snapshot.stores,
-                registration.store_id,
-                reporter_incarnation,
-            ) or !storeNativeGenerationRestoreCapabilityVisible(
-                snapshot.stores,
-                registration.store_id,
-            )))
-        {
-            // A process that registered before the V15 safety-profile boundary
-            // has an incomplete record. Re-register once that mandatory
-            // profile is safe; optional activity heartbeats never gate it.
+        const registration_stale = if (findSnapshotStore(snapshot.stores, registration.store_id)) |record| stale: {
+            if (record.reporter_incarnation != reporter_incarnation or record.native_generation_restore_version == 0) break :stale true;
+            // A new leader can support more than the mixed membership has
+            // activated. Bound probes while waiting for that membership to upgrade.
+            if (self.backgroundMonotonicMs() -| self.store_root_last_probe_at_ms.load(.acquire) < 60_000) break :stale false;
+            const supported = storeCapabilitiesForMetadata(snapshot.status.table_topology_protocol_version);
+            break :stale record.native_generation_restore_version < supported.native_restore or
+                record.artifact_sources_protocol_version < supported.artifact_sources or
+                (self.data_raft != null and record.relational_topology_protocol_version < supported.relational);
+        } else true;
+        if (runtimeStatusReadyForStoreRegistration(snapshot.status.runtime_status_protocol_ready_version) and registration_stale) {
             self.store_registration_confirmed = false;
             try self.registerNodeIfConfigured();
+            // The captured store record predates the registration and could
+            // overwrite capabilities just committed for this reporter.
+            return error.StoreReportBaselinePending;
         }
         try self.syncDataRaftFromObservedSnapshot(&snapshot);
         const report_generation = self.local_group_status_generation.load(.acquire);
@@ -26924,14 +26858,19 @@ pub const DataServer = struct {
             snapshot.status.runtime_status_protocol_activated_version,
         );
 
+        // Reuse the registration approved for this reporter and metadata membership.
+        const admitted = if (findSnapshotStore(snapshot.stores, registration.store_id)) |record|
+            if (record.reporter_incarnation == reporter_incarnation) record else null
+        else
+            null;
         const candidate_report: antfly.metadata.table_manager.StoreStatusReport = .{
             .store_id = registration.store_id,
             .embedding_activity_protocol_version = embedding_activity_protocol_version,
             .embedding_activity_sequence = self.embedding_activity_report_sequence.fetchAdd(1, .monotonic),
             .reporter_incarnation = reporter_incarnation,
-            .artifact_sources_protocol_version = antfly.metadata.table_manager.artifact_sources_protocol_version,
+            .artifact_sources_protocol_version = if (admitted) |record| record.artifact_sources_protocol_version else 0,
             .dense_native_storage_protocol_version = dense_native_capability,
-            .relational_topology_protocol_version = if (self.data_raft != null) antfly.metadata.table_manager.relational_topology_protocol_version else 0,
+            .relational_topology_protocol_version = if (admitted) |record| record.relational_topology_protocol_version else 0,
             .schema_reader = registeredSchemaReaderCapability(snapshot.stores, registration.store_id, reporter_incarnation),
             .live = true,
             .health_class = "healthy",
@@ -31159,10 +31098,6 @@ pub const DataServer = struct {
             return stats;
         };
         defer collection.deinit(self.alloc);
-        // An exclusive startup catch-up owner may temporarily prevent a live
-        // observation. Preserve that producer wake until a later pass can
-        // replace the placeholder with authoritative storage-owner status.
-        refresh_retry_pending = budget.deferred_group_count != 0;
         const snapshots = collection.snapshots;
         stats.db_opens = @intCast(budget.db_opens);
         stats.skipped_db_opens = @intCast(budget.skipped_db_opens);
@@ -31173,18 +31108,12 @@ pub const DataServer = struct {
             if (runtimeStatusWorkPending(entry.statuses.items)) pending_runtime_work = true;
             if (runtimeStatusStartupCatchUpDebtPresent(entry.statuses.items)) startup_catch_up_debt_present = true;
         }
-        var publish_result = self.provisioned_storage.runtime_status_cache.publishRefresh(
-            &collection.catalog_token,
-            snapshots,
-        ) catch |err| {
+        var publish_result = collection.publish(self.alloc, &self.provisioned_storage.runtime_status_cache) catch |err| {
             _ = self.runtime_status_refresh_failed.fetchAdd(1, .monotonic);
             std.log.warn("runtime status refresh cache merge failed err={}", .{err});
             return stats;
         };
         defer publish_result.deinit();
-        // publishRefresh consumed all snapshot ownership.
-        if (collection.snapshots.len > 0) self.alloc.free(collection.snapshots);
-        collection.snapshots = &.{};
         if (publish_result.hasRejectedTables()) {
             const retry_names: []const []const u8 = publish_result.rejected_tables.items;
             var retry = self.collectOwnedRuntimeSnapshots(active_target_owned, &budget, status_generation, retry_names) catch |err| {
@@ -31197,20 +31126,20 @@ pub const DataServer = struct {
                 if (runtimeStatusWorkPending(entry.statuses.items)) pending_runtime_work = true;
                 if (runtimeStatusStartupCatchUpDebtPresent(entry.statuses.items)) startup_catch_up_debt_present = true;
             }
-            var retry_result = self.provisioned_storage.runtime_status_cache.publishRefresh(
-                &retry.catalog_token,
-                retry.snapshots,
-            ) catch |err| {
+            var retry_result = retry.publish(self.alloc, &self.provisioned_storage.runtime_status_cache) catch |err| {
                 logRuntimeStatusRefreshFailure("runtime status rejected-table retry publish failed err={}", err);
                 self.runtime_status_dirty.store(true, .release);
                 return stats;
             };
             defer retry_result.deinit();
-            if (retry.snapshots.len > 0) self.alloc.free(retry.snapshots);
-            retry.snapshots = &.{};
-            refresh_retry_pending = retry_result.hasRejectedTables() or retry_result.removals_deferred;
+            // A requested table can lose its last local group between reads.
+            // Only a complete catalog observation can retire its cached state.
+            refresh_retry_pending = retry_result.published_tables != retry_names.len;
         }
-        refresh_retry_pending = refresh_retry_pending or publish_result.removals_deferred;
+        // An exclusive startup catch-up owner may temporarily prevent a live
+        // observation. Preserve that producer wake until a later pass can
+        // replace the placeholder with authoritative storage-owner status.
+        refresh_retry_pending = refresh_retry_pending or publish_result.removals_deferred or budget.deferred_group_count != 0;
         // Runtime status is an observational producer of catch-up work, not
         // the owner of the scheduler's retry state. A synthetic or temporarily
         // unavailable runtime has no debt to report, but that absence must not
@@ -31302,6 +31231,9 @@ pub const DataServer = struct {
         // Local status is collected below; fetching every store's diagnostic
         // payload here creates a polling feedback loop and can monopolize the
         // bounded diagnostic transfer lane. Use the fenced control authority.
+        const cache = &self.provisioned_storage.runtime_status_cache;
+        var catalog_token = try cache.beginCatalogRead(self.alloc, table_filter);
+        errdefer catalog_token.deinit();
         var snapshot = (try self.adminSnapshotForMaintenance()) orelse return error.UnsupportedOperation;
         defer self.status_source.freeAdminSnapshot(&snapshot);
 
@@ -31312,29 +31244,14 @@ pub const DataServer = struct {
             for (filter) |table_name| filter_map.putAssumeCapacity(table_name, {});
         }
 
-        const table_name_capacity = if (table_filter) |filter| filter.len else snapshot.tables.len;
-        const table_names = try self.alloc.alloc([]const u8, table_name_capacity);
-        defer self.alloc.free(table_names);
-        var table_name_count: usize = 0;
-        for (snapshot.tables) |table| {
-            if (table_filter != null and !filter_map.contains(table.name)) continue;
-            table_names[table_name_count] = table.name;
-            table_name_count += 1;
-        }
-        var catalog_token = try self.provisioned_storage.runtime_status_cache.captureCatalogToken(
+        var groups = try RuntimeStatusGroupIndex.init(
             self.alloc,
-            table_names[0..table_name_count],
-            table_filter == null,
+            snapshot.placement_intents,
+            registration.node_id,
+            hasSingleRoleStore(snapshot.stores, registration.role, registration.store_id),
+            snapshot.ranges,
         );
-        errdefer catalog_token.deinit();
-
-        var local_group_ids = try collectLocalGroupIds(self.alloc, snapshot.placement_intents, registration.node_id);
-        if (local_group_ids.len == 0 and hasSingleRoleStore(snapshot.stores, registration.role, registration.store_id)) {
-            const fallback_group_ids = try collectAllRangeGroupIds(self.alloc, snapshot.ranges);
-            self.alloc.free(local_group_ids);
-            local_group_ids = fallback_group_ids;
-        }
-        defer self.alloc.free(local_group_ids);
+        defer groups.deinit(self.alloc);
 
         var snapshots = std.ArrayListUnmanaged(runtime_status.TableRuntimeSnapshot).empty;
         errdefer {
@@ -31344,8 +31261,12 @@ pub const DataServer = struct {
 
         for (snapshot.tables) |table| {
             if (table_filter != null and !filter_map.contains(table.name)) continue;
-            if (try self.collectOwnedRuntimeSnapshotForTable(snapshot.tables, snapshot.ranges, local_group_ids, table, active_target, budget)) |entry| {
+            const local_groups = groups.forTable(table.table_id);
+            if (local_groups.len == 0) continue;
+            try cache.observeCatalogTable(&catalog_token, table.name);
+            if (try self.collectOwnedRuntimeSnapshotForTable(local_groups, table, active_target, budget)) |entry| {
                 var owned_entry = entry;
+                errdefer owned_entry.deinit(self.alloc);
                 annotateRuntimeSnapshotOwner(&owned_entry, registration, status_generation);
                 try snapshots.append(self.alloc, owned_entry);
             }
@@ -31371,22 +31292,18 @@ pub const DataServer = struct {
 
     fn collectOwnedRuntimeSnapshotForTable(
         self: *DataServer,
-        tables: []const antfly.metadata.table_manager.TableRecord,
-        ranges: []const antfly.metadata.table_manager.RangeRecord,
-        local_group_ids: []const u64,
+        local_groups: []const RuntimeStatusGroupIndex.Group,
         table: antfly.metadata.table_manager.TableRecord,
         active_target: ?ActiveStartupCatchUpTarget,
         budget: *RuntimeStatusRefreshBudget,
     ) !?runtime_status.TableRuntimeSnapshot {
-        _ = tables;
         var items = std.ArrayListUnmanaged(runtime_status.LocalTableRuntimeStatus).empty;
         errdefer {
             for (items.items) |*item| item.deinit(self.alloc);
             items.deinit(self.alloc);
         }
-        for (local_group_ids) |group_id| {
-            const range = findRangeByGroupId(ranges, group_id) orelse continue;
-            if (range.table_id != table.table_id) continue;
+        for (local_groups) |group| {
+            const group_id = group.group_id;
 
             // Startup catch-up owns a managed writer before it advertises its
             // target. Snapshot that existing owner first: this is an O(1)
@@ -31399,13 +31316,13 @@ pub const DataServer = struct {
                 var status = live_status;
                 status.withMetadataDefaults(.live_writer_publish, platform_time.monotonicNs());
                 self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                try items.append(self.alloc, status);
+                try appendOwnedRuntimeStatus(self.alloc, &items, status);
                 continue;
             }
             if (try self.snapshotCachedActiveStartupGroupStatus(table.name, group_id, active_target)) |cached| {
                 var status = cached;
                 self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                try items.append(self.alloc, status);
+                try appendOwnedRuntimeStatus(self.alloc, &items, status);
                 continue;
             }
             if (self.shouldSkipActiveStartupGroupStatusOpen(table.name, group_id, active_target)) {
@@ -31423,14 +31340,14 @@ pub const DataServer = struct {
                     var status = cached;
                     self.overlayManagedWriterGroupStatusBestEffort(self.alloc, table.name, group_id, &status);
                     self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                    try items.append(self.alloc, status);
+                    try appendOwnedRuntimeStatus(self.alloc, &items, status);
                     continue;
                 }
                 if (try self.syntheticConfiguredRuntimeStatus(self.alloc, table, group_id)) |synthetic| {
                     var status = synthetic;
                     self.overlayManagedWriterGroupStatusBestEffort(self.alloc, table.name, group_id, &status);
                     self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                    try items.append(self.alloc, status);
+                    try appendOwnedRuntimeStatus(self.alloc, &items, status);
                 }
                 continue;
             }
@@ -31461,10 +31378,9 @@ pub const DataServer = struct {
                             },
                             .stats = fresh_stats,
                         };
-                        errdefer status.deinit(self.alloc);
                         self.overlayManagedWriterGroupStatusBestEffort(self.alloc, table.name, group_id, &status);
                         self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, lease.db);
-                        try items.append(self.alloc, status);
+                        try appendOwnedRuntimeStatus(self.alloc, &items, status);
                         continue;
                     }
                 },
@@ -31477,7 +31393,7 @@ pub const DataServer = struct {
                         // this refresh as a new live writer publication.
                         status.relabel(.cached_snapshot, status.metadata.freshness, status.metadata.updated_at_ns);
                         self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                        try items.append(self.alloc, status);
+                        try appendOwnedRuntimeStatus(self.alloc, &items, status);
                         continue;
                     }
                 },
@@ -31499,7 +31415,7 @@ pub const DataServer = struct {
                         self.setRuntimeStatusMetadata(&status, .cached_snapshot, .stale);
                     }
                     self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                    try items.append(self.alloc, status);
+                    try appendOwnedRuntimeStatus(self.alloc, &items, status);
                     continue;
                 }
                 status.deinit(self.alloc);
@@ -31517,13 +31433,22 @@ pub const DataServer = struct {
             items.deinit(self.alloc);
             return null;
         }
+        return try finishRuntimeStatusSnapshot(self.alloc, &items, table.name);
+    }
+
+    fn finishRuntimeStatusSnapshot(alloc: std.mem.Allocator, items: *std.ArrayListUnmanaged(runtime_status.LocalTableRuntimeStatus), table_name: []const u8) !runtime_status.TableRuntimeSnapshot {
+        const owned_name = try alloc.dupe(u8, table_name);
+        errdefer alloc.free(owned_name);
         return .{
-            .table_name = try self.alloc.dupe(u8, table.name),
-            .statuses = .{ .items = try items.toOwnedSlice(self.alloc) },
+            .table_name = owned_name,
+            .statuses = .{ .items = try items.toOwnedSlice(alloc) },
         };
     }
 
     fn runtimeStatusHasActiveBackgroundWork(status: runtime_status.LocalTableRuntimeStatus) bool {
+        const enrichment = status.stats.enrichment;
+        if (enrichment.active_embed_batch_items != 0 or
+            (enrichment.active_phase.len != 0 and !std.mem.eql(u8, enrichment.active_phase, "idle"))) return true;
         if (status.stats.enrichment.retrying) return true;
         if (status.stats.enrichment.target_sequence > status.stats.enrichment.applied_sequence) return true;
         if (status.stats.async_indexing.startup.active) return true;
@@ -31564,7 +31489,7 @@ pub const DataServer = struct {
             if (runtime_status.statusHasRuntimeFacts(status)) {
                 self.setRuntimeStatusMetadata(&status, .cached_snapshot, freshness);
                 self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                try items.append(self.alloc, status);
+                try appendOwnedRuntimeStatus(self.alloc, items, status);
                 return;
             }
             status.deinit(self.alloc);
@@ -31573,7 +31498,7 @@ pub const DataServer = struct {
             var status = synthetic;
             self.setRuntimeStatusMetadata(&status, .synthetic_config, freshness);
             self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-            try items.append(self.alloc, status);
+            try appendOwnedRuntimeStatus(self.alloc, items, status);
             budget.recordPlaceholder();
             return;
         }
@@ -31587,8 +31512,14 @@ pub const DataServer = struct {
             .stats = .{},
         };
         self.applyRuntimeStatusStorageFactsBestEffort(&missing_status, group_id, null);
-        try items.append(self.alloc, missing_status);
+        try appendOwnedRuntimeStatus(self.alloc, items, missing_status);
         budget.recordPlaceholder();
+    }
+
+    fn appendOwnedRuntimeStatus(alloc: std.mem.Allocator, items: *std.ArrayListUnmanaged(runtime_status.LocalTableRuntimeStatus), value: runtime_status.LocalTableRuntimeStatus) !void {
+        var owned = value;
+        errdefer owned.deinit(alloc);
+        try items.append(alloc, owned);
     }
 
     fn setRuntimeStatusMetadata(
@@ -31623,10 +31554,11 @@ pub const DataServer = struct {
 
         const indexes = try alloc.alloc(antfly.db.types.DBIndexStats, index_count);
         var initialized: usize = 0;
-        errdefer {
+        var transferred = false;
+        defer if (!transferred) {
             for (indexes[0..initialized]) |*index| alloc.free(@constCast(index.name));
             alloc.free(indexes);
-        }
+        };
 
         if (array_form) |value| {
             const array_items = switch (value) {
@@ -31656,6 +31588,7 @@ pub const DataServer = struct {
             }
         }
 
+        transferred = true;
         return .{
             .group_id = group_id,
             .metadata = .{
@@ -34605,6 +34538,7 @@ const RemoteMetadataSource = struct {
                 .repair_route = remoteRepairRoute,
                 .routing_snapshot = remoteRoutingSnapshot,
                 .table_routing_snapshot = remoteTableRoutingSnapshot,
+                .table_routing_snapshot_with_budget = remoteTableRoutingWithBudget,
                 .linearizable_routing_snapshot = remoteLinearizableRoutingSnapshot,
                 .linearizable_table_routing_snapshot = remoteLinearizableTableRoutingSnapshot,
                 .owner_readiness = remoteOwnerReadiness,
@@ -36171,10 +36105,19 @@ const RemoteMetadataSource = struct {
         deadline_ns: ?u64,
         linearizable: bool,
     ) !antfly.metadata_api.CatalogRoutingSnapshot {
-        const outer_budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline|
-            .{ .deadline_ns = deadline, .io = self.io }
-        else
-            null;
+        return remoteTableRoutingWithBudget(self, table_name, self.catalogSource().budget(deadline_ns), linearizable);
+    }
+
+    fn remoteTableRoutingWithBudget(ptr: *anyopaque, table_name: []const u8, input_budget: antfly.public_api.table_catalog.RoutingBudget, linearizable: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
+        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
+        var budget = self.catalogSource().budget(null);
+        budget.cancellation = input_budget.cancellation;
+        budget.deadline_ns = budget.deadlineFrom(input_budget);
+        try budget.checkpoint();
+        const bounded = budget.deadline_ns != null or budget.cancellation.ptr != null;
+        const deadline = budget.deadline_ns orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
+        var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(budget.cancellation);
+        const outer_budget: ?antfly.metadata_http_client.RequestBudget = if (bounded) .{ .deadline_ns = deadline, .io = self.io, .cancellation = &cancellation } else null;
         var last_err: anyerror = error.MissingMetadataApi;
         // An N-1 admin snapshot has no ordered catalog revision. Try every
         // revisioned peer before using that adapter: otherwise read affinity
@@ -36187,13 +36130,13 @@ const RemoteMetadataSource = struct {
         const start_index = self.metadataReadApiIndexForAttemptWithBudget(0, outer_budget) catch |err|
             return normalizeCatalogRoutingSnapshotError(err);
         for (0..self.base_uris.len) |attempt| {
-            ensureBudgetActive(outer_budget) catch return error.CatalogRoutingSnapshotTimeout;
+            try budget.checkpoint();
+            ensureBudgetActive(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
             const index = (start_index + attempt) % self.base_uris.len;
-            const attempt_budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline| blk: {
-                const now_ns = self.awakeNs();
-                // Discovered legacy peers still need a turn after the
-                // revisioned probes; the last probe must not spend their budget.
-                break :blk .{ .deadline_ns = catalogRoutingAttemptDeadline(now_ns, deadline, self.base_uris.len - attempt + legacy_endpoints.items.len), .io = self.io };
+            const attempt_budget: ?antfly.metadata_http_client.RequestBudget = if (bounded) .{
+                .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline, self.base_uris.len - attempt + legacy_endpoints.items.len),
+                .io = self.io,
+                .cancellation = &cancellation,
             } else null;
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
@@ -36210,40 +36153,45 @@ const RemoteMetadataSource = struct {
                 continue;
             };
             defer parsed.deinit();
-            const owned = self.ownedTableRoutingSnapshotUntil(
+            var owned = self.ownedTableRoutingSnapshotUntil(
                 parsed.value.metadata_group_id,
                 parsed.value.metadata_incarnation,
                 parsed.value.catalog_revision,
                 table_name,
                 parsed.value.tables,
                 parsed.value.ranges,
-                if (attempt_budget) |budget| budget.deadline_ns else null,
+                attempt_budget,
             ) catch |err| {
                 last_err = err;
                 continue;
             };
-            self.noteMetadataReadSuccess(index);
+            errdefer freeRoutingSnapshotOwned(self.alloc, &owned);
+            try budget.checkpoint();
+            self.noteMetadataReadSuccessWithBudget(index, outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
             return owned;
         }
         for (legacy_endpoints.items, 0..) |index, attempt| {
-            ensureBudgetActive(outer_budget) catch return error.CatalogRoutingSnapshotTimeout;
-            const attempt_budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline|
-                .{ .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline, legacy_endpoints.items.len - attempt), .io = self.io }
-            else
-                null;
+            try budget.checkpoint();
+            ensureBudgetActive(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
+            const attempt_budget: ?antfly.metadata_http_client.RequestBudget = if (bounded) .{
+                .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline, legacy_endpoints.items.len - attempt),
+                .io = self.io,
+                .cancellation = &cancellation,
+            } else null;
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             var metadata_client = self.metadataClient(arena.allocator());
-            const legacy = self.fetchLegacyTableRoutingSnapshotAtEndpoint(&metadata_client, index, table_name, attempt_budget, linearizable) catch |err| {
+            var legacy = self.fetchLegacyTableRoutingSnapshotAtEndpoint(&metadata_client, index, table_name, attempt_budget, linearizable) catch |err| {
                 last_err = normalizeCatalogRoutingSnapshotError(err);
                 continue;
             };
-            self.noteMetadataReadSuccess(index);
+            errdefer freeRoutingSnapshotOwned(self.alloc, &legacy);
+            try budget.checkpoint();
+            self.noteMetadataReadSuccessWithBudget(index, outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
             return legacy;
         }
-        if (deadline_ns) |deadline| {
-            if (self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
-        }
+        try budget.checkpoint();
+        if (bounded and self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
         return last_err;
     }
 
@@ -36518,7 +36466,7 @@ const RemoteMetadataSource = struct {
             table_name,
             parsed.value.tables,
             parsed.value.ranges,
-            if (budget) |value| value.deadline_ns else null,
+            budget,
         );
     }
 
@@ -36530,17 +36478,13 @@ const RemoteMetadataSource = struct {
         table_name: []const u8,
         source_tables: []const antfly.metadata.table_manager.TableRecord,
         source_ranges: []const antfly.metadata.table_manager.RangeRecord,
-        deadline_ns: ?u64,
+        budget: ?antfly.metadata_http_client.RequestBudget,
     ) !antfly.metadata_api.CatalogRoutingSnapshot {
-        if (deadline_ns) |deadline| {
-            if (self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
-        }
-        try self.acceptMetadataIdentity(metadata_group_id, metadata_incarnation);
+        ensureBudgetActive(budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
+        self.acceptMetadataIdentityWithBudget(metadata_group_id, metadata_incarnation, budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
         const source_table = blk: {
             for (source_tables) |*table| {
-                if (deadline_ns) |deadline| {
-                    if (self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
-                }
+                ensureBudgetActive(budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
                 if (std.mem.eql(u8, table.name, table_name)) break :blk table;
             }
             break :blk null;
@@ -36556,9 +36500,7 @@ const RemoteMetadataSource = struct {
         var range_count: usize = 0;
         if (source_table) |table| {
             for (source_ranges) |range| {
-                if (deadline_ns) |deadline| {
-                    if (self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
-                }
+                ensureBudgetActive(budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
                 if (range.table_id == table.table_id) range_count += 1;
             }
         }
@@ -36571,9 +36513,7 @@ const RemoteMetadataSource = struct {
         if (source_table) |table| {
             for (source_ranges) |range| {
                 if (range.table_id != table.table_id) continue;
-                if (deadline_ns) |deadline| {
-                    if (self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
-                }
+                ensureBudgetActive(budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
                 // Point reads feed storage-owner admission and must retain the
                 // immutable restore binding; only catalog-wide routes are compact.
                 ranges[initialized] = try antfly.metadata.table_manager.cloneRange(self.alloc, range);
@@ -37659,7 +37599,7 @@ const RemoteMetadataSource = struct {
         self.invalidateCache();
     }
 
-    fn storeRootReadiness(self: *RemoteMetadataSource) !bool {
+    fn storeRootActivatedVersion(self: *RemoteMetadataSource) !u16 {
         // Registration probes readiness before every other metadata call it
         // makes. A deterministic workload that injects an unreachable/stale
         // leader through `fetch_head_error` must see that same fault here,
@@ -37669,9 +37609,9 @@ const RemoteMetadataSource = struct {
         if (@import("builtin").is_test) {
             if (self.test_faults.fetch_head_error) |err| return err;
         }
-        return self.withMetadataApiClient(bool, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, _: void) !bool {
-                return client.storeRootReadiness(base_uri);
+        return self.withMetadataApiClient(u16, struct {
+            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, _: void) !u16 {
+                return client.storeRootActivatedVersion(base_uri);
             }
         }.call, {});
     }
@@ -38492,6 +38432,8 @@ fn progressMillis(progress: f64) u16 {
     return @intFromFloat(clamped * 1000.0);
 }
 
+const RuntimeStatusGroupIndex = @import("runtime_status_group_index.zig");
+
 fn collectLocalGroupIds(
     alloc: std.mem.Allocator,
     intents: []antfly.raft.reconciler.PlacementIntent,
@@ -38645,6 +38587,7 @@ fn storeRegistrationVisible(
             store.reporter_incarnation != record.reporter_incarnation) continue;
         if (store.replica_root_incarnation != record.replica_root_incarnation) continue;
         if (!std.mem.eql(u8, &store.replica_root_public_key, &record.replica_root_public_key)) continue;
+        if (store.artifact_sources_protocol_version != record.artifact_sources_protocol_version) continue;
         if (store.native_generation_restore_version != record.native_generation_restore_version) continue;
         if (store.dense_native_storage_protocol_version != record.dense_native_storage_protocol_version) continue;
         if (store.relational_topology_protocol_version != record.relational_topology_protocol_version) continue;
@@ -38669,35 +38612,29 @@ fn validatePreviousStoreRootSigning(
         return error.StoreRootSigningIdentityChanged;
 }
 
-fn storeReporterIncarnationVisible(
-    stores: []const antfly.metadata.table_manager.StoreRecord,
-    store_id: u64,
-    reporter_incarnation: u64,
-) bool {
-    for (stores) |store| {
-        if (store.store_id == store_id) return store.reporter_incarnation == reporter_incarnation;
-    }
-    return false;
-}
-
-fn storeNativeGenerationRestoreCapabilityVisible(
-    stores: []const antfly.metadata.table_manager.StoreRecord,
-    store_id: u64,
-) bool {
-    for (stores) |store| {
-        if (store.store_id == store_id) {
-            return store.native_generation_restore_version >=
-                antfly.metadata.table_manager.native_generation_restore_base_protocol_version;
-        }
-    }
-    return false;
-}
-
 fn runtimeStatusReadyForStoreRegistration(ready_version: u16) bool {
     return metadata_runtime_status_protocol.profileSatisfies(
         ready_version,
         metadata_runtime_status_protocol.native_restore_identity_record_version,
     );
+}
+
+/// Registration and subsequent reports cross the same strict store decoder.
+fn storeCapabilitiesForMetadata(topology_version: u16) struct { relational: u16, native_restore: u16, artifact_sources: u16 } {
+    const topology = @import("../metadata/topology_protocol.zig");
+    const manager = antfly.metadata.table_manager;
+    if (topology_version >= topology.privacy_version) return .{
+        .relational = manager.relational_topology_protocol_version,
+        .native_restore = manager.native_generation_restore_protocol_version,
+        .artifact_sources = manager.artifact_sources_protocol_version,
+    };
+    // Released v0.3 metadata accepts coordinated integrity. Alias lifecycle
+    // and pinned restore admission first shipped in v0.3.1 and v0.3.2.
+    return .{
+        .relational = manager.coordinated_integrity_protocol_version,
+        .native_restore = if (topology_version >= topology.pinned_restore_job_version) 2 else manager.native_generation_restore_base_protocol_version,
+        .artifact_sources = if (topology_version >= topology.index_alias_lifecycle_version) 4 else if (topology_version >= topology.index_aliases_version) 3 else 2,
+    };
 }
 
 fn denseNativeCapabilityForRuntimeStatusVersion(activated_version: u16) u16 {
@@ -40257,7 +40194,7 @@ pub fn runFromIterator(
     };
     const process_memory_limit_bytes = process_memory_resolution.limit_bytes;
 
-    antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.tls else null) catch |err| {
+    antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.server_tls_configured else false) catch |err| {
         std.log.err("data startup rejected configured tls: built-in server TLS is unsupported; terminate TLS at a trusted reverse proxy", .{});
         return err;
     };
@@ -47616,6 +47553,27 @@ fn consumerTests() type {
             try std.testing.expect(!registeredSchemaReaderCapability(&.{record}, 1, 7).known());
         }
 
+        test "store capabilities fit each released metadata decoder" {
+            const manager = antfly.metadata.table_manager;
+            const current = @import("../metadata/topology_protocol.zig").current_version;
+            for ([_][4]u16{
+                .{ 89, 2, 1, 2 },
+                .{ 91, 2, 1, 4 },
+                .{ 100, 2, 2, 4 },
+                .{
+                    current,
+                    manager.relational_topology_protocol_version,
+                    manager.native_generation_restore_protocol_version,
+                    manager.artifact_sources_protocol_version,
+                },
+            }) |case| {
+                const advertised = storeCapabilitiesForMetadata(case[0]);
+                try std.testing.expectEqual(case[1], advertised.relational);
+                try std.testing.expectEqual(case[2], advertised.native_restore);
+                try std.testing.expectEqual(case[3], advertised.artifact_sources);
+            }
+        }
+
         test "data store registration waits for native generation capability acknowledgment" {
             const expected = antfly.metadata.table_manager.StoreRecord{
                 .store_id = 101,
@@ -47623,6 +47581,7 @@ fn consumerTests() type {
                 .role = "data",
                 .reporter_incarnation = 0x1234,
                 .replica_root_incarnation = 0x5678,
+                .artifact_sources_protocol_version = antfly.metadata.table_manager.artifact_sources_protocol_version,
                 .native_generation_restore_version = antfly.metadata.table_manager.native_generation_restore_protocol_version,
                 .dense_native_storage_protocol_version = antfly.metadata.table_manager.dense_native_storage_protocol_version,
             };
@@ -47631,18 +47590,19 @@ fn consumerTests() type {
             committed.dense_native_storage_protocol_version = 0;
 
             try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
-            try std.testing.expect(!storeNativeGenerationRestoreCapabilityVisible(&.{committed}, expected.store_id));
             committed.native_generation_restore_version = antfly.metadata.table_manager.native_generation_restore_protocol_version;
             try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
             committed.dense_native_storage_protocol_version = antfly.metadata.table_manager.dense_native_storage_protocol_version;
             try std.testing.expect(storeRegistrationVisible(&.{committed}, expected));
+            committed.artifact_sources_protocol_version = 0;
+            try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
+            committed.artifact_sources_protocol_version = expected.artifact_sources_protocol_version;
             committed.replica_root_incarnation = 0x5679;
             try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
             committed.replica_root_incarnation = expected.replica_root_incarnation;
             committed.replica_root_public_key = @splat(7);
             try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
             committed.replica_root_public_key = expected.replica_root_public_key;
-            try std.testing.expect(storeNativeGenerationRestoreCapabilityVisible(&.{committed}, expected.store_id));
             try std.testing.expect(!runtimeStatusReadyForStoreRegistration(metadata_runtime_status_protocol.v0_2_0_record_version));
             try std.testing.expect(runtimeStatusReadyForStoreRegistration(metadata_runtime_status_protocol.native_restore_identity_record_version));
             try std.testing.expect(runtimeStatusReadyForStoreRegistration(metadata_runtime_status_protocol.current_record_version));
@@ -47650,9 +47610,10 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u16, 0), denseNativeCapabilityForRuntimeStatusVersion(0));
             try std.testing.expectEqual(@as(u16, 0), denseNativeCapabilityForRuntimeStatusVersion(12));
             try std.testing.expectEqual(@as(u16, 0), denseNativeCapabilityForRuntimeStatusVersion(15));
+            try std.testing.expectEqual(@as(u16, 0), denseNativeCapabilityForRuntimeStatusVersion(16));
             try std.testing.expectEqual(
                 antfly.metadata.table_manager.dense_native_storage_protocol_version,
-                denseNativeCapabilityForRuntimeStatusVersion(16),
+                denseNativeCapabilityForRuntimeStatusVersion(17),
             );
         }
 
@@ -50675,6 +50636,61 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 12), groups[0].doc_count);
         }
 
+        test "data runtime status collection releases owned indexes and the table name on failure" {
+            const Fixture = struct {
+                fn run(a: std.mem.Allocator) !void {
+                    var items: std.ArrayList(runtime_status.LocalTableRuntimeStatus) = .empty;
+                    defer {
+                        for (items.items) |*status| status.deinit(a);
+                        items.deinit(a);
+                    }
+                    const status = owned: {
+                        const name = try a.dupe(u8, "idx");
+                        errdefer a.free(name);
+                        const indexes = try a.alloc(antfly.db.types.DBIndexStats, 1);
+                        indexes[0] = .{ .name = name, .kind = .full_text };
+                        break :owned runtime_status.LocalTableRuntimeStatus{ .stats = .{ .indexes = indexes } };
+                    };
+                    try DataServer.appendOwnedRuntimeStatus(a, &items, status);
+                    var snapshot = try DataServer.finishRuntimeStatusSnapshot(a, &items, "documents");
+                    defer snapshot.deinit(a);
+                    try std.testing.expectEqualStrings("idx", snapshot.statuses.items[0].stats.indexes[0].name);
+                }
+            };
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+        }
+
+        test "data runtime status admission preserves active progress after replay target catches up" {
+            var status: runtime_status.LocalTableRuntimeStatus = .{ .stats = .{} };
+            status.stats.enrichment.target_sequence = 11;
+            status.stats.enrichment.applied_sequence = 11;
+            for ([_][]const u8{ "loading_model", "tokenizing", "executing", "serializing", "publishing" }) |phase| {
+                status.stats.enrichment.active_phase = phase;
+                try std.testing.expect(DataServer.runtimeStatusHasActiveBackgroundWork(status));
+                try std.testing.expect(!DataServer.cachedRuntimeStatusRemainsFresh(status, 0));
+            }
+            status.stats.enrichment.active_phase = "idle";
+            try std.testing.expect(!DataServer.runtimeStatusHasActiveBackgroundWork(status));
+            status.stats.enrichment.active_embed_batch_items = 1;
+            try std.testing.expect(DataServer.runtimeStatusHasActiveBackgroundWork(status));
+        }
+
+        test "runtime status collection transfers row ownership on rejected publication" {
+            const a = std.testing.allocator;
+            var cache = runtime_status.TableRuntimeSnapshotCache.init(a);
+            defer cache.deinit();
+            var collection: DataServer.RuntimeStatusRefreshCollection = .{
+                .catalog_token = try cache.beginCatalogRead(a, null),
+                .snapshots = &.{},
+            };
+            defer collection.deinit(a);
+            const rows = try a.alloc(runtime_status.TableRuntimeSnapshot, 2);
+            for (rows) |*row| row.* = .{ .table_name = try a.dupe(u8, "duplicate"), .statuses = .{ .items = &.{} } };
+            collection.snapshots = rows;
+            try std.testing.expectError(error.DuplicateRuntimeStatusTable, collection.publish(a, &cache));
+            try std.testing.expectEqual(@as(usize, 0), collection.snapshots.len);
+        }
+
         test "data runtime status refresh uses control metadata to publish synthetic missing status" {
             const alloc = std.testing.allocator;
 
@@ -50686,9 +50702,12 @@ fn consumerTests() type {
             const indexes_json = "{\"indexes\":[{\"name\":\"search_idx\",\"type\":\"full_text\",\"config\":{}}]}";
 
             const FakeStatus = struct {
-                fn iface() antfly.public_api.http_server.StatusSource {
+                publish_during_read: ?*runtime_status.TableRuntimeSnapshotCache = null,
+                absent: bool = false,
+
+                fn iface(self: *@This()) antfly.public_api.http_server.StatusSource {
                     return .{
-                        .ptr = undefined,
+                        .ptr = self,
                         .vtable = &.{
                             .status = status,
                             .admin_snapshot = rejectDiagnosticSnapshot,
@@ -50706,7 +50725,16 @@ fn consumerTests() type {
                 }
 
                 fn cachedControlSnapshot(ptr: *anyopaque) !?antfly.metadata_api.AdminSnapshot {
-                    return try adminSnapshot(ptr);
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    var snapshot = try adminSnapshot(ptr);
+                    if (self.absent) snapshot.tables = &.{};
+                    if (self.publish_during_read) |cache| {
+                        const token = try cache.capturePublicationToken("docs");
+                        _ = try cache.publishGroup(token, "docs", .{ .group_id = 77, .stats = .{} });
+                        self.publish_during_read = null;
+                        self.absent = true;
+                    }
+                    return snapshot;
                 }
 
                 fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
@@ -50769,6 +50797,7 @@ fn consumerTests() type {
                 fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
             };
 
+            var status_source: FakeStatus = .{};
             var server: DataServer = .{
                 .alloc = alloc,
                 .store_registration = .{
@@ -50787,7 +50816,7 @@ fn consumerTests() type {
                     replica_root_dir,
                     FakeCatalog.iface(),
                 ),
-                .status_source = FakeStatus.iface(),
+                .status_source = status_source.iface(),
                 .api_server_cfg = .{},
                 .query_async_limit = .limited(8),
                 .listener_cfg = undefined,
@@ -50810,6 +50839,19 @@ fn consumerTests() type {
             try std.testing.expectEqual(runtime_status.RuntimeStatusFreshness.stale, docs_cached.items[0].metadata.freshness);
             try std.testing.expectEqual(@as(usize, 1), docs_cached.items[0].stats.indexes.len);
             try std.testing.expectEqualStrings("search_idx", docs_cached.items[0].stats.indexes[0].name);
+
+            // A concurrent first publication rejects the full sweep's row.
+            // Its filtered retry sees the table disappear and must leave work
+            // for a complete sweep that has authority to remove it.
+            const cache = &server.provisioned_storage.runtime_status_cache;
+            cache.clear();
+            status_source.publish_during_read = cache;
+            _ = server.runRuntimeStatusRefreshWithBudget(8);
+            try std.testing.expect(server.runtime_status_dirty.load(.acquire));
+            var retained = (try cache.snapshot(alloc, "docs")).?;
+            defer retained.deinit(alloc);
+            _ = server.runRuntimeStatusRefreshWithBudget(8);
+            try std.testing.expect((try cache.snapshot(alloc, "docs")) == null);
         }
 
         test "data runtime status refresh budget preserves fresh cached group status for visible generation" {
@@ -56888,13 +56930,13 @@ fn consumerTests() type {
             var writer: std.Io.Writer = .fixed(&writer_buf);
             try health.metricsWriter().writeMetrics(&writer);
             const metrics = writer.buffered();
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_runtime_configured 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_received_lsn 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_applied_lsn 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_upstream_configured 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_caught_up_to_received 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_replication_last_attempt_ns ") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_replication_last_success_ns ") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_runtime_configured 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_received_lsn 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_applied_lsn 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_upstream_configured 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_caught_up_to_received 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_replication_last_attempt_ns ") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_replication_last_success_ns ") != null);
 
             var lookup = (try server.read_source.source().lookupGroupLocal(
                 alloc,
@@ -58093,10 +58135,10 @@ fn consumerTests() type {
             var writer: std.Io.Writer = .fixed(&writer_buf);
             try health.metricsWriter().writeMetrics(&writer);
             const metrics = writer.buffered();
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_runtime_configured 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_replication_failures_total 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_replication_last_attempt_ns ") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_standby_replication_last_success_ns 0\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_runtime_configured 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_replication_failures_total 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_replication_last_attempt_ns ") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_replication_last_success_ns 0\n") != null);
         }
 
         test "data runtime HA replication HTTP budget covers base64 apply envelope" {
@@ -62115,157 +62157,6 @@ fn implementationTests() type {
             try std.testing.expect(!source.isLocalLeader(7));
             server.api_server_cfg.deployment_mode = .standalone;
             try std.testing.expect(source.isLocalLeader(7));
-        }
-
-        test "data runtime status refresh skips opening the active startup group when no cached snapshot exists yet" {
-            const alloc = std.testing.allocator;
-
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-
-            const replica_root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/data-runtime-refresh-skip-active-startup-open", .{tmp.sub_path});
-            defer alloc.free(replica_root_dir);
-            const docs_db_path = try std.fmt.allocPrint(alloc, "{s}/group-77/table-db", .{replica_root_dir});
-            defer alloc.free(docs_db_path);
-            const logs_db_path = try std.fmt.allocPrint(alloc, "{s}/group-88/table-db", .{replica_root_dir});
-            defer alloc.free(logs_db_path);
-
-            var docs_db = try antfly.db.DB.open(alloc, docs_db_path, .{});
-            defer docs_db.close();
-            try docs_db.batch(.{
-                .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" }},
-                .sync_level = .write,
-            });
-
-            var logs_db = try antfly.db.DB.open(alloc, logs_db_path, .{});
-            defer logs_db.close();
-            try logs_db.batch(.{
-                .writes = &.{
-                    .{ .key = "log:a", .value = "{\"title\":\"beta\"}" },
-                    .{ .key = "log:b", .value = "{\"title\":\"gamma\"}" },
-                },
-                .sync_level = .write,
-            });
-
-            const FakeStatus = struct {
-                fn iface() antfly.public_api.http_server.StatusSource {
-                    return .{
-                        .ptr = undefined,
-                        .vtable = &.{
-                            .status = status,
-                            .admin_snapshot = adminSnapshot,
-                            .free_admin_snapshot = freeAdminSnapshot,
-                            .routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).routingSnapshot,
-                            .linearizable_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).linearizableSnapshot,
-                            .free_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).freeRoutingSnapshot,
-                        },
-                    };
-                }
-
-                fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
-                    return .{ .metadata_group_id = 1, .metrics = .{} };
-                }
-
-                fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
-                    return .{
-                        .status = .{ .metadata_group_id = 1, .metrics = .{} },
-                        .tables = @constCast((&[_]antfly.metadata.table_manager.TableRecord{ .{
-                            .table_id = 7,
-                            .name = "docs",
-                            .placement_role = "data",
-                        }, .{
-                            .table_id = 8,
-                            .name = "logs",
-                            .placement_role = "data",
-                        } })[0..]),
-                        .ranges = @constCast((&[_]antfly.metadata.table_manager.RangeRecord{ .{
-                            .group_id = 77,
-                            .table_id = 7,
-                            .start_key = "",
-                            .end_key = null,
-                        }, .{
-                            .group_id = 88,
-                            .table_id = 8,
-                            .start_key = "",
-                            .end_key = null,
-                        } })[0..]),
-                        .stores = @constCast((&[_]antfly.metadata.table_manager.StoreRecord{.{
-                            .store_id = 19,
-                            .node_id = 9,
-                            .role = "data",
-                            .live = true,
-                            .health_class = "healthy",
-                        }})[0..]),
-                        .placement_intents = @constCast((&[_]antfly.raft.reconciler.PlacementIntent{.{
-                            .record = .{ .group_id = 77, .replica_id = 1, .local_node_id = 9 },
-                            .store_id = 19,
-                            .peer_node_ids = &.{9},
-                        }})[0..]),
-                        .split_transitions = @constCast((&[_]antfly.metadata.SplitTransitionRecord{})[0..]),
-                        .merge_transitions = @constCast((&[_]antfly.metadata.MergeTransitionRecord{})[0..]),
-                    };
-                }
-
-                fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
-            };
-
-            const FakeCatalog = struct {
-                fn iface() antfly.public_api.table_catalog.CatalogSource {
-                    return .{
-                        .ptr = undefined,
-                        .vtable = &.{
-                            .admin_snapshot = adminSnapshot,
-                            .free_admin_snapshot = freeAdminSnapshot,
-                            .routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).routingSnapshot,
-                            .linearizable_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).linearizableSnapshot,
-                            .free_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).freeRoutingSnapshot,
-                        },
-                    };
-                }
-
-                fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
-                    return try FakeStatus.adminSnapshot(undefined);
-                }
-
-                fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
-            };
-
-            var server: DataServer = .{
-                .alloc = alloc,
-                .store_registration = .{
-                    .node_id = 9,
-                    .store_id = 19,
-                    .role = "data",
-                    .failure_domain = "test",
-                },
-                .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(alloc),
-                .read_source = antfly.public_api.ProvisionedTableReadSource.init(
-                    replica_root_dir,
-                    FakeCatalog.iface(),
-                    antfly.raft.read_gate.alreadyReadSafeBarrier(),
-                ),
-                .write_source = antfly.public_api.ProvisionedTableWriteSource.init(
-                    replica_root_dir,
-                    FakeCatalog.iface(),
-                ),
-                .status_source = FakeStatus.iface(),
-                .api_server_cfg = .{},
-                .query_async_limit = .limited(8),
-                .listener_cfg = undefined,
-            };
-            defer server.deinit();
-            try server.provisioned_storage.attachSources(&server.read_source, &server.write_source);
-
-            server.provisioned_startup_catch_up_active.store(true, .release);
-            try server.setProvisionedStartupCatchUpTarget(77, "docs");
-            defer server.clearProvisionedStartupCatchUpTarget();
-
-            try server.requestRuntimeStatusRefresh();
-            server.drainDataServerBackgroundJobs();
-
-            try std.testing.expectEqual(@as(u64, 0), server.runtime_status_refresh_failed.load(.monotonic));
-            try std.testing.expect((try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")) == null);
-            try std.testing.expect((try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "logs")) == null);
         }
 
         test "storage.hot_standby data runtime rejects concurrent seed capture before waiting on mutation barrier" {
@@ -66995,6 +66886,7 @@ fn implementationTests() type {
             server.drainDataServerBackgroundJobs();
 
             try std.testing.expectEqual(@as(u64, 0), server.runtime_status_refresh_failed.load(.monotonic));
+            try std.testing.expectEqual(@as(u64, 0), server.runtime_status_refresh_last_db_opens.load(.monotonic));
             try std.testing.expect(server.runtime_status_dirty.load(.acquire));
             var docs_cached = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")).?;
             defer docs_cached.deinit(alloc);
@@ -69039,8 +68931,11 @@ fn implementationTests() type {
             try writeResourceMetrics(&writer, &resource_manager);
             const resource_output = writer.buffered();
             try std.testing.expect(std.mem.indexOf(u8, resource_output, "# HELP antfly_resource_used_bytes") != null);
-            try std.testing.expect(std.mem.indexOf(u8, resource_output, "antfly_resource_used_bytes{slice=\"lsm.block_table_cache\"}") != null);
-            try std.testing.expect(std.mem.indexOf(u8, resource_output, "antfly_resource_used_bytes{slice=\"full_text.segment_residency\"}") != null);
+            for (std.enums.values(resource_manager_mod.Slice)) |slice| {
+                var label_buf: [160]u8 = undefined;
+                const label = try std.fmt.bufPrint(&label_buf, "antfly_resource_hard_limit_rejections_total{{slice=\"{s}\"}}", .{slice.name()});
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, resource_output, label));
+            }
             try std.testing.expect(std.mem.indexOf(u8, resource_output, "antfly_resource_pressure{slice=\"text_merge.buffers\"}") != null);
 
             var cache = lsm_backend_mod.Cache.init(std.testing.allocator, 1024 * 1024);
@@ -69050,7 +68945,8 @@ fn implementationTests() type {
             try writeLsmCacheMetrics(&writer, cache.snapshotStats());
             const cache_output = writer.buffered();
             try std.testing.expect(std.mem.indexOf(u8, cache_output, "# HELP antfly_lsm_cache_hits_total") != null);
-            try std.testing.expect(std.mem.indexOf(u8, cache_output, "antfly_lsm_cache_kind_used_bytes{kind=\"run_table_physical_block\"}") != null);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cache_output, "# TYPE antfly_lsm_cache_kind_used_bytes gauge\n"));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cache_output, "antfly_lsm_cache_kind_used_bytes{kind=\"run_table_physical_block\"}"));
             try std.testing.expect(std.mem.indexOf(u8, cache_output, "antfly_lsm_cache_hits_total{kind=\"run_table_index\"}") != null);
             try std.testing.expect(std.mem.indexOf(u8, cache_output, "antfly_lsm_cache_policy_bypasses_total{kind=\"run_table_block\"}") != null);
             try std.testing.expect(std.mem.indexOf(u8, cache_output, "antfly_lsm_cache_waits_total{kind=\"run_table_block\"}") != null);
@@ -70225,14 +70121,14 @@ fn implementationTests() type {
             var writer: std.Io.Writer = .fixed(&writer_buf);
             try health.metricsWriter().writeMetrics(&writer);
             const metrics = writer.buffered();
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_runtime_configured 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_primary_slot_count 4\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_primary_retention_retained_age_ns 0\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_primary_retention_active_slots 0\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_primary_retention_reseed_recommended 1\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_slot_received_lsn{slot=\"standby-a\"} 0\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_slot_status_code{slot=\"standby-a\"} 2\n") != null);
-            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_ha_primary_mirror_failures_total 0\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_runtime_configured 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_primary_slot_count 4\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_primary_retention_retained_age_ns 0\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_primary_retention_active_slots 0\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_primary_retention_reseed_recommended 1\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_slot_received_lsn{slot=\"standby-a\"} 0\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_slot_status_code{slot=\"standby-a\"} 2\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_primary_mirror_failures_total 0\n") != null);
         }
 
         test "data raft forwarding admission waits within the borrowed deadline and cancellation" {
@@ -71405,7 +71301,7 @@ fn implementationTests() type {
                 try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.remoteTableRoutingSnapshotWithMode("docs", deadline, linearizable));
             }
             try std.testing.expectEqual(calls_before_expiry, stub.calls);
-            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.ownedTableRoutingSnapshotUntil(1, @splat('1'), 9, "docs", captured.tables, captured.ranges, deadline));
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.ownedTableRoutingSnapshotUntil(1, @splat('1'), 9, "docs", captured.tables, captured.ranges, .{ .deadline_ns = deadline, .io = source.io }));
             vopr_io.monotonic_ns += metadata_snapshot_cache_ttl_ms * std.time.ns_per_ms;
             var refreshed = try source.remoteRoutingSnapshotWithMode(@intCast(vopr_io.monotonic_ns + std.time.ns_per_s), false);
             defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &refreshed);

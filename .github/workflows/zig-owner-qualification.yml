@@ -351,7 +351,11 @@ jobs:
   linux-production-ownership:
     needs: [admission, changes]
     if: needs.changes.outputs.owners == 'true'
-    name: Production archive ownership / native Linux x86_64
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON((github.event_name == 'schedule' || inputs.cache_matrices) && '["archive","sessions","capture","publication"]' || '["archive"]') }}
+    name: ${{ matrix.profile == 'archive' && 'Production archive ownership' || format('Read session cache / {0}', matrix.profile) }} / native Linux x86_64
     # The unstripped shared-lake API determines the serial archive budget.
     runs-on: arc-antfly-heavy
     permissions:
@@ -359,9 +363,10 @@ jobs:
       checks: read
       pull-requests: read
       id-token: write
-    timeout-minutes: 150
+    timeout-minutes: ${{ matrix.profile == 'archive' && 150 || 240 }}
     env:
       ANTFLY_ZIG_MAX_RSS: '20401094656'
+      OWNER_PROFILE: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -379,7 +384,7 @@ jobs:
         run: |
           set -euo pipefail
           test -d /mnt/cache
-          cache_root=/mnt/cache/operation-owners
+          cache_root="/mnt/cache/operation-owners/$OWNER_PROFILE"
           mkdir -p "$cache_root/zig-cache" "$cache_root/zig-out"
           # Keep every tool's worktree-relative cache/output path intact.
           # The runtime-only runner's 10 GiB writable layer cannot hold these.
@@ -410,6 +415,7 @@ jobs:
       - name: Prepare verified Zig source dependencies
         uses: ./.ci-dependency-policy/.github/actions/prepare-zig-dependencies
       - name: Build and guard actual unstripped production archives
+        if: matrix.profile == 'archive'
         working-directory: zig
         run: |
           set -euo pipefail
@@ -419,19 +425,28 @@ jobs:
           python3 tools/run_bounded_zig_build.py -- build antfly runtime-archives capi capi-smoke opaque-read-session-test -Dshared-image-operations=true -Dshared-lake-execution=true -Doptimize=debug -Dstrip=false -Dcpu=baseline -Dmetal=false -Dcuda=false -Dsystem-blas=false --summary all -j1 2>&1 | tee ../.benchmark-results/production-owners/build.log
           python3 tools/check_owner_archive_symbols.py --report ../.benchmark-results/production-owners/symbols.json
       - name: Production lake owner/client/contract cache matrix
-        if: github.event_name == 'schedule' || inputs.cache_matrices
+        if: matrix.profile == 'archive' && (github.event_name == 'schedule' || inputs.cache_matrices)
         working-directory: zig
         run: |
           python3 tools/check_lake_execution_cache.py --report ../.benchmark-results/production-owners/lake-cache.json --timeout 1800
           python3 tools/check_public_mutation_cache.py --report ../.benchmark-results/production-owners/public-mutation-cache.json
-          python3 tools/check_read_session_owner_cache.py --report ../.benchmark-results/production-owners/read-session-cache.json
-          python3 tools/check_read_session_owner_cache.py --profile capture --report ../.benchmark-results/production-owners/statement-capture-cache.json
-          python3 tools/check_read_session_owner_cache.py --profile publication --strip --report ../.benchmark-results/production-owners/publication-lease-cache.json
+      - name: Verify read session cache ownership
+        if: matrix.profile != 'archive'
+        working-directory: zig
+        run: |
+          set -euo pipefail
+          flags=()
+          case "$OWNER_PROFILE" in
+            sessions) report=read-session-cache ;;
+            capture) report=statement-capture-cache ;;
+            publication) report=publication-lease-cache; flags+=(--strip) ;;
+          esac
+          python3 tools/check_read_session_owner_cache.py --profile "$OWNER_PROFILE" "${flags[@]}" --report "../.benchmark-results/production-owners/$report.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           retention-days: 14
-          name: production-operation-owners-linux-x86_64
+          name: ${{ matrix.profile == 'archive' && 'production-operation-owners-linux-x86_64' || format('production-operation-owners-linux-x86_64-{0}', matrix.profile) }}
           path: .benchmark-results/production-owners/
 
   macos-production-cache:

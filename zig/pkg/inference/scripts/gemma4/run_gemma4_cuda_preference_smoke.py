@@ -544,12 +544,12 @@ def run_command(
     command: list[str], log_path: pathlib.Path, timeout_seconds: int
 ) -> ProcessMetrics:
     environment = os.environ.copy()
-    environment["TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR"] = "1"
+    environment["ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR"] = "1"
     environment.update(DETERMINISTIC_CUDA_ENVIRONMENT)
     for name in (
-        "TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR",
-        "TERMITE_TRAINING_GRAPH_EXECUTOR_PARITY_CHECK",
-        "TERMITE_TRAINING_GRAPH_EXECUTOR_PARITY_NODE_IDS",
+        "ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR",
+        "ANTFLY_TRAINING_GRAPH_EXECUTOR_PARITY_CHECK",
+        "ANTFLY_TRAINING_GRAPH_EXECUTOR_PARITY_NODE_IDS",
     ):
         environment.pop(name, None)
     started = time.monotonic()

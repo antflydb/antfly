@@ -985,6 +985,7 @@ pub const Runtime = struct {
             // so this borrowed interface cannot advertise the foreground
             // liveness contract.
             .vtable = &.{
+                .verifies_generation_completion = true,
                 .produce = produce,
                 .produce_with_context = produceWithContext,
                 .produce_batch = produceBatch,
@@ -1010,6 +1011,7 @@ pub const Runtime = struct {
         return .{
             .ptr = self,
             .vtable = &.{
+                .verifies_generation_completion = true,
                 .produce = produce,
                 .produce_with_context = produceWithContext,
                 .produce_batch = produceBatch,
@@ -3780,6 +3782,7 @@ pub const Runtime = struct {
                 self.readReaderWindow(alloc, cfg_parsed.value, readers.EncodedRequest{
                     .images = flat_encoded.items[image_offset..image_end],
                     .require_batch_contract = true,
+                    .allow_incomplete = true,
                     .prompt = shared_prompt,
                     .max_tokens = cfg_parsed.value.max_tokens,
                     .source_fingerprint = chunk_source_fingerprint,
@@ -3840,22 +3843,7 @@ pub const Runtime = struct {
             alloc.free(results);
         }
 
-        const out = try alloc.alloc([]u8, requests.len);
-        errdefer {
-            for (out) |item| {
-                if (item.len > 0) alloc.free(item);
-            }
-            alloc.free(out);
-        }
-        for (out) |*item| item.* = "";
-        var offset: usize = 0;
-        for (requests, image_counts, 0..) |request, count, i| {
-            out[i] = try encodeReaderResults(alloc, request.content_type, results[offset .. offset + count]);
-            offset += count;
-        }
-        try reader_execution.validate();
-        std.debug.assert(reader_execution.requested_items == requests.len);
-        return try asset_producer.producedBatchFromOutputs(alloc, requests, out, reader_execution);
+        return encodeReaderPageBatch(alloc, requests, results, reader_execution);
     }
 
     fn proxyDecisionRevisionCapabilities(self: *Runtime, a: Allocator, raw: std.json.Value) !?inference_work.InferenceCapabilities {
@@ -3995,6 +3983,8 @@ pub const Runtime = struct {
         const messages = [_]generating_runtime.ChatMessage{.{ .role = .user, .content = content }};
         try generating_runtime.validateGenerationMessagesTokenBudget(cfg, &messages);
         if (local_attachments) {
+            // This linked callback returns bare text without a completion reason.
+            if (request.require_complete_generation) return error.UnsupportedInferenceFeature;
             if ((try provider_limits.Policy.fromConfig(cfg.rate_limit)).enabled())
                 return error.UnsupportedLocalRateLimit;
             const local = self.antfly_provider.?;
@@ -4058,6 +4048,7 @@ pub const Runtime = struct {
         }
         const link = generating_runtime.ChainLink{ .generator = cfg };
         var result = generating_runtime.executeChainWithOptions(alloc, provider_http, &.{link}, .{
+            .require_completion = request.require_complete_generation,
             .antfly_provider = self.antfly_provider,
             .secret_store = self.secret_store,
             .max_response_bytes = self.responseLimitForTask(.generator, 1),
@@ -4312,8 +4303,18 @@ pub const Runtime = struct {
     }
 
     fn smallerReaderWindow(err: anyerror, items: usize) ?usize {
-        if (items <= 1 or (err != error.InferenceDiscoveryTooManyItems and err != error.ReaderRequestTooLarge)) return null;
-        return items / 2;
+        if (items <= 1) return null;
+        return switch (err) {
+            error.InferenceDiscoveryTooManyItems,
+            error.ReaderRequestTooLarge,
+            error.ImageTooLarge,
+            error.ImageBatchTooLarge,
+            error.DocumentSourceLimitExceeded,
+            error.DocumentOutputTooLarge,
+            error.DocumentPixelLimitExceeded,
+            => items / 2,
+            else => null,
+        };
     }
 
     fn readReaderWindow(self: *Runtime, alloc: Allocator, cfg: readers.Config, request: anytype, comptime readOnce: anytype) !readers.BatchResult {
@@ -7115,6 +7116,57 @@ fn encodeReaderResults(alloc: Allocator, content_type: []const u8, results: []re
     return try out.toOwnedSlice(alloc);
 }
 
+fn encodeReaderPageBatch(
+    alloc: Allocator,
+    requests: []const asset_producer.Request,
+    results: []readers.Result,
+    execution: inference_work.ExecutionReport,
+) !asset_producer.ProducedBatch {
+    try execution.validate();
+    if (results.len != requests.len or execution.requested_items != requests.len) return error.InvalidReaderResponse;
+    const items = try alloc.alloc(asset_producer.ProducedItem, requests.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (items[0..initialized]) |item| switch (item.result) {
+            .value => |value| if (value.len > 0) alloc.free(value),
+            .item_error => {},
+        };
+        alloc.free(items);
+    }
+    for (requests, items, 0..) |request, *item, i| {
+        const result = &results[i];
+        item.* = .{
+            .identity = .{
+                .item_id = request.item_id,
+                .source_fingerprint = request.source_fingerprint,
+                .page_number = request.page_number,
+            },
+            .result = if (readers.completionError(result.*)) |cause|
+                .{ .item_error = .{ .cause = cause, .retryable = false } }
+            else
+                .{ .value = try encodeReaderResults(alloc, request.content_type, results[i..][0..1]) },
+        };
+        initialized += 1;
+    }
+    return .{ .items = items, .execution = execution };
+}
+
+test "asset producer runtime preserves remote reader healthy pages beside unresolved ones" {
+    const a = std.testing.allocator;
+    const requests = [_]asset_producer.Request{
+        .{ .producer_type = .reader, .config_json = "", .source_text = "", .content_type = "text/plain", .item_id = "first", .page_number = 9 },
+        .{ .producer_type = .reader, .config_json = "", .source_text = "", .content_type = "text/plain", .item_id = "second", .page_number = 10 },
+    };
+    var results = [_]readers.Result{ .{ .text = try a.dupe(u8, "indexed text") }, .{ .text = "", .completion = .unresolved } };
+    defer for (&results) |*result| readers.deinitResult(a, result);
+    var batch = try encodeReaderPageBatch(a, &requests, &results, .{ .requested_items = 2, .serial_items = 2 });
+    defer batch.deinit(a);
+    try batch.validateForRequests(&requests);
+    try std.testing.expectEqualStrings("indexed text", batch.items[0].result.value);
+    try std.testing.expectEqual(error.DocumentUnresolved, batch.items[1].result.item_error.cause);
+    try std.testing.expect(!batch.items[1].result.item_error.retryable);
+}
+
 test "plain singleton reader output transfers its text buffer" {
     const allocator = std.testing.allocator;
     const text = try allocator.dupe(u8, "page text");
@@ -7370,7 +7422,23 @@ fn extractionResultsJsonAlloc(
     return extractionResultsJsonAllocExpected(alloc, response_json, .{ .model = expected_model, .item_count = wire_ids.len }, wire_ids, output_ids);
 }
 
-fn parseExtractionResponse(alloc: Allocator, response_json: []const u8, expected: extracting.ResponseExpectation) !std.json.Parsed(std.json.Value) {
+fn retainExtractionProofFields(object: *std.json.ObjectMap, fields: []const []const u8) void {
+    var index: usize = 0;
+    while (index < object.count()) {
+        const name = object.keys()[index];
+        for (fields) |field| {
+            if (std.mem.eql(u8, name, field)) break;
+        } else {
+            _ = object.swapRemove(name);
+            continue;
+        }
+        index += 1;
+    }
+}
+
+const extraction_model_attribution_fields: []const []const u8 = &.{ "alias", "provider", "model", "revision", "revision_source", "identity" };
+
+fn parseExtractionResponse(alloc: Allocator, response_json: []const u8, expected: extracting.ResponseExpectation, materialize_shared: bool) !std.json.Parsed(std.json.Value) {
     var raw = extracting.parseResponse(alloc, response_json, expected) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidExtractorResponse,
@@ -7387,13 +7455,42 @@ fn parseExtractionResponse(alloc: Allocator, response_json: []const u8, expected
     defer typed.deinit();
     const version = if (raw.value.object.get("schema_version")) |value| try extractionInteger(alloc, value) else 1;
     const data = raw.value.object.get("data").?.array.items;
-    for (data, typed.value.data) |item, typed_item| try validateExtractionResult(alloc, item, typed_item, version == 2);
+    for (data, typed.value.data) |*item, typed_item| {
+        try validateExtractionResult(alloc, item.*, typed_item, version == 2);
+        if (typed_item.extraction_provenance) |provenance| {
+            if (provenance.version != 1) return error.InvalidExtractorResponse;
+            const proof = &item.object.getPtr("extraction_provenance").?.object;
+            retainExtractionProofFields(proof, &.{ "version", "producer", "verifiers" });
+            retainExtractionProofFields(&proof.getPtr("producer").?.object, extraction_model_attribution_fields);
+            if (provenance.verifiers) |verifiers| {
+                if (verifiers.len > 16) return error.InvalidExtractorResponse;
+                for (proof.getPtr("verifiers").?.array.items) |*verifier|
+                    retainExtractionProofFields(&verifier.object, extraction_model_attribution_fields);
+            }
+        }
+    }
+    // Persist only the public provenance fields from the provider response.
+    // The envelope shares its execution identity across accepted rows.
+    if (typed.value.model_attribution != null) {
+        const model = raw.value.object.getPtr("model_attribution").?;
+        retainExtractionProofFields(&model.object, extraction_model_attribution_fields);
+        if (materialize_shared) {
+            const a = raw.arena.allocator();
+            var fields: std.json.ObjectMap = .{};
+            try fields.put(a, "version", .{ .integer = 1 });
+            try fields.put(a, "producer", model.*);
+            for (data) |*item| {
+                const supplied = item.object.get("extraction_provenance") orelse .null;
+                if (supplied == .null) try item.object.put(a, "extraction_provenance", .{ .object = fields });
+            }
+        }
+    }
     return raw;
 }
 
 fn extractionResultJsonAlloc(alloc: Allocator, response_json: []const u8, expected: extracting.ResponseExpectation, wire_id: ?[]const u8, whole_envelope: bool) ![]u8 {
     if (expected.item_count != 1) return error.InvalidWorkIdentity;
-    var raw = try parseExtractionResponse(alloc, response_json, expected);
+    var raw = try parseExtractionResponse(alloc, response_json, expected, !whole_envelope);
     defer raw.deinit();
     const item = raw.value.object.get("data").?.array.items[0];
     const id = item.object.get("id") orelse .null;
@@ -7402,7 +7499,11 @@ fn extractionResultJsonAlloc(alloc: Allocator, response_json: []const u8, expect
     } else if (id != .null) return error.InvalidExtractorResponse;
     // The single-item wire request remains anonymous, even if the enclosing
     // enrichment has a durable item_id. Never invent or accept another ID.
-    if (whole_envelope) return alloc.dupe(u8, response_json);
+    if (whole_envelope) {
+        if ((raw.value.object.get("model_attribution") orelse .null) != .null or (item.object.get("extraction_provenance") orelse .null) != .null)
+            return std.json.Stringify.valueAlloc(alloc, raw.value, .{});
+        return alloc.dupe(u8, response_json);
+    }
     return std.json.Stringify.valueAlloc(alloc, item, .{});
 }
 
@@ -7424,7 +7525,7 @@ fn extractionResultsJsonAllocExpected(
         entry.value_ptr.* = index;
     }
 
-    var raw = try parseExtractionResponse(alloc, response_json, expected);
+    var raw = try parseExtractionResponse(alloc, response_json, expected, true);
     defer raw.deinit();
     const raw_data = raw.value.object.get("data").?;
 
@@ -7596,6 +7697,30 @@ fn exerciseSingleExtractionResponse(alloc: Allocator) !void {
 test "asset producer runtime single extractor response preserves v2 extensions and ownership" {
     try exerciseSingleExtractionResponse(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseSingleExtractionResponse, .{});
+}
+
+test "asset producer runtime retains shared extractor attribution in artifact rows" {
+    const a = std.testing.allocator;
+    const response =
+        \\{"object":"extraction","model":"alias","model_attribution":{"alias":"alias","provider":"antfly","model":"owner/extractor:safetensors"},"data":[{"entities":[]}]}
+    ;
+    const bytes = try extractionResultJsonAlloc(a, response, .{ .model = "alias", .item_count = 1 }, null, false);
+    defer a.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const provenance = parsed.value.object.get("extraction_provenance").?.object;
+    try std.testing.expectEqualStrings("owner/extractor:safetensors", provenance.get("producer").?.object.get("model").?.string);
+
+    const with_private_metadata =
+        \\{"object":"extraction","model":"alias","model_attribution":{"alias":"alias","provider":"antfly","model":"owner/model","private_trace":"private"},"data":[{"entities":[],"extraction_provenance":{"version":1,"private_trace":"private","producer":{"alias":"leaf","provider":"antfly","model":"owner/leaf","private_trace":"private"},"verifiers":[{"alias":"check","provider":"antfly","model":"owner/check","private_trace":"private"}]}}]}
+    ;
+    for ([_]bool{ false, true }) |whole| {
+        const cleaned = try extractionResultJsonAlloc(a, with_private_metadata, .{ .model = "alias", .item_count = 1 }, null, whole);
+        defer a.free(cleaned);
+        try std.testing.expect(std.mem.indexOf(u8, cleaned, "private_trace") == null);
+        try std.testing.expect(std.mem.indexOf(u8, cleaned, "owner/leaf") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cleaned, "owner/check") != null);
+    }
 }
 
 test "asset producer runtime single extractor response rejects malformed envelopes and typed values" {
@@ -8119,10 +8244,10 @@ fn parseAntflyGenerateBatchResponseAlloc(
     const data = parsed.value.object.get("data") orelse return error.InvalidGenerateBatchResponse;
     if (data != .array) return error.InvalidGenerateBatchResponse;
 
-    const out = try alloc.alloc(asset_producer.ProducedItem, requests.len);
     var seen = try alloc.alloc(bool, requests.len);
     defer alloc.free(seen);
     @memset(seen, false);
+    const out = try alloc.alloc(asset_producer.ProducedItem, requests.len);
     errdefer {
         for (out, seen) |item, was_seen| if (was_seen) switch (item.result) {
             .value => |value| if (value.len > 0) alloc.free(value),
@@ -8175,7 +8300,7 @@ fn parseAntflyGenerateBatchResponseAlloc(
         if (response == .null) return error.InvalidGenerateBatchResponse;
         out[index] = .{
             .identity = identity,
-            .result = .{ .value = try generateResponseContentAlloc(alloc, response) },
+            .result = .{ .value = try generateResponseContentAlloc(alloc, response, requests[index].require_complete_generation) },
         };
         seen[index] = true;
     }
@@ -8218,14 +8343,25 @@ fn nonNegativeJsonUsize(value: ?std.json.Value) !usize {
     return std.math.cast(usize, raw.integer) orelse error.InvalidGenerateBatchExecutionReport;
 }
 
-fn generateResponseContentAlloc(alloc: Allocator, response: std.json.Value) ![]u8 {
+fn generateResponseContentAlloc(alloc: Allocator, response: std.json.Value, require_complete: bool) ![]u8 {
     if (response != .object) return error.InvalidGenerateBatchResponse;
     const choices = response.object.get("choices") orelse return error.InvalidGenerateBatchResponse;
     if (choices != .array or choices.array.items.len == 0) return error.InvalidGenerateBatchResponse;
     const choice = choices.array.items[0];
     if (choice != .object) return error.InvalidGenerateBatchResponse;
+    if (require_complete) {
+        const reason = choice.object.get("finish_reason") orelse return error.InferenceOutputIncomplete;
+        if (reason != .string or !std.mem.eql(u8, reason.string, "stop")) return error.InferenceOutputIncomplete;
+    }
     const message = choice.object.get("message") orelse return error.InvalidGenerateBatchResponse;
     if (message != .object) return error.InvalidGenerateBatchResponse;
+    if (require_complete) {
+        const content = message.object.get("content") orelse return error.InvalidGenerateBatchResponse;
+        if (content != .string) return error.InvalidGenerateBatchResponse;
+        if (message.object.get("refusal")) |reason| if (reason != .null) return error.InvalidGenerateBatchResponse;
+        if (message.object.get("tool_calls")) |calls| if (calls != .null and (calls != .array or calls.array.items.len != 0)) return error.InvalidGenerateBatchResponse;
+        return alloc.dupe(u8, content.string);
+    }
     const content = message.object.get("content") orelse return try alloc.dupe(u8, "");
     return switch (content) {
         .string => |text| try alloc.dupe(u8, text),

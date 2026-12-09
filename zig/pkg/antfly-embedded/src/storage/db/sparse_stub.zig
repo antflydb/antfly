@@ -77,7 +77,6 @@ pub const SparseIndexOptions = struct {
 pub const NativeCatalogSink = @import("../native_catalog_backend.zig").Sink;
 
 pub const SparseBackend = enum {
-    lmdb,
     mem,
     lsm_memory,
     lsm,

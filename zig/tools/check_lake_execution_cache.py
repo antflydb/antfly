@@ -157,13 +157,13 @@ def main():
             if phase == "physical":
                 path = changed[phase]
                 source = path.read_text()
-                marker = "memo, policy.allow_reuse, policy.identity_spill_bytes) catch"
+                marker = "policy.allow_reuse"
                 if source.count(marker) != 1:
                     raise RuntimeError("physical probe marker changed")
                 path.write_text(
                     source.replace(
                         marker,
-                        "memo, lakeCacheProbeReuse(policy.allow_reuse), policy.identity_spill_bytes) catch",
+                        "lakeCacheProbeReuse(policy.allow_reuse)",
                     )
                     + "\nfn lakeCacheProbeReuse(value: bool) callconv(.c) bool { return value; }\n"
                 )

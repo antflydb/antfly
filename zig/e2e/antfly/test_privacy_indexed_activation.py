@@ -28,6 +28,85 @@ from helpers import start_http_server, wait_until
 from requests.exceptions import ReadTimeout
 
 
+def email_domain_end(text, start):
+    """Return the end of the last dot-plus-ASCII-letters suffix in this domain."""
+    pos = start
+    match_end = None
+    while pos < len(text):
+        char = text[pos]
+        if not (char.isalnum() or char in "_.-"):
+            break
+        pos += 1
+        if char == "." and pos > start + 1:
+            suffix_start = pos
+            while pos < len(text) and text[pos].isascii() and text[pos].isalpha():
+                pos += 1
+            if pos > suffix_start:
+                match_end = pos
+    return match_end
+
+
+def email_entities(text):
+    entities = []
+    end = byte_end = 0
+    for at_match in re.finditer("@", text):
+        at = at_match.start()
+        start = at
+        while start > end and (text[start - 1].isalnum() or text[start - 1] in "_.+-"):
+            start -= 1
+        if start == at:
+            continue
+        # Match the domain only at this delimiter. Adjacent domains cannot overlap.
+        domain_end = email_domain_end(text, at + 1)
+        if domain_end is None:
+            continue
+        address = text[start:domain_end]
+        byte_start = byte_end + len(text[end:start].encode())
+        byte_end = byte_start + len(address.encode())
+        end = domain_end
+        entities.append(
+            {
+                "label": "email",
+                "text": address,
+                "start": byte_start,
+                "end": byte_end,
+                "score": 1.0,
+            }
+        )
+    return entities
+
+
+def test_fixture_email_offsets():
+    text = "Éva é.va+tag@example.invalid, then tim@docs.example.org."
+    raw = text.encode()
+    entities = email_entities(text)
+    assert [row["text"] for row in entities] == [
+        "é.va+tag@example.invalid",
+        "tim@docs.example.org",
+    ]
+    assert [raw[row["start"] : row["end"]].decode() for row in entities] == [
+        row["text"] for row in entities
+    ]
+    assert email_entities("missing@domain and @example.org") == []
+
+
+@pytest.mark.parametrize(
+    ("domain", "expected"),
+    [
+        ("sub-name.example.org.", "sub-name.example.org"),
+        ("host.example.123", "host.example"),
+        ("host.tést", "host.t"),
+        ("host-name", None),
+        (".org", None),
+    ],
+)
+def test_fixture_email_domain(domain, expected):
+    entities = email_entities("user@" + domain)
+    assert [entity["text"] for entity in entities] == (
+        ["user@" + expected] if expected else []
+    )
+
+
 @pytest.fixture
 def privacy_provider(request):
     native = request.param if hasattr(request, "param") else False
@@ -228,16 +307,7 @@ def privacy_provider(request):
                 calls["extract"].append(text)
                 result = {
                     "offset_unit": "utf8_bytes",
-                    "entities": [
-                        {
-                            "label": "email",
-                            "text": match.group(),
-                            "start": len(text[: match.start()].encode()),
-                            "end": len(text[: match.end()].encode()),
-                            "score": 1.0,
-                        }
-                        for match in re.finditer(r"[\w.+-]+@[\w.-]+\.[A-Za-z]+", text)
-                    ],
+                    "entities": email_entities(text),
                 }
                 if "id" in item:
                     result["id"] = item["id"]
@@ -339,7 +409,11 @@ def wait_complete(api, table, index):
         nonlocal observation
         observation = api.get_index(table, index)
         return (
-            observation.get("status", {}).get("readiness", {}).get("complete") is True
+            observation.get("status", {})
+            .get("milestones", {})
+            .get("complete", {})
+            .get("reached")
+            is True
         )
 
     assert wait_until(complete, timeout_s=60), (observation, api.debug_logs())

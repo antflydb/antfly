@@ -15,8 +15,11 @@
 # limitations under the License.
 
 import os
+import os
 import pathlib
 import re
+import runpy
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -31,6 +34,71 @@ FLASH_SYMBOLS = (
 
 
 class RegenCudaArtifactsTest(unittest.TestCase):
+    def test_aggregate_generation_validates_both_toolkits_before_building(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            zig = root / "zig"
+            zig.write_text("#!/bin/sh\nexit 0\n")
+            zig.chmod(0o755)
+            for version in ("78", "86"):
+                nvcc = root / f"nvcc-{version}"
+                nvcc.write_text(
+                    "#!/bin/sh\n"
+                    f'if [ "$1" = "--version" ]; then echo "release 13.2, V13.2.{version}"; exit 0; fi\n'
+                    'echo "canonical compilation reached" >&2\nexit 2\n'
+                )
+                nvcc.chmod(0o755)
+            env = {**os.environ, "ZIG_BIN": str(zig), "NVCC": str(root / "nvcc-86")}
+            for mode, gliner, expected, builds in (
+                ("--all", "", "set GLINER_NVCC", False),
+                ("--sm89", "nvcc-86", "expected GLINER_NVCC from CUDA 13.2.78", False),
+                ("--all", "nvcc-78", "canonical compilation reached", True),
+                ("--portable", "", "canonical compilation reached", True),
+            ):
+                with self.subTest(mode=mode, gliner=gliner):
+                    result = subprocess.run(
+                        ["bash", str(SCRIPT), "--check", mode],
+                        env={
+                            **env,
+                            "GLINER_NVCC": str(root / gliner) if gliner else "",
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(expected, result.stderr)
+                    self.assertEqual(
+                        builds, "canonical compilation reached" in result.stderr
+                    )
+
+    def test_gliner_fast_f32_allows_only_path_hash_changes(self) -> None:
+        normalize = runpy.run_path(str(SCRIPT.with_name("regen-gliner25-fast-f32.py")))[
+            "normalize_cubin_path_hashes"
+        ]
+        image = (ARTIFACTS / "gliner25_fast_f32_sm89.cubin").read_bytes()
+        path_hash = re.search(rb"_INTERNAL_([0-9a-f]{8})_\d+_", image)[1]
+        relocated = image.replace(path_hash, b"89abcdef")
+        self.assertNotEqual(image, relocated)
+        self.assertEqual(normalize(image), normalize(relocated))
+
+        section_offset = struct.unpack_from("<Q", image, 40)[0]
+        section_size, section_count, names_index = struct.unpack_from("<HHH", image, 58)
+        names_offset = struct.unpack_from(
+            "<Q", image, section_offset + names_index * section_size + 24
+        )[0]
+        for index in range(section_count):
+            header = section_offset + index * section_size
+            name_offset = names_offset + struct.unpack_from("<I", image, header)[0]
+            if image.startswith(b".nv.constant4\0", name_offset):
+                constant_offset = struct.unpack_from("<Q", image, header + 24)[0]
+                changed = bytearray(relocated)
+                changed[constant_offset] ^= 1
+                self.assertNotEqual(normalize(image), normalize(changed))
+                break
+        else:
+            self.fail("test cubin has no constant section")
+
     def test_deployment_driver_floors_match_the_artifact_compiler(self) -> None:
         # A future toolkit bump must update PTX admission instead of accepting
         # an older JIT driver merely because the fatbin compression is readable.
@@ -47,7 +115,8 @@ class RegenCudaArtifactsTest(unittest.TestCase):
     ) -> None:
         inference = SCRIPT.parent.parent
         identity = (inference / "build" / "jit_identity.zig").read_text()
-        pending = [ARTIFACTS / "inference_cuda_kernels.cu"]
+        pooled_keys = ARTIFACTS.parent / "prototypes" / "pooled_key_selection.cu"
+        pending = [ARTIFACTS / "inference_cuda_kernels.cu", pooled_keys]
         visited = set()
         while pending:
             source = pending.pop().resolve()
@@ -69,6 +138,11 @@ class RegenCudaArtifactsTest(unittest.TestCase):
             "src/ops/cuda/launch_abi.zig",
             "src/ops/kernel_descriptor.zig",
             "src/ops/kernel_geometry.zig",
+            "src/ops/cuda/pooled_key_mask.zig",
+            "src/ops/cuda/gated_residual_streams_f32.ptx",
+            "src/ops/cuda/pooled_key_selection.ptx",
+            "src/ops/cuda/prototypes/gated_residual_streams_f32.cu",
+            "src/ops/cuda/prototypes/pooled_key_selection.cu",
         ):
             self.assertIn('"' + dependency + '"', identity)
 
@@ -87,10 +161,10 @@ class RegenCudaArtifactsTest(unittest.TestCase):
         # can load successfully yet interpret launch arguments using the old
         # layout (batched dot silently ignored lhs_contract_last in CI).
         for symbol in (
-            "termite_primitive_batched_dot_f32",
-            "termite_embedding_lookup_i32_bf16_weight_f32",
-            "termite_primitive_gather_bf16_f32",
-            "termite_selected_token_logprobs_f32",
+            "antfly_primitive_batched_dot_f32",
+            "antfly_embedding_lookup_i32_bf16_weight_f32",
+            "antfly_primitive_gather_bf16_f32",
+            "antfly_selected_token_logprobs_f32",
         ):
             with self.subTest(symbol=symbol):
                 declaration = re.search(
@@ -126,13 +200,34 @@ class RegenCudaArtifactsTest(unittest.TestCase):
             )
         )
         ptx = (ARTIFACTS / "inference_cuda_kernels.ptx").read_text()
-        signatures = re.findall(
-            r'extern "C" __global__ (?:__launch_bounds__\([^)]*\) )?void (\w+)\((ANTFLY_CUDA_\w+_PARAMS)\)',
-            source,
+        signature = re.compile(
+            r'extern "C" __global__ (?:__launch_bounds__\([^)]*\) )?void (\w+)\((ANTFLY_CUDA_\w+_PARAMS)\)'
         )
+        blackwell_only = {
+            "defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200",
+            "defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)",
+        }
+        guards = []
+        signatures = []
+        for line in source.splitlines():
+            directive = re.match(
+                r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", line
+            )
+            if directive:
+                kind, condition = directive.groups()
+                if kind in ("if", "ifdef", "ifndef"):
+                    guards.append(condition.strip() if kind == "if" else None)
+                elif kind == "endif":
+                    guards.pop()
+                else:
+                    guards[-1] = condition.strip() if kind == "elif" else None
+            if match := signature.search(line):
+                signatures.append(
+                    (*match.groups(), any(guard in blackwell_only for guard in guards))
+                )
         self.assertGreater(len(signatures), 20)
         checked = 0
-        for symbol, macro in signatures:
+        for symbol, macro, native_only in signatures:
             self.assertIn(macro, macros)
             parameters = macros[macro].split(",")
             # By-value native structs have their own size/offset contracts;
@@ -146,11 +241,15 @@ class RegenCudaArtifactsTest(unittest.TestCase):
                 for parameter in parameters
             ):
                 continue
-            checked += 1
             with self.subTest(symbol=symbol):
                 entry = re.search(
                     rf"\.visible \.entry {symbol}\((.*?)\)", ptx, re.DOTALL
                 )
+                if native_only:
+                    # The checked-in portable image targets compute_75.
+                    self.assertIsNone(entry, f"Blackwell-only PTX entry: {symbol}")
+                    continue
+                checked += 1
                 self.assertIsNotNone(entry, f"missing compiled PTX: {symbol}")
                 native = [
                     "u64"
@@ -174,19 +273,19 @@ class RegenCudaArtifactsTest(unittest.TestCase):
             .split()
         )
         for symbol in (
-            "termite_embedding_gemma2_gelu_ple_bf16",
-            "termite_linear_q4_0_bias_f32_tc_hmma",
-            "termite_linear_q4_0_bias_gelu_f32_tc_hmma",
-            "termite_linear_q4_0_bias_add_f32_tc_hmma",
-            "termite_linear_q4_0_bias_f32_tc_hmma_bf16",
-            "termite_linear_q4_0_bias_gelu_f32_tc_hmma_bf16",
-            "termite_linear_q4_0_bias_add_f32_tc_hmma_bf16",
+            "antfly_embedding_gemma2_gelu_ple_bf16",
+            "antfly_linear_q4_0_bias_f32_tc_hmma",
+            "antfly_linear_q4_0_bias_gelu_f32_tc_hmma",
+            "antfly_linear_q4_0_bias_add_f32_tc_hmma",
+            "antfly_linear_q4_0_bias_f32_tc_hmma_bf16",
+            "antfly_linear_q4_0_bias_gelu_f32_tc_hmma_bf16",
+            "antfly_linear_q4_0_bias_add_f32_tc_hmma_bf16",
         ):
             with self.subTest(symbol=symbol):
                 self.assertNotIn(symbol, source)
                 self.assertNotRegex(
                     slots,
-                    rf"(?m)^    {symbol.removeprefix('termite_')}: driver_mod.CUfunction",
+                    rf"(?m)^    {symbol.removeprefix('antfly_')}: driver_mod.CUfunction",
                 )
                 self.assertNotIn(symbol, required)
                 for filename in (
@@ -293,7 +392,7 @@ class RegenCudaArtifactsTest(unittest.TestCase):
             zig.write_text("#!/bin/sh\nexit 0\n")
             compiler = root / "nvcc"
             compiler.write_text(
-                '#!/bin/sh\nif [ "$1" = --version ]; then echo "release 13.2"; exit 0; fi\n'
+                '#!/bin/sh\nif [ "$1" = --version ]; then echo "release 13.2, V13.2.86"; exit 0; fi\n'
                 + 'printf "%s\\n" "$@" > "'
                 + str(capture)
                 + '"\n'

@@ -651,13 +651,6 @@ Important correctness rules:
 - The backend must support online backup or a consistent checkpoint.
 - Vacuum/compaction should be explicit.
 
-LMDB may still be useful for an LMDB profile, but it should not be the only
-Antfly Lite story. LMDB gives an mmap data file plus a lock file and fits a
-simple KV shape well. Antfly's richer index stack already has its own LSM and
-posting-file needs, so the native backend gives us a more general product while
-removing the I/O cost of pretending those structures are separate filesystem
-objects.
-
 ### Internal LSM Profiles
 
 The durable LSM directory and LSM-container layouts should remain useful
@@ -1166,16 +1159,7 @@ The naming recommendation is:
 
 ## Native throughput and online compaction
 
-Native owners create revision-7 files (`AFLITE\x07P`) with packed records and
-durable page ownership. Existing revision-3 signatures (`AFLITE\x03N` for
-unpacked records and `AFLITE\x03P` for packed records) remain readable. Writable
-owners migrate revision 3 through an atomic compact-generation replacement;
-read-only opens preserve the existing encoding. The Zig `page_reuse = false`
-option preserves revision-3 creation/open behavior. Raw native primitives also
-retain their revision-3 default for compatibility. Revision 2 remains unsupported,
-and older binaries reject the revision-7 signature before checkpoint selection.
-Unreleased revision-4/5/6 prototypes are rejected rather than mixing reader,
-logical-identity, and recovery-agenda contracts; revision-3 migration creates a bound revision-7 image.
+Released v0.3.x native owners created revision-7 files by default and could open revision-3 files. For either revision, export a portable backup using the v0.3.x binary and restore it into a new file using v0.4. See the [Lite upgrade procedure](../docs/guides/lite.mdx#upgrading-lite).
 
 Revision 7 records separate opaque identities for primary data, runtime metadata,
 and index inputs in each recovery slot. Allocator-only checkpoints and scoped

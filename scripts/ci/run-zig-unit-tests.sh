@@ -156,10 +156,10 @@ unit_pid="$!"
   # 15 minutes on the x86_64 ARC runner. Keep the idle watchdog below
   # the independent hard limit without killing an active cold build.
   idle_limit_secs="${ANTFLY_UNIT_WATCHDOG_IDLE_SECS:-1800}"
-  # PR #716's DB-core execution started 52 minutes into the combined
-  # build/test step and was still progressing at the old 60m limit.
-  # Allow 90m total, retaining the 30m idle and 120m outer job limits.
-  hard_limit_secs="${ANTFLY_UNIT_WATCHDOG_HARD_SECS:-5400}"
+  # The memory-bounded cold build serializes the largest test objects.
+  # At 90 minutes the x86 runner was still compiling a 10 GiB object.
+  # Reserve 30 minutes of the outer job for setup and artifact handling.
+  hard_limit_secs="${ANTFLY_UNIT_WATCHDOG_HARD_SECS:-9000}"
   start_epoch="$(date +%s)"
   last_progress_epoch="$start_epoch"
   last_mtime=0

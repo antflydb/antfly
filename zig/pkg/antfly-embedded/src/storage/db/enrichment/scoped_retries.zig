@@ -124,8 +124,6 @@ pub const Ticket = struct {
         self.budgets.deinit(a);
     }
 };
-const WireTicket = struct { document: []const u8, sequence: u64, source_digest: ?[32]u8 = null, source_stamp: ?SourceStamp = null, deadline_ms: u64, revision: u64, budgets: []const Budget };
-const Wire = struct { version: u32 = 1, config_hash: u64 = 0, scanned_sequence: u64 = 0, scan_document: []const u8 = "", tickets: []const WireTicket = &.{} };
 pub const Token = struct { document: []const u8, sequence: u64, fingerprint: u64, logical_fingerprint: u64, revision: u64 };
 pub const Due = struct {
     groups: []Group,
@@ -304,7 +302,7 @@ pub const State = struct {
     }
     pub fn decode(a: A, bytes: []const u8) !State {
         if (bytes.len > max_bytes) return error.InvalidEnrichmentState;
-        if (!std.mem.startsWith(u8, bytes, snapshot_magic)) return decodeLegacy(a, bytes);
+        if (!std.mem.startsWith(u8, bytes, snapshot_magic)) return error.InvalidEnrichmentState;
         var reader = binary.Reader{ .bytes = bytes };
         _ = try reader.take(4);
         const header = try reader.take(try reader.int(u32));
@@ -319,30 +317,6 @@ pub const State = struct {
         try reader.end();
         decoded.state.persisted_document_count = decoded.state.referencedDocuments(&decoded.state.persisted_documents);
         return decoded.state;
-    }
-    fn decodeLegacy(a: A, bytes: []const u8) !State {
-        if (bytes.len > max_bytes) return error.InvalidEnrichmentState;
-        var parsed = try std.json.parseFromSlice(Wire, a, bytes, .{});
-        defer parsed.deinit();
-        if (parsed.value.version != 1 or parsed.value.tickets.len > max_documents) return error.InvalidEnrichmentState;
-        var result = State{ .config_hash = parsed.value.config_hash, .scanned_sequence = parsed.value.scanned_sequence };
-        if (parsed.value.scan_document.len != 0) result.scan_document = try a.dupe(u8, parsed.value.scan_document);
-        errdefer result.deinit(a);
-        for (parsed.value.tickets, 0..) |wire, slot| {
-            if (wire.document.len > 90_000 or (wire.budgets.len == 0 or wire.budgets.len > max_budgets) or wire.revision == 0) return error.InvalidEnrichmentState;
-            _ = std.base64.standard.Decoder.calcSizeForSlice(wire.document) catch return error.InvalidEnrichmentState;
-            var ticket = Ticket{ .document = try a.dupe(u8, wire.document), .sequence = wire.sequence, .source_digest = wire.source_digest, .source_stamp = wire.source_stamp, .slot = @intCast(slot), .deadline_ms = wire.deadline_ms, .revision = wire.revision };
-            errdefer ticket.deinit(a);
-            try ticket.budgets.appendSlice(a, wire.budgets);
-            for (ticket.budgets.items) |budget| {
-                if (budget.fingerprint == 0 or budget.revision == 0 or budget.revision > ticket.revision) return error.InvalidEnrichmentState;
-            }
-            ticket.refreshDeadline();
-            if (ticket.deadline_ms != wire.deadline_ms) return error.InvalidEnrichmentState;
-            try validateTicket(ticket);
-            try result.tickets.append(a, ticket);
-        }
-        return result;
     }
     pub fn encode(self: State, a: A) ![]u8 {
         const plan = try self.preparePersistence(a, true);
@@ -1320,4 +1294,15 @@ test "scoped retry workset inherited cold clock fences ready retirement without 
     try std.testing.expectEqual(@as(u64, 1_000), state.deadline());
     try std.testing.expectEqual(@as(u32, 3), state.prior(7).failures);
     try std.testing.expectEqual(@as(u32, 2), state.prior(7).waits);
+}
+
+test "scoped retry workset accepts released ESR2 and rejects the unshipped JSON snapshot" {
+    const a = std.testing.allocator;
+    // v0.3.0 empty ESQ2 cursor, no tickets, config hash 7, scanned sequence 9.
+    const bytes = "ESR2\x1a\x00\x00\x00ESQ2" ++ "\x07" ++ "\x00\x00\x00\x00\x00\x00\x00" ++ "\x09" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    var state = try State.decode(a, bytes);
+    defer state.deinit(a);
+    try std.testing.expectEqual(@as(u64, 7), state.config_hash);
+    try std.testing.expectEqual(@as(u64, 9), state.scanned_sequence);
+    try std.testing.expectError(error.InvalidEnrichmentState, State.decode(a, "{\"version\":1,\"tickets\":[]}"));
 }
