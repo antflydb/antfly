@@ -47191,7 +47191,7 @@ pub const DB = struct {
         if (req.exclusion_text) |filter| must_not[0] = filter;
         const logical_query: types.TextQuery = .{ .bool_query = .{ .must = must, .must_not = must_not } };
         var tree = try values.Tree.prepare(preparation.allocator(), logical_query);
-        if (req.profile) if (req.value_search_work) |work| try recordLogicalScanPlans(alloc, work, query);
+        if (req.profile) if (req.value_search_work) |work| try recordLogicalScanPlans(alloc, work, logical_query, null);
         if (req.authorization_filter_query_json.len != 0 and
             (req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0))
         combine: {
@@ -47379,19 +47379,24 @@ pub const DB = struct {
             execution_req.value_search_execution.allow_scan)
         {
             if (execution_req.filter_text) |logical| {
-                const scan_only = blk: {
+                const scan_index = blk: {
+                    if (!textQueryHasLogicalValues(logical)) break :blk null;
                     const entry = (try db_query_search.resolveFilterTextIndexEntry(
                         .{ .ctx = self, .text_index_entry = textIndexEntryCallback },
                         execution_req.primary_text_index_name,
                         execution_req.index_name,
-                    )) orelse break :blk false;
+                    )) orelse break :blk null;
                     entry.lockAnalysisShared();
                     defer entry.unlockAnalysisShared();
-                    break :blk try logicalFilterRequiresStoredScan(policy_arena.allocator(), logical, entry);
+                    const scratch = @import("../../sql/memory_budget.zig").reclaimingAllocator(alloc);
+                    break :blk if (try logicalFilterRequiresStoredScan(scratch, logical, entry)) entry.config.name else null;
                 };
-                if (scan_only) {
+                if (scan_index) |index_name| {
                     if (try combineLogicalFilterWithPolicy(policy_arena.allocator(), execution_req, logical)) |combined| {
                         execution_req.filter_query_json = combined;
+                        if (execution_req.profile) if (execution_req.value_search_work) |work| {
+                            try recordLogicalScanPlans(alloc, work, logical, index_name);
+                        };
                         execution_req.filter_text = null;
                     }
                 }
@@ -154730,8 +154735,15 @@ test "public graph metric borrowed wire document scan producers preserve project
 
 fn logicalFilterRequiresStoredScan(a: Allocator, query: types.TextQuery, entry: *const index_manager_mod.IndexManager.TextIndex) anyerror!bool {
     return switch (query) {
-        .value => |spec| !spec.case_sensitive or spec.text.len == 0 or
-            try db_query_search.valueRepresentation(a, entry.valueProjectionScope(), entry.runtime_schema, entry.text_analysis, spec.field, if (spec.kind == .equals) "keyword" else "substring") == null,
+        .value => |spec| blk: {
+            const values = @import("../../search/value_query.zig");
+            var matcher: values.Matcher = undefined;
+            try matcher.init(a, spec);
+            defer matcher.deinit();
+            var candidate_scratch = std.heap.ArenaAllocator.init(a);
+            defer candidate_scratch.deinit();
+            break :blk try db_query_search.valueIndexCandidate(candidate_scratch.allocator(), entry.valueProjectionScope(), entry.runtime_schema, entry.text_analysis, &matcher) == null;
+        },
         .match_all, .match_none => true,
         .bool_query => |b| blk: {
             for ([_][]const types.TextQuery{ b.must, b.should, b.must_not }) |children| {
@@ -154809,13 +154821,13 @@ test "logical query primary and indexed searches preserve exact pages filters co
     try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(alloc, .{ .full_text = query, .value_search_execution = .{ .max_documents = 1 } }));
 }
 
-fn recordLogicalScanPlans(a: Allocator, work: *@import("../../search/value_query.zig").Work, query: types.TextQuery) anyerror!void {
+fn recordLogicalScanPlans(a: Allocator, work: *@import("../../search/value_query.zig").Work, query: types.TextQuery, index_name: ?[]const u8) anyerror!void {
     switch (query) {
-        .value => |spec| try work.record(a, spec, null, null, "no_text_index", "original_value"),
+        .value => |spec| try work.record(a, spec, null, index_name, if (index_name == null) "no_text_index" else "no_safe_indexed_constraint", "original_value"),
         .bool_query => |b| {
-            for (b.must) |child| try recordLogicalScanPlans(a, work, child);
-            for (b.should) |child| try recordLogicalScanPlans(a, work, child);
-            for (b.must_not) |child| try recordLogicalScanPlans(a, work, child);
+            for (b.must) |child| try recordLogicalScanPlans(a, work, child, index_name);
+            for (b.should) |child| try recordLogicalScanPlans(a, work, child, index_name);
+            for (b.must_not) |child| try recordLogicalScanPlans(a, work, child, index_name);
         },
         else => {},
     }
@@ -160553,6 +160565,46 @@ test "bounded stored residual verifies public value and row policy in one read" 
     defer implicit_order.deinit();
     try std.testing.expectEqual(@as(usize, 1), implicit_order.hits.len);
     try std.testing.expectEqualStrings("a", implicit_order.hits[0].id);
+}
+
+test "logical query sort combines row policy with values without a usable substring candidate" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("logical-filter-without-substring-candidate");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{});
+    defer db.close();
+    try db.setSchema(.{ .full_text_documents = &.{.{ .name = "_default", .fields = &.{
+        .{ .path = "content", .emitted_name = "content", .analyzer = "standard" },
+        .{ .path = "content", .emitted_name = "content._substring", .analyzer = "substring" },
+    } }} });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "a", .value = "{\"tenant\":\"allowed\",\"content\":\"é\"}" },
+        .{ .key = "b", .value = "{\"tenant\":\"other\",\"content\":\"é 123\"}" },
+        .{ .key = "c", .value = "{\"tenant\":\"allowed\",\"content\":\"123\"}" },
+    } });
+    const policy = "{\"value\":{\"kind\":\"equals\",\"field\":\"tenant\",\"text\":\"allowed\"}}";
+    for ([_]struct { kind: @import("../../search/value_query.zig").Kind, text: []const u8, expected: []const u8 }{
+        .{ .kind = .contains, .text = "é", .expected = "a" },
+        .{ .kind = .matches, .text = "^\\d+$", .expected = "c" },
+    }) |case| {
+        var result = try db.search(a, .{
+            .index_name = "text",
+            .full_text = .{ .match_all = {} },
+            .filter_text = .{ .value = .{ .kind = case.kind, .field = "content", .text = case.text } },
+            .filter_query_json = policy,
+            .authorization_filter_query_json = policy,
+            .order_by = &.{.{ .field = "_id" }},
+            .profile = true,
+            .value_search_execution = .{ .allow_scan = true, .max_documents = 3 },
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+        try std.testing.expectEqualStrings(case.expected, result.hits[0].id);
+        const profile = result.value_search_profile_json orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, profile, "\"documents\":3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, profile, "no_safe_indexed_constraint") != null);
+    }
 }
 
 test "bounded stored residual charges a logical row policy during numeric exclusion" {

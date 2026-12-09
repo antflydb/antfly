@@ -24854,24 +24854,10 @@ const ValueExecution = struct {
         errdefer producer.matcher.deinit();
         producer.matcher.work = self.req.value_search_work orelse &self.local_work;
         producer.matcher.policy = self.req.value_search_execution;
-        var candidate: ?search_mod.SearchQuery = null;
-        if (spec.case_sensitive and spec.text.len != 0) {
-            if (spec.kind == .equals) {
-                if (try valueRepresentation(arena, self.scope, schema, analysis, spec.field, "keyword")) |field| {
-                    candidate = .{ .term = .{ .field = field, .term = spec.text } };
-                    producer.exact_keyword = logicalKeywordProvesEquality(schema.?, spec.field, field);
-                }
-            } else {
-                const literal = if (spec.kind == .contains) spec.text else producer.matcher.pattern.?.prefilter;
-                if (longestAsciiFragment(literal)) |fragment| {
-                    if (try valueRepresentation(arena, self.scope, schema, analysis, spec.field, "substring")) |field| {
-                        const folded = try arena.dupe(u8, fragment);
-                        for (folded) |*byte| byte.* = std.ascii.toLower(byte.*);
-                        candidate = .{ .prefix = .{ .field = field, .prefix = folded } };
-                    }
-                }
-            }
-        }
+        const candidate = try valueIndexCandidate(arena, self.scope, schema, analysis, &producer.matcher);
+        if (candidate) |query| if (query == .term) {
+            producer.exact_keyword = logicalKeywordProvesEquality(schema.?, spec.field, query.term.field);
+        };
         if (candidate) |query| {
             producer.candidate = try search_mod.searchQueryToFilterArena(arena, query);
         } else if (!self.req.value_search_execution.allow_scan) return error.ValueSearchRequiresScan;
@@ -25597,6 +25583,28 @@ pub fn longestAsciiFragment(text: []const u8) ?[]const u8 {
     }
     if (best.len < 3) return null;
     return best[0..@min(best.len, 32)];
+}
+
+/// Use only candidates that cover every match of the original value predicate.
+pub fn valueIndexCandidate(
+    a: Allocator,
+    scope: index_manager_mod.ValueProjectionScope,
+    schema: ?runtime_schema_mod.TableSchema,
+    analysis: introducer_mod.TextAnalysisConfig,
+    matcher: *const value_query.Matcher,
+) !?search_mod.SearchQuery {
+    const spec = matcher.spec;
+    if (!spec.case_sensitive or spec.text.len == 0) return null;
+    if (spec.kind == .equals) {
+        const field = (try valueRepresentation(a, scope, schema, analysis, spec.field, "keyword")) orelse return null;
+        return .{ .term = .{ .field = field, .term = spec.text } };
+    }
+    const literal = if (spec.kind == .contains) spec.text else matcher.pattern.?.prefilter;
+    const fragment = longestAsciiFragment(literal) orelse return null;
+    const field = (try valueRepresentation(a, scope, schema, analysis, spec.field, "substring")) orelse return null;
+    const folded = try a.dupe(u8, fragment);
+    for (folded) |*byte| byte.* = std.ascii.toLower(byte.*);
+    return .{ .prefix = .{ .field = field, .prefix = folded } };
 }
 
 /// Resolve by source mapping and analyzer, never by a guessed suffix. Every
