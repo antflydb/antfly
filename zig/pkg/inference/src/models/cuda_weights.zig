@@ -854,7 +854,9 @@ pub fn prepareWithOptions(
                     platform.env.getenv("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE") == null)
                 {
                     cuda_compute.kernels.gqa_prefill_profile = .mma;
-                    cuda_compute.kernels.long_single_kv_flash_prefill = plan.flash_prefill;
+                    cuda_compute.kernels.single_kv_flash_prefill = plan.flash_prefill;
+                } else if (cuda_compute.kernels.gqa_prefill_profile == .flash_f16_sm89 or cuda_compute.kernels.gqa_prefill_profile == .required_flash_f16_sm89) {
+                    cuda_compute.kernels.single_kv_flash_prefill = plan.flash_prefill;
                 }
                 if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX") == null)
                     cuda_compute.tuned_route_gates.lm_head_q8_1_argmax = true;

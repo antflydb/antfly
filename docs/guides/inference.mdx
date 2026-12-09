@@ -168,7 +168,17 @@ antfly inference generate /models/gemma4 'Describe this video.' \
 
 The CLI, native generation library, and inference gateway support video. Named
 gateway targets declare `video: supported` under `inference_capabilities`.
-Audio tracks in the clip are ignored. Each selected frame contributes up to 70
+With the E2B or E4B audio projector, the same video prompt includes the supported
+MP4 or WebM soundtrack. For example, use `Transcribe the spoken words exactly.`
+with `--video clip.webm`. The Google 26B-A4B QAT projector accepts visual input
+only. To analyze dialogue with 26B-A4B, transcribe the soundtrack first and
+include the transcript as text alongside the video. For speech-only requests,
+the audio reader skips frame projection. The
+standard E2B and E4B audio frontends process up to 30 seconds per input. For a
+long recording, use the windowed Whisper reader or split it into bounded clips
+before sending them to Gemma. See [Transcription](./transcription.mdx).
+
+Each selected frame contributes up to 70
 visual tokens. The model targets one frame per second in presentation order and
 uniformly spaces up to 32 targets across the clip. MP4 edit bounds apply.
 

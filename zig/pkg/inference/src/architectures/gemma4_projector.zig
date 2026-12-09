@@ -766,7 +766,13 @@ pub const PortableVideoFrames = struct {
         if (kept == 0) return error.EmptyVideo;
         const timestamps = try a.dupe(i64, timestamps_us[0..kept]);
         errdefer a.free(timestamps);
-        const reuse_batches = cb.kind() == .metal and platform.env.getenvBool("ANTFLY_INFERENCE_METAL_VIDEO_REUSE_BATCHES");
+        // Portable decoders already retain prepared pixels on the host. The
+        // exact comparison can reuse projected device rows without a readback.
+        const reuse_batches = switch (cb.kind()) {
+            .cuda => platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH"),
+            .metal => platform.env.getenvBool("ANTFLY_INFERENCE_METAL_VIDEO_REUSE_BATCHES"),
+            else => false,
+        };
         const images = try projectPreparedSequence(cb, a, weights, self.cfg, frames.items, .{}, reuse_batches);
         return .{ .images = images, .timestamps_us = timestamps, .stats = .{ .decoder_source_bytes = decoder_source_bytes, .selected_frames = kept } };
     }
@@ -4396,10 +4402,19 @@ test "portable video batch equality checks ordered normalized pixels and geometr
 
 test "portable video Metal projection qualifies complete output rows" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    try qualifyPortableVideoProjection(.metal);
+}
+
+test "portable video CUDA projection qualifies complete output rows" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    try qualifyPortableVideoProjection(.cuda);
+}
+
+fn qualifyPortableVideoProjection(backend: @import("../backends/backends.zig").BackendType) !void {
     const projector_path = platform.env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_PROJECTOR") orelse return error.SkipZigTest;
     const clip_path = platform.env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_CLIP") orelse return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var device = try @import("../backends/compute_context.zig").BackendContext.init(allocator, .metal, null);
+    var device = try @import("../backends/compute_context.zig").BackendContext.init(allocator, backend, null);
     defer device.deinit(allocator);
     const cb = device.computeBackend();
     const projector = try ProjectorStore.open(allocator, projector_path);

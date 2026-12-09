@@ -2819,7 +2819,7 @@ pub const KernelModule = struct {
     /// Admitted by a model adapter; all physical/storage/target checks remain
     /// in the shared Flash selector, including explicit rollback profiles.
     grouped_f16_flash_prefill: bool = false,
-    long_single_kv_flash_prefill: bool = false,
+    single_kv_flash_prefill: bool = false,
     q16_flash_prefill: Q16FlashPrefill = .off,
     // Resolved once at module load: the score-prework decision runs per layer
     // per decoded token and getenv is a linear scan of environ.
@@ -10495,10 +10495,11 @@ pub const KernelModule = struct {
         );
         const f16_prefill_request = r.eligibility(GqaF16PrefillRequest);
         const f16_prefill_eligibility = gqaF16PrefillEligibility(f16_prefill_request);
-        const wide_single_kv = self.long_single_kv_flash_prefill and prefill_profile == .mma and
-            r.num_kv_heads == 1 and r.kv_seq_len > 8192;
+        const long_mqa = prefill_profile == .mma and r.kv_seq_len > 8192;
+        const explicit_flash = prefill_profile == .flash_f16_sm89 or prefill_profile == .required_flash_f16_sm89;
+        const wide_single_kv = self.single_kv_flash_prefill and r.num_kv_heads == 1 and (long_mqa or explicit_flash);
         const wide_flash = r.num_kv_heads == 2 or wide_single_kv;
-        const flash_prefill_profile: GqaPrefillProfile = if (wide_single_kv) .automatic else prefill_profile;
+        const flash_prefill_profile: GqaPrefillProfile = if (wide_single_kv and long_mqa) .automatic else prefill_profile;
         const flash_prefill_request = flashPrefillRequest(ctx, r, wide_single_kv);
         // An explicit Q16 scope overlays automatic prefill only. Overrides requiring
         // the exact, warp, or MMA path retain their existing dispatch semantics.

@@ -18890,6 +18890,7 @@ pub const Node = struct {
                     .message = "prompt exceeds the model context window after reserving output tokens",
                 });
             }
+            if (generationRequestFailure(err) != null) return generationErrorResponse(ctx, err);
             return ctx.status(500).json(.{ .@"error" = "TOKENIZE_FAILED", .message = internalErrorMessage("TOKENIZE_FAILED", err) });
         };
         defer prompt_estimate.deinit();
@@ -21688,6 +21689,8 @@ pub const Node = struct {
                                 .message = "prompt exceeds the model context window after reserving output tokens",
                                 .retryable = false,
                             }
+                        else if (generationRequestFailure(err) != null)
+                            batchGenerationError(err)
                         else
                             .{ .code = "TOKENIZE_FAILED", .message = internalErrorMessage("TOKENIZE_FAILED", err), .retryable = false };
                         pending[idx] = false;

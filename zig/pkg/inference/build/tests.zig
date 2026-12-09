@@ -386,7 +386,13 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     while (batch_imports.next()) |entry| batch_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
     batch_root.link_libc = true;
     // The expanded aarch64 Debug suite peaks at 3.7 GB; reserve 6 GiB for cold CI.
-    const batch_tests = b.addTest(.{ .max_rss = 6 * 1024 * 1024 * 1024, .root_module = batch_root, .filters = &(execution_batch_filters ++ [_][]const u8{"test_0"}) });
+    const native_arm_cuda_fast = b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and
+        ctx.target.result.os.tag == .linux and ctx.target.result.cpu.arch == .aarch64 and
+        ctx.backend.enable_cuda and !ctx.backend.enable_metal and !ctx.backend.enable_pjrt and ctx.optimize == .fast;
+    // The unstripped GB10 ReleaseFast execution-batch compile peaked at
+    // 7,697,432,576 bytes. Reserve 25% headroom for this configuration.
+    const batch_compile_gib: usize = if (native_arm_cuda_fast and !ctx.strip) 9 else 6;
+    const batch_tests = b.addTest(.{ .max_rss = batch_compile_gib * 1024 * 1024 * 1024, .root_module = batch_root, .filters = &(execution_batch_filters ++ [_][]const u8{"test_0"}) });
     const run_batch_tests = ctx.addRunArtifact(batch_tests);
     test_step.dependOn(&run_batch_tests.step);
     ctx.step("test-execution-batch", "Verify cohort budgets, scope retirement and decode arithmetic without a GPU").dependOn(&run_batch_tests.step);
@@ -537,16 +543,13 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     const measured_microbatch_macos = b.graph.host.result.os.tag == .macos and b.graph.host.result.cpu.arch == .aarch64 and
         ctx.target.result.os.tag == .macos and ctx.target.result.cpu.arch == .aarch64 and
         ctx.backend.enable_native and !ctx.backend.enable_cuda and !ctx.backend.enable_pjrt;
-    const measured_microbatch_spark = b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and
-        ctx.target.result.os.tag == .linux and ctx.target.result.cpu.arch == .aarch64 and
-        ctx.backend.enable_cuda and !ctx.backend.enable_metal and !ctx.backend.enable_pjrt and ctx.optimize == .fast;
     const microbatch_compile_mib: usize = if (measured_microbatch_macos and ctx.optimize == .debug and ctx.backend.enable_metal)
         5504
     else if (measured_microbatch_macos and ctx.optimize == .safe)
         if (ctx.backend.enable_metal) 7808 else 6016
     else if (measured_microbatch_macos and ctx.optimize == .fast)
         if (ctx.backend.enable_metal) 6528 else 5760
-    else if (measured_microbatch_spark)
+    else if (native_arm_cuda_fast)
         10_880
     else
         4096;

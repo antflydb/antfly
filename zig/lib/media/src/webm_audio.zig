@@ -95,30 +95,7 @@ pub const audio_track_type: u8 = 2;
 /// Segment and Cluster elements (used by live/streamed recordings such as
 /// MediaRecorder output) and all three Matroska lacing modes.
 pub fn demux(allocator: std.mem.Allocator, audio_bytes: []const u8) !DemuxedAudio {
-    if (audio_bytes.len < 4) return error.UnsupportedAudioFormat;
-
-    const ebml_elem = try readElementHeader(audio_bytes, 0);
-    if (ebml_elem.id != ebml_header_id) return error.UnsupportedAudioFormat;
-    var cursor = ebml_elem.data_end orelse return error.UnsupportedAudioFormat;
-
-    var segment_elem: ?Element = null;
-    while (cursor < audio_bytes.len) {
-        const elem = try readElementHeader(audio_bytes, cursor);
-        if (elem.id == segment_id) {
-            segment_elem = elem;
-            break;
-        }
-        cursor = elem.data_end orelse return error.UnsupportedAudioFormat;
-    }
-    const segment = segment_elem orelse return error.UnsupportedAudioFormat;
-
-    const segment_payload = if (segment.size) |sz| blk: {
-        const end_u64 = @as(u64, segment.data_start) + sz;
-        const end = std.math.cast(usize, end_u64) orelse return error.UnsupportedAudioFormat;
-        if (end > audio_bytes.len) return error.UnsupportedAudioFormat;
-        break :blk audio_bytes[segment.data_start..end];
-    } else audio_bytes[segment.data_start..];
-
+    const segment_payload = try segmentPayload(audio_bytes, .{});
     var state = DemuxState{};
     errdefer state.access_units.deinit(allocator);
     errdefer state.access_unit_times_ns.deinit(allocator);
@@ -147,6 +124,46 @@ pub fn demux(allocator: std.mem.Allocator, audio_bytes: []const u8) !DemuxedAudi
         .padding = try state.padding.toOwnedSlice(allocator),
         .allocator = allocator,
     };
+}
+
+const Control = @import("source.zig").Control;
+
+fn segmentPayload(audio_bytes: []const u8, control: Control) ![]const u8 {
+    try control.check();
+    if (audio_bytes.len < 4) return error.UnsupportedAudioFormat;
+
+    const ebml_elem = try readElementHeader(audio_bytes, 0);
+    if (ebml_elem.id != ebml_header_id) return error.UnsupportedAudioFormat;
+    var cursor = ebml_elem.data_end orelse return error.UnsupportedAudioFormat;
+
+    while (cursor < audio_bytes.len) {
+        try control.check();
+        const elem = try readElementHeader(audio_bytes, cursor);
+        if (elem.id == segment_id) return audio_bytes[elem.data_start .. elem.data_end orelse audio_bytes.len];
+        cursor = elem.data_end orelse return error.UnsupportedAudioFormat;
+    }
+    return error.UnsupportedAudioFormat;
+}
+
+/// Inspect the first audio track exactly as the decoder selects it. The audio
+/// demuxer requires Tracks before the first Cluster (including live WebM).
+pub fn hasSupportedTrack(bytes: []const u8, control: Control) !bool {
+    const segment = try segmentPayload(bytes, control);
+    var cursor: usize = 0;
+    while (cursor < segment.len) {
+        try control.check();
+        const elem = try readElementHeader(segment, cursor);
+        if (elem.id == cluster_id) return false;
+        if (elem.id == tracks_id) {
+            const tracks = try elementPayload(segment, elem);
+            if (tracks.len > (Webm.Limits{}).max_metadata_bytes) return error.ResourceLimitExceeded;
+            var state = DemuxState{};
+            try parseTracksControlled(tracks, &state, control);
+            if (state.track) |track| return track.codec != null and track.codec_private.len != 0;
+        }
+        cursor = elem.data_end orelse return error.UnsupportedAudioFormat;
+    }
+    return false;
 }
 
 // --- EBML primitives ---------------------------------------------------
@@ -245,8 +262,13 @@ pub fn parseInfo(payload: []const u8, state: *DemuxState) !void {
 }
 
 pub fn parseTracks(payload: []const u8, state: *DemuxState) !void {
+    return parseTracksControlled(payload, state, .{});
+}
+
+fn parseTracksControlled(payload: []const u8, state: *DemuxState, control: Control) !void {
     var cursor: usize = 0;
     while (cursor < payload.len) {
+        try control.check();
         const elem = try readElementHeader(payload, cursor);
         if (elem.id == track_entry_id and state.track == null) {
             if (try parseTrackEntry(try elementPayload(payload, elem))) |info| {
@@ -978,6 +1000,17 @@ test "WebM joint video and audio index reuses the block prefix" {
         "\x1f\x43\xb6\x75" ++ [_]u8{0x80 | cluster.len} ++ cluster;
     const bytes = "\x1a\x45\xdf\xa3\x87\x42\x82\x84webm" ++
         "\x18\x53\x80\x67" ++ [_]u8{0x80 | segment.len} ++ segment;
+    try std.testing.expect(try hasSupportedTrack(bytes, .{}));
+    // Track selection needs no Cluster payload, even in a live Segment.
+    const live_header = "\x1a\x45\xdf\xa3\x80\x18\x53\x80\x67\xff";
+    const tracks_header = "\x16\x54\xae\x6b";
+    try std.testing.expect(try hasSupportedTrack(live_header ++ tracks_header ++ [_]u8{0x80 | track_bytes.len} ++ track_bytes, .{}));
+    try std.testing.expect(!try hasSupportedTrack(live_header ++ tracks_header ++ [_]u8{0x80 | video_entry.len} ++ video_entry, .{}));
+    // A later Opus track cannot turn an unsupported first audio track into a soundtrack.
+    const unsupported = "\xae\x8e\xd7\x81\x03\x83\x81\x02\x86\x86A_NONE";
+    const two_tracks = unsupported ++ audio_entry;
+    try std.testing.expect(!try hasSupportedTrack(live_header ++ tracks_header ++ [_]u8{0x80 | two_tracks.len} ++ two_tracks, .{}));
+    try std.testing.expectError(error.UnsupportedAudioFormat, hasSupportedTrack(live_header ++ tracks_header ++ "\x86\xae", .{}));
     const Fixture = struct {
         fn read(_: *anyopaque, offset: u64, out: []u8, _: @import("source.zig").Control) !usize {
             @memcpy(out, bytes[@intCast(offset)..][0..out.len]);
