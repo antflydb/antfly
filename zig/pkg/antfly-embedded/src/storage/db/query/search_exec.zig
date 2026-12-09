@@ -12153,11 +12153,11 @@ fn collectPrimaryResidualFilter(
     defer predicate.deinit();
     // A sorted page needs the entire eligible set before it can apply its cursor.
     // Permit stored verification only under the caller's shared scan budget.
-    const charge_scan = !predicate.compiled.hasStandardRange() or predicate.compiled.hasLogicalValues();
-    if (charge_scan and (req.authorization_filter_query_json.len == 0 or
-        !requestHasSortPageOptions(req) or !req.value_search_execution.allow_scan or req.value_search_work == null)) return null;
-
     const policy_json = req.authorization_filter_query_json;
+    const scan_allowed = policy_json.len != 0 and requestHasSortPageOptions(req) and
+        req.value_search_execution.allow_scan and req.value_search_work != null;
+    const predicate_needs_scan = !predicate.compiled.hasStandardRange() or predicate.compiled.hasLogicalValues();
+    if (predicate_needs_scan and !scan_allowed) return null;
     var policy_parse = std.heap.ArenaAllocator.init(alloc);
     defer policy_parse.deinit();
     const scratch = policy_parse.allocator();
@@ -12172,7 +12172,6 @@ fn collectPrimaryResidualFilter(
             error.OutOfMemory => return err,
             else => return null,
         };
-        if (!charge_scan and policy.?.compiled.hasLogicalValues()) return null;
         if (std.mem.eql(u8, filter_json, req.filter_query_json)) {
             if (try stripInjectedPolicyAlloc(scratch, filter_json, policy_json)) |original| {
                 user = try graph_exec.PreparedPatternFilter.init(alloc, original);
@@ -12186,7 +12185,9 @@ fn collectPrimaryResidualFilter(
     defer broad.deinit(alloc);
     const user_predicate = if (user) |*prepared| prepared else &predicate;
     const policy_predicate = if (policy) |*prepared| prepared else null;
-    const scan_work = if (charge_scan) req.value_search_work else null;
+    const policy_needs_scan = if (policy_predicate) |prepared| prepared.compiled.hasLogicalValues() else false;
+    if (policy_needs_scan and !scan_allowed) return null;
+    const scan_work = if (predicate_needs_scan or policy_needs_scan) req.value_search_work else null;
     if (scan_work) |work| {
         try user_predicate.compiled.bindValueWork(work, req.value_search_execution, .scan);
         if (policy_predicate) |prepared| try prepared.compiled.bindValueWork(work, req.value_search_execution, .scan);
