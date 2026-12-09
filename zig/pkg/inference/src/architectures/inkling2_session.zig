@@ -321,12 +321,13 @@ pub const Pipeline = struct {
         return initChat(allocator, model, session, tokenizer, control, messages, config, input_limit, .{});
     }
 
-    pub fn initChat(allocator: std.mem.Allocator, model: *Runtime, session: backends.Session, tokenizer: Tokenizer, control: Control, messages: []const generation.Message, config: generation.GenerationConfig, input_limit: ?usize, options: ChatOptions) !Pipeline {
+    pub fn initChat(allocator: std.mem.Allocator, model: *Runtime, session: backends.Session, tokenizer: Tokenizer, control: Control, messages: []const generation.Message, config: generation.GenerationConfig, input_limit: ?usize, chat_options: ChatOptions) !Pipeline {
         if (config.grammar != null or config.cache_dtype != null or
             config.kv_cache_mode != .exact_hybrid or config.cache_compaction_ratio != null or
             config.prompt_cache_enabled or config.draft_model != null or config.token_observer != null)
             return error.UnsupportedInkling2Request;
         try control.check();
+        const options = try chat_options.withRequestEffort(config.reasoning_effort);
         const prompt = try Prompt.init(allocator, tokenizer, messages, options, config.enable_thinking);
         errdefer prompt.deinit(allocator);
         if (input_limit) |limit| if (prompt.count() > limit) return error.InferenceInputTokensExceeded;
