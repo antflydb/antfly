@@ -450,9 +450,9 @@ const DataRaftBatchRoute = struct {
     /// Immutable catalog authority selected with the public mutation. This is
     /// forwarded unchanged and consumed only by the confirmed Raft leader.
     write_route_fence: ?antfly.metadata_api.CatalogRouteFence = null,
-    /// Borrowed client identity for a returned shard. Only the identified
-    /// group-batch endpoint can carry it across a forwarding hop.
-    identified_return: ?struct { id: u128, canonical: []const u8 } = null,
+    /// Borrowed client identity. The receiving engine validates support for
+    /// the identified batch before accepting it.
+    write_identity: ?struct { id: u128, canonical: []const u8 } = null,
     /// Exact private bootstrap for an unpublished initial FK child. Only the
     /// metadata-authorized initial-child control path may supply this.
     initial_child_bootstrap: ?@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap = null,
@@ -18058,10 +18058,10 @@ pub const DataServer = struct {
         cancellation: antfly.db.types.CancellationToken,
         id: u128,
     ) !void {
-        return self.commitNativeReturnBatchWithHop(alloc, fence, table_name, req, cancellation, id, null);
+        return self.commitRoutedIdentifiedBatch(alloc, fence, table_name, req, cancellation, id, null);
     }
 
-    fn commitNativeReturnBatchWithHop(
+    fn commitRoutedIdentifiedBatch(
         self: *DataServer,
         alloc: std.mem.Allocator,
         fence: antfly.metadata_api.CatalogRouteFence,
@@ -18073,12 +18073,11 @@ pub const DataServer = struct {
     ) !void {
         if (fence.route.execution != .raft or req.sync_level != .write or id == 0) return error.IdentifiedBatchUnsupported;
         const raft = self.data_raft orelse return error.IdentifiedBatchUnsupported;
-        const provider = raft.host.owned_wal_replica_provider orelse return error.IdentifiedBatchUnsupported;
+        const provider = raft.host.owned_wal_replica_provider;
         const group = fence.route.group_id;
         if (self.quepaxa_shards) |shards| {
             if (shards.route(group) != .raft) return error.TopologyChanged;
         }
-        if (!provider.hasNativeReturn(group)) return error.IdentifiedBatchUnsupported;
         const canonical = try data_raft_batch.encodeIdentifiedRows(alloc, table_name, req);
         defer alloc.free(canonical);
 
@@ -18103,12 +18102,18 @@ pub const DataServer = struct {
             try cancellation.check();
             try fence.admission_cancellation.check();
             if (clock.nowNs() >= deadline) return error.LeaderUnavailable;
-            if (raft.host.http_host.host.isLocalLeader(group)) {
-                if (try raft.host.http_host.host.replayReturnedRequest(group, id, canonical)) |receipt| {
+            const local_raft = raft.host.http_host.host;
+            if (local_raft.hasReplica(group)) {
+                const wal = provider orelse return error.IdentifiedBatchUnsupported;
+                if (!wal.hasNativeReturn(group)) return error.IdentifiedBatchUnsupported;
+            }
+            if (local_raft.isLocalLeader(group)) {
+                if (try local_raft.replayReturnedRequest(group, id, canonical)) |receipt| {
                     _ = try receipt.requireSuccess();
                     return;
                 }
-                if (!provider.supportsNativeReturnIdentifiedRows(group)) return error.IdentifiedBatchUnsupported;
+                const wal = provider orelse return error.IdentifiedBatchUnsupported;
+                if (!wal.supportsNativeReturnIdentifiedRows(group)) return error.IdentifiedBatchUnsupported;
             } else if (hop != null or self.api_server_cfg.internal_service_secret == null) {
                 return error.LeaderUnavailable;
             }
@@ -18117,9 +18122,9 @@ pub const DataServer = struct {
         var rows = req;
         rows.seed_report = null;
         if (!rows.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
-        // The receiver is always leader-local. An originating request can
-        // use ordinary placement discovery, retaining its identity on each
-        // attempt. A receiving follower never campaigns or relays the write.
+        // A Raft receiver must lead locally. A source without a local
+        // replica can use placement discovery to reach either engine.
+        // Receiving peers do not campaign or relay identified batches.
         const forwarded_cancellation = if (cancellation.ptr != null) cancellation else fence.admission_cancellation;
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(forwarded_cancellation);
         self.proposeRaftBatchGroup(alloc, group, table_name, rows, .{
@@ -18132,7 +18137,7 @@ pub const DataServer = struct {
             .cancellation = if (forwarded_cancellation.ptr != null) &signal else null,
             .visibility_cancellation = cancellation,
             .write_route_fence = fence,
-            .identified_return = .{ .id = id, .canonical = canonical },
+            .write_identity = .{ .id = id, .canonical = canonical },
         }) catch |err| switch (err) {
             error.NotLeader => return error.LeaderUnavailable,
             else => return err,
@@ -18442,20 +18447,20 @@ pub const DataServer = struct {
     ) !?void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try request.ensureActive();
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |table_host| return table_host.forwardedWriter().write_fn(table_host, alloc, authority, group_id, table_name, req, forwarding, request),
+            .unavailable => return error.StorageReadTemporarilyUnavailable,
+            .raft => {},
+        };
         if (request.batch_identity) |identity| {
             const fence = switch (authority) {
                 .catalog => |route| route,
                 else => return error.IdentifiedBatchUnsupported,
             };
             if (identity.group != group_id or fence.route.group_id != group_id) return error.TopologyChanged;
-            try self.commitNativeReturnBatchWithHop(alloc, fence, table_name, req, request.cancellation, identity.id, forwarding);
+            try self.commitRoutedIdentifiedBatch(alloc, fence, table_name, req, request.cancellation, identity.id, forwarding);
             return {};
         }
-        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
-            .mounted => |table_host| return table_host.forwardedWriter().write_fn(table_host, alloc, authority, group_id, table_name, req, forwarding, request),
-            .unavailable => return error.StorageReadTemporarilyUnavailable,
-            .raft => {},
-        };
         if (req.sql_lock) |command| {
             // Serialized authority only selects a fail-closed delivery lane.
             // Source performs mandatory live authorization, or rejoins the
@@ -20716,7 +20721,7 @@ pub const DataServer = struct {
                 // Leader seed preparation is an optional upgrade: without it
                 // every replica accepts the seeds at apply, as before.
                 if (comptime linked_storage) {
-                    if (seed_preparation == null) seed_preparation = route.identified_return == null and seeds.allowed and (try seedPreparationEligible(alloc, req) or (seedPreparationCandidate(req) and seedMappingsSignal(self, group_id, table_name)));
+                    if (seed_preparation == null) seed_preparation = route.write_identity == null and seeds.allowed and (try seedPreparationEligible(alloc, req) or (seedPreparationCandidate(req) and seedMappingsSignal(self, group_id, table_name)));
                     if (seed_preparation.?)
                         required_protocol_version = @max(required_protocol_version, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
                 }
@@ -20983,7 +20988,7 @@ pub const DataServer = struct {
                         if ((req.sql_lock != null or source_permit != null) and (sql_authorization_term != status.hard.current_term or
                             sql_authorization_epoch != raft.host.http_host.host.runtime_host.group_incarnations.get(group_id))) continue;
                         if (self.dataRaftMonotonicNs() >= deadline_ns) return error.DeadlineExceeded;
-                        if (route.identified_return) |identity| {
+                        if (route.write_identity) |identity| {
                             try route.visibility_cancellation.check();
                             try ensureDataRaftBatchRouteActive(route);
                             if (self.quepaxa_shards) |shards| {
@@ -21094,7 +21099,7 @@ pub const DataServer = struct {
                             null;
                         const encoded = try encodeAdmittedTableBatch(alloc, table_name, proposal_req, active_protocol_version, proposal_time, descriptor);
                         defer alloc.free(encoded);
-                        const receipt = if (route.identified_return) |identity| identified: {
+                        const receipt = if (route.write_identity) |identity| identified: {
                             const requests = @import("../replication/request_identity.zig");
                             const wire = try requests.RaftRequest.encode(alloc, identity.id, requests.digest(identity.canonical), encoded);
                             defer alloc.free(wire);
@@ -21419,7 +21424,7 @@ pub const DataServer = struct {
                                     forwarding,
                                     route.cancellation,
                                     encoded_route_fence,
-                                    if (route.identified_return) |identity| identity.id else null,
+                                    if (route.write_identity) |identity| identity.id else null,
                                 ) catch |err| {
                                     switch (classifyDataRaftForwardError(err)) {
                                         .safe_to_retry => {
@@ -21641,7 +21646,7 @@ pub const DataServer = struct {
             forwarding,
             route.cancellation,
             encoded_route_fence,
-            if (route.identified_return) |identity| identity.id else null,
+            if (route.write_identity) |identity| identity.id else null,
         ) catch |err| {
             switch (classifyDataRaftForwardError(err)) {
                 .safe_to_retry => {

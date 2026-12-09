@@ -984,6 +984,72 @@ def assert_initial_placement(
         status, body = json_request(index_url, "DELETE", timeout=35)
         assert status == 404, (status, body)
 
+    def assert_identified_batch_from_unplaced_node(group, voter, read_path):
+        ingress = 103
+        start_data(ingress)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and processes[ingress].poll() is None:
+            status, body = request(cluster, node, "POST", admin_route, {})
+            assert status == 200, (status, body)
+            snapshot = json.loads(body)
+            store = next(
+                (store for store in snapshot["stores"] if store["store_id"] == ingress),
+                None,
+            )
+            if store and store["live"] and store["status_generation"]:
+                intents = [
+                    intent
+                    for intent in snapshot["placement_intents"]
+                    if intent["record"]["group_id"] == group
+                ]
+                assert {intent["record"]["local_node_id"] for intent in intents} == set(
+                    ids
+                ), intents
+                assert all(
+                    report["group_id"] != group
+                    for report in (store.get("group_statuses") or [])
+                ), store
+                break
+            time.sleep(0.2)
+        else:
+            raise AssertionError("The unplaced API node did not register")
+
+        batch_path = "/db/v1/tables/placed/batch"
+        headers = {"Idempotency-Key": f"{group}:unplaced-ingress"}
+        increment = {
+            "transforms": [
+                {
+                    "key": "first",
+                    "operations": [{"op": "$inc", "path": "count", "value": 1}],
+                }
+            ],
+            "sync_level": "write",
+        }
+        ingress_url = store["api_url"]
+        for target in (ingress_url, voter, ingress_url):
+            status, body = json_request(
+                target + batch_path, "POST", increment, headers=headers
+            )
+            assert status == 201 and json.loads(body)["status"] == "committed", (
+                status,
+                body,
+            )
+        status, body = json_request(
+            ingress_url + batch_path,
+            "POST",
+            {"deletes": ["first"], "sync_level": "write"},
+            headers=headers,
+        )
+        assert status == 409 and b"already used" in body, (status, body)
+        status, body = json_request(voter + read_path, "GET")
+        assert status == 200 and json.loads(body)["count"] == 3, (status, body)
+        processes[ingress].kill()
+        processes[ingress].wait(timeout=15)
+        print(
+            "Verified identified writes through a data node outside shard placement",
+            flush=True,
+        )
+
     def start_data(node_id):
         home = cluster.root / f"data-{node_id}"
         home.mkdir(exist_ok=True)
@@ -1183,7 +1249,10 @@ def assert_initial_placement(
                         assert_scan_and_query(left, right, 2)
                         assert_public_schema_update(left)
                         assert_sql_read(right, 2)
-                        assert_public_index_lifecycle(left, right, 2)
+                        assert_identified_batch_from_unplaced_node(
+                            next(iter(groups)), right, read_path
+                        )
+                        assert_public_index_lifecycle(left, right, 3)
                         status, body = json_request(
                             left + batch_path,
                             "POST",
@@ -1263,6 +1332,15 @@ def assert_initial_placement(
                         status,
                         body,
                     )
+                    status, body = json_request(
+                        stores[follower]["api_url"] + "/db/v1/tables/placed/batch",
+                        "POST",
+                        {"deletes": ["first"], "sync_level": "write"},
+                        headers={
+                            "Idempotency-Key": f"{next(iter(groups))}:ordinary-raft"
+                        },
+                    )
+                    assert status == 400 and b"Idempotency-Key" in body, (status, body)
                     assert_scan_and_query(
                         stores[follower]["api_url"], stores[follower]["api_url"], 1
                     )

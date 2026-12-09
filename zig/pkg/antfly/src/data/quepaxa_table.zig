@@ -318,7 +318,10 @@ pub const TableHost = struct {
     pub fn batchIdentified(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128) !void {
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        try entry.identified_batch(entry.writes.ptr, a, fence, table, req, cancellation, id);
+        entry.identified_batch(entry.writes.ptr, a, fence, table, req, cancellation, id) catch |err| return switch (err) {
+            error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion, error.UnsupportedWriteGuarantee => error.IdentifiedBatchUnsupported,
+            else => err,
+        };
     }
 
     /// Only owner controls with a validated metadata decision call this.
@@ -408,7 +411,6 @@ pub const TableHost = struct {
     }
 
     fn forwarded(ptr: *anyopaque, a: std.mem.Allocator, authority: group_ops.RoutedBatchAuthority, group: u64, table: []const u8, req: types.BatchRequest, hop: forwarding.Context, request: operation.RequestContext) anyerror!?void {
-        if (request.batch_identity != null) return error.IdentifiedBatchUnsupported;
         const self: *TableHost = @ptrCast(@alignCast(ptr));
         const context = try request.platformDeadline();
         var fence = switch (authority) {
@@ -421,10 +423,14 @@ pub const TableHost = struct {
         const hop_deadline = @import("antfly_platform").time.monotonicNs() +| @as(u64, hop.remaining_ms) * std.time.ns_per_ms;
         fence.admission_deadline_ns = @min(hop_deadline, admission.deadline_ns orelse hop_deadline, context.deadline_ns orelse hop_deadline);
         fence.admission_deadline_io = null;
-        self.batcher().batchGroupRoutedWithCancellation(a, fence, table, req, context.cancellation) catch |err| return switch (err) {
+        const batch = if (request.batch_identity) |identity| result: {
+            if (identity.group != group) return error.TopologyChanged;
+            break :result self.batchIdentified(a, fence, table, req, context.cancellation, identity.id);
+        } else self.batcher().batchGroupRoutedWithCancellation(a, fence, table, req, context.cancellation);
+        batch catch |err| return switch (err) {
             // Read repair and profile activation precede the caller's row.
             // The mount wraps uncertainty from the row proposal separately.
-            error.PreDispatchDecisionAdmissionUnavailable, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => error.StorageReadTemporarilyUnavailable,
+            error.TableNotMounted, error.PreDispatchDecisionAdmissionUnavailable, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => error.StorageReadTemporarilyUnavailable,
             error.ConfigurationSealed => error.TopologyChanged,
             error.UnsupportedTableCommand, error.UnsupportedRaftBatchProtocolVersion => error.InvalidBatchRequest,
             else => err,

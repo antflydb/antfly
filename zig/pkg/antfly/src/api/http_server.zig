@@ -17423,7 +17423,12 @@ pub const ApiHttpServer = struct {
             // the exact catalog incarnation is installed instead of leaking a
             // storage-layer IndexNotFound as an internal 500.
             error.IndexNotFound => return error.WriteUnavailable,
-            error.StorageBusy, error.LeaderUnavailable, error.GenerationTransitionActive => return error.WriteUnavailable,
+            error.StorageBusy,
+            error.LeaderUnavailable,
+            error.GroupLeaderUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            error.GenerationTransitionActive,
+            => return error.WriteUnavailable,
             error.HASyncCommitWouldBlock,
             error.HASyncCommitWaitLimitExceeded,
             error.HASyncCommitWaitMissingContext,
