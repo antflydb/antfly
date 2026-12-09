@@ -654,6 +654,7 @@ SELinux can migrate with PR #2007.
 | Replication initialization and child-root receipts | The source owner signs initialization or bootstrap evidence. Replay retained receipts across the cluster upgrade. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
 | Managed table-file offers, work requests and acknowledgments | The physical owner signs requests and proofs that metadata accepts. Replay reservation and handoff across an owner replacement with keys from both generations. [Managed table files](pkg/antfly/src/metadata/managed_table_file.zig) |
 | Managed Raft capability proofs | Each enrolled voter signs its contribution in the current term. Recover a cohort whose log or snapshots retain a proof issued before rotation. [Managed row log](pkg/antfly/src/data/managed_row_log.zig) |
+| Managed Raft peer and snapshot authorization | The sender proves its enrolled physical root identity at the application layer. Qualify cohort channel establishment, checkpoint offers, and live and pinned snapshot transfers independently of the TLS server certificate. [Cohort transport](pkg/antfly/src/raft/transport/managed_cohort.zig) · [Snapshot grants](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) |
 | SELinux relabel authorizations | The trusted ingress signs the catalog cut checked at consensus apply. Verify older commands during replay and the current verifier after rotation. [Relabel authorization](pkg/antfly-embedded/src/system_catalog/security_labels.zig) |
 
 For each format, track the signer, verification key generation and
@@ -662,6 +663,25 @@ before writers emit a new format. After activation, require the new
 algorithm for fresh proofs and retain the historical verification keys
 that backups and snapshots still reference. Qualify deployment PKI,
 audit attestations and externally issued signatures with their owners.
+
+For a deployment that requires post-quantum Raft authentication, use
+`require_mlkem1024_mldsa87` for the TLS server identity and require the
+enrolled ML-DSA-87 root identity for peer grants and checkpoint authorization
+once those protocols support it. Record the two results separately. A strict
+TLS connection provides evidence about the TLS server certificate and key
+exchange. It does not establish that a checkpoint is authorized by a
+post-quantum cohort identity. The current Ed25519-only application protocols
+remain a migration gate even when a strict TLS proxy is in place.
+
+Bind the verifier generation to the admitted physical root and cohort.
+Rotate the sender and verifier under a committed policy that survives
+restart and restore. After promotion, exercise rejection of a fresh
+Ed25519-only offer on a strict TLS connection, a proof from a previous root
+generation, and a replay to a different recipient. For old backups, verify
+historical signatures against the verifier set retained with that recovery
+point. Test that restoring an older catalog cannot lower the live cluster's
+minimum algorithm for new admissions, then validate the restored data with
+the configured key provider before publishing it.
 
 CNSA 2.0 specifies AES-256 for symmetric encryption. Portable backup
 archives can use AES-256-GCM when created with `antfly backup encrypt`
