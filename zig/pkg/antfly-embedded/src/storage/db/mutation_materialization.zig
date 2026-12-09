@@ -12707,7 +12707,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (sources.len == 0) return try alloc.alloc([]u8, 0);
 
             var changed = std.ArrayListUnmanaged([]u8).empty;
-            errdefer freeOwnedKeySlice(alloc, changed.items);
+            errdefer {
+                for (changed.items) |key| alloc.free(key);
+                changed.deinit(alloc);
+            }
             var changed_set = std.StringHashMapUnmanaged(void).empty;
             defer changed_set.deinit(alloc);
 
