@@ -208,5 +208,443 @@
     "parallel_value_gain_vs_package": 208,
     "parallel_value_gap_vs_pinned": 51.445
   },
-  "cross_engine_comparison": "Pinned forced replay validates shared token history and timing. Natural cross-engine generation agreement was not established."
+  "cross_engine_comparison": "Pinned forced replay validates shared token history and timing. Natural cross-engine generation agreement was not established.",
+  "canonical_artifact": {
+    "fatbin_sha256": "d8aa335a1bd347918ce416087bdac4dbf2774503c806e6d924efedabef8fc554",
+    "binary_sha256": "46b10a56065781f45227401cb5f36b121497e25002ee692dfc3b66bebea24fc9",
+    "compiler": "CUDA 13.2.86 canonical all-architecture fatbin. Native SM120 image on SM121. Nix Zig ReleaseFast build, 28/28 steps succeeded.",
+    "ordered_f32_score_words": 20224,
+    "mismatches": 0,
+    "rotating_64_buffers_median_microseconds": [
+      {
+        "width": 256,
+        "visible_keys": 148,
+        "previous": 8.206,
+        "candidate": 6.3535
+      },
+      {
+        "width": 256,
+        "visible_keys": 484,
+        "previous": 14.334,
+        "candidate": 14.703
+      },
+      {
+        "width": 512,
+        "visible_keys": 148,
+        "previous": 11.122,
+        "candidate": 5.999
+      },
+      {
+        "width": 512,
+        "visible_keys": 484,
+        "previous": 24.4775,
+        "candidate": 10.6525
+      }
+    ]
+  },
+  "packaged_untraced": {
+    "runs": [
+      {
+        "arm": "rollback",
+        "decode_ms": 6694,
+        "prefill_ms": 118,
+        "fresh_s": 9.001567869912833,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+      },
+      {
+        "arm": "default",
+        "decode_ms": 6658,
+        "prefill_ms": 118,
+        "fresh_s": 8.84891880908981,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+      },
+      {
+        "arm": "pinned",
+        "decode_ms": 6436.6,
+        "prefill_ms": 205.68,
+        "fresh_s": 9.389461409300566,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+      },
+      {
+        "arm": "pinned",
+        "decode_ms": 6435.01,
+        "prefill_ms": 209.94,
+        "fresh_s": 9.703857567626983,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+      },
+      {
+        "arm": "default",
+        "decode_ms": 6661,
+        "prefill_ms": 120,
+        "fresh_s": 9.09080588305369,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+      },
+      {
+        "arm": "rollback",
+        "decode_ms": 6694,
+        "prefill_ms": 118,
+        "fresh_s": 8.957038735970855,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45"
+      }
+    ],
+    "median_by_arm": {
+      "default": {
+        "decode_ms": 6659.5,
+        "prefill_ms": 119.0,
+        "fresh_s": 8.96986234607175
+      },
+      "rollback": {
+        "decode_ms": 6694.0,
+        "prefill_ms": 118.0,
+        "fresh_s": 8.979303302941844
+      },
+      "pinned": {
+        "decode_ms": 6435.805,
+        "prefill_ms": 207.81,
+        "fresh_s": 9.546659488463774
+      }
+    },
+    "rollback": "ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VECTOR_SCORE=0",
+    "default_environment": "No Antfly tuning or loader injection.",
+    "public_vs_pinned_decode_gap_ms": 223.695,
+    "same_binary_saved_decode_ms": 34.5
+  },
+  "packaged_dispatch": {
+    "default": {
+      "hd256_vec2": 100,
+      "hd512_pair_vec8": 20
+    },
+    "rollback": {
+      "hd256_warp_per_key": 100,
+      "hd512_warp_per_key": 20
+    }
+  },
+  "packaged_boundary_runs": [
+    {
+      "label": "prompt17",
+      "input_tokens": 17,
+      "output_tokens": 512,
+      "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e",
+      "frozen_prefix": 512,
+      "decode_ms": 6670
+    },
+    {
+      "label": "prompt32",
+      "input_tokens": 32,
+      "output_tokens": 512,
+      "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2",
+      "frozen_prefix": 512,
+      "decode_ms": 6661
+    },
+    {
+      "label": "short-cap",
+      "input_tokens": 29,
+      "output_tokens": 16,
+      "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+      "frozen_prefix": 16,
+      "decode_ms": 215
+    },
+    {
+      "label": "long",
+      "input_tokens": 3750,
+      "output_tokens": 16,
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "frozen_prefix": 16,
+      "decode_ms": 320
+    }
+  ],
+  "global_four_column_value": {
+    "method": "Select only an existing embedded value symbol and its 32-thread launch at driver interception. Local four-column scheduling remains constant during global comparison. 544-slot, single-row contiguous GQA only. Warm files, quiet GPU, no package rebuild during measurement.",
+    "pilot_arms_local_cols_x_threads_global_cols_x_threads": [
+      {
+        "arm": "2x32:2x32",
+        "decode_ms": 6741,
+        "prefill_ms": 118,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "4x32:4x32",
+        "decode_ms": 6611,
+        "prefill_ms": 118,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "2x32:1x32",
+        "decode_ms": 6769,
+        "prefill_ms": 117,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "4x32:2x32",
+        "decode_ms": 6634,
+        "prefill_ms": 117,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "4x32:1x128",
+        "decode_ms": 6656,
+        "prefill_ms": 117,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "4x32:4x32",
+        "decode_ms": 6610,
+        "prefill_ms": 116,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "4x32:4x32",
+        "decode_ms": 6622,
+        "prefill_ms": 117,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "4x32:1x128",
+        "decode_ms": 6664,
+        "prefill_ms": 118,
+        "frozen_prefix": 512
+      }
+    ],
+    "boundary_runs": [
+      {
+        "label": "prompt17",
+        "input_tokens": 17,
+        "output_tokens": 512,
+        "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e",
+        "frozen_prefix": 512,
+        "decode_ms": 6611
+      },
+      {
+        "label": "prompt32",
+        "input_tokens": 32,
+        "output_tokens": 512,
+        "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2",
+        "frozen_prefix": 512,
+        "decode_ms": 6616
+      },
+      {
+        "label": "short-cap",
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "frozen_prefix": 16,
+        "decode_ms": 217
+      },
+      {
+        "label": "long",
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "frozen_prefix": 16,
+        "decode_ms": 318
+      }
+    ],
+    "rotating_global_value_captures": [
+      {
+        "visible_keys": 148,
+        "checked_words": 8192,
+        "mismatches": 0,
+        "median_us": {
+          "previous": 13.4835,
+          "four_columns": 9.2605
+        }
+      },
+      {
+        "visible_keys": 484,
+        "checked_words": 8192,
+        "mismatches": 0,
+        "median_us": {
+          "previous": 61.197998,
+          "four_columns": 28.682501
+        }
+      }
+    ]
+  },
+  "ordered_full_key_tiles": {
+    "implementation": "Separate fully live 32-key groups from the final partial group. Prefetch each full group without testing 32 per-element bounds. Preserve each chronological rescale and F32 FMA. Qualified on the 544-slot, aligned single-token local and global shapes.",
+    "individual_unroll_screen_ms": {
+      "fulltile8": 6759,
+      "fulltile16": 6665,
+      "fulltile32": 6616
+    },
+    "paired_with_global_four_columns": [
+      {
+        "arm": "global",
+        "decode_ms": 6608,
+        "frozen_prefix": 512,
+        "fresh_s": 8.952315752860159
+      },
+      {
+        "arm": "combined",
+        "decode_ms": 6579,
+        "frozen_prefix": 512,
+        "fresh_s": 8.919637136161327
+      },
+      {
+        "arm": "combined",
+        "decode_ms": 6580,
+        "frozen_prefix": 512,
+        "fresh_s": 8.79450268484652
+      },
+      {
+        "arm": "global",
+        "decode_ms": 6617,
+        "frozen_prefix": 512,
+        "fresh_s": 8.935975665226579
+      }
+    ],
+    "rotating_value_captures": [
+      {
+        "visible_keys": 148,
+        "checked_words": 4096,
+        "mismatches": 0,
+        "median_us": {
+          "previous": 12.326,
+          "separate_full_tiles": 10.2525
+        }
+      },
+      {
+        "visible_keys": 484,
+        "checked_words": 4096,
+        "mismatches": 0,
+        "median_us": {
+          "previous": 30.554499,
+          "separate_full_tiles": 24.312
+        }
+      }
+    ],
+    "boundary_runs": [
+      {
+        "label": "prompt17",
+        "input_tokens": 17,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e"
+      },
+      {
+        "label": "prompt32",
+        "input_tokens": 32,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2"
+      },
+      {
+        "label": "short-cap",
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd"
+      },
+      {
+        "label": "long",
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+      }
+    ],
+    "local_only_vs_both_widths": [
+      {
+        "arm": "local",
+        "decode_ms": 6574,
+        "prefill_ms": 117,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "both",
+        "decode_ms": 6567,
+        "prefill_ms": 118,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "both",
+        "decode_ms": 6568,
+        "prefill_ms": 116,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "local",
+        "decode_ms": 6573,
+        "prefill_ms": 117,
+        "frozen_prefix": 512
+      }
+    ],
+    "both_widths_boundary_runs": [
+      {
+        "label": "prompt17",
+        "input_tokens": 17,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e"
+      },
+      {
+        "label": "prompt32",
+        "input_tokens": 32,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2"
+      },
+      {
+        "label": "short-cap",
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd"
+      },
+      {
+        "label": "long",
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+      }
+    ],
+    "clean_sm120_rotating_medians": [
+      {
+        "width": 256,
+        "visible_keys": 148,
+        "checked_words": 4096,
+        "mismatches": 0,
+        "candidate_us": 10.2525
+      },
+      {
+        "width": 256,
+        "visible_keys": 484,
+        "checked_words": 4096,
+        "mismatches": 0,
+        "candidate_us": 24.3335
+      },
+      {
+        "width": 512,
+        "visible_keys": 148,
+        "checked_words": 8192,
+        "mismatches": 0,
+        "candidate_us": 8.0135
+      },
+      {
+        "width": 512,
+        "visible_keys": 484,
+        "checked_words": 8192,
+        "mismatches": 0,
+        "candidate_us": 22.5385
+      }
+    ],
+    "larger_prefetch_pilot": [
+      {
+        "arm": "control",
+        "decode_ms": 6570,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "multitile128e0",
+        "decode_ms": 6604,
+        "frozen_prefix": 512
+      },
+      {
+        "arm": "multitile64e1",
+        "decode_ms": 6578,
+        "frozen_prefix": 512
+      }
+    ]
+  }
 }

@@ -219,7 +219,60 @@ template<> struct antfly_contiguous_value_load<4> {
     }
 };
 
-template<unsigned Columns>
+// Full 32-key tiles can issue every value load unconditionally. The final
+// partial tile masks each load and accumulation. Both apply keys in order.
+template<unsigned Columns, bool Full>
+__device__ __forceinline__ void antfly_value_contiguous_tile(
+    unsigned begin, unsigned base, unsigned count, unsigned lane, const float* head_scores,
+    const unsigned char* v, unsigned value_row_bytes, unsigned head_offset,
+    float& maximum, float& denominator, float (&sum)[Columns]) {
+    constexpr float floor = -3.402823466e+38f;
+    const bool valid = Full || lane < count;
+    const float score = valid ? head_scores[base + lane - begin] : floor;
+    const bool raised = __any_sync(0xffffffffu, score > maximum);
+    if (!raised && isfinite(maximum)) {
+        const float beta = valid ? expf(score - maximum) : 0.0f;
+        typename antfly_contiguous_value_load<Columns>::Type values[32];
+        float betas[32];
+        #pragma unroll
+        for (unsigned j = 0; j < 32; ++j) {
+            betas[j] = __shfl_sync(0xffffffffu, beta, j);
+            const half* value = reinterpret_cast<const half*>(v + size_t(base + j) * value_row_bytes) + head_offset;
+            values[j] = antfly_contiguous_value_load<Columns>::read(value, Full || j < count);
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < 32; ++j) {
+            if (Full || j < count) {
+                antfly_contiguous_value_load<Columns>::template accumulate<false>(values[j], betas[j], 1.0f, sum);
+                denominator = __fadd_rn(denominator, betas[j]);
+            }
+        }
+    } else {
+        const float peak = antfly_gqa_warp_prefix_max(fmaxf(maximum, score));
+        const float previous = __shfl_up_sync(0xffffffffu, peak, 1);
+        const float alpha = valid ? expf((lane ? previous : maximum) - peak) : 1.0f;
+        const float beta = valid ? expf(score - peak) : 0.0f;
+        maximum = __shfl_sync(0xffffffffu, peak, 31);
+        typename antfly_contiguous_value_load<Columns>::Type values[32];
+        float alphas[32], betas[32];
+        #pragma unroll
+        for (unsigned j = 0; j < 32; ++j) {
+            alphas[j] = __shfl_sync(0xffffffffu, alpha, j);
+            betas[j] = __shfl_sync(0xffffffffu, beta, j);
+            const half* value = reinterpret_cast<const half*>(v + size_t(base + j) * value_row_bytes) + head_offset;
+            values[j] = antfly_contiguous_value_load<Columns>::read(value, Full || j < count);
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < 32; ++j) {
+            if (Full || j < count) {
+                antfly_contiguous_value_load<Columns>::template accumulate<true>(values[j], betas[j], alphas[j], sum);
+                denominator = __fmaf_rn(denominator, alphas[j], betas[j]);
+            }
+        }
+    }
+}
+
+template<unsigned Columns, bool SeparateFullTiles = false>
 __device__ __forceinline__ void antfly_value_contiguous_prefetch32_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
     if (decode_scalars) {
         ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
@@ -243,52 +296,15 @@ __device__ __forceinline__ void antfly_value_contiguous_prefetch32_warp_prefix(A
     float sum[Columns] = {};
     const unsigned head_offset = kv_head * head_dim + column;
     const float* head_scores = scores + size_t(head) * score_capacity;
-    for (unsigned base = begin; base < end; base += 32) {
-        const unsigned count = min(32u, end - base);
-        const bool valid = lane < count;
-        const float score = valid ? head_scores[base + lane - begin] : floor;
-        const bool raised = __any_sync(0xffffffffu, score > maximum);
-        if (!raised && isfinite(maximum)) {
-            const float beta = valid ? expf(score - maximum) : 0.0f;
-            typename antfly_contiguous_value_load<Columns>::Type values[32];
-            float betas[32];
-            #pragma unroll
-            for (unsigned j = 0; j < 32; ++j) {
-                betas[j] = __shfl_sync(0xffffffffu, beta, j);
-                const half* value = reinterpret_cast<const half*>(v + size_t(base + j) * value_row_bytes) + head_offset;
-                values[j] = antfly_contiguous_value_load<Columns>::read(value, j < count);
-            }
-            #pragma unroll
-            for (unsigned j = 0; j < 32; ++j) {
-                if (j < count) {
-                    antfly_contiguous_value_load<Columns>::template accumulate<false>(values[j], betas[j], 1.0f, sum);
-                    denominator = __fadd_rn(denominator, betas[j]);
-                }
-            }
-        } else {
-            const float peak = antfly_gqa_warp_prefix_max(fmaxf(maximum, score));
-            const float previous = __shfl_up_sync(0xffffffffu, peak, 1);
-            const float alpha = valid ? expf((lane ? previous : maximum) - peak) : 1.0f;
-            const float beta = valid ? expf(score - peak) : 0.0f;
-            maximum = __shfl_sync(0xffffffffu, peak, 31);
-            typename antfly_contiguous_value_load<Columns>::Type values[32];
-            float alphas[32], betas[32];
-            #pragma unroll
-            for (unsigned j = 0; j < 32; ++j) {
-                alphas[j] = __shfl_sync(0xffffffffu, alpha, j);
-                betas[j] = __shfl_sync(0xffffffffu, beta, j);
-                const half* value = reinterpret_cast<const half*>(v + size_t(base + j) * value_row_bytes) + head_offset;
-                values[j] = antfly_contiguous_value_load<Columns>::read(value, j < count);
-            }
-            #pragma unroll
-            for (unsigned j = 0; j < 32; ++j) {
-                if (j < count) {
-                    antfly_contiguous_value_load<Columns>::template accumulate<true>(values[j], betas[j], alphas[j], sum);
-                    denominator = __fmaf_rn(denominator, alphas[j], betas[j]);
-                }
-            }
-        }
+    unsigned base = begin;
+    if constexpr (SeparateFullTiles) {
+        for (; end - base >= 32; base += 32)
+            antfly_value_contiguous_tile<Columns, true>(begin, base, 32, lane, head_scores, v,
+                value_row_bytes, head_offset, maximum, denominator, sum);
     }
+    for (; base < end; base += 32)
+        antfly_value_contiguous_tile<Columns, false>(begin, base, min(32u, end - base), lane,
+            head_scores, v, value_row_bytes, head_offset, maximum, denominator, sum);
     #pragma unroll
     for (unsigned i = 0; i < Columns; ++i)
         dst[head * head_dim + column + i] = denominator > 0 ? sum[i] / denominator : 0;
@@ -300,5 +316,8 @@ extern "C" __global__ void antfly_value_contiguous_f16_pair2_prefetch32_warp_pre
 
 extern "C" __global__ void antfly_value_contiguous_f16_cols4_prefetch32_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
     antfly_value_contiguous_prefetch32_warp_prefix<4>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
+}
+extern "C" __global__ void antfly_value_contiguous_f16_cols4_full_tiles_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+    antfly_value_contiguous_prefetch32_warp_prefix<4, true>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
 }
 #endif

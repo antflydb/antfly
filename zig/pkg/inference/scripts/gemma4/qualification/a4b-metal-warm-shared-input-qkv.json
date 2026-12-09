@@ -68,7 +68,93 @@
     "raw_measurements_csv_sha256": "3713e6fee5409f0bc4d163eb21fc389046a4e6ebf9ea34025822d421671bcbe9",
     "math_mode": "Both replay shaders used safe math. Only the separate production-math shadow test compares actual CLI words."
   },
-  "whole_request_runs": [],
+  "whole_request_runs": [
+    {
+      "arm": "hook-A",
+      "verified_frozen_ids_per_request": 32,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "first_request_decode_inner_ms": 430,
+      "warm_fresh_kv_decode_inner_ms": 392,
+      "fresh_kv_warm_prefill_inner_ms": 3251,
+      "log_sha256": "96ed0c8c7cc7e459bdbf63d716b1092a8f5930e3452c1e16c744c2e1f2d23a9c",
+      "gpu_check": [
+        "grouped_decode: candidates=8680 qkv_groups=1550 enabled=0"
+      ]
+    },
+    {
+      "arm": "alt-B",
+      "verified_frozen_ids_per_request": 32,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "first_request_decode_inner_ms": 420,
+      "warm_fresh_kv_decode_inner_ms": 385,
+      "fresh_kv_warm_prefill_inner_ms": 3252,
+      "log_sha256": "4973fc0e078a5e2e448cdccad7e75c7c724652c0dac9e4e1174ad0e01d345d8e",
+      "gpu_check": [
+        "grouped_decode: candidates=8680 qkv_groups=1550 enabled=1"
+      ]
+    },
+    {
+      "arm": "alt-C",
+      "verified_frozen_ids_per_request": 32,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "first_request_decode_inner_ms": 416,
+      "warm_fresh_kv_decode_inner_ms": 385,
+      "fresh_kv_warm_prefill_inner_ms": 3248,
+      "log_sha256": "01e9251bfed68b8a05fa84b818a3baf4d03d75637ee0a60a511ab5b306258e91",
+      "gpu_check": [
+        "grouped_decode: candidates=8680 qkv_groups=1550 enabled=1"
+      ]
+    },
+    {
+      "arm": "hook-D",
+      "verified_frozen_ids_per_request": 32,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "first_request_decode_inner_ms": 424,
+      "warm_fresh_kv_decode_inner_ms": 394,
+      "fresh_kv_warm_prefill_inner_ms": 3257,
+      "log_sha256": "f7eec953ee83844b4bb69813432c44651ac7946ef110f250ede2a76cd7b3bfe7",
+      "gpu_check": [
+        "grouped_decode: candidates=8680 qkv_groups=1550 enabled=0"
+      ]
+    },
+    {
+      "arm": "hook-shadow",
+      "verified_frozen_ids_per_request": 32,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "first_request_decode_inner_ms": 445,
+      "warm_fresh_kv_decode_inner_ms": 412,
+      "fresh_kv_warm_prefill_inner_ms": 3250,
+      "log_sha256": "7b18125fb17bfaea3fc4c1caedb0e0179c700f1bebd0ac5586fb218bce43c1ab",
+      "gpu_check": [
+        "qkv_word_screen: checked=12697600 different=0",
+        "grouped_decode: candidates=8680 qkv_groups=1550 enabled=0"
+      ]
+    },
+    {
+      "arm": "alt512",
+      "verified_frozen_ids_per_request": 512,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "first_request_decode_inner_ms": 6437,
+      "warm_fresh_kv_decode_inner_ms": 6342,
+      "fresh_kv_warm_prefill_inner_ms": 3256,
+      "log_sha256": "f6dd7177931871bf0729854d646fceda0303f76b9d1061b9d8b24ac76b49c069",
+      "gpu_check": [
+        "grouped_decode: candidates=143080 qkv_groups=25550 enabled=1"
+      ]
+    },
+    {
+      "arm": "hook512",
+      "verified_frozen_ids_per_request": 512,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "first_request_decode_inner_ms": 6603,
+      "warm_fresh_kv_decode_inner_ms": 6486,
+      "fresh_kv_warm_prefill_inner_ms": 3254,
+      "log_sha256": "3f91590238b05066e8c8af13943f108e0abd37915bbc466ae0332dd573932d19",
+      "gpu_check": [
+        "grouped_decode: candidates=143080 qkv_groups=25550 enabled=0"
+      ]
+    }
+  ],
   "implementation": {
     "env": "ANTFLY_INFERENCE_METAL_Q4_QKV_SHARED_INPUT=1",
     "native_stage": "antfly_q4_0_qkv_mmv_2q1k1v",
@@ -108,5 +194,33 @@
       "alt-fast512.report.json",
       "hook-fast512.report.json"
     ]
+  },
+  "f32_router_followup": {
+    "host": "Stinkbug",
+    "reason": "Corrected Wolfspider warm attribution assigned 0.9691 ms/step to router_linear. Pinned recorded 0.21823 ms/step for its router GEMV. The shipping native router uses one 32-thread workgroup per output and a threadgroup tree reduction.",
+    "test": "Substitute existing antfly_apply_linear_1x_reduce_simd; four SIMD groups per workgroup. Shape [1,2816] x [128,2816] only, all other dispatches unchanged. 870 prompt tokens, 32 outputs, two independently empty KV caches in each process.",
+    "real_router_words_checked": 238080,
+    "real_router_word_mismatches": 0,
+    "dispatches_per_process": 1860,
+    "order": [
+      "control",
+      "simd4",
+      "simd4",
+      "control"
+    ],
+    "first_request_decode_ms": [
+      460,
+      465,
+      464,
+      464
+    ],
+    "fresh_kv_repeat_decode_ms": [
+      410,
+      408,
+      409,
+      410
+    ],
+    "frozen_ids_per_request": 32,
+    "decision": "Leave the existing replay shader outside production dispatch; its warm median saving was 1.5 ms across 31 decode steps."
   }
 }
