@@ -14263,6 +14263,80 @@ pub const ProvisionedTableWriteSource = struct {
         }
     };
 
+    fn catchUpKernelOwnerGroup(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        metadata: StartupCatchUpMetadata,
+    ) !StartupCatchUpResult {
+        const local_source = self.groupLocalWriteSource() orelse
+            return error.StorageKernelOwnerUnavailable;
+        const busy_result = StartupCatchUpResult{
+            .had_debt = true,
+            .busy = true,
+            .index_repair_pending = metadata.advance_index_repairs,
+        };
+        self.invalidateRepairHandoffOwnerAuditBestEffort(table_name, group_id);
+        if (!self.tryBeginStartupCatchUpGroupOperation(table_name, group_id, metadata.advance_index_repairs)) {
+            return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
+        }
+        defer self.endGroupOperation(table_name, group_id);
+        const publication_token = if (self.runtime_status_cache) |snapshot_cache|
+            try snapshot_cache.capturePublicationToken(table_name)
+        else
+            null;
+        // The kernel downgrades its owner lease before scanning a repair
+        // candidate, but this outer group slot still excludes writers.
+        // Honor both scheduling fences at durable repair page boundaries.
+        var options = metadata.index_repair_options;
+        var repair_yield = StartupCatchUpYield{ .source = self, .table_name = table_name, .group_id = group_id, .upstream = options.yield_check };
+        // Ordinary startup inspection also checks this fence before loading
+        // the descriptor and before opening the owner. A batch can arrive
+        // after group admission but before either expensive operation.
+        options.yield_check = .{ .ptr = &repair_yield, .is_requested = StartupCatchUpYield.requested };
+        var observation = (try local_source.reconcileTableGroupLocalObserved(
+            alloc,
+            group_id,
+            table_name,
+            metadata.target_index_name,
+            metadata.advance_index_repairs,
+            options,
+            false,
+        )) orelse return error.StorageKernelOwnerUnavailable;
+        defer observation.deinit(alloc);
+        if (observation.result.state == .busy) {
+            // The compiled owner has a separate admission fence. Keep the
+            // exact retry key when it yields, just as for group contention.
+            // Admission above clears the prior key so a stale scheduler
+            // snapshot cannot retire a newly deferred attempt.
+            return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
+        }
+        if (publication_token) |token| {
+            if (observation.runtime_status) |status| {
+                _ = publishRuntimeStatusGroupAfterObservation(
+                    self.runtime_status_cache.?,
+                    token,
+                    table_name,
+                    null,
+                    null,
+                    status,
+                ) catch |err| switch (err) {
+                    error.RuntimeStatusPublicationFenced, error.RuntimeStatusPublicationContended => {
+                        // Durable reconciliation can finish while its own
+                        // lifecycle edge invalidates the sampled epoch.
+                        // Keep progress debt until a fresh observation is
+                        // published; otherwise the scheduler retires the
+                        // only owner that can make readiness visible.
+                        return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
+                    },
+                    else => return err,
+                };
+            }
+        }
+        return startupCatchUpFromReconcile(observation.result);
+    }
+
     pub fn catchUpTableGroupBestEffortWithMetadata(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -14270,73 +14344,7 @@ pub const ProvisionedTableWriteSource = struct {
         table_name: []const u8,
         metadata: StartupCatchUpMetadata,
     ) !StartupCatchUpResult {
-        if (comptime control_only_storage_sources) {
-            const local_source = self.groupLocalWriteSource() orelse
-                return error.StorageKernelOwnerUnavailable;
-            const busy_result = StartupCatchUpResult{
-                .had_debt = true,
-                .busy = true,
-                .index_repair_pending = metadata.advance_index_repairs,
-            };
-            self.invalidateRepairHandoffOwnerAuditBestEffort(table_name, group_id);
-            if (!self.tryBeginStartupCatchUpGroupOperation(table_name, group_id, metadata.advance_index_repairs)) {
-                return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
-            }
-            defer self.endGroupOperation(table_name, group_id);
-            const publication_token = if (self.runtime_status_cache) |snapshot_cache|
-                try snapshot_cache.capturePublicationToken(table_name)
-            else
-                null;
-            // The kernel downgrades its owner lease before scanning a repair
-            // candidate, but this outer group slot still excludes writers.
-            // Honor both scheduling fences at durable repair page boundaries.
-            var options = metadata.index_repair_options;
-            var repair_yield = StartupCatchUpYield{ .source = self, .table_name = table_name, .group_id = group_id, .upstream = options.yield_check };
-            // Ordinary startup inspection also checks this fence before loading
-            // the descriptor and before opening the owner. A batch can arrive
-            // after group admission but before either expensive operation.
-            options.yield_check = .{ .ptr = &repair_yield, .is_requested = StartupCatchUpYield.requested };
-            var observation = (try local_source.reconcileTableGroupLocalObserved(
-                alloc,
-                group_id,
-                table_name,
-                metadata.target_index_name,
-                metadata.advance_index_repairs,
-                options,
-                false,
-            )) orelse return error.StorageKernelOwnerUnavailable;
-            defer observation.deinit(alloc);
-            if (observation.result.state == .busy) {
-                // The compiled owner has a separate admission fence. Keep the
-                // exact retry key when it yields, just as for group contention.
-                // Admission above clears the prior key so a stale scheduler
-                // snapshot cannot retire a newly deferred attempt.
-                return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
-            }
-            if (publication_token) |token| {
-                if (observation.runtime_status) |status| {
-                    _ = publishRuntimeStatusGroupAfterObservation(
-                        self.runtime_status_cache.?,
-                        token,
-                        table_name,
-                        null,
-                        null,
-                        status,
-                    ) catch |err| switch (err) {
-                        error.RuntimeStatusPublicationFenced, error.RuntimeStatusPublicationContended => {
-                            // Durable reconciliation can finish while its own
-                            // lifecycle edge invalidates the sampled epoch.
-                            // Keep progress debt until a fresh observation is
-                            // published; otherwise the scheduler retires the
-                            // only owner that can make readiness visible.
-                            return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
-                        },
-                        else => return err,
-                    };
-                }
-            }
-            return startupCatchUpFromReconcile(observation.result);
-        }
+        if (comptime control_only_storage_sources) return self.catchUpKernelOwnerGroup(alloc, group_id, table_name, metadata);
         if (self.local_write_owner) |owner| {
             return try owner.catchUpTableGroupBestEffortWithMetadata(alloc, group_id, table_name, metadata);
         }
@@ -33499,7 +33507,6 @@ test "cold serving repair yields only to its queued group or upstream scheduling
 }
 
 test "cold serving startup inspection hands the group slot to a queued batch" {
-    if (comptime !control_only_storage_sources) return error.SkipZigTest;
     const Fixture = struct {
         source: *ProvisionedTableWriteSource,
         io: std.Io,
@@ -33538,7 +33545,7 @@ test "cold serving startup inspection hands the group slot to a queued batch" {
         .batch = Fixture.batch,
         .reconcile_table_group_local_observed = Fixture.observe,
     } };
-    const result = try source.catchUpTableGroupBestEffortWithMetadata(std.testing.allocator, 7, "passages", .{});
+    const result = try source.catchUpKernelOwnerGroup(std.testing.allocator, 7, "passages", .{});
     try std.testing.expect(result.busy and result.had_debt);
     try fixture.workers.await(fixture.io);
     try std.testing.expect(fixture.writer_finished);
