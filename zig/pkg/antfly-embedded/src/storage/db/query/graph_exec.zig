@@ -108,6 +108,8 @@ pub const PatternQueryExecutor = struct {
         budgets: RequestGraphBudgets,
         scope: graph_query_mod.ExecutionScope,
     ) anyerror![]graph_pattern_mod.PatternMatch = null,
+    /// Lists every visible document for a `.all` anchor relation.
+    enumerate_visible_doc_ids: ?VisibleDocIdEnumerator = null,
     aggregate_conjunctive: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -236,7 +238,18 @@ pub const DocSetDocIdResolver = struct {
     ) anyerror!?[][]u8 = null,
     identity_read_generation: ?u64 = null,
     allow_qualified_identities: bool = false,
+    /// Enumerates a complete `.all` relation (a MATCH over the whole table),
+    /// bounded by the request's remaining anchor allowance.
+    enumerate_visible: ?VisibleDocIdEnumerator = null,
+    budget: ?*graph_pattern_mod.WorkBudget = null,
 };
+
+pub const VisibleDocIdEnumerator = *const fn (
+    ctx: ?*anyopaque,
+    alloc: Allocator,
+    generation: ?u64,
+    budget: *graph_pattern_mod.WorkBudget,
+) anyerror![][]u8;
 
 pub const SearchGraphExecutor = struct {
     ctx: ?*anyopaque,
@@ -1035,6 +1048,8 @@ pub fn executeSinglePatternQueryWithSets(
         .ctx = executor.ctx,
         .func = executor.resolve_doc_set_doc_ids,
         .identity_read_generation = req.identity_read_generation,
+        .enumerate_visible = executor.enumerate_visible_doc_ids,
+        .budget = budgets.work,
     });
     defer freeOwnedKeySlice(alloc, start_keys);
     if (!executor.predicate_aware and searchRequestHasGraphPredicates(req)) {
@@ -1079,6 +1094,8 @@ pub fn executeSinglePatternQueryWithSets(
             .ctx = executor.ctx,
             .func = executor.resolve_doc_set_doc_ids,
             .identity_read_generation = req.identity_read_generation,
+            .enumerate_visible = executor.enumerate_visible_doc_ids,
+            .budget = budgets.work,
         })
     else
         try alloc.alloc([]u8, 0);
@@ -5244,6 +5261,9 @@ pub fn resolveGraphSelectorFromSets(
             }
             if (result_ref.limit == 0) {
                 if (set.resolved_doc_set_complete) if (set.resolved_doc_set) |resolved_doc_set| {
+                    if (resolved_doc_set.* == .all) if (doc_set_resolver.enumerate_visible) |enumerate| if (doc_set_resolver.budget) |budget| {
+                        break :blk try enumerate(doc_set_resolver.ctx, alloc, doc_set_resolver.identity_read_generation, budget);
+                    };
                     const resolve = doc_set_resolver.func orelse return error.UnsupportedQueryRequest;
                     const doc_ids = (try resolve(
                         doc_set_resolver.ctx,
