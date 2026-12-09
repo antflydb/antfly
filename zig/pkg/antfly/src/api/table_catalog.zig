@@ -2545,7 +2545,7 @@ pub fn tableGroupDescriptorProjectionControlled(
     return null;
 }
 
-fn descriptorProjectionFromRoutingSnapshot(
+pub fn descriptorProjectionFromRoutingSnapshot(
     alloc: std.mem.Allocator,
     snapshot: metadata_api.CatalogRoutingSnapshot,
     table_name: []const u8,

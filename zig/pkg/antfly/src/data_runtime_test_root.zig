@@ -301,7 +301,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
         store: *CatalogStore = undefined,
         snapshot: *app.metadata_api.AdminSnapshot,
         reject_publication: std.atomic.Value(bool) = .init(false),
-        stale_descriptor: std.atomic.Value(bool) = .init(false),
+        stale_catalog_incarnation: std.atomic.Value(bool) = .init(false),
         catalog_leader_lost: std.atomic.Value(bool) = .init(false),
         pause_next_capture: std.atomic.Value(bool) = .init(false),
         entered: std.Io.Event = .unset,
@@ -344,16 +344,15 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 try self.release.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } });
             }
             if (self.catalog_leader_lost.load(.acquire)) return error.NotLeader;
-            return Routing.routingSnapshot(ptr, deadline);
-        }
-        fn observedPoint(ptr: *anyopaque, _: []const u8, deadline: ?u64) !app.metadata_api.CatalogRoutingSnapshot {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
             var result = try Routing.routingSnapshot(ptr, deadline);
-            if (self.stale_descriptor.load(.acquire)) {
+            if (self.stale_catalog_incarnation.load(.acquire)) {
                 result.metadata_incarnation = "22222222222222222222222222222222".*;
                 result.change_token = .fromSnapshot(result);
             }
             return result;
+        }
+        fn observedPoint(ptr: *anyopaque, _: []const u8, deadline: ?u64) !app.metadata_api.CatalogRoutingSnapshot {
+            return Routing.routingSnapshot(ptr, deadline);
         }
         fn remote(_: *anyopaque, _: std.mem.Allocator, _: app.raft.transport.HttpRequest) !app.raft.transport.HttpResponse {
             return error.UnexpectedRemotePeer;
@@ -707,16 +706,16 @@ test "QuePaxa routed rows survive a linked owner restart" {
         defer fetched.deinit(a);
         try std.testing.expectEqual(@as(u16, 200), fetched.status);
         try std.testing.expectEqualStrings("{\"count\":9}", fetched.body);
-        // The route and numeric owner IDs still match. Only the eventual
-        // descriptor is from a different metadata incarnation.
+        // Numeric route and owner IDs cannot authorize a write after the
+        // authoritative metadata incarnation changes.
         var routing = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, "docs", null)) orelse return error.TableNotFound;
         defer routing.deinit(a);
         const right_fence = routing.fenceForRoute(routing.resolveRouteForKey("zulu").?);
         try std.testing.expectEqual(second_cfg.group, right_fence.route.group_id);
         try std.testing.expectError(error.TopologyChanged, table_host.batcher().batchGroupRoutedWithCancellation(a, right_fence, "docs", .{ .deletes = &.{"abc"}, .source_producer = .ordinary }, .none));
-        fixture.stale_descriptor.store(true, .release);
+        fixture.stale_catalog_incarnation.store(true, .release);
         try std.testing.expectError(error.TopologyChanged, mount.batcher().batchGroupRoutedWithCancellation(a, routing.fenceForRoute(routing.resolveRouteForKey("abc").?), "docs", .{ .deletes = &.{"abc"}, .source_producer = .ordinary }, .none));
-        fixture.stale_descriptor.store(false, .release);
+        fixture.stale_catalog_incarnation.store(false, .release);
         try std.testing.expectError(error.UnknownGroup, mount.readSafetyBarrier().waitReadSafe(cfg.group + 1, "misrouted"));
         try std.testing.expectEqual(@as(u64, if (pass == 0) 3 else 4), try sink.appliedIndex(cfg.group));
         fixture.catalog_leader_lost.store(true, .release);

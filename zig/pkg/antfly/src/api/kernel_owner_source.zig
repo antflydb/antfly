@@ -4813,7 +4813,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         budget: table_catalog.RoutingBudget,
         applied_only: bool,
     ) !LoadedDescriptor {
-        var projection = (if (applied_only)
+        const projection = (if (applied_only)
             try table_catalog.appliedTableGroupDescriptor(alloc, self.catalog, table_name, group_id, budget)
         else
             try table_catalog.tableGroupDescriptorProjectionControlled(alloc, self.catalog, table_name, group_id, budget)) orelse {
@@ -4821,6 +4821,30 @@ pub const ProvisionedKernelOwnerSource = struct {
             // routing caller so it can retry outside structural admission.
             return if (applied_only) error.StorageReadTemporarilyUnavailable else error.TableNotFound;
         };
+        return self.loadDescriptorFromProjection(alloc, group_id, projection);
+    }
+
+    /// Reuse the full point projection that admitted a write under the
+    /// caller's structural gate. The descriptor owns its copied values.
+    pub fn loadDescriptorFromRoutingSnapshot(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        snapshot: metadata_api.CatalogRoutingSnapshot,
+    ) !LoadedDescriptor {
+        const projection = (try table_catalog.descriptorProjectionFromRoutingSnapshot(alloc, snapshot, table_name, group_id)) orelse
+            return error.TopologyChanged;
+        return self.loadDescriptorFromProjection(alloc, group_id, projection);
+    }
+
+    fn loadDescriptorFromProjection(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        owned_projection: table_catalog.TableGroupDescriptorProjection,
+    ) !LoadedDescriptor {
+        var projection = owned_projection;
         errdefer projection.deinit(alloc);
         const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
         return .{
