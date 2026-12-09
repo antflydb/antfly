@@ -381,7 +381,11 @@ writer key. Inspecting a physical copy containing 128 documents used one
 unwrap and reported the ARN that opened the file after the keyring's active
 ARN changed. A denied unwrap produced an incomplete report. The packaged
 CLI verified and rotated both native and portable copies with three separate
-key ARNs. [SDK test](../py/packages/embedded/tests/test_kms_encryption.py)
+key ARNs. The AES profile drill rewrapped a legacy AFSE archive envelope
+with one decrypt and one encrypt call, preserved the encrypted archive frames
+byte for byte, and restored the row with the recovery identity after the
+fixture denied both original keys.
+[SDK and packaged directory tests](../py/packages/embedded/tests/test_kms_encryption.py)
 
 To exercise a deployment, set `ANTFLY_QUALIFY_AWS_KMS=1` and supply three
 dedicated ARNs in `ANTFLY_TEST_KMS_WRITER_ARN`, `ANTFLY_TEST_KMS_ARCHIVE_ARN`
