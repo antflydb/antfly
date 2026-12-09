@@ -2847,6 +2847,7 @@ const QueryBodyContractFields = struct {
     has_full_text_queries: bool = false,
     has_graph_retrievers: bool = false,
     has_list_filters: bool = false,
+    has_relation_aggregations: bool = false,
     rerank_order: ?db_mod.types.RerankOrder = null,
     has_public_doc_filter_bindings: bool,
     has_public_hierarchy_controls: bool,
@@ -3067,6 +3068,7 @@ fn queryBodyContractFields(alloc: std.mem.Allocator, body: []const u8) !QueryBod
         .has_full_text_queries = objectHasNonNullField(parsed.value.object, query_shape.full_text_queries_field),
         .has_graph_retrievers = objectHasNonNullField(parsed.value.object, query_shape.graph_retrievers_field),
         .has_list_filters = objectHasNonNullField(parsed.value.object, query_shape.list_filters_field),
+        .has_relation_aggregations = objectHasNonNullField(parsed.value.object, query_shape.relation_aggregations_field),
         .rerank_order = if (parsed.value.object.get(query_shape.rerank_order_field)) |order| blk: {
             if (order != .string) return error.InvalidQueryRequest;
             break :blk db_mod.types.RerankOrder.parse(order.string) orelse return error.InvalidQueryRequest;
@@ -3424,6 +3426,7 @@ fn parseQueryRequestWithDeadlineCore(
         req.graph_query_transport = try captureGraphQueryTransportAlloc(alloc, effective_body, req.graph_queries);
     }
     if (contract_fields.has_list_filters) req.list_filters = try parseListFiltersAlloc(alloc, effective_body);
+    if (contract_fields.has_relation_aggregations) req.relation_aggregations_json = try parseRelationAggregationsAlloc(alloc, effective_body, &req.relation_aggregation_sources);
     if (req.list_filters.len > 0) {
         const old_list_filters = req.list_filters;
         const rewritten_list_filters = try alloc.alloc(db_mod.types.ListFilter, old_list_filters.len);
@@ -3471,7 +3474,7 @@ pub fn validateStoragePublicQueryRequest(alloc: std.mem.Allocator, body: []const
         return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     };
     try validatePublicQueryEnvelopeValueAlloc(arena.allocator(), root);
-    for ([_][]const u8{ "evaluate", "reranker", "pruner" }) |name| {
+    for ([_][]const u8{ "evaluate", "reranker", "pruner", query_shape.relation_aggregations_field }) |name| {
         if (root.object.get(name)) |stage| {
             if (stage != .null) return error.UnsupportedQueryRequest;
         }
@@ -5930,6 +5933,9 @@ fn parseSingleAggregationRequestAlloc(
     name: []const u8,
     aggregation: metadata_openapi.AggregationRequest,
 ) anyerror!aggregations_mod.SearchAggregationRequest {
+    if (aggregation.from) |from| {
+        if (!std.mem.eql(u8, from, "$matches")) return error.UnsupportedQueryRequest;
+    }
     const ranges = try alloc.alloc(aggregations_mod.NumericRangeRequest, if (aggregation.ranges) |ranges_value| ranges_value.len else 0);
     errdefer alloc.free(ranges);
     if (aggregation.ranges) |ranges_value| {
@@ -6191,11 +6197,25 @@ fn buildAggregationResults(
         };
     }
 
+    const RelationRequests = std.json.ArrayHashMap(struct {
+        from: []const u8,
+        aggregation: metadata_openapi.AggregationRequest,
+    });
+    var relation_request_map: ?std.json.Parsed(RelationRequests) = null;
+    defer if (relation_request_map) |*parsed| parsed.deinit();
+    if (req.relation_aggregations_json.len > 0) {
+        relation_request_map = try std.json.parseFromSlice(
+            RelationRequests,
+            alloc,
+            req.relation_aggregations_json,
+            .{},
+        );
+    }
+
     for (results) |result| {
-        const request = if (parsed_request_map) |*parsed|
-            parsed.value.map.get(result.name)
-        else
-            null;
+        const ordinary = if (parsed_request_map) |*parsed| parsed.value.map.get(result.name) else null;
+        const relation = if (relation_request_map) |*parsed| parsed.value.map.get(result.name) else null;
+        const request = if (relation) |entry| entry.aggregation else ordinary;
         try out.map.put(alloc, result.name, try toOpenApiAggregationResult(alloc, request, result));
     }
     return out;
@@ -11768,6 +11788,7 @@ fn freeSearchRequest(alloc: std.mem.Allocator, req: *db_mod.types.SearchRequest)
     freeNamedGraphQueries(alloc, req.graph_queries);
     freeNamedGraphRetrievers(alloc, req.graph_retrievers);
     freeListFilters(alloc, req.list_filters);
+    if (req.relation_aggregations_json.len > 0) alloc.free(@constCast(req.relation_aggregations_json));
     if (req.graph_retrievers_json.len > 0) alloc.free(@constCast(req.graph_retrievers_json));
     freeNamedGraphMetricQueries(alloc, req.graph_metric_queries);
     if (req.graph_metric_rerank) |rerank| {
@@ -11852,6 +11873,50 @@ fn parseListFiltersAlloc(alloc: std.mem.Allocator, body: []const u8) ![]const db
         try out.append(alloc, .{ .list = list, .filter_query_json = json });
     }
     return try out.toOwnedSlice(alloc);
+}
+
+const max_relation_aggregations = 32;
+
+/// Parses `_relation_aggregations`: `{name: {"from": <result set>,
+/// "aggregation": {...}}}`. Each aggregation parses as an ordinary one; the
+/// coordinator runs it over the named relation's members.
+fn parseRelationAggregationsAlloc(alloc: std.mem.Allocator, body: []const u8, sources: *db_mod.types.RelationAggregationSources) ![]const u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const relations = parsed.value.object.get(query_shape.relation_aggregations_field) orelse return error.InvalidQueryRequest;
+    if (relations != .object or relations.object.count() == 0 or relations.object.count() > max_relation_aggregations) return error.InvalidQueryRequest;
+    for (relations.object.values()) |relation| {
+        if (relation != .object or relation.object.count() != 2) return error.InvalidQueryRequest;
+        const from = relation.object.get("from") orelse return error.InvalidQueryRequest;
+        if (from != .string) return error.InvalidQueryRequest;
+        const ref = from.string;
+        if (std.mem.eql(u8, ref, "$candidates")) {
+            sources.candidates = true;
+        } else if (std.mem.eql(u8, ref, "$fused_results")) {
+            sources.fused = true;
+        } else if (std.mem.eql(u8, ref, "$full_text_results") or
+            std.mem.eql(u8, ref, "$embeddings_results") or
+            std.mem.startsWith(u8, ref, "$full_text_results.") or
+            std.mem.startsWith(u8, ref, "$aknn_results.") or
+            std.mem.startsWith(u8, ref, "$retriever_results."))
+        {
+            sources.retrievers = true;
+        } else if (!std.mem.eql(u8, ref, "$query_results") and !std.mem.startsWith(u8, ref, "$graph_results.")) {
+            return error.InvalidQueryRequest;
+        }
+        const aggregation = relation.object.get("aggregation") orelse return error.InvalidQueryRequest;
+        if (aggregation != .object) return error.InvalidQueryRequest;
+    }
+    // Every aggregation must be one the ordinary parser accepts.
+    var aggregations = std.json.ObjectMap.empty;
+    defer aggregations.deinit(alloc);
+    var it = relations.object.iterator();
+    while (it.next()) |entry| try aggregations.put(alloc, entry.key_ptr.*, entry.value_ptr.object.get("aggregation").?);
+    const aggregations_json = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = aggregations }, .{});
+    defer alloc.free(aggregations_json);
+    const requests = try parseAggregationRequestsJson(alloc, aggregations_json);
+    freeAggregationRequests(alloc, requests);
+    return try std.json.Stringify.valueAlloc(alloc, relations, .{});
 }
 
 fn freeListFilters(alloc: std.mem.Allocator, items: []const db_mod.types.ListFilter) void {
@@ -12945,6 +13010,7 @@ const internal_shard_field_names = [_][]const u8{
     "_projection_source_fields",
     "_distributed_text_stats",
     "native_doc_id_constraints",
+    "_authorization_filter_query_json",
     "_filter_query_json",
     "_exclusion_query_json",
     "_filter_predicate",
@@ -12963,6 +13029,7 @@ const internal_shard_field_names = [_][]const u8{
     query_shape.full_text_queries_field,
     query_shape.graph_retrievers_field,
     query_shape.list_filters_field,
+    query_shape.relation_aggregations_field,
     "_hierarchy_parent_admitted",
     "_defer_hierarchy_child_hydration",
     "_require_algebraic_filter_resolution",
@@ -13006,6 +13073,7 @@ fn isStageLoweringField(name: []const u8) bool {
         std.mem.eql(u8, name, query_shape.full_text_queries_field) or
         std.mem.eql(u8, name, query_shape.graph_retrievers_field) or
         std.mem.eql(u8, name, query_shape.list_filters_field) or
+        std.mem.eql(u8, name, query_shape.relation_aggregations_field) or
         std.mem.eql(u8, name, query_shape.rerank_order_field);
 }
 
@@ -13295,6 +13363,7 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "_projection_source_fields",
         "_distributed_text_stats",
         "native_doc_id_constraints",
+        "_authorization_filter_query_json",
         "_filter_query_json",
         "_exclusion_query_json",
         "_filter_predicate",
@@ -13313,6 +13382,7 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         query_shape.full_text_queries_field,
         query_shape.graph_retrievers_field,
         query_shape.list_filters_field,
+        query_shape.relation_aggregations_field,
         "_hierarchy_parent_admitted",
         "_defer_hierarchy_child_hydration",
         "_require_algebraic_filter_resolution",
@@ -13663,6 +13733,9 @@ fn parseInternalFilterQueryJsonAlloc(
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
     const object = parsed.value.object;
+    if (object.get("_authorization_filter_query_json")) |value| {
+        req.authorization_filter_query_json = try parseInternalFilterJsonStringAlloc(alloc, value);
+    }
     inline for (.{
         .{ "_filter_predicate", "_filter_query_json", "filter_query_json", "filter", StructuredClauseMode.all },
         .{ "_exclusion_predicate", "_exclusion_query_json", "exclusion_query_json", "exclusion", StructuredClauseMode.any },

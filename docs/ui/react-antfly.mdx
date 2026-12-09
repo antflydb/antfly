@@ -930,9 +930,10 @@ function MyComponent() {
         query: 'how does raft work',
         queries: [{
           table: 'docs',
-          semantic_search: 'how does raft work',
-          fields: ['content'],
-          indexes: ['embeddings']
+          retrievers: {
+            meaning: { semantic: { index: 'embeddings', text: 'how does raft work' } }
+          },
+          fields: ['content']
         }],
         generator: {
           provider: 'ollama',

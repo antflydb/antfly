@@ -286,7 +286,7 @@ call rather than as model-specific eager helpers.
 The resident-execution policy is: Metal partition boundary outputs stay
 device-resident until the final caller readback, and shared cross-device
 transfers into Metal explicitly upload into private Metal buffers rather than
-materializing to host in between. `TERMITE_GRAPH_EXECUTOR_STATS=1` prints
+materializing to host in between. `ANTFLY_GRAPH_EXECUTOR_STATS=1` prints
 per-run counters (command dispatches, interpreter fallbacks,
 runtime/cross-device transfers, device-resident outputs, host materialized
 outputs, and boundary output materializations) from the shared `MultiExecutor`
@@ -337,10 +337,10 @@ softmax, and quant linear are routed through the graph executor.
 
 | Variable | Effect |
 |---|---|
-| `TERMITE_GRAPH_EXECUTOR_STATS=1` | Prints `MultiExecutor` per-run counters: command dispatches, interpreter fallbacks, runtime/cross-device transfers, device-resident outputs, host materialized outputs, boundary output materializations, and Metal graph-plan slot/byte reservations. Real direct CLI paths that bypass `MultiExecutor` (`termite.generate`, `termite.embed`) report an explicit bypass line instead of zero stats. |
-| `TERMITE_GRAPH_MODE=1` | Routes ordinary single-device traced graph replay through `MultiExecutor` instead of the interpreter replay path; combine with `TERMITE_GRAPH_EXECUTOR_STATS=1` to see real graph executor stats for the full traced graph. |
-| `TERMITE_METAL_DISABLE_Q8_MM=1` | Forces Q8_0 rows >= 9 back onto the verified small-batch/MMV paths for bisection; the default path enables tiled Q8_0 `mul_mm`. |
-| `TERMITE_METAL_DISABLE_Q8_PAIR_ACTIVATION_MM=1` | Forces the split gate/up path instead of the default-on fused Q8_0 gate/up activation MM kernel, for bisection. |
+| `ANTFLY_GRAPH_EXECUTOR_STATS=1` | Prints `MultiExecutor` per-run counters: command dispatches, interpreter fallbacks, runtime/cross-device transfers, device-resident outputs, host materialized outputs, boundary output materializations, and Metal graph-plan slot/byte reservations. Real direct CLI paths that bypass `MultiExecutor` (`termite.generate`, `termite.embed`) report an explicit bypass line instead of zero stats. |
+| `ANTFLY_GRAPH_MODE=1` | Routes ordinary single-device traced graph replay through `MultiExecutor` instead of the interpreter replay path; combine with `ANTFLY_GRAPH_EXECUTOR_STATS=1` to see real graph executor stats for the full traced graph. |
+| `ANTFLY_METAL_DISABLE_Q8_MM=1` | Forces Q8_0 rows >= 9 back onto the verified small-batch/MMV paths for bisection; the default path enables tiled Q8_0 `mul_mm`. |
+| `ANTFLY_METAL_DISABLE_Q8_PAIR_ACTIVATION_MM=1` | Forces the split gate/up path instead of the default-on fused Q8_0 gate/up activation MM kernel, for bisection. |
 
 ## Native Direct Quant Kernel Coverage
 
@@ -644,13 +644,13 @@ unlock and how close they are to already-covered paths.
 
 - Make graph execution the default hot path where it is at least as reliable
   and fast as the direct runtime path. Generation keeps the eager/direct
-  runtime default unless `TERMITE_GRAPH_MODE`, an explicit compiled partition
+  runtime default unless `ANTFLY_GRAPH_MODE`, an explicit compiled partition
   backend, or a graph-runtime option selects the graph path; embedding
   similarly reports a direct-runtime bypass when no graph runtime strategy is
   requested.
 - Broaden real-model graph-mode smokes for Metal and WebGPU. Focused graph
   executor and browser smokes cover the promoted command families, but full
-  model layouts should be exercised under `TERMITE_GRAPH_EXECUTOR_STATS=1` so
+  model layouts should be exercised under `ANTFLY_GRAPH_EXECUTOR_STATS=1` so
   regressions show up as unexpected interpreter fallbacks, boundary
   materializations, or direct-runtime bypasses.
 - Continue the Metal FFN precision migration: command plans distinguish f32

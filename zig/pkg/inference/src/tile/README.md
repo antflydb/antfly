@@ -206,7 +206,7 @@ default baseline x86-64 target (no AVX/FMA) is about 15x slower.
 ### The Metal hook
 
 `whisper_logits.zig` keeps the ABI of the hand-written
-`termite_whisper_logits_partials`, so on Metal it can replace that pipeline
+`antfly_whisper_logits_partials`, so on Metal it can replace that pipeline
 (`ANTFLY_TILE_WHISPER_LOGITS=1`, built as its own library, falls back on
 failure). The model kernels are generated for Metal and CUDA but no runtime
 launches them yet; the OpenCL harness is the host-side reference for doing so.

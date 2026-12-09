@@ -1895,7 +1895,7 @@ test "gemma4 lora initializer frontend uses real EVA LoRA-GA and LoftQ paths" {
 
 test "gemma4 bootstrap EVA and LoRA-GA require and consume stats files" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_gemma4_real_initializer_stats_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gemma4_real_initializer_stats_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     try std.Io.Dir.cwd().createDirPath(compat.testingIo(), root);
@@ -1964,7 +1964,7 @@ test "gemma4 bootstrap EVA and LoRA-GA require and consume stats files" {
 
 test "gemma4 moe expert preset targets only expert parameter tensors" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_gemma4_moe_expert_targets_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_gemma4_moe_expert_targets_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     try std.Io.Dir.cwd().createDirPath(compat.testingIo(), root);

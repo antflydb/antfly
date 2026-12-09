@@ -1,0 +1,684 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! GLiDE paths of `CudaCompute`.
+//!
+//! Only GLiDE-specific dispatch, caches and their tests live here. The
+//! model-independent backend stays in `cuda_compute.zig`, which aliases the
+//! entry points that the vtable and other files reach.
+
+const buffer_mod = @import("../../../buffer.zig");
+const linalg = @import("inference_linalg");
+const ops = @import("../../../../ops.zig");
+const platform = @import("antfly_platform");
+const std = @import("std");
+const tensor_mod = @import("../../../../../backends/tensor.zig");
+const cuda_compute = @import("../../../cuda_compute.zig");
+const CudaCompute = cuda_compute.CudaCompute;
+const CT = cuda_compute.CT;
+const CudaTensor = cuda_compute.CudaTensor;
+const OwnedF32Output = cuda_compute.OwnedF32Output;
+const SourceLinearTemporary = cuda_compute.SourceLinearTemporary;
+const allocDecoderOperationScratch = cuda_compute.allocDecoderOperationScratch;
+const allocOperationScratch = cuda_compute.allocOperationScratch;
+const allocUninitF32ShapeOp = cuda_compute.allocUninitF32ShapeOp;
+const checkedMul = cuda_compute.checkedMul;
+const copyFromDeviceTracked = cuda_compute.copyFromDeviceTracked;
+const cublasLtWorkspace = cuda_compute.cublasLtWorkspace;
+const encoderLocalAttention = cuda_compute.encoderLocalAttention;
+const ensureCount = cuda_compute.ensureCount;
+const ensureF32 = cuda_compute.ensureF32;
+const freeTensor = cuda_compute.freeTensor;
+const releaseDeviceBuffer = cuda_compute.releaseDeviceBuffer;
+const sliceRows2DOp = cuda_compute.sliceRows2DOp;
+const tensorFromCt = cuda_compute.tensorFromCt;
+const uploadTempU32 = cuda_compute.uploadTempU32;
+
+/// GLiDE state carried by `CudaCompute.glide`.
+pub const State = struct {
+    cuda: bool = false,
+    attention: @import("attention.zig").Module = .{},
+    delta: @import("delta.zig").Module = .{},
+    activation: @import("activation.zig").Module = .{},
+    request_shape: ?[3]usize = null,
+};
+
+/// GLiDE's four independent DeltaNet projections consume the same input.
+/// Stage it once without concatenating weights or changing GEMM arithmetic.
+pub fn glideDeltaProjections(cb: *const ops.ComputeBackend, input_ct: CT, weights: [4]CT, rows: usize, hidden: usize) !?[4]CT {
+    if (cb.kind() != .cuda) return null;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    if (!self.glide.cuda or self.strict_f32_weights or self.cublaslt == null or
+        rows < 256 or rows > 16384 or (hidden != 1024 and hidden != 2048) or
+        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+        platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_SHARED_PROJECTIONS")) return null;
+    const input = tensorFromCt(input_ct);
+    try ensureF32(input);
+    try ensureCount(input, rows * hidden);
+    if (input.buffer.ptr == 0 or input.buffer.len < rows * hidden * 4) return error.InvalidShape;
+    const widths = [_]usize{ 6144, 2048, 16, 16 };
+    for (weights, widths) |weight_ct, width| {
+        const weight = tensorFromCt(weight_ct);
+        if (weight.quant_type != null or weight.dtype != .f16) return null;
+        try ensureCount(weight, hidden * width);
+        if (weight.buffer.ptr == 0 or weight.buffer.len < hidden * width * 2) return error.InvalidShape;
+    }
+    var staged = try allocDecoderOperationScratch(self, rows, try checkedMul(try checkedMul(rows, hidden), 2));
+    defer releaseDeviceBuffer(self, &staged);
+    var result: [4]CT = undefined;
+    var initialized: usize = 0;
+    errdefer for (result[0..initialized]) |value| cb.free(value);
+    try self.kernels.launchF32ToF16(&self.ctx, staged, input.buffer, rows * hidden);
+    for (weights, widths, &result) |weight, width, *out| {
+        out.* = (try allocUninitF32ShapeOp(self, &.{ @intCast(rows), @intCast(width) })).?;
+        initialized += 1;
+        try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, tensorFromCt(out.*).buffer, staged, tensorFromCt(weight).buffer, cublasLtWorkspace(self), rows, hidden, width);
+        self.stats.f16_cublaslt_linear_calls += 1;
+    }
+    self.stats.f16_cublaslt_activation_staging_calls += 1;
+    return result;
+}
+
+pub fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
+    if (!self.glide.cuda or self.strict_f32_weights or self.cublaslt == null or
+        platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_TILED_FFN") or
+        request.activation != .silu or request.rows == 0 or request.rows > 40000 or
+        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
+    const rows = request.rows;
+    const hidden = request.hidden_size;
+    const intermediate = request.intermediate_size;
+    if (!((hidden == 1024 and intermediate == 3584) or (hidden == 2048 and intermediate == 6144))) return null;
+    const input = tensorFromCt(request.input);
+    try ensureF32(input);
+    const input_count = try checkedMul(rows, hidden);
+    try ensureCount(input, input_count);
+    if (input.buffer.ptr == 0 or input.buffer.len < input_count * 4) return error.InvalidShape;
+    const gate = tensorFromCt(request.gate_weight);
+    const up = tensorFromCt(request.up_weight);
+    const down = tensorFromCt(request.down_weight);
+    const weight_count = hidden * intermediate;
+    for ([_]*const CudaTensor{ gate, up, down }) |weight| {
+        if (weight.quant_type != null or weight.dtype != .f16) return null;
+        try ensureCount(weight, weight_count);
+        if (weight.buffer.ptr == 0 or weight.buffer.len < weight_count * 2) return error.InvalidShape;
+    }
+    // Scratch is bounded by a row tile, independent of packed batch length.
+    // Gate/up share one input conversion and the F32 activation never escapes.
+    // Larger decoder weights exceed L4's cache; larger row tiles amortize
+    // their reads while keeping the activation workspace explicitly bounded.
+    const configured_tile = platform.env.getenvUsize("ANTFLY_GLIDE_CUDA_FFN_TILE_ROWS") orelse 4096;
+    if (configured_tile == 0 or configured_tile > 4096) return error.InvalidShape;
+    const tile = @min(rows, configured_tile);
+    const layout = try CudaCompute.DenseFfnProgram.Layout.init(tile, hidden, intermediate, 0);
+    const capture = if (self.execution_scope != null) try SourceLinearTemporary.preflightCapture(self) else false;
+    var output = try OwnedF32Output.alloc2(self, rows, hidden, input_count);
+    defer output.deinit();
+    var temporary = try SourceLinearTemporary.acquireCachedOrDeclared(self, layout.scratch_bytes, capture);
+    defer temporary.deinit(self);
+    const staged = try temporary.bank.borrowRange(0, tile * hidden * @sizeOf(f16));
+    const activated = try temporary.bank.borrowRange(0, tile * intermediate * @sizeOf(f16));
+    const gate_values = try temporary.bank.borrowRange(layout.gate_offset, tile * intermediate * @sizeOf(f32));
+    const up_values = try temporary.bank.borrowRange(layout.up_offset, gate_values.len);
+    const workspace = cublasLtWorkspace(self);
+    var first: usize = 0;
+    while (first < rows) : (first += tile) {
+        const count = @min(tile, rows - first);
+        const source = try input.buffer.borrowRange(first * hidden * 4, count * hidden * 4);
+        const target = try output.buffer.borrowRange(first * hidden * 4, count * hidden * 4);
+        try self.kernels.launchF32ToF16(&self.ctx, staged, source, count * hidden);
+        try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, gate_values, staged, gate.buffer, workspace, count, hidden, intermediate);
+        try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, up_values, staged, up.buffer, workspace, count, hidden, intermediate);
+        try self.glide.activation.run(&self.ctx, .{ activated.ptr, gate_values.ptr, up_values.ptr }, @intCast(count * intermediate));
+        try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, target, activated, down.buffer, workspace, count, intermediate, hidden);
+        self.stats.f16_cublaslt_activation_staging_calls += 1;
+        self.stats.f16_cublaslt_linear_calls += 3;
+        self.stats.launch_elementwise += 1;
+    }
+    return output.intoTensor();
+}
+
+/// GLiDE's encoder projects packed rows, then reuses the existing local/global
+/// ModernBERT kernels independently for each row. A pruned query is staged at
+/// its original position, preserving the same local-window semantics.
+pub fn glideEncoderSegmentAttention(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *const ops.SegmentAttention) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.glide.cuda or request.head_dim != 64) return null;
+    const r = request.*;
+    if (r.queries == 0 or r.keys == 0 or r.num_heads == 0 or
+        r.ranges.len != try checkedMul(r.queries, 6) or
+        r.query_positions.len != r.queries or r.key_positions.len != r.keys) return error.InvalidShape;
+    const width = try checkedMul(r.num_heads, 64);
+    if (width > std.math.maxInt(i32) or r.queries > std.math.maxInt(i32) or r.keys > std.math.maxInt(i32)) return error.InvalidShape;
+    for ([_]CT{ q, k, v }, [_]usize{ r.queries, r.keys, r.keys }) |input, rows| {
+        const count = try checkedMul(rows, width);
+        try ensureF32(tensorFromCt(input));
+        try ensureCount(tensorFromCt(input), count);
+        if (tensorFromCt(input).buffer.ptr == 0 or tensorFromCt(input).buffer.len < try checkedMul(count, 4)) return error.InvalidShape;
+    }
+    // Validate every row before submitting any work. General tree masks keep
+    // the existing fallback; the encoder's row layout is contiguous.
+    var first: usize = 0;
+    while (first < r.queries) {
+        const ranges = r.ranges[first * 6 ..][0..6];
+        for (0..3) |i| if (ranges[i * 2] > ranges[i * 2 + 1] or ranges[i * 2 + 1] > r.keys) return error.InvalidShape;
+        if (ranges[0] >= ranges[1] or ranges[1] > r.keys) return error.InvalidShape;
+        if (ranges[2] != ranges[3] or ranges[4] != ranges[5]) return null;
+        var end = first + 1;
+        while (end < r.queries and std.mem.eql(u32, ranges, r.ranges[end * 6 ..][0..6])) : (end += 1) {}
+        const length = ranges[1] - ranges[0];
+        if (length > 8192) return null;
+        if (end - first != length and end - first != 1) return null;
+        for (r.key_positions[ranges[0]..ranges[1]], 0..) |position, i| if (position != i) return error.InvalidShape;
+        for (r.query_positions[first..end], 0..) |position, i| {
+            if (position < 0 or position >= length) return error.InvalidShape;
+            if (end - first != 1 and position != i) return error.InvalidShape;
+        }
+        first = end;
+    }
+    const output = (try allocUninitF32ShapeOp(self, &.{ @intCast(r.queries), @intCast(width) })).?;
+    errdefer freeTensor(self, output);
+    first = 0;
+    while (first < r.queries) {
+        const ranges = r.ranges[first * 6 ..][0..6];
+        var end = first + 1;
+        while (end < r.queries and std.mem.eql(u32, ranges, r.ranges[end * 6 ..][0..6])) : (end += 1) {}
+        const length = ranges[1] - ranges[0];
+        const q_view = try sliceRows2DOp(self, q, first, end - first, width);
+        defer freeTensor(self, q_view);
+        const k_view = try sliceRows2DOp(self, k, ranges[0], length, width);
+        defer freeTensor(self, k_view);
+        const v_view = try sliceRows2DOp(self, v, ranges[0], length, width);
+        defer freeTensor(self, v_view);
+        const pruned = end - first != length;
+        const row_query = if (pruned) (try allocUninitF32ShapeOp(self, &.{ @intCast(length), @intCast(width) })).? else q_view;
+        defer if (pruned) freeTensor(self, row_query);
+        const readout: usize = @intCast(r.query_positions[first]);
+        if (pruned) {
+            try self.kernels.launchFillF32(&self.ctx, tensorFromCt(row_query).buffer, length * width, 0);
+            const target = try tensorFromCt(row_query).buffer.borrowRange(readout * width * 4, width * 4);
+            try copyFromDeviceTracked(self, target, tensorFromCt(q_view).buffer, width * 4);
+        }
+        const mask = try self.allocator.alloc(i64, length);
+        defer self.allocator.free(mask);
+        @memset(mask, 1);
+        const result = try encoderLocalAttention(self, row_query, k_view, v_view, mask, 1, length, r.num_heads, 64, @min(r.window, length));
+        defer freeTensor(self, result);
+        const bytes = (end - first) * width * 4;
+        const target = try tensorFromCt(output).buffer.borrowRange(first * width * 4, bytes);
+        const source = try tensorFromCt(result).buffer.borrowRange(if (pruned) readout * width * 4 else 0, bytes);
+        try copyFromDeviceTracked(self, target, source, bytes);
+        first = end;
+    }
+    return output;
+}
+
+const GlideDenseLayout = struct {
+    offsets: [6]usize,
+    sizes: [6]usize,
+    total: usize,
+    tile: usize,
+    padded_keys: usize,
+};
+
+fn glideDenseLayout(heads: usize, kv_heads: usize, keys: usize, queries: usize, limit: usize) !?GlideDenseLayout {
+    // Aligned K/V leading dimensions admit tensor-core GEMMs even for odd
+    // prompt lengths. Padding never participates in the softmax denominator.
+    const padded_keys = (try std.math.add(usize, keys, 15)) & ~@as(usize, 15);
+    const kv = try checkedMul(try checkedMul(kv_heads, padded_keys), 512);
+    const fixed = try checkedMul(kv, 2);
+    if (fixed >= limit) return null;
+    const per_query = try checkedMul(heads, try std.math.add(usize, 1536, try checkedMul(padded_keys, 6)));
+    // Reserve alignment slop for six independently aligned regions.
+    if (limit - fixed <= 1536) return null;
+    // Compact K/V and smaller long-prompt score tiles reduce cache pressure.
+    // Shorter contexts retain larger GEMMs to amortize launch overhead.
+    const tile_limit: usize = if (keys <= 3072) 256 else 128;
+    const tile = @min(@min(queries, tile_limit), (limit - fixed - 1536) / per_query);
+    if (tile == 0) return null;
+    const q = try checkedMul(try checkedMul(heads, tile), 512);
+    const scores = try checkedMul(try checkedMul(heads, tile), padded_keys);
+    var result = GlideDenseLayout{ .offsets = undefined, .sizes = .{ q, kv, kv, scores * 4, scores * 2, q * 2 }, .total = 0, .tile = tile, .padded_keys = padded_keys };
+    for (&result.offsets, result.sizes) |*offset, size| {
+        result.total = std.mem.alignForward(usize, result.total, 256);
+        offset.* = result.total;
+        result.total = try std.math.add(usize, result.total, size);
+    }
+    return result;
+}
+
+fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, request: *const ops.SegmentAttentionGrouped) !bool {
+    if (self.cublaslt == null or self.strict_f32_weights or platform.env.getenvBool("ANTFLY_GLIDE_CUDA_NO_DENSE_ATTENTION")) return false;
+    const a = request.visibility;
+    // The dense tiles cover a single contiguous bidirectional row. General
+    // disjoint visibility stays on the streaming kernel without an N^2 mask.
+    var maximum: usize = 0;
+    var row: usize = 0;
+    while (row < a.queries) {
+        const ranges = a.ranges[row * 6 ..][0..6];
+        if (ranges[0] == ranges[1] or ranges[2] != ranges[3] or ranges[4] != ranges[5]) return false;
+        var end = row + 1;
+        while (end < a.queries and std.mem.eql(u32, ranges, a.ranges[end * 6 ..][0..6])) : (end += 1) {}
+        const layout = (try glideDenseLayout(a.num_heads, request.num_kv_heads, ranges[1] - ranges[0], end - row, request.workspace_limit_bytes)) orelse return false;
+        maximum = @max(maximum, layout.total);
+        row = end;
+    }
+    var arena = try allocOperationScratch(self, maximum);
+    defer releaseDeviceBuffer(self, &arena);
+    row = 0;
+    while (row < a.queries) {
+        const ranges = a.ranges[row * 6 ..][0..6];
+        var end = row + 1;
+        while (end < a.queries and std.mem.eql(u32, ranges, a.ranges[end * 6 ..][0..6])) : (end += 1) {}
+        const keys = ranges[1] - ranges[0];
+        const layout = (try glideDenseLayout(a.num_heads, request.num_kv_heads, keys, end - row, request.workspace_limit_bytes)).?;
+        var buffers: [6]buffer_mod.DeviceBuffer = undefined;
+        for (&buffers, layout.offsets, layout.sizes) |*buf, offset, size| buf.* = try arena.borrowRange(offset, size);
+        var p = @import("attention.zig").DenseParams{
+            .q = tensorFromCt(q).buffer.ptr,
+            .k = tensorFromCt(k).buffer.ptr,
+            .v = tensorFromCt(v).buffer.ptr,
+            .out = tensorFromCt(output).buffer.ptr,
+            .qp = buffers[0].ptr,
+            .kp = buffers[1].ptr,
+            .vp = buffers[2].ptr,
+            .scores = buffers[3].ptr,
+            .probabilities = buffers[4].ptr,
+            .op = buffers[5].ptr,
+            .query_start = @intCast(row),
+            .key_start = ranges[0],
+            .queries = 0,
+            .keys = keys,
+            .heads = @intCast(a.num_heads),
+            .kv_heads = @intCast(request.num_kv_heads),
+            .scale = request.score_scale,
+            .padded_keys = @intCast(layout.padded_keys),
+        };
+        try self.glide.attention.dense(&self.ctx, 0, p);
+        var start = row;
+        while (start < end) : (start += layout.tile) {
+            if (request.control) |control| try control.check();
+            const count = @min(layout.tile, end - start);
+            p.query_start = @intCast(start);
+            p.queries = @intCast(count);
+            try self.glide.attention.dense(&self.ctx, 1, p);
+            // Query heads sharing one KV head are adjacent in the packed
+            // layout. Flatten them into GEMM rows so each KV matrix is stored
+            // once; score/output rows retain their original head order.
+            const group_rows = count * (a.num_heads / request.num_kv_heads);
+            const q_bytes = group_rows * 256 * 2;
+            const kv_bytes = layout.padded_keys * 256 * 2;
+            const score_bytes = group_rows * layout.padded_keys * 4;
+            const probability_bytes = score_bytes / 2;
+            const output_bytes = q_bytes * 2;
+            for (0..request.num_kv_heads) |head| {
+                const query = try buffers[0].borrowRange(head * q_bytes, q_bytes);
+                const key = try buffers[1].borrowRange(head * kv_bytes, kv_bytes);
+                const scores = try buffers[3].borrowRange(head * score_bytes, score_bytes);
+                try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, scores, query, key, cublasLtWorkspace(self), group_rows, 256, layout.padded_keys);
+            }
+            try self.glide.attention.dense(&self.ctx, 2, p);
+            for (0..request.num_kv_heads) |head| {
+                const probabilities = try buffers[4].borrowRange(head * probability_bytes, probability_bytes);
+                const value = try buffers[2].borrowRange(head * kv_bytes, kv_bytes);
+                const destination = try buffers[5].borrowRange(head * output_bytes, output_bytes);
+                try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, destination, probabilities, value, cublasLtWorkspace(self), group_rows, layout.padded_keys, 256);
+            }
+            try self.glide.attention.dense(&self.ctx, 3, p);
+        }
+        row = end;
+    }
+    return true;
+}
+
+pub fn glideSegmentAttentionGrouped(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *const ops.SegmentAttentionGrouped) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const a = request.visibility;
+    if (!self.glide.cuda) return null;
+    // This kernel implements global packed ranges, never causal or local masks.
+    if (a.head_dim != 256 or a.window != std.math.maxInt(u32) or request.metadata != null) return null;
+    if (a.queries == 0 or a.keys == 0 or a.num_heads == 0 or request.num_kv_heads == 0 or
+        a.num_heads % request.num_kv_heads != 0 or a.ranges.len != try checkedMul(a.queries, 6) or
+        !std.math.isFinite(request.score_scale)) return error.InvalidShape;
+    const work = try checkedMul(a.queries, a.num_heads);
+    if (work > std.math.maxInt(u32) - 3 or a.keys > std.math.maxInt(u32)) return error.InvalidShape;
+    for (0..a.queries) |row| {
+        var previous: u32 = 0;
+        for (0..3) |segment| {
+            const begin = a.ranges[row * 6 + segment * 2];
+            const end = a.ranges[row * 6 + segment * 2 + 1];
+            if (begin > end or end > a.keys) return error.InvalidShape;
+            if (begin != end) {
+                if (begin < previous) return error.InvalidShape;
+                previous = end;
+            }
+        }
+    }
+    const count = try checkedMul(work, 256);
+    const kv_count = try checkedMul(try checkedMul(a.keys, request.num_kv_heads), 256);
+    if (count > std.math.maxInt(u32) or kv_count > std.math.maxInt(u32) or
+        a.queries > std.math.maxInt(i32) or a.num_heads > std.math.maxInt(i32) / 256) return error.InvalidShape;
+    for ([_]CT{ q, k, v }, [_]usize{ count, kv_count, kv_count }) |input, expected| {
+        try ensureF32(tensorFromCt(input));
+        try ensureCount(tensorFromCt(input), expected);
+        if (tensorFromCt(input).buffer.ptr == 0 or tensorFromCt(input).buffer.len < try checkedMul(expected, 4)) return error.InvalidShape;
+    }
+    if (request.control) |control| try control.check();
+    const shape = [_]i32{ @intCast(a.queries), @intCast(a.num_heads * 256) };
+    const output = (try allocUninitF32ShapeOp(self, &shape)).?;
+    errdefer freeTensor(self, output);
+    if (try glideDenseAttention(self, q, k, v, output, request)) {
+        if (request.control) |control| try control.check();
+        return output;
+    }
+    const ranges = try uploadTempU32(self, a.ranges);
+    try self.glide.attention.run(&self.ctx, .{
+        .q = tensorFromCt(q).buffer.ptr,
+        .k = tensorFromCt(k).buffer.ptr,
+        .v = tensorFromCt(v).buffer.ptr,
+        .out = tensorFromCt(output).buffer.ptr,
+        .ranges = ranges.ptr,
+        .queries = @intCast(a.queries),
+        .heads = @intCast(a.num_heads),
+        .kv_heads = @intCast(request.num_kv_heads),
+        .scale = request.score_scale,
+    }, !self.strict_f32_weights);
+    self.stats.launch_other += 1;
+    if (request.control) |control| try control.check();
+    return output;
+}
+
+test "GLiDE CUDA shared projection staging matches independent projections" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    compute.glide.cuda = true;
+    const cb = compute.computeBackend();
+    const rows = 257;
+    const widths = [_]usize{ 6144, 2048, 16, 16 };
+    for ([_]usize{ 1024, 2048 }) |hidden| {
+        const data = try a.alloc(f32, rows * hidden);
+        defer a.free(data);
+        for (data, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 997)) * 0.079);
+        const input = try cb.fromFloat32Shape(data, &.{ rows, @intCast(hidden) });
+        defer cb.free(input);
+        var weights: [4]CT = undefined;
+        var loaded: usize = 0;
+        defer for (weights[0..loaded]) |weight| cb.free(weight);
+        for (widths, 0..) |width, index| {
+            const values = try a.alloc(f16, hidden * width);
+            defer a.free(values);
+            for (values, 0..) |*value, i| value.* = @floatCast(@sin(@as(f32, @floatFromInt((i * 7 + index) % 997)) * 0.71) * 0.025);
+            var name_buf: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "glide-projection-{d}-{d}", .{ hidden, index });
+            const shape = [_]i64{ @intCast(width), @intCast(hidden) };
+            const tensor = tensor_mod.Tensor{ .data = std.mem.sliceAsBytes(values), .dtype = .f16, .shape = &shape, .name = name, .allocator = a, .owns_data = false, .owns_shape = false };
+            try compute.insertGlideWeightFromTensor(try a.dupe(u8, name), &tensor);
+        }
+        // Resident tensor pointers are stable after model loading finishes;
+        // insertion can grow the map, so acquire them only after all inserts.
+        for (&weights, 0..) |*weight, index| {
+            var name_buf: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "glide-projection-{d}-{d}", .{ hidden, index });
+            weight.* = try cb.getWeight(name);
+            loaded += 1;
+        }
+        const actual = (try CudaCompute.glideDeltaProjections(&cb, input, weights, rows, hidden)).?;
+        defer for (actual) |value| cb.free(value);
+        for (weights, widths, actual) |weight, width, got| {
+            const expected = try cb.linearNoBias(input, weight, rows, hidden, width);
+            defer cb.free(expected);
+            const want_values = try cb.toFloat32(expected, a);
+            defer a.free(want_values);
+            const got_values = try cb.toFloat32(got, a);
+            defer a.free(got_values);
+            for (want_values, got_values) |want, value| try std.testing.expectApproxEqAbs(want, value, 1e-5);
+        }
+        const launches = compute.ctx.stats.kernel_launches;
+        var bad = tensorFromCt(input).*;
+        bad.buffer.len -= 4;
+        try std.testing.expectError(error.InvalidShape, CudaCompute.glideDeltaProjections(&cb, @ptrCast(&bad), weights, rows, hidden));
+        compute.strict_f32_weights = true;
+        try std.testing.expect((try CudaCompute.glideDeltaProjections(&cb, input, weights, rows, hidden)) == null);
+        compute.strict_f32_weights = false;
+        try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
+    }
+}
+
+test "GLiDE CUDA packed encoder preserves local global and pruned row attention" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    compute.glide.cuda = true;
+    compute.gliner.encoder_attention = true;
+    const cb = compute.computeBackend();
+    const keys = 38;
+    const heads = 2;
+    const width = heads * 64;
+    var q: [keys * width]f32 = undefined;
+    var k: [keys * width]f32 = undefined;
+    var v: [keys * width]f32 = undefined;
+    for (&q, &k, &v, 0..) |*query, *key, *value, i| {
+        query.* = @sin(@as(f32, @floatFromInt(i)) * 0.037);
+        key.* = @cos(@as(f32, @floatFromInt(i)) * 0.019);
+        value.* = @sin(@as(f32, @floatFromInt(i)) * 0.021);
+    }
+    var ranges: [keys * 6]u32 = undefined;
+    var positions: [keys]i32 = undefined;
+    for (0..keys) |i| {
+        ranges[i * 6 ..][0..6].* = if (i < 5) .{ 0, 5, 0, 0, 0, 0 } else .{ 5, keys, 0, 0, 0, 0 };
+        positions[i] = @intCast(if (i < 5) i else i - 5);
+    }
+    const kc = try cb.fromFloat32Shape(&k, &.{ keys, width });
+    defer cb.free(kc);
+    const vc = try cb.fromFloat32Shape(&v, &.{ keys, width });
+    defer cb.free(vc);
+    for ([_]bool{ false, true }) |pruned| {
+        const queries: usize = if (pruned) 2 else keys;
+        var compact_q: [2 * width]f32 = undefined;
+        @memcpy(compact_q[0..width], q[2 * width ..][0..width]);
+        @memcpy(compact_q[width..], q[37 * width ..][0..width]);
+        const q_data: []const f32 = if (pruned) &compact_q else &q;
+        const compact_ranges = ranges[2 * 6 ..][0..6].* ++ ranges[37 * 6 ..][0..6].*;
+        const compact_positions = [_]i32{ 2, 32 };
+        const qc = try cb.fromFloat32Shape(q_data, &.{ @intCast(queries), width });
+        defer cb.free(qc);
+        for ([_]u32{ 2, std.math.maxInt(u32) }) |window| {
+            const request = ops.SegmentAttention{
+                .ranges = if (pruned) &compact_ranges else &ranges,
+                .query_positions = if (pruned) &compact_positions else &positions,
+                .key_positions = &positions,
+                .window = window,
+                .queries = queries,
+                .keys = keys,
+                .num_heads = heads,
+                .head_dim = 64,
+            };
+            const expected = try linalg.segmentAttentionHost(a, q_data, &k, &v, request.ranges, request.query_positions, &positions, window, queries, keys, heads, 64);
+            defer a.free(expected);
+            for ([_]bool{ false, true }) |mixed| {
+                compute.gliner.mixed_attention = mixed;
+                const output = (try glideEncoderSegmentAttention(&compute, qc, kc, vc, &request)).?;
+                defer cb.free(output);
+                const actual = try cb.toFloat32(output, a);
+                defer a.free(actual);
+                for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, if (mixed) @as(f32, 2e-3) else 3e-6);
+            }
+            const launches = compute.ctx.stats.kernel_launches;
+            positions[keys - 1] = -1;
+            try std.testing.expectError(error.InvalidShape, glideEncoderSegmentAttention(&compute, qc, kc, vc, &request));
+            positions[keys - 1] = 32;
+            var truncated = tensorFromCt(kc).*;
+            truncated.buffer.len -= 4;
+            try std.testing.expectError(error.InvalidShape, glideEncoderSegmentAttention(&compute, qc, @ptrCast(&truncated), vc, &request));
+            compute.glide.cuda = false;
+            try std.testing.expect((try glideEncoderSegmentAttention(&compute, qc, kc, vc, &request)) == null);
+            compute.glide.cuda = true;
+            try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
+        }
+    }
+}
+
+test "GLiDE CUDA dense attention workspace remains bounded" {
+    const limit = 256 * 1024 * 1024;
+    for ([_]usize{ 1, 17, 129, 5129, 16384, 40000 }) |n| {
+        const layout = (try glideDenseLayout(8, 2, n, n, limit)).?;
+        try std.testing.expectEqual(@as(usize, 0), layout.padded_keys % 16);
+        try std.testing.expect(layout.padded_keys >= n and layout.padded_keys - n < 16);
+        try std.testing.expect(layout.total <= limit and layout.tile > 0 and layout.tile <= (if (n <= 3072) @as(usize, 256) else 128));
+        try std.testing.expectEqual(2 * layout.padded_keys * 256 * @sizeOf(f16), layout.sizes[1]);
+        try std.testing.expectEqual(layout.sizes[1], layout.sizes[2]);
+        for (layout.offsets, layout.sizes, 0..) |offset, size, i| {
+            try std.testing.expectEqual(@as(usize, 0), offset % 256);
+            try std.testing.expect(offset + size <= layout.total);
+            if (i > 0) try std.testing.expect(offset >= layout.offsets[i - 1] + layout.sizes[i - 1]);
+        }
+    }
+    try std.testing.expect((try glideDenseLayout(8, 8, 40000, 40000, limit)) == null);
+    try std.testing.expect((try glideDenseLayout(8, 2, 33, 17, 1024)) == null);
+}
+
+test "GLiDE CUDA compact attention preserves KV groups and query tile tails" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    compute.glide.cuda = true;
+    const cb = compute.computeBackend();
+    const queries = 259;
+    const keys = 257;
+    const heads = 8;
+    const dim = 256;
+    const q = try a.alloc(f32, queries * heads * dim);
+    defer a.free(q);
+    for (q, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i % 1319)) * 0.037) * 0.2;
+    const qc = try cb.fromFloat32Shape(q, &.{ queries, heads * dim });
+    defer cb.free(qc);
+    var ranges: [queries * 6]u32 = @splat(0);
+    for (0..queries) |row| {
+        ranges[row * 6] = if (row < 257) 1 else 3;
+        ranges[row * 6 + 1] = if (row < 257) 256 else 36;
+    }
+    const qp: [queries]i32 = @splat(0);
+    const kp: [keys]i32 = @splat(0);
+    for ([_]usize{ 1, 2, 8 }) |kv_heads| {
+        const k = try a.alloc(f32, keys * kv_heads * dim);
+        defer a.free(k);
+        const v = try a.alloc(f32, k.len);
+        defer a.free(v);
+        for (k, v, 0..) |*key, *value, i| {
+            key.* = @cos(@as(f32, @floatFromInt(i % 1999)) * 0.019) * 0.3;
+            value.* = @sin(@as(f32, @floatFromInt(i % 1733)) * 0.021);
+        }
+        const kc = try cb.fromFloat32Shape(k, &.{ keys, @intCast(kv_heads * dim) });
+        defer cb.free(kc);
+        const vc = try cb.fromFloat32Shape(v, &.{ keys, @intCast(kv_heads * dim) });
+        defer cb.free(vc);
+        const request = ops.SegmentAttentionGrouped{ .visibility = .{
+            .ranges = &ranges,
+            .query_positions = &qp,
+            .key_positions = &kp,
+            .queries = queries,
+            .keys = keys,
+            .num_heads = heads,
+            .head_dim = dim,
+        }, .num_kv_heads = kv_heads, .score_scale = 0.0625 };
+        compute.strict_f32_weights = true;
+        const reference = (try glideSegmentAttentionGrouped(&compute, qc, kc, vc, &request)).?;
+        defer cb.free(reference);
+        compute.strict_f32_weights = false;
+        const output = (try glideSegmentAttentionGrouped(&compute, qc, kc, vc, &request)).?;
+        defer cb.free(output);
+        const expected = try cb.toFloat32(reference, a);
+        defer a.free(expected);
+        const actual = try cb.toFloat32(output, a);
+        defer a.free(actual);
+        for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 2e-3);
+    }
+}
+
+test "GLiDE CUDA grouped attention matches dense oracle and rejects invalid work before launch" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    compute.glide.cuda = true;
+    const cb = compute.computeBackend();
+    const queries = 3;
+    const keys = 36;
+    const heads = 8;
+    const kv_heads = 2;
+    const dim = 256;
+    const q = try a.alloc(f32, queries * heads * dim);
+    defer a.free(q);
+    const k = try a.alloc(f32, keys * kv_heads * dim);
+    defer a.free(k);
+    const v = try a.alloc(f32, k.len);
+    defer a.free(v);
+    for (q, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i)) * 0.037);
+    for (k, v, 0..) |*key, *value, i| {
+        key.* = @cos(@as(f32, @floatFromInt(i)) * 0.019);
+        value.* = @sin(@as(f32, @floatFromInt(i)) * 0.021);
+    }
+    const expanded_k = try a.alloc(f32, keys * heads * dim);
+    defer a.free(expanded_k);
+    const expanded_v = try a.alloc(f32, expanded_k.len);
+    defer a.free(expanded_v);
+    for (0..keys) |row| for (0..heads) |h| {
+        const source = (row * kv_heads + h / 4) * dim;
+        const target = (row * heads + h) * dim;
+        @memcpy(expanded_k[target..][0..dim], k[source..][0..dim]);
+        @memcpy(expanded_v[target..][0..dim], v[source..][0..dim]);
+    };
+    var ranges = [_]u32{ 0, 1, 0, 0, 0, 0, 1, 34, 0, 0, 0, 0, 34, 36, 0, 0, 0, 0 };
+    const qp = [_]i32{ 0, 32, 1 };
+    const kp: [keys]i32 = @splat(0);
+    const expected = try linalg.segmentAttentionHost(a, q, expanded_k, expanded_v, &ranges, &qp, &kp, std.math.maxInt(u32), queries, keys, heads, dim);
+    defer a.free(expected);
+    const qc = try cb.fromFloat32Shape(q, &.{ queries, heads * dim });
+    defer cb.free(qc);
+    const kc = try cb.fromFloat32Shape(k, &.{ keys, kv_heads * dim });
+    defer cb.free(kc);
+    const vc = try cb.fromFloat32Shape(v, &.{ keys, kv_heads * dim });
+    defer cb.free(vc);
+    var request = ops.SegmentAttentionGrouped{ .visibility = .{
+        .ranges = &ranges,
+        .query_positions = &qp,
+        .key_positions = &kp,
+        .queries = queries,
+        .keys = keys,
+        .num_heads = heads,
+        .head_dim = dim,
+    }, .num_kv_heads = kv_heads, .score_scale = 0.0625 };
+    for ([_]bool{ true, false }) |exact| {
+        compute.strict_f32_weights = exact;
+        const output = (try glideSegmentAttentionGrouped(&compute, qc, kc, vc, &request)).?;
+        defer cb.free(output);
+        const actual = try cb.toFloat32(output, a);
+        defer a.free(actual);
+        for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, if (exact) @as(f32, 3e-6) else 2e-3);
+    }
+    const launches = compute.ctx.stats.kernel_launches;
+    ranges[1] = keys + 1;
+    try std.testing.expectError(error.InvalidShape, glideSegmentAttentionGrouped(&compute, qc, kc, vc, &request));
+    ranges[1] = 1;
+    var truncated = tensorFromCt(kc).*;
+    truncated.buffer.len -= 4;
+    try std.testing.expectError(error.InvalidShape, glideSegmentAttentionGrouped(&compute, qc, @ptrCast(&truncated), vc, &request));
+    request.control = .{ .deadline_ns = 1 };
+    try std.testing.expectError(error.Timeout, glideSegmentAttentionGrouped(&compute, qc, kc, vc, &request));
+    try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
+}

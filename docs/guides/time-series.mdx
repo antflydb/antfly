@@ -107,13 +107,7 @@ The SDK constructs a normal query. The equivalent aggregation request is:
 ```json
 {
   "limit": 0,
-  "filter_query": {
-    "field": "observed_at",
-    "start": "2026-11-06T12:00:00Z",
-    "end": "2026-11-06T13:00:00Z",
-    "inclusive_start": true,
-    "inclusive_end": false
-  },
+  "query": {"range": {"observed_at": {"gte": "2026-11-06T12:00:00Z", "lt": "2026-11-06T13:00:00Z"}}},
   "aggregations": {
     "points": {
       "type": "date_histogram",

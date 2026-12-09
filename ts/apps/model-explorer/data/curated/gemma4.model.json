@@ -188,7 +188,7 @@
               }
             ]
           },
-          "kernels": ["termite_embedding_lookup"],
+          "kernels": ["antfly_embedding_lookup"],
           "backend": "metal",
           "attrs": {
             "note": "One text token; hidden activations can be f32 or f16 according to lowering. Diagram omits casts and some residual/normalization details."
@@ -213,7 +213,7 @@
               }
             ]
           },
-          "kernels": ["termite_embedding_lookup"],
+          "kernels": ["antfly_embedding_lookup"],
           "source": {
             "path": "zig/pkg/inference/src/architectures/gpt.zig"
           },
@@ -312,7 +312,7 @@
               }
             ]
           },
-          "kernels": ["termite_q4_0_linear_1x_reduce"],
+          "kernels": ["antfly_q4_0_linear_1x_reduce"],
           "backend": "metal",
           "attrs": {
             "weightFormat": "q4_0",
@@ -339,11 +339,11 @@
               }
             ]
           },
-          "kernels": ["termite_apply_head_rms_rope"],
+          "kernels": ["antfly_apply_head_rms_rope"],
           "source": {
             "path": "zig/pkg/inference/src/architectures/gpt.zig"
           },
-          "envFlagNames": ["TERMITE_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION"],
+          "envFlagNames": ["ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION"],
           "backend": "metal",
           "attrs": {
             "note": "Q and K are separate fused calls when eligible. Q has 8 heads; K has the model-specific KV head count. V is not a RoPE input."
@@ -378,12 +378,12 @@
             "note": "Split-GQA kernels are eligible route examples, not guaranteed for every context length."
           },
           "kernels": [
-            "termite_paged_attention_kv_decode_gqa_split_stage",
-            "termite_paged_attention_kv_decode_gqa_split_reduce"
+            "antfly_paged_attention_kv_decode_gqa_split_stage",
+            "antfly_paged_attention_kv_decode_gqa_split_reduce"
           ],
           "envFlagNames": [
-            "TERMITE_METAL_DECODE_GQA_SPLIT_COUNT",
-            "TERMITE_METAL_DECODE_GQA_SPLIT_KEY_CHUNK"
+            "ANTFLY_METAL_DECODE_GQA_SPLIT_COUNT",
+            "ANTFLY_METAL_DECODE_GQA_SPLIT_KEY_CHUNK"
           ],
           "backend": "metal"
         },
@@ -406,7 +406,7 @@
               }
             ]
           },
-          "kernels": ["termite_q4_0_linear_1x_reduce"],
+          "kernels": ["antfly_q4_0_linear_1x_reduce"],
           "backend": "metal",
           "attrs": {
             "weightFormat": "q4_0"
@@ -432,7 +432,7 @@
               }
             ]
           },
-          "envFlagNames": ["TERMITE_METAL_DISABLE_A4B_RMS_NORM_ADD_FUSION"],
+          "envFlagNames": ["ANTFLY_METAL_DISABLE_A4B_RMS_NORM_ADD_FUSION"],
           "backend": "metal"
         },
         {
@@ -476,7 +476,7 @@
               }
             ]
           },
-          "kernels": ["termite_q4_0_pair_activation_1x_reduce"],
+          "kernels": ["antfly_q4_0_pair_activation_1x_reduce"],
           "attrs": {
             "weightFormat": "q4_0",
             "note": "Eligible pair-activation route computes GELU(gate)·up in one dispatch. Gate and up retain separate weights; fusion shares input work, not weight values."
@@ -502,7 +502,7 @@
               }
             ]
           },
-          "kernels": ["termite_q4_0_linear_1x_reduce"],
+          "kernels": ["antfly_q4_0_linear_1x_reduce"],
           "backend": "metal",
           "attrs": {
             "weightFormat": "q4_0"
@@ -580,7 +580,7 @@
               }
             ]
           },
-          "kernels": ["termite_paged_f16_kv_seed"],
+          "kernels": ["antfly_paged_f16_kv_seed"],
           "attrs": {
             "note": "Conceptual storage side effect of attention, not scatter-add arithmetic. Appends projected V and normalized/rotated K for owners; tail layers read donor storage."
           },
@@ -629,7 +629,7 @@
               }
             ]
           },
-          "kernels": ["termite_q6_k_linear_1x_reduce"],
+          "kernels": ["antfly_q6_k_linear_1x_reduce"],
           "attrs": {
             "weightFormat": "q6_k",
             "note": "Full-logit path uses original head. Opt-in Q4_K copy nominates greedy candidates, then retained Q6_K weights rescore the top 8; sampling callers retain Q6_K."
@@ -656,7 +656,7 @@
               }
             ]
           },
-          "kernels": ["termite_sample_gumbel_partials", "termite_argmax_logits_reduce"],
+          "kernels": ["antfly_sample_gumbel_partials", "antfly_argmax_logits_reduce"],
           "source": {
             "path": "zig/pkg/inference/src/backends/metal_kernels.m"
           },

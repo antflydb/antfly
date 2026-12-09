@@ -16,7 +16,7 @@
 //! Whisper decode-step logit statistics as a tile `RowReduce`.
 //!
 //! Same contract and partial-record layout as the hand-written Metal kernel
-//! `termite_whisper_logits_partials` (metal_kernels.m) and the host oracle
+//! `antfly_whisper_logits_partials` (metal_kernels.m) and the host oracle
 //! `whisper_timestamps.hostLogitsStats`: four argmax channels (best allowed,
 //! best text, best timestamp, raw) then three log-sum-exp channels (allowed,
 //! timestamps, raw), 16 floats per 1024-logit block. The ABI matches, so the
@@ -52,7 +52,7 @@ pub const kernel: tile.RowReduce = .{
         .{ .name = "reserved" },
     },
     // Binding order is the Metal dispatch in
-    // termite_metal_decode_runtime_whisper_logits_stats_device.
+    // antfly_metal_decode_runtime_whisper_logits_stats_device.
     .bindings = &.{
         .{ .values = "logits" },
         .{ .i32_list = .{ .name = "suppress_ids", .count = "suppress_count" } },

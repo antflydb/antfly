@@ -949,7 +949,7 @@ fn monotonicNowNs() u64 {
 /// Metal-owned input/override path that was previously only reachable from
 /// `generation.zig`.
 fn disablePagedKvDebug() bool {
-    const value = c_std.getenv("TERMITE_DISABLE_PAGED_KV") orelse return false;
+    const value = c_std.getenv("ANTFLY_DISABLE_PAGED_KV") orelse return false;
     const slice = std.mem.span(value);
     return std.mem.eql(u8, slice, "1") or
         std.ascii.eqlIgnoreCase(slice, "true") or
@@ -1562,7 +1562,7 @@ const RuntimeContext = struct {
     }
 
     fn decoderRuntimeExecutorEnabled(self: *const RuntimeContext) bool {
-        return self.use_decoder_runtime_executor and !envFlag("TERMITE_METAL_DISABLE_DECODER_RUNTIME_EXECUTOR");
+        return self.use_decoder_runtime_executor and !envFlag("ANTFLY_METAL_DISABLE_DECODER_RUNTIME_EXECUTOR");
     }
 
     fn notePrefill(self: *RuntimeContext, token_count: usize) !void {
@@ -2253,8 +2253,8 @@ fn pipelinedDecodeFrameEnabled(gpt_config: gpt_mod.Config) bool {
     const qualified_a4b = gemma4_runtime.isQualifiedA4bArchitecture(gpt_config);
     if (!qualified_a4b) return metal_runtime.pipelinedDecodeFrameEnabled();
     return pipelinedDecodeFrameEnabledForFlags(
-        platform.env.getenvBool("TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
-        platform.env.getenvBool("TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
+        platform.env.getenvBool("ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
+        platform.env.getenvBool("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
         a4b_feature_flags.highMemoryFastPathEnabled(),
         qualified_a4b,
         qualified_a4b and gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
@@ -2262,19 +2262,19 @@ fn pipelinedDecodeFrameEnabled(gpt_config: gpt_mod.Config) bool {
 }
 
 fn decoderRuntimePrefillAfterPrepareRequested() bool {
-    return envFlag("TERMITE_METAL_PREFILL_DIRECT_AFTER_PREPARE");
+    return envFlag("ANTFLY_METAL_PREFILL_DIRECT_AFTER_PREPARE");
 }
 
 fn decoderRuntimePrefillTraceRequested() bool {
-    return envFlag("TERMITE_METAL_PREFILL_TRACE");
+    return envFlag("ANTFLY_METAL_PREFILL_TRACE");
 }
 
 fn decoderRuntimePrepareTraceRequested() bool {
-    return envFlag("TERMITE_METAL_PREPARE_TRACE");
+    return envFlag("ANTFLY_METAL_PREPARE_TRACE");
 }
 
 fn disableDeviceKvReserveRequested() bool {
-    return envFlag("TERMITE_METAL_DISABLE_DEVICE_KV_RESERVE");
+    return envFlag("ANTFLY_METAL_DISABLE_DEVICE_KV_RESERVE");
 }
 
 pub fn supportsSession(session: backends.Session) bool {
@@ -2293,8 +2293,8 @@ fn prewarmEmbeddingWeight(cb: *const ops.ComputeBackend, gpt_config: gpt_mod.Con
 
 fn a4bMappedLayer0PrewarmEnabled(gpt_config: gpt_mod.Config) bool {
     return gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and
-        gemma4_runtime.getenvBool("TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE") and
-        gemma4_runtime.getenvBool("TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_PREWARM");
+        gemma4_runtime.getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE") and
+        gemma4_runtime.getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_PREWARM");
 }
 
 fn prewarmA4bMappedLayer0(cb: *const ops.ComputeBackend, gpt_config: gpt_mod.Config) !void {
@@ -2601,7 +2601,18 @@ fn runtimePrefill(
 
     timing_stats.prefill_calls += 1;
     const prepare_started_at = monotonicNowNs();
-    const decode_context = try runtime_ctx.preparePrefill(request.seq_len, request.query_seq_len, request.attention_mode);
+    // A one-token continuation already has a resident donor prefix. Appending
+    // it as another multi-row prefill invalidates that span before attention
+    // reads it. Advance the same paged state as a normal cached decode.
+    const config_for_prefill = runtime_ctx.definition.configuration.value;
+    const cached_singleton = request.query_seq_len == 1 and request.seq_len > 1 and
+        request.attention_mode == .paged_prefill and request.prepared_rows == null and !request.kv_only and
+        !request.force_host_logits and runtime_ctx.currentTokenCount() != 0 and
+        (config_for_prefill.isGemma4E2bDenseLayout() or config_for_prefill.sharedKvPrefillDonorLayers() != null);
+    const decode_context = if (cached_singleton)
+        (try runtime_ctx.beginDecodeStep(request.seq_len - 1, .paged_decode)).decode_context
+    else
+        try runtime_ctx.preparePrefill(request.seq_len, request.query_seq_len, request.attention_mode);
     try request.check();
     timing_stats.prefill_prepare_nanos += @intCast(monotonicNowNs() - prepare_started_at);
     const decoder_config = runtime_ctx.definition.configuration.value;
@@ -2657,7 +2668,7 @@ fn runtimePrefill(
         const direct_started_at = monotonicNowNs();
         const config = runtime_ctx.definition.configuration.value;
         if (request.prepared_rows == null and request.kv_only) {
-            if (try decoder_gated_runtime.tryMetalE2bSharedKvPrefill(
+            if (try decoder_gated_runtime.tryMetalSharedKvPrefill(
                 &runtime_ctx.cb,
                 allocator,
                 config,

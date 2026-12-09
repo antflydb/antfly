@@ -1295,7 +1295,7 @@ test "GLiNER2 pinned normalizer invariant subset fails closed" {
 
 test "GLiNER2 pinned tokenizer rejects normalization-changing document text" {
     const allocator = std.testing.allocator;
-    const model_dir = platform.env.getenv("TERMITE_GLINER2_REAL_MODEL_DIR") orelse return error.SkipZigTest;
+    const model_dir = platform.env.getenv("ANTFLY_GLINER2_REAL_MODEL_DIR") orelse return error.SkipZigTest;
     var tokenizer = try gliner2_data.Tokenizer.initGLiNER2HF(allocator, model_dir);
     defer tokenizer.deinit(allocator);
 

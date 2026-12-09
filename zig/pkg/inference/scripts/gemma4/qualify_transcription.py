@@ -523,7 +523,7 @@ def main():
             k: v
             for k, v in os.environ.items()
             if k.startswith("ANTFLY_INFERENCE_CUDA_")
-            or k == "TERMITE_GEMMA4_AUDIO_HOST_OPS"
+            or k == "ANTFLY_GEMMA4_AUDIO_HOST_OPS"
         },
         "thresholds": {
             "corpus_wer": args.max_wer,

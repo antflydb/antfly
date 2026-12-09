@@ -247,7 +247,9 @@ test "SQL document table declarations share native validation and retain exact s
         }
     };
     try Check.run(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    // Arena growth may resize in place on one pass and relocate on another;
+    // the stable allocator keeps the allocation sequence identical.
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "SQL document table rejects invalid schemas before backend dispatch" {

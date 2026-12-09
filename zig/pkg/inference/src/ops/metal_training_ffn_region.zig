@@ -202,7 +202,7 @@ pub fn Owner(comptime A: type, comptime Plan: type) type {
                     owner.count += 1;
                 }
             }
-            owner.compact = !gradient and p.kind == .backward and p.first_k == 1 and !escapes[1] and !escapes[2] and !@import("antfly_platform").env.getenvBoolDefault("TERMITE_METAL_DISABLE_FFN_GELU_BACKWARD_OUTPUT_CHAIN", false);
+            owner.compact = !gradient and p.kind == .backward and p.first_k == 1 and !escapes[1] and !escapes[2] and !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_METAL_DISABLE_FFN_GELU_BACKWARD_OUTPUT_CHAIN", false);
             for (p.planes, 0..) |id, i| {
                 if (id == ml.graph.null_node or (owner.compact and (i == 1 or i == 2))) continue;
                 if (comptime gradient) if (!p.required(i, escapes[i])) continue;

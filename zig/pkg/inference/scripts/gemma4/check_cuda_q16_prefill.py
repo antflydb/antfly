@@ -13,7 +13,7 @@ import torch
 
 FLASH_LOCAL = b"antfly_gqa_attention_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32_v1"
 FLASH_GLOBAL = b"antfly_gqa_attention_prefill_flash_sm121_q16_kv2_hd512_global_f32_v1"
-GENERIC = b"termite_gqa_attention_decode_turboquant_f32"
+GENERIC = b"antfly_gqa_attention_decode_turboquant_f32"
 
 
 def checked(status):

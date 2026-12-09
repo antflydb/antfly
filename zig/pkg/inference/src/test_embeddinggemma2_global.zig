@@ -16,9 +16,9 @@
 const std = @import("std");
 test {
     std.testing.refAllDecls(@import("ops/cuda/cublaslt.zig"));
-    std.testing.refAllDecls(@import("ops/cuda/embedding_gemma2_global.zig"));
+    std.testing.refAllDecls(@import("ops/cuda/families/embedding_gemma2/global.zig"));
     std.testing.refAllDecls(@import("backends/embedding_gemma2_cuda.zig"));
     std.testing.refAllDecls(@import("ops/cuda/retained_execution_cache.zig"));
-    std.testing.refAllDecls(@import("ops/cuda/embedding_gemma2_policy.zig"));
+    std.testing.refAllDecls(@import("ops/cuda/families/embedding_gemma2/policy.zig"));
     std.testing.refAllDecls(@import("models/embedding_gemma2_identity.zig"));
 }

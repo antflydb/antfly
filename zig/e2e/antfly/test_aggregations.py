@@ -275,6 +275,7 @@ def _create_domain_table(api, name, num_shards):
                         "body": {"type": "string", "x-antfly-types": ["text"]},
                         "key": {"type": "string", "x-antfly-types": ["keyword"]},
                         "status": {"type": "string", "x-antfly-types": ["keyword"]},
+                        "price": {"type": "number"},
                     },
                 }
             }
@@ -300,6 +301,7 @@ def _create_domain_table(api, name, num_shards):
                     + "filler words here"
                 ),
                 "key": _domain_key(i),
+                "price": i,
                 "status": "active" if i % 2 == 0 else "inactive",
                 "_embeddings": {"va": va, "vb": vb},
             }
@@ -536,3 +538,170 @@ def test_multi_list_fusion_matches_one_shard(stateful_api):
         "merge_config": _DOMAIN_MERGE,
     }
     assert set(ids(three, hybrid)) == set(ids(one, hybrid))
+
+
+def _bucket_keys(response, name):
+    return {bucket["key"] for bucket in response["aggregations"][name]["buckets"]}
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("num_shards", [1, 3])
+def test_aggregations_read_named_relations(stateful_api, num_shards):
+    # `aggregations.<name>.from` reads one relation of the request: the
+    # returned page, one retriever's list, the fused window, or every match.
+    name = f"relation_aggs_{num_shards}_{time.time_ns()}"
+    _create_domain_table(stateful_api, name, num_shards)
+    top_a = _domain_top(0, _QUERY_A, _DOMAIN_LIMIT)
+    top_b = _domain_top(1, _QUERY_B, _DOMAIN_LIMIT)
+    terms = {"type": "terms", "field": "key", "size": 5000}
+    response = stateful_api.query_table(
+        name,
+        {
+            "retrievers": {
+                "a": {"semantic": {"index": "va", "vector": _QUERY_A}},
+                "b": {"semantic": {"index": "vb", "vector": _QUERY_B}},
+            },
+            "fusion": {"method": "rrf"},
+            "aggregations": {
+                "page": dict(terms, **{"from": "$hits"}),
+                "list_a": dict(terms, **{"from": "$retrievers.a"}),
+                "list_b": dict(terms, **{"from": "$retrievers.b"}),
+                "fused": dict(terms, **{"from": "$fused"}),
+                "statuses": {"type": "terms", "field": "status", "from": "$hits"},
+            },
+            "fields": ["key"],
+            "limit": _DOMAIN_LIMIT,
+        },
+    )["responses"][0]
+    assert response.get("status", 200) == 200, response
+    page = [hit["_id"] for hit in response["hits"]["hits"]]
+    assert len(page) == _DOMAIN_LIMIT
+    assert _bucket_keys(response, "page") == set(page), response["aggregations"]
+    assert _bucket_keys(response, "list_a") == set(top_a), response["aggregations"]
+    assert _bucket_keys(response, "list_b") == set(top_b), response["aggregations"]
+    assert _bucket_keys(response, "fused") == set(page), response["aggregations"]
+    statuses = {
+        bucket["key"]: bucket["doc_count"]
+        for bucket in response["aggregations"]["statuses"]["buckets"]
+    }
+    assert sum(statuses.values()) == _DOMAIN_LIMIT, statuses
+    ranged = stateful_api.query_table(
+        name,
+        {
+            "query": {"match_all": {}},
+            "limit": 2,
+            "aggregations": {
+                "range": {
+                    "from": "$hits",
+                    "type": "range",
+                    "field": "price",
+                    "ranges": [{"name": "page_range", "from": 0, "to": 1000}],
+                },
+            },
+        },
+    )["responses"][0]
+    assert ranged.get("status", 200) == 200, ranged
+    bucket = ranged["aggregations"]["range"]["buckets"][0]
+    assert bucket["key"] == "page_range"
+    assert bucket["from"] == 0
+    assert bucket["to"] == 1000
+
+    # A query filter narrows every relation; `$matches` is the default.
+    filtered = stateful_api.query_table(
+        name,
+        {
+            "query": {"term": {"path": "/status", "value": "active"}},
+            "retrievers": {
+                "text": {
+                    "text": {"query": {"match": {"field": "body", "text": "needle"}}}
+                }
+            },
+            "aggregations": {
+                "all": {"type": "terms", "field": "status"},
+                "page": {"type": "terms", "field": "status", "from": "$hits"},
+            },
+            "fields": ["key"],
+            "limit": 3,
+        },
+    )["responses"][0]
+    assert filtered.get("status", 200) == 200, filtered
+    assert _bucket_keys(filtered, "all") == {"active"}
+    page_counts = filtered["aggregations"]["page"]["buckets"]
+    assert page_counts == [{"key": "active", "doc_count": 3}], page_counts
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_highlighted_and_text_filtered_fusion_matches_one_shard(stateful_api):
+    # Highlighting and text filters no longer fall back to per-shard fusion.
+    stamp = time.time_ns()
+    one, three = f"hl_one_{stamp}", f"hl_three_{stamp}"
+    _create_domain_table(stateful_api, one, 1)
+    _create_domain_table(stateful_api, three, 3)
+    body = {
+        "retrievers": {
+            "text": {"text": {"query": {"match": {"field": "body", "text": "needle"}}}},
+            "a": {"semantic": {"index": "va", "vector": _QUERY_A}},
+        },
+        "fusion": {"method": "rrf"},
+        "highlight": {"fields": ["body"]},
+        "fields": ["key"],
+        "limit": _DOMAIN_LIMIT,
+    }
+
+    def run(name):
+        response = stateful_api.query_table(name, body)["responses"][0]
+        assert response.get("status", 200) == 200, response
+        return response["hits"]["hits"]
+
+    single, sharded = run(one), run(three)
+    assert [h["_id"] for h in sharded] == [h["_id"] for h in single]
+    for hit in sharded:
+        if int(hit["_id"].split(":")[1]) in _TEXT_IDS:
+            assert hit.get("_highlights", {}).get("body"), hit
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("num_shards", [1, 3])
+def test_relation_aggregations_preserve_a_single_retriever_page(
+    stateful_api, num_shards
+):
+    name = f"relation_single_{num_shards}_{time.time_ns()}"
+    _create_domain_table(stateful_api, name, num_shards)
+    query = {
+        "retrievers": {
+            "text": {"text": {"query": {"match": {"field": "body", "text": "needle"}}}}
+        },
+        "fields": ["key"],
+        "offset": 1,
+        "limit": 2,
+    }
+
+    def run(body):
+        response = stateful_api.query_table(name, body)["responses"][0]
+        assert response.get("status", 200) == 200, response
+        return response
+
+    baseline = run(query)
+    observed = run(
+        dict(
+            query,
+            aggregations={
+                key: {"type": "terms", "field": "key", "from": relation}
+                for key, relation in {
+                    "list": "$retrievers.text",
+                    "fused": "$fused",
+                    "candidates": "$candidates",
+                    "page": "$hits",
+                }.items()
+            },
+        )
+    )
+
+    assert observed["hits"] == baseline["hits"]
+    page = {hit["_id"] for hit in baseline["hits"]["hits"]}
+    first_three = {
+        hit["_id"] for hit in run(dict(query, offset=0, limit=3))["hits"]["hits"]
+    }
+    assert _bucket_keys(observed, "page") == page
+    for name in ("list", "fused", "candidates"):
+        assert _bucket_keys(observed, name) == first_three

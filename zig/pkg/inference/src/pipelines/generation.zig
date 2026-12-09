@@ -1541,7 +1541,7 @@ const SamplingPenaltyState = struct {
 };
 
 fn enableGenerationStageDebug() bool {
-    return getenvBool("TERMITE_GEN_STAGE_DEBUG");
+    return getenvBool("ANTFLY_GEN_STAGE_DEBUG");
 }
 
 // Promoted default: the CUDA prefill-first-token path is default-on. The
@@ -1590,7 +1590,7 @@ fn firstTokenTopKTraceCount() usize {
 }
 
 fn enableGemma4MtpDebug() bool {
-    return gemma4_mtp_debug_override or getenvBool("ANTFLY_GEMMA4_MTP_DEBUG") or getenvBool("TERMITE_DEBUG_GEMMA4_MTP");
+    return gemma4_mtp_debug_override or getenvBool("ANTFLY_GEMMA4_MTP_DEBUG") or getenvBool("ANTFLY_DEBUG_GEMMA4_MTP");
 }
 
 const enableGemma4MtpVerifyTrace = decoder_forward.hiddenRowsTraceEnabled;
@@ -4868,7 +4868,7 @@ pub const NativeGenerationPipeline = struct {
         return self.prefill_logits_out != null or self.checkpoint_prepare != null or config.token_observer != null or
             config.qwen3vl_parity_json_path != null or config.qwen3vl_parity_logits_path != null or
             firstTokenTopKTraceCount() > 0 or platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_PROBE") or
-            platform.env.getenv("TERMITE_METAL_DUMP_GENERATE_LOGITS_F32") != null or
+            platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") != null or
             @import("../backends/decoder_tail_runtime.zig").repackQualityRawLogitsEnabled();
     }
 

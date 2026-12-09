@@ -113,7 +113,7 @@ const runtime = @import("../runtime/root.zig");
 const tabular_mod = @import("../tabular/root.zig");
 const c_file = @import("../util/c_file.zig");
 const ascii_compat = @import("../util/ascii_compat.zig");
-const a4b_prepared_pack = @import("../ops/cuda/a4b_prepared_pack.zig");
+const a4b_prepared_pack = @import("../ops/cuda/families/gemma4/a4b_prepared_pack.zig");
 const native_backend_choice = @import("../native_backend_choice.zig");
 const pjrt_lib = if (build_options.enable_pjrt) @import("pjrt") else struct {
     pub const pjrt = struct {
@@ -294,7 +294,7 @@ test "channel streaming defers content only when reasoning can precede it" {
 }
 
 fn serverA4bTelemetryEnabled() bool {
-    return platform.env.getenvBool("TERMITE_SERVER_A4B_TELEMETRY");
+    return platform.env.getenvBool("ANTFLY_SERVER_A4B_TELEMETRY");
 }
 
 const ServerA4bTelemetry = struct {
@@ -2121,7 +2121,7 @@ fn singleBackendPreference(backend: backends_mod.BackendType) []const backends_m
 
 /// Global node pointer for operational handlers.
 fn embedTimingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_EMBED_TIMING", false);
+    return platform.env.getenvBoolDefault("ANTFLY_EMBED_TIMING", false);
 }
 
 fn embedTimingNowNs() u128 {
@@ -2602,7 +2602,7 @@ fn logEmbedTiming(phase: []const u8, count: usize, start_ns: u128) void {
 }
 
 fn serverGenerateTimingEnabled() bool {
-    return platform.env.getenvBool("TERMITE_SERVER_GENERATE_TIMING");
+    return platform.env.getenvBool("ANTFLY_SERVER_GENERATE_TIMING");
 }
 
 fn logWhisperTiming(comptime task: []const u8, model: []const u8, transcript: *const long_transcription.Result) void {
@@ -7312,7 +7312,7 @@ pub const Node = struct {
             .compiled_attachment_target = if (use_metal_whole_model) .whole_model else .partitioned,
             .execution_control = execution_control,
         };
-        const debug_metal_timing = timing != null and use_metal_whole_model and platform.env.getenvBool("TERMITE_DEBUG_METAL_TIMING");
+        const debug_metal_timing = timing != null and use_metal_whole_model and platform.env.getenvBool("ANTFLY_DEBUG_METAL_TIMING");
         if (debug_metal_timing) graph_mod.metal_executor.resetTimingStats();
         // SSE returns through streamGenerate before the ordinary response
         // path. Keep diagnostics at this common exit so streaming benchmarks
@@ -9522,13 +9522,13 @@ pub const Node = struct {
         // One resident checkpoint and one serial reference remove model-load
         // and reference-generation drift from old/new throughput comparisons.
         const policy_flags = [_][:0]const u8{
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING",
             "ANTFLY_TEST_OCR_STATIC_WORK_ASSIGNMENT",
             "ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT",
             "ANTFLY_LIGHTONOCR3_VISION_BATCH",
@@ -9537,15 +9537,15 @@ pub const Node = struct {
             "ANTFLY_LIGHTONOCR3_PREFILL_WAIT_US",
             "ANTFLY_LIGHTONOCR3_BATCH_WINDOW",
             "ANTFLY_LIGHTONOCR3_CONTENTION_WAIT_US",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_DIRECT_CORE_OUTPUT",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_COMPUTE_COPIES",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_PACKED_CORE",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_DIRECT_CORE_OUTPUT",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_COMPUTE_COPIES",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PACKED_CORE",
             "ANTFLY_LIGHTONOCR3_WAIT_FOR_PREFILL_PEERS",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_VISION_SLOT_REUSE",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_SLOT_REUSE",
             "ANTFLY_LIGHTONOCR3_READY_COHORTS",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_WEIGHT_HANDLES",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_WEIGHT_HANDLES",
             "ANTFLY_LIGHTONOCR3_DISABLE_GATE_PARK",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY",
             "ANTFLY_LIGHTONOCR3_PREPARED_DECODE",
             "ANTFLY_LIGHTONOCR3_EXECUTOR",
             "ANTFLY_LIGHTONOCR3_STEP_EVENTS",
@@ -9555,8 +9555,8 @@ pub const Node = struct {
             "ANTFLY_LIGHTONOCR3_EXECUTOR_TAIL",
             "ANTFLY_LIGHTONOCR3_PHASE_FAIR",
             "ANTFLY_LIGHTONOCR3_EPOCH_AUX",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN",
-            "TERMITE_METAL_LIGHTONOCR3_BF16_ACTIVATIONS",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN",
+            "ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS",
         };
         var old_flags: [policy_flags.len]?[:0]u8 = @splat(null);
         var saved_flags: usize = 0;
@@ -9623,7 +9623,7 @@ pub const Node = struct {
                 if (Env.setenv(policy_flags[23], if (std.mem.eql(u8, policy, "flags")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
             }
             if (std.mem.startsWith(u8, policy, "engine")) {
-                const flags = [_][:0]const u8{ "TERMITE_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING", "TERMITE_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY", "ANTFLY_LIGHTONOCR3_READY_COHORTS", "ANTFLY_LIGHTONOCR3_STEP_EVENTS", "ANTFLY_LIGHTONOCR3_DECODE_WORKSPACE" };
+                const flags = [_][:0]const u8{ "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING", "ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY", "ANTFLY_LIGHTONOCR3_READY_COHORTS", "ANTFLY_LIGHTONOCR3_STEP_EVENTS", "ANTFLY_LIGHTONOCR3_DECODE_WORKSPACE" };
                 for (flags) |flag| if (Env.setenv(flag, "1", 1) != 0) return error.EnvironmentMutationFailed;
                 if (Env.setenv("ANTFLY_LIGHTONOCR3_PREPARED_DECODE", if (std.mem.eql(u8, policy, "engineplan") or std.mem.eql(u8, policy, "engineall") or std.mem.eql(u8, policy, "enginecached") or std.mem.eql(u8, policy, "enginefull") or std.mem.eql(u8, policy, "enginetail") or std.mem.eql(u8, policy, "enginetailfair") or std.mem.eql(u8, policy, "enginefullfair") or std.mem.eql(u8, policy, "engineepoch") or std.mem.eql(u8, policy, "enginetailepoch")) "1" else "0", 1) != 0 or
                     Env.setenv("ANTFLY_LIGHTONOCR3_EXECUTOR", if (std.mem.eql(u8, policy, "engineworker") or std.mem.eql(u8, policy, "engineall") or std.mem.eql(u8, policy, "enginecached") or std.mem.eql(u8, policy, "enginefull") or std.mem.eql(u8, policy, "enginetail") or std.mem.eql(u8, policy, "enginetailfair") or std.mem.eql(u8, policy, "enginefullfair") or std.mem.eql(u8, policy, "engineepoch") or std.mem.eql(u8, policy, "enginetailepoch")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
@@ -9644,12 +9644,12 @@ pub const Node = struct {
             std.debug.print("OCR_POLICY round={d} name={s}\n", .{ round, policy });
             if (parsed_prefill_ffn_rounds) |rounds| {
                 const enabled = rounds.value[round];
-                if (Env.setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN", if (enabled) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
+                if (Env.setenv("ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN", if (enabled) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
                 std.debug.print("OCR_PREFILL_FFN_POLICY round={d} enabled={d}\n", .{ round, @intFromBool(enabled) });
             }
             if (parsed_bf16_rounds) |rounds| {
                 const enabled = rounds.value[round];
-                if (Env.setenv("TERMITE_METAL_LIGHTONOCR3_BF16_ACTIVATIONS", if (enabled) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
+                if (Env.setenv("ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS", if (enabled) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
                 std.debug.print("OCR_BF16_POLICY round={d} enabled={d}\n", .{ round, @intFromBool(enabled) });
             }
             const latencies = try allocator.alloc(u64, requests);
@@ -10523,7 +10523,7 @@ pub const Node = struct {
             }
         };
         var scope = Scope{ .node = self, .model = model, .model_path = model_path, .image = image, .prompt = prompt, .max_tokens = max_tokens, .control = control };
-        if (comptime build_options.enable_metal) metal_runtime.termite_metal_with_autorelease_pool(&scope, Scope.run) else Scope.run(&scope);
+        if (comptime build_options.enable_metal) metal_runtime.antfly_metal_with_autorelease_pool(&scope, Scope.run) else Scope.run(&scope);
         if (scope.failure) |err| return err;
         var result = scope.result.?;
         errdefer result.deinit(std.heap.smp_allocator);
@@ -10556,8 +10556,8 @@ pub const Node = struct {
         // ordinary Metal page need not enable batched decoder or frame tuning.
         cfg.qwen35_metal_resident_vision = backend == .metal and metal_runtime.appleSimdgroupDeviceDefault() and
             qwen3vl_projector.defaultResidentVisionBudget(cfg) and
-            !platform.env.getenvBool("TERMITE_METAL_DISABLE_VISION_SDPA_HD64_FLASH_Q32") and
-            !platform.env.getenvBool("TERMITE_QWEN3VL_PROFILE") and
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_VISION_SDPA_HD64_FLASH_Q32") and
+            !platform.env.getenvBool("ANTFLY_QWEN3VL_PROFILE") and
             platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null and
             platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_RESIDENT_VISION_BUDGET", true);
         const kv_dtype = control.reader_cache_dtype orelse session_factory.recommendedKvDTypeForSession(model.session, backend);
@@ -11140,7 +11140,7 @@ pub const Node = struct {
                 }
             };
             if (comptime build_options.enable_metal)
-                @import("../backends/metal_runtime.zig").termite_metal_with_autorelease_pool(self, Pooled.execute)
+                @import("../backends/metal_runtime.zig").antfly_metal_with_autorelease_pool(self, Pooled.execute)
             else
                 Pooled.execute(self);
         }
@@ -11205,7 +11205,7 @@ pub const Node = struct {
         };
         var scope = Scope{ .node = self, .items = items };
         if (comptime build_options.enable_metal)
-            @import("../backends/metal_runtime.zig").termite_metal_with_autorelease_pool(&scope, Scope.execute)
+            @import("../backends/metal_runtime.zig").antfly_metal_with_autorelease_pool(&scope, Scope.execute)
         else
             Scope.execute(&scope);
         if (scope.failure) |err| return err;
@@ -16109,7 +16109,7 @@ pub const Node = struct {
         // Copy the warm publication's small metadata while briefly pinning it.
         // Request validation never scans its GGUF tokenizer arrays, and the
         // failed runtime can be reclaimed before a recovery replacement loads.
-        const cached_manifest = if (metal_runtime.appleSimdgroupFeatureEnabled("TERMITE_METAL_ENABLE_QWEN3_EMBED_BATCHING", true))
+        const cached_manifest = if (metal_runtime.appleSimdgroupFeatureEnabled("ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING", true))
             self.model_manager.copyCachedQwenEmbeddingManifestWithControl(ctx.allocator, model_path, self.bindModelSelection(model_path_selection, execution_control)) catch |err|
                 return modelLoadFailureResponse(ctx, err)
         else
@@ -19827,7 +19827,7 @@ pub const Node = struct {
         const request_generate_timing = serverGenerateTimingEnabled();
         const debug_metal_timing = request_generate_timing and
             use_model_graph_cache and
-            platform.env.getenvBool("TERMITE_DEBUG_METAL_TIMING");
+            platform.env.getenvBool("ANTFLY_DEBUG_METAL_TIMING");
         if (debug_metal_timing) graph_mod.metal_executor.resetTimingStats();
         // Streaming returns through streamGenerate below, before the ordinary
         // response path. Emit diagnostics from this common scope so both
@@ -28559,7 +28559,7 @@ pub const Node = struct {
             try c.put(a, &body, "response_format", format);
             const system = try std.fmt.allocPrint(a, "Return one structured result per input. Preserve item IDs. JSON schema: {s}", .{try std.json.Stringify.valueAlloc(a, invocation.schema, .{})});
             const messages = try c.evidenceMessages(a, invocation, system, false);
-            const wire = try c.chatRequestJsonWithOptionsAlloc(a, self.model, messages, .termite_native, .{});
+            const wire = try c.chatRequestJsonWithOptionsAlloc(a, self.model, messages, .antfly_native, .{});
             const message_envelope = try std.json.parseFromSliceLeaky(std.json.Value, a, wire, .{});
             try c.put(a, &body, "messages", message_envelope.object.get("messages").?);
             var request = try httpx.Request.init(a, .POST, "/generate");
@@ -48900,7 +48900,7 @@ fn appendBase64Json(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocat
 
 fn graphModeEnabled() bool {
     if (comptime @import("builtin").os.tag == .freestanding) return false;
-    return platform.env.getenvBool("TERMITE_GRAPH_MODE");
+    return platform.env.getenvBool("ANTFLY_GRAPH_MODE");
 }
 
 test "boundary qualification model listings withhold every unqualified gliner2.5 artifact" {
@@ -49001,7 +49001,7 @@ test "laya decisions public API serves typed answers over HTTP and embedded call
     ;
     const direct = try node.decideDirectJsonWithControl(a, body, null);
     defer a.free(direct);
-    if (backend == .metal and @import("../ops/laya_metal.zig").enabled()) {
+    if (backend == .metal and @import("../ops/metal/families/laya.zig").enabled()) {
         const model_path = try std.fs.path.join(a, &.{ root, "model" });
         defer a.free(model_path);
         var handle = try node.model_manager.acquireFromDirWithControl(model_path, .{});
@@ -49016,7 +49016,7 @@ test "laya decisions public API serves typed answers over HTTP and embedded call
         try std.testing.expectEqual(@as(u64, 0), stats.activation_host_accesses);
         std.debug.print("Laya managed resident requests={d} model_bytes={d}\n", .{ stats.requests, stats.model_bytes });
     }
-    if (backend == .metal and @import("../ops/laya_metal.zig").enabled()) {
+    if (backend == .metal and @import("../ops/metal/families/laya.zig").enabled()) {
         var denied = try Node.init(a, .{ .models_dir = root, .allow_unknown_models = true, .max_concurrent_requests = 1, .process_termination_available = true, .generation_budget_overrides = .{ .backend_limit_bytes = 1 } });
         defer denied.deinit();
         try denied.attachIo(std.testing.io);
@@ -58736,7 +58736,7 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
                 const compute = request.preparation.expectedCudaCompute();
                 const source = try @import("../architectures/gpt.zig").getModelWeight(&backend, self.config, "model.layers.0.post_attention_layernorm.weight");
                 defer backend.free(source);
-                const roots_before = compute.embedding_gemma2_constant_count.load(.acquire);
+                const roots_before = compute.embedding_gemma2.constant_count.load(.acquire);
                 const supplier_calls = self.calls;
                 request.preparation.unbind(&backend);
                 defer {
@@ -58751,7 +58751,7 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
                 const host = try backend.toFloat32(ordinary, std.testing.allocator);
                 defer std.testing.allocator.free(host);
                 for (host) |value| try std.testing.expectEqual(@as(f32, 1.25), value);
-                try std.testing.expectEqual(roots_before, compute.embedding_gemma2_constant_count.load(.acquire));
+                try std.testing.expectEqual(roots_before, compute.embedding_gemma2.constant_count.load(.acquire));
                 try std.testing.expectEqual(supplier_calls, self.calls);
                 self.legacy_peer_proved = true;
             }
@@ -58867,7 +58867,7 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
         }
     }
     try std.testing.expectEqual(expected_retention, compute.ocr_retained_cache_bytes);
-    if (compute.lighton_norm_weight_cache_enabled and compute.lazy_host_store == null) try std.testing.expectEqual(@as(usize, 3), norm_count);
+    if (compute.lighton.norm_weight_cache_enabled and compute.lazy_host_store == null) try std.testing.expectEqual(@as(usize, 3), norm_count);
     std.debug.print("LIGHTON_COLD_PAGE_TEST page_bytes={d} norm_count={d} configured_retention={d} actual_retention={d}\n", .{ 700 * 1024 * 1024, norm_count, initial_retention, compute.ocr_retained_cache_bytes });
     if (initial_retention == 512 * 1024 * 1024) try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024), expected_retention);
     const cb = &ctx.cb.?;
@@ -58930,10 +58930,10 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
     const values = try cb.toFloat32(adjusted, a);
     defer a.free(values);
     for (values) |value| try std.testing.expectEqual(@as(f32, 1.25), value);
-    const managed_hits_before = compute.lighton_norm_weight_cache_hits;
+    const managed_hits_before = compute.lighton.norm_weight_cache_hits;
     const warm_adjusted = try @import("../architectures/gpt.zig").maybeAdjustNormWeight(cb, a, cfg, weight, 1024);
     cb.free(warm_adjusted);
-    if (norm_count != 0) try std.testing.expect(compute.lighton_norm_weight_cache_hits > managed_hits_before);
+    if (norm_count != 0) try std.testing.expect(compute.lighton.norm_weight_cache_hits > managed_hits_before);
     cb.free(adjusted);
     adjusted_live = false;
     // Release the borrowed model weight before its real provider/model close.
@@ -59811,7 +59811,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
                 try std.testing.expect(C.lightOnGraphWeightPointer(cb, embedding) != null);
                 try std.testing.expect(C.lightOnGraphWeightPointer(cb, head) != null);
             }
-            compute.lighton_decode_graph_enabled = graph_enabled;
+            compute.lighton.decode_graph_enabled = graph_enabled;
             if (graph_enabled and !C.lightOnDecodeGraphEnabled(cb)) return error.ActualReaderGraphPolicyUnavailable;
             if (scalar and graph_enabled) {
                 try actual.lockStep(factory.control, .foreground_step);
@@ -59853,7 +59853,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             const replays_before = compute.bounded_decode_graph.replays;
             // BEGIN OPTIONAL_DSO138_COUNTER_BEFORE
             const optional_dso_before = if (resident_text_prefix)
-                (if (compute.lighton_recurrent.bf16_prefill) |*value| value.calls else if (require_dso) return error.ActualOptionalPrefillLibraryMissing else 0)
+                (if (compute.lighton.recurrent.bf16_prefill) |*value| value.calls else if (require_dso) return error.ActualOptionalPrefillLibraryMissing else 0)
             else
                 0;
             const packed_host_before = executor.packed_host_preparations;
@@ -60033,7 +60033,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             result.worker_reentries = probe.worker_reentries;
             // BEGIN OPTIONAL_DSO138_COUNTER_AFTER
             if (resident_text_prefix) {
-                result.optional_dso_calls = (if (compute.lighton_recurrent.bf16_prefill) |*value| value.calls else @as(usize, 0)) - optional_dso_before;
+                result.optional_dso_calls = (if (compute.lighton.recurrent.bf16_prefill) |*value| value.calls else @as(usize, 0)) - optional_dso_before;
                 result.packed_host_preparations = executor.packed_host_preparations - packed_host_before;
                 try std.testing.expect(result.packed_host_preparations > 0);
                 // Module.calls increments ONLY after external execute succeeds;
@@ -60486,7 +60486,7 @@ test "CUDA actual standalone generation original admission and optional attentio
             defer if (locked) |request| request.closeBackend(&cb) else cb.deinitWithCleanup(.{ .boundary = raw_cleanup.epoch() });
             const current = Cleanup{ .boundary = if (locked) |request| request.cleanupOwner().epoch() else raw_cleanup.epoch(), .operation = cb.operationToken() };
             const compute: *Cuda = @ptrCast(@alignCast(cb.ptr)); // actual canonical factory-produced CUDA backend
-            const before_calls = if (compute.lighton_recurrent.bf16_prefill) |*library| (if (library.attention) |*attention| attention.calls else return error.ActualOptionalAttentionLibraryMissing) else return error.ActualOptionalPrefillLibraryMissing;
+            const before_calls = if (compute.lighton.recurrent.bf16_prefill) |*library| (if (library.attention) |*attention| attention.calls else return error.ActualOptionalAttentionLibraryMissing) else return error.ActualOptionalPrefillLibraryMissing;
             var manager = runtime.kv.manager.KvManager.init(allocator);
             defer manager.deinit();
             const pool_config = decoder_storage.poolPlan(.cuda, dtype, &cfg, .{});
@@ -60521,7 +60521,7 @@ test "CUDA actual standalone generation original admission and optional attentio
             try std.testing.expectEqual(@as(usize, 1), rows.len);
             try std.testing.expectEqual(@as(usize, cfg.vocab_size), rows[0].len);
             for (rows[0]) |value| try std.testing.expect(std.math.isFinite(value));
-            const calls = compute.lighton_recurrent.bf16_prefill.?.attention.?.calls - before_calls;
+            const calls = compute.lighton.recurrent.bf16_prefill.?.attention.?.calls - before_calls;
             try std.testing.expect(calls > 0);
             if (managed) for (state.qwen35_linear_cache.?.layers, 0..) |layer, index| if (cfg.layerUsesQwen35LinearAttention(index)) {
                 try std.testing.expect(layer.device_only and layer.cuda_device.ctx != null and layer.cuda_device.admission == null and layer.cuda_device.temporary_budget == null);

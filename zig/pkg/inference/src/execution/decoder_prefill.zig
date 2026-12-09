@@ -60,6 +60,10 @@ pub fn idleChunkCeiling(
         config.sliding_window == 512 and
         !config.gemma4_mtp_assistant)
     {
+        // The single-request budget still admits the largest affordable chunk.
+        if (config.hidden_size == 2560 and config.num_hidden_layers == 42 and
+            config.intermediate_size == 10240 and config.num_kv_shared_layers == 18 and !config.usesMoe())
+            return @min(ceiling, 2048);
         return @min(ceiling, 512);
     }
     // Gemma4 E2B CUDA evidence currently selects the fixed 512-row schedule.
@@ -1284,7 +1288,7 @@ pub const Runtime = struct {
     }
 
     fn traceCompiledPrefillFailure(stage: []const u8, request: CompiledChunk, err: anyerror) void {
-        if (!platform.env.getenvBool("TERMITE_GEN_STAGE_DEBUG")) return;
+        if (!platform.env.getenvBool("ANTFLY_GEN_STAGE_DEBUG")) return;
         std.debug.print("gen_debug: compiled prefill failed stage={s} rows={d} total={d} prepared={} error={s}\n", .{
             stage, request.token_ids.len, request.total_sequence_length, request.prepared_rows != null, @errorName(err),
         });
@@ -1815,7 +1819,7 @@ fn forwardPositionedEmbeddingBatchUnobserved(items: []const PositionedEmbeddingB
     defer cb.freeWithCleanup(logits, cleanup);
     const host = try cb.toFloat32(logits, a);
     gpt_arch.applyFinalLogitSoftcapInPlace(cfg, host);
-    if (platform.env.getenvBool("TERMITE_METAL_STAGE_TIMING_LOG_FRAMES"))
+    if (platform.env.getenvBool("ANTFLY_METAL_STAGE_TIMING_LOG_FRAMES"))
         std.debug.print("LIGHTONOCR3 profile_prefill_items={d} profile_prefill_query_tokens={d}\n", .{ items.len, seq });
     return publishPositionedLogits(items, host, cfg.vocab_size);
 }
@@ -2210,7 +2214,7 @@ pub fn retryAfterMemoryBudgetExceeded(
 
 const cudaReplayLastLogitsEnabled = decoder_forward.cudaReplayLastLogitsEnabled;
 fn debugGenerationStage(comptime fmt: []const u8, args: anytype) void {
-    if (!platform.env.getenvBool("TERMITE_GEN_STAGE_DEBUG")) return;
+    if (!platform.env.getenvBool("ANTFLY_GEN_STAGE_DEBUG")) return;
     std.debug.print("gen_debug: " ++ fmt ++ "\n", args);
 }
 
@@ -3151,6 +3155,13 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
         .sliding_window = 512,
         .ple_hidden_size = 2560,
     };
+    var e4b = gemma4_target;
+    e4b.hidden_size = 2560;
+    e4b.num_hidden_layers = 42;
+    e4b.intermediate_size = 10240;
+    e4b.num_kv_shared_layers = 18;
+    try std.testing.expectEqual(@as(usize, 2048), idleChunkCeiling(.metal, e4b, 4096));
+    try std.testing.expectEqual(@as(usize, 128), idleChunkCeiling(.metal, e4b, 128));
     try std.testing.expectEqual(
         @as(usize, 512),
         idleChunkCeiling(.metal, gemma4_target, 2048),

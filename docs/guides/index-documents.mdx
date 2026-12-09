@@ -20,7 +20,7 @@ You write a document whose `url` points to a PDF or an image, and Antfly extract
 ```bash
 curl -X POST http://127.0.0.1:8080/db/v1/tables/scans/query \
   -H 'Content-Type: application/json' \
-  -d '{"full_text_search": {"query": "grid"}, "fields": ["_id"], "limit": 3}'
+  -d '{"retrievers": {"text": {"text": {"query": {"query": "grid"}}}}, "fields": ["_id"], "limit": 3}'
 ```
 
 ```json

@@ -23,7 +23,7 @@
 # Usage:
 #   scripts/perf_watchdog_experiment.sh <experiment-id> <command...>
 # Example:
-#   TERMITE_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH=1 \
+#   ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH=1 \
 #   scripts/perf_watchdog_experiment.sh concurrent-phaseA \
 #     ./zig-out/bin/antfly-inference-dev generate <model> "prompt" --backend metal ...
 #
@@ -76,7 +76,7 @@ if ! {
   printf "command="
   printf " %q" "$@"
   printf "\n"
-  env | grep -E '^(TERMITE_|ANTFLY_)' | sort
+  env | grep -E '^ANTFLY_' | sort
 } > "$INTENT_FILE"; then
   echo "watchdog-experiment: cannot write intent record: $INTENT_FILE" >&2
   exit 1

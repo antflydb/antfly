@@ -88,12 +88,12 @@ const Options = struct {
 };
 const Command = struct { request_id: u32, op: enum { validate, run, stop }, case_id: []const u8 = "" };
 const NativeEnvironment = struct {
-    TERMITE_METAL_DISABLE_DOT_GENERAL_2D_MPS: ?[]const u8 = null,
-    TERMITE_METAL_FORCE_DEBERTA_SCALAR: ?[]const u8 = null,
-    TERMITE_METAL_FORCE_DEBERTA_TG: ?[]const u8 = null,
-    TERMITE_METAL_DISABLE_DEBERTA_MPS_ATTENTION: ?[]const u8 = null,
-    TERMITE_METAL_DEBERTA_MPS_ATTENTION_MAX_MB: ?[]const u8 = null,
-    TERMITE_METAL_DISABLE_GLINER_DEBERTA_DIRECT_FFN: ?[]const u8 = null,
+    ANTFLY_METAL_DISABLE_DOT_GENERAL_2D_MPS: ?[]const u8 = null,
+    ANTFLY_METAL_FORCE_DEBERTA_SCALAR: ?[]const u8 = null,
+    ANTFLY_METAL_FORCE_DEBERTA_TG: ?[]const u8 = null,
+    ANTFLY_METAL_DISABLE_DEBERTA_MPS_ATTENTION: ?[]const u8 = null,
+    ANTFLY_METAL_DEBERTA_MPS_ATTENTION_MAX_MB: ?[]const u8 = null,
+    ANTFLY_METAL_DISABLE_GLINER_DEBERTA_DIRECT_FFN: ?[]const u8 = null,
 };
 
 const Extraction = struct {
@@ -434,8 +434,8 @@ pub fn main(init: std.process.Init) !void {
         try checkBackend(&managed.backend);
     }
     var device_name: [4096]u8 = undefined;
-    const device_name_len = inference.metal_runtime.termite_metal_copy_device_name(null, 0);
-    if (device_name_len == 0 or device_name_len > device_name.len or inference.metal_runtime.termite_metal_copy_device_name(device_name[0..].ptr, device_name.len) != device_name_len)
+    const device_name_len = inference.metal_runtime.antfly_metal_copy_device_name(null, 0);
+    if (device_name_len == 0 or device_name_len > device_name.len or inference.metal_runtime.antfly_metal_copy_device_name(device_name[0..].ptr, device_name.len) != device_name_len)
         return error.BenchmarkMetalDeviceIdentityUnavailable;
     const cases_digest = hash(bytes);
     const identity_digest = std.fmt.bytesToHex(identity.fingerprint(), .lower);

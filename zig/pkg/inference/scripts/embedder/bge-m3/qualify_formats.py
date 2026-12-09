@@ -165,13 +165,13 @@ def main():
                         and receipt.get("source", {}).get("selected_format") == "onnx"
                     )
                     if is_metal_onnx:
-                        env["TERMITE_GRAPH_RUNTIME"] = args.graph_runtime
-                        env["TERMITE_GRAPH_PARTITION_REPORT"] = "1"
-                        env["TERMITE_GRAPH_EXECUTOR_STATS"] = "1"
-                        env["TERMITE_METAL_PARTITION_RESIDENCY_STATS"] = "1"
+                        env["ANTFLY_GRAPH_RUNTIME"] = args.graph_runtime
+                        env["ANTFLY_GRAPH_PARTITION_REPORT"] = "1"
+                        env["ANTFLY_GRAPH_EXECUTOR_STATS"] = "1"
+                        env["ANTFLY_METAL_PARTITION_RESIDENCY_STATS"] = "1"
                         if args.require_resident_onnx:
-                            env["TERMITE_GRAPH_RUNTIME_REQUIRE_NO_FALLBACK"] = "1"
-                            env["TERMITE_GRAPH_RUNTIME_REQUIRE_NO_HOST_ASSISTED"] = "1"
+                            env["ANTFLY_GRAPH_RUNTIME_REQUIRE_NO_FALLBACK"] = "1"
+                            env["ANTFLY_GRAPH_RUNTIME_REQUIRE_NO_HOST_ASSISTED"] = "1"
                     try:
                         result = subprocess.run(
                             command,

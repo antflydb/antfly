@@ -106,13 +106,13 @@ extern "C" __global__ void antfly_gemma4_e4b_down_prefetch_l2(
             }
             unsigned int col = col_tile + c;
             const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-            acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0; c < cols; ++c) {
-        float sum = termite_warp_reduce_sum(acc[c]);
+        float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u && warp < 10u) warp_partial[c][warp] = sum;
     }
     __syncthreads();

@@ -67,13 +67,12 @@ pub const DenseLt = struct {
             .allocator = allocator,
             .enabled_ = false,
             .workspace_bytes = 0,
-            .min_ops = platform.env.getenvUsize("TERMITE_CUDA_CUBLASLT_MIN_OPS") orelse default_min_ops,
+            .min_ops = platform.env.getenvUsize("ANTFLY_CUDA_CUBLASLT_MIN_OPS") orelse default_min_ops,
         };
-        if (platform.env.getenvBool("TERMITE_CUDA_DISABLE_CUBLASLT_MATMUL")) return self;
+        if (platform.env.getenvBool("ANTFLY_CUDA_DISABLE_CUBLASLT_MATMUL")) return self;
         if (!libraries.hasCublasLt()) return self;
 
         const workspace_mb = platform.env.getenvUsize("ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB") orelse
-            platform.env.getenvUsize("TERMITE_CUDA_CUBLASLT_WORKSPACE_MB") orelse
             default_workspace_mb;
         const workspace_bytes = std.math.mul(usize, workspace_mb, 1024 * 1024) catch |err| {
             if (libraries.policy == .required) return err;

@@ -3106,6 +3106,16 @@ pub const KernelModule = struct {
     }
 
     fn bundledSymbol(comptime field: []const u8) ?[:0]const u8 {
+        // These entry points wrap __device__ source programs that own the plain name.
+        inline for (.{
+            "source_pack_bf16",
+            "source_clamp_bf16_values_f32",
+            "source_softplus_bf16_values_f32",
+            "source_sinusoidal_bf16_values_f32",
+            "layer_norm_source_bf16_values_f32",
+            "rms_channel_source_bf16_values_f32",
+            "rms_channel_source_finish_bf16_values_f32",
+        }) |program| if (comptime std.mem.eql(u8, field, program)) return "antfly_" ++ field ++ "_kernel";
         if (std.mem.eql(u8, field, "row_softmax_f32_vec4_block1024")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "categorical_entropy_bf16_rows_256")) return "antfly_" ++ field;
         if (isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2")) return "antfly_" ++ field;
@@ -3130,7 +3140,7 @@ pub const KernelModule = struct {
         if (std.mem.startsWith(u8, field, "sdpa_f32_hd72_")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "prefix_softmax_bf16_warp32") or std.mem.eql(u8, field, "prefix_softmax_bf16_block1024")) return "antfly_" ++ field;
         // Reuse the existing unmasked F32 row program's historical device ABI.
-        if (std.mem.eql(u8, field, "row_softmax_f32_warp32")) return "termite_embedding_gemma2_training_softmax_f32";
+        if (std.mem.eql(u8, field, "row_softmax_f32_warp32")) return "antfly_embedding_gemma2_training_softmax_f32";
         if (std.mem.eql(u8, field, "e4b_head_prefetch_l2")) return "antfly_gemma4_e4b_head_prefetch_l2";
         if (std.mem.eql(u8, field, "e4b_pair_prefetch_l2")) return "antfly_gemma4_e4b_pair_prefetch_l2";
         if (std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return "antfly_gemma4_e4b_down_prefetch_l2";
@@ -3194,16 +3204,16 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd256_f32")) return cuda_kernel_renderer.generated_flash_prefill_e4b_hd256_kernel_id;
         if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd512_f32")) return cuda_kernel_renderer.generated_flash_prefill_q16_hd512_kernel_id;
         if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd512_f32")) return cuda_kernel_renderer.generated_flash_prefill_e4b_hd512_kernel_id;
-        if (std.mem.eql(u8, field, "gliner25_attention_softmax_f32")) return "termite_gliner25_attention_softmax_f32_v2";
-        if (std.mem.eql(u8, field, "gliner25_attention_pointer_views_f32")) return "termite_gliner25_attention_pointer_views_f32_v1";
-        if (std.mem.eql(u8, field, "gliner25_attention_stage_bf16")) return "termite_gliner25_attention_stage_bf16_v1";
-        if (std.mem.eql(u8, field, "gliner25_attention_softmax_bf16")) return "termite_gliner25_attention_softmax_bf16_v2";
-        if (std.mem.eql(u8, field, "gliner25_ffn_bias_gelu_bf16")) return "termite_gliner25_ffn_bias_gelu_bf16_v1";
-        if (std.mem.eql(u8, field, "gliner25_attention_pointer_views_bf16")) return "termite_gliner25_attention_pointer_views_bf16_v2";
-        if (std.mem.eql(u8, field, "gliner25_boundary_banded_f32")) return "termite_gliner25_boundary_banded_f32_v1";
-        if (std.mem.eql(u8, field, "gliner25_boundary_parallel_f32")) return "termite_gliner25_boundary_parallel_f32_v1";
-        if (std.mem.eql(u8, field, "gliner25_norm_bf16_mirror")) return "termite_gliner25_norm_bf16_mirror_v1";
-        return "termite_" ++ field;
+        if (std.mem.eql(u8, field, "gliner25_attention_softmax_f32")) return "antfly_gliner25_attention_softmax_f32_v2";
+        if (std.mem.eql(u8, field, "gliner25_attention_pointer_views_f32")) return "antfly_gliner25_attention_pointer_views_f32_v1";
+        if (std.mem.eql(u8, field, "gliner25_attention_stage_bf16")) return "antfly_gliner25_attention_stage_bf16_v1";
+        if (std.mem.eql(u8, field, "gliner25_attention_softmax_bf16")) return "antfly_gliner25_attention_softmax_bf16_v2";
+        if (std.mem.eql(u8, field, "gliner25_ffn_bias_gelu_bf16")) return "antfly_gliner25_ffn_bias_gelu_bf16_v1";
+        if (std.mem.eql(u8, field, "gliner25_attention_pointer_views_bf16")) return "antfly_gliner25_attention_pointer_views_bf16_v2";
+        if (std.mem.eql(u8, field, "gliner25_boundary_banded_f32")) return "antfly_gliner25_boundary_banded_f32_v1";
+        if (std.mem.eql(u8, field, "gliner25_boundary_parallel_f32")) return "antfly_gliner25_boundary_parallel_f32_v1";
+        if (std.mem.eql(u8, field, "gliner25_norm_bf16_mirror")) return "antfly_gliner25_norm_bf16_mirror_v1";
+        return "antfly_" ++ field;
     }
 
     const BundledRequirement = enum { optional, required, required_after_profiles };
@@ -4097,14 +4107,14 @@ pub const KernelModule = struct {
             return error.CudaKernelUnavailable;
         }
         const gliner25_attention = [8]driver_mod.CUfunction{
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_validate_f32"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_validate_control"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_zero"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_forward"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_rows"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_dq"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_dkdv"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_relative"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_validate_f32"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_validate_control"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_zero"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_forward"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_rows"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_dq"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_dkdv"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_relative"),
         };
 
         try loaded.loadBundledFunctions(ctx, true);
@@ -4134,11 +4144,11 @@ pub const KernelModule = struct {
         }
         errdefer gqa_attention_decode_splitk_online_workspace.free(ctx);
 
-        loaded.bf16_to_f16_in_place = loadOptionalFunction(ctx, module, "termite_bf16_to_f16_in_place");
-        loaded.q4_q8_gate_up_k2560_n10240 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "termite_gemma4_small_ffn_pair_q8_1_f32") else null;
-        loaded.q4_q8_down_k10240_n2560 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "termite_gemma4_small_ffn_down_q8_1_f32") else null;
-        loaded.q4_q8_projection_k2560_n256 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "termite_gemma4_small_ple_gate_q8_1_f32") else null;
-        loaded.q4_q8_projection_k256_n2560 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "termite_gemma4_small_ple_projection_q8_1_f32") else null;
+        loaded.bf16_to_f16_in_place = loadOptionalFunction(ctx, module, "antfly_bf16_to_f16_in_place");
+        loaded.q4_q8_gate_up_k2560_n10240 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "antfly_gemma4_small_ffn_pair_q8_1_f32") else null;
+        loaded.q4_q8_down_k10240_n2560 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "antfly_gemma4_small_ffn_down_q8_1_f32") else null;
+        loaded.q4_q8_projection_k2560_n256 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "antfly_gemma4_small_ple_gate_q8_1_f32") else null;
+        loaded.q4_q8_projection_k256_n2560 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "antfly_gemma4_small_ple_projection_q8_1_f32") else null;
         loaded.gqa_attention_generated_workspace = gqa_attention_generated_workspace;
         loaded.gqa_attention_decode_splitk_online_workspace = gqa_attention_decode_splitk_online_workspace;
         loaded.gqa_decode_profile = gqa_decode_profile;
@@ -12174,7 +12184,7 @@ pub const KernelModule = struct {
             perm[0] == 1 and
             perm[1] == 0 and
             self.primitive_transpose_2d_f32 != null and
-            !platform.env.getenvBoolDefault("TERMITE_CUDA_DISABLE_TILED_TRANSPOSE_2D", false))
+            !platform.env.getenvBoolDefault("ANTFLY_CUDA_DISABLE_TILED_TRANSPOSE_2D", false))
         {
             const transpose = @import("antfly_tile").native_layout;
             const grid = transpose.Transpose.grid(dims[0], dims[1], 1) catch return error.InvalidCudaState;
@@ -23352,7 +23362,7 @@ test "CUDA launch ABI symbol registry clears every typed export" {
     try std.testing.expectEqual(KernelModule.BundledRequirement.required, KernelModule.bundledSymbolRequirement("fill_f32"));
     try std.testing.expectEqual(KernelModule.BundledRequirement.required_after_profiles, KernelModule.bundledSymbolRequirement("linear_q4_k_f32"));
     try std.testing.expect(!KernelModule.bundledSymbolRequired("copy_f32"));
-    try std.testing.expectEqualStrings("termite_fill_f32", KernelModule.bundledSymbol("fill_f32").?);
+    try std.testing.expectEqualStrings("antfly_fill_f32", KernelModule.bundledSymbol("fill_f32").?);
 }
 
 test "CUDA launch ABI upstream opt-in exports retain native mappings and gates" {
@@ -24758,9 +24768,9 @@ test "CUDA immutable packed special leaves preserve integer oracle bounds and ca
     };
     // Exercise the packaged schedules on the available CUDA device without
     // broadening their separately qualified SM89 production admission.
-    module.q4_q8_projection_k256_n2560 = loadOptionalFunction(&ctx, module.module, "termite_gemma4_small_ple_projection_q8_1_f32") orelse return error.CudaKernelUnavailable;
-    module.q4_q8_projection_k2560_n256 = loadOptionalFunction(&ctx, module.module, "termite_gemma4_small_ple_gate_q8_1_f32") orelse return error.CudaKernelUnavailable;
-    module.q4_q8_down_k10240_n2560 = loadOptionalFunction(&ctx, module.module, "termite_gemma4_small_ffn_down_q8_1_f32") orelse return error.CudaKernelUnavailable;
+    module.q4_q8_projection_k256_n2560 = loadOptionalFunction(&ctx, module.module, "antfly_gemma4_small_ple_projection_q8_1_f32") orelse return error.CudaKernelUnavailable;
+    module.q4_q8_projection_k2560_n256 = loadOptionalFunction(&ctx, module.module, "antfly_gemma4_small_ple_gate_q8_1_f32") orelse return error.CudaKernelUnavailable;
+    module.q4_q8_down_k10240_n2560 = loadOptionalFunction(&ctx, module.module, "antfly_gemma4_small_ffn_down_q8_1_f32") orelse return error.CudaKernelUnavailable;
     const Case = struct { rows: usize, width: usize, columns: usize, family: KernelModule.Q4_0Q8_1Recipe.Family, leaf: KernelModule.Q4_0Q8_1Recipe.Leaf };
     for ([_]Case{
         .{ .rows = 1, .width = 256, .columns = 2560, .family = .tile4, .leaf = .k256_n2560 },

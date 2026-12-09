@@ -125,16 +125,18 @@ On an Apple silicon laptop both waits return in under 30 seconds for these three
 
 ### 5. Search, Then Walk the Graph
 
-`$query_results` seeds a traversal from the hybrid search hits, so one request returns the matching sections and the entities they mention:
+`$hits` seeds a traversal from the hybrid search hits, so one request returns the matching sections and the entities they mention:
 
 ```bash
 curl -X POST http://127.0.0.1:8080/db/v1/tables/docs/query \
   -H 'Content-Type: application/json' -d '{
-  "full_text_search": {"match": "storage writes", "field": "body"},
-  "semantic_search": "how are writes made durable",
-  "indexes": ["chunk_vectors"], "limit": 2, "fields": ["title"],
-  "graph_queries": {"related": {"index": "knowledge", "traverse": {
-    "start": {"result_ref": "$query_results", "limit": 2},
+  "retrievers": {
+    "keywords": {"text": {"query": {"match": {"field": "body", "text": "storage writes"}}}},
+    "meaning": {"semantic": {"index": "chunk_vectors", "text": "how are writes made durable"}}
+  },
+  "limit": 2, "fields": ["title"],
+  "graph": {"related": {"index": "knowledge", "traverse": {
+    "start": {"result_ref": "$hits", "limit": 2},
     "direction": "both", "max_depth": 2, "include_documents": true, "fields": ["title"]
   }}}
 }'
@@ -150,7 +152,7 @@ Start from an entity to see what relates to it and which sections mention it. En
 curl -X POST http://127.0.0.1:8080/db/v1/tables/docs/query \
   -H 'Content-Type: application/json' -d '{
   "limit": 0,
-  "graph_queries": {"neighbors": {"index": "knowledge", "traverse": {
+  "graph": {"neighbors": {"index": "knowledge", "traverse": {
     "start": {"identities": [{"key": "entity/storage_engine", "table": "entities"}]},
     "direction": "both", "max_depth": 1, "include_paths": true,
     "include_documents": true, "fields": ["title", "canonical_name", "entity_type"]
@@ -179,7 +181,7 @@ Node filters apply before returning or expanding starts, targets, and
 intermediate nodes for traversal, neighbors, path queries, and patterns. A
 denied node cannot serve as a bridge to an otherwise allowed descendant.
 Canonical traversal uses `traverse.filter`; the compatibility API accepts
-`params.node_filter.filter_query`. Structured term predicates match values in
+`params.node_filter.filter_query`; both take the same `query` grammar. Structured term predicates match values in
 string arrays. Query-string predicates use the same full-text index and analyzer
 as ordinary retrieval, so the permission fields must be indexed for that form.
 Authenticated row permissions continue to intersect with the node filter.

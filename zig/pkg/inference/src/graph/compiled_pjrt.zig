@@ -35,7 +35,7 @@ fn supportsPjrtGraphPartition(op: @import("ml").graph.OpCode) bool {
 }
 
 fn pjrtExecDebugEnabled() bool {
-    return platform.env.getenv("TERMITE_PJRT_EXEC_DEBUG") != null;
+    return platform.env.getenv("ANTFLY_PJRT_EXEC_DEBUG") != null;
 }
 
 fn logPjrtRuntimeDecline(

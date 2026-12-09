@@ -775,7 +775,7 @@ test "gliner boundary learned multi window Metal pinned small semantic task pari
 test "gliner boundary learned multi window CUDA pinned small semantic task parity and retry" {
     try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     const directory = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse {
-        if (platform.env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaModelUnavailable;
+        if (platform.env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return error.RequiredCudaModelUnavailable;
         return error.SkipZigTest;
     };
     try compareDevice(.cuda, directory);

@@ -35,7 +35,8 @@ class QueryRetriever:
                 including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop
                 count for unweighted traversals, and the list fuses with the others. Nodes keep
                 the request's `query` membership filter; nodes in other tables are dropped.
-                Runs on each shard from that shard's seeds.
+                On a multi-shard table the coordinator runs it across every shard from the
+                global list and fuses once.
             filter_ (QueryRetrieverFilter | Unset): Structured predicate that restricts this retriever's list only, on top
                 of `query`. Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses that
                 need a text index (`match`, `query_string`) are rejected.

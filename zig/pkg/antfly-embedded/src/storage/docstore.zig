@@ -1863,7 +1863,9 @@ pub const DocStore = struct {
             if (payload_session) |session| try session.stageReferenceEpoch(self);
             if (payload_session) |session| try session.prepareCommit();
             if (payload_session) |session| session.primary_commit_attempted = true;
+            @import("db/write_stall_trace.zig").sourcePhase("primary_backend_submit");
             const ticket = if (self.runtime) |*runtime| try runtime.commitStaged() else backend_erased.Ticket.alreadyDurable();
+            @import("db/write_stall_trace.zig").sourcePhase("primary_backend_staged");
             return .{
                 .alloc = self.alloc,
                 .batch = self,

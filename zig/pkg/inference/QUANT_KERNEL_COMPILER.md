@@ -16,7 +16,7 @@ not depend on Python, Triton, CUDA toolkit, cuBLAS, XLA, or network access.
 
 **Explicit non-goal — general/large dense GEMM.** Large FP16/BF16/f32 GEMM stays
 on vendor libraries (MPS / Accelerate / cuBLASLt / CUTLASS); those are hard to
-beat and are not worth generating. The hand-written `termite_*_linear_mm_sg`
+beat and are not worth generating. The hand-written `antfly_*_linear_mm_sg`
 tensor-core kernels are ggml-port-grade and stay hand-written. Generation targets
 the cases where the shape/layout matrix *explodes* and hand-written code is
 *multiplying*: quant matmul + epilogue coverage, attention route variants, and
@@ -65,7 +65,7 @@ construction — re-tuning a route is a table edit + `--write`, never a hand-pas
 `metal_runtime_quant_sections` table, and `metal_runtime_body_pins` hash table are
 all gone.) The runtime-validated tuned text is the canonical text: runtime-route
 correctness and promotion timing evidence are measured against the same bytes that
-`xcrun` source checks compile. One shared helper (`termite_q8_0_block_scale`) is
+`xcrun` source checks compile. One shared helper (`antfly_q8_0_block_scale`) is
 owned by the handwritten termite kernels outside the region; the codegen check
 verifies the compiler's duplicated copy still matches it.
 
@@ -124,12 +124,12 @@ constant.
 **First non-matmul route (landed): RMSNorm** (`op_kind = .microkernel`, kernel
 `antfly_rms_norm_generated_msl_v1`, `src/ops/metal/generated/microkernel_rms_norm.metal`).
 Pure f32, one threadgroup per row, threadgroup-tree reduction. It is opt-in
-(`TERMITE_METAL_ENABLE_RMS_NORM_GENERATED`); when requested, the regular rows
+(`ANTFLY_METAL_ENABLE_RMS_NORM_GENERATED`); when requested, the regular rows
 encoder routes through the generated kernel and records `generated_rms_norm`.
 Pipeline creation fails closed if the requested function cannot be built. The
-hand-written `termite_apply_rms_norm_rows` stays the default production
+hand-written `antfly_apply_rms_norm_rows` stays the default production
 baseline. Conformance runs on
-device via a sister FFI (`termite_metal_run_generated_microkernel_check`) against
+device via a sister FFI (`antfly_metal_run_generated_microkernel_check`) against
 a self-contained CPU reference (validated bit-identical vs the hand-written kernel,
 `max_abs_error ≤ ~3e-6` across `n∈{1,2,3,4} × d∈{64,128,512,2048,4096}`).
 
@@ -351,11 +351,11 @@ routes remain explicit opt-ins pending model-level release evidence:
 
 | kernel | plan | handwritten baseline | measured speedup (geomean) |
 |---|---|---|---|
-| `antfly_q4_0_mmv_f32_v1` | `cuda/q4_0/rows_1/none/mmv` | `termite_linear_q4_0_f32_tile4` | 1.18 (worst shape 1.02, LM head 1.30) |
-| `antfly_q4_0_mm_f32_v1` | `cuda/q4_0/rows_9_64/none/mm` | `termite_linear_q4_0_f32` | 5.91 eligible-shape geomean (worst 2.62; 0.75 at in_dim=256 is excluded) |
-| `antfly_q4_0_pair_mmv_f32_v1` | `cuda/q4_0/rows_1/pair/mmv` | `termite_linear_q4_0_pair_nobias_f32_tile4_w4` | 1.29 |
-| `antfly_q4_0_pair_activation_q8_1_mmv_v1` | `cuda/q4_0/rows_1/pair_activation/mmv` | `termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn` | 1.28 |
-| `antfly_q4_0_down_q8_1_mmv_v1` | `cuda/q4_0/rows_1/gated_down/mmv` | `termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down` | 1.31 |
+| `antfly_q4_0_mmv_f32_v1` | `cuda/q4_0/rows_1/none/mmv` | `antfly_linear_q4_0_f32_tile4` | 1.18 (worst shape 1.02, LM head 1.30) |
+| `antfly_q4_0_mm_f32_v1` | `cuda/q4_0/rows_9_64/none/mm` | `antfly_linear_q4_0_f32` | 5.91 eligible-shape geomean (worst 2.62; 0.75 at in_dim=256 is excluded) |
+| `antfly_q4_0_pair_mmv_f32_v1` | `cuda/q4_0/rows_1/pair/mmv` | `antfly_linear_q4_0_pair_nobias_f32_tile4_w4` | 1.29 |
+| `antfly_q4_0_pair_activation_q8_1_mmv_v1` | `cuda/q4_0/rows_1/pair_activation/mmv` | `antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn` | 1.28 |
+| `antfly_q4_0_down_q8_1_mmv_v1` | `cuda/q4_0/rows_1/gated_down/mmv` | `antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down` | 1.31 |
 
 The `pair_activation` and `gated_down` epilogues describe the tuned Gemma4
 E4B decode FFN contract (q8_1-quantized activations via DP4A; `pair_activation`
@@ -451,14 +451,14 @@ The current checked-in state has 7 production-qualified generated Metal routes:
 `Q2_K none`, `Q3_K none`, `Q4_K none`, `Q5_K none`, `Q6_K none`, `Q8_0 none`,
 and `Q8_K none`. Qualification is distinct from rollout: all 7 keep
 `runtime_default_enabled: false` and require their positive
-`TERMITE_METAL_ENABLE_ANTFLY_*` gate. The production-regression gate covers 14
+`ANTFLY_METAL_ENABLE_ANTFLY_*` gate. The production-regression gate covers 14
 generated-vs-handwritten benchmark cases for those qualified routes.
 
 `Q4_K bias`, `Q5_K bias`, `Q6_K bias`, and `Q8_0 bias` are validated shadow
 routes. Their direct decode-runtime and provider APIs have correctness, route,
 provider-route, and speed evidence, but normal model execution uses the
 promoted no-bias quant route followed by its existing bias op. The fused APIs
-therefore remain fail-closed behind `TERMITE_METAL_ENABLE_ANTFLY_*_BIAS` (or
+therefore remain fail-closed behind `ANTFLY_METAL_ENABLE_ANTFLY_*_BIAS` (or
 the global candidate opt-in) until a model path actually calls them.
 
 Several of these were re-tuned or newly qualified via the schedule-autotuning
@@ -472,10 +472,10 @@ is the `first_lazy_*` route that anchors the blocked-candidate test coverage.
 
 All generated Metal routes stay on handwritten production dispatch by default.
 The 7 production-qualified routes and 18 dev candidates remain opt-in through
-`TERMITE_METAL_ENABLE_ANTFLY_*` gates, or all at once with
-`ANTFLY_METAL_GENERATED_QUANT=1` / `TERMITE_METAL_ENABLE_ANTFLY_GENERATED_QUANT=1`,
+`ANTFLY_METAL_ENABLE_ANTFLY_*` gates, or all at once with
+`ANTFLY_METAL_GENERATED_QUANT=1` / `ANTFLY_METAL_ENABLE_ANTFLY_GENERATED_QUANT=1`,
 and are tracked with explicit blockers. Setting
-`TERMITE_METAL_DISABLE_ANTFLY_GENERATED_QUANT=1` overrides every positive
+`ANTFLY_METAL_DISABLE_ANTFLY_GENERATED_QUANT=1` overrides every positive
 opt-in, providing one handwritten-only oracle switch.
 The route-all evidence covers 50 generated cases: all 50 must be route-ready,
 46 must have provider-route evidence, and every non-promoted candidate must
