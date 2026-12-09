@@ -1904,19 +1904,17 @@ pub const Store = struct {
     }
 
     fn recoverWal(self: *const Store) !RecoveredWal {
-        const bytes = try self.readWalBytes(false);
-        errdefer self.alloc.free(bytes);
-        var replay = try vector_wal.Replay.parse(self.alloc, bytes);
-        errdefer replay.deinit();
-        if (replay.committed_bytes != bytes.len) return error.InvalidVectorBlockPublicationBoundary;
-        return .{ .alloc = self.alloc, .bytes = bytes, .replay = replay };
+        var recovered = try self.readWal(false);
+        errdefer recovered.deinit();
+        if (recovered.replay.committed_bytes != recovered.bytes.len) return error.InvalidVectorBlockPublicationBoundary;
+        return recovered;
     }
 
     /// Recovery assembles immutable committed extents plus the active file.
     /// Only startup reads beyond CURRENT's committed byte count; checkpoint
     /// preparation reads the exact captured prefix. Sealed files must match
     /// their transaction receipts, including coverage-only commits.
-    fn readWalBytes(self: *const Store, recover_active: bool) ![]u8 {
+    fn readWal(self: *const Store, recover_active: bool) !RecoveredWal {
         const extents = if (self.manifest) |manifest| manifest.sealed_wals else vector_manifest.wal_extents.Set{};
         const sealed_bytes = try extents.bytes();
         if (sealed_bytes > self.wal_committed_bytes or self.wal_committed_bytes > max_wal_bytes) return error.VectorWalTooLarge;
@@ -1929,32 +1927,37 @@ pub const Store = struct {
             }
         else
             try self.storage.readFileRangeAlloc(self.alloc, active_path, 0, @intCast(self.wal_committed_bytes - sealed_bytes));
-        if (extents.count == 0) return active;
+        if (extents.count == 0) {
+            errdefer self.alloc.free(active);
+            return .{ .alloc = self.alloc, .bytes = active, .replay = try vector_wal.Replay.parse(self.alloc, active) };
+        }
         defer self.alloc.free(active);
         const bytes = try self.alloc.alloc(u8, try std.math.add(usize, @intCast(sealed_bytes), active.len));
         errdefer self.alloc.free(bytes);
+        var replay: vector_wal.Replay = .{ .alloc = self.alloc };
+        errdefer replay.deinit();
         var pos: usize = 0;
         for (extents.slice()) |extent| {
             const path = try self.walPathAlloc(extent.generation);
             defer self.alloc.free(path);
             if (try self.storage.fileSize(path) != extent.committed_bytes) return error.InvalidVectorWalExtent;
-            const chunk = try self.storage.readFileRangeAlloc(self.alloc, path, 0, @intCast(extent.committed_bytes));
-            defer self.alloc.free(chunk);
-            var replay = try vector_wal.Replay.parse(self.alloc, chunk);
-            defer replay.deinit();
-            if (replay.committed_bytes != extent.committed_bytes or
+            const chunk = bytes[pos..][0..@intCast(extent.committed_bytes)];
+            try self.storage.readFileRangeInto(self.alloc, path, 0, chunk);
+            const first_record = replay.records.items.len;
+            try replay.appendExtent(chunk);
+            if (replay.committed_bytes != pos + chunk.len or
                 replay.covered_source_sequence != extent.covered_source_sequence or
                 replay.last_committed_batch != extent.last_batch) return error.InvalidVectorWalExtent;
             var min_sequence: ?u64 = null;
-            for (replay.records.items) |record| if (record.kind == .upsert or record.kind == .reference or record.kind == .tombstone) {
+            for (replay.records.items[first_record..]) |record| if (record.kind == .upsert or record.kind == .reference or record.kind == .tombstone) {
                 min_sequence = @min(min_sequence orelse record.source_sequence, record.source_sequence);
             };
             if (min_sequence != extent.min_mutation_sequence) return error.InvalidVectorWalExtent;
-            @memcpy(bytes[pos..][0..chunk.len], chunk);
             pos += chunk.len;
         }
         @memcpy(bytes[pos..], active);
-        return bytes;
+        try replay.appendExtent(bytes[pos..]);
+        return .{ .alloc = self.alloc, .bytes = bytes, .replay = replay };
     }
 };
 
@@ -3973,7 +3976,7 @@ pub const Opened = struct {
         self.orderPayloadReadsByLocation(ProjectionReadRequest, requests);
     }
 
-    fn orderPayloadReadsByLocation(self: *const Opened, comptime Request: type, requests: []Request) void {
+    pub fn orderPayloadReadsByLocation(self: *const Opened, comptime Request: type, requests: []Request) void {
         const Order = struct {
             fn lessThan(opened: *const Opened, a: Request, b: Request) bool {
                 if (a.located == .wal) return b.located != .wal;
@@ -4900,9 +4903,10 @@ fn openInternalWithState(
     }
     const wal_path = try store.walPathAlloc(store.wal_generation);
     defer alloc.free(wal_path);
-    var wal_bytes = try store.readWalBytes(true);
+    const recovered = try store.readWal(true);
+    var wal_bytes = recovered.bytes;
     errdefer alloc.free(wal_bytes);
-    var wal = try vector_wal.Replay.parse(alloc, wal_bytes);
+    var wal = recovered.replay;
     var wal_owned = true;
     errdefer if (wal_owned) wal.deinit();
     if (wal.committed_bytes < store.wal_committed_bytes) return error.VectorWalShorterThanManifest;

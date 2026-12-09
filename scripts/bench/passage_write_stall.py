@@ -22,6 +22,7 @@ import json
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from http.client import HTTPException
 from pathlib import Path
 import random
 import re
@@ -73,13 +74,14 @@ class Server:
         self.base = f"http://127.0.0.1:{args.port}/db/v1/tables"
         self.lock = threading.Lock()
         self.phases = {}
+        self.admission_blockers = {}
         self.splits = 0
         self.seen_counter = False
         self.leaf_splits = 0
         self.sequence_floor = None
         self.process = None
 
-    def request(self, path="", data=None, method=None):
+    def request(self, path="", data=None, method=None, *, timeout=None):
         req = Request(
             self.base + path,
             data=data,
@@ -87,11 +89,26 @@ class Server:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urlopen(req, timeout=self.args.timeout) as response:
+            with urlopen(
+                req, timeout=self.args.timeout if timeout is None else timeout
+            ) as response:
                 body = response.read()
         except HTTPError as exc:
+            with exc:
+                raw = exc.read(65536)
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, UnicodeError):
+                parsed = None
+            detail = repr(raw[:512])
+            if isinstance(parsed, dict):
+                for field in ("code", "error"):
+                    code = parsed.get(field)
+                    if isinstance(code, str) and code:
+                        detail = code
+                        break
             raise RuntimeError(
-                f"{req.get_method()} {path}: HTTP {exc.code}: {exc.read(512)!r}"
+                f"{req.get_method()} {path}: HTTP {exc.code}: {detail}"
             ) from exc
         return json.loads(body) if body else {}
 
@@ -104,6 +121,14 @@ class Server:
                     if m:
                         with self.lock:
                             self.phases[int(m[1])] = m[2]
+                elif "antfly_stall_admission " in line:
+                    m = re.search(r"batch=(\d+) group=(\d+) blocker=(\w+)", line)
+                    if m:
+                        with self.lock:
+                            self.admission_blockers[int(m[1])] = {
+                                "group": int(m[2]),
+                                "blocker": m[3],
+                            }
                 elif "antfly_bench_derived_worker_hbc index=build_vec " in line:
                     fields = dict(re.findall(r"(\w+)=(\d+)", line))
                     with self.lock:
@@ -116,7 +141,7 @@ class Server:
                                 self.seen_counter = True
                                 self.splits += int(fields["nonroot_split_leaf_calls"])
 
-    def start(self):
+    def start(self, *, wait_for_catalog=True):
         with socket.socket() as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("127.0.0.1", self.args.port))
@@ -134,6 +159,7 @@ class Server:
             "--data-dir",
             str(self.args.output / "db"),
         ]
+        self.started_at = time.monotonic()
         self.process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
@@ -151,7 +177,8 @@ class Server:
             args=(self.process.stdout, self.args.output / "server.log"),
         )
         self.thread.start()
-        self.wait(lambda: self.request() is not None, "server startup")
+        if wait_for_catalog:
+            self.wait(lambda: self.request() is not None, "server startup")
 
     def stop(self):
         if self.process is None:
@@ -202,6 +229,68 @@ def serving_query(server, body):
     result = server.request("/serve_vec/query", body)
     if not result.get("responses", [result])[0].get("hits", {}).get("hits"):
         raise RuntimeError("serving query returned zero hits")
+
+
+def probe_restart(server, key, query, receipts):
+    """Probe all capabilities from process launch, including failed attempts."""
+    probes = (
+        (
+            "catalog",
+            "",
+            None,
+            lambda rows: any(row.get("name") == "serve_vec" for row in rows),
+        ),
+        (
+            "document",
+            f"/serve_vec/documents/{key}?fields=label",
+            None,
+            lambda result: result.get("label") == key,
+        ),
+        (
+            "dense",
+            "/serve_vec/query",
+            query,
+            lambda result: bool(
+                result.get("responses", [result])[0].get("hits", {}).get("hits")
+            ),
+        ),
+    )
+    deadline = server.started_at + server.args.timeout
+
+    def probe(name, path, body, valid):
+        record = receipts[name]
+        while server.process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                result = server.request(path, body, timeout=min(remaining, 5))
+                if valid(result):
+                    observed_at = time.monotonic()
+                    if observed_at <= deadline:
+                        record["first_success_ms"] = (
+                            observed_at - server.started_at
+                        ) * 1000
+                        return
+                    error = "response arrived after the restart deadline"
+                else:
+                    error = "response missing expected data"
+            except (OSError, RuntimeError, HTTPException, ValueError) as exc:
+                error = str(exc)
+            record["errors"][error] = record["errors"].get(error, 0) + 1
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, 0.1))
+        raise TimeoutError(f"restart {name} probe failed")
+
+    with ThreadPoolExecutor(len(probes)) as pool:
+        futures = []
+        for name, path, body, valid in probes:
+            receipts[name] = {"errors": {}, "first_success_ms": None}
+            futures.append(pool.submit(probe, name, path, body, valid))
+        for future in futures:
+            future.result()
 
 
 def await_ack(future, outstanding, interval=5):
@@ -350,7 +439,12 @@ def run(args):
                                     phase = server.phases.get(
                                         token, "no correlated server phase observed"
                                     )
-                                record("outstanding", phase=phase)
+                                    admission = server.admission_blockers.get(token)
+                                record(
+                                    "outstanding",
+                                    phase=phase,
+                                    last_admission_blocker=admission,
+                                )
 
                             await_ack(future, outstanding)
                         except Exception as exc:
@@ -385,7 +479,9 @@ def run(args):
             and initial["root_node"] == final["root_node"]
         )
         server.stop()
-        server.start()
+        server.start(wait_for_catalog=False)
+        receipt["restart_probes"] = {}
+        probe_restart(server, next(iter(first)), queries[0], receipt["restart_probes"])
         for name, paths, count in (
             ("build_vec", build, args.rows + args.preload),
             ("serve_vec", serve, args.preload),

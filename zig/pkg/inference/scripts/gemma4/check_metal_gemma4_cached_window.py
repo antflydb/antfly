@@ -1,4 +1,19 @@
 #!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Compare cached Gemma 4 E-series Metal logits with full-prefix recomputation."""
 
 import argparse
@@ -17,7 +32,12 @@ from benchmark_metal_gemma4_lm_head_repack_quality import (
 
 
 def logits(
-    binary: Path, model: Path, out: Path, tokens: int, forced: int | None, chunk: int = 2048
+    binary: Path,
+    model: Path,
+    out: Path,
+    tokens: int,
+    forced: int | None,
+    chunk: int = 2048,
 ) -> tuple[list[int], array]:
     # The ordinary raw prompt contributes one BOS. Each following " sky" is
     # one token in the E-series vocabulary. Verify this with the actual model.
@@ -27,10 +47,22 @@ def logits(
         env["TERMITE_METAL_TEACHER_FORCE_TOKEN_IDS"] = f"{forced},{forced}"
     output, _ = run_logged(
         [
-            str(binary), "generate", str(model), " sky" * (tokens - 1),
-            "--backend", "metal", "--cache-dtype", "f16", "--raw-prompt",
-            "--temperature", "0", "--ignore-eos", "--max-tokens", str(count),
-            "--prefill-chunk-size", str(chunk),
+            str(binary),
+            "generate",
+            str(model),
+            " sky" * (tokens - 1),
+            "--backend",
+            "metal",
+            "--cache-dtype",
+            "f16",
+            "--raw-prompt",
+            "--temperature",
+            "0",
+            "--ignore-eos",
+            "--max-tokens",
+            str(count),
+            "--prefill-chunk-size",
+            str(chunk),
             "--print-prompt-token-ids",
         ],
         env=clean_environment(env),
@@ -44,7 +76,9 @@ def logits(
 
 
 def check_rms(actual: array, expected: array, case: str) -> None:
-    squared_error = math.fsum((x - y) ** 2 for x, y in zip(actual, expected, strict=True))
+    squared_error = math.fsum(
+        (x - y) ** 2 for x, y in zip(actual, expected, strict=True)
+    )
     rms = math.sqrt(squared_error / len(expected))
     print(f"{case} cached_vs_recomputed_rms={rms:.6f}", flush=True)
     if not math.isfinite(rms) or rms > 0.1:
@@ -68,7 +102,9 @@ def main() -> None:
             raise ValueError("cached and recomputed token histories differ")
         check_rms(cached, fresh, f"prompt_tokens={length}")
         if length == 1024:
-            chunk_ids, chunked = logits(binary, model, directory / "chunked", length + 1, None, chunk=512)
+            chunk_ids, chunked = logits(
+                binary, model, directory / "chunked", length + 1, None, chunk=512
+            )
             if chunk_ids != ids:
                 raise ValueError("chunked and unchunked prompt token IDs differ")
             check_rms(chunked, fresh, "prompt_tokens=1025 chunk=512")
