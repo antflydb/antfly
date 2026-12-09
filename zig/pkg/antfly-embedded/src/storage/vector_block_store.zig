@@ -132,13 +132,18 @@ pub const RetainedBlock = struct {
     /// Compaction clones the serving generation. Discarding pages in a
     /// shared mapping also drops the serving owner's resident translations.
     /// Leave shared clean pages to the kernel's normal memory-pressure policy.
+    fn exclusiveMappedPages(self: RetainedBlock) ?[]align(std.heap.page_size_min) u8 {
+        if (self.shared.refs.load(.acquire) != 1) return null;
+        return switch (self.shared.payload) {
+            .mapped => |mapped| mapped.bytes,
+            .heap => null,
+        };
+    }
+
     fn discardResidentPages(self: RetainedBlock) void {
-        if (self.shared.refs.load(.acquire) != 1) return;
         if (comptime builtin.os.tag != .freestanding) {
-            switch (self.shared.payload) {
-                .mapped => |mapped| std.posix.madvise(mapped.bytes.ptr, mapped.bytes.len, std.posix.MADV.DONTNEED) catch {},
-                .heap => {},
-            }
+            const pages = self.exclusiveMappedPages() orelse return;
+            std.posix.madvise(pages.ptr, pages.len, std.posix.MADV.DONTNEED) catch {};
         }
     }
 
@@ -7149,6 +7154,17 @@ test "vector block merge read windows bind reused offsets to retained inode iden
     try std.testing.expectEqual(@as(u8, 93), (try window.read(a, next, 15, 5000, 4096))[0]);
     try std.testing.expectEqual(@as(u8, 17), (try window.read(a, first, 4090, 100, 4096))[99]);
     try std.testing.expectError(error.EndOfStream, window.read(a, first, 8190, 4, 4096));
+}
+
+test "storage.vector_block_store adaptive reads detect cold pages without evicting a serving generation" {
+    var bytes: [64]u8 align(std.heap.page_size_min) = @splat(7);
+    var shared: RetainedBlock.Shared = .{ .alloc = std.testing.allocator, .identity = 1, .payload = .{ .mapped = .{ .bytes = &bytes } } };
+    const serving: RetainedBlock = .{ .shared = &shared };
+    var checkpoint = serving.retain();
+    // Cloned checkpoint and foreground generation refer to the same mapping.
+    try std.testing.expect(checkpoint.exclusiveMappedPages() == null);
+    checkpoint.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u8, &bytes, serving.exclusiveMappedPages().?);
 }
 
 test "storage.vector_block_store adaptive reads detect cold pages after a warm prefix" {
