@@ -50,7 +50,7 @@ export function KitchenSinkClient({
             <TensorShapeBadge shape={{ dims: ["B", "T", 2048], dtype: "f16" }} />
             <OpKindBadge opKind="gqa_paged_attention" group="fused" />
             <FusionChip ops={["head_rms", "rope"]} />
-            <EnvFlagChip name="TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME" defaultOn />
+            <EnvFlagChip name="ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME" defaultOn />
             {routes[0] && <CodeLink link={routes[0].source} />}
           </div>
         </section>

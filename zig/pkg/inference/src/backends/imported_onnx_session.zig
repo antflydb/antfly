@@ -719,8 +719,8 @@ pub fn createSessionWithOptions(
     self.io = options.io;
     self.requested_strategy = options.graph_runtime_strategy orelse graph_runtime_mod.strategyFromEnv();
     if ((requested_backend == .native or requested_backend == .metal or requested_backend == .cuda) and options.graph_runtime_strategy == null and
-        @import("antfly_platform").env.getenv("TERMITE_GRAPH_RUNTIME") == null and
-        @import("antfly_platform").env.getenv("TERMITE_ONNX_GRAPH_RUNTIME") == null)
+        @import("antfly_platform").env.getenv("ANTFLY_GRAPH_RUNTIME") == null and
+        @import("antfly_platform").env.getenv("ANTFLY_ONNX_GRAPH_RUNTIME") == null)
         // Short imported decoder steps benefit from the low setup cost of
         // native primitives. Respect explicit strategy choices above.
         self.requested_strategy = if (requested_backend == .native and boolean != null) .interpreter else .compiled_preferred;
@@ -1314,20 +1314,20 @@ pub fn executionStats(session: Session) ?ExecutionStats {
 
 fn importedOnnxTraceEnabled() bool {
     if (comptime build_options.enable_wasm or !build_options.link_libc) return false;
-    const value = std.c.getenv("TERMITE_ONNX_GRAPH_TRACE") orelse return false;
+    const value = std.c.getenv("ANTFLY_ONNX_GRAPH_TRACE") orelse return false;
     return value[0] != 0 and value[0] != '0';
 }
 
 fn logImportedGraphBindings(graph: *const Graph, input_node_ids: []const NodeId, output_node_ids: []const NodeId) void {
     if (!importedOnnxTraceEnabled()) return;
     for (input_node_ids, 0..) |input_id, input_idx| {
-        std.log.info("termite onnx graph input index={} node_id={d}", .{ input_idx, input_id });
+        std.log.info("inference onnx graph input index={} node_id={d}", .{ input_idx, input_id });
         if (input_id == ml.graph.null_node) continue;
         var consumer_count: usize = 0;
         for (graph.nodes.items, 0..) |node, node_idx| {
             for (node.getInputs()) |dep| {
                 if (dep != input_id) continue;
-                std.log.info("termite onnx graph input consumer input_index={} input_node={d} consumer_node={d} op={s} shape={any}", .{
+                std.log.info("inference onnx graph input consumer input_index={} input_node={d} consumer_node={d} op={s} shape={any}", .{
                     input_idx,
                     input_id,
                     node_idx,
@@ -1338,12 +1338,12 @@ fn logImportedGraphBindings(graph: *const Graph, input_node_ids: []const NodeId,
             }
         }
         if (consumer_count == 0) {
-            std.log.warn("termite onnx graph input index={} node_id={d} has no direct consumers", .{ input_idx, input_id });
+            std.log.warn("inference onnx graph input index={} node_id={d} has no direct consumers", .{ input_idx, input_id });
         }
     }
     for (output_node_ids, 0..) |output_id, output_idx| {
         const node = graph.node(output_id);
-        std.log.info("termite onnx graph output index={} node_id={d} op={s} inputs={any} shape={any}", .{
+        std.log.info("inference onnx graph output index={} node_id={d} op={s} inputs={any} shape={any}", .{
             output_idx,
             output_id,
             @tagName(std.meta.activeTag(node.op)),
@@ -3743,14 +3743,17 @@ test "ONNX host outputs export directly from a final CPU fallback" {
     defer graph.deinit();
     var b = ml.graph.Builder.init(&graph);
     const table = try b.parameter("table", Shape.init(.f32, &.{ 2, 3 }));
-    const indices = try b.parameter("indices", Shape.init(.i64, &.{2}));
+    const indices = try b.parameter("indices", Shape.init(.i64, &.{ 2, 2 }));
+    // Metal's resident gather accepts every axis, but GatherElements stays a
+    // CPU boundary, so the activation between two of them runs in an actual
+    // native fallback with the final output already on the host.
     const gathered = try b.gather(table, indices, Shape.init(.f32, &.{ 2, 2 }));
-    // The resident Metal gather accepts axis 0 only. Axis 1 exercises an
-    // actual native fallback, with the final output already on the host.
     graph.nodeMut(gathered).op.gather.axis = 1;
+    graph.nodeMut(gathered).op.gather.elements = true;
     const activated = try b.relu(gathered);
     const final = try b.gather(activated, indices, Shape.init(.f32, &.{ 2, 2 }));
     graph.nodeMut(final).op.gather.axis = 1;
+    graph.nodeMut(final).op.gather.elements = true;
     try graph.markOutput(final);
     const bytes = try onnx_graph.exportGraph(a, &graph, .{});
     defer a.free(bytes);
@@ -3789,12 +3792,20 @@ test "ONNX host outputs export directly from a final CPU fallback" {
             copies += 1;
             return original.?(ctx, src, tensor);
         }
+        // The instrumented copy owns its Native buffers under its own table.
+        fn physicalView(ctx: *anyopaque, request: ops_mod.physical_storage.View) anyerror!?ops_mod.CT {
+            const owner = request.storage.backend.vtable;
+            const kernels = owner.kernels orelse return error.ForeignPhysicalExecutionScope;
+            if (kernels.implementation_table != @as(?*const anyopaque, @ptrCast(owner))) return error.ForeignPhysicalExecutionScope;
+            return native_mod.physicalTensorViewForTestTable(ctx, request, owner);
+        }
     };
     const fallback = impl.executable.runtime.fallback_native.?;
     var native_vtable = fallback.backend.vtable.*;
     native_vtable.relu = &Probe.nativeRelu;
     var functions = native_vtable.kernels.?.*;
     functions.runAssignedKernel = &Probe.nativeAssigned;
+    functions.physicalTensorView = &Probe.physicalView;
     functions.implementation_table = &native_vtable;
     functions.acceptsImplementation = null;
     native_vtable.kernels = &functions;
@@ -3812,7 +3823,7 @@ test "ONNX host outputs export directly from a final CPU fallback" {
     impl.cb.vtable = &vtable;
     var values = try Tensor.initFloat32(a, "table", &.{ 2, 3 }, &.{ -1, 2, -3, 4, -5, 6 });
     defer values.deinit();
-    var index_values = try Tensor.initInt64(a, "indices", &.{2}, &.{ 1, 0 });
+    var index_values = try Tensor.initInt64(a, "indices", &.{ 2, 2 }, &.{ 1, 0, 1, 0 });
     defer index_values.deinit();
     var outputs = try session.run(&.{ values, index_values }, a);
     defer {
@@ -3823,14 +3834,15 @@ test "ONNX host outputs export directly from a final CPU fallback" {
     try std.testing.expectEqual(@as(usize, 0), Probe.copies);
     try std.testing.expectEqual(@as(usize, 1), Probe.native_relu_calls);
     const first_stats = session.executionDiagnostics().?.execution.?;
-    try std.testing.expectEqual(@as(u64, 1), first_stats.physical_transfer_dispatches);
-    try std.testing.expectEqual(@as(u64, 24), first_stats.physical_transfer_bytes);
+    // GatherElements reads the host inputs directly; no physical transfer.
+    try std.testing.expectEqual(@as(u64, 0), first_stats.physical_transfer_dispatches);
+    try std.testing.expectEqual(@as(u64, 0), first_stats.physical_transfer_bytes);
     var resident = (try session.runResident(&.{ values, index_values }, a)).?;
     defer resident.deinit();
     try std.testing.expect(Probe.copies > 0);
     try std.testing.expectEqual(@as(usize, 2), Probe.native_relu_calls);
     const warm_stats = session.executionDiagnostics().?.execution.?;
-    try std.testing.expectEqual(@as(u64, 1), warm_stats.physical_transfer_dispatches);
+    try std.testing.expectEqual(@as(u64, 0), warm_stats.physical_transfer_dispatches);
     try std.testing.expectEqual(@as(u64, 0), warm_stats.physical_storage_allocations);
 }
 
@@ -5441,8 +5453,8 @@ const NativeOwnedPerf = struct {
     }
 };
 test "Native owned input banks and layout same-binary AA AB BA performance evidence" {
-    if (std.c.getenv("TERMITE_NATIVE_OWNED_PERF") == null) return error.SkipZigTest;
-    const admitted = std.c.getenv("TERMITE_NATIVE_OWNED_PERF_ADMISSION") != null;
+    if (std.c.getenv("ANTFLY_NATIVE_OWNED_PERF") == null) return error.SkipZigTest;
+    const admitted = std.c.getenv("ANTFLY_NATIVE_OWNED_PERF_ADMISSION") != null;
     inline for (.{ false, true }) |layouts| {
         try NativeOwnedPerf.runCase(std.heap.smp_allocator, layouts, 2, 8, admitted);
         try NativeOwnedPerf.runCase(std.heap.smp_allocator, layouts, 32, 1024, admitted);

@@ -34,7 +34,7 @@
     __shared__ float partial[256];
     float acc = 0.0f;
     for (unsigned int i = tid; i < in_dim; i += blockDim.x) {
-        acc += input[row * in_dim + i] * termite_qkv_weight_value(weight[col * in_dim + i]);
+        acc += input[row * in_dim + i] * antfly_qkv_weight_value(weight[col * in_dim + i]);
     }
     partial[tid] = acc;
 // tile-codegen:begin statistics.dense_qkv family (do not edit; run: zig build tile-kernel-codegen -- --write)

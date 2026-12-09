@@ -35,10 +35,10 @@ the Zig training CLI, so it is opt-in like the other real-model gates); the
 Metal sibling additionally skips off macOS.
 
 Environment overrides:
-    TERMITE_GLINER2_PARITY_MODEL_DIR   (default: /private/tmp/termite-models/gliner2)
-    TERMITE_GLINER2_PARITY_PYTHON     (default: /private/tmp/gliner2-parity-venv/bin/python)
-    TERMITE_GLINER2_PARITY_UPSTREAM_SOURCE (default: /private/tmp/gliner2-oracle)
-    TERMITE_GLINER2_REQUIRE_PARITY     fail collection instead of skipping when prerequisites are absent
+    ANTFLY_GLINER2_PARITY_MODEL_DIR   (default: /private/tmp/antfly-inference-models/gliner2)
+    ANTFLY_GLINER2_PARITY_PYTHON     (default: /private/tmp/gliner2-parity-venv/bin/python)
+    ANTFLY_GLINER2_PARITY_UPSTREAM_SOURCE (default: /private/tmp/gliner2-oracle)
+    ANTFLY_GLINER2_REQUIRE_PARITY     fail collection instead of skipping when prerequisites are absent
 """
 
 from __future__ import annotations
@@ -104,21 +104,22 @@ FULL_TASK_PARITY_FIXTURES = [
 
 MODEL_DIR = Path(
     os.environ.get(
-        "TERMITE_GLINER2_PARITY_MODEL_DIR", "/private/tmp/termite-models/gliner2"
+        "ANTFLY_GLINER2_PARITY_MODEL_DIR",
+        "/private/tmp/antfly-inference-models/gliner2",
     )
 )
 PARITY_PYTHON = Path(
     os.environ.get(
-        "TERMITE_GLINER2_PARITY_PYTHON", "/private/tmp/gliner2-parity-venv/bin/python"
+        "ANTFLY_GLINER2_PARITY_PYTHON", "/private/tmp/gliner2-parity-venv/bin/python"
     )
 )
 UPSTREAM_SOURCE = Path(
     os.environ.get(
-        "TERMITE_GLINER2_PARITY_UPSTREAM_SOURCE", "/private/tmp/gliner2-oracle"
+        "ANTFLY_GLINER2_PARITY_UPSTREAM_SOURCE", "/private/tmp/gliner2-oracle"
     )
 )
 REQUIRE_PARITY = os.environ.get(
-    "TERMITE_GLINER2_REQUIRE_PARITY", ""
+    "ANTFLY_GLINER2_REQUIRE_PARITY", ""
 ).strip().lower() not in {"", "0", "false", "no"}
 
 
@@ -245,11 +246,11 @@ def test_gliner2_lora_python_zig_strict_parity(tmp_path: Path):
 def _metal_skip_reason() -> str | None:
     # Metal is macOS-only; the harness builds the trainer with -Dmetal=true and
     # would fail (not skip) elsewhere, so gate the Metal gate on darwin plus the
-    # shared bundle/python/zig requirements. TERMITE_GLINER2_PARITY_METAL forces
+    # shared bundle/python/zig requirements. ANTFLY_GLINER2_PARITY_METAL forces
     # the gate on (=1) or off (=0) regardless of platform.
-    override = os.environ.get("TERMITE_GLINER2_PARITY_METAL")
+    override = os.environ.get("ANTFLY_GLINER2_PARITY_METAL")
     if override == "0":
-        return "Metal parity gate disabled via TERMITE_GLINER2_PARITY_METAL=0"
+        return "Metal parity gate disabled via ANTFLY_GLINER2_PARITY_METAL=0"
     if override != "1" and sys.platform != "darwin":
         return f"Metal backend is macOS-only (sys.platform={sys.platform})"
     return _skip_reason()

@@ -970,7 +970,7 @@ export function Gliner2TrainingClient({ permalinkBase }: { permalinkBase?: strin
             <p>
               <CodeLink link={L("gliner2-ft-rank1-gate")} />{" "}
               <EnvFlagChip
-                name="TERMITE_METAL_DISABLE_LORA_BACKWARD_RANK1_FUSED"
+                name="ANTFLY_METAL_DISABLE_LORA_BACKWARD_RANK1_FUSED"
                 defaultOn={false}
               />
             </p>
@@ -1014,8 +1014,8 @@ export function Gliner2TrainingClient({ permalinkBase }: { permalinkBase?: strin
               <CodeLink link={L("gliner2-ft-compiled-required")} />
             </p>
             <p>
-              <EnvFlagChip name="TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR" defaultOn={false} />{" "}
-              <EnvFlagChip name="TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR" defaultOn={false} />
+              <EnvFlagChip name="ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR" defaultOn={false} />{" "}
+              <EnvFlagChip name="ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR" defaultOn={false} />
             </p>
           </Scene>
           <Scene id="cli" graphic={<ExecutorGateFigure step={1} />}>

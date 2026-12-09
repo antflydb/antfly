@@ -17,11 +17,11 @@
 // Preserve the license and refresh the source-sha256 header in the PTX.
 #include <cuda_fp16.h>
 
-__device__ __forceinline__ float termite_half_to_float(unsigned short h) {
+__device__ __forceinline__ float antfly_half_to_float(unsigned short h) {
     return __half2float(__ushort_as_half(h));
 }
 
-__device__ __forceinline__ float termite_warp_reduce_sum(float v) {
+__device__ __forceinline__ float antfly_device_warp_reduce_sum(float v) {
     v += __shfl_down_sync(0xffffffffu, v, 16);
     v += __shfl_down_sync(0xffffffffu, v, 8);
     v += __shfl_down_sync(0xffffffffu, v, 4);
@@ -30,7 +30,7 @@ __device__ __forceinline__ float termite_warp_reduce_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ int termite_pack_i8x4(const signed char* values) {
+__device__ __forceinline__ int antfly_pack_i8x4(const signed char* values) {
     unsigned int packed = (unsigned int)(unsigned char)values[0];
     packed |= ((unsigned int)(unsigned char)values[1]) << 8;
     packed |= ((unsigned int)(unsigned char)values[2]) << 16;
@@ -38,11 +38,11 @@ __device__ __forceinline__ int termite_pack_i8x4(const signed char* values) {
     return (int)packed;
 }
 
-__device__ __forceinline__ int termite_load_i8x4_aligned(const signed char* values) {
+__device__ __forceinline__ int antfly_load_i8x4_aligned(const signed char* values) {
     return *((const int*)values);
 }
 
-__device__ __forceinline__ int termite_q6k_quant_i32(const unsigned char* bp, unsigned int value_index) {
+__device__ __forceinline__ int antfly_q6k_quant_i32(const unsigned char* bp, unsigned int value_index) {
     const unsigned char* ql = bp;
     const unsigned char* qh = bp + 128u;
 
@@ -62,21 +62,21 @@ __device__ __forceinline__ int termite_q6k_quant_i32(const unsigned char* bp, un
     return (int)(low4 | (high2 << 4u)) - 32;
 }
 
-__device__ __forceinline__ float termite_q6k_sub_scale_f32(const unsigned char* bp, unsigned int sub) {
+__device__ __forceinline__ float antfly_q6k_sub_scale_f32(const unsigned char* bp, unsigned int sub) {
     const unsigned char* scales = bp + 192u;
     unsigned short dh = (unsigned short)bp[208] | ((unsigned short)bp[209] << 8);
-    float d = termite_half_to_float(dh);
+    float d = antfly_half_to_float(dh);
     return d * (float)((signed char)scales[sub]);
 }
 
-__device__ __forceinline__ int termite_pack_q6k_i8x4_sub(const unsigned char* bp, unsigned int sub, unsigned int sub_offset) {
+__device__ __forceinline__ int antfly_pack_q6k_i8x4_sub(const unsigned char* bp, unsigned int sub, unsigned int sub_offset) {
     signed char values[4];
     unsigned int base_value_index = sub * 16u + sub_offset;
     #pragma unroll
     for (unsigned int i = 0u; i < 4u; ++i) {
-        values[i] = (signed char)termite_q6k_quant_i32(bp, base_value_index + i);
+        values[i] = (signed char)antfly_q6k_quant_i32(bp, base_value_index + i);
     }
-    return termite_pack_i8x4(values);
+    return antfly_pack_i8x4(values);
 }
 
 // Read/dequantize each weight tile once for two independent activation rows.
@@ -106,18 +106,18 @@ extern "C" __global__ void antfly_e4b_q6_q8_pair(
         #pragma unroll
         for (unsigned int r = 0; r < 2u; ++r) {
             const unsigned char* p = input + r * 2880u + (block * 8u + q8_block) * 36u;
-            d[r] = termite_half_to_float((unsigned short)p[0] | ((unsigned short)p[1] << 8));
+            d[r] = antfly_half_to_float((unsigned short)p[0] | ((unsigned short)p[1] << 8));
             #pragma unroll
             for (unsigned int j = 0; j < 4u; ++j)
-                q[r][j] = termite_load_i8x4_aligned((const signed char*)(p + 4u + q8_lane + j * 4u));
+                q[r][j] = antfly_load_i8x4_aligned((const signed char*)(p + 4u + q8_lane + j * 4u));
         }
         #pragma unroll
         for (unsigned int c = 0; c < 8u; ++c) {
             const unsigned char* bp = weight + ((col_tile + c) * 10u + block) * 210u;
             int w[4];
             #pragma unroll
-            for (unsigned int j = 0; j < 4u; ++j) w[j] = termite_pack_q6k_i8x4_sub(bp, sub, j * 4u);
-            const float scale = termite_q6k_sub_scale_f32(bp, sub);
+            for (unsigned int j = 0; j < 4u; ++j) w[j] = antfly_pack_q6k_i8x4_sub(bp, sub, j * 4u);
+            const float scale = antfly_q6k_sub_scale_f32(bp, sub);
             #pragma unroll
             for (unsigned int r = 0; r < 2u; ++r) {
                 int sum = 0;
@@ -131,7 +131,7 @@ extern "C" __global__ void antfly_e4b_q6_q8_pair(
     for (unsigned int r = 0; r < 2u; ++r) {
         #pragma unroll
         for (unsigned int c = 0; c < 8u; ++c) {
-            const float sum = termite_warp_reduce_sum(acc[r][c]);
+            const float sum = antfly_device_warp_reduce_sum(acc[r][c]);
             if (lane == 0u) partial[r][c][warp] = sum;
         }
     }

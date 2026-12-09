@@ -190,13 +190,12 @@ class PolicyEvidenceTests(unittest.TestCase):
             "ANTFLY_INFERENCE_CUDA_CUBLASLT_WARMUP": "1",
             "CUDA_MODULE_LOADING": "LAZY",
             "ANTFLY_CUDA_TEST_CONTROL": "1",
-            "TERMITE_CUDA_TEST_CONTROL": "2",
             "ANTFLY_INFERENCE_CUDA_TEST_CONTROL": "3",
         }
         env = {
             **controls,
             "ANTFLY_CUDA_API_KEY": "secret",
-            "TERMITE_CUDA_TOKEN": "secret",
+            "ANTFLY_CUDA_TOKEN": "secret",
             "ANTFLY_INFERENCE_CUDA_CREDENTIAL": "secret",
             "UNRELATED_PASSWORD": "secret",
             "PATH": "unrelated",

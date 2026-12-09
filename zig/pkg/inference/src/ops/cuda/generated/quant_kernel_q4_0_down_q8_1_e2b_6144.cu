@@ -15,7 +15,7 @@
 // Dev-only generated kernel candidate from graph/quant_kernel_compiler.zig.
 // plan_id=cuda/q4_0/rows_1/gated_down/mmv
 // kernel_id=antfly_q4_0_down_q8_1_e2b_6144_mmv_v1
-// production_baseline=termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down
+// production_baseline=antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down
 // production_enabled=false
 // Shape-specific E2B candidate; not bundled or wired until correctness and
 // sequential benchmark evidence clear the promotion gate.

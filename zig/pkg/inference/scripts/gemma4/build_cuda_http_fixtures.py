@@ -16,7 +16,7 @@
 
 """Rebuild the Gemma HTTP workloads from a retained Gutenberg pg1228 snapshot.
 
-Text sampling follows the supplied termite-circus recipe (seed 20261103).
+Text sampling follows the supplied Circus inference recipe (seed 20261103).
 Media uses the repository's three OCR images and English/Spanish WAV fixtures;
 these are substitutes for the unavailable release benchmark media snapshots.
 The source snapshot and every media file are hashed in the output provenance.

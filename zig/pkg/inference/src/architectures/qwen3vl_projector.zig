@@ -132,7 +132,7 @@ const VisionFrameGroup = struct {
 };
 
 fn qwen3VlProfileEnabled() bool {
-    return platform.env.getenvBool("TERMITE_QWEN3VL_PROFILE");
+    return platform.env.getenvBool("ANTFLY_QWEN3VL_PROFILE");
 }
 
 fn monotonicNowNs() u64 {
@@ -2200,7 +2200,7 @@ fn encodePreparedSingleImage(
         failed_layer = layer;
         // Bound retained blocks by the larger admitted frame envelope.
         try frame_group.begin(cfg.is_qwen35 and cb.kind() == .metal and
-            !platform.env.getenvBool("TERMITE_METAL_DISABLE_QWEN35_VISION_FRAME"));
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN35_VISION_FRAME"));
         const block_started_at = if (profile) monotonicNowNs() else 0;
         const next = (encoderBlock(cb, allocator, weights, cfg, hidden, positions, geometry.patchCount(), layer, 1) catch |zig017_err| {
             zig017_return_error = zig017_err;
@@ -4183,7 +4183,7 @@ test "LightOnOCR3 CUDA learned positions preserve host interpolation merge order
             compute.resident_training_cache = false;
             try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
         }
-        try std.testing.expectEqual(@as(usize, 3), compute.lighton_vision_fused.position_calls);
+        try std.testing.expectEqual(@as(usize, 3), compute.lighton.vision_fused.position_calls);
     };
 }
 

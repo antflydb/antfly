@@ -60,7 +60,7 @@ def main():
     args = parser.parse_args()
     source = args.backend_source.read_text()
     macros = (
-        "TERMITE_MSL_ABI_QUANT_MATRIX",
+        "ANTFLY_MSL_ABI_QUANT_MATRIX",
         "ANTFLY_MSL_QUANT_SWIZZLE16",
         "ANTFLY_MSL_QUANT_SCALAR_INPUT8",
         "ANTFLY_MSL_MATRIX_4X2_MMA",
@@ -69,25 +69,25 @@ def main():
     pieces = [extract_macro(source, name) for name in macros]
     preamble = (
         "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n"
-        '#define TERMITE_FOR_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)\n'
-        "struct termite_metal_linear_params { uint rows,in_dim,out_dim,row_blocks,weight_offset,second_weight_offset; };\n"
+        '#define ANTFLY_FOR_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)\n'
+        "struct antfly_metal_linear_params { uint rows,in_dim,out_dim,row_blocks,weight_offset,second_weight_offset; };\n"
     )
     pieces += [
         "const char *source =",
         json.dumps(preamble),
         between(
             source,
-            '           "struct termite_block_q4_0 {',
-            '           "struct termite_block_q8_0 {',
+            '           "struct antfly_block_q4_0 {',
+            '           "struct antfly_block_q8_0 {',
         ),
         between(
             source,
-            '           "template<uint Mode, bool Routed = false> inline void termite_q4_0_matrix_aligned_impl',
+            '           "template<uint Mode, bool Routed = false> inline void antfly_q4_0_matrix_aligned_impl',
             "           // tile-codegen:begin quant_metal.q4_0_mm_sg.1",
         ),
         between(
             source,
-            "           TERMITE_MSL_ABI_QUANT_MATRIX(termite_q4_0_linear_mm_sg_unrolled)",
+            "           ANTFLY_MSL_ABI_QUANT_MATRIX(antfly_q4_0_linear_mm_sg_unrolled)",
             '           "struct q4_0_grouped_plane {',
         ),
         ";",
@@ -103,13 +103,13 @@ def main():
     program = "".join(
         ast.literal_eval(x) for x in re.findall(r'"(?:[^"\\]|\\.)*"', strings)
     )
-    if program.count("void termite_q4_0_matrix_aligned_impl") != 1:
+    if program.count("void antfly_q4_0_matrix_aligned_impl") != 1:
         raise ValueError("expected one production matrix implementation")
     grouped = args.grouped_source.read_text()
     short_program = ""
     if args.route_source:
         short_program = (
-            "\nstruct termite_metal_linear_id_params { uint rows, in_dim, out_dim, row_blocks, source_out_dim, row_offset, expert_count, reserved; };\n"
+            "\nstruct antfly_metal_linear_id_params { uint rows, in_dim, out_dim, row_blocks, source_out_dim, row_offset, expert_count, reserved; };\n"
             + args.grouped_source.with_name("indexed_q4_0_projection.metal").read_text()
         )
         # The isolated down projection uses a route-indexed GEGLU fixture.

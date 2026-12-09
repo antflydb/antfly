@@ -65,7 +65,7 @@ def main():
                 gold_separate = output()
                 torch.cuda.synchronize()
                 gpu.launch(
-                    "termite_activation_multiply_fused_gate_up_f32",
+                    "antfly_activation_multiply_fused_gate_up_f32",
                     ((n + 255) // 256, 1),
                     256,
                     pointer(scratch),
@@ -75,7 +75,7 @@ def main():
                     2,
                 )
                 gpu.launch(
-                    "termite_f32_to_bf16",
+                    "antfly_f32_to_bf16",
                     ((n + 255) // 256, 1),
                     256,
                     pointer(gold),
@@ -92,7 +92,7 @@ def main():
                     dim,
                 )
                 gpu.launch(
-                    "termite_silu_multiply_f32",
+                    "antfly_silu_multiply_f32",
                     ((n + 255) // 256, 1),
                     256,
                     pointer(scratch),
@@ -101,7 +101,7 @@ def main():
                     n,
                 )
                 gpu.launch(
-                    "termite_f32_to_bf16",
+                    "antfly_f32_to_bf16",
                     ((n + 255) // 256, 1),
                     256,
                     pointer(gold_separate),
@@ -152,7 +152,7 @@ def main():
                 residual_gold = widened_gate + up
                 torch.cuda.synchronize()
                 gpu.launch(
-                    "termite_silu_multiply_f32",
+                    "antfly_silu_multiply_f32",
                     ((n + 255) // 256, 1),
                     256,
                     pointer(scratch),
@@ -161,7 +161,7 @@ def main():
                     n,
                 )
                 gpu.launch(
-                    "termite_f32_to_bf16",
+                    "antfly_f32_to_bf16",
                     ((n + 255) // 256, 1),
                     256,
                     pointer(compact_gold),
@@ -237,7 +237,7 @@ def main():
                     torch.cuda.synchronize()
                     if offset:
                         gpu.launch(
-                            "termite_add_scalar_f32",
+                            "antfly_add_scalar_f32",
                             ((dim + 255) // 256, 1),
                             256,
                             pointer(adjusted),
@@ -248,7 +248,7 @@ def main():
                     else:
                         adjusted = raw
                     gpu.launch(
-                        "termite_rms_norm_f32",
+                        "antfly_rms_norm_f32",
                         (rows, 1),
                         256,
                         pointer(norm),
@@ -259,7 +259,7 @@ def main():
                         1e-6,
                     )
                     gpu.launch(
-                        "termite_f32_to_bf16",
+                        "antfly_f32_to_bf16",
                         ((n + 255) // 256, 1),
                         256,
                         pointer(gold),

@@ -428,12 +428,12 @@ fn buildRelativePositionTable(
 // gates (entity-only, all metal-readiness checks green) and across the
 // native==metal / graph==direct / legacy==restructured correctness ladder.
 // It also eliminates the [bh,S,S,D] materialization that OOMed Metal at long
-// sequences and is ~28% faster. Set TERMITE_DEBERTA_REL_SCORE_GATHER=0 to fall
+// sequences and is ~28% faster. Set ANTFLY_DEBERTA_REL_SCORE_GATHER=0 to fall
 // back to the legacy Toeplitz-expansion path.
 fn relScoreGatherEnabled() bool {
     // wasm-freestanding has no libc/getenv; the browser path takes the default.
     if (@import("builtin").target.cpu.arch.isWasm()) return true;
-    return platform.env.getenvBoolDefault("TERMITE_DEBERTA_REL_SCORE_GATHER", true);
+    return platform.env.getenvBoolDefault("ANTFLY_DEBERTA_REL_SCORE_GATHER", true);
 }
 
 // Fused disentangled attention: replaces the c2c/c2p/p2c + softmax + context
@@ -442,7 +442,7 @@ fn relScoreGatherEnabled() bool {
 // validated Python-exact on native AND Metal across b2/s64, b2/s128, b4/s128,
 // and ~2x lower GPU frame time.
 //
-// WARNING: TERMITE_DEBERTA_FUSED_ATTENTION=0 selects the legacy score-gather
+// WARNING: ANTFLY_DEBERTA_FUSED_ATTENTION=0 selects the legacy score-gather
 // path, which is a debugging aid ONLY on native. The score-gather path has a
 // known correctness bug on the Metal backend at seq_len>=128 (produces wrong
 // numbers), so do NOT disable the fused path for Metal training/inference at
@@ -454,12 +454,12 @@ fn relScoreGatherEnabled() bool {
 /// sequence lengths where the debug-only legacy path is known to be incorrect.
 pub fn fusedDisentangledAttentionEnabledForProduction() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return platform.env.getenvBoolDefault("TERMITE_DEBERTA_FUSED_ATTENTION", true);
+    return platform.env.getenvBoolDefault("ANTFLY_DEBERTA_FUSED_ATTENTION", true);
 }
 
 pub fn fuseLayerNormBackwardEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return platform.env.getenvBoolDefault("TERMITE_FUSE_LAYER_NORM", false);
+    return platform.env.getenvBoolDefault("ANTFLY_FUSE_LAYER_NORM", false);
 }
 
 const RelScoreIndices = struct {

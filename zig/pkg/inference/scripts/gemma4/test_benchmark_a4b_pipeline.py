@@ -547,13 +547,13 @@ else:
 assert sys.argv[sys.argv.index('--kv-budget-mb') + 1] == '5120'
 assert sys.argv[sys.argv.index('--prefill-chunk-size') + 1] == '7'
 begin, end = map(int, sys.argv[sys.argv.index('--a4b-pipeline-stage') + 1].split(':'))
-assert (os.environ.get('TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV') == '1') == ('--video' in sys.argv and begin == 1)
+assert (os.environ.get('ANTFLY_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV') == '1') == ('--video' in sys.argv and begin == 1)
 if '--video' in sys.argv and not begin:
     assert sys.argv[sys.argv.index('--a4b-residency-mode') + 1] == 'streamed'
     assert sys.argv[sys.argv.index('--a4b-memory-budget-mb') + 1] == '6144'
 else:
     assert sys.argv[sys.argv.index('--a4b-residency-mode') + 1] == 'resident'
-for flag in ('TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH', 'TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE'):
+for flag in ('ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH', 'ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE'):
     expected = None if '--video' in sys.argv and not begin else '1'
     assert os.environ.get(flag) == expected
 if '--a4b-stage-forwarded-prompt' in sys.argv:
@@ -726,8 +726,8 @@ os.execvp(argv[0], argv)
                     with patch.dict(
                         os.environ,
                         {
-                            "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH": "1",
-                            "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE": "1",
+                            "ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH": "1",
+                            "ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE": "1",
                         },
                     ):
                         result = asyncio.run(

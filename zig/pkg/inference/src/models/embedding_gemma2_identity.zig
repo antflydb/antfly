@@ -31,14 +31,14 @@ pub const cuda_recipe = "embeddinggemma2-cuda-bf16-mean-v6-source-row-geometry";
 
 pub fn forBackend(artifact_identity: [64]u8, backend: @import("../backends/backends.zig").BackendType) [64]u8 {
     if (backend != .cuda) return artifact_identity;
-    return forCudaPolicy(artifact_identity, @import("../ops/cuda/embedding_gemma2_policy.zig").configured());
+    return forCudaPolicy(artifact_identity, @import("../ops/cuda/families/embedding_gemma2/policy.zig").configured());
 }
 
-pub fn forCudaPolicy(artifact_identity: [64]u8, policy: @import("../ops/cuda/embedding_gemma2_policy.zig").Policy) [64]u8 {
+pub fn forCudaPolicy(artifact_identity: [64]u8, policy: @import("../ops/cuda/families/embedding_gemma2/policy.zig").Policy) [64]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(cuda_recipe);
     if (policy.automatic_bits != 0) {
-        hash.update("\x00" ++ @import("../ops/cuda/embedding_gemma2_policy.zig").automatic_recipe);
+        hash.update("\x00" ++ @import("../ops/cuda/families/embedding_gemma2/policy.zig").automatic_recipe);
         const bits = policy.automatic_bits;
         hash.update(&.{ @as(u8, @truncate(bits)), @as(u8, @truncate(bits >> 8)), @as(u8, @truncate(bits >> 16)), @as(u8, @truncate(bits >> 24)) });
     }
@@ -313,7 +313,7 @@ test "embeddinggemma2 precision identities preserve F32 pins and isolate CUDA re
 }
 
 test "embeddinggemma2 CUDA optimized identities isolate automatic dispatch and overrides" {
-    const policy = @import("../ops/cuda/embedding_gemma2_policy.zig");
+    const policy = @import("../ops/cuda/families/embedding_gemma2/policy.zig");
     const artifacts = fromDigests(@splat(@splat(7)));
     const legacy = forCudaPolicy(artifacts, .{});
     const automatic = forCudaPolicy(artifacts, policy.automatic(true, .{}));
@@ -326,7 +326,7 @@ test "embeddinggemma2 CUDA optimized identities isolate automatic dispatch and o
 }
 
 test "embeddinggemma2 CUDA optimized identities isolate every arithmetic profile" {
-    const Policy = @import("../ops/cuda/embedding_gemma2_policy.zig").Policy;
+    const Policy = @import("../ops/cuda/families/embedding_gemma2/policy.zig").Policy;
     const profiles = [_]Policy{ .{}, .{ .global_gemm = true }, .{ .extended_flash = true }, .{ .fused_vision = true }, .{ .packed_projections = true }, .{ .graph_replay = true }, .{ .image_batch = true }, .{ .native_vision = true }, .{ .media_batch = true }, .{ .fused_backbone = true }, .{ .tuned_gemm = true }, .{ .spatial_pool = true }, .{ .audio_conv_gemm = true }, .{ .audio_conv_bf16 = true }, .{ .audio_fft = true }, .{ .audio_frontend_fused = true }, .{ .audio_graph = true }, .{ .tuned_gemm = true, .packed_projections = true }, .{ .tuned_gemm = true, .fused_backbone = true, .graph_replay = true } };
     const artifacts = fromDigests(@splat(@splat(7)));
     for (profiles, 0..) |left, i| for (profiles[i + 1 ..]) |right| try std.testing.expect(!std.mem.eql(u8, &forCudaPolicy(artifacts, left), &forCudaPolicy(artifacts, right)));
@@ -462,7 +462,7 @@ test "actual complete audio and optional audio fallback cannot share a persisten
 
 test "CUDA padded source row geometry invalidates actual prior v5 vector identities" {
     const artifact: [64]u8 = @splat('a');
-    const Policy = @import("../ops/cuda/embedding_gemma2_policy.zig").Policy;
+    const Policy = @import("../ops/cuda/families/embedding_gemma2/policy.zig").Policy;
     const profiles = [_]Policy{ .{}, .{ .audio_arithmetic = .full_f32 }, .{ .matmul_arithmetic = .full_f32, .audio_arithmetic = .full_f32 } };
     const prior_v5 = [_][]const u8{
         "822acab89feeffc9d98e2ada7880a77a7f14dae5442365a9061d85b2a2d01e2e",
@@ -482,7 +482,7 @@ test "CUDA padded source row geometry invalidates actual prior v5 vector identit
 }
 
 test "CUDA persistent identity distinguishes actual padded and missing Lt legacy vision programs" {
-    const Policy = @import("../ops/cuda/embedding_gemma2_policy.zig").Policy;
+    const Policy = @import("../ops/cuda/families/embedding_gemma2/policy.zig").Policy;
     const artifact: [64]u8 = @splat('a');
     // Both real fallbacks lack classic/audio BF16, but only one retains Lt
     // and therefore executes the padded source vision phase.
@@ -501,7 +501,7 @@ test "CUDA persistent identity distinguishes actual padded and missing Lt legacy
 }
 
 test "CUDA automatic policy identity retains the full global attention bit" {
-    const Policy = @import("../ops/cuda/embedding_gemma2_policy.zig").Policy;
+    const Policy = @import("../ops/cuda/families/embedding_gemma2/policy.zig").Policy;
     const artifact: [64]u8 = @splat('a');
     const global_bit = (Policy{ .global_gemm = true }).arithmeticBits();
     const global = forCudaPolicy(artifact, .{ .automatic_bits = global_bit });

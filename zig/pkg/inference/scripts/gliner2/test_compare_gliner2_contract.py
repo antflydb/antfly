@@ -114,7 +114,7 @@ class ComparisonContractTest(unittest.TestCase):
                 zig_training_graph_executor=True,
             )
         )
-        self.assertEqual({"TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR": "1"}, metal)
+        self.assertEqual({"ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR": "1"}, metal)
 
         cuda = zig_training_environment(
             argparse.Namespace(
@@ -122,7 +122,7 @@ class ComparisonContractTest(unittest.TestCase):
                 zig_training_graph_executor=True,
             )
         )
-        self.assertEqual({"TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR": "1"}, cuda)
+        self.assertEqual({"ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR": "1"}, cuda)
 
     def test_loss_tolerance_scales_summed_full_task_losses(self) -> None:
         ok, bound = within_loss_tolerance(55.20604348015485, 55.205818176, 1e-4, 5e-6)

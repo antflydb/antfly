@@ -2024,7 +2024,7 @@ fn bootstrapSyntheticLoRABundle(
 }
 
 fn testScratchDir(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
-    const root = try std.fmt.allocPrint(allocator, "termite-finetune-tests-{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "antfly-inference-finetune-tests-{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     const dir_path = try std.fs.path.join(allocator, &.{ "/tmp", root, name });
     errdefer allocator.free(dir_path);

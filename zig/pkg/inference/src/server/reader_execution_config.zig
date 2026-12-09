@@ -232,9 +232,9 @@ pub fn Features(comptime Hooks: type) type {
             // Profiling and concurrent planned dispatch do not share the
             // selected frame/lifetime contract. Fall back as one complete mode.
             const restricted_metal_mode = backend == .metal and
-                (platform.env.getenvBool("TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME") or
-                    platform.env.getenvBool("TERMITE_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH") or
-                    platform.env.getenvBool("TERMITE_QWEN3VL_PROFILE") or
+                (platform.env.getenvBool("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME") or
+                    platform.env.getenvBool("ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH") or
+                    platform.env.getenvBool("ANTFLY_QWEN3VL_PROFILE") or
                     platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") != null);
             if (!platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_PREPARED_DECODE", true) or restricted_metal_mode)
                 return forProfile(.conservative, cfg, 1);

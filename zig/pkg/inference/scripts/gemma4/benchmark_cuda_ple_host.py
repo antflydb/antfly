@@ -375,7 +375,7 @@ def main():
         "inherited_cuda_env": {
             k: v
             for k, v in os.environ.items()
-            if k.startswith(("ANTFLY_INFERENCE_CUDA_", "ANTFLY_CUDA_", "TERMITE_CUDA_"))
+            if k.startswith(("ANTFLY_INFERENCE_CUDA_", "ANTFLY_CUDA_"))
         },
     }
     media = {

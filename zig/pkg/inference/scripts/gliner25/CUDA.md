@@ -197,14 +197,14 @@ There is no floating-point atomic accumulation in replay attention.
 
 GPU tests must run where `/dev/nvidia*` is accessible. In a device-isolating
 sandbox, an installed toolkit does not imply driver access. Set
-`TERMITE_REQUIRE_CUDA_TESTS=1` to make unavailable hardware a failure.
+`ANTFLY_REQUIRE_CUDA_TESTS=1` to make unavailable hardware a failure.
 
 ```sh
 zig build --build-file zig/pkg/inference/build.zig test-gliner25-cuda \
   -Dcuda=true -Dmetal=false -Dpjrt=false
 
 ANTFLY_GLINER25_TRAINING_JOB_CUDA_MODEL_DIR=/path/to/pinned/small \
-TERMITE_REQUIRE_CUDA_TESTS=1 zig build --build-file zig/pkg/inference/build.zig test \
+ANTFLY_REQUIRE_CUDA_TESTS=1 zig build --build-file zig/pkg/inference/build.zig test \
   -Doptimize=fast -Dcuda=true -Dmetal=false -Dpjrt=false -- 'job CUDA published small heads'
 
 python -m unittest discover -s zig/pkg/inference/scripts/gliner25 -p test_cuda_contract.py
@@ -518,7 +518,7 @@ hardlinks, so the checkpoints and test workspace must share a filesystem.
 Run the complete gate with:
 
 ```sh
-TERMITE_REQUIRE_CUDA_TESTS=1 \
+ANTFLY_REQUIRE_CUDA_TESTS=1 \
 ANTFLY_GLINER25_REQUIRE_PRODUCTION_MODELS=1 \
 ANTFLY_GLINER_DECIDE_BACKEND=cuda \
   ./zig-out/bin/gliner25-production-cuda-tests \

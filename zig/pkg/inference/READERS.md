@@ -49,7 +49,7 @@ Key Zig references:
 
 The reader abstraction dispatches Vision2Seq and metadata-described multi-stage
 OCR outside the server. Results support text, optional fields/regions, and an
-internal structured payload used by image-backed extraction. `termite_metadata.json`
+internal structured payload used by image-backed extraction. `antfly_metadata.json`
 is parsed by `src/readers/multistage_metadata.zig`; the loader selects stages in
 `src/readers/multistage_reader.zig` and `src/pipelines/multistage_ocr.zig`.
 
@@ -128,7 +128,7 @@ Still remaining in this phase:
 
 Multi-stage OCR is unlocked without baking special cases into the server:
 
-- Zig parses `termite_metadata.json` (kept separate from generic model
+- Zig parses `antfly_metadata.json` (kept separate from generic model
   manifest parsing)
 - a detector identifies multi-stage reader directories
 - reader model loading routes between the Vision2Seq reader path and the
@@ -142,7 +142,7 @@ Zig files:
 
 Implemented:
 
-- reader-specific parsing for `termite_metadata.json`
+- reader-specific parsing for `antfly_metadata.json`
 - explicit detection of `multistage_ocr` model directories
 - reader loading routed between Vision2Seq and multi-stage OCR implementations
 - the multi-stage OCR pipeline and stage loading, wired behind the reader
@@ -294,7 +294,7 @@ Verified in this pass:
 
 - `/api/version` exposes built backend capabilities
 - the installed `monkt/paddleocr-onnx` reader now has a model-backed e2e assertion on the generated bitmap fixture
-- `antfly inference pull hf:monkt/paddleocr-onnx --models-dir models/readers` now works against the raw upstream Hugging Face repo by selecting the nested detection/English recognition assets and synthesizing a local `termite_metadata.json`
+- `antfly inference pull hf:monkt/paddleocr-onnx --models-dir models/readers` now works against the raw upstream Hugging Face repo by selecting the nested detection/English recognition assets and synthesizing a local `antfly_metadata.json`
 - the freshly pulled local `monkt/paddleocr-onnx` bundle now passes the multistage `/api/read` e2e, so PaddleOCR is no longer blocked on manual repackaging
 - PaddleOCR runs on the native ONNX implementation; the default build needs no external runtime for the `monkt/paddleocr-onnx` multistage `/api/read` e2e
 - the rebuilt default binary still passes the model-backed `monkt/paddleocr-onnx` `/api/read` e2e after the preprocessing-config parity changes
@@ -325,11 +325,11 @@ Status:
 
 Implemented in this pass:
 
-- multistage reader loading now accepts optional `layout` and `order` stages from `termite_metadata.json`
+- multistage reader loading now accepts optional `layout` and `order` stages from `antfly_metadata.json`
 - reader results now surface multistage layout labels through the existing `regions[].label` field
 - the shared Vision2Seq reader load/run path now lives in a reusable module so both top-level readers and multistage OCR can use the same encoder-decoder loading and preprocessing rules
 - `ReadingPipeline` now supports already-decoded image crops, which lets multistage OCR reuse the existing Vision2Seq stack without re-encoding intermediate regions
-- multistage OCR now supports `recognition.type = "vision2seq"` from `termite_metadata.json`, loading stage-specific encoder/decoder files and running Vision2Seq recognition on cropped text regions
+- multistage OCR now supports `recognition.type = "vision2seq"` from `antfly_metadata.json`, loading stage-specific encoder/decoder files and running Vision2Seq recognition on cropped text regions
 - `/api/read` e2e now has a Surya-specific, model-gated test path so installed Surya readers exercise the new multistage `vision2seq` recognizer separately from the PaddleOCR CTC checks
 - that Surya e2e now prefers the Go repo's existing `sample-page-1.png` fixture when available, so real-model validation can cover document structure and OCR phrases without duplicating binary testdata here
 - the Surya e2e also accepts env-driven stricter assertions for expected OCR phrases and layout labels, so a local real-model run can validate more than just non-empty regions without another code change
@@ -382,7 +382,7 @@ Still remaining:
 
 ## Verification coverage and remaining qualification
 
-Unit tests already cover reader output parsing, `termite_metadata.json` parsing,
+Unit tests already cover reader output parsing, `antfly_metadata.json` parsing,
 detection post-processing, CTC decoding, and reading-order assembly. The current
 `e2e/inference/test_read.py` also includes model-gated Donut field checks,
 PaddleOCR multistage region checks, Surya region/layout/order checks, and
@@ -399,7 +399,7 @@ that those model-backed checks ran in a particular test invocation.
 ## Risks and Notes
 
 - Keep family-specific parsing and routing in the implemented reader abstraction, outside `src/server/server.zig`.
-- `termite_metadata.json` is likely better handled as reader-specific metadata rather than overloaded into the generic manifest path.
+- `antfly_metadata.json` is likely better handled as reader-specific metadata rather than overloaded into the generic manifest path.
 - Surya has licensing considerations; PaddleOCR and Pix2Struct are cleaner first targets.
 - Response-shape changes should be introduced in a backwards-compatible way:
   - keep `text`

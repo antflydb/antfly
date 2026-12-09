@@ -53,8 +53,8 @@ static bool run(CUmodule module, CUmodule repeat_module, unsigned dim, unsigned 
     Device<unsigned> dt(table);
     void* kp=dk.p; void* vp=dv.p; void* tp=permuted ? dt.p : nullptr; void* nil=nullptr;
     CUfunction fast,mma;
-    ck(cuModuleGetFunction(&fast,module,"termite_gqa_attention_prefill_turboquant_fast_f32"));
-    ck(cuModuleGetFunction(&mma,repeat_module ? repeat_module : module,repeat_module ? (dim==256 ? "antfly_gqa_repeat_prefill_exact_hd256_f32" : "antfly_gqa_repeat_prefill_exact_hd512_f32") : dim==256 ? "termite_gqa_attention_prefill_turboquant_mma_m32_f32" : "termite_gqa_attention_prefill_turboquant_mma_f32"));
+    ck(cuModuleGetFunction(&fast,module,"antfly_gqa_attention_prefill_turboquant_fast_f32"));
+    ck(cuModuleGetFunction(&mma,repeat_module ? repeat_module : module,repeat_module ? (dim==256 ? "antfly_gqa_repeat_prefill_exact_hd256_f32" : "antfly_gqa_repeat_prefill_exact_hd512_f32") : dim==256 ? "antfly_gqa_attention_prefill_turboquant_mma_m32_f32" : "antfly_gqa_attention_prefill_turboquant_mma_f32"));
     CUfunction scores_fn=nullptr, coefficients_fn=nullptr, values_fn=nullptr;
     const bool use_split=split && dim==512;
     if(use_split) {
