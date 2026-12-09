@@ -14246,6 +14246,23 @@ pub const ProvisionedTableWriteSource = struct {
         });
     }
 
+    const StartupRepairYield = struct {
+        source: *ProvisionedTableWriteSource,
+        table_name: []const u8,
+        group_id: u64,
+        upstream: ?db_mod.types.RepairYieldCheck,
+
+        fn requested(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.upstream) |prior| if (prior.requested()) return true;
+            if (!self.source.table_activity_mutex.tryLock()) return true;
+            defer self.source.table_activity_mutex.unlock(self.source.tableActivityIo());
+            const index = self.source.findTableActivityLocked(self.table_name, self.group_id) orelse return false;
+            const entry = self.source.active_table_activities.items[index];
+            return entry.operation_waiters != 0 or entry.transition_waiters != 0;
+        }
+    };
+
     pub fn catchUpTableGroupBestEffortWithMetadata(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -14270,13 +14287,19 @@ pub const ProvisionedTableWriteSource = struct {
                 try snapshot_cache.capturePublicationToken(table_name)
             else
                 null;
+            // The kernel downgrades its owner lease before scanning a repair
+            // candidate, but this outer group slot still excludes writers.
+            // Honor both scheduling fences at durable repair page boundaries.
+            var options = metadata.index_repair_options;
+            var repair_yield = StartupRepairYield{ .source = self, .table_name = table_name, .group_id = group_id, .upstream = options.yield_check };
+            if (metadata.advance_index_repairs) options.yield_check = .{ .ptr = &repair_yield, .is_requested = StartupRepairYield.requested };
             var observation = (try local_source.reconcileTableGroupLocalObserved(
                 alloc,
                 group_id,
                 table_name,
                 metadata.target_index_name,
                 metadata.advance_index_repairs,
-                metadata.index_repair_options,
+                options,
                 false,
             )) orelse return error.StorageKernelOwnerUnavailable;
             defer observation.deinit(alloc);
@@ -33447,6 +33470,30 @@ else
     };
 
 const implementation_tests_only = @hasDecl(@import("antfly_source_root"), "implementation_tests_only") and @import("antfly_source_root").implementation_tests_only;
+
+test "cold serving repair yields only to its queued group or upstream scheduling fence" {
+    var source = ProvisionedTableWriteSource.init("/unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    var fence = ProvisionedTableWriteSource.StartupRepairYield{ .source = &source, .table_name = "docs", .group_id = 2, .upstream = null };
+    const requested = ProvisionedTableWriteSource.StartupRepairYield.requested;
+    _ = source.activityEntryLocked("docs", 1);
+    source.activityEntryLocked("docs", 2).operation_waiters = 1;
+    try std.testing.expect(requested(&fence));
+    fence.group_id = 1;
+    try std.testing.expect(!requested(&fence));
+    var upstream = true;
+    fence.upstream = .{ .ptr = &upstream, .is_requested = struct {
+        fn read(ptr: *anyopaque) bool {
+            const flag: *bool = @ptrCast(@alignCast(ptr));
+            return flag.*;
+        }
+    }.read };
+    try std.testing.expect(requested(&fence));
+    upstream = false;
+    try std.testing.expect(!requested(&fence));
+    source.activityEntryLocked("docs", 1).transition_waiters = 1;
+    try std.testing.expect(requested(&fence));
+}
 
 test "cold serving write admission with a pinned reader and queued transition" {
     const Probe = struct {
