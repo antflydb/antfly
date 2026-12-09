@@ -2678,6 +2678,7 @@ from .storage_runtime_status_engine import StorageRuntimeStatusEngine
 from .storage_status import StorageStatus
 from .store_root_enrollment_identity import StoreRootEnrollmentIdentity
 from .store_root_enrollment_request import StoreRootEnrollmentRequest
+from .store_root_mldsa_87_binding import StoreRootMldsa87Binding
 from .stream_transcription_audio_format import StreamTranscriptionAudioFormat
 from .stt_config import STTConfig
 from .stt_provider import STTProvider
@@ -5304,6 +5305,7 @@ __all__ = (
     "StorageStatus",
     "StoreRootEnrollmentIdentity",
     "StoreRootEnrollmentRequest",
+    "StoreRootMldsa87Binding",
     "StreamTranscriptionAudioFormat",
     "STTConfig",
     "STTProvider",

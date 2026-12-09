@@ -8204,11 +8204,19 @@ export interface components {
             root_incarnation: string;
             /** @description Ed25519 public key in lowercase hex. */
             public_key: string;
+            /** @description Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe. */
+            pq_key_id?: string;
+        };
+        StoreRootMldsa87Binding: {
+            public_key: string;
+            signature: string;
         };
         StoreRootEnrollmentRequest: {
             identity: components["schemas"]["StoreRootEnrollmentIdentity"];
             /** @description Ed25519 proof-of-possession signature in lowercase hex. */
             signature: string;
+            /** @description Proof from the new key, required when the identity specifies pq_key_id. */
+            mldsa87?: components["schemas"]["StoreRootMldsa87Binding"];
         };
         /**
          * @description Execute one SQL statement. Parameters are positional (`$1`, `$2`, ...),

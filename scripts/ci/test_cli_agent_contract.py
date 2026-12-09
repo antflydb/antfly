@@ -472,6 +472,35 @@ def check_review_regressions(binary):
                 str(enrolled.stderr),
             )
 
+        pq_arguments = [*arguments]
+        pq_arguments[2] = "prepare-pq-enrollment"
+        prepared, _ = invoke(binary, ["--no-agent", *pq_arguments], environment())
+        require(prepared.returncode == 0, str(prepared.stderr))
+        pq = json.loads(prepared.stdout)
+        require(len(pq["identity"]["pq_key_id"]) == 64, "missing PQ key identifier")
+        require(
+            len(pq["mldsa87"]["public_key"]) == 5184, "incomplete ML-DSA-87 public key"
+        )
+        require(len(pq["mldsa87"]["signature"]) == 9254, "incomplete ML-DSA-87 proof")
+        repeated, _ = invoke(binary, ["--no-agent", *pq_arguments], environment())
+        require(repeated.returncode == 0, str(repeated.stderr))
+        require(
+            json.loads(repeated.stdout)["identity"] == pq["identity"],
+            "retry changed the prepared store-root verifier",
+        )
+        proof.write_bytes(prepared.stdout)
+        for action, expected in [("enroll", pq), ("status", pq["identity"])]:
+            with server(diagnostic, status=500) as (url, calls):
+                result, _ = invoke(
+                    binary,
+                    ["--agent", "internal", "store-root", action, "--file", str(proof)],
+                    environment(url),
+                )
+            require(
+                len(calls) == 1 and json.loads(calls[0][2]) == expected,
+                f"{action} dropped PQ enrollment data: {result.stderr!r}",
+            )
+
 
 def run(binary):
     report = []

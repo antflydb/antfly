@@ -60813,11 +60813,85 @@ pub const StoreRootEnrollmentIdentity = struct {
     root_incarnation: []const u8,
     /// Ed25519 public key in lowercase hex.
     public_key: []const u8,
+    /// Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe.
+    pq_key_id: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "metadata_incarnation", "metadata_incarnation", false },
+        .{ "node_id", "node_id", false },
+        .{ "store_id", "store_id", false },
+        .{ "root_incarnation", "root_incarnation", false },
+        .{ "public_key", "public_key", false },
+        .{ "pq_key_id", "pq_key_id", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("metadata_incarnation");
+        try jw.write(self.metadata_incarnation);
+        try jw.objectField("node_id");
+        try jw.write(self.node_id);
+        try jw.objectField("store_id");
+        try jw.write(self.store_id);
+        try jw.objectField("root_incarnation");
+        try jw.write(self.root_incarnation);
+        try jw.objectField("public_key");
+        try jw.write(self.public_key);
+        if (self.pq_key_id) |value| {
+            try jw.objectField("pq_key_id");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const StoreRootEnrollmentRequest = struct {
     identity: StoreRootEnrollmentIdentity,
     /// Ed25519 proof-of-possession signature in lowercase hex.
+    signature: []const u8,
+    /// Proof from the new key, required when the identity specifies pq_key_id.
+    mldsa87: ?StoreRootMldsa87Binding = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "identity", "identity", false },
+        .{ "signature", "signature", false },
+        .{ "mldsa87", "mldsa87", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("identity");
+        try jw.write(self.identity);
+        try jw.objectField("signature");
+        try jw.write(self.signature);
+        if (self.mldsa87) |value| {
+            try jw.objectField("mldsa87");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const StoreRootMldsa87Binding = struct {
+    public_key: []const u8,
     signature: []const u8,
 };
 

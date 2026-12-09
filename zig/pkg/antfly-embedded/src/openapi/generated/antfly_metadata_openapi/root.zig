@@ -374,6 +374,7 @@ pub const StorageRuntimeStatus = types.StorageRuntimeStatus;
 pub const StorageStatus = types.StorageStatus;
 pub const StoreRootEnrollmentIdentity = types.StoreRootEnrollmentIdentity;
 pub const StoreRootEnrollmentRequest = types.StoreRootEnrollmentRequest;
+pub const StoreRootMldsa87Binding = types.StoreRootMldsa87Binding;
 pub const SyncLevel = types.SyncLevel;
 pub const Table = types.Table;
 pub const TableArtifactEnrichmentList = types.TableArtifactEnrichmentList;

@@ -1695,6 +1695,17 @@ components:
           type: string
           pattern: '^[0-9a-f]{64}$'
           description: Ed25519 public key in lowercase hex.
+        pq_key_id:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Fingerprint of the ML-DSA-87 store-root verifier to enroll or observe.
+    StoreRootMldsa87Binding:
+      type: object
+      additionalProperties: false
+      required: [public_key, signature]
+      properties:
+        public_key: {type: string, minLength: 5184, maxLength: 5184, pattern: '^[0-9a-f]+$'}
+        signature: {type: string, minLength: 9254, maxLength: 9254, pattern: '^[0-9a-f]+$'}
     StoreRootEnrollmentRequest:
       type: object
       additionalProperties: false
@@ -1705,6 +1716,9 @@ components:
           type: string
           pattern: '^[0-9a-f]{128}$'
           description: Ed25519 proof-of-possession signature in lowercase hex.
+        mldsa87:
+          $ref: '#/components/schemas/StoreRootMldsa87Binding'
+          description: Proof from the new key, required when the identity specifies pq_key_id.
     SQLRequest:
       type: object
       additionalProperties: false
