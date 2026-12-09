@@ -72748,7 +72748,8 @@ fn materializeGraphSourceArtifactRestorePage(
         .key_count = prior_key_count,
         .manifest_bytes = prior_manifest_bytes,
     };
-    if (!graphArtifactSourceConsumesRef(index_manager, source, artifact_ref)) return .{
+    if (!graphArtifactSourceConsumesRef(index_manager, source, artifact_ref) or
+        !try local_mutation.graphSourceHasLiveGroupUnit(alloc, store, artifact_ref.document_id)) return .{
         .next_item_offset = null,
         .next_segment_index = segment_index,
         .key_count = prior_key_count,
@@ -157661,6 +157662,67 @@ test "db graph ownership restore cursor resumes one artifact index exactly" {
         try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor(retired));
     }
     try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor("GRC4truncated"));
+}
+
+test "db grouped retirement graph repair ignores orphaned artifacts" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("retired-group-graph");
+    defer path_tmp.cleanup();
+    var db = try DB.open(alloc, std.mem.span(path_tmp.path().ptr), .{ .start_index_workers = false });
+    defer db.close();
+    const index_name = "relations_graph";
+    try db.addIndex(.{
+        .name = index_name,
+        .kind = .graph,
+        .config_json =
+        \\{"source":{"artifact":"relations_v1","path":"$.relations[*]","format":"extraction_relation"},"artifact":{"name":"relations_v1","kind":"asset","source":{"type":"field","value":"relations"},"content_type":"application/json"}}
+        ,
+    });
+
+    const identity = @import("group_source_identity.zig");
+    const anchor = try identity.anchor(alloc, 1, @splat(2), @splat(3));
+    defer alloc.free(anchor);
+    const unit = try std.fmt.allocPrint(alloc, "{s}/p/segment/0/u/unit", .{anchor});
+    defer alloc.free(unit);
+    const source_key = try internal_keys.documentKeyAlloc(alloc, unit);
+    defer alloc.free(source_key);
+    const artifact_key = try internal_keys.artifactNamedPrefixAlloc(alloc, unit, "asset", "relations_v1");
+    defer alloc.free(artifact_key);
+    try db.core.store.put(source_key, "{}");
+    try db.core.store.put(artifact_key, "{\"relations\":[{\"type\":\"mentions\",\"target\":\"doc:b\"}]}");
+
+    const live = try materializeGraphSourceArtifactsForIndex(alloc, db.core.store, db.core.index_manager, &.{artifact_key}, index_name, .{});
+    defer freeOwnedKeySlice(alloc, live);
+    const edges = try collectGraphArtifactsForDocIndex(alloc, db.core.store, unit, index_name);
+    defer docstore_mod.DocStore.freeResults(alloc, edges);
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    const edge_key = edges[0].key;
+
+    const incomplete_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:incomplete", "asset", "relations_v1");
+    defer alloc.free(incomplete_key);
+    try db.core.store.put(incomplete_key, "{");
+    try std.testing.expectError(error.UnexpectedEndOfInput, materializeGraphSourceArtifactsForIndex(
+        alloc,
+        db.core.store,
+        db.core.index_manager,
+        &.{ artifact_key, incomplete_key },
+        index_name,
+        .{},
+    ));
+
+    // Older standalone owners could finish retirement with the artifact intact.
+    try db.core.store.putBatch(&.{}, &.{source_key});
+    const removed = try materializeGraphSourceArtifactsForIndex(alloc, db.core.store, db.core.index_manager, &.{artifact_key}, index_name, .{});
+    defer freeOwnedKeySlice(alloc, removed);
+    try std.testing.expect(containsDeleteKey(removed, edge_key));
+    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, edge_key));
+
+    const repeated = try materializeGraphSourceArtifactsForIndex(alloc, db.core.store, db.core.index_manager, &.{artifact_key}, index_name, .{});
+    defer freeOwnedKeySlice(alloc, repeated);
+    try std.testing.expectEqual(@as(usize, 0), repeated.len);
+    const restore = try materializeGraphSourceArtifactRestorePage(&db, alloc, artifact_key, index_name, 0, 0, 0, 0);
+    try std.testing.expectEqual(@as(usize, 0), restore.key_count);
+    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, edge_key));
 }
 
 test "db graph ownership restore materializes large artifacts in published segments" {
