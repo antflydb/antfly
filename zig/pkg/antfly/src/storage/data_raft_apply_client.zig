@@ -129,6 +129,54 @@ pub const RaftApplyStore = struct {
         return try @import("../data/quepaxa_work.zig").Assignment.decode(response.slice());
     }
 
+    pub fn verifyRaftReturnReceipts(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+        try self.verifyReturn(.verify_raft_return_receipts, group, cut, plan, applied);
+    }
+
+    pub fn verifyNativeRaftReturn(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+        if (!self.native_source_delegate) return error.WrongHandoffApplication;
+        try self.verifyReturn(.verify_native_raft_return, group, cut, plan, applied);
+    }
+
+    fn verifyReturn(self: *RaftApplyStore, kind: abi.DataApplyProjectionKind, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+        var response = try self.projection(.{
+            .kind = kind,
+            .group_id = group,
+            .after_sequence = cut,
+            .through_sequence = applied,
+            .after_key = .fromSlice(&plan),
+        });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        const bytes = response.slice();
+        if (bytes.len != 1) return error.InvalidProjectionWire;
+        try projection_wire.ReturnStatus.check(bytes[0]);
+    }
+
+    pub fn raftReturnReceiptMatching(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, plan: [32]u8, request: u128, match: projection_wire.ReturnReceiptMatch) !?ReturnReceipt {
+        const lookup = (projection_wire.ReturnLookup{ .plan = plan, .request = request, .match = match }).encode();
+        var response = try self.projection(.{
+            .kind = .raft_return_receipt,
+            .group_id = group,
+            .after_key = .fromSlice(&lookup),
+        });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        const receipt = (try projection_wire.ReturnReceipt.decode(response.slice())) orelse return null;
+        return .{ .index = receipt.index, .outcome_bytes = try alloc.dupe(u8, &receipt.outcome) };
+    }
+
+    pub const ReturnReceipt = struct {
+        index: u64,
+        outcome_bytes: []u8,
+
+        pub fn outcome(self: ReturnReceipt) []const u8 {
+            return self.outcome_bytes;
+        }
+
+        pub fn deinit(self: ReturnReceipt, alloc: std.mem.Allocator) void {
+            alloc.free(self.outcome_bytes);
+        }
+    };
+
     pub fn latestBatchForTransition(self: *RaftApplyStore, group_id: u64) !?AppliedDataBatch {
         var result: abi.DataApplyLatestResult = .{};
         try statusToError(abi.antfly_data_apply_store_latest_for_transition(self.handle, &.{

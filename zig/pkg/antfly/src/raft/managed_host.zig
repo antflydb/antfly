@@ -1068,12 +1068,19 @@ fn prepareHostDeps(
     if (raft_returns.len != 0) {
         try return_admission.validateBindings(raft_returns);
         if (cfg.replica_state_backend != .wal or cfg.replica_root_dir == null or replica_apply_store_no_sync or
-            base.runtime_hooks.apply_queue != null or base.runtime_hooks.state_machine != null)
+            base.runtime_hooks.apply_queue != null)
             return error.UnsupportedRaftReturnHost;
         const builder = data_snapshot_builder orelse return error.MissingRaftReturnApplication;
         for (raft_returns) |binding| {
             if (builder.ptr != binding.application.ptr or cfg.metadata_group_id == binding.plan.target_group)
                 return error.WrongHandoffApplication;
+            switch (binding.application.format) {
+                .raw => if (builder.requiresApplyDelegate() or base.runtime_hooks.state_machine != null)
+                    return error.UnsupportedRaftReturnHost,
+                .native => if (!linked_storage or !builder.requiresApplyDelegate() or
+                    base.runtime_hooks.state_machine == null or native_snapshot_delegate == null)
+                    return error.UnsupportedRaftReturnHost,
+            }
         }
     }
     var prepared = PreparedHostDeps{ .host = base };

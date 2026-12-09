@@ -275,7 +275,10 @@ pub const WalReplicaProvider = struct {
         errdefer self.alloc.destroy(state);
         state.* = if (self.returnBinding(record.group_id)) |binding| blk: {
             if (!acceptsRecord(self, record)) return error.ReplicaAdmissionRejected;
-            break :blk try wal_replica_state.WalReplicaState.initReturning(self.alloc, self.root_dir, record.local_node_id, self.cfg.state, binding.plan, binding.authorized, binding.application);
+            break :blk switch (binding.application.format) {
+                .raw => try wal_replica_state.WalReplicaState.initReturning(self.alloc, self.root_dir, record.local_node_id, self.cfg.state, binding.plan, binding.authorized, binding.application),
+                .native => try wal_replica_state.WalReplicaState.initReturningImage(self.alloc, self.root_dir, record.local_node_id, self.cfg.state, binding.plan, binding.authorized, binding.application),
+            };
         } else blk: {
             var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(self.alloc, self.root_dir, record.group_id, record.local_node_id);
             defer layout.deinit(self.alloc);

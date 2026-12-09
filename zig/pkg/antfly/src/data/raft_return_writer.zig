@@ -25,11 +25,22 @@ const returned = @import("../raft/return_admission.zig");
 pub const encodeOutcome = outcome_codec.encode;
 
 pub fn application(store: anytype) returned.Application {
+    return projectionApplication(store, .raw);
+}
+
+pub fn nativeApplication(store: anytype) returned.Application {
+    return projectionApplication(store, .native);
+}
+
+fn projectionApplication(store: anytype, comptime format: returned.Format) returned.Application {
     const Store = std.meta.Child(@TypeOf(store));
     const Adapter = struct {
         fn verify(ptr: *anyopaque, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
             const projection: *Store = @ptrCast(@alignCast(ptr));
-            return projection.verifyRaftReturn(group, cut, plan, applied);
+            return switch (format) {
+                .raw => projection.verifyRaftReturn(group, cut, plan, applied),
+                .native => projection.verifyNativeRaftReturn(group, cut, plan, applied),
+            };
         }
 
         fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, plan: [32]u8, request_id: u128, invocation: returned.Invocation) !?write_contract.CommandResult {
@@ -42,7 +53,7 @@ pub fn application(store: anytype) returned.Application {
             return .{ .applied_index = receipt.index, .rejection = try outcome_codec.decode(receipt.outcome()) };
         }
     };
-    return .{ .ptr = store, .vtable = &.{ .verify = Adapter.verify, .outcome = Adapter.lookup } };
+    return .{ .format = format, .ptr = store, .vtable = &.{ .verify = Adapter.verify, .outcome = Adapter.lookup } };
 }
 
 /// Borrow the guarded projection and the ordinary writer for the same mounted

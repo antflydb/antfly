@@ -65,7 +65,11 @@ pub fn derive(
     var encoded = std.Io.Writer.Allocating.init(alloc);
     defer encoded.deinit();
     try encoded.writer.writeAll(source.bytes[0 .. controls.pos - 1]);
-    try appendReceiptControls(alloc, &encoded.writer, plan_digest, plan.cut, rows);
+    try appendReceiptControls(alloc, &encoded.writer, plan_digest, plan.cut, .{
+        .namespace = original.namespace,
+        .index = original.native_index,
+        .term = original.native_term,
+    }, rows);
     try encoded.writer.writeByte(0);
     try encoded.writer.writeAll(source.bytes[controls.pos..]);
     const result = try encoded.toOwnedSlice();
@@ -138,6 +142,7 @@ fn appendReceiptControls(
     writer: *std.Io.Writer,
     plan: [32]u8,
     cut: u64,
+    native_floor: receipts.NativeFloor,
     rows: []const handoff.ReplayReceipt,
 ) !void {
     const ordered = try alloc.dupe(handoff.ReplayReceipt, rows);
@@ -170,6 +175,7 @@ fn appendReceiptControls(
         .count = stream.count,
         .digest = stream.finish(),
         .identified = stream.identified,
+        .native_floor = native_floor,
     };
     var buffer: [receipts.Manifest.max_encoded_len]u8 = undefined;
     try writeControl(writer, receipts.manifest_key, manifest.encode(&buffer));

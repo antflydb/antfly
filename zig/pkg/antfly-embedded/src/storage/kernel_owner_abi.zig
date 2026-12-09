@@ -778,6 +778,12 @@ pub const DataApplyProjectionKind = enum(u32) {
     /// Raw retained normal entry; after_sequence=index, through_sequence=term.
     committed_normal_entry = 10,
     quepaxa_work_assignment = 11,
+    /// after_sequence=cut, through_sequence=completed apply, after_key=plan digest.
+    verify_raft_return_receipts = 12,
+    /// after_key=bounded return receipt lookup envelope.
+    raft_return_receipt = 13,
+    /// Verify the same receipt set and the published native primary.
+    verify_native_raft_return = 14,
 };
 
 /// One bounded projection read. Fields unused by `kind` must remain zero.

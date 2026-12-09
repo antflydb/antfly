@@ -25,7 +25,7 @@ const header_len = 8 + 32;
 const outcome_end = header_len + 4;
 pub const max_record_len = outcome_end + @sizeOf(request_identity.Digest);
 
-pub const Match = union(enum) { encoded: u256, logical: request_identity.Digest };
+pub const Match = @import("../../storage/data_raft_projection_wire.zig").ReturnReceiptMatch;
 
 pub const Record = struct {
     index: u64,
@@ -70,36 +70,68 @@ pub fn keyFor(request: u128) Key {
     return key;
 }
 
+pub const NativeFloor = struct {
+    namespace: [24]u8,
+    index: u64,
+    term: u64,
+
+    pub fn require(self: NativeFloor, namespace: [24]u8, index: u64, term: u64) !void {
+        if (!std.mem.eql(u8, &self.namespace, &namespace)) return error.ConflictingHandoff;
+        if (index < self.index or term < self.term or
+            (index == self.index and term != self.term)) return error.IncompleteHandoff;
+    }
+};
+
 pub const Manifest = struct {
     plan: [32]u8,
     cut: u64,
     count: u64,
     digest: [32]u8,
     identified: bool = false,
+    native_floor: ?NativeFloor = null,
 
-    pub const max_encoded_len = 81;
+    const identified_len = 81;
+    pub const max_encoded_len = 122;
 
     pub fn encode(self: Manifest, raw: *[max_encoded_len]u8) []const u8 {
         raw[0..32].* = self.plan;
         std.mem.writeInt(u64, raw[32..40], self.cut, .little);
         std.mem.writeInt(u64, raw[40..48], self.count, .little);
         raw[48..80].* = self.digest;
+        if (self.native_floor) |floor| {
+            raw[80] = 3;
+            raw[81] = @intFromBool(self.identified);
+            raw[82..106].* = floor.namespace;
+            std.mem.writeInt(u64, raw[106..114], floor.index, .little);
+            std.mem.writeInt(u64, raw[114..122], floor.term, .little);
+            return raw;
+        }
         // A v1-only reader must refuse an identified receipt set at startup.
         if (self.identified) {
             raw[80] = 2;
-            return raw;
+            return raw[0..identified_len];
         }
         return raw[0..80];
     }
 
     pub fn decode(raw: []const u8) !Manifest {
-        const identified = raw.len == max_encoded_len and raw[80] == 2;
-        if ((raw.len != 80 and !identified) or std.mem.allEqual(u8, raw[0..32], 0))
+        const native = raw.len == max_encoded_len and raw[80] == 3 and raw[81] <= 1;
+        const identified = if (native) raw[81] == 1 else raw.len == identified_len and raw[80] == 2;
+        if ((raw.len != 80 and !native and !identified) or std.mem.allEqual(u8, raw[0..32], 0))
             return error.InvalidGroupStateSnapshot;
         const cut = std.mem.readInt(u64, raw[32..40], .little);
         const count = std.mem.readInt(u64, raw[40..48], .little);
         if (cut == 0 or count >= cut) return error.InvalidGroupStateSnapshot;
-        return .{ .plan = raw[0..32].*, .cut = cut, .count = count, .digest = raw[48..80].*, .identified = identified };
+        const floor: ?NativeFloor = if (native) .{
+            .namespace = raw[82..106].*,
+            .index = std.mem.readInt(u64, raw[106..114], .little),
+            .term = std.mem.readInt(u64, raw[114..122], .little),
+        } else null;
+        if (floor) |value| {
+            if (value.index >= cut or (value.index == 0) != (value.term == 0) or
+                std.mem.allEqual(u8, &value.namespace, 0)) return error.InvalidGroupStateSnapshot;
+        }
+        return .{ .plan = raw[0..32].*, .cut = cut, .count = count, .digest = raw[48..80].*, .identified = identified, .native_floor = floor };
     }
 };
 

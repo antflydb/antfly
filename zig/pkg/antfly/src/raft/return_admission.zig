@@ -25,7 +25,10 @@ pub const Invocation = union(enum) {
 };
 
 /// Borrowed durable application verifier for an explicitly authorized shard.
+pub const Format = enum { raw, native };
+
 pub const Application = struct {
+    format: Format = .raw,
     ptr: *anyopaque,
     vtable: *const VTable,
 

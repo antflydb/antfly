@@ -959,7 +959,12 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn verifyRaftReturn(self: *RaftApplyStore, group_id: u64, cut: u64, plan: [32]u8, applied: u64) !void {
-        if (self.native_source_delegate or self.no_sync) return error.WrongHandoffApplication;
+        if (self.native_source_delegate) return error.WrongHandoffApplication;
+        _ = try self.verifyRaftReturnReceipts(group_id, cut, plan, applied);
+    }
+
+    pub fn verifyRaftReturnReceipts(self: *RaftApplyStore, group_id: u64, cut: u64, plan: [32]u8, applied: u64) !return_receipts.Manifest {
+        if (self.no_sync) return error.WrongHandoffApplication;
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -968,7 +973,7 @@ pub const RaftApplyStore = struct {
         const current = (try self.ensureLoaded(shard, group_id)) orelse return error.MissingHandoffOrigin;
         if (current.commit_index < applied or applied < cut) return error.IncompleteHandoff;
         const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
-        try shard_state_store.verifyReturnedReceiptSet(&owner.store, cut, plan);
+        return shard_state_store.verifyReturnedReceiptSet(&owner.store, cut, plan);
     }
 
     /// Return an owned replay result for the original command. The returned
@@ -1033,7 +1038,8 @@ pub const RaftApplyStore = struct {
         while (try controls.next()) |control| {
             if (std.mem.eql(u8, control.key, return_receipts.manifest_key)) {
                 const incoming = try return_receipts.Manifest.decode(control.value);
-                if (receipts != null or incoming.cut > commit_index) return error.ConflictingHandoff;
+                if (receipts != null or incoming.cut > commit_index or
+                    (incoming.native_floor != null and native_source == null)) return error.ConflictingHandoff;
                 manifest_bytes = control.value;
                 break;
             }

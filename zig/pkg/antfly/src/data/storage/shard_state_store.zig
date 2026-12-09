@@ -1632,7 +1632,7 @@ fn visitGroupControlPrefixTxn(
     }
 }
 
-pub fn verifyReturnedReceiptSet(store: *docstore.DocStore, group_cut: u64, plan: [32]u8) !void {
+pub fn verifyReturnedReceiptSet(store: *docstore.DocStore, group_cut: u64, plan: [32]u8) !return_receipts.Manifest {
     var txn = try store.beginReadTxn();
     defer txn.abort();
     const encoded = txn.get(return_receipts.manifest_key) catch |err| switch (err) {
@@ -1652,6 +1652,7 @@ pub fn verifyReturnedReceiptSet(store: *docstore.DocStore, group_cut: u64, plan:
     var check: ReceiptCheck = .{ .cut = group_cut, .stream = return_receipts.Stream.init() };
     try visitGroupControlPrefixTxn(&txn, return_receipts.receipt_prefix, null, &check);
     try check.stream.validate(manifest);
+    return manifest;
 }
 
 fn groupStateInRange(

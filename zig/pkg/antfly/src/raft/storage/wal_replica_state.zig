@@ -280,6 +280,32 @@ pub const WalReplicaState = struct {
         authorized: [32]u8,
         application: anytype,
     ) !WalReplicaState {
+        return initReturningFormat(alloc, base_dir, node, cfg, plan, authorized, application, .raw);
+    }
+
+    pub fn initReturningImage(
+        alloc: std.mem.Allocator,
+        base_dir: []const u8,
+        node: u64,
+        cfg: WalReplicaStateConfig,
+        plan: handoff.ReturnPlan,
+        authorized: [32]u8,
+        application: @import("../return_admission.zig").Application,
+    ) !WalReplicaState {
+        if (application.format != .native) return error.WrongHandoffApplication;
+        return initReturningFormat(alloc, base_dir, node, cfg, plan, authorized, application, .native);
+    }
+
+    fn initReturningFormat(
+        alloc: std.mem.Allocator,
+        base_dir: []const u8,
+        node: u64,
+        cfg: WalReplicaStateConfig,
+        plan: handoff.ReturnPlan,
+        authorized: [32]u8,
+        application: anytype,
+        format: @import("../return_admission.zig").Format,
+    ) !WalReplicaState {
         if (cfg.wal.no_sync or !std.mem.eql(u8, &try plan.digest(), &authorized) or
             std.mem.indexOfScalar(u64, plan.target_voters, node) == null)
             return error.ConflictingHandoff;
@@ -287,7 +313,11 @@ pub const WalReplicaState = struct {
         defer layout.deinit(alloc);
         var self = try openOwner(alloc, layout, cfg);
         errdefer self.deinit();
-        const guard: ReturnGuard = return_guard_magic.* ++ authorized;
+        const magic_prefix = switch (format) {
+            .raw => return_guard_magic,
+            .native => image_return_guard_magic,
+        };
+        const guard: ReturnGuard = magic_prefix.* ++ authorized;
         try self.recoverStateWithReturnGuard(&guard);
         if (self.durable_snapshot.index < plan.cut or self.completed_applied_index < plan.cut)
             return error.IncompleteHandoff;

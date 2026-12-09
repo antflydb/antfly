@@ -998,8 +998,37 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectError(error.ConflictingHandoff, draft.plan.verifyImage(authorization, &.{seal}, crossed_manifest, draft.receipts));
             const target_root = try std.fs.path.join(a, &.{ root, "returned-native" });
             defer a.free(target_root);
+            const canonical = try @import("data/raft_batch.zig").encode(a, return_binding.table, publish);
+            defer a.free(canonical);
             const Receiver = struct {
-                fn stage(target: []const u8, catalog_source: app.public_api.table_catalog.CatalogSource, node: u64, shard_binding: mounted.Binding, signed: *const returns.Draft, approval: Handoff.Authorization, seals: []const Handoff.Receipt, fail_publication: bool) !void {
+                const raft_engine = @import("raft_engine");
+
+                const Descriptor = struct {
+                    store: *raft_engine.core.MemoryStorage,
+                    peers: [1]u64,
+                };
+
+                fn describe(raw: *anyopaque, replica: app.raft.catalog.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {
+                    const descriptor: *Descriptor = @ptrCast(@alignCast(raw));
+                    return .{
+                        .group = .{
+                            .group_id = replica.group_id,
+                            .local_node_id = replica.local_node_id,
+                            .raft_config = .{
+                                .id = replica.local_node_id,
+                                .group_id = replica.group_id,
+                                .peers = &descriptor.peers,
+                                .election_tick = 5,
+                                .heartbeat_tick = 1,
+                                .pre_vote = false,
+                            },
+                            .storage = descriptor.store.storage(),
+                        },
+                        .bootstrap = .persisted,
+                    };
+                }
+
+                fn stage(target: []const u8, catalog_source: app.public_api.table_catalog.CatalogSource, node: u64, shard_binding: mounted.Binding, signed: *const returns.Draft, approval: Handoff.Authorization, seals: []const Handoff.Receipt, stage_attempt: usize, invocation: []const u8) !void {
                     const io = std.testing.io;
                     var target_apply = try runtime.RaftTableApplyStateMachine.init(a, target, catalog_source, null);
                     var target_bound = linked_owner_fixture.Bound.init(&target_apply.write_source) catch |err| {
@@ -1018,7 +1047,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     const WalState = app.raft.storage.WalReplicaState;
                     var layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, target, signed.plan.target_group, node);
                     defer layout.deinit(a);
-                    if (fail_publication) {
+                    if (stage_attempt == 0) {
                         const source_catalog: *Catalog = @ptrCast(@alignCast(catalog_source.ptr));
                         source_catalog.reject_publication.store(true, .release);
                         defer source_catalog.reject_publication.store(false, .release);
@@ -1029,6 +1058,20 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     try target_apply.stageNativeRaftReturn(node, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts);
                     const current = (try target_projection.latestBatch(signed.plan.target_group)) orelse return error.MissingHandoffOrigin;
                     try std.testing.expectEqual(signed.plan.cut, current.commit_index);
+                    const group = signed.plan.target_group;
+                    try target_projection.verifyRaftReturnReceipts(group, signed.plan.cut, approval.plan_digest, current.commit_index);
+                    try std.testing.expectError(error.IncompleteHandoff, target_projection.verifyRaftReturnReceipts(group, signed.plan.cut, approval.plan_digest, current.commit_index + 1));
+                    try std.testing.expectError(error.ConflictingHandoff, target_projection.verifyRaftReturnReceipts(group, signed.plan.cut, @splat(42), current.commit_index));
+                    for (signed.receipts) |original| {
+                        const digest = original.request_digest orelse continue;
+                        const replayed = (try target_projection.raftReturnReceiptMatching(a, group, approval.plan_digest, original.request, .{ .logical = digest })) orelse return error.MissingHandoffOrigin;
+                        defer replayed.deinit(a);
+                        try std.testing.expectEqual(original.index, replayed.index);
+                        try std.testing.expectEqualSlices(u8, original.outcome, replayed.outcome());
+                        var different = digest;
+                        different[0] ^= 1;
+                        try std.testing.expectError(error.RequestConflict, target_projection.raftReturnReceiptMatching(a, group, approval.plan_digest, original.request, .{ .logical = different }));
+                    }
                     var restored = (try target_bound.owner.readSource().lookupGroupLocal(a, signed.plan.target_group, shard_binding.table, "zulu", .{}, .read_index)) orelse return error.MissingDocument;
                     defer restored.deinit(a);
                     try std.testing.expectEqualStrings("{\"count\":25}", restored.json);
@@ -1055,12 +1098,55 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     const persisted = try @import("raft/storage/snapshot_payload_store.zig").readAlloc(a, io, layout.snapshot_dir, signed.plan.cut, prepared.term);
                     defer a.free(persisted);
                     try std.testing.expectEqualSlices(u8, prepared.image.bytes, persisted);
+
+                    if (stage_attempt != 2) return;
+                    var dummy = raft_engine.core.MemoryStorage.init(a);
+                    defer dummy.deinit();
+                    var descriptor: Descriptor = .{ .store = &dummy, .peers = .{node} };
+                    const imported = @import("data/raft_return_writer.zig").nativeApplication(&target_projection);
+                    var managed = try host.ManagedHost.init(a, .{ .host = .{
+                        .local_node_id = node,
+                        .replica_root_dir = target,
+                        .replica_state_backend = .wal,
+                    } }, .{
+                        .host = .{
+                            .descriptor_factory = .{ .ptr = &descriptor, .vtable = &.{ .build_descriptor = describe } },
+                            .runtime_hooks = .{ .state_machine = target_apply.stateMachine() },
+                        },
+                        .data_snapshot_builder = builder,
+                        .data_apply_storage_context = target_bound.context.handle,
+                        .native_snapshot_delegate = target_apply.nativeSnapshotDelegate(),
+                        .raft_returns = &.{.{ .plan = signed.plan, .authorized = approval.plan_digest, .application = imported }},
+                    });
+                    defer managed.deinit();
+                    const target_record: app.raft.catalog.ReplicaRecord = .{ .group_id = group, .local_node_id = node, .replica_id = 1, .bootstrap_mode = .persisted };
+                    {
+                        const primary = try app.metadata.groupDbPathFromReplicaRoot(a, target, group);
+                        defer a.free(primary);
+                        const hidden = try std.fmt.allocPrint(a, "{s}.displaced", .{primary});
+                        defer a.free(hidden);
+                        const cwd = std.Io.Dir.cwd();
+                        try cwd.rename(primary, cwd, hidden, io);
+                        defer cwd.rename(hidden, cwd, primary, io) catch unreachable;
+                        try std.testing.expectError(error.MissingHandoffOrigin, managed.host.ensureReplica(target_record));
+                        try std.testing.expect(!managed.host.hasReplica(group));
+                    }
+                    _ = try managed.host.ensureReplica(target_record);
+                    try managed.host.campaignGroup(group);
+                    _ = try managed.host.runRound(1, 16);
+                    const reader = managed.host.runtime_host.group(group) orelse return error.UnknownGroup;
+                    const before = try reader.cfg.storage.lastIndex();
+                    const restored_receipt = (try managed.host.replayReturnedRequest(group, return_request, invocation)) orelse return error.MissingHandoffOrigin;
+                    _ = try restored_receipt.requireSuccess();
+                    try std.testing.expect(restored_receipt.applied_index < signed.plan.cut);
+                    try std.testing.expectError(error.RequestConflict, managed.host.replayReturnedRequest(group, return_request, "changed"));
+                    try std.testing.expectEqual(before, try reader.cfg.storage.lastIndex());
                 }
             };
             // Recreate every destination application and storage handle
             // before retrying the same stage.
             for (0..3) |stage_attempt| {
-                var receiving = try worker_io.concurrent(Receiver.stage, .{ target_root, catalog, cfg.node, return_binding, &draft, authorization, &.{seal}, stage_attempt == 0 });
+                var receiving = try worker_io.concurrent(Receiver.stage, .{ target_root, catalog, cfg.node, return_binding, &draft, authorization, &.{seal}, stage_attempt, canonical });
                 try receiving.await(worker_io);
             }
             try std.testing.expectError(error.ConfigurationSealed, returning_replica.peer.submit(999, "put:stale=yes", entropy.interface(), 32));
