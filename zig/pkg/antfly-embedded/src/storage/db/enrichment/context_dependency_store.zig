@@ -82,6 +82,12 @@ pub const pivot_family: u8 = 0x06;
 /// Cumulative source identities of successfully published context assets.
 pub const publication_audience_family: u8 = 0x0b;
 pub const publication_audience_prefix = familyPrefix(publication_audience_family);
+/// Passive output-bound archive evidence. The normal read path never uses
+/// these records for authorization or freshness.
+pub const archived_lineage_prefix = familyPrefix(0x0c);
+pub const max_archived_lineage_key_bytes: usize = 1024 * 1024;
+pub const max_archived_lineage_record_bytes: usize = 8 * 1024 * 1024;
+pub const max_archived_lineage_batch_bytes: usize = 16 * 1024 * 1024;
 pub const restored_audience_identity_prefix = "restore:";
 /// This producer was restored without historical access records. A later
 /// publication cannot establish which source data entered the older index.
@@ -944,6 +950,48 @@ pub fn decodeManifestAlloc(alloc: Allocator, raw: []const u8) !DecodedManifest {
     return .{ .parsed = parsed, .version = @intCast(version.integer), .generation = @intCast(generation.integer) };
 }
 
+pub fn archivedLineageKeyAlloc(a: Allocator, doc: []const u8, artifact: []const u8) ![]u8 {
+    if (doc.len == 0 or artifact.len == 0) return error.InvalidDependencyState;
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer key.deinit(a);
+    try key.appendSlice(a, &archived_lineage_prefix);
+    try appendComponent(&key, a, doc);
+    try appendComponent(&key, a, artifact);
+    return key.toOwnedSlice(a);
+}
+
+pub const ArchivedLineageKey = struct {
+    doc: []const u8,
+    artifact: []const u8,
+};
+
+/// Parse into the caller's restore or validation arena.
+pub fn parseArchivedLineageKey(a: Allocator, key: []const u8) !ArchivedLineageKey {
+    if (key.len > max_archived_lineage_key_bytes or !std.mem.startsWith(u8, key, &archived_lineage_prefix))
+        return error.InvalidDependencyState;
+    const doc = (try decodeComponentAlloc(a, key, archived_lineage_prefix.len)) orelse return error.InvalidDependencyState;
+    const artifact = (try decodeComponentAlloc(a, key, doc.end)) orelse return error.InvalidDependencyState;
+    if (doc.bytes.len == 0 or artifact.bytes.len == 0 or artifact.end != key.len) return error.InvalidDependencyState;
+    return .{ .doc = doc.bytes, .artifact = artifact.bytes };
+}
+
+pub fn validateArchivedLineageEntry(a: Allocator, key: []const u8, value: []const u8) !void {
+    if (value.len == 0 or key.len +| value.len > max_archived_lineage_record_bytes)
+        return error.InvalidDependencyState;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    _ = try parseArchivedLineageKey(arena, key);
+    var decoded = try decodeManifestAlloc(arena, value);
+    defer decoded.deinit();
+    if (decoded.version == 0 or decoded.generation == 0) return error.InvalidDependencyState;
+    const fields = decoded.value().object;
+    if (!(try manifestEvidence(arena, fields)).direct_rows) return error.InvalidDependencyState;
+    const output = fields.get("output_digest") orelse return error.InvalidDependencyState;
+    if (output != .string or !std.mem.startsWith(u8, output.string, "sha256:") or parseRevision(output.string) == null)
+        return error.InvalidDependencyState;
+}
+
 /// Install the current archived lineage under a verified common-cut mapping.
 /// The restore owner supplies the exact stored output and both declarations
 /// from the admitted source and destination. Rebuilds re-register live
@@ -1129,6 +1177,22 @@ pub fn loadBoundManifest(
     artifact: []const u8,
     output: []const u8,
 ) !?[]u8 {
+    const bound = (try loadBoundManifestEvidence(alloc, reader, doc_key, artifact, output)) orelse return null;
+    return bound.encoded;
+}
+
+pub const BoundManifest = struct {
+    encoded: []u8,
+    evidence: ManifestEvidence,
+};
+
+pub fn loadBoundManifestEvidence(
+    alloc: Allocator,
+    reader: Reader,
+    doc_key: []const u8,
+    artifact: []const u8,
+    output: []const u8,
+) !?BoundManifest {
     var state = (try loadState(alloc, reader, null, doc_key, artifact)) orelse return null;
     defer state.deinit(alloc);
     if (state.published_version == 0) return null;
@@ -1150,7 +1214,7 @@ pub fn loadBoundManifest(
     if (!std.crypto.timing_safe.eql(Digest, expected, actual)) return null;
     if (!try manifestAudienceQualified(alloc, reader, artifact, object, evidence)) return null;
     transfer = true;
-    return raw;
+    return .{ .encoded = raw, .evidence = evidence };
 }
 
 /// Qualify the manifest identities in the same storage snapshot that
@@ -3572,6 +3636,36 @@ test "inherited row manifest binds sorted exact rows to an accepted publication"
     defer quarantined.deinit(alloc);
     try testing.expectEqual(@as(usize, 0), quarantined.rows.items.len);
     try testing.expect(quarantined.evidence_truncated);
+}
+
+test "archived lineage uses passive scoped keys and requires output-bound row evidence" {
+    const a = testing.allocator;
+    const key = try archivedLineageKeyAlloc(a, "doc\x00one", "brief");
+    defer a.free(key);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const parsed = try parseArchivedLineageKey(scratch.allocator(), key);
+    try testing.expectEqualStrings("doc\x00one", parsed.doc);
+    try testing.expectEqualStrings("brief", parsed.artifact);
+    try testing.expectError(error.InvalidDependencyState, parseArchivedLineageKey(scratch.allocator(), key[0 .. key.len - 1]));
+    const runtime = try stateKeyAlloc(a, "doc\x00one", "brief");
+    defer a.free(runtime);
+    try testing.expectError(error.InvalidDependencyState, parseArchivedLineageKey(scratch.allocator(), runtime));
+    var manifest: Manifest = .{ .version = 1, .generation = 1, .input_fingerprint = @splat(1), .config_digest = @splat(2) };
+    const legacy = try encodeManifestAlloc(a, manifest);
+    defer a.free(legacy);
+    try testing.expectError(error.InvalidDependencyState, validateArchivedLineageEntry(a, key, legacy));
+    manifest.output_digest = sourceRowDigest("output");
+    manifest.inputs = &.{.{
+        .source = "source",
+        .table_id = "srv:20",
+        .key = "parent:1",
+        .revision = @splat(3),
+        .row_digest = sourceRowDigest("{}"),
+    }};
+    const bound = try encodeManifestAlloc(a, manifest);
+    defer a.free(bound);
+    try validateArchivedLineageEntry(a, key, bound);
 }
 
 test "restore remaps a bound manifest without carrying old subscriptions or freshness" {

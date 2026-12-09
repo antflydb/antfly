@@ -1019,6 +1019,10 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
     var artifact_batch = std.ArrayListUnmanaged(backup_codec.KeyValueEntry).empty;
     defer deinitKeyValueBatch(alloc, &artifact_batch);
     var artifact_batch_bytes: usize = 0;
+    var lineage_batch: std.ArrayListUnmanaged(backup_codec.KeyValueEntry) = .empty;
+    defer deinitKeyValueBatch(alloc, &lineage_batch);
+    var lineage_batch_bytes: usize = 0;
+    var lineage_reader: context_dependency.TxnReader(@TypeOf(scan.*)) = .{ .txn = scan };
     var source_artifact_batch: std.ArrayListUnmanaged(backup_codec.KeyValueEntry) = .empty;
     defer deinitKeyValueBatch(alloc, &source_artifact_batch);
     var source_artifact_bytes: usize = 0;
@@ -1360,7 +1364,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
                 errdefer alloc.free(value);
                 try relationship_batch.append(alloc, .{ .key = key, .value = value });
                 relationship_batch_bytes += key.len + value.len;
-                out.min_reader_version = backup_bundle.retirement_reader_version;
+                out.min_reader_version = @max(out.min_reader_version, backup_bundle.retirement_reader_version);
             } else if (internal_keys.isGraphEdgeArtifactKey(kv.key)) {
                 if (try appendRelationshipArtifactEntry(alloc, &relationship_batch, kv.key, kv.value)) {
                     out.min_reader_version = @max(out.min_reader_version, backup_bundle.relationship_reader_version);
@@ -1386,6 +1390,9 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
                     resolution_batch_bytes = 0;
                 }
             } else if (try appendPortableArtifactEntry(alloc, &artifact_batch, kv.key, kv.value, .asset)) {
+                if (cohort != null and source_copy == null and internal_keys.isAssetArtifactKey(kv.key)) {
+                    try appendArchivedArtifactLineage(alloc, out, lineage_reader.reader(), &lineage_batch, &lineage_batch_bytes, kv.key, kv.value);
+                }
                 artifact_batch_bytes += kv.key.len + kv.value.len;
                 if (artifact_batch_bytes >= batch_target_bytes) {
                     try flushKeyValueBlock(alloc, out, &artifact_batch, .artifact_batch);
@@ -1434,6 +1441,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
     if (artifact_batch.items.len > 0) {
         try flushKeyValueBlock(alloc, out, &artifact_batch, .artifact_batch);
     }
+    if (lineage_batch.items.len != 0) try flushKeyValueBlock(alloc, out, &lineage_batch, .artifact_lineage_batch);
     if (source_artifact_batch.items.len > 0) {
         try flushKeyValueBlock(alloc, out, &source_artifact_batch, .source_artifact_batch);
     }
@@ -1868,6 +1876,7 @@ pub fn isPortableStoreKey(key: []const u8) bool {
     return key[0] == internal_keys.user_namespace or
         key[0] == internal_keys.identity_namespace or
         std.mem.startsWith(u8, key, &context_dependency.publication_audience_prefix) or
+        std.mem.startsWith(u8, key, &context_dependency.archived_lineage_prefix) or
         std.mem.startsWith(u8, key, source_proof_batch.import_prefix) or
         isPortableMetadataKey(key);
 }
@@ -1915,6 +1924,40 @@ fn appendPortableArtifactEntry(
         .value = owned_value,
     });
     return true;
+}
+
+fn appendArchivedArtifactLineage(
+    alloc: Allocator,
+    out: *PortableOutput,
+    reader: context_dependency.Reader,
+    batch: *std.ArrayListUnmanaged(backup_codec.KeyValueEntry),
+    batch_bytes: *usize,
+    asset_key: []const u8,
+    output: []const u8,
+) !void {
+    var ref = (try artifact_ids.decodeArtifactRefAlloc(alloc, asset_key)) orelse return;
+    defer ref.deinit(alloc);
+    const bound = (try context_dependency.loadBoundManifestEvidence(alloc, reader, ref.document_id, ref.name, output)) orelse return;
+    const manifest = bound.encoded;
+    var owned = true;
+    defer if (owned) alloc.free(manifest);
+    if (!bound.evidence.direct_rows) return;
+    const key = try context_dependency.archivedLineageKeyAlloc(alloc, ref.document_id, ref.name);
+    defer if (owned) alloc.free(key);
+    if (key.len > context_dependency.max_archived_lineage_key_bytes or
+        key.len +| manifest.len > context_dependency.max_archived_lineage_record_bytes) return;
+    if (batch_bytes.* + key.len + manifest.len + 12 > context_dependency.max_archived_lineage_batch_bytes) {
+        try flushKeyValueBlock(alloc, out, batch, .artifact_lineage_batch);
+        batch_bytes.* = 0;
+    }
+    try batch.append(alloc, .{ .key = key, .value = manifest });
+    owned = false;
+    batch_bytes.* += key.len + manifest.len + 8;
+    out.min_reader_version = @max(out.min_reader_version, backup_bundle.artifact_lineage_reader_version);
+    if (batch_bytes.* >= batch_target_bytes) {
+        try flushKeyValueBlock(alloc, out, batch, .artifact_lineage_batch);
+        batch_bytes.* = 0;
+    }
 }
 
 fn appendResolutionArtifactEntry(
@@ -2908,6 +2951,8 @@ fn importStagedFilePage(alloc: Allocator, store: *DocStore, io: std.Io, file: st
         try validateAndImportDocumentEntries(alloc, store, selected, &archive, writes.items);
     } else if (import_artifacts) {
         if (proof != .repository_snapshot and !archive.saw_cohort) return error.BackupIntegrityFailure;
+        if (block.block_type == .artifact_lineage_batch and state.min_afb_reader < backup_bundle.artifact_lineage_reader_version)
+            return error.InvalidBackupManifest;
         if (!use_cache) {
             if (state.row != 0) return error.InvalidRestoreSourceCheckpoint;
             // Only logical, document-owned artifacts cross the restore boundary.
@@ -3002,7 +3047,7 @@ fn importStagedFilePage(alloc: Allocator, store: *DocStore, io: std.Io, file: st
 
 fn isCohortArtifactBlock(kind: backup_codec.BlockType) bool {
     return switch (kind) {
-        .embedding_batch, .sparse_batch, .edge_batch, .chunk_batch, .artifact_batch => true,
+        .embedding_batch, .sparse_batch, .edge_batch, .chunk_batch, .artifact_batch, .artifact_lineage_batch => true,
         else => false,
     };
 }
@@ -3034,6 +3079,7 @@ fn decodeCohortArtifacts(alloc: Allocator, kind: backup_codec.BlockType, payload
                 .value = try graphArtifactValueFromPortableEdgeValueAlloc(alloc, entry.value),
             });
         },
+        .artifact_lineage_batch => return decodeArchivedLineageBatch(alloc, payload),
         .chunk_batch, .artifact_batch => {
             const decoded = try backup_codec.decodeKeyValueBatch(alloc, payload);
             for (decoded) |entry| {
@@ -3681,6 +3727,12 @@ fn validateAndImportPortableStagingAfterHeader(
             .metadata_batch => if (!probe.metadata_primed) try validateAndImportMetadataBatchPayload(alloc, store, block.payload, &archive),
             .chunk_batch => if (opts.import_derived_indexes) try importChunkBatch(alloc, store, block.payload),
             .artifact_batch => if (opts.import_derived_indexes) try importPublicArtifactBatch(alloc, store, block.payload, .asset),
+            .artifact_lineage_batch => {
+                // An independent restore has no admitted destination map.
+                // Validation can read the archive, but no staged proof is
+                // installed by this path.
+                try validateArchivedLineageBatch(alloc, block.payload, &archive);
+            },
             .resolution_batch => if (opts.import_derived_indexes) try importResolutionArtifactBatch(alloc, store, block.payload),
             .embedding_batch => if (opts.import_derived_indexes) try importEmbeddingBatch(alloc, store, block.payload, opts.embedding_source_fields),
             .sparse_batch => if (opts.import_derived_indexes) try importSparseBatch(alloc, store, block.payload, opts.embedding_source_fields),
@@ -4552,6 +4604,7 @@ fn validatePortableImportBlockPayload(
         .metadata_batch => try validateMetadataBatchPayload(alloc, payload, archive),
         .chunk_batch => if (opts.import_derived_indexes) try validatePublicArtifactBatchPayload(alloc, payload, .chunk),
         .artifact_batch => if (opts.import_derived_indexes) try validatePublicArtifactBatchPayload(alloc, payload, .asset),
+        .artifact_lineage_batch => try validateArchivedLineageBatch(alloc, payload, archive),
         .resolution_batch => if (opts.import_derived_indexes) try validateResolutionArtifactBatchPayload(alloc, payload),
         .embedding_batch => if (opts.import_derived_indexes) try validateEmbeddingBatchPayload(alloc, payload),
         .sparse_batch => if (opts.import_derived_indexes) try validateSparseBatchPayload(alloc, payload),
@@ -4568,6 +4621,22 @@ fn validatePortableImportBlockPayload(
         .bundle_manifest, .cluster_manifest, .table_manifest, .summary_batch, .transaction_batch => {},
         else => {},
     }
+}
+
+fn decodeArchivedLineageBatch(alloc: Allocator, payload: []const u8) ![]backup_codec.KeyValueEntry {
+    if (payload.len > context_dependency.max_archived_lineage_batch_bytes) return error.BackupBlockTooLarge;
+    const entries = try backup_codec.decodeKeyValueBatch(alloc, payload);
+    errdefer freeKeyValueEntries(alloc, entries);
+    if (entries.len == 0) return error.InvalidBackupRequest;
+    for (entries) |entry| try context_dependency.validateArchivedLineageEntry(alloc, entry.key, entry.value);
+    return entries;
+}
+
+fn validateArchivedLineageBatch(alloc: Allocator, payload: []const u8, archive: *const PortableArchiveValidation) !void {
+    if (archive.min_afb_reader < backup_bundle.artifact_lineage_reader_version or archive.source_copy != null)
+        return error.InvalidBackupManifest;
+    const entries = try decodeArchivedLineageBatch(alloc, payload);
+    defer freeKeyValueEntries(alloc, entries);
 }
 
 fn validateSourceArtifactBatch(alloc: Allocator, payload: []const u8, archive: *PortableArchiveValidation, store: ?*DocStore) !void {
@@ -4686,6 +4755,44 @@ test "ordered artifact inventory source proof export restores inert selected evi
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, empty_block[6 .. empty_block.len - 4]);
     var empty_reader = try source_proof_batch.Reader.init(empty_block[6 .. empty_block.len - 4]);
     try std.testing.expect((try empty_reader.next()) == null);
+}
+
+test "portable lineage blocks require reader support and decode to passive archive keys" {
+    const alloc = std.testing.allocator;
+    const key = try context_dependency.archivedLineageKeyAlloc(alloc, "doc:1", "summary");
+    defer alloc.free(key);
+    const manifest = try context_dependency.encodeManifestAlloc(alloc, .{
+        .version = 1,
+        .generation = 1,
+        .input_fingerprint = @splat(1),
+        .config_digest = @splat(2),
+        .output_digest = @splat(3),
+        .inputs = &.{.{
+            .source = "source",
+            .table_id = "srv:10",
+            .key = "source:1",
+            .revision = @splat(4),
+            .row_digest = @splat(5),
+        }},
+    });
+    defer alloc.free(manifest);
+    const payload = try backup_codec.encodeKeyValueBatch(alloc, &.{.{ .key = key, .value = manifest }});
+    defer alloc.free(payload);
+    var archive: PortableArchiveValidation = .{
+        .format_version = backup_codec.format_version,
+        .min_afb_reader = backup_bundle.context_audience_restore_reader_version,
+    };
+    try std.testing.expectError(error.InvalidBackupManifest, validateArchivedLineageBatch(alloc, payload, &archive));
+    archive.min_afb_reader = backup_bundle.artifact_lineage_reader_version;
+    try validateArchivedLineageBatch(alloc, payload, &archive);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const entries = try decodeCohortArtifacts(arena.allocator(), .artifact_lineage_batch, payload);
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try std.testing.expectEqualStrings(key, entries[0].key);
+    try std.testing.expectEqualStrings(manifest, entries[0].value);
+    try std.testing.expect(isPortableStoreKey(entries[0].key));
+    try std.testing.expect(!internal_keys.isRestoreArtifactKey(entries[0].key));
 }
 
 test "portable merge source copy preserves recorded context audiences" {

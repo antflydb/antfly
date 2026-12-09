@@ -1176,8 +1176,9 @@ entries and index-wide queries still require table-wide grants. Restored
 manifests need qualified identities before they can authorize reads.
 The restore planner can remap a bound document manifest through a verified
 common-cut mapping. It checks the output bytes and the destination grants,
-and stages stale lineage with fresh owner state. Portable archive and owner
-restore wiring for this planner remains pending.
+and stages stale lineage with fresh owner state. Cohort portable backups
+can carry the bound manifests as passive records, which require AFB reader 12.
+Restore staging still needs to apply those records to the mapped owner.
 
 Replicated document-source capture requires durable data Raft protocol
 94 on the publication owner and standby journal reader 53 on its

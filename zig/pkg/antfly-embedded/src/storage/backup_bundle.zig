@@ -27,7 +27,8 @@ pub const manifest_schema_version: u32 = 1;
 pub const portable_shards_reader_version: u32 = 9;
 pub const context_audience_source_copy_reader_version: u32 = 10;
 pub const context_audience_restore_reader_version: u32 = 11;
-pub const afb_reader_version = context_audience_restore_reader_version;
+pub const artifact_lineage_reader_version: u32 = 12;
+pub const afb_reader_version = artifact_lineage_reader_version;
 pub const base_afb_reader_version: u32 = 2;
 pub const source_generation_admission_reader_version: u32 = 3;
 pub const source_proof_reader_version: u32 = 5;
@@ -161,6 +162,8 @@ pub fn validateManifest(manifest: Manifest) !void {
         return error.InvalidBackupManifest;
     for (manifest.objects) |object| {
         if (std.mem.eql(u8, object.role, "graph_relationship_batch") and manifest.compatibility.min_afb_reader < relationship_reader_version)
+            return error.InvalidBackupManifest;
+        if (std.mem.eql(u8, object.role, "artifact_lineage_batch") and manifest.compatibility.min_afb_reader < artifact_lineage_reader_version)
             return error.InvalidBackupManifest;
     }
     if ((manifest.backup_id.len == 0) != (manifest.table_name.len == 0) or
@@ -611,5 +614,13 @@ test "AFB2 relationship inventory requires reader version three" {
     try std.testing.expectError(error.UnsupportedBackupManifestVersion, validateManifest(.{
         .representation = .portable,
         .compatibility = .{ .min_afb_reader = afb_reader_version + 1 },
+    }));
+}
+
+test "AFB2 artifact lineage inventory requires the lineage reader" {
+    try std.testing.expectError(error.InvalidBackupManifest, validateManifest(.{
+        .representation = .portable,
+        .compatibility = .{ .min_afb_reader = context_audience_restore_reader_version },
+        .objects = &.{.{ .logical_path = "lineage", .role = "artifact_lineage_batch", .size_bytes = 1, .sha256 = "" }},
     }));
 }
