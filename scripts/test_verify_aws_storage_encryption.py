@@ -79,6 +79,102 @@ class AwsEncryptionTest(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(VerificationError):
                 check(write, {**read, field: value})
 
+    def test_s3_multipart_tls_checks_every_part_and_retry(self):
+        writer = ("complete", "writer-arn")
+        recovery = ("get", "recovery-arn")
+        upload_id = "drill-upload"
+        group = "SecP384r1MLKEM1024"
+
+        def event(operation, event_id, principal, **params):
+            return {
+                "eventID": event_id,
+                "eventSource": "s3.amazonaws.com",
+                "eventName": operation,
+                "eventType": "AwsApiCall",
+                "eventCategory": "Data",
+                "awsRegion": "us-west-2",
+                "userIdentity": {"arn": principal},
+                "requestParameters": {
+                    "bucketName": "backups",
+                    "key": "drill.afe",
+                    **params,
+                },
+                "tlsDetails": {"tlsVersion": "TLSv1.3", "keyExchange": group},
+            }
+
+        complete = event("CompleteMultipartUpload", *writer, uploadId=upload_id)
+        read = event("GetObject", *recovery)
+        first = event(
+            "UploadPart", "part-1", writer[1], uploadId=upload_id, partNumber="1"
+        )
+        second = event(
+            "UploadPart", "part-2", writer[1], uploadId=upload_id, partNumber=2
+        )
+        retry = {**second, "eventID": "part-2-retry", "errorCode": "SlowDown"}
+        unrelated = event(
+            "UploadPart", "other", writer[1], uploadId="other", partNumber=2
+        )
+
+        def check(*parts, completion=complete):
+            return verify_s3_tls(
+                [read, completion, *parts],
+                "us-west-2",
+                "backups",
+                "drill.afe",
+                writer,
+                recovery,
+                "require_mlkem1024",
+                multipart=(upload_id, 2),
+            )
+
+        result = check(retry, unrelated, first, second, first)
+        self.assertEqual(result["write"]["event_id"], writer[0])
+        self.assertEqual(
+            [(part["part_number"], part["succeeded"]) for part in result["parts"]],
+            [(1, True), (2, True), (2, False)],
+        )
+        with self.assertRaisesRegex(VerificationError, "missing successful"):
+            check(first, unrelated, retry)
+        with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
+            check(
+                first,
+                second,
+                {
+                    **retry,
+                    "tlsDetails": {**retry["tlsDetails"], "keyExchange": "x25519"},
+                },
+            )
+        with self.assertRaisesRegex(VerificationError, "expected direct S3 call"):
+            check(first, second, {**retry, "eventName": "UploadPartCopy"})
+        with self.assertRaisesRegex(VerificationError, "expected part range"):
+            check(
+                first,
+                second,
+                {
+                    **retry,
+                    "requestParameters": {
+                        **retry["requestParameters"],
+                        "partNumber": "3",
+                    },
+                },
+            )
+        with self.assertRaisesRegex(
+            VerificationError, "conflicting CloudTrail records"
+        ):
+            check(first, second, {**second, "errorCode": "SlowDown"})
+        with self.assertRaisesRegex(VerificationError, "expected upload ID"):
+            check(
+                first,
+                second,
+                completion={
+                    **complete,
+                    "requestParameters": {
+                        **complete["requestParameters"],
+                        "uploadId": "other",
+                    },
+                },
+            )
+
     def test_kms_hybrid_tls_checks_exact_pair_and_context(self):
         key = "arn:aws:kms:us-west-2:123456789012:key/example"
         writer = ("91235988-eb87-476a-ac2c-0cdc244e6dca", "writer-arn")

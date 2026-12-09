@@ -240,21 +240,46 @@ def verify_cloudtrail_tls(event, label, tls_policy):
     return {"tls_version": tls["tlsVersion"], "key_exchange": group}
 
 
-def verify_s3_tls(records, region, bucket, key, writer, recovery, tls_policy):
+def verify_s3_tls(
+    records, region, bucket, key, writer, recovery, tls_policy, *, multipart=None
+):
     event_ids = {writer[0], recovery[0]}
     if len(event_ids) != 2:
         raise VerificationError("expected separate S3 write and read event IDs")
+    if multipart is not None:
+        upload_id, part_count = multipart
+        if not upload_id or not 1 <= part_count <= 10_000:
+            raise VerificationError("expected an upload ID and 1 to 10000 parts")
     selected = {}
+    part_ids = set()
     for event in records:
         event_id = event.get("eventID")
-        if event_id in event_ids:
+        parameters = event.get("requestParameters") or {}
+        is_part_operation = (
+            multipart is not None
+            and event.get("eventSource") == "s3.amazonaws.com"
+            and event.get("eventName") in ("UploadPart", "UploadPartCopy")
+        )
+        is_part = is_part_operation and parameters.get("uploadId") == upload_id
+        is_scoped_part = (
+            is_part_operation
+            and parameters.get("bucketName") == bucket
+            and parameters.get("key") == key
+        )
+        if is_scoped_part and not parameters.get("uploadId"):
+            raise VerificationError("S3 upload part is missing its upload ID")
+        if is_part:
+            if not isinstance(event_id, str) or not event_id or event_id in event_ids:
+                raise VerificationError("expected a separate S3 upload part event ID")
+            part_ids.add(event_id)
+        if event_id in event_ids or is_part or is_scoped_part or event_id in part_ids:
             if event_id in selected and selected[event_id] != event:
                 raise VerificationError(
                     "conflicting CloudTrail records for an S3 event ID"
                 )
             selected[event_id] = event
 
-    def verify_event(operation, event_id, principal):
+    def verify_event(operation, event_id, principal, *, allow_failed_attempt=False):
         label = f"S3 {operation} event"
         if event_id not in selected:
             raise VerificationError(f"missing CloudTrail record for {label}")
@@ -267,8 +292,10 @@ def verify_s3_tls(records, region, bucket, key, writer, recovery, tls_policy):
             or event.get("awsRegion") != region
             or event.get("eventType") != "AwsApiCall"
             or event.get("eventCategory") != "Data"
-            or "errorCode" in event
-            or "errorMessage" in event
+            or (
+                not allow_failed_attempt
+                and ("errorCode" in event or "errorMessage" in event)
+            )
             or identity.get("arn") != principal
             or "invokedBy" in identity
             or parameters.get("bucketName") != bucket
@@ -281,11 +308,43 @@ def verify_s3_tls(records, region, bucket, key, writer, recovery, tls_policy):
             **verify_cloudtrail_tls(event, label, tls_policy),
         }
 
-    return {
+    report = {
         "bucket": bucket,
-        "write": verify_event("PutObject", *writer),
+        "write": verify_event(
+            "PutObject" if multipart is None else "CompleteMultipartUpload", *writer
+        ),
         "read": verify_event("GetObject", *recovery),
     }
+    if multipart is None:
+        return report
+
+    if selected[writer[0]]["requestParameters"].get("uploadId") != upload_id:
+        raise VerificationError("S3 completion differs from the expected upload ID")
+    completed_parts = set()
+    part_reports = []
+    for event_id in sorted(part_ids):
+        event = selected[event_id]
+        part_report = verify_event(
+            "UploadPart", event_id, writer[1], allow_failed_attempt=True
+        )
+        part = event["requestParameters"].get("partNumber")
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", str(part)) or int(part) > part_count:
+            raise VerificationError(
+                "S3 upload part differs from the expected part range"
+            )
+        part_number = int(part)
+        succeeded = "errorCode" not in event and "errorMessage" not in event
+        if succeeded:
+            completed_parts.add(part_number)
+        part_reports.append(
+            {"part_number": part_number, "succeeded": succeeded, **part_report}
+        )
+    if len(completed_parts) != part_count:
+        raise VerificationError(
+            "missing successful CloudTrail record for an S3 upload part"
+        )
+    report["parts"] = part_reports
+    return report
 
 
 def cloudtrail_records(paths):
@@ -296,7 +355,6 @@ def cloudtrail_records(paths):
 
 
 def verify_kms_tls(audit, region, key_arn, writer, recovery, tls_policy):
-
     def verify_event(operation, event_id, principal):
         label = f"KMS {operation} event"
         if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", event_id):
@@ -405,10 +463,16 @@ def main():
     )
     kms_tls.add_argument("--key-arn", required=True)
     s3_tls = modes.add_parser(
-        "s3-tls", help="verify hybrid TLS on an S3 PutObject and GetObject pair"
+        "s3-tls", help="verify hybrid TLS on an S3 upload and recovery download"
     )
     s3_tls.add_argument("--bucket", required=True)
     s3_tls.add_argument("--object-key", required=True)
+    s3_tls.add_argument("--upload-id", help="S3 multipart upload ID")
+    s3_tls.add_argument(
+        "--part-count",
+        type=int,
+        help="expected number of parts in an Antfly multipart upload",
+    )
     s3_tls.add_argument(
         "--cloudtrail-log",
         action="append",
@@ -454,6 +518,11 @@ def main():
                 args.tls_policy,
             )
         elif args.mode == "s3-tls":
+            if (args.upload_id is None) != (args.part_count is None):
+                raise VerificationError("provide both --upload-id and --part-count")
+            multipart = (
+                None if args.upload_id is None else (args.upload_id, args.part_count)
+            )
             report = verify_s3_tls(
                 cloudtrail_records(args.cloudtrail_log),
                 args.region,
@@ -462,6 +531,7 @@ def main():
                 (args.writer_event_id, args.writer_principal),
                 (args.recovery_event_id, args.recovery_principal),
                 args.tls_policy,
+                multipart=multipart,
             )
         else:
 

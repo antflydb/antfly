@@ -434,8 +434,7 @@ For Amazon S3, record CloudTrail data events for a backup and recovery
 drill using a fresh object key and a small single-request upload. Verify
 the `PutObject` and `GetObject` event IDs from the Antfly writer and
 recovery principals with the deployment logs. This checks that both
-requests used TLS 1.3 with an allowed hybrid group. A multipart drill
-requires checking the TLS group on its upload-part calls as well.
+requests used TLS 1.3 with an allowed hybrid group.
 [Amazon S3 hybrid TLS](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingEncryptionInTransit.PQ-TLS.html) · [CloudTrail data event logging](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging.html)
 
 ```sh
@@ -445,6 +444,21 @@ python3 scripts/verify_aws_storage_encryption.py --region "$REGION" s3-tls \
   --writer-event-id "$PUT_EVENT_ID" --writer-principal "$WRITER_PRINCIPAL_ARN" \
   --recovery-event-id "$GET_EVENT_ID" --recovery-principal "$RECOVERY_PRINCIPAL_ARN"
 ```
+
+For a multipart drill, use a fresh object key and the event ID of
+`CompleteMultipartUpload` for `--writer-event-id`. Add
+`--upload-id "$UPLOAD_ID" --part-count "$EXPECTED_PART_COUNT"` and pass
+the data event logs covering the entire upload, including retries and
+the recovery download. Use the upload ID from the completion request.
+Derive the expected part count from the uploaded byte length and the
+client's part layout. For native uploads from a source larger than
+64 MiB and up to 156 GiB, divide the archive byte length by 16 MiB and
+round up. The verifier requires a successful event for every expected
+part and the selected TLS group on every matching recorded upload
+attempt, the completion request and the recovery read. It relies on
+complete CloudTrail coverage of the drill. Retain the verified events
+alongside the restore evidence.
+[Native S3 uploader](lib/objectstore/src/s3.zig) · [CloudTrail S3 data events](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
 
 Set the native CLI policy separately for administration and SQL.
 For native Raft peer requests, including snapshots and managed cohorts,
