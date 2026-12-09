@@ -72,7 +72,7 @@ test "cold serving document lookups join recovery without enlisting maintenance"
     try std.testing.expectEqual(.serialize, Controls.forLookup(.{ .cypher_prepare = true }).recovery);
 }
 
-test "cold serving query joins cold owner recovery while a warm shard serves and releases" {
+test "query joins cold owner recovery while a warm shard serves and releases" {
     const Source = ProvisionedKernelOwnerSource;
     const io = std.testing.io;
     const alloc = std.testing.allocator;
