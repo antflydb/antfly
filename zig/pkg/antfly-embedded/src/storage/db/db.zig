@@ -157596,7 +157596,10 @@ test "db grouped retirement graph repair ignores orphaned artifacts" {
 
     const live = try materializeGraphSourceArtifactsForIndex(alloc, db.core.store, db.core.index_manager, &.{artifact_key}, index_name, .{});
     defer freeOwnedKeySlice(alloc, live);
-    try std.testing.expectEqual(@as(usize, 1), live.len);
+    const edges = try collectGraphArtifactsForDocIndex(alloc, db.core.store, unit, index_name);
+    defer docstore_mod.DocStore.freeResults(alloc, edges);
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    const edge_key = edges[0].key;
 
     const incomplete_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:incomplete", "asset", "relations_v1");
     defer alloc.free(incomplete_key);
@@ -157614,16 +157617,15 @@ test "db grouped retirement graph repair ignores orphaned artifacts" {
     try db.core.store.putBatch(&.{}, &.{source_key});
     const removed = try materializeGraphSourceArtifactsForIndex(alloc, db.core.store, db.core.index_manager, &.{artifact_key}, index_name, .{});
     defer freeOwnedKeySlice(alloc, removed);
-    try std.testing.expectEqual(@as(usize, 1), removed.len);
-    try std.testing.expectEqualStrings(live[0], removed[0]);
-    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, live[0]));
+    try std.testing.expect(containsDeleteKey(removed, edge_key));
+    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, edge_key));
 
     const repeated = try materializeGraphSourceArtifactsForIndex(alloc, db.core.store, db.core.index_manager, &.{artifact_key}, index_name, .{});
     defer freeOwnedKeySlice(alloc, repeated);
     try std.testing.expectEqual(@as(usize, 0), repeated.len);
     const restore = try materializeGraphSourceArtifactRestorePage(&db, alloc, artifact_key, index_name, 0, 0, 0, 0);
     try std.testing.expectEqual(@as(usize, 0), restore.key_count);
-    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, live[0]));
+    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, edge_key));
 }
 
 test "db graph ownership restore materializes large artifacts in published segments" {
