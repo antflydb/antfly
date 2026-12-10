@@ -349,7 +349,7 @@ function ownFieldPath(document: unknown, path: string): unknown {
       !value ||
       typeof value !== "object" ||
       Array.isArray(value) ||
-      !Object.prototype.hasOwnProperty.call(value, segment)
+      !Object.hasOwn(value, segment)
     )
       return undefined;
     value = (value as Record<string, unknown>)[segment];
