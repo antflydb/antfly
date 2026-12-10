@@ -60,9 +60,9 @@ test("a checkpoint without the previous-text token rejects prompts", () => {
 test("prompt text is bounded before trimming and preserves UTF-16 pairs", () => {
   assert.equal(normalizeWhisperPrompt(undefined), "");
   assert.equal(normalizeWhisperPrompt("  fox  "), "fox");
-  assert.equal(normalizeWhisperPrompt("fox" + " ".repeat(8192)), "");
+  assert.equal(normalizeWhisperPrompt(`fox${" ".repeat(8192)}`), "");
   const tail = "x".repeat(8191);
-  assert.equal(normalizeWhisperPrompt("prefix🐶" + tail), tail);
-  assert.equal(normalizeWhisperPrompt("prefix🐶" + tail.slice(1)), "🐶" + tail.slice(1));
+  assert.equal(normalizeWhisperPrompt(`prefix🐶${tail}`), tail);
+  assert.equal(normalizeWhisperPrompt(`prefix🐶${tail.slice(1)}`), `🐶${tail.slice(1)}`);
   assert.throws(() => normalizeWhisperPrompt(null), /must be a string/);
 });

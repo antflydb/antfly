@@ -84,7 +84,9 @@ for (const backend of ["wasm", "webgpu"]) {
             const bytes = new ArrayBuffer(44 + samples * 2);
             const view = new DataView(bytes);
             const text = (offset, value) =>
-              [...value].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
+              [...value].forEach((c, i) => {
+                view.setUint8(offset + i, c.charCodeAt(0));
+              });
             text(0, "RIFF");
             view.setUint32(4, bytes.byteLength - 8, true);
             text(8, "WAVE");
@@ -121,7 +123,7 @@ for (const backend of ["wasm", "webgpu"]) {
             await expectInvalid({ audio, prompt: 5 }, /prompt/i);
             await expectInvalid({ audio, prompt: "fox <|endoftext|>" }, /control/i);
             const longPrompt = "fox ".repeat(config.max_target_positions);
-            await expectInvalid({ audio, prompt: "<|endoftext|> " + longPrompt }, /control/i);
+            await expectInvalid({ audio, prompt: `<|endoftext|> ${longPrompt}` }, /control/i);
             if (backend === "webgpu") {
               const request = { audio, prompt: longPrompt, max_tokens: 12 };
               const expected = (await client.transcribe(request)).value.text;

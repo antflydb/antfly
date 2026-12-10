@@ -1,8 +1,9 @@
 // Copyright 2026 Antfly, Inc. SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolveAdapter, inspectModel } from "../dist/runtime-assets/runtime/model-adapters.js";
 import { inspectBundle } from "../dist/runtime-assets/runtime/extraction-bundle.js";
+import { inspectModel, resolveAdapter } from "../dist/runtime-assets/runtime/model-adapters.js";
+
 const marker = {
   model_type: "extractor",
   architecture: "span",
