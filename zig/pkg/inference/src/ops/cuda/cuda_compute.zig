@@ -5060,6 +5060,7 @@ pub const CudaCompute = struct {
     strict_f32_weights: bool = false,
     /// Admit the existing FP32 vendor route for wide short-row projections.
     wide_f32_vendor: bool = false,
+    fused_residual_layer_norm: bool = false,
     gliner: gliner_family.State = .{},
     glide: glide_family.State = .{},
     /// Artifact-qualified specialty span models retain FP32 attention even
@@ -14146,7 +14147,7 @@ fn weightBf16MirrorForRows(self: *const CudaCompute, weight: *const CudaTensor, 
 // retains its historical zero-workspace policy; qualification grants the
 // configured generic bound, without allocating/growing any backend arena here.
 fn cublasLtF32WorkspaceBytes(self: *const CudaCompute) usize {
-    return if (self.qualified_span_fp32 or (if (self.gemma4.native_plan) |plan| plan.wide_f32_vendor else false)) self.runtime_policy.workspace_bytes else if (self.qualified_decide_fp32 or self.gliner.boundary_inference) @min(self.runtime_policy.workspace_bytes, @import("../../models/gliner_specialty_qualification.zig").cuda_matmul_workspace_bytes) else 0;
+    return if (self.wide_f32_vendor or self.qualified_span_fp32 or (if (self.gemma4.native_plan) |plan| plan.wide_f32_vendor else false)) self.runtime_policy.workspace_bytes else if (self.qualified_decide_fp32 or self.gliner.boundary_inference) @min(self.runtime_policy.workspace_bytes, @import("../../models/gliner_specialty_qualification.zig").cuda_matmul_workspace_bytes) else 0;
 }
 
 pub fn cublasLtWorkspace(self: *CudaCompute) buffer_mod.DeviceBuffer {
@@ -22227,7 +22228,8 @@ const planBatchedDotGeneral = @import("../kernel_geometry.zig").planBatchedDotGe
 // Allocating and assigned batched dots must preserve the selected strict F32
 // training implementation and express transposes through its original flags.
 fn launchBatchedDotInto(self: *CudaCompute, output: buffer_mod.DeviceBuffer, lhs: buffer_mod.DeviceBuffer, rhs: buffer_mod.DeviceBuffer, plan: kernel_geometry.BatchedDotGeneralPlan) !void {
-    if (self.training_blas) |*blas| {
+    const vendor = if (self.training_blas) |*blas| blas else if (self.wide_f32_vendor and self.graph_blas != null) &self.graph_blas.? else null;
+    if (vendor) |blas| {
         try self.ctx.makeCurrent();
         try blas.batched(self.ctx.stream, @ptrFromInt(output.ptr), @ptrFromInt(lhs.ptr), @ptrFromInt(rhs.ptr), plan.batch_count, plan.m, plan.k, plan.n, !plan.lhs_contract_last, plan.rhs_contract_last);
     } else try self.kernels.launchPrimitiveBatchedDotF32(&self.ctx, output, lhs, rhs, plan.batch_count, plan.m, plan.n, plan.k, plan.lhs_contract_last, plan.rhs_contract_last);
@@ -28035,7 +28037,8 @@ fn layerNorm(ctx: *anyopaque, input: CT, gamma: CT, beta: CT, dim: usize, eps: f
 
 fn reducedAddLayerNormSum(ctx: *anyopaque, a_ct: CT, b_ct: CT, gamma_ct: CT, beta_ct: CT, dim: usize, eps: f32) anyerror!?ops.AddLayerNormSumResult {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (self.capability_profile != .transformer_seq2seq or !self.runtime_policy.seq2seq.residual_sum or self.kernels.add_layer_norm_sum_f32 == null) return null;
+    const enabled = self.fused_residual_layer_norm or (self.capability_profile == .transformer_seq2seq and self.runtime_policy.seq2seq.residual_sum);
+    if (!enabled or self.kernels.add_layer_norm_sum_f32 == null) return null;
     if (dim == 0 or !std.math.isFinite(eps) or eps < 0) return null;
     const a = tensorFromCt(a_ct);
     const b = tensorFromCt(b_ct);

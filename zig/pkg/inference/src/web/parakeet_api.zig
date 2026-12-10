@@ -55,26 +55,35 @@ pub const Stats = struct {
     audio_seconds: f64 = 0,
 };
 
-var slots: [max_models]?*Model = @splat(null);
+const Slot = struct { handle: u32 = 0, model: ?*Model = null };
+var slots: [max_models]Slot = @splat(.{});
+var next_handle: u32 = 1;
+
+fn findSlot(handle: u32) !*Slot {
+    if (handle == 0) return error.InvalidHandle;
+    for (&slots) |*slot| if (slot.handle == handle) return slot;
+    return error.InvalidHandle;
+}
 
 fn get(handle: u32) !*Model {
-    if (handle == 0 or handle > max_models) return error.InvalidHandle;
-    return slots[handle - 1] orelse error.InvalidHandle;
+    return (try findSlot(handle)).model.?;
 }
 
 pub fn create(allocator: std.mem.Allocator, config_json: []const u8, processor_json: []const u8, tokenizer_json: []const u8) !u32 {
+    const slot = for (&slots) |*entry| {
+        if (entry.model == null) break entry;
+    } else return error.TooManyModels;
+    if (next_handle == 0) return error.ModelHandlesExhausted;
     const config = try parakeet.parseConfig(allocator, config_json, if (processor_json.len == 0) null else processor_json);
     var vocab = try parakeet.Vocab.parse(allocator, tokenizer_json);
     errdefer vocab.deinit();
-    for (&slots, 1..) |*slot, handle| {
-        if (slot.* != null) continue;
-        const model = try allocator.create(Model);
-        model.* = .{ .backing = allocator, .pool = .{ .backing = allocator }, .compute = undefined, .config = config, .vocab = vocab };
-        model.compute = wasm_compute.WasmCompute.init(model.pool.allocator());
-        slot.* = model;
-        return @intCast(handle);
-    }
-    return error.TooManyModels;
+    const model = try allocator.create(Model);
+    model.* = .{ .backing = allocator, .pool = .{ .backing = allocator }, .compute = undefined, .config = config, .vocab = vocab };
+    model.compute = wasm_compute.WasmCompute.init(model.pool.allocator());
+    const handle = next_handle;
+    next_handle +%= 1;
+    slot.* = .{ .handle = handle, .model = model };
+    return handle;
 }
 
 /// Register one tensor. `shape` is outermost-first (PyTorch order).
@@ -109,14 +118,15 @@ pub fn finalize(handle: u32) !void {
 }
 
 pub fn unload(handle: u32) void {
-    const model = get(handle) catch return;
+    const slot = findSlot(handle) catch return;
+    const model = slot.model.?;
     var cb = model.compute.computeBackend();
     cb.deinit();
     model.vocab.deinit();
     model.pool.deinit();
     const allocator = model.backing;
     allocator.destroy(model);
-    slots[handle - 1] = null;
+    slot.* = .{};
 }
 
 /// Audio longer than this is transcribed in equal chunks, bounding encoder

@@ -76,10 +76,13 @@ const Weights = struct {
     fn linearUntimed(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, bias: bool, comptime fmt: []const u8, args: anytype) !CT {
         const w = try self.get(fmt ++ ".weight", args);
         defer self.cb.free(w);
-        if (!bias) return self.cb.linearNoBias(input, w, rows, in_dim, out_dim);
+        const uploaded = if (self.cb.kind() == .metal) try self.cb.ensureDeviceResident(input) else null;
+        defer if (uploaded) |value| self.cb.free(value);
+        const activation = uploaded orelse input;
+        if (!bias) return self.cb.linearNoBias(activation, w, rows, in_dim, out_dim);
         const b = try self.get(fmt ++ ".bias", args);
         defer self.cb.free(b);
-        return self.cb.linear(input, w, b, rows, in_dim, out_dim);
+        return self.cb.linear(activation, w, b, rows, in_dim, out_dim);
     }
 
     fn layerNorm(self: *Weights, input: CT, dim: usize, comptime fmt: []const u8, args: anytype) !CT {
@@ -87,7 +90,7 @@ const Weights = struct {
         defer self.cb.free(g);
         const b = try self.get(fmt ++ ".bias", args);
         defer self.cb.free(b);
-        return self.cb.layerNorm(input, g, b, dim, layer_norm_eps);
+        return self.normalize(input, g, b, dim);
     }
 
     /// Residual `a + b` and its layer norm, fused when the backend can.
@@ -99,7 +102,13 @@ const Weights = struct {
         if (try self.cb.addLayerNormSum(a, b, g, beta, dim, layer_norm_eps)) |fused| return .{ .sum = fused.sum, .normed = fused.normed };
         const sum = try self.cb.add(a, b);
         errdefer self.cb.free(sum);
-        return .{ .sum = sum, .normed = try self.cb.layerNorm(sum, g, beta, dim, layer_norm_eps) };
+        return .{ .sum = sum, .normed = try self.normalize(sum, g, beta, dim) };
+    }
+
+    fn normalize(self: *Weights, input: CT, gamma: CT, beta: CT, dim: usize) !CT {
+        const uploaded = if (self.cb.kind() == .metal) try self.cb.ensureDeviceResident(input) else null;
+        defer if (uploaded) |value| self.cb.free(value);
+        return self.cb.layerNorm(uploaded orelse input, gamma, beta, dim, layer_norm_eps);
     }
 };
 
@@ -466,9 +475,11 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     const r = try positions.projected(cb, allocator, w, layer);
     defer cb.free(r);
 
-    const bias_u = try w.get("encoder.layers.{d}.self_attn.bias_u", .{layer});
+    // Metal's lazy weight handles pin checkpoint storage and cannot be
+    // reshaped into independent aliases. Materialize them before flattening.
+    const bias_u = try cb.ensureDeviceResidentOwned(try w.get("encoder.layers.{d}.self_attn.bias_u", .{layer}));
     defer cb.free(bias_u);
-    const bias_v = try w.get("encoder.layers.{d}.self_attn.bias_v", .{layer});
+    const bias_v = try cb.ensureDeviceResidentOwned(try w.get("encoder.layers.{d}.self_attn.bias_v", .{layer}));
     defer cb.free(bias_v);
     const bias_u_flat = try cb.primReshape(bias_u, &shapeI64(.{d}));
     defer cb.free(bias_u_flat);
@@ -494,10 +505,48 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     };
     defer cb.free(position);
     if (span) |*value| try value.charge("position_bias_ns");
-    const context = try cb.scaledDotProductAttention(q_u, k, v, &.{}, position, 1, t, heads, head_dim);
+    const context = if (cb.kind() == .cuda)
+        try relativeAttentionBatched(cb, q_u, k, v, position, t, heads, head_dim)
+    else
+        try cb.scaledDotProductAttention(q_u, k, v, &.{}, position, 1, t, heads, head_dim);
     defer cb.free(context);
     if (span) |*value| try value.charge("attention_core_ns");
     return w.linear(context, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
+}
+
+fn headMajor(cb: *const ComputeBackend, tensor: CT, rows: usize, heads: usize, head_dim: usize) !CT {
+    const shape = shapeI64(.{ rows, heads, head_dim });
+    const view = try cb.primReshape(tensor, &shape);
+    defer cb.free(view);
+    return cb.primTranspose(view, &.{ 1, 0, 2 }, &shape);
+}
+
+/// Dense additive-bias attention through two batched products. The positions
+/// are already scaled and head-major, so no host materialization is needed.
+fn relativeAttentionBatched(cb: *const ComputeBackend, q: CT, k: CT, v: CT, position: CT, t: usize, heads: usize, head_dim: usize) !CT {
+    const values_shape = shapeI64(.{ heads, t, head_dim });
+    const scores_shape = shapeI64(.{ heads, t, t });
+    const probabilities = blk: {
+        const q_heads = try headMajor(cb, q, t, heads, head_dim);
+        defer cb.free(q_heads);
+        const k_heads = try headMajor(cb, k, t, heads, head_dim);
+        defer cb.free(k_heads);
+        const dot = try cb.primDotGeneral(q_heads, k_heads, &values_shape, &values_shape, &.{2}, &.{2}, &.{0}, &.{0});
+        defer cb.free(dot);
+        const content = try scale(cb, dot, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))), heads * t * t);
+        defer cb.free(content);
+        const scores = try cb.add(content, position);
+        defer cb.free(scores);
+        break :blk try cb.primSoftmax(scores, @intCast(t));
+    };
+    defer cb.free(probabilities);
+    const v_heads = try headMajor(cb, v, t, heads, head_dim);
+    defer cb.free(v_heads);
+    const context = try cb.primDotGeneral(probabilities, v_heads, &scores_shape, &values_shape, &.{2}, &.{1}, &.{0}, &.{0});
+    defer cb.free(context);
+    const rows = try cb.primTranspose(context, &.{ 1, 0, 2 }, &values_shape);
+    defer cb.free(rows);
+    return cb.primReshape(rows, &shapeI64(.{ t, heads * head_dim }));
 }
 
 /// Batched Q·R^T followed by the relative shift on the same backend. The
@@ -505,15 +554,9 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
 /// reinterpreting rows at width 2T-1 selects column T-1-i+j of the source.
 fn positionBiasDevice(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_v: CT, r: CT, t: usize, heads: usize, head_dim: usize) !CT {
     const p = 2 * t - 1;
-    const q_shape = shapeI64(.{ t, heads, head_dim });
-    const r_shape = shapeI64(.{ p, heads, head_dim });
-    const q_rows = try cb.primReshape(q_v, &q_shape);
-    defer cb.free(q_rows);
-    const r_rows = try cb.primReshape(r, &r_shape);
-    defer cb.free(r_rows);
-    const q_heads = try cb.primTranspose(q_rows, &.{ 1, 0, 2 }, &q_shape);
+    const q_heads = try headMajor(cb, q_v, t, heads, head_dim);
     defer cb.free(q_heads);
-    const r_heads = try cb.primTranspose(r_rows, &.{ 1, 0, 2 }, &r_shape);
+    const r_heads = try headMajor(cb, r, p, heads, head_dim);
     defer cb.free(r_heads);
     const raw = try cb.primDotGeneral(q_heads, r_heads, &shapeI64(.{ heads, t, head_dim }), &shapeI64(.{ heads, p, head_dim }), &.{2}, &.{2}, &.{0}, &.{0});
     defer cb.free(raw);
@@ -1121,6 +1164,16 @@ test "parakeet batched relative shift matches per-head reference" {
         defer a.free(actual_values);
         try std.testing.expectEqual(expected_values.len, actual_values.len);
         for (expected_values, actual_values) |expected, value| try std.testing.expectApproxEqAbs(expected, value, 1e-6);
+        const want = try cb.scaledDotProductAttention(q, q, q, &.{}, oracle, 1, t, heads, width);
+        defer cb.free(want);
+        const got = try relativeAttentionBatched(&cb, q, q, q, actual, t, heads, width);
+        defer cb.free(got);
+        const want_values = try cb.toFloat32(want, a);
+        defer a.free(want_values);
+        const got_values = try cb.toFloat32(got, a);
+        defer a.free(got_values);
+        try std.testing.expectEqual(want_values.len, got_values.len);
+        for (want_values, got_values) |expected, value| try std.testing.expectApproxEqAbs(expected, value, 1e-6);
     }
 }
 

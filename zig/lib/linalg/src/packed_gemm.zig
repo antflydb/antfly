@@ -334,68 +334,68 @@ fn prepackedRowGroup(comptime encoding: Encoding, comptime N: usize, comptime pa
     // Sums run per `depth` block of k and fold into C as the panel tiles do.
     var kb: usize = 0;
     while (kb < k) : (kb += depth) {
-    const kc: usize = @min(depth, k - kb);
-    var g = n_start / G;
-    while (g * G < n_end) : (g += 1) {
-        const group = values[g * k * G + kb * G ..][0 .. kc * G];
-        var acc: [R][W]V = undefined;
-        inline for (0..R) |r| inline for (0..W) |w| {
-            acc[r][w] = @splat(0);
-        };
-        var odd: [R][W]V = undefined;
-        inline for (0..R) |r| inline for (0..W) |w| {
-            odd[r][w] = @splat(0);
-        };
-        var l: usize = 0;
-        while (l + 2 <= kc) : (l += 2) {
-            // The group is one contiguous stream per worker; pulling it 32
-            // steps of k ahead measured 1.07-1.7x at 1-8 rows (AVX-512).
-            inline for (0..2 * G * @sizeOf(E) / 64) |q| @prefetch(@as([*]const u8, @ptrCast(group.ptr)) + (l + prepacked_prefetch_steps) * G * @sizeOf(E) + q * 64, .{ .locality = 3 });
-            inline for (0..2) |h| {
+        const kc: usize = @min(depth, k - kb);
+        var g = n_start / G;
+        while (g * G < n_end) : (g += 1) {
+            const group = values[g * k * G + kb * G ..][0 .. kc * G];
+            var acc: [R][W]V = undefined;
+            inline for (0..R) |r| inline for (0..W) |w| {
+                acc[r][w] = @splat(0);
+            };
+            var odd: [R][W]V = undefined;
+            inline for (0..R) |r| inline for (0..W) |w| {
+                odd[r][w] = @splat(0);
+            };
+            var l: usize = 0;
+            while (l + 2 <= kc) : (l += 2) {
+                // The group is one contiguous stream per worker; pulling it 32
+                // steps of k ahead measured 1.07-1.7x at 1-8 rows (AVX-512).
+                inline for (0..2 * G * @sizeOf(E) / 64) |q| @prefetch(@as([*]const u8, @ptrCast(group.ptr)) + (l + prepacked_prefetch_steps) * G * @sizeOf(E) + q * 64, .{ .locality = 3 });
+                inline for (0..2) |h| {
+                    var bv: [W]V = undefined;
+                    inline for (0..W) |w| {
+                        const raw: @Vector(N, E) = group[(l + h) * G + w * N ..][0..N].*;
+                        bv[w] = if (encoding == .f32) raw else @floatCast(raw);
+                    }
+                    inline for (0..R) |r| {
+                        const av: V = @splat(a[(i + r) * k + kb + l + h]);
+                        inline for (0..W) |w| {
+                            if (h == 0) acc[r][w] = primitives.mulAdd(V, av, bv[w], acc[r][w]) else odd[r][w] = primitives.mulAdd(V, av, bv[w], odd[r][w]);
+                        }
+                    }
+                }
+            }
+            if (l < kc) {
                 var bv: [W]V = undefined;
                 inline for (0..W) |w| {
-                    const raw: @Vector(N, E) = group[(l + h) * G + w * N ..][0..N].*;
+                    const raw: @Vector(N, E) = group[l * G + w * N ..][0..N].*;
                     bv[w] = if (encoding == .f32) raw else @floatCast(raw);
                 }
                 inline for (0..R) |r| {
-                    const av: V = @splat(a[(i + r) * k + kb + l + h]);
-                    inline for (0..W) |w| {
-                        if (h == 0) acc[r][w] = primitives.mulAdd(V, av, bv[w], acc[r][w]) else odd[r][w] = primitives.mulAdd(V, av, bv[w], odd[r][w]);
-                    }
+                    const av: V = @splat(a[(i + r) * k + kb + l]);
+                    inline for (0..W) |w| acc[r][w] = primitives.mulAdd(V, av, bv[w], acc[r][w]);
                 }
             }
-        }
-        if (l < kc) {
-            var bv: [W]V = undefined;
-            inline for (0..W) |w| {
-                const raw: @Vector(N, E) = group[l * G + w * N ..][0..N].*;
-                bv[w] = if (encoding == .f32) raw else @floatCast(raw);
-            }
+            inline for (0..R) |r| inline for (0..W) |w| {
+                acc[r][w] += odd[r][w];
+            };
+            const live = @min(G, n_end - g * G);
+            const scale: V = @splat(alpha);
             inline for (0..R) |r| {
-                const av: V = @splat(a[(i + r) * k + kb + l]);
-                inline for (0..W) |w| acc[r][w] = primitives.mulAdd(V, av, bv[w], acc[r][w]);
-            }
-        }
-        inline for (0..R) |r| inline for (0..W) |w| {
-            acc[r][w] += odd[r][w];
-        };
-        const live = @min(G, n_end - g * G);
-        const scale: V = @splat(alpha);
-        inline for (0..R) |r| {
-            const out = c[(i + r) * n + g * G ..];
-            inline for (0..W) |w| {
-                // Fused only where the panel tiles' whole column panel is live.
-                if ((w * N / panel_nr + 1) * panel_nr <= live) {
-                    out[w * N ..][0..N].* = primitives.mulAdd(V, acc[r][w], scale, out[w * N ..][0..N].*);
-                } else {
-                    const flat: [N]f32 = acc[r][w];
-                    for (0..N) |x| {
-                        if (w * N + x < live) out[w * N + x] += alpha * flat[x];
+                const out = c[(i + r) * n + g * G ..];
+                inline for (0..W) |w| {
+                    // Fused only where the panel tiles' whole column panel is live.
+                    if ((w * N / panel_nr + 1) * panel_nr <= live) {
+                        out[w * N ..][0..N].* = primitives.mulAdd(V, acc[r][w], scale, out[w * N ..][0..N].*);
+                    } else {
+                        const flat: [N]f32 = acc[r][w];
+                        for (0..N) |x| {
+                            if (w * N + x < live) out[w * N + x] += alpha * flat[x];
+                        }
                     }
                 }
             }
         }
-    }
     }
 }
 

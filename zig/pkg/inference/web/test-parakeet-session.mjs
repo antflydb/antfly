@@ -94,6 +94,15 @@ try {
   unloadParakeet(abi, model);
 }
 
+const replacement = await loadParakeet({ ...options, weights: fixture() });
+try {
+  unloadParakeet(abi, model);
+  assert.throws(() => transcribeParakeet(abi, model, new Float32Array(32), 16000), /InvalidHandle/);
+  assert.equal(transcribeParakeet(abi, replacement, new Float32Array(32), 16000).text, word);
+} finally {
+  unloadParakeet(abi, replacement);
+}
+
 // A failed allocation must free every earlier allocation and dispatch no work.
 for (const failure of [1, 2, 3]) {
   const live = new Set();

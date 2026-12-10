@@ -35,6 +35,7 @@ const build_options = @import("build_options");
 const compute_factory = @import("backends/compute_factory.zig");
 const ops = @import("ops/ops.zig");
 const MetalWeights = if (build_options.enable_metal) @import("ops/gpu_hosted_store.zig").WeightStore else void;
+const MetalCompute = if (build_options.enable_metal) @import("ops/metal_compute.zig").MetalCompute else void;
 const CudaCompute = if (build_options.enable_cuda) @import("ops/cuda/cuda_compute.zig").CudaCompute else void;
 const tensor_store_mod = @import("models/tensor_store.zig");
 const safetensors = @import("models/safetensors.zig");
@@ -297,7 +298,13 @@ pub const Model = struct {
         const store = try allocator.create(MetalWeights);
         errdefer allocator.destroy(store);
         const tensor_store = source.*.?;
-        store.* = .{ .allocator = allocator, .prefix = "", .lazy_weights = .empty, .tensor_store = tensor_store };
+        store.* = .{
+            .allocator = allocator,
+            .prefix = "",
+            .lazy_weights = .empty,
+            .tensor_store = tensor_store,
+            .f32_weight_borrow = .canonical_mapped,
+        };
         source.* = null;
         errdefer compute_factory.closeMetalWeights(allocator, store);
         var weight_bytes: usize = 0;
@@ -310,7 +317,10 @@ pub const Model = struct {
             weight_bytes += ref.byte_len;
         }
         store.resident_weight_estimate_bytes = weight_bytes;
-        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{});
+        try compute_factory.initializeMetalWeightPrefetch(allocator, store, false);
+        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true });
+        const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        compute.upload_f32_inputs = true;
         return .{ .owner = .{ .metal = store }, .compute = cb, .weight_bytes = weight_bytes };
     }
 
@@ -321,6 +331,13 @@ pub const Model = struct {
         try compute.initInPlace(allocator);
         errdefer compute.deinit();
         compute.wide_f32_vendor = true;
+        compute.fused_residual_layer_norm = true;
+        if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_CUBLASLT_WORKSPACE_MB") == null and
+            platform.env.getenv("ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB") == null)
+        {
+            compute.runtime_policy.workspace_bytes = 32 << 20;
+        }
+        try compute.enableGraphBlas(false);
         var weight_bytes: usize = 0;
         for (names) |name| {
             var ref = try tensor_store.describeTensor(allocator, name);
@@ -437,6 +454,13 @@ fn tensorNames(allocator: std.mem.Allocator, store: tensor_store_mod.TensorStore
             if (std.mem.endsWith(u8, entry.key_ptr.*, "num_batches_tracked")) continue;
             names.appendAssumeCapacity(try allocator.dupe(u8, entry.key_ptr.*));
         }
+        // Checkpoint payload order also bounds cold file readahead when the
+        // CUDA loader copies each tensor into its final device allocation.
+        std.mem.sort([]const u8, names.items, &reader.header, struct {
+            fn less(header: *const safetensors.Header, lhs: []const u8, rhs: []const u8) bool {
+                return header.tensors.get(lhs).?.data_start < header.tensors.get(rhs).?.data_start;
+            }
+        }.less);
     } else return error.UnsupportedParakeetWeights;
     return names.toOwnedSlice(allocator);
 }
@@ -623,7 +647,6 @@ pub fn exportVariant(allocator: std.mem.Allocator, io: std.Io, model_dir: []cons
     }
     const metadata = [_]gguf.format.MetadataEntry{
         .{ .key = "general.architecture", .value = .{ .string = "parakeet" } },
-        .{ .key = "general.file_type", .value = .{ .string = precision.suffix() } },
     };
     var layout = try gguf.writer.buildLayout(allocator, &metadata, specs);
     defer layout.deinit(allocator);

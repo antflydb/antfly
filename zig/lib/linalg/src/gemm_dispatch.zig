@@ -24,7 +24,7 @@ pub const applyBeta = core.applyBeta;
 /// Identity is chosen at the actual authored terminal dispatch branch. The
 /// shim/core's inner vector tiles and CPU instructions are not enumerated.
 pub const SelectedBody = enum { portable_sgemm, x86_avx2_sgemm_shim, portable_transb_f32, x86_avx2_transb_f32_shim, portable_transb_f16, x86_avx2_transb_f16_shim, portable_transb_panels, x86_avx2_transb_panels, x86_avx512_transb_panels, portable_sgemm_few_rows, x86_avx2_sgemm_few_rows, x86_avx512_sgemm_few_rows };
-pub const selected_body_count = 12;
+pub const selected_body_count = @typeInfo(SelectedBody).@"enum".field_names.len;
 const panels = @import("packed_gemm.zig");
 pub const PanelEncoding = panels.Encoding;
 pub const PanelLayout = panels.Layout;
@@ -132,11 +132,11 @@ pub fn sgemmPanelsSelected(encoding: PanelEncoding, layout: PanelLayout, n_start
     if (comptime x86.enabled) {
         switch (x86.selected()) {
             .avx512 => {
-                antfly_x86_avx512_sgemm_panels(@intFromEnum(encoding), @intFromEnum(layout), n_start, n_end, m, n, k, alpha, a.ptr, b.ptr, beta, c.ptr);
+                antfly_x86_avx512_sgemm_panels(@backingInt(encoding), @backingInt(layout), n_start, n_end, m, n, k, alpha, a.ptr, b.ptr, beta, c.ptr);
                 return .x86_avx512_transb_panels;
             },
             .avx2 => {
-                antfly_x86_sgemm_panels(@intFromEnum(encoding), @intFromEnum(layout), n_start, n_end, m, n, k, alpha, a.ptr, b.ptr, beta, c.ptr);
+                antfly_x86_sgemm_panels(@backingInt(encoding), @backingInt(layout), n_start, n_end, m, n, k, alpha, a.ptr, b.ptr, beta, c.ptr);
                 return .x86_avx2_transb_panels;
             },
             .portable => {},

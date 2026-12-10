@@ -94,10 +94,11 @@ pub const Config = struct {
             self.subsampling_factor < 2 or !std.math.isPowerOfTwo(self.subsampling_factor) or
             self.vocab_size == 0 or self.blank_token_id >= self.vocab_size or
             self.sampling_rate == 0 or self.n_fft == 0 or self.win_length < 2 or self.win_length > self.n_fft or self.hop_length == 0 or
-            self.subsampledMelBins() == 0)
+            !std.math.isFinite(self.preemphasis) or self.subsampledMelBins() == 0)
             return error.InvalidParakeetConfig;
         if (self.head == .tdt and (self.decoder_hidden_size == 0 or self.num_decoder_layers == 0 or
-            self.duration_count == 0 or self.max_symbols_per_step == 0))
+            self.duration_count == 0 or self.duration_count > self.durations.len or
+            self.vocab_size > std.math.maxInt(u32) - self.duration_count or self.max_symbols_per_step == 0))
             return error.InvalidParakeetConfig;
     }
 };

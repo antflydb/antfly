@@ -1097,7 +1097,8 @@ pub const WasmCompute = struct {
         var count: usize = 1;
         for (shape, 0..) |dim, i| {
             if (dim <= 0) return error.UnsupportedShape;
-            count = try std.math.mul(usize, count, @intCast(dim));
+            const size = std.math.cast(usize, dim) orelse return error.UnsupportedShape;
+            count = try std.math.mul(usize, count, size);
             dims[shape.len - i - 1] = @intCast(dim);
         }
         const qtype = tensor_types.TensorType{ .known = kind };
@@ -3321,9 +3322,21 @@ pub const WasmCompute = struct {
         const weight_data = weight_view.data;
         const bias_data = bias_view.data;
 
-        const out_h = (height + 2 * padding_h - kernel_h) / stride_h + 1;
-        const out_w = (width + 2 * padding_w - kernel_w) / stride_w + 1;
-        const output = try self.allocator.alloc(f32, batch * out_channels * out_h * out_w);
+        const geometry = ops.kernel_descriptor.kernel_geometry;
+        const out_h = geometry.convolutionOutput(height, kernel_h, stride_h, padding_h) catch return error.InvalidInputShape;
+        const out_w = geometry.convolutionOutput(width, kernel_w, stride_w, padding_w) catch return error.InvalidInputShape;
+        const input_plane = try std.math.mul(usize, height, width);
+        const output_plane = try std.math.mul(usize, out_h, out_w);
+        const kernel_plane = try std.math.mul(usize, kernel_h, kernel_w);
+        const input_count = try std.math.mul(usize, try std.math.mul(usize, batch, in_channels), input_plane);
+        const weight_count = try std.math.mul(usize, try std.math.mul(usize, out_channels, in_channels / groups), kernel_plane);
+        const output_count = try std.math.mul(usize, try std.math.mul(usize, batch, out_channels), output_plane);
+        if (input_data.len != input_count or weight_data.len != weight_count or bias_data.len != out_channels) return error.InvalidInputShape;
+        const result = try self.allocator.create(WasmBuf);
+        errdefer self.allocator.destroy(result);
+        const output = try self.allocator.alloc(f32, output_count);
+        errdefer self.allocator.free(output);
+        result.* = .{ .data = output, .len = output.len, .owned = true, .allocator = self.allocator };
 
         if (groups == 1) {
             // im2col + matmul path
@@ -3400,7 +3413,7 @@ pub const WasmCompute = struct {
                 }
             }
             @memcpy(output, transposed);
-            return fromBuf(WasmBuf.fromSlice(self.allocator, output, true));
+            return fromBuf(result);
         }
 
         if (groups == in_channels and groups == out_channels) {
@@ -3434,7 +3447,7 @@ pub const WasmCompute = struct {
                     }
                 }
             }
-            return fromBuf(WasmBuf.fromSlice(self.allocator, output, true));
+            return fromBuf(result);
         }
 
         // General grouped convolution: im2col per group + matmul
@@ -3494,7 +3507,7 @@ pub const WasmCompute = struct {
             }
         }
 
-        return fromBuf(WasmBuf.fromSlice(self.allocator, output, true));
+        return fromBuf(result);
     }
 
     // --- RoPE (Rotary Position Embeddings) ---
