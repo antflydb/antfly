@@ -19,6 +19,15 @@ const program = @import("../../native_program.zig");
 
 pub const source_0 =
     program.join(&.{
+        program.metal(@import("std").mem.cutPrefix(u8, @embedFile("metal/paged_gqa_f16_pair_hd256.metal"), @import("../../source_boundary.zig").apache_header).?),
+        \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_pair_hd256_sg2)
+        \\
+        ,
+        program.metal(
+            \\    paged_gqa_f16_pair_hd256_stage(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, tg.y, tg.z);
+            \\}
+            \\
+        ),
         \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_attention_kv_decode_gqa_split_stage)
         \\
         ,
