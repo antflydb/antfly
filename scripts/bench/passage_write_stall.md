@@ -216,6 +216,12 @@ For the candidate's slowest serving-only request (34.419 s), the matched shard k
 
 During the 34.419 s request, 262 of 392 sampled process-wide major faults mapped to the serving group's source-vector files and 110 to the replacement group's posting segments. The other 20 mapped to serving-group posting segments (18) and replacement-group source vectors (2). The same two file families dominated the other three slowest successful request windows. Linux sampled every sixteenth major fault, and multiple requests and background recovery overlapped. These counts identify files active during the interval. They do not apportion that request's wall time or establish that throttling recovery would improve it.
 
+### Filtered-projection candidate on the matched VM
+
+The exact ReleaseFast binary from `4652a32681` served the previously acknowledged document, then returned HTTP 503 on all 128 lookups of the first expected-absent batch. The preflight stopped before the timed query and write schedules. This trial supplies no latency percentiles or write throughput. The index-status receipt reported zero live groups out of one expected. A host compiler was active during this run.
+
+Trace operation 9 held document-compatible admission for 46.556 s during cold open. The replacement group's exclusive publication operation 28 then acquired admission, and the embedded reconciler returned immediately from its child-fence check. The captured log ends without the outer owner's return or a matching release for operation 28. The preflight recorded HTTP status only. On restart of this disposable copy the catalog succeeded at 2.144 s, the previously acknowledged document at 4.871 s and the scoped dense probe at 18.477 s. A separate four-caller diagnostic subsequently observed one live group and obtained 404 on all 16 absent-document lookups. Those later observations cannot recover the original 503 response body.
+
 ### Filtered passage query regression
 
 Run `zig build antfly-filtered-passage-test` from `zig/`. The fixture creates two tenants, writes 256 external 768-dimensional vectors, closes the database, then reopens it and releases eight readers together. Each asks for the top 100 in one tenant subject to a minimum retention period, with only the page field projected. An independent oracle checks every result ID, its rank and its projected JSON. The fixture checks the number of storage batches rather than imposing a machine-dependent latency threshold. The initial regression issued 100 separate projected reads for each query.

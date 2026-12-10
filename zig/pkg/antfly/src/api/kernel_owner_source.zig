@@ -176,6 +176,8 @@ fn exerciseStagedColdOwnerBatch() !void {
         calls: usize = 0,
         cold_open_active: bool = false,
         cold_opens: usize = 0,
+        abandoned: usize = 0,
+        observed_abandoned_close: bool = false,
         failure: ?anyerror = null,
         const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}}" }};
         const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 2, .range_id = 3, .doc_identity_shard_id = 2, .start_key = "" }};
@@ -199,6 +201,20 @@ fn exerciseStagedColdOwnerBatch() !void {
             const f: *@This() = @ptrCast(@alignCast(ptr));
             std.debug.assert(f.cold_open_active);
             f.cold_open_active = false;
+        }
+        fn beforeClose(ptr: *anyopaque) void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            if (f.calls == 1 and f.change_catalog) {
+                if (f.abandoned != 1) f.failure = error.PublicationHeldDuringPhysicalClose;
+                f.observed_abandoned_close = true;
+            }
+        }
+        fn abandon(ptr: *anyopaque) void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            f.abandoned += 1;
+            Source.lock(&f.source.mutex.state);
+            defer f.source.mutex.unlock();
+            std.debug.assert(f.source.entries.items[0].active_users == 1);
         }
         fn publication(ptr: *anyopaque) bool {
             const f: *@This() = @ptrCast(@alignCast(ptr));
@@ -242,17 +258,20 @@ fn exerciseStagedColdOwnerBatch() !void {
         defer owner.deinit();
         f.source = &owner;
         const src = owner.pairedWriteSource();
-        for ([_]bool{ false, true }) |change| {
+        owner.test_apply_control_hooks = .{ .ptr = &f, .before_close = Fixture.beforeClose };
+        for ([_]bool{ true, false, true }) |change| {
             f.change_catalog = change;
             var result = (try src.reconcileTableGroupLocalObserved(a, 2, "docs", null, false, .{
-                .startup_publication = .{ .ptr = &f, .try_begin = Fixture.publication, .cold_open = .{ .try_begin = Fixture.beginColdOpen, .end = Fixture.endColdOpen } },
+                .startup_publication = .{ .ptr = &f, .try_begin = Fixture.publication, .abandon = Fixture.abandon, .cold_open = .{ .try_begin = Fixture.beginColdOpen, .end = Fixture.endColdOpen } },
             }, false)) orelse return error.MissingTable;
             defer result.deinit(a);
             if (f.failure) |err| return err;
             if (change) try std.testing.expectEqual(.busy, result.result.state) else try std.testing.expect(result.result.state != .busy);
         }
-        try std.testing.expectEqual(@as(usize, 2), f.calls);
-        try std.testing.expectEqual(@as(usize, 1), f.cold_opens);
+        try std.testing.expect(f.observed_abandoned_close);
+        try std.testing.expectEqual(@as(usize, 3), f.calls);
+        try std.testing.expectEqual(@as(usize, 2), f.cold_opens);
+        try std.testing.expectEqual(@as(usize, 2), f.abandoned);
     }
     var reopened = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
     defer reopened.deinit();
@@ -305,6 +324,11 @@ test "query joins cold owner recovery and reads its acknowledged document before
     var doc = (try Source.lookupGroupLocal(&reader, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
     defer doc.deinit(a);
     try f.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    if (try Source.lookupGroupLocal(&reader, a, 2, "docs", "absent", .{ .include_all_fields = true }, .stale)) |hit| {
+        var unexpected = hit;
+        defer unexpected.deinit(a);
+        return error.UnexpectedDocument;
+    }
     try std.testing.expect(!f.expired.load(.acquire));
     try std.testing.expectEqualStrings("{\"title\":\"ack\"}", doc.json);
 }
@@ -4332,8 +4356,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         var shared: ?Lease = if (can_stage) self.tryPinStartupOwner(group_id, table_name, descriptor.view()) else null;
         var opened_transient = false;
         defer if (shared) |*pin| {
+            // Successful publication transfers the lease below. On every other
+            // exit the pin still fences the root through physical retirement.
+            const fence = repair_options.startup_publication.?;
+            if (fence.abandon) |abandon| abandon(fence.ptr);
+            report(trace_id, group_id, "release_preparation_pin");
             if (opened_transient) pin.requestTransientRetirement();
             pin.deinit();
+            report(trace_id, group_id, "released_preparation_pin");
         };
         var staged_result: ?abi.ReconcileResult = null;
         var publication = StartupOwnerPublication{

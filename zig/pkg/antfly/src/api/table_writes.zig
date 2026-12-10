@@ -14523,6 +14523,13 @@ pub const ProvisionedTableWriteSource = struct {
             self.source.endGroupOperation(self.table, self.group);
         }
 
+        fn abandon(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!self.held) return;
+            self.source.endGroupOperation(self.table, self.group);
+            self.held = false;
+        }
+
         fn tryBegin(ptr: *anyopaque) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             std.debug.assert(!self.held);
@@ -14558,7 +14565,7 @@ pub const ProvisionedTableWriteSource = struct {
         // candidate, but this outer group slot still excludes writers.
         // Honor both scheduling fences at durable repair page boundaries.
         var options = metadata.index_repair_options;
-        if (local_source.stages_startup_reconciliation) options.startup_publication = .{ .ptr = &publication, .try_begin = StartupPublication.tryBegin, .cold_open = .{ .try_begin = StartupPublication.tryBeginColdOpen, .end = StartupPublication.endColdOpen } };
+        if (local_source.stages_startup_reconciliation) options.startup_publication = .{ .ptr = &publication, .try_begin = StartupPublication.tryBegin, .abandon = StartupPublication.abandon, .cold_open = .{ .try_begin = StartupPublication.tryBeginColdOpen, .end = StartupPublication.endColdOpen } };
         var repair_yield = StartupCatchUpYield{ .source = self, .table_name = table_name, .group_id = group_id, .upstream = options.yield_check };
         // Ordinary startup inspection also checks this fence before loading
         // the descriptor and before opening the owner. A batch can arrive
