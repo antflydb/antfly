@@ -230,12 +230,29 @@ pub const PositionCache = struct {
     warm_frames: usize = 0,
     frames: usize = 0,
     layers: []?CT = &.{},
+    pending: bool = false,
 
     pub fn deinit(self: *PositionCache, cb: *const ComputeBackend) void {
         for (self.layers) |layer| if (layer) |value| cb.free(value);
         self.allocator.free(self.layers);
         self.layers = &.{};
         self.frames = 0;
+        self.pending = false;
+    }
+
+    fn store(self: *PositionCache, layer: usize, projection: CT) void {
+        self.layers[layer] = projection;
+        self.pending = true;
+    }
+
+    fn finish(self: *PositionCache, cb: *const ComputeBackend) !void {
+        if (!self.pending) return;
+        try cb.synchronize();
+        self.pending = false;
+    }
+
+    fn rollback(self: *PositionCache, cb: *const ComputeBackend) void {
+        if (self.pending) self.deinit(cb);
     }
 
     fn reserve(self: *PositionCache, cb: *const ComputeBackend, t: usize, layers: usize, dim: usize) !bool {
@@ -351,6 +368,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     if (cache) |value| if (!try value.reserve(cb, t, config.num_hidden_layers, d)) {
         cache = null;
     };
+    errdefer if (cache) |value| value.rollback(cb);
     var positions = Positions{ .cache = cache, .t = t, .dim = d };
     defer positions.deinit(cb);
 
@@ -380,6 +398,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
             frame = false;
         }
     }
+    if (cache) |value| try value.finish(cb);
     return x;
 }
 
@@ -411,7 +430,7 @@ const Positions = struct {
         const frames = if (self.cache) |cache| cache.frames else self.t;
         const r = try w.linear(self.table.?, 2 * frames - 1, self.dim, self.dim, false, "encoder.layers.{d}.self_attn.relative_k_proj", .{layer});
         if (self.cache) |cache| {
-            cache.layers[layer] = r;
+            cache.store(layer, r);
             return (try cache.rows(cb, layer, self.t, self.dim)).?;
         }
         return .{ .tensor = r, .owned = true };
@@ -1426,7 +1445,8 @@ test "position cache preserves resident shorter views and its byte budget" {
     try std.testing.expect(try cache.rows(&cb, 0, 5, 4) == null);
     const long = try relativePositions(a, 5, 4);
     defer a.free(long);
-    cache.layers[1] = try cb.fromFloat32Shape(long, &.{ 9, 4 });
+    cache.store(1, try cb.fromFloat32Shape(long, &.{ 9, 4 }));
+    try cache.finish(&cb);
     const entire = (try cache.rows(&cb, 1, 5, 4)).?;
     try std.testing.expect(!entire.owned);
     try std.testing.expectEqual(cache.layers[1], entire.tensor);
@@ -1443,4 +1463,13 @@ test "position cache preserves resident shorter views and its byte budget" {
     cache.max_bytes = 0;
     try std.testing.expect(!try cache.reserve(&cb, 6, 2, 4));
     try std.testing.expectEqual(@as(usize, 5), cache.frames);
+
+    // A failed frame may never have written a newly cached device projection.
+    // Existing completed projections survive an unrelated request failure.
+    cache.rollback(&cb);
+    try std.testing.expectEqual(@as(usize, 5), cache.frames);
+    cache.store(0, try cb.fromFloat32Shape(long, &.{ 9, 4 }));
+    cache.rollback(&cb);
+    try std.testing.expectEqual(@as(usize, 0), cache.frames);
+    try std.testing.expectEqual(@as(usize, 0), cache.layers.len);
 }
