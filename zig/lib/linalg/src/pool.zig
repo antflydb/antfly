@@ -107,6 +107,167 @@ pub fn ensurePool(worker_count: usize) usize {
     return @min(worker_count, pool_storage.capacity);
 }
 
+// --- Spinning GEMM workers ---
+//
+// Waking a parked thread costs 30-160 us on virtualized hosts, as much as a
+// whole bandwidth-bound single-row GEMM. Decode issues those back to back, so
+// these workers spin for a bounded window after each job before parking; a
+// burst of kernels then pays about 1-4 us per hand-off. Idle workers burn at
+// most one window per burst. `ANTFLY_INFERENCE_SPIN_US` sets the window
+// (default 100); 0 disables the pool and restores Io/Sync dispatch.
+// One caller owns the pool at a time. A concurrent or nested caller finds it
+// busy and uses its own dispatch path, so callers never queue behind it.
+
+pub const default_spin_ns: u64 = 100_000;
+
+const SpinPool = struct {
+    workers: usize = 0,
+    spin_ns: u64 = default_spin_ns,
+    jobs: [max_workers - 1]Job = undefined,
+    /// Workers taking part in the current round; the rest only observe it.
+    active: usize = 0,
+    generation: std.atomic.Value(u32) = .init(0),
+    remaining: std.atomic.Value(u32) = .init(0),
+    sleepers: std.atomic.Value(u32) = .init(0),
+    caller_parked: std.atomic.Value(u32) = .init(0),
+    owner: std.atomic.Value(bool) = .init(false),
+
+    fn io() std.Io {
+        return std.Io.Threaded.global_single_threaded.io();
+    }
+
+    fn nowNs() u64 {
+        if (builtin.link_libc) {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.MONOTONIC, &ts);
+            return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+        }
+        return @intCast(std.Io.Timestamp.now(io(), .awake).toNanoseconds());
+    }
+
+    /// Workers start from the generation current at spawn: one that starts
+    /// after the first dispatch must still run that round.
+    fn workerLoop(self: *SpinPool, index: usize, start_generation: u32) void {
+        var seen = start_generation;
+        while (true) {
+            seen = self.awaitGeneration(seen);
+            if (index >= self.active) continue;
+            const job = self.jobs[index];
+            job.fn_ptr(job.ctx);
+            if (self.remaining.fetchSub(1, .seq_cst) == 1 and self.caller_parked.load(.seq_cst) != 0)
+                io().futexWake(u32, &self.remaining.raw, 1);
+        }
+    }
+
+    /// Spin for the window, then park until the generation moves past `seen`.
+    fn awaitGeneration(self: *SpinPool, seen: u32) u32 {
+        const start = nowNs();
+        var spins: usize = 0;
+        while (true) {
+            const current = self.generation.load(.acquire);
+            if (current != seen) return current;
+            spins +%= 1;
+            if (spins % 64 != 0 or nowNs() - start < self.spin_ns) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            _ = self.sleepers.fetchAdd(1, .seq_cst);
+            if (self.generation.load(.seq_cst) == seen) io().futexWaitUncancelable(u32, &self.generation.raw, seen);
+            _ = self.sleepers.fetchSub(1, .seq_cst);
+        }
+    }
+
+    /// Run `jobs` with the last one inline. False when the pool is disabled,
+    /// too small for `jobs`, or owned by another caller; nothing ran then.
+    fn dispatch(self: *SpinPool, jobs: []const Job) bool {
+        if (jobs.len < 2 or jobs.len - 1 > self.workers) return false;
+        if (self.owner.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return false;
+        defer self.owner.store(false, .release);
+        const helpers = jobs.len - 1;
+        @memcpy(self.jobs[0..helpers], jobs[0..helpers]);
+        self.active = helpers;
+        self.remaining.store(@intCast(helpers), .seq_cst);
+        _ = self.generation.fetchAdd(1, .seq_cst);
+        if (self.sleepers.load(.seq_cst) != 0) io().futexWake(u32, &self.generation.raw, std.math.maxInt(u32));
+        jobs[helpers].fn_ptr(jobs[helpers].ctx);
+        // Helpers usually finish with the inline job. Park only after a full
+        // window so a long kernel does not hold this core spinning.
+        const start = nowNs();
+        var spins: usize = 0;
+        while (true) {
+            const left = self.remaining.load(.acquire);
+            if (left == 0) break;
+            spins +%= 1;
+            if (spins % 64 != 0 or nowNs() - start < self.spin_ns) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            self.caller_parked.store(1, .seq_cst);
+            if (self.remaining.load(.seq_cst) == left) io().futexWaitUncancelable(u32, &self.remaining.raw, left);
+            self.caller_parked.store(0, .seq_cst);
+        }
+        return true;
+    }
+};
+
+var spin_storage: SpinPool = .{};
+var spin_state: std.atomic.Value(u8) = .init(0); // 0 unset, 1 ready, 2 disabled
+var spin_init_mutex: std.Io.Mutex = .init;
+
+fn spinWindowNs() u64 {
+    if (builtin.link_libc) {
+        if (std.c.getenv("ANTFLY_INFERENCE_SPIN_US")) |raw| {
+            const micros = std.fmt.parseUnsigned(u64, std.mem.span(raw), 10) catch return default_spin_ns;
+            return micros * std.time.ns_per_us;
+        }
+    }
+    return default_spin_ns;
+}
+
+/// The process-lifetime spinning pool, started on first use. Null when
+/// disabled, unsupported, or a single CPU leaves no helper to run.
+fn spinPool() ?*SpinPool {
+    if (comptime !supports_sync_parallelism) return null;
+    switch (spin_state.load(.acquire)) {
+        1 => return &spin_storage,
+        2 => return null,
+        else => {},
+    }
+    const lock_io = std.Io.Threaded.global_single_threaded.io();
+    spin_init_mutex.lockUncancelable(lock_io);
+    defer spin_init_mutex.unlock(lock_io);
+    if (spin_state.load(.monotonic) == 0) {
+        spin_storage.spin_ns = spinWindowNs();
+        const wanted = @min(cachedCpuCount() -| 1, max_workers - 1);
+        if (spin_storage.spin_ns == 0 or wanted == 0) {
+            spin_state.store(2, .release);
+        } else {
+            var started: usize = 0;
+            while (started < wanted) : (started += 1) {
+                // Workers live for the process; their handles are never joined.
+                _ = std.Thread.spawn(.{}, SpinPool.workerLoop, .{ &spin_storage, started, spin_storage.generation.load(.monotonic) }) catch break;
+            }
+            spin_storage.workers = started;
+            spin_state.store(if (started == 0) 2 else 1, .release);
+        }
+    }
+    return if (spin_state.load(.monotonic) == 1) &spin_storage else null;
+}
+
+/// Kernel dispatch for short, uncancellable leaf jobs such as GEMM tiles:
+/// the spinning pool when it is free, otherwise the caller's Io or the Sync
+/// pool. An Io caller still observes cancellation once the jobs complete.
+pub fn dispatchKernelJobs(io: ?std.Io, jobs: []const Job) std.Io.Cancelable!void {
+    if (jobs.len > 1) {
+        if (spinPool()) |spin| if (spin.dispatch(jobs)) {
+            if (io) |active| try active.checkCancel();
+            return;
+        };
+    }
+    if (io) |active| return dispatchJobsIo(active, jobs);
+    dispatchJobs(jobs);
+}
+
 /// Async wrapper that std.Io.Group.async can dispatch.  The `Job.fn_ptr`
 /// signature is `fn(*anyopaque) void`, but io.async needs a function it
 /// can pass arguments to and that matches a Cancelable error union.
@@ -265,4 +426,42 @@ test "Sync pool completes inline while its only worker is occupied" {
     };
     owner.dispatch(&jobs);
     try std.testing.expectEqual(@as(u32, 5), total.load(.acquire));
+}
+
+test "spinning pool runs every job once across bursts, parks, and busy fallbacks" {
+    if (comptime !supports_sync_parallelism) return error.SkipZigTest;
+    var counter: std.atomic.Value(u32) = .init(0);
+    var contexts: [4]TestCtx = .{
+        .{ .counter = &counter, .contribution = 1 },
+        .{ .counter = &counter, .contribution = 2 },
+        .{ .counter = &counter, .contribution = 4 },
+        .{ .counter = &counter, .contribution = 8 },
+    };
+    var jobs: [4]Job = undefined;
+    for (&contexts, &jobs) |*ctx, *job| job.* = .{ .fn_ptr = TestCtx.run, .ctx = ctx };
+    var expected: u32 = 0;
+    for (0..64) |round| {
+        const count = 2 + round % 3;
+        try dispatchKernelJobs(null, jobs[0..count]);
+        expected += (@as(u32, 1) << @intCast(count)) - 1;
+        // Let the workers pass their spin window and park now and then.
+        if (round % 16 == 15) try std.testing.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try std.testing.expectEqual(expected, counter.load(.acquire));
+    try dispatchKernelJobs(std.testing.io, jobs[0..3]);
+    try std.testing.expectEqual(expected + 7, counter.load(.acquire));
+}
+
+test "spinning pool falls back while another caller owns it" {
+    var owner: SpinPool = .{};
+    owner.workers = 1;
+    owner.owner.store(true, .monotonic);
+    var counter: std.atomic.Value(u32) = .init(0);
+    var contexts = [_]TestCtx{ .{ .counter = &counter, .contribution = 1 }, .{ .counter = &counter, .contribution = 2 } };
+    const jobs = [_]Job{ .{ .fn_ptr = TestCtx.run, .ctx = &contexts[0] }, .{ .fn_ptr = TestCtx.run, .ctx = &contexts[1] } };
+    try std.testing.expect(!owner.dispatch(&jobs));
+    owner.owner.store(false, .monotonic);
+    owner.workers = 0;
+    try std.testing.expect(!owner.dispatch(&jobs));
+    try std.testing.expectEqual(@as(u32, 0), counter.load(.acquire));
 }

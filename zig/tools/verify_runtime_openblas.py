@@ -172,6 +172,8 @@ def main():
                 ]
             )
             scenarios = [
+                # Unset policy keeps native kernels even with a good library.
+                ("good", None, None, False, 0),
                 ("good", "auto", None, active, 2),
                 ("good", "off", None, False, 0),
                 ("good", "auto", "1", active, 1),
@@ -190,12 +192,14 @@ def main():
                 env = dict(
                     os.environ,
                     ANTFLY_OPENBLAS_LIBRARY=str(libs.get(name, out / "absent.so")),
-                    ANTFLY_INFERENCE_BLAS=policy,
                     ANTFLY_INFERENCE_CPU_THREADS="2",
                     EXPECT_BLAS=str(expected).lower(),
                     EXPECT_THREADS=str(count),
                 )
                 env.pop("OPENBLAS_NUM_THREADS", None)
+                env.pop("ANTFLY_INFERENCE_BLAS", None)
+                if policy is not None:
+                    env["ANTFLY_INFERENCE_BLAS"] = policy
                 if threads is not None:
                     env["OPENBLAS_NUM_THREADS"] = threads
                 result = run([binary], env)

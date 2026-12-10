@@ -109,18 +109,16 @@ inline fn rowChunkBoundary(m: usize, total: usize, idx: usize, mr_align: usize) 
 // stamp out the boilerplate; the previous incarnation of this file copied
 // the same 25-line dispatch loop into each public wrapper.
 //
-// Sync path uses the process-wide futex pool and a typed Ctx struct (the
-// pool's PoolJob requires a `*const fn (*anyopaque) void` callback).  Io
-// path uses `std.Io.Group.async`, which can take any function with a
-// matching `Cancelable!void` signature directly — no Ctx wrapper needed.
+// Every route hands its typed Ctx jobs to `pool.dispatchKernelJobs`: the
+// spinning GEMM workers when they are free, otherwise `std.Io.Group.async`
+// for an Io caller or the process-wide Sync pool.
 
 /// Row dispatch: per-worker contexts copied from `template`, with
 /// `m_start` / `m_end` overwritten per chunk.  `CtxT` must declare those
 /// fields and a static `pub fn run(raw: *anyopaque) void` that calls the
-/// shape's AddSlice worker.  When `io` is null, dispatch goes through the
-/// process-wide futex pool (`pool.dispatchJobs`); when non-null, through
-/// `pool.dispatchJobsIo` so work composes with the caller's runtime
-/// thread pool and inherits its cancellation semantics.
+/// shape's AddSlice worker.  `pool.dispatchKernelJobs` runs the jobs on the
+/// spinning GEMM workers when free, else on the caller's Io (or the Sync
+/// pool when `io` is null); an Io caller observes cancellation either way.
 ///
 /// Single-source replacement for the previous Sync / Io dispatch
 /// helpers, which built the same per-worker contexts but routed through
@@ -156,16 +154,12 @@ fn dispatchRows(
         jobs[num_jobs] = .{ .fn_ptr = CtxT.run, .ctx = @ptrCast(&contexts[num_jobs]) };
         num_jobs += 1;
     }
-    // dispatchJobsIo drains canceled jobs before returning. Collect private
+    // Dispatch drains canceled jobs before returning. Collect private
     // worker values only after that drain, including partial canceled work.
     defer if (comptime @hasDecl(CtxT, "observe_workers")) {
         if (comptime CtxT.observe_workers) CtxT.collect(contexts[0..num_jobs]);
     };
-    if (io) |io_runtime| {
-        try pool.dispatchJobsIo(io_runtime, jobs[0..num_jobs]);
-    } else {
-        dispatchJobs(jobs[0..num_jobs]);
-    }
+    try pool.dispatchKernelJobs(io, jobs[0..num_jobs]);
 }
 
 pub const GemmObservation = gemm.GemmObservation;
@@ -297,11 +291,7 @@ fn dispatchColsTransB(
         num_jobs += 1;
     }
     defer if (comptime CtxT.observe_workers) CtxT.collect(contexts[0..num_jobs]);
-    if (io) |io_runtime| {
-        try pool.dispatchJobsIo(io_runtime, jobs[0..num_jobs]);
-    } else {
-        dispatchJobs(jobs[0..num_jobs]);
-    }
+    try pool.dispatchKernelJobs(io, jobs[0..num_jobs]);
     return true;
 }
 
@@ -366,11 +356,7 @@ fn dispatchFewRows(io: ?Io, comptime observing: bool, template: FewRowsCtx(obser
     defer if (comptime observing) FewRowsCtx(observing).collect(contexts[0..num_jobs]);
     if (num_jobs == 1) {
         FewRowsCtx(observing).run(@ptrCast(&contexts[0]));
-    } else if (io) |io_runtime| {
-        try pool.dispatchJobsIo(io_runtime, jobs[0..num_jobs]);
-    } else {
-        dispatchJobs(jobs[0..num_jobs]);
-    }
+    } else try pool.dispatchKernelJobs(io, jobs[0..num_jobs]);
 }
 
 fn fewRowsTemplate(comptime observing: bool, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const f32, c_out: []f32, out: if (observing) *GemmObservation else void) FewRowsCtx(observing) {
@@ -463,11 +449,7 @@ fn dispatchPanels(io: ?Io, comptime observing: bool, template: PanelsCtx(observi
     defer if (comptime observing) PanelsCtx(observing).collect(contexts[0..num_jobs]);
     if (num_jobs == 1) {
         PanelsCtx(observing).run(@ptrCast(&contexts[0]));
-    } else if (io) |io_runtime| {
-        try pool.dispatchJobsIo(io_runtime, jobs[0..num_jobs]);
-    } else {
-        dispatchJobs(jobs[0..num_jobs]);
-    }
+    } else try pool.dispatchKernelJobs(io, jobs[0..num_jobs]);
 }
 
 fn panelsTemplate(comptime observing: bool, encoding: PanelEncoding, b_layout: PanelLayout, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c_out: []f32, out: if (observing) *GemmObservation else void) PanelsCtx(observing) {
