@@ -28,6 +28,7 @@ import os
 import secrets
 import shutil
 import struct
+import subprocess
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -44,7 +45,7 @@ from conftest import (
 )
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
-from test_backup_restore import ThreeByThreeBackupCluster
+from test_backup_restore import BACKUP_CONNECTION, ThreeByThreeBackupCluster
 from test_pgcrypto import assert_no_cleartext
 from test_post_quantum_ingress import (
     _raft_tls_proxy,
@@ -81,9 +82,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         root_parent,
         previous_metadata_package=None,
         previous_data_package=None,
+        native_backup=False,
     ):
         self.previous_metadata_package = previous_metadata_package
         self.previous_data_package = previous_data_package
+        self.native_backup = native_backup
         super().__init__(binary, root_parent=root_parent)
 
     def _write_config(self):
@@ -92,6 +95,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         self.primary_keyrings.mkdir(mode=0o700)
         field_keyring = self.root / "managed-fields.json"
         _write_keyring(field_keyring)
+        if self.native_backup:
+            self.backup_catalog_keyring = self.root / "backup-catalog.json"
+            self.backup_shard_keyring = self.root / "backup-shards.json"
+            _write_keyring(self.backup_catalog_keyring)
+            _write_keyring(self.backup_shard_keyring)
         operator_secret = self.root / "managed-operator.secret"
         grant_secret = self.root / "managed-grant.secret"
         for path in (operator_secret, grant_secret):
@@ -140,12 +148,20 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         ):
             command[0] = self.previous_metadata_package
         command[command.index("--config") + 1] = str(self.metadata_configs[node_id - 1])
+        if self.native_backup:
+            command.extend(
+                ("--native-backup-keyring", str(self.backup_catalog_keyring.resolve()))
+            )
         return command
 
     def _data_command(self, index):
         command = [*super()._data_command(index), "--auth", "true"]
         if self.previous_data_package and index == self.previous_data_index:
             command[0] = self.previous_data_package
+        if self.native_backup:
+            command.extend(
+                ("--native-backup-keyring", str(self.backup_shard_keyring.resolve()))
+            )
         return command
 
     def upgrade_data_peer(self):
@@ -1163,6 +1179,8 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             root_parent=tmp_path,
             previous_metadata_package=previous_package,
             previous_data_package=previous_package if mixed_relational else None,
+            native_backup=request.node.name
+            == "test_native_encrypted_document_lifecycle",
         )
         try:
             yield cluster
@@ -1233,6 +1251,58 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
         assert all((path / "native-primary").is_dir() for path in old_dirs)
         private_value = secrets.token_hex(32)
         write(private_value)
+        repository = cluster.root / "native-backups"
+        repository.mkdir()
+        metadata_table = cluster.metadata_public_urls[
+            cluster.current_metadata_leader() - 1
+        ] + (f"/databases/default/namespaces/public/tables/{name}")
+        for backup_id, endpoint, catalog_key in (
+            ("data", table, cluster.backup_shard_keyring),
+            ("metadata", metadata_table, cluster.backup_catalog_keyring),
+        ):
+            response = session.post(
+                endpoint + "/backup",
+                json={
+                    "backup_id": backup_id,
+                    "location": repository.as_uri(),
+                    "connection": BACKUP_CONNECTION,
+                },
+                timeout=45,
+            )
+            assert response.status_code == 201, (response.text, cluster.debug_logs())
+            ref = json.loads((repository / "refs" / backup_id).read_bytes())
+            manifest = json.loads(
+                (repository / "manifests" / ref["manifest_sha256"]).read_bytes()
+            )
+            assert (
+                manifest["compatibility"]["storage_engine"]
+                == "native-encrypted-portable"
+            )
+            assert len(manifest["objects"]) == 2
+            for artifact in manifest["objects"]:
+                assert artifact["role"] in ("catalog", "encrypted_shard")
+                keyring = (
+                    catalog_key
+                    if artifact["role"] == "catalog"
+                    else cluster.backup_shard_keyring
+                )
+                blob = repository / "blobs" / "sha256" / artifact["content_sha256"]
+                verified = subprocess.run(
+                    [
+                        cluster.binary,
+                        "backup",
+                        "verify",
+                        "--input",
+                        str(blob),
+                        "--keyring",
+                        str(keyring),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert verified.returncode == 0, (verified.stdout, verified.stderr)
+        assert_no_cleartext(repository, [private_value.encode()])
         cluster.cold_restart_data_voters()
         assert wait_until(read, timeout_s=45) == {"secret": private_value}, (
             last_read,

@@ -12842,6 +12842,12 @@ pub const DataServer = struct {
             .{ .ptr = self, .capture = captureNativePrimaryBackup }
         else
             null;
+        if (api_server_cfg.native_backup != null) {
+            if (api_server_cfg.native_backup_catalog_keyring_file == null)
+                api_server_cfg.native_backup_catalog_keyring_file = self.native_backup_keyring_file;
+            if (api_server_cfg.backup_staging_root == null)
+                api_server_cfg.backup_staging_root = self.write_source.replica_root_dir;
+        }
         api_server_cfg.managed_point_read = if (self.data_raft != null) .{ .ptr = self, .read_fn = managedPointReadOperation } else null;
         api_server_cfg.managed_point_write = if (self.data_raft != null) .{ .ptr = self, .write_fn = managedPointWriteOperation } else null;
         api_server_cfg.native_history_grant = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyGrantOperation } else null;

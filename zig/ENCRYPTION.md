@@ -3524,14 +3524,20 @@ fresh range binding. Configure participating data processes with
 only the ciphertext under its replica root, streams it with the receipt,
 and removes the staging files when the request finishes. The receiver
 checks the binding, size, and SHA-256 before returning the receipt.
-The internal table coordinator stores the encrypted shards and an
-encrypted catalog in the content-addressed repository. It checks the
-catalog plan again before publishing a create-only backup reference.
+The public table backup route uses the authorized `backup.write`
+connection to store encrypted shards and an encrypted catalog in the
+content-addressed repository. Use portable format for this table type.
+Configure metadata processes that serve backup requests with
+`--native-backup-keyring <absolute-path>` for their catalog wrapping
+key. A data process that serves the public request uses its configured
+backup keyring for the catalog as well. The coordinator checks the
+catalog plan again before publishing a
+create-only backup reference.
 The recovery reader pins that reference, decrypts the catalog in
 memory, and checks the exact artifact inventory against its receipts.
 It verifies the stored ciphertext, authenticated portable data, source
-namespace, and row bounds before returning the staged shards. The
-public backup route and replay into newly admitted owners remain open.
+namespace, and row bounds before returning the staged shards. Public
+restore and replay into newly admitted owners remain open.
 Cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 

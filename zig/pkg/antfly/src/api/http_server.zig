@@ -1939,6 +1939,7 @@ pub const ApiHttpServerConfig = struct {
     /// Local scratch root for remote backup upload staging. When omitted, the
     /// configured local storage root (or Lite file directory) is used.
     backup_staging_root: ?[]const u8 = null,
+    native_backup_catalog_keyring_file: ?[]const u8 = null,
     session_ttl_ns: ?u64 = null,
     session_cleanup_interval_ns: ?u64 = null,
     session_owner_lease_ttl_ns: ?u64 = null,
@@ -17284,6 +17285,7 @@ pub const ApiHttpServer = struct {
                 .execute_table_query_request = executePublicTableQueryRequest,
                 .execute_table_query_view = executePublicTableQueryView,
                 .execute_table_backup = executePublicTableBackup,
+                .execute_native_primary_backup = executePublicNativePrimaryBackup,
                 .execute_table_restore = executePublicTableRestore,
                 .execute_table_list_indexes = executePublicTableListIndexes,
                 .execute_table_get_index = executePublicTableGetIndex,
@@ -19906,6 +19908,47 @@ pub const ApiHttpServer = struct {
         _: api_operation.RequestContext,
     ) public_table_http.TableApi.ExecuteQueryViewError![]u8 {
         return error.NotFound;
+    }
+
+    fn executePublicNativePrimaryBackup(
+        ptr: *anyopaque,
+        table_name: []const u8,
+        backup_id: []const u8,
+        format: backups_api.BackupFormat,
+        expected_fence: ?backups_api.TableBackupFence,
+        location: *backups_api.BackupLocation,
+        request: api_operation.RequestContext,
+    ) public_table_http.TableApi.ExecuteBackupError!void {
+        const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
+        const operation_request = try self.boundedBackupRequest(request);
+        if (expected_fence != null) return error.CatalogChanged;
+        if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.restoreExecutionPermitted()) return error.NotLeader;
+        const keyring = self.cfg.native_backup_catalog_keyring_file orelse {
+            const plan = self.source.systemCatalog(self.alloc, operation_request, .{ .native_primary_backup_plan = table_name }) catch |err|
+                return publicNativeBackupFailure(err);
+            defer self.alloc.free(plan);
+            return if (std.mem.eql(u8, plan, "null")) error.NotFound else error.NativeBackupUnavailable;
+        };
+        if (format != .portable) return error.NativeBackupRequiresPortableFormat;
+        _ = self.publishNativeBackupToRepository(table_name, backup_id, location, keyring, operation_request) catch |err|
+            return publicNativeBackupFailure(err);
+    }
+
+    fn publicNativeBackupFailure(err: anyerror) public_table_http.TableApi.ExecuteBackupError {
+        return switch (err) {
+            error.TableNotFound, error.NativePrimaryRetired, error.UnsupportedOperation => error.NotFound,
+            error.CatalogChanged, error.CatalogGenerationChanged => error.CatalogChanged,
+            error.BackupAlreadyExists => error.BackupAlreadyExists,
+            error.BackupOutcomeAmbiguous => error.BackupOutcomeAmbiguous,
+            error.Canceled, error.Cancelled => error.Canceled,
+            error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
+            error.BackupManifestTooLarge, error.CatalogCommandTooLarge => error.BackupManifestTooLarge,
+            error.BackupStorageUnavailable, error.BackupStagingUnavailable, error.HttpExecutorUnavailable, error.SettingAuthorityUnavailable, error.StorageOwnerAdmissionPending, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged, error.ReadUnavailable => error.NativeBackupUnavailable,
+            else => if (metadata_authority.isRetryableError(err)) error.NotLeader else blk: {
+                std.log.warn("encrypted table backup failed class={s}", .{@errorName(err)});
+                break :blk error.InternalFailure;
+            },
+        };
     }
 
     fn executePublicTableBackup(
@@ -71647,6 +71690,7 @@ test "native backup repository publishes only complete current encrypted capture
         fn catalog(ptr: *anyopaque, alloc: std.mem.Allocator, _: api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             switch (call) {
+                .resolve => return alloc.dupe(u8, "null"),
                 .native_primary_backup_plan => |name| {
                     try std.testing.expectEqualStrings(plan.table.name, name);
                     self.plan_reads += 1;
@@ -71733,6 +71777,17 @@ test "native backup repository publishes only complete current encrypted capture
         fn buffered(_: *anyopaque, _: std.mem.Allocator, _: http.HttpRequest) !http.HttpResponse {
             return error.TestUnexpectedResult;
         }
+        fn publicBackup(server: *ApiHttpServer, uri: []const u8, body: []const u8) !u16 {
+            var handler: @import("httpx_handler.zig").AntflyApiHandler = .{ .api_server = server };
+            var request = try httpx.Request.init(std.testing.allocator, .POST, uri);
+            defer request.deinit();
+            try request.setBody(body);
+            var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+            defer ctx.deinit();
+            var response = try handler.backupTable(&ctx, "accounts");
+            defer response.deinit();
+            return response.status.code;
+        }
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -71746,12 +71801,17 @@ test "native backup repository publishes only complete current encrypted capture
     defer location.deinit(a);
     var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = a, .io = io, .location = &location };
     const backend = adapter.backend();
+    var node_config = try common_config.Config.parseFromSlice(a,
+        \\{"connections":{"backup":{"kind":"external_io","capabilities":["backup.write"],"external_io":{"protocol":"filesystem","root":"/"}}}}
+    );
+    defer node_config.deinit();
     var server = ApiHttpServer.init(a, .{
         .internal_service_secret = "0123456789abcdef0123456789abcdef",
         .internal_service_issuer = "native-repository-test",
         .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.buffered, .execute_stream = Fixture.stream } },
         .imported_runtime_io = .{ .api_network = io, .api_filesystem = io },
         .backup_staging_root = root,
+        .node_config = &node_config,
     }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.catalog } }, null, null);
     defer server.deinit();
 
@@ -71807,6 +71867,29 @@ test "native backup repository publishes only complete current encrypted capture
     fixture = .{ .keyring_path = keyring_path, .wrong_range = true };
     _ = try server.publishNativeBackupToRepository("accounts", "wrong-range", &location, keyring_path, .{});
     try std.testing.expectError(error.BackupIntegrityFailure, server.prepareNativeBackupRecovery(&location, "wrong-range", assigned_keys, .{}));
+
+    fixture = .{ .keyring_path = keyring_path };
+    const public_url = "https://metadata.test/db/v1/tables/accounts/backup";
+    const location_uri = try std.fmt.allocPrint(a, "file://{s}/repo", .{root});
+    defer a.free(location_uri);
+    const public_body = try std.json.Stringify.valueAlloc(a, .{ .backup_id = "public", .location = location_uri, .connection = "backup" }, .{});
+    defer a.free(public_body);
+    try std.testing.expectEqual(@as(u16, 503), try Fixture.publicBackup(&server, public_url, public_body));
+    try std.testing.expectEqual(@as(usize, 0), fixture.streams);
+    try std.testing.expect(!try backend.contains(backend.context, "refs/public"));
+    server.cfg.native_backup_catalog_keyring_file = keyring_path;
+    const physical_body = try std.json.Stringify.valueAlloc(a, .{ .backup_id = "physical", .location = location_uri, .connection = "backup", .format = "native" }, .{});
+    defer a.free(physical_body);
+    try std.testing.expectEqual(@as(u16, 400), try Fixture.publicBackup(&server, public_url, physical_body));
+    try std.testing.expectEqual(@as(usize, 0), fixture.streams);
+    try std.testing.expect(!try backend.contains(backend.context, "refs/physical"));
+    try std.testing.expectEqual(@as(u16, 201), try Fixture.publicBackup(&server, public_url, public_body));
+    try std.testing.expectEqual(@as(u16, 409), try Fixture.publicBackup(&server, public_url, public_body));
+    {
+        var prepared = try server.prepareNativeBackupRecovery(&location, "public", assigned_keys, .{});
+        defer prepared.deinit();
+        try std.testing.expectEqual(@as(usize, 2), prepared.shards.len);
+    }
 
     const shard_blob_path = try repository.blobPathAlloc(a, manifest.objects[1].content_sha256);
     defer a.free(shard_blob_path);

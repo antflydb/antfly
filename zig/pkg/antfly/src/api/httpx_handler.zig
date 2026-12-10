@@ -11209,6 +11209,7 @@ pub const AntflyApiHandler = struct {
         physical: []u8,
         logical: ?[]u8 = null,
         table_id: ?u64 = null,
+        native_primary_backup: bool = false,
 
         pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {
             alloc.free(self.physical);
@@ -11242,7 +11243,7 @@ pub const AntflyApiHandler = struct {
     const managed_birth = @import("../metadata/managed_table_birth.zig");
     const native_birth = @import("../metadata/native_primary_birth.zig");
 
-    const PublicTableOperation = union(enum) { ordinary, lookup: []const u8, batch, drop };
+    const PublicTableOperation = union(enum) { ordinary, lookup: []const u8, batch, drop, backup };
 
     const PublicTableSelection = union(enum) {
         ordinary: PublicTableBinding,
@@ -11302,11 +11303,13 @@ pub const AntflyApiHandler = struct {
         const table = parsed.value orelse {
             if (operation == .drop and target.isDefault() and self.nativePointRoutingEnabled())
                 return .{ .native_drop = try alloc.dupe(u8, target.table) };
+            if (operation == .backup and target.isDefault() and self.nativePointRoutingEnabled())
+                return .{ .ordinary = .{ .physical = try alloc.dupe(u8, target.table), .native_primary_backup = true } };
             if (operation == .batch and (self.api_server.cfg.managed_grant_secret != null or
                 (target.isDefault() and self.nativePointRoutingEnabled())))
                 return .{ .encrypted_batch = try target.resourceNameAlloc(alloc) };
             if (self.api_server.cfg.managed_grant_secret != null) switch (operation) {
-                .ordinary, .batch, .drop => {},
+                .ordinary, .batch, .drop, .backup => {},
                 .lookup => |key| {
                     const managed = self.resolvePublicManagedDocument(ctx, target, key, identity.*) catch |err| switch (err) {
                         error.InvalidArgument => {
@@ -12935,8 +12938,9 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
-        const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
-        defer ctx.allocator.free(decoded_table_name);
+        const selection = (try self.resolvePublicTable(ctx, table_name, &authenticated_identity, .backup)) orelse return ctx.response.build();
+        const binding = selection.ordinary;
+        defer binding.deinit(ctx.allocator);
         const body_data = (try ctx.body()) orelse "";
         const expected_fence = backups_api.parseTableBackupFenceHeaderValuesWithDeadline(
             ctx.header(backups_api.backup_fence_metadata_group_id_header),
@@ -12950,7 +12954,9 @@ pub const AntflyApiHandler = struct {
             _ = ctx.status(400);
             return ctx.text("invalid backup fence");
         };
-        var resp = try public_table_http.handleTableBackupExpectedFence(ctx.allocator, decoded_table_name, body_data, expected_fence, self.api_server.tableApi(operationContext(ctx, authenticated_identity)), self.api_server.cfg.secret_store, self.api_server.cfg.node_config, self.api_server.sharedApiNetworkIo(), self.api_server.sharedApiFilesystemIo());
+        var api = self.api_server.tableApi(operationContext(ctx, authenticated_identity));
+        api.native_primary_backup = binding.native_primary_backup;
+        var resp = try public_table_http.handleTableBackupExpectedFence(ctx.allocator, binding.physical, body_data, expected_fence, api, self.api_server.cfg.secret_store, self.api_server.cfg.node_config, self.api_server.sharedApiNetworkIo(), self.api_server.sharedApiFilesystemIo());
         return respondOwnedApiResponse(ctx, &resp);
     }
 
