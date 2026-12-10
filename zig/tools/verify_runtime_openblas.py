@@ -115,23 +115,28 @@ def main():
         run([args.zig, "test", root / "pkg/inference/build/blas.zig", *cache])
         objects = []
         if arch == "x86_64":
-            obj = out / "avx2.o"
-            run(
-                [
-                    args.zig,
-                    "build-obj",
-                    root / "lib/linalg/src/x86_avx2.zig",
-                    "-target",
-                    f"{arch}-linux-gnu",
-                    "-mcpu=baseline+avx+avx2+fma+f16c",
-                    "-O",
-                    "fast",
-                    "-fPIC",
-                    f"-femit-bin={obj}",
-                    *cache,
-                ]
-            )
-            objects.append(obj)
+            # linalg dispatch references both x86 kernel objects.
+            for name, features in (
+                ("avx2", "+avx+avx2+fma+f16c"),
+                ("avx512", "+avx+avx2+fma+f16c+avx512f+avx512bw+avx512dq+avx512vl"),
+            ):
+                obj = out / f"{name}.o"
+                run(
+                    [
+                        args.zig,
+                        "build-obj",
+                        root / f"lib/linalg/src/x86_{name}.zig",
+                        "-target",
+                        f"{arch}-linux-gnu",
+                        f"-mcpu=baseline{features}",
+                        "-O",
+                        "fast",
+                        "-fPIC",
+                        f"-femit-bin={obj}",
+                        *cache,
+                    ]
+                )
+                objects.append(obj)
         for abi, enabled in (("gnu", True), ("gnu", False), ("musl", True)):
             active = enabled and abi == "gnu"
             (out / "options.zig").write_text(
