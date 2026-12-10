@@ -459,3 +459,29 @@ The compact ordinal plane occupied 128 KiB for 16,384 vectors. The standalone ha
 A compact directory alone removed little of the broad I/O. Posting-order payloads plus adjacent-range read-ahead reduced broad physical operations at a similar byte count. One-candidate requests did not consistently improve. Production now merges adjacent advice ranges within its existing request waves and preserves source generation, slot identity, and ranking. The compact directory and posting-order writer are benchmark variants. Adoption of a new disk layout requires a representative membership distribution and the cost of duplicating or relocating shared members. The retained-corpus measurements above came from the earlier revision.
 
 All twelve timed Zig processes completed their correctness checks. The shell runner reported a syntax error after the last result because the repository header tool rewrote its bind-mounted script during execution. The final script subsequently completed all twelve dispatches and cleanup in the same Linux image with a no-op benchmark.
+
+### Replaying the retained rerank metadata requests
+
+The standalone Linux benchmark opens a retained AFPS file read-only and calls the production AFVD sorted metadata lookup. It needs one base segment and a private JSON manifest. Each outer array entry is one query. Each inner entry has an integer member ID and its expected metadata string, in rerank candidate order. The benchmark sorts within 128-candidate waves, matching the maximum batch size in the sampled 768-dimensional query, and compares every returned value to its expected metadata. It starts with file eviction and fresh checksum state, times opening separately, and repeats the queries warm. Run one and eight callers in separate processes. Set the device counter to the actual data device in the container's cgroup. Use a disposable file copy for cold eviction.
+
+```sh
+TARGET=aarch64-linux-musl scripts/bench/build-retained-metadata.sh -femit-bin=/tmp/retained-metadata
+# Inside a Linux container on the target architecture, with the file on its data disk
+ANTFLY_BENCH_DENSE_IO_DEVICE=253:16 /tmp/retained-metadata serving.afps manifest.json 1
+ANTFLY_BENCH_DENSE_IO_DEVICE=253:16 /tmp/retained-metadata serving.afps manifest.json 8
+```
+
+The retained capture used eight scoped queries whose ordered top-100 results matched their timed results. Each candidate count matched the server's rerank count (376–899 per query). The first query had 521 candidates. Expected metadata came from an independent full-directory enumeration. The experiment preserved AFPS offsets and used the same cold segment, VM disk, 4 vCPUs and 300-read-IOPS cap across arms. Each comparison used control/change/change/control ordering. The benchmark isolates the base metadata directory. It excludes the HBC traversal, source payload lookup, projection, and concurrent replacement activity.
+
+| Final metadata lookup | Control | Coalesced requested blocks |
+|---|---:|---:|
+| First query, cold | 1.37–1.43 s | 0.89–0.90 s |
+| First query, device reads / bytes | 417 / 9,793,536 | 269 / 9,875,456 |
+| Eight concurrent queries, slowest cold caller | 4.07–4.85 s | 2.97–3.36 s |
+| Eight concurrent queries, device reads / bytes | 1,194–1,216 / 23,605,248 | 906–1,025 / 23,605,248 |
+
+In the one-candidate controls, both versions issued one physical read (20,480 bytes) for one caller and three reads (73,728 bytes) for eight callers. Sub-11-ms latencies were variable. All warm passes in the final comparison had zero device reads. Independently issuing four speculative hints increased device operations. Expanding to neighboring blocks based on prior demand increased single-query bytes. The production change coalesces only ranges covered by the sorted requests, allows up to 25% gap bytes, and retains the existing byte budget and independent block checksums. It changes no persisted representation.
+
+On the predecessor server revision `c254a7ed42`, 141/408 cold arrivals succeeded and 267 were skipped. Successful p95/p99/max were 58.668/63.380/64.482 s. During writes, 174/209 succeeded, 35 were skipped, and p95/p99/max were 9.642/14.243/14.666 s. A separate host compiler overlapped part of the replay. The first cold request spent 24.17 s in rerank metadata lookup, 7.12 s reading artifacts and 5.60 s loading projected documents. These clocks cover different stages and some nested counters overlap. The isolated benchmark reproduces expensive physical lookups but does not reproduce the full 24.17 s. All eight subsequent diagnostic queries used HBC and declined the detached DB snapshot at request eligibility.
+
+All 128 batches acknowledged. In the same process, the replacement reached sequence 8690/8690, and the last acknowledged vector ranked first in both broad and targeted queries. The continuing reader recorded 672 successes and 406 ValueErrors, so the combined continuous-serving check failed. The checker aggregates several positive-control failures under one exception. These counts do not identify which condition failed.
