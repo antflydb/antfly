@@ -85,47 +85,6 @@ const Weights = struct {
         return self.cb.linear(activation, w, b, rows, in_dim, out_dim);
     }
 
-    fn attentionQkv(self: *Weights, input: CT, layer: usize, rows: usize, dim: usize, bias: bool) !@import("../ops/ops.zig").LinearTripleResult {
-        if (self.cb.kind() == .metal) {
-            var span = if (self.clock) |clock| try clock.start() else null;
-            const uploaded = try self.cb.ensureDeviceResident(input);
-            defer if (uploaded) |value| self.cb.free(value);
-            const activation = uploaded orelse input;
-            const prefixes = .{ "encoder.layers.{d}.self_attn.q_proj", "encoder.layers.{d}.self_attn.k_proj", "encoder.layers.{d}.self_attn.v_proj" };
-            var weights: [3]CT = undefined;
-            var loaded: usize = 0;
-            defer for (weights[0..loaded]) |weight| self.cb.free(weight);
-            inline for (prefixes, 0..) |prefix, index| {
-                weights[index] = try self.get(prefix ++ ".weight", .{layer});
-                loaded += 1;
-            }
-            const result = if (bias) blk: {
-                var biases: [3]CT = undefined;
-                var count: usize = 0;
-                defer for (biases[0..count]) |value| self.cb.free(value);
-                inline for (prefixes, 0..) |prefix, index| {
-                    biases[index] = try self.get(prefix ++ ".bias", .{layer});
-                    count += 1;
-                }
-                break :blk try self.cb.linearTriple(activation, weights[0], biases[0], weights[1], biases[1], weights[2], biases[2], rows, dim, dim);
-            } else try self.cb.linearTripleNoBias(activation, weights[0], weights[1], weights[2], rows, dim, dim);
-            errdefer {
-                self.cb.free(result.first);
-                self.cb.free(result.second);
-                self.cb.free(result.third);
-            }
-            if (span) |*value| try value.charge("linear_ns");
-            return result;
-        }
-
-        const q = try self.linear(input, rows, dim, dim, bias, "encoder.layers.{d}.self_attn.q_proj", .{layer});
-        errdefer self.cb.free(q);
-        const k = try self.linear(input, rows, dim, dim, bias, "encoder.layers.{d}.self_attn.k_proj", .{layer});
-        errdefer self.cb.free(k);
-        const v = try self.linear(input, rows, dim, dim, bias, "encoder.layers.{d}.self_attn.v_proj", .{layer});
-        return .{ .first = q, .second = k, .third = v };
-    }
-
     fn layerNorm(self: *Weights, input: CT, dim: usize, comptime fmt: []const u8, args: anytype) !CT {
         const g = try self.get(fmt ++ ".weight", args);
         defer self.cb.free(g);
@@ -518,12 +477,11 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     const head_dim: usize = config.headDim();
     const bias = config.attention_bias;
 
-    const qkv = try w.attentionQkv(input, layer, t, d, bias);
-    const q = qkv.first;
-    const k = qkv.second;
-    const v = qkv.third;
+    const q = try w.linear(input, t, d, d, bias, "encoder.layers.{d}.self_attn.q_proj", .{layer});
     defer cb.free(q);
+    const k = try w.linear(input, t, d, d, bias, "encoder.layers.{d}.self_attn.k_proj", .{layer});
     defer cb.free(k);
+    const v = try w.linear(input, t, d, d, bias, "encoder.layers.{d}.self_attn.v_proj", .{layer});
     defer cb.free(v);
     const projection = try positions.projected(cb, allocator, w, layer);
     defer projection.deinit(cb);

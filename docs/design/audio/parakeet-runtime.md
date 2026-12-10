@@ -33,8 +33,9 @@ GEMM with `v`. WASM uses dense attention with a host-shifted additive
 position bias. CUDA and Metal use batched device GEMMs for the content and
 position products. A shared generated row kernel reads the relative offset
 directly, scales and adds the two scores, and runs softmax. Metal uses MPS
-batched GEMMs and the existing packed QKV route when eligible. The Metal TDT
-encoder transfers its output once to the native token-by-token decoder.
+batched GEMMs. Both GPU backends keep up to 96 MiB of projected relative
+positions resident across requests. The Metal TDT encoder transfers its output
+once to the native token-by-token decoder.
 
 Short sequences use one batched attention pass. Larger sequences use
 128-query tiles and up to 512 keys per tile. Key tiles publish per-row log
