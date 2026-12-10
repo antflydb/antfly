@@ -454,11 +454,15 @@ fn packagedWarpScoreCapacity(request: GeneratedGqaScorePreworkRequest, route_cap
     return @intCast(@min(coverage, route_capacity));
 }
 
+fn contiguousVectorAttentionCapacity(physical: usize, scores: u32) bool {
+    return physical == scores and (scores == 160 or scores == 544);
+}
+
 fn fourColumnValueEligible(r: GeneratedGqaScorePreworkRequest, score_capacity: u32, value_addr: u64) bool {
     const qualified_heads = (r.head_dim == 256 and r.num_kv_heads == 8 and r.sliding_window == 1024) or
         (r.head_dim == 512 and r.num_kv_heads == 2 and r.sliding_window == 0);
     return r.batch == 1 and r.q_seq_len == 1 and r.format == 2 and r.block_count == 0 and
-        qualified_heads and r.num_heads == 16 and r.physical_token_capacity == 544 and score_capacity == 544 and
+        qualified_heads and r.num_heads == 16 and contiguousVectorAttentionCapacity(r.physical_token_capacity, score_capacity) and
         r.value_format == 2 and r.value_row_bytes % 8 == 0 and value_addr % 8 == 0;
 }
 
@@ -11158,8 +11162,8 @@ pub const KernelModule = struct {
         if (plan.launch.grid != .batch_query_heads_by_splits or consume_launch.grid != expected_consume_grid) {
             return error.InvalidCudaState;
         }
-        const vector_score = if (warp_value != null and r.block_count == 0 and r.physical_token_capacity == 544 and
-            score_capacity_u32 == 544 and r.num_heads == 16 and r.format == 2 and
+        const vector_score = if (warp_value != null and r.block_count == 0 and
+            contiguousVectorAttentionCapacity(r.physical_token_capacity, score_capacity_u32) and r.num_heads == 16 and r.format == 2 and
             r.q.ptr % 32 == 0 and r.k.ptr % 16 == 0 and r.key_row_bytes % 16 == 0 and
             platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VECTOR_SCORE", true))
             switch (r.head_dim) {
@@ -22476,6 +22480,15 @@ test "GB10 A4B paged score prework selects measured local and global F16 layouts
     try std.testing.expect(fourColumnValueEligible(request, 544, 8));
     try std.testing.expect(!fourColumnValueEligible(request, 1024, 8));
     try std.testing.expect(!fourColumnValueEligible(request, 544, 4));
+    request.physical_token_capacity = 160;
+    request.kv_seq_len = 157;
+    try std.testing.expect(fourColumnValueEligible(request, 160, 8));
+    try std.testing.expect(!fourColumnValueEligible(request, 544, 8));
+    request.physical_token_capacity = 48;
+    request.kv_seq_len = 45;
+    try std.testing.expect(!fourColumnValueEligible(request, 48, 8));
+    request.physical_token_capacity = 544;
+    request.kv_seq_len = 540;
     request.head_dim = 512;
     try std.testing.expect(!fourColumnValueEligible(request, 544, 8));
     request.num_kv_heads = 2;
