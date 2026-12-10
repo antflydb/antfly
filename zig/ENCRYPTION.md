@@ -3334,8 +3334,14 @@ normalizes a CREATE definition, selects enrolled data roots using the
 placement planner, and advances preparation. A retry of the same
 definition resumes the durable voter roster. If too few eligible stores
 have both verifier keys, the coordinator leaves the name unreserved.
-Public CREATE still needs to consume the resulting proof and atomically
-admit the prepared storage to the serving route.
+A node-local writer can reopen the prepared primary with the exact
+namespace, schema and range for ordered Raft apply. It requires the
+durable Raft authority and existing encrypted envelopes for both
+the primary and its change journal. The journal has its own directory
+key and wrapping scope. A prepared directory from an earlier draft
+without a journal envelope needs an explicit rebuild or migration before
+writer admission. Public CREATE still needs to consume the resulting
+proof and atomically admit the prepared writer to the serving route.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

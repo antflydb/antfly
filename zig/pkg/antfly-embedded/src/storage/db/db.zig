@@ -804,6 +804,7 @@ pub const OpenOptions = struct {
     capacity_source: ?types.RepairCapacitySource = null,
     change_journal_backend: ?change_journal_mod.StorageBackend = null,
     change_journal_storage: ?lsm_backend_mod.Storage = null,
+    change_journal_directory_key: ?lsm_backend_mod.DirectoryKey = null,
     index_backends: db_config.IndexBackendOptions = .{},
     index_base_path: ?[]const u8 = null,
     index_open_parallelism: ?usize = null,
@@ -4324,7 +4325,8 @@ pub const DB = struct {
                     return error.InvalidSqlRelationPersistence;
             } else if (opts.sql_persistence_context != null or opts.persistence_boot != null)
                 return error.InvalidSqlRelationPersistence;
-            if (opts.require_existing_catalog and (opts.identity_namespace == null or opts.online_source_authority == null or opts.table_storage != null or
+            if (opts.require_existing_catalog and (opts.identity_namespace == null or opts.online_source_authority == null or
+                (opts.table_storage != null and opts.managed_primary_binding == null) or
                 opts.schema_before_index_load != null or opts.initial_owner_range != null or opts.initial_child_bootstrap != null)) return error.InvalidArgument;
             if (opts.initial_child_bootstrap) |bootstrap| {
                 try bootstrap.validate();
@@ -4514,7 +4516,7 @@ pub const DB = struct {
             if (stored_settings) |settings| {
                 try requirePrimaryPolicy(settings, admitted_primary_policy);
             } else if (admitted_primary_policy != null) {
-                if (openModeRequiresReadOnlyBackends(opts.open_mode)) return error.MissingTableStorageSettings;
+                if (opts.require_existing_catalog or openModeRequiresReadOnlyBackends(opts.open_mode)) return error.MissingTableStorageSettings;
                 if (try storeHasUserDataBounded(&opened_primary.store)) return error.ImmutableTableStorageSettings;
             }
             // Process-owned row durability is a property of the physical
@@ -4586,10 +4588,12 @@ pub const DB = struct {
                 resolved_config.primary_lsm_storage,
                 opts.change_journal_backend,
                 opts.change_journal_storage,
+                opts.change_journal_directory_key,
+                effective_primary_backend == .lsm and effective_primary_backend.lsm.backend.create_if_missing,
                 resolved_config.index_backends,
                 opened_primary,
                 opts.identity_namespace,
-                opts.sql_persistence != null,
+                opts.sql_persistence != null or (admitted_primary_policy != null and opts.initial_owner_range != null),
                 if (opts.sql_persistence == null and opts.prefer_existing_identity_namespace) .use_existing else .reject,
                 opts.index_repair_checkpoint_storage,
                 opts.lsm_root_generation,

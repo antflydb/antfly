@@ -3577,6 +3577,8 @@ pub fn openCoreResourcesFromPrimaryStore(
     primary_lsm_storage: ?lsm_backend_mod.Storage,
     change_journal_backend: ?change_journal_mod.StorageBackend,
     change_journal_storage: ?lsm_backend_mod.Storage,
+    change_journal_directory_key: ?lsm_backend_mod.DirectoryKey,
+    create_managed_storage: bool,
     index_backends: IndexBackendOptions,
     opened_primary: OpenedPrimaryStore,
     configured_identity_namespace: ?doc_identity.Namespace,
@@ -3684,6 +3686,11 @@ pub fn openCoreResourcesFromPrimaryStore(
         read_only,
     );
     journal_options.lsm_options.wal_enabled = row_wal_enabled;
+    if (change_journal_directory_key) |directory_key| {
+        if (journal_options.backend != .lsm) return error.InvalidPrimaryKeyPolicyBinding;
+        journal_options.lsm_options.directory_key = directory_key;
+        journal_options.lsm_options.backend.create_if_missing = create_managed_storage;
+    }
     change_journal.* = try change_journal_mod.Journal.open(change_journal_path_z, journal_options);
     errdefer {
         change_journal.close();

@@ -3938,23 +3938,63 @@ pub fn dataApplyStoreOpenManaged(
     return openDataApplyStore(&request.base, request, null, out_store);
 }
 
+const native_primary = @import("../storage/native_primary_prepare.zig");
+
+fn nativePrimaryRequestValid(request: *const kernel_owner_abi.NativePrimaryPrepareRequest) bool {
+    if (request.create > 1) return false;
+    for ([_]kernel_owner_abi.BorrowedBytes{ request.path, request.keyring_path }) |path| {
+        if (path.ptr == null or path.len == 0 or path.len >= std.fs.max_path_bytes or
+            std.mem.indexOfScalar(u8, path.slice(), 0) != null) return false;
+    }
+    return borrowedBytesValid(request.range_start) and borrowedBytesValid(request.range_end) and
+        borrowedBytesValid(request.schema_json);
+}
+
 pub fn nativePrimaryPrepare(
     request: *const kernel_owner_abi.NativePrimaryPrepareRequest,
 ) callconv(.c) kernel_owner_abi.Status {
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
-    if (request.create > 1) return .invalid_argument;
-    for ([_]kernel_owner_abi.BorrowedBytes{ request.path, request.keyring_path }) |path| {
-        if (path.ptr == null or path.len == 0 or path.len >= std.fs.max_path_bytes or
-            std.mem.indexOfScalar(u8, path.slice(), 0) != null) return .invalid_argument;
-    }
-    if (!borrowedBytesValid(request.range_start) or !borrowedBytesValid(request.range_end) or
-        !borrowedBytesValid(request.schema_json)) return .invalid_argument;
+    if (!nativePrimaryRequestValid(request)) return .invalid_argument;
     const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
     context.acquire();
     defer context.release();
-    @import("../storage/native_primary_prepare.zig").prepare(std.heap.c_allocator, context.backend_runtime.ptr(), request) catch |err|
-        return storageOwnerStatusFromError(err);
+    native_primary.prepare(std.heap.c_allocator, context.backend_runtime.ptr(), request) catch |err|
+        return nativePrimaryStatus(err);
     return .ok;
+}
+
+fn nativePrimaryStatus(err: anyerror) kernel_owner_abi.Status {
+    return switch (err) {
+        error.InvalidPrimaryKeyPolicyBinding => .invalid_argument,
+        else => storageOwnerStatusFromError(err),
+    };
+}
+
+pub fn nativePrimaryOpen(
+    request: *const kernel_owner_abi.NativePrimaryOpenRequest,
+    out_owner: *?*anyopaque,
+) callconv(.c) kernel_owner_abi.Status {
+    out_owner.* = null;
+    const primary = &request.primary;
+    if (primary.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (!nativePrimaryRequestValid(primary) or primary.create != 0 or
+        !borrowedBytesValid(request.table_name) or request.table_name.len == 0 or
+        request.lsm_root_generation == 0) return .invalid_argument;
+    const context = asStorageOwnerContext(primary.context) orelse return .invalid_argument;
+    if (context.lite_backend != null) return .invalid_argument;
+    return storageOwnerOpenImpl(&.{
+        .context = primary.context,
+        .path = primary.path,
+        .table_name = request.table_name,
+        .group_id = primary.group_id,
+        .lsm_root_generation = request.lsm_root_generation,
+        .has_identity_namespace = 1,
+        .identity_table_id = primary.table_id,
+        .identity_shard_id = primary.shard_id,
+        .identity_range_id = primary.range_id,
+        .historical_raft_apply = 1,
+        .catalog_mode = .durable_only,
+    }, primary, out_owner);
 }
 
 pub fn dataApplyStoreOpenScoped(
@@ -5174,6 +5214,14 @@ pub fn storageOwnerOpen(
     request: *const kernel_owner_abi.OpenRequest,
     out_owner: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
+    return storageOwnerOpenImpl(request, null, out_owner);
+}
+
+fn storageOwnerOpenImpl(
+    request: *const kernel_owner_abi.OpenRequest,
+    primary: ?*const kernel_owner_abi.NativePrimaryPrepareRequest,
+    out_owner: *?*anyopaque,
+) kernel_owner_abi.Status {
     out_owner.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const lifetime_recovery = request.catalog_mode == .lifetime_recovery;
@@ -5415,6 +5463,16 @@ pub fn storageOwnerOpen(
             .deadline_ns = if (request.initial_range_control.has_execution_deadline != 0) request.initial_range_control.execution_deadline_ns else null,
         };
     } else if (request.initial_range_start.len != 0 or request.initial_range_end.len != 0) return .invalid_argument;
+    const primary_keys = if (primary) |selected| keys: {
+        const io = owner_context.?.backend_runtime.ptr().filesystemIo() orelse
+            return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
+        break :keys native_primary.Keys.init(alloc, io, selected) catch |err| return storageOwnerStatusFromError(err);
+    } else null;
+    defer if (!success) if (primary_keys) |keys| keys.deinit(alloc);
+    if (primary_keys) |keys| {
+        keys.configure(&open_options, false);
+        open_options.start_independent_maintenance = false;
+    }
     if (owner_context) |context| if (context.lite_backend) |*backend|
         backend.configureDbOpenOptionsForNamespace(&open_options, path) catch |err|
             return storageOwnerStatusFromError(err);
@@ -5456,6 +5514,7 @@ pub fn storageOwnerOpen(
     handle.* = .{
         .alloc = alloc,
         .db = db_mod.DB.open(alloc, path, open_options) catch |err| {
+            if (primary != null) return nativePrimaryStatus(err);
             // A descriptor captured before structural reconciliation can outlive
             // the owner that installed a newer durable schema. Reject the stale
             // open without making Raft apply fatal; its next attempt reloads the
@@ -5479,11 +5538,14 @@ pub fn storageOwnerOpen(
         .storage_owner_context = owner_context,
         .storage_owner_transaction_recovery = recovery,
         .storage_owner_runtime_hooks = runtime_hooks,
+        .storage_owner_native_primary_keys = primary_keys,
         .server_cleanup = cleanupServerHandle,
         .server_context_release = releaseServerContext,
         .storage_owner_target_observer = request.target_observer,
     };
     defer if (!success) handle.db.close();
+    if (primary) |selected| native_primary.requirePrepared(alloc, &handle.db, selected) catch |err|
+        return nativePrimaryStatus(err);
     handle.db.local_execution.sql_preparation_secret = owned_sql_secret orelse owned_policy_secret;
     handle.db.local_execution.sql_preparation_issuer = owned_sql_issuer orelse owned_policy_issuer;
     handle.db.local_execution.row_policy_authority_secret = owned_policy_secret;
@@ -10901,6 +10963,10 @@ pub fn storageOwnerMergeCleanupKeysPage(owner_ptr: ?*anyopaque, request: *const 
 }
 
 pub fn cleanupServerHandle(handle: *Handle) void {
+    if (handle.storage_owner_native_primary_keys) |ptr| {
+        const keys: *native_primary.Keys = @ptrCast(@alignCast(ptr));
+        keys.deinit(handle.alloc);
+    }
     if (asStorageOwnerContext(handle.storage_owner_context)) |context| context.removeLifetimeOwner(handle);
     if (handle.storage_owner_transaction_recovery) |context_ptr| {
         const recovery: *StorageOwnerTransactionRecovery = @ptrCast(@alignCast(context_ptr));

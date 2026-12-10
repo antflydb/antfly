@@ -423,6 +423,12 @@ pub const Owner = struct {
         return .{ .handle = handle orelse return error.StorageKernelFailure };
     }
 
+    pub fn openNativePrimary(request: abi.NativePrimaryOpenRequest) !Owner {
+        var handle: ?*anyopaque = null;
+        try statusToError(abi.antfly_native_primary_open(&request, &handle));
+        return .{ .handle = handle orelse return error.StorageKernelFailure };
+    }
+
     /// Runs one complete local split/merge phase while both opaque owners are
     /// borrowed by the caller. `apply_store` is optional; a null handle asks
     /// the provider to open the phase-local projection store itself.

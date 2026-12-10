@@ -1916,6 +1916,7 @@ test "compiled native primary preparation verifies its encrypted binding on reop
 
     try client.statusToError(abi.antfly_native_primary_prepare(&request));
     try std.testing.expectEqual(.file, (try tmp.dir.statFile(io, "primary/directory.key", .{})).kind);
+    try std.testing.expectEqual(.file, (try tmp.dir.statFile(io, "primary/change_journal/directory.key", .{})).kind);
     try std.testing.expect(abi.antfly_native_primary_prepare(&request) != .ok);
     request.create = 0;
     try client.statusToError(abi.antfly_native_primary_prepare(&request));
@@ -1930,6 +1931,68 @@ test "compiled native primary preparation verifies its encrypted binding on reop
     bad.schema_json = .fromSlice("{ }");
     try std.testing.expect(abi.antfly_native_primary_prepare(&bad) != .ok);
     try client.statusToError(abi.antfly_native_primary_prepare(&request));
+
+    const open: abi.NativePrimaryOpenRequest = .{
+        .primary = request,
+        .table_name = .fromSlice("encrypted-docs"),
+        .lsm_root_generation = 1,
+    };
+    var wrong = open;
+    wrong.primary.schema_json = .fromSlice("{ }");
+    var missing_owner: ?*anyopaque = null;
+    try std.testing.expect(abi.antfly_native_primary_open(&wrong, &missing_owner) != .ok);
+    try std.testing.expect(missing_owner == null);
+    const absent_path = try std.fs.path.join(a, &.{ root, "missing-native-primary" });
+    defer a.free(absent_path);
+    wrong = open;
+    wrong.primary.path = .fromSlice(absent_path);
+    try std.testing.expect(abi.antfly_native_primary_open(&wrong, &missing_owner) != .ok);
+    try std.testing.expect(missing_owner == null);
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "missing-native-primary", .{}));
+
+    const batch_api = @import("antfly_local_sources").api_internal_batch;
+    const doc_key = "b-sensitive-primary-key";
+    const batch = try batch_api.encodeBatchRequest(a, .{ .writes = &.{.{ .key = doc_key, .value = "{\"v\":\"secret-ordered-primary-record\"}" }} });
+    defer a.free(batch);
+    {
+        var writer = try client.Owner.openNativePrimary(open);
+        defer writer.deinit();
+        var inserted = try applyCommittedOwnerEntry(&writer, "encrypted-docs", batch, 3, 11);
+        defer inserted.deinit();
+        try writer.waitForSync("encrypted-docs", .write);
+    }
+    {
+        var writer = try client.Owner.openNativePrimary(open);
+        defer writer.deinit();
+        var replay = try applyCommittedOwnerEntry(&writer, "encrypted-docs", batch, 3, 11);
+        defer replay.deinit();
+        var row = try writer.lookupJson("encrypted-docs", "{\"key\":\"b-sensitive-primary-key\"}");
+        defer row.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, row.bytes(), "secret-ordered-primary-record") != null);
+        const altered = try batch_api.encodeBatchRequest(a, .{ .writes = &.{.{ .key = doc_key, .value = "{\"v\":\"changed\"}" }} });
+        defer a.free(altered);
+        try std.testing.expectError(error.ConflictingOrderedApplyReceipt, applyCommittedOwnerEntry(&writer, "encrypted-docs", altered, 4, 11));
+    }
+
+    const envelope = "primary/change_journal/directory.key";
+    const moved_envelope = "primary/change_journal/directory.key.saved";
+    try tmp.dir.rename(envelope, tmp.dir, moved_envelope, io);
+    try std.testing.expectError(error.LsmDirectoryKeyMissing, client.Owner.openNativePrimary(open));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, envelope, .{}));
+    try tmp.dir.rename(moved_envelope, tmp.dir, envelope, io);
+
+    var tree = try tmp.dir.openDir(io, "primary", .{ .iterate = true });
+    defer tree.close(io);
+    var files = try tree.walk(a);
+    defer files.deinit();
+    while (try files.next(io)) |file| {
+        if (file.kind != .file) continue;
+        const bytes = try file.dir.readFileAlloc(io, file.basename, a, .limited(16 * 1024 * 1024));
+        defer a.free(bytes);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "b-sensitive-primary-key") == null);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "secret-ordered-primary-record") == null);
+    }
 }
 
 test "opaque WAL copies managed credentials and refuses plaintext fallback" {

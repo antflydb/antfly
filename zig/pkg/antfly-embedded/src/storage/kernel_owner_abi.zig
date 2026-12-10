@@ -461,6 +461,13 @@ pub const NativePrimaryPrepareRequest = extern struct {
     schema_json: BorrowedBytes,
 };
 
+/// Open the exact prepared directory as an ordered data-Raft writer.
+pub const NativePrimaryOpenRequest = extern struct {
+    primary: NativePrimaryPrepareRequest,
+    table_name: BorrowedBytes,
+    lsm_root_generation: u64,
+};
+
 /// Separate symbol and request keep previously compiled owners from accepting
 /// a projected store while silently discarding its transfer authority.
 pub const ScopedDataApplyOpenRequest = extern struct {
@@ -2495,6 +2502,11 @@ pub extern fn antfly_data_apply_store_open_managed(
 
 pub extern fn antfly_native_primary_prepare(
     request: *const NativePrimaryPrepareRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_native_primary_open(
+    request: *const NativePrimaryOpenRequest,
+    out_owner: *?*anyopaque,
 ) callconv(.c) Status;
 
 pub extern fn antfly_data_apply_store_open_scoped(
