@@ -22488,9 +22488,8 @@ pub const ApiHttpServer = struct {
                 if (raw_frontier != .string) return error.InvalidDependencyState;
                 const frontier = try std.json.parseFromSliceLeaky(std.json.Value, a, raw_frontier.string, .{});
                 if (frontier != .object) return error.InvalidDependencyState;
-                var rows: [sources.max_sources]store.BoundSourceRow = undefined;
-                if ((try store.directDocumentRows(manifest, frontier.object, &declaration, owner.table_id, &rows)) == null)
-                    return false;
+                const rows = (try store.exactProducerRowsAlloc(a, manifest, frontier.object, &declaration, owner.table_id)) orelse return false;
+                a.free(rows);
             }
             return true;
         }

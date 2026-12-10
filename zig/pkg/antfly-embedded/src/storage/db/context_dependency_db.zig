@@ -252,11 +252,11 @@ const InputAudience = struct {
 
     fn addRows(self: *InputAudience, a: Allocator, fields: std.json.ObjectMap, declaration: *const ctx.Config, frontier: std.json.ObjectMap) !void {
         if (!self.rows_complete or !self.complete) return;
-        var rows: [ctx.max_sources]store.BoundSourceRow = undefined;
-        const proven_rows = (try store.directDocumentRows(fields, frontier, declaration, self.own_table_id, &rows)) orelse {
+        const proven_rows = (try store.exactProducerRowsAlloc(a, fields, frontier, declaration, self.own_table_id)) orelse {
             self.rows_complete = false;
             return;
         };
+        defer a.free(proven_rows);
         try self.appendRows(a, proven_rows);
         if (self.rows_complete) try self.appendRows(a, try store.manifestInheritedRowsAlloc(a, fields));
     }
@@ -323,7 +323,7 @@ const InputAudience = struct {
         // Reproducing the direct scope requires the declaration bound to
         // this output and no unrecorded auxiliary producer inputs.
         if (cfg.context_sources_json.len == 0 or cfg.source_artifact_name.len != 0 or
-            cfg.neighbor_context_json.len != 0 or cfg.prior_context_json.len != 0)
+            cfg.neighbor_context_json.len != 0 or cfg.prior_context_json.len != 0 or cfg.group_source_json.len != 0)
         {
             if (inherited == null) self.complete = false;
             self.rows_complete = false;
@@ -379,7 +379,7 @@ test "artifact input capture qualifies the source audience of the exact bytes" {
     , "");
     defer declaration.deinit();
     @constCast(&declaration.sources[0]).table_id = "srv:10";
-    const config = .{ .name = "summary", .context_sources_json = try declaration.canonicalJsonAlloc(a), .source_artifact_name = "", .neighbor_context_json = "", .prior_context_json = "" };
+    const config = .{ .name = "summary", .context_sources_json = try declaration.canonicalJsonAlloc(a), .source_artifact_name = "", .neighbor_context_json = "", .prior_context_json = "", .group_source_json = "" };
     const payload = "bound source input";
     var digest: store.Digest = undefined;
     std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});

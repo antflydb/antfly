@@ -800,6 +800,183 @@ pub fn directDocumentRows(manifest: std.json.ObjectMap, frontier: std.json.Objec
     return rows;
 }
 
+/// Qualify a producer whose complete set of inputs can be authorized by row.
+/// The caller has already joined the manifest to the output and declaration.
+/// Unordered live queries either consume every match or fail in the resolver.
+/// Ranked, ordered, and traversal sources require different evidence.
+pub fn exactProducerRowsAlloc(a: Allocator, manifest: std.json.ObjectMap, frontier: std.json.ObjectMap, declaration: *const ctx.Config, own_table_id: u64) !?[]BoundSourceRow {
+    for (declaration.sources) |source| {
+        if (source.kind == .query) break;
+    } else {
+        var rows: [ctx.max_sources]BoundSourceRow = undefined;
+        const direct = (try directDocumentRows(manifest, frontier, declaration, own_table_id, &rows)) orelse return null;
+        return try a.dupe(BoundSourceRow, direct);
+    }
+
+    const exact_inheritance = manifest.contains("inherited_rows");
+    if (manifest.contains("inherited_source_table_ids") and !exact_inheritance) return null;
+    const absent = manifest.get("absent") orelse return error.InvalidDependencyState;
+    const queries = manifest.get("queries") orelse return error.InvalidDependencyState;
+    const inputs = manifest.get("inputs") orelse return error.InvalidDependencyState;
+    if (absent != .array or queries != .array or inputs != .array) return error.InvalidDependencyState;
+    if (absent.array.items.len != 0 or inputs.array.items.len == 0 or inputs.array.items.len > max_inherited_rows)
+        return null;
+    if (declaration.sources.len > ctx.max_sources or queries.array.items.len > declaration.sources.len)
+        return error.InvalidDependencyState;
+
+    const SourceProof = struct {
+        table: []const u8 = "",
+        expected: ?Digest = null,
+        remaining: usize = 0,
+        membership: Sha256 = Sha256.init(.{}),
+        last_key: ?[]const u8 = null,
+    };
+    var own_buf: [max_server_table_identity_len]u8 = undefined;
+    const own = formatServerTableIdentity(&own_buf, own_table_id);
+    var proofs: [ctx.max_sources]SourceProof = undefined;
+    for (declaration.sources, proofs[0..declaration.sources.len]) |source, *proof| {
+        switch (source.kind) {
+            .document => if (source.artifact_names.len != 0 and !exact_inheritance) return null,
+            .query => if (!source.isLive() or source.order_by != null or source.artifact_names.len != 0) return null,
+            else => return null,
+        }
+        proof.* = .{ .table = if (source.table_id.len == 0) own else source.table_id };
+        if (parseServerTableIdentity(proof.table) == null or !frontier.contains(proof.table)) return null;
+        if (source.kind == .document) proof.remaining = 1;
+    }
+    for (frontier.keys(), frontier.values()) |table, position| {
+        if (position != .string) return error.InvalidDependencyState;
+        for (proofs[0..declaration.sources.len]) |proof| {
+            if (std.mem.eql(u8, table, proof.table)) break;
+        } else return null;
+    }
+
+    for (queries.array.items) |entry| {
+        if (entry != .object) return error.InvalidDependencyState;
+        const index = try manifestSourceIndex(entry.object, declaration.sources);
+        const source = declaration.sources[index];
+        const proof = &proofs[index];
+        const count = entry.object.get("member_count") orelse return error.InvalidDependencyState;
+        const complete = entry.object.get("complete") orelse return error.InvalidDependencyState;
+        if (count != .integer or complete != .bool or source.kind != .query or proof.expected != null or
+            !std.mem.eql(u8, try proofString(entry.object, "table_id"), proof.table))
+            return error.InvalidDependencyState;
+        if (!complete.bool or count.integer <= 0 or count.integer > source.max_documents) return null;
+        _ = parseRevision(try proofString(entry.object, "query_identity")) orelse return error.InvalidDependencyState;
+        proof.expected = parseRevision(try proofString(entry.object, "membership")) orelse return error.InvalidDependencyState;
+        proof.remaining = @intCast(count.integer);
+    }
+
+    const rows = try a.alloc(BoundSourceRow, inputs.array.items.len);
+    var qualified = false;
+    defer if (!qualified) a.free(rows);
+    var key_bytes: usize = 0;
+    for (inputs.array.items, rows) |input, *row| {
+        const digest = (try manifestRowDigest(input)) orelse return null;
+        const index = try manifestSourceIndex(input.object, declaration.sources);
+        const proof = &proofs[index];
+        const table = try proofString(input.object, "table_id");
+        const key = try proofString(input.object, "key");
+        if (!std.mem.eql(u8, table, proof.table) or key.len == 0 or proof.remaining == 0) return null;
+        key_bytes +|= key.len;
+        if (key_bytes > max_inherited_row_key_bytes) return null;
+        if (proof.expected != null) {
+            if (proof.last_key) |last| if (!std.mem.lessThan(u8, last, key)) return null;
+            const revision = parseRevision(try proofString(input.object, "revision")) orelse return error.InvalidDependencyState;
+            hashMembershipEntry(&proof.membership, key, revision);
+            proof.last_key = key;
+        }
+        proof.remaining -= 1;
+        row.* = .{ .table_id = table, .key = key, .row_digest = digest };
+    }
+    for (declaration.sources, proofs[0..declaration.sources.len]) |source, *proof| {
+        if (proof.remaining != 0) return null;
+        if (source.kind == .query) {
+            const expected = proof.expected orelse return null;
+            if (!std.mem.eql(u8, &expected, &proof.membership.finalResult())) return null;
+        }
+    }
+    qualified = true;
+    return rows;
+}
+
+fn proofString(object: std.json.ObjectMap, field: []const u8) ![]const u8 {
+    const value = object.get(field) orelse return error.InvalidDependencyState;
+    if (value != .string) return error.InvalidDependencyState;
+    return value.string;
+}
+
+fn manifestSourceIndex(object: std.json.ObjectMap, sources: []const ctx.Source) !usize {
+    const name = try proofString(object, "source");
+    for (sources, 0..) |source, i| {
+        if (std.mem.eql(u8, source.name, name)) return i;
+    }
+    return error.InvalidDependencyState;
+}
+
+test "artifact producer row evidence verifies exhaustive query membership" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const declaration: ctx.Config = .{
+        .arena = undefined,
+        .refresh = .{},
+        .sources = &.{
+            .{ .name = "target", .kind = .document, .table_id = "srv:1" },
+            .{ .name = "members", .kind = .query, .table_id = "srv:2" },
+        },
+    };
+    const members = [_]ctx.ConsumedInput{
+        .{ .key = "alpha", .projection = "{\"body\":\"one\"}" },
+        .{ .key = "beta", .projection = "{\"body\":\"two\"}" },
+    };
+    const inputs = [_]ManifestInput{
+        .{ .source = "target", .table_id = "srv:1", .key = "doc", .revision = @splat(9), .row_digest = @splat(3) },
+        .{ .source = "members", .table_id = "srv:2", .key = members[0].key, .revision = members[0].revision(), .row_digest = @splat(4) },
+        .{ .source = "members", .table_id = "srv:2", .key = members[1].key, .revision = members[1].revision(), .row_digest = @splat(5) },
+    };
+    const queries = [_]ManifestQuery{.{
+        .source = "members",
+        .table_id = "srv:2",
+        .query_identity = @splat(7),
+        .member_count = members.len,
+        .membership = membershipDigest(&members),
+    }};
+    const frontier = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"srv:1\":\"1\",\"srv:2\":\"2\"}", .{});
+    const original = try encodeManifestAlloc(a, .{
+        .version = 1,
+        .generation = 1,
+        .input_fingerprint = @splat(1),
+        .config_digest = declaration.digest(),
+        .output_digest = @splat(8),
+        .published_at_ms = 1,
+        .inputs = &inputs,
+        .queries = &queries,
+    });
+    var manifest = try decodeManifestAlloc(a, original);
+    defer manifest.deinit();
+    var fields = manifest.value().object;
+    const rows = (try exactProducerRowsAlloc(a, fields, frontier.object, &declaration, 1)).?;
+    try testing.expectEqual(@as(usize, 3), rows.len);
+    try testing.expectEqualStrings("beta", rows[2].key);
+    try testing.expectEqual(inputs[2].row_digest.?, rows[2].row_digest);
+
+    const full = fields.get("inputs").?.array;
+    var entries = full;
+    entries.items = entries.items[0..2];
+    try fields.put(a, "inputs", .{ .array = entries });
+    try testing.expect((try exactProducerRowsAlloc(a, fields, frontier.object, &declaration, 1)) == null);
+
+    try fields.put(a, "inputs", .{ .array = full });
+    const query = fields.get("queries").?.array.items;
+    try query[0].object.put(a, "complete", .{ .bool = false });
+    try testing.expect((try exactProducerRowsAlloc(a, fields, frontier.object, &declaration, 1)) == null);
+    try query[0].object.put(a, "complete", .{ .bool = true });
+    const wrong_revision = "sha256:" ++ std.fmt.bytesToHex(@as(Digest, @splat(0)), .lower);
+    try full.items[2].object.put(a, "revision", .{ .string = wrong_revision });
+    try testing.expect((try exactProducerRowsAlloc(a, fields, frontier.object, &declaration, 1)) == null);
+}
+
 pub const ManifestQuery = struct {
     source: []const u8,
     table_id: []const u8,
@@ -1276,14 +1453,14 @@ pub fn publicationAudienceQualified(alloc: Allocator, reader: Reader, artifact: 
 
 pub fn membershipDigest(members: []const ctx.ConsumedInput) Digest {
     var h = Sha256.init(.{});
-    for (members) |m| {
-        h.update(m.key);
-        h.update(&.{0});
-        h.update(&m.revision());
-    }
-    var out: Digest = undefined;
-    h.final(&out);
-    return out;
+    for (members) |m| hashMembershipEntry(&h, m.key, m.revision());
+    return h.finalResult();
+}
+
+fn hashMembershipEntry(hash: *Sha256, key: []const u8, revision: Digest) void {
+    hash.update(key);
+    hash.update(&.{0});
+    hash.update(&revision);
 }
 
 // ---------------------------------------------------------------------------

@@ -575,6 +575,7 @@ def test_artifact_row_filter_checks_bound_source_image(
     api.create_table("row_other_sources", {"num_shards": 1})
     source = {
         "org": "one",
+        "visibility": "public",
         "title": "source title",
         "layout": "first",
         "id": "source:1",
@@ -612,7 +613,20 @@ def test_artifact_row_filter_checks_bound_source_image(
         }
         source_reference = "start:1"
     elif source_kind == "query":
-        api.batch_write("row_sources", {"inserts": {"source:1": source}})
+        api.batch_write(
+            "row_sources",
+            {
+                "inserts": {
+                    "source:1": source,
+                    "source:2": {
+                        **source,
+                        "id": "source:2",
+                        "title": "second match",
+                        "visibility": "restricted",
+                    },
+                }
+            },
+        )
         binding = {
             "query": {
                 "table": "row_sources",
@@ -699,7 +713,7 @@ def test_artifact_row_filter_checks_bound_source_image(
         if original:
             break
     assert original is not None
-    assert len(original["inputs"]) == 2
+    assert len(original["inputs"]) == (3 if source_kind == "query" else 2)
     first_input = next(item for item in original["inputs"] if item["key"] == "source:1")
     assert first_input["row_digest"].startswith("sha256:")
     private_params = {
@@ -746,7 +760,8 @@ def test_artifact_row_filter_checks_bound_source_image(
     assert row_response.status_code == 200, row_response.text
     captured = row_response.json()
     assert captured["capture"]["complete"]
-    if source_kind == "document":
+    if source_kind in ("document", "query"):
+        assert captured["rows"] is not None, captured
         assert {
             (row["table_id"], row["key"]): row["row_digest"] for row in captured["rows"]
         } == {
@@ -754,8 +769,7 @@ def test_artifact_row_filter_checks_bound_source_image(
             for item in original["inputs"]
         }
     else:
-        # An exact member image alone does not establish the transitive
-        # membership proof needed to reuse graph or query results.
+        # Visible graph members omit adjacency and traversal inputs.
         assert captured["rows"] is None
     ordinary = requests.get(
         owner_url, headers=headers, params=capture_params("artifact_inputs"), timeout=5
@@ -830,7 +844,7 @@ def test_artifact_row_filter_checks_bound_source_image(
     assert len(report["versions"]) >= 2
     assert "row_digest" not in json.dumps(report)
 
-    if source_kind != "document":
+    if source_kind == "graph":
         return
 
     api.create_table("row_descendants", {"num_shards": 1})
@@ -926,6 +940,15 @@ def test_artifact_row_filter_checks_bound_source_image(
     assert "digest" not in api.get(descendant_projection).get("_artifacts", {})
     missing_grant = api.request_raw("GET", descendant_report_path)
     assert missing_grant.status_code in (403, 404), missing_grant.text
+
+    if source_kind == "query":
+        filter_path = "/auth/v1/users/row_downstream_reader/row-filters/row_sources"
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        api.put(filter_path, {"term": {"visibility": "public"}})
+        _as(api, "row_downstream_reader", "row_downstream_reader")
+        assert "digest" not in api.get(descendant_projection).get("_artifacts", {})
+        _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+        api.put(filter_path, {"term": {"org": "one"}})
 
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.batch_write(
