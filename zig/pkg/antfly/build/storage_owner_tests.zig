@@ -94,10 +94,6 @@ pub fn add(
                     &.{b.fmt("storage.{s}.", .{std.fs.path.stem(test_sources[index])})},
                 .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
             });
-            // This fixture opens a dense owner directly on the executable's main
-            // thread. Match the Debug runtime-open worker's stack on macOS.
-            if (index == 1 and optimize == .debug and target.result.os.tag == .macos)
-                tests.executable.stack_size = 32 * 1024 * 1024;
             tests.executable.root_module.addObject(test_metadata.object);
             if (index == 1) @import("../../../build_support/antfly/test_support.zig").addTestCheckStep(b, tests.object, "antfly-storage-owner-source-check", "Type-check the owning provisioned source tests without emitting their binary");
             runs[index] = tests.run(b);

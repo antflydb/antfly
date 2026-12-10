@@ -146,6 +146,23 @@ test "cold serving document lookups join recovery without enlisting maintenance"
 }
 
 test "query joins cold owner recovery while staged configuration admits an acknowledged batch" {
+    // Cold dense opens use a 32 MiB Debug stack in the embedded runtime.
+    // Mach-O linked test executables can inherit a smaller main-thread stack.
+    if (@import("builtin").os.tag == .macos and @import("builtin").mode == .debug) {
+        const Worker = struct {
+            fn run(result: *anyerror!void) void {
+                result.* = exerciseStagedColdOwnerBatch();
+            }
+        };
+        var result: anyerror!void = undefined;
+        const worker = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Worker.run, .{&result});
+        worker.join();
+        return result;
+    }
+    try exerciseStagedColdOwnerBatch();
+}
+
+fn exerciseStagedColdOwnerBatch() !void {
     const Source = ProvisionedKernelOwnerSource;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
