@@ -500,8 +500,19 @@ pub const SnapshotRetentionOwner = struct {
         var stored = (try self.read(alloc, backend, digest, now_unix_ns)) orelse
             return error.BackupPublicationFenced;
         defer stored.deinit();
-        if (stored.value.expires_at_unix_ns < expires_at_unix_ns)
-            _ = try renewSnapshotRetention(alloc, backend, &stored.value, now_unix_ns, expires_at_unix_ns);
+        if (stored.value.expires_at_unix_ns >= expires_at_unix_ns) return;
+        _ = renewSnapshotRetention(alloc, backend, &stored.value, now_unix_ns, expires_at_unix_ns) catch |err| switch (err) {
+            error.InvalidBackupLease => {
+                // Another worker may have renewed this exact lease to a
+                // later expiration while our read was in flight.
+                const refreshed = (try self.read(alloc, backend, digest, now_unix_ns)) orelse
+                    return error.BackupPublicationFenced;
+                defer refreshed.deinit();
+                if (refreshed.value.expires_at_unix_ns >= expires_at_unix_ns) return;
+                return err;
+            },
+            else => return err,
+        };
     }
 
     pub fn release(self: SnapshotRetentionOwner, alloc: std.mem.Allocator, backend: Backend, digest: []const u8) !void {
@@ -1628,6 +1639,7 @@ const TestFilesystemBackend = struct {
     active_lease_fence: u64 = 0,
     require_active_lease_for_manifest: bool = false,
     fail_next_lease_write: bool = false,
+    concurrent_lease_expiration: ?i128 = null,
     delete_calls: usize = 0,
 
     fn backend(self: *@This()) Backend {
@@ -1847,6 +1859,10 @@ const TestFilesystemBackend = struct {
         expires_at_unix_ns: i128,
     ) !u64 {
         const self: *@This() = @ptrCast(@alignCast(context));
+        if (self.concurrent_lease_expiration) |other_expiration| {
+            self.concurrent_lease_expiration = null;
+            _ = try renewLease(context, lease_path, fencing_token, manifest_sha256, now_unix_ns, other_expiration);
+        }
         if (self.active_lease_fence != fencing_token) return error.BackupPublicationFenced;
         const absolute = try self.pathAlloc(lease_path);
         defer self.alloc.free(absolute);
@@ -2379,7 +2395,8 @@ test "repository publishes resolves and materializes one complete deduplicated s
     defer active.deinit();
     try std.testing.expectEqual(@as(i128, 400), active.value.expires_at_unix_ns);
     try std.testing.expectError(error.BackupPublicationFenced, reopened_owner.value.release(alloc, backend, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"));
-    try reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 25, 800);
+    filesystem.concurrent_lease_expiration = 800;
+    try reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 25, 750);
     try reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 26, 600);
     const extended = (try reopened_owner.value.read(alloc, backend, session.manifest_sha256, 700)).?;
     defer extended.deinit();
