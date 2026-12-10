@@ -1978,8 +1978,11 @@ empty values. Both point reads require the table's read role and at least one
 matching decrypt role when decryption is requested. In pgwire, an
 exact-key query with explicit protected projections requires the
 corresponding role for every protected column it selects. The ordinary
-table write role still governs writes. SQL predicates and derived search
-artifacts need separate support.
+table write role still governs writes. Public SQL projections can combine
+an exact-key predicate with comparisons or null tests on public columns.
+The coordinator evaluates these conditions on the authorized row returned
+by the same replica read. Protected-column predicates, distributed scans
+and derived search artifacts need separate support.
 
 For independently assigned decryption roles, the SQL coordinator delegates
 only the roles needed by the selected columns. It checks every required
