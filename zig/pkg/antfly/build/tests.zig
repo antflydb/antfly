@@ -1853,6 +1853,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "portable accepted-generation proof page reads only canonical sealed decoder metadata",
             "portable restore validates historical rows with their public schema epoch",
             "portable archive accepts long history with a bounded decoded working set",
+            "encrypted positional portable restore reads released AFB1 and AFB2 generations",
             "ordinary portable restore rejects private source graph artifacts",
             "portable merge source copy preserves recorded context audiences",
             "direct portable restore fences context outputs with missing archived audiences",
