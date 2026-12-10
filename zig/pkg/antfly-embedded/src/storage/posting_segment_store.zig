@@ -1448,8 +1448,16 @@ pub const Store = struct {
     }
 
     fn validateSegment(bytes: []const u8, descriptor: posting_wal.Checkpoint.Segment) !posting_segment.Reader {
+        return validateSegmentBytes(bytes, descriptor, false);
+    }
+
+    fn validateMappedSegment(bytes: []const u8, descriptor: posting_wal.Checkpoint.Segment) !posting_segment.Reader {
+        return validateSegmentBytes(bytes, descriptor, true);
+    }
+
+    fn validateSegmentBytes(bytes: []const u8, descriptor: posting_wal.Checkpoint.Segment, mapped: bool) !posting_segment.Reader {
         if (bytes.len > max_segment_bytes) return error.PostingSegmentTooLarge;
-        const reader = try posting_segment.Reader.init(bytes);
+        const reader = try posting_segment.Reader.initWithMappedChecksums(bytes, mapped);
         const checksum = if (descriptor.admission_checksum != 0)
             reader.admissionChecksum()
         else
@@ -1462,7 +1470,7 @@ pub const Store = struct {
     fn readSegmentRetainedFor(self: *Store, descriptor: posting_wal.Checkpoint.Segment) !RetainedSegment {
         const path = try self.segmentPathAlloc(descriptor.generation);
         defer self.alloc.free(path);
-        const mapped = self.storage.mapValidatedImmutableArtifact(self.alloc, path, true, descriptor, posting_segment.Reader, validateSegment) catch |err| switch (err) {
+        const mapped = self.storage.mapValidatedImmutableArtifact(self.alloc, path, true, descriptor, posting_segment.Reader, validateMappedSegment) catch |err| switch (err) {
             error.FileNotFound => return error.MissingPostingSegment,
             error.EmptySegment => return error.CorruptedPostingSegment,
             else => return err,

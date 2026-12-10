@@ -18804,20 +18804,7 @@ pub const HBCIndex = struct {
                         }
                     }
                     if (state.vector_directory) |directory| {
-                        // Newest immutable delta wins, including tombstones.
-                        var segment_index = state.segments.len;
-                        while (segment_index > 1) {
-                            segment_index -= 1;
-                            for (ids, 0..) |id, i| {
-                                if (resolved[i]) continue;
-                                if (try state.segments[segment_index].getValue(id, .vector_metadata)) |bytes| {
-                                    values[i] = bytes;
-                                    resolved[i] = true;
-                                } else if (try state.segments[segment_index].getValue(id, .vector_metadata_tombstone)) |_| {
-                                    resolved[i] = true;
-                                }
-                            }
-                        }
+                        try vectorindex_posting_segment.resolveMetadataDeltas(state.segments[@min(1, state.segments.len)..], ids, values, resolved[0..ids.len]);
                         var missing_ids: [256]u64 = undefined;
                         var positions: [256]usize = undefined;
                         var output: [256]?[]const u8 = undefined;

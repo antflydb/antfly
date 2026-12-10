@@ -129,12 +129,11 @@ const ProjectionRange = struct {
         const len = std.math.cast(usize, self.len) orelse return error.InvalidQuantizedDirectory;
         if (start > bytes.len or len > bytes.len - start) return error.InvalidQuantizedDirectory;
         var crc = Crc32.init();
-        if (mapped) {
-            @import("mapped_checksum_read.zig").advise(bytes[0..start]);
-            @import("mapped_checksum_read.zig").advise(bytes[start + len ..]);
+        for ([_][]const u8{ bytes[0..start], bytes[start + len ..] }) |region| {
+            var hint: @import("mapped_checksum_read.zig").Hint = if (mapped) @import("mapped_checksum_read.zig").advise(region) else .{};
+            defer hint.release();
+            crc.update(region);
         }
-        crc.update(bytes[0..start]);
-        crc.update(bytes[start + len ..]);
         return crc.final();
     }
 };

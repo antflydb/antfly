@@ -523,6 +523,8 @@ pub const Reader = struct {
         if (previous_end != self.root_offset) return error.CorruptedVectorDirectory;
     }
     fn validateBlock(self: Reader, block_index: usize, descriptor_value: Descriptor, verify_data: ?Kind) !void {
+        var block_hint: @import("mapped_checksum_read.zig").Hint = .{};
+        defer block_hint.release();
         var advised_metadata = false;
         if (!isVerified(self.verified_indexes, block_index)) {
             const index = self.indexBytes(descriptor_value);
@@ -533,9 +535,9 @@ pub const Reader = struct {
                 if (verify_data == .metadata and descriptor_value.metadata_count != 0 and
                     descriptor_value.count * @sizeOf(u64) <= extent / 4 and extent <= @import("mapped_checksum_read.zig").max_advice_bytes)
                 {
-                    @import("mapped_checksum_read.zig").advise(self.data[descriptor_value.data_offset..][0..extent]);
+                    block_hint = @import("mapped_checksum_read.zig").advise(self.data[descriptor_value.data_offset..][0..extent]);
                     advised_metadata = true;
-                } else @import("mapped_checksum_read.zig").advise(index);
+                } else block_hint = @import("mapped_checksum_read.zig").advise(index);
             }
             if (Crc32.hash(index) != descriptor_value.index_checksum) return error.VectorDirectoryChecksumMismatch;
             switch (descriptor_value.encoding) {
@@ -602,14 +604,16 @@ pub const Reader = struct {
             switch (kind) {
                 .leaf => if (!isVerified(self.verified_leaf_data, block_index)) {
                     const bytes = self.leafDataBytes(descriptor_value);
-                    if (self.mapped_checksum_reads) @import("mapped_checksum_read.zig").advise(bytes);
+                    var hint: @import("mapped_checksum_read.zig").Hint = if (self.mapped_checksum_reads) @import("mapped_checksum_read.zig").advise(bytes) else .{};
+                    defer hint.release();
                     if (Crc32.hash(bytes) != descriptor_value.data_checksum)
                         return error.VectorDirectoryChecksumMismatch;
                     markVerified(self.verified_leaf_data, block_index);
                 },
                 .metadata => if (!isVerified(self.verified_metadata_data, block_index)) {
                     const bytes = self.metadataDataBytes(descriptor_value);
-                    if (self.mapped_checksum_reads and !advised_metadata) @import("mapped_checksum_read.zig").advise(bytes);
+                    var hint: @import("mapped_checksum_read.zig").Hint = if (self.mapped_checksum_reads and !advised_metadata) @import("mapped_checksum_read.zig").advise(bytes) else .{};
+                    defer hint.release();
                     if (Crc32.hash(bytes) != descriptor_value.metadata_data_checksum)
                         return error.VectorDirectoryChecksumMismatch;
                     markVerified(self.verified_metadata_data, block_index);
