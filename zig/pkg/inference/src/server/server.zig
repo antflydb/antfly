@@ -39670,7 +39670,10 @@ test "Qwen3-VL external GGUF generation serves from its session-owned projector"
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const model_path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_GENERATION_GGUF_DIR") orelse return error.SkipZigTest;
     const allocator = std.heap.smp_allocator;
-    var node = try Node.init(allocator, .{ .models_dir = std.fs.path.dirname(model_path) orelse "." });
+    var node = try Node.init(allocator, .{
+        .models_dir = std.fs.path.dirname(model_path) orelse ".",
+        .process_termination_available = true,
+    });
     defer node.deinit();
     try node.attachIo(std.testing.io);
     try node.warmModel(allocator, .{ .name = model_path, .kind = .generator, .backend = .metal });
