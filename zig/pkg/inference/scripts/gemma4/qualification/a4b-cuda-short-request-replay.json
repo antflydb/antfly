@@ -388,5 +388,37 @@
         "pinned_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa"
       }
     ]
+  },
+  "residency_29_512": {
+    "scope": "One screen on the final package. The large arms explicitly reserve 31 GiB for the A4B profile and 544 KV positions for CUDA graph replay. The packed arm also requests packed dense mirrors, pageable expert planes and both routed Q4 prefill planes. All three native runs generated every frozen ID.",
+    "runs": [
+      {
+        "arm": "default",
+        "frozen_prefix": 512,
+        "decode_ms": 6474,
+        "prefill_ms": 117,
+        "fresh_s": 8.848015264142305
+      },
+      {
+        "arm": "large",
+        "frozen_prefix": 512,
+        "decode_ms": 6474,
+        "prefill_ms": 117,
+        "fresh_s": 8.751739630009979
+      },
+      {
+        "arm": "large-packed",
+        "frozen_prefix": 512,
+        "decode_ms": 6470,
+        "prefill_ms": 117,
+        "fresh_s": 9.167154042981565
+      },
+      {
+        "arm": "pinned",
+        "fresh_s": 9.316485147923231,
+        "decode_ms": 6359.84,
+        "prefill_ms": 215.72
+      }
+    ]
   }
 }

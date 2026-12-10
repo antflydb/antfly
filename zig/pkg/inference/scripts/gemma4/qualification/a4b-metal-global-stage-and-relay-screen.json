@@ -36,7 +36,44 @@
       "routes-5-896.json": 955,
       "routes-6-0.json": 925
     },
-    "history": "The default, 870 and 896 preserved the 32 frozen IDs. Each 448, 768 and 864 trial diverged."
+    "history": "The default, 870 and 896 preserved the 32 frozen IDs. Each 448, 768 and 864 trial diverged.",
+    "ordered_softmax_screen": {
+      "scope": "870/32. The tree variant reads partials in the same binary addition order in each SIMD group and broadcasts its lane-zero total. The tree-max variant additionally accumulates the per-group maximum while writing QK scores. Each injected process replaced the helper in two compiled Metal libraries and preserved every frozen ID.",
+      "prefill_ms_in_run_order": [
+        [
+          "off",
+          921
+        ],
+        [
+          "unchanged_source",
+          921
+        ],
+        [
+          "replicated_tree",
+          922
+        ],
+        [
+          "replicated_tree_and_max",
+          923
+        ],
+        [
+          "replicated_tree_and_max",
+          925
+        ],
+        [
+          "replicated_tree",
+          921
+        ],
+        [
+          "unchanged_source",
+          924
+        ],
+        [
+          "off",
+          918
+        ]
+      ]
+    }
   },
   "relay": {
     "scope": "Transport calibration with 16 activation frames and three runs per coordinator. Each frame checked byte for byte. Stinkbug coordinator excluded because tailnet SSH policy rejected its worker connection.",
