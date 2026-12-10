@@ -4275,6 +4275,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         options: db_types.ArtifactRepairRunOptions,
         lease: ?*Lease = null,
         failure: ?anyerror = null,
+        trace_id: ?u64,
+
+        fn declined(self: *@This(), reason: []const u8) bool {
+            if (self.trace_id) |id| std.log.info("antfly_stall_owner_publication id={d} group={d} reason={s} at_ns={d}", .{
+                id, self.group, reason, platform_time.monotonicNs(),
+            });
+            return false;
+        }
 
         fn admit(ctx: ?*anyopaque) callconv(.c) u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -4290,13 +4298,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             const deadline = self.options.admission_deadline_ns;
             if (d.catalog_observation) |before| {
                 var current = source.loadDescriptorForAdmission(source.alloc, self.group, self.table, source.catalog.budget(deadline), true) catch |err| switch (err) {
-                    error.StorageReadTemporarilyUnavailable => return false,
+                    error.StorageReadTemporarilyUnavailable => return self.declined("catalog_unavailable"),
                     error.CatalogRoutingUnavailable => try source.loadDescriptorWithDeadline(source.alloc, self.group, self.table, deadline),
                     else => return err,
                 };
                 defer current.deinit(source.alloc);
                 if (current.catalog_observation == null or !std.meta.eql(before, current.catalog_observation.?) or
-                    current.generation != d.generation or !current.identity.eql(d.identity)) return false;
+                    current.generation != d.generation or !current.identity.eql(d.identity)) return self.declined("catalog_changed");
             } else {
                 std.debug.assert(self.lease == null);
                 var fresh = try source.loadDescriptorWithDeadline(source.alloc, self.group, self.table, deadline);
@@ -4308,22 +4316,29 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         fn begin(self: *@This()) !bool {
             if (self.options.cancelled()) return error.Canceled;
-            if (self.options.yield_check) |check| if (check.requested()) return false;
+            if (self.options.yield_check) |check| if (check.requested()) return self.declined("foreground_waiter");
             const fence = self.options.startup_publication.?;
-            if (!fence.try_begin(fence.ptr)) return false;
+            if (!fence.try_begin(fence.ptr)) return self.declined("group_admission");
             if (!try self.currentCatalog()) return false;
-            const source = self.source;
-            const d = self.descriptor;
-            if (self.lease) |pin| {
-                if (!source.mutex.tryLock()) return false;
-                defer source.mutex.unlock();
-                const e = pin.entry;
-                if (e.active_users != 1 or e.exclusive_active or e.exclusive_pending or e.catalog_drain_pending or
-                    e.retired or e.closing or e.transient_retirement_pending or !exactApplyDescriptor(e, d.view())) return false;
-                e.exclusive_active = true;
-                pin.exclusive = true;
-            }
+            if (self.lease) |pin| if (self.tryPromote(pin)) |reason| return self.declined(reason);
             return true;
+        }
+
+        // Capture the decision under the registry lock and log after releasing
+        // it. Tracing must not extend admission waits for unrelated groups.
+        fn tryPromote(self: *@This(), pin: *Lease) ?[]const u8 {
+            const source = self.source;
+            if (!source.mutex.tryLock()) return "owner_registry";
+            defer source.mutex.unlock();
+            const e = pin.entry;
+            if (e.active_users != 1) return "other_owner_leases";
+            if (e.exclusive_active or e.exclusive_pending) return "exclusive_owner";
+            if (e.catalog_drain_pending) return "catalog_drain";
+            if (e.retired or e.closing or e.transient_retirement_pending) return "retiring_owner";
+            if (!exactApplyDescriptor(e, self.descriptor.view())) return "owner_descriptor";
+            e.exclusive_active = true;
+            pin.exclusive = true;
+            return null;
         }
     };
 
@@ -4372,6 +4387,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .table = table_name,
             .descriptor = &descriptor,
             .options = repair_options,
+            .trace_id = trace_id,
         };
         if (can_stage and shared == null and concurrentDocumentBatches(self)) {
             const fence = repair_options.startup_publication.?;
