@@ -46,7 +46,7 @@ const compiler = @import("pjrt_compiler.zig");
 const model_runtime = @import("../execution/model_runtime.zig");
 
 fn pjrtExecDebugEnabled() bool {
-    return std.c.getenv("TERMITE_PJRT_EXEC_DEBUG") != null;
+    return std.c.getenv("ANTFLY_PJRT_EXEC_DEBUG") != null;
 }
 
 fn shouldLogPjrtInput(index: usize, total: usize) bool {

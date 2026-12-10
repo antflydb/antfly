@@ -28,6 +28,25 @@ spec.loader.exec_module(regen)
 
 
 class TrainingMathArtifactsTest(unittest.TestCase):
+    def test_checked_in_images_export_every_loader_entry(self):
+        entries = regen.loader_entries()
+        for stem in entries:
+            regen.validate_entries(
+                stem, (regen.ARTIFACTS / f"{stem}.ptx").read_bytes(), entries
+            )
+        renamed = (
+            (regen.ARTIFACTS / "gliner25_training_math.ptx")
+            .read_bytes()
+            .replace(
+                b"termite_gliner25_log_softmax_block_f32",
+                b"antfly_gliner25_log_softmax_block_f32",
+            )
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "termite_gliner25_log_softmax_block_f32"
+        ):
+            regen.validate_entries("gliner25_training_math", renamed, entries)
+
     def test_checked_in_manifest_binds_source_and_ptx(self):
         source = regen.source_bytes()
         ptx = (regen.ARTIFACTS / "gliner25_training_math.ptx").read_bytes()

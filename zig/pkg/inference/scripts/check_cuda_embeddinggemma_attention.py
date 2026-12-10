@@ -38,26 +38,32 @@ class Kernel:
         self.tail = c.c_void_p()
         self.merge = c.c_void_p()
         self.call("cuModuleLoad", c.byref(self.m), c.c_char_p(bytes(artifact)))
-        self.call(
-            "cuModuleGetFunction",
-            c.byref(self.f),
-            self.m,
-            c.c_char_p(b"termite_embedding_gemma2_attention_local_flash_bf16"),
+        self.found(
+            self.lookup(c.byref(self.f), b"embedding_gemma2_attention_local_flash_bf16")
         )
-        result = self.d.cuModuleGetFunction(
-            c.byref(self.merge),
-            self.m,
-            c.c_char_p(b"antfly_attention_split_merge_bf16"),
-        )
+        result = self.lookup(c.byref(self.merge), b"attention_split_merge_bf16")
         if result == 500:  # CUDA_ERROR_NOT_FOUND: original deployment ABI.
             self.merge = None
-            self.call(
-                "cuModuleGetFunction",
-                c.byref(self.tail),
-                self.m,
-                c.c_char_p(b"termite_embedding_gemma2_attention_bf16"),
+            self.found(
+                self.lookup(c.byref(self.tail), b"embedding_gemma2_attention_bf16")
             )
         elif result:
+            raise RuntimeError(("cuModuleGetFunction", result))
+
+    def lookup(self, out, suffix):
+        # Release images built before the rename export termite_ symbols;
+        # resolve each image's own spelling.
+        for prefix in (b"antfly_", b"termite_"):
+            result = self.d.cuModuleGetFunction(
+                out, self.m, c.c_char_p(prefix + suffix)
+            )
+            if result != 500:  # CUDA_ERROR_NOT_FOUND
+                return result
+        return 500
+
+    @staticmethod
+    def found(result):
+        if result:
             raise RuntimeError(("cuModuleGetFunction", result))
 
     def call(self, name, *args):
@@ -68,11 +74,7 @@ class Kernel:
         self.dimension256 = None
         if self.merge is not None:
             function = c.c_void_p()
-            result = self.d.cuModuleGetFunction(
-                c.byref(function),
-                self.m,
-                c.c_char_p(b"antfly_attention_efficient_bf16_hd256"),
-            )
+            result = self.lookup(c.byref(function), b"attention_efficient_bf16_hd256")
             if result == 0:
                 self.dimension256 = function
             elif result != 500:

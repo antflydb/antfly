@@ -306,7 +306,7 @@ def verify_long_video_input(args, env):
             cmd,
             stdout=target,
             stderr=subprocess.STDOUT,
-            env={**env, "TERMITE_GEN_STAGE_DEBUG": "1"},
+            env={**env, "ANTFLY_GEN_STAGE_DEBUG": "1"},
             check=True,
         )
     trace = log.read_text()

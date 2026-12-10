@@ -1,0 +1,86 @@
+--- a/zig/pkg/inference/src/tile/families/native/metal_attention_gqa_split.zig
++++ b/zig/pkg/inference/src/tile/families/native/metal_attention_gqa_split.zig
+@@ -28,6 +28,18 @@
+             \\// Split is innermost so every SIMD lane reads one coalesced float4.
+             \\
+         , .{ .windowed_stage = splitBody(split_stage, "tg.x", split_policy.windowed, false) })),
++
++        \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_hd256_q16_kv8_register_stage)
++        \\
++        ,
++        program.metal(
++            \\    const uint split = tg.z;
++            \\    if (p.q_len != 1u || p.head_dim != 256u || p.num_heads != 16u || p.num_kv_heads != 8u || p.sliding_window != 1024u || p.page_size != 16u || p.format != 3u || p.v_element_bytes != 2u || p.key_row_bytes != 4096u || p.v_row_stride != 2048u || p.has_sinks != 0u || p.softcap != 0.0f) return;
++            \\    if (p.kv_tokens == 0u || schedule.key_chunk != 32u || schedule.max_splits == 0u || schedule.max_splits > 32u || schedule.split_count != min(schedule.max_splits, 1u + (p.kv_tokens - 1u) / 32u) || tg.x != 0u || tg.y >= 8u || split >= schedule.split_count) return;
++            \\    antfly_paged_gqa_split_stage_body<true>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, 0u, tg.y, split, 256u, schedule.split_count);
++            \\}
++            \\
++        ),
+ 
+         \\           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_REDUCE(antfly_paged_attention_kv_decode_gqa_split_reduce)
+         \\
+--- a/zig/pkg/inference/src/backends/metal_kernels.m
++++ b/zig/pkg/inference/src/backends/metal_kernels.m
+@@ -1957,6 +1957,7 @@
+     // Split-K f16 paged GQA candidate. Stage 1 shares each KV head across
+     // Gemma4's four query heads; stage 2 stably merges up to 32 context splits.
+     id<MTLComputePipelineState> attention_decode_gqa_split_stage_pipeline;
++    id<MTLComputePipelineState> windowed_gqa_register_stage;
+     id<MTLComputePipelineState> attention_decode_gqa_split_reduce_pipeline;
+     id<MTLComputePipelineState> lightonocr3_gqa_batch_stage_pipeline;
+     id<MTLComputePipelineState> paged_gqa_register_stage;
+@@ -23078,6 +23079,12 @@
+            "}\n"
+            "// Stage 2 merges split-local (O,S,M) with the global stable softmax.\n"
+            "// Split is innermost so every SIMD lane reads one coalesced float4.\n"
++           ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_STAGE(antfly_paged_gqa_f16_hd256_q16_kv8_register_stage)
++           "    const uint split = tg.z;\n"
++           "    if (p.q_len != 1u || p.head_dim != 256u || p.num_heads != 16u || p.num_kv_heads != 8u || p.sliding_window != 1024u || p.page_size != 16u || p.format != 3u || p.v_element_bytes != 2u || p.key_row_bytes != 4096u || p.v_row_stride != 2048u || p.has_sinks != 0u || p.softcap != 0.0f) return;\n"
++           "    if (p.kv_tokens == 0u || schedule.key_chunk != 32u || schedule.max_splits == 0u || schedule.max_splits > 32u || schedule.split_count != min(schedule.max_splits, 1u + (p.kv_tokens - 1u) / 32u) || tg.x != 0u || tg.y >= 8u || split >= schedule.split_count) return;\n"
++           "    antfly_paged_gqa_split_stage_body<true>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, 0u, tg.y, split, 256u, schedule.split_count);\n"
++           "}\n"
+            ANTFLY_MSL_ABI_PAGED_GQA_SPLIT_REDUCE(antfly_paged_attention_kv_decode_gqa_split_reduce)
+            "    const uint qi = tg.x; const uint h = tg.y; const uint hd = p.head_dim; const uint split_count = schedule.split_count; const bool legacy_geometry = p.num_heads == 8u && (p.num_kv_heads == 1u || p.num_kv_heads == 2u) && ((hd == 256u && p.sliding_window == 512u) || (hd == 512u && p.sliding_window == 0u)); const bool a4b_geometry = p.num_heads == 16u && ((p.num_kv_heads == 8u && hd == 256u && p.sliding_window == 1024u) || (p.num_kv_heads == 2u && hd == 512u && p.sliding_window == 0u)); if (p.kv_tokens == 0u || schedule.max_splits == 0u || schedule.max_splits > 32u || schedule.key_chunk != 32u || schedule.reduce_simdgroups != 8u || split_count == 0u || split_count != min(schedule.max_splits, 1u + (p.kv_tokens - 1u) / schedule.key_chunk) || qi >= p.q_len || h >= p.num_heads || p.q_len == 0u || p.q_len > 2u || (!legacy_geometry && !a4b_geometry)) return;\n"
+            "    antfly_paged_gqa_split_reduce_body(partial_o, output, p, schedule, lane, sgitg, qi, h, hd, split_count);\n"
+@@ -35098,11 +35105,17 @@
+         launch->schedule.variant < ANTFLY_METAL_DECODE_GQA_SPLIT_VARIANT_S8 ||
+         launch->schedule.variant > ANTFLY_METAL_DECODE_GQA_SPLIT_VARIANT_S32 ||
+         launch->shape >= ANTFLY_METAL_DECODE_GQA_SPLIT_SHAPE_COUNT) return failure_code;
+-    antfly_metal_set_compute_pipeline(encoder, (launch->lightonocr3 ? runtime->lightonocr3_gqa_split_stage_pipeline : runtime->attention_decode_gqa_split_stage_pipeline));
++    const bool use_registers = runtime->windowed_gqa_register_stage != nil &&
++        params->q_len == 1u && params->num_heads == 16u && params->num_kv_heads == 8u &&
++        params->head_dim == 256u && params->sliding_window == 1024u && params->page_size == 16u &&
++        params->kv_tokens >= 870u && params->kv_tokens <= 3750u;
++    id<MTLComputePipelineState> stage = launch->lightonocr3 ? runtime->lightonocr3_gqa_split_stage_pipeline : runtime->attention_decode_gqa_split_stage_pipeline;
++    antfly_metal_set_compute_pipeline(encoder, use_registers ? runtime->windowed_gqa_register_stage : stage);
+     [encoder setBuffer:scratch_buffer offset:0 atIndex:5];
+     [encoder setBytes:params length:sizeof(*params) atIndex:6];
+     [encoder setBytes:&launch->params length:sizeof(launch->params) atIndex:7];
+-    [encoder setThreadgroupMemoryLength:ANTFLY_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(params->head_dim) atIndex:0];
++    [encoder setThreadgroupMemoryLength:(use_registers ? ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES :
++        ANTFLY_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(params->head_dim)) atIndex:0];
+     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(params->q_len, params->num_kv_heads, launch->params.split_count), MTLSizeMake(launch->schedule.stage_threads, 1, 1));
+ 
+     const bool needs_explicit_split_barrier = scratch_runtime->active_planned_compute_encoder != encoder ||
+@@ -38939,6 +38952,13 @@
+         if (runtime->decode_gqa_split_enabled) {
+             runtime->attention_decode_gqa_split_stage_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_attention_kv_decode_gqa_split_stage");
+             runtime->attention_decode_gqa_split_reduce_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_attention_kv_decode_gqa_split_reduce");
++            if (precise_library_safe && antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_WINDOWED_GQA_REGISTER_STAGE"))) {
++                id<MTLComputePipelineState> stage = antfly_metal_make_pipeline(device, precise_library,
++                    @"antfly_paged_gqa_f16_hd256_q16_kv8_register_stage");
++                if (stage.threadExecutionWidth == 32u && stage.maxTotalThreadsPerThreadgroup >= ANTFLY_METAL_DECODE_GQA_SPLIT_STAGE_THREADS &&
++                    stage.staticThreadgroupMemoryLength + ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES <= device.maxThreadgroupMemoryLength)
++                    runtime->windowed_gqa_register_stage = stage;
++            }
+             runtime->lightonocr3_gqa_batch_stage_pipeline = antfly_metal_make_pipeline(device, precise_library, @"antfly_lightonocr3_gqa_batch_stage");
+             if (runtime->precise_library_safe && antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_GQA_REGISTER_PARTIALS"))) {
+                 id<MTLComputePipelineState> stage = antfly_metal_make_pipeline(device, precise_library, @"antfly_paged_gqa_f16_hd256_register_partials");
+@@ -39431,6 +39451,7 @@
+     runtime->attention_flash_hd512_paired_heads_pipeline = nil;
+     runtime->attention_decode_gqa_split_stage_pipeline = nil;
+     runtime->attention_decode_gqa_split_reduce_pipeline = nil;
++    runtime->windowed_gqa_register_stage = nil;
+     runtime->lightonocr3_gqa_batch_stage_pipeline = nil;
+     runtime->paged_gqa_register_stage = nil;
+     runtime->lightonocr3_gqa_batch_reduce_pipeline = nil;

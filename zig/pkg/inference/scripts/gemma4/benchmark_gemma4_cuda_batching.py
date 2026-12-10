@@ -167,8 +167,16 @@ def response_summary(response: dict) -> dict:
 
 
 class Server:
-    def __init__(self, args: argparse.Namespace, mode: str, output_dir: pathlib.Path):
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        mode: str,
+        output_dir: pathlib.Path,
+        *,
+        env_overrides: dict[str, str] | None = None,
+    ):
         self.args = args
+        self.env_overrides = dict(env_overrides or ())
         self.mode = mode
         self.output_dir = output_dir
         self.port = choose_port()
@@ -198,7 +206,7 @@ class Server:
             + "\n"
         )
         self.log = (self.output_dir / f"server-{self.mode}.log").open("wb")
-        env = os.environ.copy()
+        env = {**os.environ, **self.env_overrides}
         env.setdefault("ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE", "0")
         env.setdefault("ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK", "0")
         env.pop("ANTFLY_INFERENCE_DISABLE_CONTINUOUS_BATCHING", None)

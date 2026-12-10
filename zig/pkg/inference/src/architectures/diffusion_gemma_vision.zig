@@ -207,7 +207,7 @@ pub fn attend(cb: *const ops.ComputeBackend, a: std.mem.Allocator, query: CT, ke
     // MPS score and value products can use compact rows. The softmax
     // reduction must retain the reference key width for source arithmetic.
     const metal_source = cb.kind() == .metal and mps.active();
-    const physical_mps = metal_source and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_PADDED_VISION_ATTENTION");
+    const physical_mps = metal_source and mps.qualifiedOption("ANTFLY_DIFFUSIONGEMMA_METAL_PADDED_VISION_ATTENTION");
     const extent = if (metal_source) sequence else physical;
     const operand_shape = [3]i64{ @intCast(batch * heads), @intCast(extent), @intCast(dim) };
     const q = try paddedHeads(cb, a, query, batch, sequence, extent, heads, dim);

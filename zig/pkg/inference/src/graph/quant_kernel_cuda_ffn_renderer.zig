@@ -48,9 +48,9 @@ fn q8Acquire(e: *Emitter, comptime g: Geometry, second: bool) !void {
     const row: []const u8 = if (pair) (if (second) "row1" else "row0") else "row";
     const scale_type: []const u8 = if (second or g == .columns_first) "" else "float ";
     const index: []const u8 = if (g == .columns_first) "[r]" else "";
-    try e.add("const unsigned char* q8_bp{s} = q8_input + ({s} * row_blocks + block) * 36u;\nunsigned short q8_d{s}_h = (unsigned short)q8_bp{s}[0] | ((unsigned short)q8_bp{s}[1] << 8);\n{s}q8_d{s}{s} = termite_half_to_float(q8_d{s}_h);\nconst signed char* q8_values{s} = (const signed char*)(q8_bp{s} + 4u);\n", .{ suffix, row, suffix, suffix, suffix, scale_type, suffix, index, suffix, suffix, suffix });
+    try e.add("const unsigned char* q8_bp{s} = q8_input + ({s} * row_blocks + block) * 36u;\nunsigned short q8_d{s}_h = (unsigned short)q8_bp{s}[0] | ((unsigned short)q8_bp{s}[1] << 8);\n{s}q8_d{s}{s} = antfly_half_to_float(q8_d{s}_h);\nconst signed char* q8_values{s} = (const signed char*)(q8_bp{s} + 4u);\n", .{ suffix, row, suffix, suffix, suffix, scale_type, suffix, index, suffix, suffix, suffix });
     if (g == .single or (pair and !second)) try e.raw(bases);
-    for (words, 0..) |word, i| try e.add("{s}q8_{s}{s}{s}{s} = termite_load_i8x4_aligned(q8_values{s} + q8_base{d}{s});\n", .{
+    for (words, 0..) |word, i| try e.add("{s}q8_{s}{s}{s}{s} = antfly_load_i8x4_aligned(q8_values{s} + q8_base{d}{s});\n", .{
         if (second or g == .columns_first) "" else "int ", word,  if (pair) "_" else "",            suffix, index,
         suffix,                                            i / 2, if (i % 2 == 1) " + 16u" else "",
     });
@@ -59,7 +59,7 @@ fn weights(e: *Emitter) !void {
     for (projections) |p| try e.add("const unsigned char* {s}_bp = weight_{s} + (col * row_blocks + block) * 18u;\n", .{ p, p });
 }
 fn partialDot(e: *Emitter, acc: []const u8, q: []const u8, word_suffix: []const u8, array: []const u8) !void {
-    for (projections) |p| try e.add("{s}_acc{s} += termite_q4_0_q8_1_partial_mmvq2({s}_bp, q8_d{s}{s}, iqs, q8_low0{s}{s}, q8_high0{s}{s}, q8_low1{s}{s}, q8_high1{s}{s});\n", .{ p, acc, p, q, array, word_suffix, array, word_suffix, array, word_suffix, array, word_suffix, array });
+    for (projections) |p| try e.add("{s}_acc{s} += antfly_q4_0_q8_1_partial_mmvq2({s}_bp, q8_d{s}{s}, iqs, q8_low0{s}{s}, q8_high0{s}{s}, q8_low1{s}{s}, q8_high1{s}{s});\n", .{ p, acc, p, q, array, word_suffix, array, word_suffix, array, word_suffix, array, word_suffix, array });
 }
 fn accumulation(e: *Emitter, comptime g: Geometry) !void {
     try e.raw("unsigned int iqs = (local_tid & 1u) * 2u;\n");
@@ -108,8 +108,8 @@ fn accumulation(e: *Emitter, comptime g: Geometry) !void {
             if (g == .packed_weights_first) {
                 try weights(e);
                 for (projections) |p| try e.add("unsigned short {s}_d_h = (unsigned short){s}_bp[0] | ((unsigned short){s}_bp[1] << 8);\n", .{ p, p, p });
-                for (projections) |p| try e.add("float {s}_d = termite_half_to_float({s}_d_h);\n", .{ p, p });
-                for (projections) |p| for (0..2) |i| try e.add("termite_q4_0_centered_i8x4_pair {s}_packed{d} = termite_pack_q4_0_low_high_centered_i8x4({s}_bp, q8_base{d});\n", .{ p, i, p, i });
+                for (projections) |p| try e.add("float {s}_d = antfly_half_to_float({s}_d_h);\n", .{ p, p });
+                for (projections) |p| for (0..2) |i| try e.add("antfly_q4_0_centered_i8x4_pair {s}_packed{d} = antfly_pack_q4_0_low_high_centered_i8x4({s}_bp, q8_base{d});\n", .{ p, i, p, i });
             }
             try e.raw(row_loop);
             try e.raw(row_guard);
@@ -193,7 +193,7 @@ pub fn renderBody(allocator: std.mem.Allocator, comptime g: Geometry) ![]u8 {
     for (0..row_registers) |r| for (projections) |p| {
         try e.add("float {s}_sum", .{p});
         if (g == .pair) try e.add("{d}", .{r});
-        try e.add(" = termite_warp_reduce_sum({s}_acc", .{p});
+        try e.add(" = antfly_device_warp_reduce_sum({s}_acc", .{p});
         if (g == .pair) try e.add("{d}", .{r});
         if (n >= 4) try e.raw("[r]");
         if (!packed_first) try e.raw("[c]");
@@ -229,7 +229,7 @@ pub fn renderBody(allocator: std.mem.Allocator, comptime g: Geometry) ![]u8 {
     for (projections) |p| try e.add("{s}_y += {s}_partial{s}[out_group]{s}[w];\n", .{ p, p, if (n > 1) "[out_row]" else "", if (packed_first) "" else "[c]" });
     try e.raw("}\nactivated");
     if (n > 1) try e.raw("[out_row]");
-    try e.add("[wave * {d}u + out_group{s}] = termite_decoder_activation_f32(gate_y, activation) * up_y;\n", .{ 4 * cols, if (packed_first) "" else " * group_cols + c" });
+    try e.add("[wave * {d}u + out_group{s}] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;\n", .{ 4 * cols, if (packed_first) "" else " * group_cols + c" });
     if (n > 1) try e.raw("}\n");
     try e.raw("}\n__syncthreads();\n}\n");
     try e.raw(switch (g) {
@@ -239,9 +239,9 @@ pub fn renderBody(allocator: std.mem.Allocator, comptime g: Geometry) ![]u8 {
     });
     try e.add("float x = activated{s}[lane];\n", .{if (n > 1) "[warp]" else ""});
     if (g == .columns_first or g == .rows_first) {
-        try e.raw("termite_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);\n");
+        try e.raw("antfly_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);\n");
     } else {
-        try e.add("#define TERMITE_Q8_OUTPUT_BLOCK {s}\n#include \"../kernels/q8_1_zero_sum_store.cuh\"\n", .{if (g == .single) "global_q8_out_block" else "(row * out_row_blocks + q8_out_block)"});
+        try e.add("#define ANTFLY_Q8_OUTPUT_BLOCK {s}\n#include \"../kernels/q8_1_zero_sum_store.cuh\"\n", .{if (g == .single) "global_q8_out_block" else "(row * out_row_blocks + q8_out_block)"});
     }
     try e.raw("}\n");
     return e.bytes.toOwnedSlice(allocator);

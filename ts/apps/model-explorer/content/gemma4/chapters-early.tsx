@@ -111,7 +111,7 @@ export function Gemma4EarlyChapters({ spec }: ChaptersProps) {
             prompt.
           </p>
           <p>
-            <EnvFlagChip name="TERMITE_METAL_DISABLE_PLE_MODEL_PROJ_Q8" defaultOn={false} />
+            <EnvFlagChip name="ANTFLY_METAL_DISABLE_PLE_MODEL_PROJ_Q8" defaultOn={false} />
           </p>
           <Divergence
             others={<p>a conventional decoder embedding initializes the hidden state once.</p>}
@@ -170,7 +170,7 @@ export function Gemma4EarlyChapters({ spec }: ChaptersProps) {
           <p>
             <CodeLink link={L("gpt-qk-head-norm")} /> ·{" "}
             <CodeLink link={L("kernel-head-rms-rope")} />{" "}
-            <EnvFlagChip name="TERMITE_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION" defaultOn={false} />
+            <EnvFlagChip name="ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION" defaultOn={false} />
           </p>
         </Scene>
         <Scene id="gqa" graphic={<GqaGroupingFigure isE4b={isE4b} />}>
@@ -320,7 +320,7 @@ export function Gemma4EarlyChapters({ spec }: ChaptersProps) {
           </p>
           <p>
             <CodeLink link={L("moe-mapped-route")} />{" "}
-            <EnvFlagChip name="TERMITE_METAL_DISABLE_A4B_FUSED_GATE_UP" defaultOn={false} />
+            <EnvFlagChip name="ANTFLY_METAL_DISABLE_A4B_FUSED_GATE_UP" defaultOn={false} />
           </p>
         </Scene>
         <Scene id="forkjoin" graphic={<MoeForkJoinFigure />}>

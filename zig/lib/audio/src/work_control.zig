@@ -44,3 +44,7 @@ pub const Scope = struct {
 pub fn check() !void {
     try active.check();
 }
+
+pub fn current() Control {
+    return active;
+}

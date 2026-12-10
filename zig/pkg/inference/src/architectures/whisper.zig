@@ -36,7 +36,7 @@ pub const Config = whisper_config.Config;
 /// mel_features: [batch * num_mel_bins * time_steps] as CT (channels-first).
 /// Returns encoder hidden states as f32: [batch * enc_seq * d_model].
 /// Per-call profile of the encoder, printed with
-/// TERMITE_WHISPER_METAL_PROFILE=1. Each mark flushes the open frame so
+/// ANTFLY_WHISPER_METAL_PROFILE=1. Each mark flushes the open frame so
 /// the elapsed time attributes to the ops since the previous mark.
 const EncoderProfile = struct {
     enabled: bool,
@@ -190,7 +190,7 @@ fn encoderForwardOutput(
     const MetalCompute = @import("../ops/metal_compute.zig").MetalCompute;
     const linear_scope = if (comptime @import("build_options").enable_metal)
         if (frame.owns and qualifiedMetalSmall(config))
-            MetalCompute.beginDenseLinearScope(cb, platform.env.getenvBoolDefault("TERMITE_WHISPER_METAL_LOSSLESS_F16_LINEAR", true))
+            MetalCompute.beginDenseLinearScope(cb, platform.env.getenvBoolDefault("ANTFLY_WHISPER_METAL_LOSSLESS_F16_LINEAR", true))
         else
             null
     else {};
@@ -669,7 +669,7 @@ fn getDecoderWeight(cb: *const ComputeBackend, layer: usize, suffix: []const u8,
 // --- Incremental decoding ---
 
 fn whisperMetalFramesEnabled() bool {
-    return !platform.env.getenvBool("TERMITE_WHISPER_METAL_DISABLE_FRAMES");
+    return !platform.env.getenvBool("ANTFLY_WHISPER_METAL_DISABLE_FRAMES");
 }
 
 fn qualifiedMetalSmall(config: Config) bool {
@@ -679,16 +679,16 @@ fn qualifiedMetalSmall(config: Config) bool {
 
 pub fn metalPackedPrefillEnabled(config: Config) bool {
     return whisperMetalFramesEnabled() and
-        !platform.env.getenvBool("TERMITE_METAL_DISABLE_DENSE_QKV_PACKED") and
-        platform.env.getenvBoolDefault("TERMITE_METAL_WHISPER_PREPARE_PACKED_QKV", qualifiedMetalSmall(config));
+        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED") and
+        platform.env.getenvBoolDefault("ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV", qualifiedMetalSmall(config));
 }
 
 fn whisperMetalProfileEnabled() bool {
-    return platform.env.getenvBool("TERMITE_WHISPER_METAL_PROFILE");
+    return platform.env.getenvBool("ANTFLY_WHISPER_METAL_PROFILE");
 }
 
 /// Per-op GPU accounting for one decoder step, enabled with
-/// TERMITE_WHISPER_METAL_PROFILE=1. Each mark flushes the open frame so the
+/// ANTFLY_WHISPER_METAL_PROFILE=1. Each mark flushes the open frame so the
 /// elapsed time attributes to the ops issued since the previous mark; it
 /// serializes the step and is for diagnosis only.
 const StepProfile = struct {
@@ -1839,11 +1839,11 @@ pub const StepResult = union(enum) {
 /// tiny: 2.2 ms/token either way, 1.8 ms of it GPU time), so the proven
 /// synchronous path stays the default.
 fn whisperPipelinedDecodeEnabled() bool {
-    return platform.env.getenvBool("TERMITE_WHISPER_ENABLE_PIPELINED_DECODE");
+    return platform.env.getenvBool("ANTFLY_WHISPER_ENABLE_PIPELINED_DECODE");
 }
 
 fn pipelineTrace(comptime fmt: []const u8, args: anytype) void {
-    if (platform.env.getenvBool("TERMITE_WHISPER_TRACE_PIPELINE")) std.debug.print("whisper_pipeline: " ++ fmt ++ "\n", args);
+    if (platform.env.getenvBool("ANTFLY_WHISPER_TRACE_PIPELINE")) std.debug.print("whisper_pipeline: " ++ fmt ++ "\n", args);
 }
 
 /// Switch the backend into (or out of) pipelined decoding, where one step

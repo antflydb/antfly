@@ -22,6 +22,10 @@ const Buffer = @import("buffer.zig").DeviceBuffer;
 const Scan = @import("ml").graph.node.PrefixScanAttrs;
 const SpanFeatures = @import("ml").graph.node.FrozenSpanFeaturesAttrs;
 const reduction = @import("reduction_plan.zig");
+// This image is part of GLiNER2.5 training checkpoint identity: its digest
+// enters the run fingerprint that optimizer-state restore checks. It keeps
+// its original termite_ entry points so checkpoints resume across upgrades;
+// regenerating or renaming it would make every saved checkpoint unresumable.
 const ptx = @embedFile("artifacts/gliner25_training_math.ptx");
 
 pub fn artifactHash() [32]u8 {
@@ -105,7 +109,10 @@ pub const Module = struct {
         var config = plan.config;
         const input_bytes = try std.math.mul(usize, try std.math.mul(usize, config.inputs, config.outputs), 4);
         const output_bytes = try std.math.mul(usize, config.outputs, 4);
-        if (input.ptr == 0 or input.ptr % 16 != 0 or input.len < input_bytes or output.ptr == 0 or output.len < output_bytes or
+        // Vector plans group loads by the input's 16-byte alignment, as the
+        // reference kernel does. Scalar plans need only float alignment.
+        const input_alignment: usize = if (config.vector_input != 0) 16 else @alignOf(f32);
+        if (input.ptr == 0 or input.ptr % input_alignment != 0 or input.len < input_bytes or output.ptr == 0 or output.len < output_bytes or
             scratch.len < plan.scratch_bytes or (plan.scratch_bytes != 0 and scratch.ptr == 0)) return error.InvalidCudaState;
         var out = output.ptr;
         var in = input.ptr;

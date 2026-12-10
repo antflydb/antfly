@@ -58,7 +58,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument(
-        "dump_prefix", type=Path, help="TERMITE_METAL_DUMP_GENERATE_LOGITS_F32 prefix"
+        "dump_prefix", type=Path, help="ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32 prefix"
     )
     parser.add_argument("--relative-l2", type=float, default=0.03)
     args = parser.parse_args()

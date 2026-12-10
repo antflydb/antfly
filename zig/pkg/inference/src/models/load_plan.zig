@@ -595,7 +595,7 @@ pub fn attachSessionRunAdmission(
         resident.backend_weight_bytes,
     ) catch std.math.maxInt(usize);
     const qwen_cfg = if (backend_runtime.backend == .metal and
-        metal_runtime.appleSimdgroupFeatureEnabled("TERMITE_METAL_ENABLE_QWEN3_EMBED_BATCHING", true))
+        metal_runtime.appleSimdgroupFeatureEnabled("ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING", true))
         session_factory.getGptConfig(session.*)
     else
         null;
@@ -674,7 +674,7 @@ pub fn addMetalResidentHostSource(plan: *ModelLoadAdmissionPlan, bytes: usize) !
 }
 
 pub fn withNativeAuxiliaryAdmission(man: manifest_mod.ModelManifest, backend: backends.BackendType, base: ModelLoadAdmissionPlan) !ModelLoadAdmissionPlan {
-    return withNativeAuxiliaryAdmissionForPolicy(man, backend, base, @import("../ops/cuda/ple_host.zig").requested());
+    return withNativeAuxiliaryAdmissionForPolicy(man, backend, base, @import("../ops/cuda/families/gemma4/ple_host.zig").requested());
 }
 
 pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, backend: backends.BackendType, base: ModelLoadAdmissionPlan, host_ple: bool) !ModelLoadAdmissionPlan {

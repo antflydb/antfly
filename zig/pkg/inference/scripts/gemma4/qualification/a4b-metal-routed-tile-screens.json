@@ -658,5 +658,195 @@
         }
       ]
     }
-  ]
+  ],
+  "stinkbug_870_q4_schedule_screen": {
+    "host": "Stinkbug M4 Max",
+    "model": "gemma-4-26B_q4_0-it.gguf",
+    "routes_i32_le_sha256": "c9298382c19d611be473bb74b6a0b427afbdb9e98e455c2d9e1831379964a247",
+    "weight_tensors": {
+      "2816x2112": [
+        "blk.0.ffn_gate.weight",
+        786949696
+      ],
+      "4096x2816": [
+        "blk.0.attn_output.weight",
+        624645184
+      ],
+      "2816x704": [
+        "blk.0.ffn_gate_up_exps.weight",
+        791748160
+      ]
+    },
+    "method": "Timed one command buffer with one projection dispatch. Two dense projections used all 870 inputs. Routed gate used all runs above eight rows, the production threshold, the captured top-eight routes in first-use order and the actual interleaved bank stride. Generated FP32 input from a fixed seed. Zero-initialized output outside timing, checked all output bytes against the control after every arm. Setup, route construction, short-expert kernels, down projection and the rest of the layer were outside the timer. The GPU dispatch includes layout reads, dequantization, and output writes. One warmup rotation, eight timed rotations in cyclic order.",
+    "arms": {
+      "source": "Current generated and grouped 32-row-by-64-column F32-input Q4_0 schedule.",
+      "split": "Select the aligned matrix implementation for each complete 32-row tile in a partial dense chunk or expert run; only the last partial tile clamps rows.",
+      "panel": "Apply split then enumerate output columns across a band of up to four neighboring row tiles before advancing to the next band.",
+      "simd": "Apply split then remove explicit memory-free SIMD-group barriers between fragment loads and multiplies. Threadgroup-memory barriers and accumulation order remain in place."
+    },
+    "msl_sha256": {
+      "source": "04ddb60f287361fa7e9b0f2866cc2ad60d175d311691ae4f4e5605d9f0e84a9a",
+      "split": "a1dc460a6518645b9d1908987ba73871df9390d13fce64eeca652badb893d26b",
+      "panel": "9429f8689b97c6d6e8dac22c2e2d7a0aad34386b7abc4183d26889246595a2a0",
+      "simd": "b03f3c0baad9dd9a45065af583b5b49d957b5555ca0afba4319e845321ce4fbc"
+    },
+    "samples": {
+      "2816x2112": {
+        "compared_output_words": 1837440,
+        "gpu_ms": {
+          "split": [
+            1.001417,
+            1.003458,
+            1.001833,
+            1.002208,
+            1.002042,
+            1.002083,
+            1.002417,
+            1.002708
+          ],
+          "panel": [
+            1.002917,
+            1.004375,
+            1.003375,
+            1.0035,
+            1.003125,
+            1.003458,
+            1.003,
+            1.004292
+          ],
+          "simd": [
+            1.0035,
+            1.00375,
+            1.00325,
+            1.003042,
+            1.002667,
+            1.002917,
+            1.003875,
+            1.00325
+          ],
+          "source": [
+            1.002292,
+            1.003,
+            1.002375,
+            1.0015,
+            1.00325,
+            1.002542,
+            1.00275,
+            1.002875
+          ]
+        },
+        "median_ms": {
+          "split": 1.002146,
+          "panel": 1.003416,
+          "simd": 1.00325,
+          "source": 1.002646
+        }
+      },
+      "4096x2816": {
+        "compared_output_words": 2449920,
+        "gpu_ms": {
+          "split": [
+            1.939,
+            1.9385,
+            1.938625,
+            1.938,
+            1.937875,
+            1.939292,
+            1.938417,
+            1.939792
+          ],
+          "panel": [
+            1.93725,
+            1.937,
+            1.937667,
+            1.937083,
+            1.938458,
+            1.937333,
+            1.93825,
+            1.938375
+          ],
+          "simd": [
+            1.938042,
+            1.938333,
+            1.938833,
+            1.93875,
+            1.940083,
+            1.939292,
+            1.939667,
+            1.93875
+          ],
+          "source": [
+            1.939333,
+            1.9385,
+            1.938958,
+            1.938667,
+            1.940042,
+            1.938375,
+            1.9395,
+            1.939792
+          ]
+        },
+        "median_ms": {
+          "split": 1.938562,
+          "panel": 1.9375,
+          "simd": 1.938792,
+          "source": 1.939145
+        }
+      },
+      "2816x704": {
+        "compared_output_words": 4825920,
+        "gpu_ms": {
+          "split": [
+            2.836,
+            2.835583,
+            2.834458,
+            2.835375,
+            2.8345,
+            2.832708,
+            2.833,
+            2.834167
+          ],
+          "panel": [
+            2.845375,
+            2.8475,
+            2.845333,
+            2.84475,
+            2.845625,
+            2.848833,
+            2.846292,
+            2.846375
+          ],
+          "simd": [
+            2.811792,
+            2.813583,
+            2.812833,
+            2.812792,
+            2.812042,
+            2.813458,
+            2.812,
+            2.814042
+          ],
+          "source": [
+            2.831875,
+            2.833,
+            2.833125,
+            2.833667,
+            2.834875,
+            2.833,
+            2.832667,
+            2.832333
+          ]
+        },
+        "median_ms": {
+          "split": 2.834479,
+          "panel": 2.845959,
+          "simd": 2.812812,
+          "source": 2.833
+        }
+      }
+    },
+    "decision": "All candidate outputs matched the control. Neither dense shape saved 0.1%. The best gate saved 0.020 ms (0.7%) in this matrix-only replay, or about 1.2 ms if all 60 routed matrix calls saved as much. Stop before a package run. This screen does not establish whole-layer or whole-request savings.",
+    "threadgroup_scratch_bytes": 8192,
+    "scope": "Only measurements with the production 8192-byte partial-tile scratch allocation appear here."
+  }
 }

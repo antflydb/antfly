@@ -235,7 +235,7 @@ requests required no new device allocations. Driver/library-private GPU
 allocations are outside that buffer meter.
 
 All 12 sanitizer lanes passed. Memcheck and initcheck were unfiltered;
-racecheck and synccheck covered project kernels matching `^termite_.*`,
+racecheck and synccheck covered project kernels matching `^antfly_.*`,
 excluding unmatched vendor kernels. That CUDA campaign did not run Metal
 hardware qualification; the separate M4 campaign is linked above.
 
@@ -264,7 +264,7 @@ zero inputs and weights and drains queued work before releasing their storage,
 including on error paths. Specialty model execution continues to enforce FP32.
 Sanitizer receipts now record the warmup setting and other CUDA controls.
 With the fix and warmup enabled, all 12 sanitizer lanes passed: unfiltered
-memcheck/initcheck and project-kernel racecheck/synccheck (`^termite_.*`).
+memcheck/initcheck and project-kernel racecheck/synccheck (`^antfly_.*`).
 
 The default fatbin was regenerated from the merged CUDA source using CUDA
 13.2. Local SASS inspection verified non-stub specialty kernel bodies for A100

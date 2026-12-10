@@ -5859,6 +5859,7 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         unknown_commit: bool = false,
         fail_source_proof: bool = false,
         fail_merge_proof: bool = false,
+        proof_failures: usize = 0,
         expression_case: bool = false,
         conditional_case: bool = false,
         skip_case: bool = false,
@@ -5869,8 +5870,8 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         grouped_predicate_case: bool = false,
         cte_case: bool = false,
         prepared_cte_insert_case: bool = false,
-        single_table_case: bool = false,
         prepared_cte_merge_case: bool = false,
+        single_table_graph_case: bool = false,
         prepared_cte_batches: usize = 0,
         archive_id: u64 = 5,
         target_guard: bool = false,
@@ -5892,9 +5893,15 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         fn activate(_: *anyopaque, _: std.mem.Allocator, _: []const u8, context: operation.RequestContext) !void {
             try context.ensureActive();
         }
+        fn checkProofAvailability(self: *Self, table_id: u64) !void {
+            if ((table_id != 3 and self.fail_source_proof) or (table_id == 3 and self.prepared_cte_merge_case and self.fail_merge_proof)) {
+                self.proof_failures += 1;
+                return error.TestProofUnavailable;
+            }
+        }
         fn snapshotProofs(self: *Self, a: std.mem.Allocator, data: State) ![]reads.RelationalStatementRead.OwnerRangeProof {
             const table_id = data.table_id;
-            if ((table_id != 3 and self.fail_source_proof) or (table_id == 3 and self.prepared_cte_merge_case and self.fail_merge_proof)) return error.TestProofUnavailable;
+            try self.checkProofAvailability(table_id);
             const group_id: u64 = if (table_id == 3) 5 else if (table_id == 4) 7 else 9;
             const range_id: u64 = if (table_id == 3) 6 else if (table_id == 4) 8 else 10;
             const observations = try a.dupe(@import("antfly_local_sources").api_range_read_guards.Proof, &.{.{ .bucket = @intCast(table_id), .generation = 1 }});
@@ -5904,6 +5911,18 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         fn status(_: *anyopaque) !metadata.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
         }
+        const logical_names = [_][]const u8{ "usage_records", "source_records", "archived_records" };
+
+        fn binding(self: *const Self, index: usize, include_query_definitions: bool) system_catalog.ResolvedTable {
+            const record = self.records[index];
+            const id = if (index == 2) self.archive_id else record.table_id;
+            return .{
+                .table_id = id,
+                .name = record.name,
+                .query_definition = if (include_query_definitions) .{ .table_id = id, .schema_json = schema, .read_schema_json = "", .indexes_json = "{}" } else null,
+            };
+        }
+
         fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, _: operation.RequestContext, call: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (call == .sql_snapshot_cohort) return std.json.Stringify.valueAlloc(alloc, @import("../../../system_catalog/server_call.zig").SqlSnapshotCohort{ .revision = 2, .tables = &.{ .{ .id = 3, .table = "physical_usage", .schema_version = 1, .external = false }, .{ .id = 4, .table = "physical_source", .schema_version = 1, .external = false }, .{ .id = self.archive_id, .table = "physical_archive", .schema_version = 1, .external = false } } }, .{});
@@ -5914,24 +5933,22 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
             if (request.expected_revision) |revision| try std.testing.expectEqual(@as(u64, 2), revision);
             if (request.storage_names.len != 0) {
                 const logical = try alloc.alloc(?[]const u8, request.storage_names.len);
-                // Current metadata answers a reverse physical lookup with the
-                // bindings themselves when the caller asks for them.
-                const bindings = try alloc.alloc(?system_catalog.ResolvedTable, if (request.include_storage_bindings) request.storage_names.len else 0);
-                for (request.storage_names, logical, 0..) |physical, *out, index| {
-                    const name = if (std.mem.eql(u8, physical, "physical_usage")) "usage_records" else if (std.mem.eql(u8, physical, "physical_source")) "source_records" else if (std.mem.eql(u8, physical, "physical_archive")) "archived_records" else return error.TestUnexpectedTable;
-                    out.* = try (system_catalog.Target{ .table = name }).resourceNameAlloc(alloc);
-                    const id: u64 = if (std.mem.eql(u8, physical, "physical_usage")) 3 else if (std.mem.eql(u8, physical, "physical_archive")) self.archive_id else 4;
-                    if (bindings.len != 0) bindings[index] = .{ .table_id = id, .name = physical, .query_definition = if (request.include_query_definitions) .{ .table_id = id, .schema_json = schema, .read_schema_json = "", .indexes_json = "{}" } else null };
+                const storage = if (request.include_storage_bindings) try alloc.alloc(?system_catalog.ResolvedTable, request.storage_names.len) else null;
+                for (request.storage_names, logical, 0..) |physical, *out, i| {
+                    const index = for (self.records, 0..) |record, index| {
+                        if (std.mem.eql(u8, physical, record.name)) break index;
+                    } else return error.TestUnexpectedTable;
+                    out.* = try (system_catalog.Target{ .table = logical_names[index] }).resourceNameAlloc(alloc);
+                    if (storage) |bindings| bindings[i] = self.binding(index, request.include_query_definitions);
                 }
-                return std.json.Stringify.valueAlloc(alloc, system_catalog.ResolvedMany{ .revision = 2, .tables = &.{}, .logical_names = logical, .storage_tables = bindings }, .{});
+                return std.json.Stringify.valueAlloc(alloc, system_catalog.ResolvedMany{ .revision = 2, .tables = &.{}, .logical_names = logical, .storage_tables = storage orelse &.{} }, .{});
             }
             const tables = try alloc.alloc(?system_catalog.ResolvedTable, request.targets.len);
             for (request.targets, tables) |target, *out| {
-                const is_usage = std.mem.eql(u8, target.table, "usage_records");
-                try std.testing.expect(is_usage or std.mem.eql(u8, target.table, "source_records") or std.mem.eql(u8, target.table, "archived_records"));
-                const is_archive = std.mem.eql(u8, target.table, "archived_records");
-                const id: u64 = if (is_usage) 3 else if (is_archive) self.archive_id else 4;
-                out.* = .{ .table_id = id, .name = if (is_usage) "physical_usage" else if (is_archive) "physical_archive" else "physical_source", .query_definition = if (request.include_query_definitions) .{ .table_id = id, .schema_json = schema, .read_schema_json = "", .indexes_json = "{}" } else null };
+                const index = for (logical_names, 0..) |name, index| {
+                    if (std.mem.eql(u8, target.table, name)) break index;
+                } else return error.TestUnexpectedTable;
+                out.* = self.binding(index, request.include_query_definitions);
             }
             return std.json.Stringify.valueAlloc(alloc, system_catalog.ResolvedMany{ .revision = 2, .tables = tables }, .{});
         }
@@ -5942,10 +5959,10 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         fn freeSnapshot(_: *anyopaque, _: *metadata.AdminSnapshot) void {}
         fn open(ptr: *anyopaque, _: std.mem.Allocator, scans: []const reads.RelationalStatementScan, _: @import("../../../raft/read_gate.zig").ReadConsistency) !reads.RelationalStatementRead {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            try std.testing.expectEqual(@as(usize, if (self.prepared_cte_insert_case or self.single_table_case) 1 else 2), scans.len);
+            try std.testing.expectEqual(@as(usize, if (self.prepared_cte_insert_case or self.single_table_graph_case) 1 else 2), scans.len);
             self.captures += 1;
             for (scans, self.states[0..scans.len], self.views[0..scans.len]) |scan_request, *state, *view| {
-                if (!self.single_table_case) try std.testing.expectEqual(!self.prepared_cte_insert_case, scan_request.opts.include_range_proofs);
+                try std.testing.expectEqual(!self.prepared_cte_insert_case, scan_request.opts.include_range_proofs);
                 const table_id: u64 = if (std.mem.eql(u8, scan_request.table, "physical_usage")) 3 else if (std.mem.eql(u8, scan_request.table, "physical_source")) 4 else if (std.mem.eql(u8, scan_request.table, "physical_archive")) 5 else return error.TestUnexpectedTable;
                 state.* = .{ .table_id = table_id, .expression_case = self.expression_case, .conditional_case = self.conditional_case, .skip_case = self.skip_case, .delete_case = self.delete_case, .insert_returning_case = self.insert_returning_case, .expression_predicate_case = self.expression_predicate_case, .grouped_predicate_case = self.grouped_predicate_case, .cte_case = self.cte_case };
                 view.* = .{ .ptr = state, .vtable = &.{ .next = next, .close = close } };
@@ -5955,7 +5972,7 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         fn proofs(ptr: *anyopaque, alloc: std.mem.Allocator, index: usize) ![]reads.RelationalStatementRead.OwnerRangeProof {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const table_id = self.states[index].table_id;
-            if ((table_id != 3 and self.fail_source_proof) or (table_id == 3 and self.prepared_cte_merge_case and self.fail_merge_proof)) return error.TestProofUnavailable;
+            try self.checkProofAvailability(table_id);
             const group_id: u64 = if (table_id == 3) 5 else if (table_id == 4) 7 else 9;
             const range_id: u64 = if (table_id == 3) 6 else if (table_id == 4) 8 else 10;
             const observations = try alloc.dupe(@import("antfly_local_sources").api_range_read_guards.Proof, &.{.{ .bucket = @intCast(table_id), .generation = 1 }});
@@ -6173,11 +6190,11 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
                 return self.store.beginRead();
             }
 
-            fn term(_: *anyopaque, _: @import("antfly_local_sources").api_operation.RequestContext) !?u64 {
+            fn term(_: *anyopaque, _: operation.RequestContext) !?u64 {
                 return 1;
             }
 
-            fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: @import("antfly_local_sources").api_operation.RequestContext) !bool {
+            fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: operation.RequestContext) !bool {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 submitted.* = true;
                 self.writes += 1;
@@ -6245,9 +6262,8 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         }
     }
     fake.fail_source_proof = true;
-    // An unavailable read proof fails the implicit statement before its
-    // decision, so it is reported as not applied (`errors.notApplied`).
     try std.testing.expectError(error.SqlMutationNotApplied, adapter.execute(std.testing.allocator, &compiled, &.{}, .{}, null));
+    try std.testing.expectEqual(@as(usize, 1), fake.proof_failures);
     try std.testing.expectEqual(@as(usize, 4), fake.captures);
     try std.testing.expectEqual(@as(usize, 3), fake.commit_attempts);
     try std.testing.expectEqual(@as(usize, 1), fake.commits);
@@ -6819,11 +6835,11 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
     fake.unknown_commit = false;
     fake.fail_merge_proof = true;
     const attempts_before_proof_failure = fake.commit_attempts;
+    const proof_failures_before_merge = fake.proof_failures;
     var failed_proof = try compiler.compile(std.testing.allocator, original_cte_merge[merge_separator + " AS ".len ..], .{});
     defer failed_proof.deinit();
-    // An unavailable read proof fails the implicit statement before its
-    // decision, so it is reported as not applied (`errors.notApplied`).
     try std.testing.expectError(error.SqlMutationNotApplied, adapter.execute(std.testing.allocator, &failed_proof, &.{}, .{}, null));
+    try std.testing.expectEqual(proof_failures_before_merge + 1, fake.proof_failures);
     try std.testing.expectEqual(attempts_before_proof_failure, fake.commit_attempts);
     // The unchanged original data-modifying WITH body executes through the
     // public adapter and durable SQL-session machinery. Its MERGE tries to
@@ -6883,12 +6899,10 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
     try std.testing.expectEqual(graph_attempts, fake.commit_attempts);
     try std.testing.expectEqual(graph_commits, fake.commits);
     // A successful graph publishes once through that same guarded session.
+    fake.single_table_graph_case = true;
     var positive_graph = try compiler.compile(std.testing.allocator, "WITH changed AS (UPDATE usage_records SET status=status RETURNING id,status) SELECT id,status FROM changed", .{});
     defer positive_graph.deinit();
-    // Its data-modifying CTE captures only the one table it updates.
-    fake.single_table_case = true;
     var graph_result = try adapter.execute(std.testing.allocator, &positive_graph, &.{}, .{}, null);
-    fake.single_table_case = false;
     defer graph_result.deinit();
     try std.testing.expectEqualStrings("SELECT", graph_result.output.command_tag);
     try std.testing.expectEqual(@as(usize, 1), graph_result.output.rowCount());
@@ -6900,9 +6914,6 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
     // the root is SELECT and every write came from a private WITH producer.
     const positive_body = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .statement = "WITH changed AS (UPDATE usage_records SET status=status RETURNING id,status) SELECT id,status FROM changed" }, .{});
     defer std.testing.allocator.free(positive_body);
-    // The data-modifying CTE captures only the one table it updates.
-    fake.single_table_case = true;
-    defer fake.single_table_case = false;
     for ([_]struct { conflict: bool, code: []const u8, retryable: bool }{
         .{ .conflict = true, .code = "40001", .retryable = true },
         .{ .conflict = false, .code = "40003", .retryable = false },

@@ -597,7 +597,7 @@ fn ensureBackendAvailable(backend: BackendChoice) !void {
 
 fn setSpecializedAttention(backend: BackendChoice, enabled: bool) !void {
     const result = switch (backend) {
-        .metal => setenv("TERMITE_METAL_DISABLE_BERT_PREFILL_ATTENTION", if (enabled) "0" else "1", 1),
+        .metal => setenv("ANTFLY_METAL_DISABLE_BERT_PREFILL_ATTENTION", if (enabled) "0" else "1", 1),
         .cuda => setenv("ANTFLY_INFERENCE_CUDA_BERT_PREFILL_ATTENTION", if (enabled) "1" else "0", 1),
         .native => return error.SpecializedAttentionRequiresGpu,
     };

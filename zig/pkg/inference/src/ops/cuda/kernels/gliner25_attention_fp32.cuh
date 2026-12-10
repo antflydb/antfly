@@ -6,7 +6,7 @@
 // [head,query,relative]. Each CTA owns one complete softmax row. Boundary
 // descriptors supply compact bucket IDs and i32 masks; legacy Decide supplies
 // expanded relative rows and i64 masks. No storage or arithmetic is reduced.
-extern "C" __global__ void termite_gliner25_attention_softmax_f32_v2(
+extern "C" __global__ void antfly_gliner25_attention_softmax_f32_v2(
     float* scores, const float* c2p, const float* p2c,
     const void* mask_data, const int* buckets, unsigned sequence,
     unsigned relative, unsigned heads, unsigned first_head, unsigned boundary,
@@ -74,7 +74,7 @@ extern "C" __global__ void termite_gliner25_attention_softmax_f32_v2(
 
 // Device pointer arrays batch interleaved heads across document boundaries,
 // without packing activations or repeating shared relative-position vectors.
-extern "C" __global__ void termite_gliner25_attention_pointer_views_f32_v1(
+extern "C" __global__ void antfly_gliner25_attention_pointer_views_f32_v1(
     unsigned long long* arrays, const float* q, const float* k, const float* v,
     const float* qr, const float* kr, float* output, float* cc, float* cp,
     float* pc, unsigned sequence, unsigned heads, unsigned relative,
@@ -97,7 +97,7 @@ extern "C" __global__ void termite_gliner25_attention_pointer_views_f32_v1(
 
 // One conversion pass stages all five operands. Each tensor retains its
 // interleaved head layout; no QKV packing or relative-table replication.
-extern "C" __global__ void termite_gliner25_attention_stage_bf16_v1(
+extern "C" __global__ void antfly_gliner25_attention_stage_bf16_v1(
     __nv_bfloat16* q16, __nv_bfloat16* k16, __nv_bfloat16* v16,
     __nv_bfloat16* qr16, __nv_bfloat16* kr16,
     const float* q, const float* k, const float* v,
@@ -110,7 +110,7 @@ extern "C" __global__ void termite_gliner25_attention_stage_bf16_v1(
     else if ((i -= positions) < positions) kr16[i] = __float2bfloat16_rn(kr[i]);
 }
 
-extern "C" __global__ void termite_gliner25_attention_pointer_views_bf16_v2(
+extern "C" __global__ void antfly_gliner25_attention_pointer_views_bf16_v2(
     unsigned long long* arrays, const __nv_bfloat16* q, const __nv_bfloat16* k,
     const __nv_bfloat16* v, const __nv_bfloat16* qr, const __nv_bfloat16* kr,
     float* output, __nv_bfloat16* cc, __nv_bfloat16* cp, __nv_bfloat16* pc, __nv_bfloat16* probabilities,
@@ -136,7 +136,7 @@ extern "C" __global__ void termite_gliner25_attention_pointer_views_bf16_v2(
 // One warp per query and eight adjacent queries per CTA share the relative
 // score working set. P2C is [head,relative,key], so distant log-bucket runs
 // read contiguous keys instead of striding by the relative table width.
-extern "C" __global__ void termite_gliner25_attention_softmax_bf16_v2(
+extern "C" __global__ void antfly_gliner25_attention_softmax_bf16_v2(
     __nv_bfloat16* probabilities, const __nv_bfloat16* scores, const __nv_bfloat16* c2p, const __nv_bfloat16* p2c,
     const void* mask_data, const int* buckets, unsigned sequence,
     unsigned relative, unsigned heads, unsigned first_head, unsigned boundary,
@@ -184,7 +184,7 @@ extern "C" __global__ void termite_gliner25_attention_softmax_bf16_v2(
 }
 
 
-extern "C" __global__ void termite_gliner25_ffn_bias_gelu_bf16_v1(
+extern "C" __global__ void antfly_gliner25_ffn_bias_gelu_bf16_v1(
     __nv_bfloat16* output, const __nv_bfloat16* input, const float* bias,
     unsigned count, unsigned width, unsigned exact) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;

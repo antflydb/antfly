@@ -195,7 +195,7 @@ export function extractKernelInventory(): KernelInventoryEntry[] {
   // Plain kernels, plus template instances (`template [[host_name("x")]]
   // kernel ...`); a templated definition is not itself a host function.
   const kernelRe =
-    /(template\s*<[^>]*>\\n"\s*")?kernel void ([a-zA-Z0-9_]+)|host_name\(\\"([a-zA-Z0-9_]+)\\"\)|(?:TERMITE_MSL_ABI_[A-Z0-9_]+\(|ANTFLY_PAGED_KV_SEED\([^,]+,\s*)(termite_[a-zA-Z0-9_]+|antfly_[a-zA-Z0-9_]+)\)/g;
+    /(template\s*<[^>]*>\\n"\s*")?kernel void ([a-zA-Z0-9_]+)|host_name\(\\"([a-zA-Z0-9_]+)\\"\)|(?:ANTFLY_MSL_ABI_[A-Z0-9_]+\(|ANTFLY_PAGED_KV_SEED\([^,]+,\s*)(antfly_[a-zA-Z0-9_]+|antfly_[a-zA-Z0-9_]+)\)/g;
   for (const m of blankComments(mContent).matchAll(kernelRe)) {
     if (m[1]) continue;
     const name = m[2] ?? m[3] ?? m[4];
@@ -244,7 +244,7 @@ function inferFlagKind(name: string): EnvFlagGate["kind"] {
   return "unknown";
 }
 
-/** Textual TERMITE_/ANTFLY_ references, including comments/tests; kinds are inferred from names. */
+/** Textual ANTFLY_ references, including comments/tests; kinds are inferred from names. */
 export function extractEnvFlags(): EnvFlagGate[] {
   const byName = new Map<string, { links: SourceLink[]; count: number }>();
   const walk = (relDir: string) => {
@@ -258,8 +258,8 @@ export function extractEnvFlags(): EnvFlagGate[] {
       } else if (entry.name.endsWith(".zig") || entry.name.endsWith(".m")) {
         const content = readRepoFile(rel);
         // Both-side boundaries: prefix string literals like
-        // "TERMITE_METAL_DISABLE_" must not register (truncated or otherwise).
-        const re = /(?<![A-Z0-9_])(?:TERMITE|ANTFLY)_[A-Z0-9][A-Z0-9_]{2,}[A-Z0-9](?![A-Z0-9_])/g;
+        // "ANTFLY_METAL_DISABLE_" must not register (truncated or otherwise).
+        const re = /(?<![A-Z0-9_])ANTFLY_[A-Z0-9][A-Z0-9_]{2,}[A-Z0-9](?![A-Z0-9_])/g;
         for (const m of content.matchAll(re)) {
           const name = m[0];
           const rec = byName.get(name) ?? { links: [], count: 0 };

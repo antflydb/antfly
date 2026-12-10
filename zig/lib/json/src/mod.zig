@@ -562,7 +562,7 @@ test "auto mode uses simd backend transparently for large typed payloads" {
 
 test "native typed parser support predicate accepts common config shapes" {
     const T = struct {
-        provider: enum { openai, termite },
+        provider: enum { openai, antfly },
         model: ?[]const u8 = null,
         nested: struct {
             enabled: bool,

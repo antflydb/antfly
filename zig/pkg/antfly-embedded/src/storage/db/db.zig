@@ -61744,8 +61744,6 @@ pub const DB = struct {
         budget: *graph_pattern_mod.WorkBudget,
     ) anyerror![][]u8 {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-        var txn = try self.core.store.beginProbeTxn();
-        defer txn.abort();
         const Scan = struct {
             alloc: Allocator,
             request: *const types.SearchRequest,
@@ -61769,7 +61767,15 @@ pub const DB = struct {
         defer anchor_scan.ordinals.deinit(alloc);
         const lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind };
         const upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind + 1 };
-        try self.core.store.scanReadTxnWithContext(&txn, &lower, &upper, .{}, &anchor_scan, Scan.visit);
+        // The search lease holds the generation across the range scan and
+        // point lookups. Release the cursor before opening the point probe.
+        {
+            var scan_txn = try self.core.store.beginCurrentScanTxn();
+            defer scan_txn.abort();
+            try self.core.store.scanReadTxnWithContext(&scan_txn, &lower, &upper, .{}, &anchor_scan, Scan.visit);
+        }
+        var txn = try self.core.store.beginProbeTxn();
+        defer txn.abort();
         var out = std.ArrayListUnmanaged([]u8).empty;
         errdefer {
             for (out.items) |id| alloc.free(id);
@@ -73223,14 +73229,12 @@ const GeneratedEnrichmentNameLookup = execution_resources.GeneratedEnrichmentNam
 
 const artifactSourcesContainGeneratedEnrichment = local_mutation.artifactSourcesContainGeneratedEnrichment;
 
-const collectManagedIndexCandidates = local_mutation.collectManagedIndexCandidates;
-
 fn collectManagedSyncTargets(
     alloc: Allocator,
     index_manager: *index_manager_mod.IndexManager,
     batch: derived_types.DerivedBatch,
 ) !ManagedSyncTargets {
-    return collectManagedSyncTargetsWithGeneratedSource(alloc, index_manager, batch, batchContainsSourceUpsert(batch) and index_manager.hasGeneratedEnrichmentTargets());
+    return collectManagedSyncTargetsWithGeneratedSource(alloc, index_manager, batch, null);
 }
 
 const collectManagedSyncTargetsWithGeneratedSource = local_mutation.collectManagedSyncTargetsWithGeneratedSource;
@@ -73248,13 +73252,6 @@ const managedIndexBatchServingSetEffect = local_mutation.managedIndexBatchServin
 const managedIndexRecordServingSetEffect = local_mutation.managedIndexRecordServingSetEffect;
 
 const replayRecordHasTargetHint = local_mutation.replayRecordHasTargetHint;
-
-fn batchContainsSourceUpsert(batch: derived_types.DerivedBatch) bool {
-    for (batch.documents) |doc| {
-        if (doc.action == .upsert) return true;
-    }
-    return false;
-}
 
 const appendOwnedManagedIndexName = local_mutation.appendOwnedManagedIndexName;
 
@@ -116266,9 +116263,51 @@ test "collectManagedSyncTargets includes graph index for graph artifact journal 
     };
     defer derived_types.deinitDerivedBatch(alloc, &batch);
 
+    // Probe at the allocation that copies the borrowed name. Quarantine
+    // publication must be excluded until that copy (and identity) are owned.
+    const Probe = struct {
+        manager: *index_manager_mod.IndexManager,
+        copies: usize = 0,
+        unfenced: bool = false,
+
+        fn allocate(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (len == "gr_v1".len) {
+                self.copies += 1;
+                if (self.manager.catalog_mutex.tryLockExclusive()) {
+                    self.manager.catalog_mutex.unlockExclusive();
+                    self.unfenced = true;
+                }
+            }
+            return std.testing.allocator.rawAlloc(len, alignment, ret);
+        }
+
+        fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+            std.testing.allocator.rawFree(memory, alignment, ret);
+        }
+    };
+    var probe = Probe{ .manager = db.core.index_manager };
+    const observed: Allocator = .{ .ptr = &probe, .vtable = &.{
+        .alloc = Probe.allocate,
+        .resize = Allocator.noResize,
+        .remap = Allocator.noRemap,
+        .free = Probe.free,
+    } };
+    // A plain document deletion routes to the index without allocating
+    // artifact-name scratch before the catalog scan.
+    var deleted = try collectManagedSyncTargets(observed, db.core.index_manager, .{ .deleted_keys = &.{"doc:a"} });
+    defer deleted.deinit(observed);
+    try std.testing.expect(probe.copies > 0 and !probe.unfenced);
+    probe.copies = 0;
+    var replay = try collectManagedSyncTargetsForRecord(observed, db.core.index_manager, .{
+        .sequence = 1,
+        .deleted_doc_keys = &.{"doc:a"},
+    });
+    defer replay.deinit(observed);
+    try std.testing.expect(probe.copies > 0 and !probe.unfenced);
+
     var sync_targets = try collectManagedSyncTargets(alloc, db.core.index_manager, batch);
     defer sync_targets.deinit(alloc);
-
     try std.testing.expectEqual(@as(usize, 1), sync_targets.all_indexes.len);
     try std.testing.expectEqualStrings("gr_v1", sync_targets.all_indexes[0]);
     try std.testing.expect(sync_targets.target_scope_known);

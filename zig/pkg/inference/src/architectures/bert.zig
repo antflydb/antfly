@@ -49,7 +49,7 @@ const bert_layer_norm_specs = [_]struct {
 
 fn metalEncoderFrameEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("TERMITE_METAL_DISABLE_BERT_ENCODER_FRAME");
+    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_BERT_ENCODER_FRAME");
 }
 
 fn bertLinearSlot(layer: usize, kind: BertLinearSlotKind) usize {
@@ -84,7 +84,7 @@ fn metalBertWeightMirrorMaxBytes(config: Config) usize {
     // policy accounts for that model-scoped residency, while generic BERT
     // models retain the lower historical ceiling.
     const default_mb: usize = if (isBgeM3DenseConfig(config)) 1280 else 768;
-    const mb = platform.env.getenvUsize("TERMITE_METAL_BERT_WEIGHT_MIRROR_MAX_MB") orelse default_mb;
+    const mb = platform.env.getenvUsize("ANTFLY_METAL_BERT_WEIGHT_MIRROR_MAX_MB") orelse default_mb;
     return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
 }
 
@@ -142,17 +142,17 @@ fn preplanMetalEncoder(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     if (metalEncoderSlotsPrepared(cb, config)) return true;
 
     const exact_bge_m3 = isBgeM3DenseConfig(config);
-    const weight_mirrors_requested = !platform.env.getenvBool("TERMITE_METAL_DISABLE_BERT_WEIGHT_MIRRORS") and
-        !platform.env.getenvBool("TERMITE_METAL_DISABLE_BERT_Q8_STAGING");
+    const weight_mirrors_requested = !platform.env.getenvBool("ANTFLY_METAL_DISABLE_BERT_WEIGHT_MIRRORS") and
+        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_BERT_Q8_STAGING");
     const prefer_q8_mirrors = weight_mirrors_requested and !exact_bge_m3 and
-        platform.env.getenvBool("TERMITE_METAL_BERT_USE_Q8_MIRRORS");
+        platform.env.getenvBool("ANTFLY_METAL_BERT_USE_Q8_MIRRORS");
     const prefer_bf16_requested = weight_mirrors_requested and !prefer_q8_mirrors and
         !exact_bge_m3 and
-        platform.env.getenvBool("TERMITE_METAL_BERT_USE_BF16_MIRRORS");
+        platform.env.getenvBool("ANTFLY_METAL_BERT_USE_BF16_MIRRORS");
     const force_bge_m3_f32 = exact_bge_m3 and
-        platform.env.getenvBool("TERMITE_METAL_BGE_M3_USE_F32_WEIGHTS");
+        platform.env.getenvBool("ANTFLY_METAL_BGE_M3_USE_F32_WEIGHTS");
     const prefer_f32_requested = weight_mirrors_requested and !prefer_q8_mirrors and !prefer_bf16_requested and
-        ((exact_bge_m3 and force_bge_m3_f32) or platform.env.getenvBool("TERMITE_METAL_BERT_USE_F32_MIRRORS"));
+        ((exact_bge_m3 and force_bge_m3_f32) or platform.env.getenvBool("ANTFLY_METAL_BERT_USE_F32_MIRRORS"));
     const mirror_bytes = bertDenseMirrorBytes(config, if (prefer_f32_requested) @sizeOf(f32) else @sizeOf(u16)) orelse
         std.math.maxInt(usize);
     // ponytail: keep one explicit aggregate ceiling until the runtime exposes
@@ -607,7 +607,7 @@ const EncoderOutputContext = struct {
         const tp_world_size = tensorParallelWorldSize(cb);
         if (hidden_dim % tp_world_size != 0 or config.num_attention_heads % tp_world_size != 0 or config.intermediate_size % tp_world_size != 0) return error.InvalidTensorParallelShape;
         var name_buf: [256]u8 = undefined;
-        return if (resident_slots and !platform.env.getenvBool("TERMITE_METAL_DISABLE_BERT_QKV")) blk: {
+        return if (resident_slots and !platform.env.getenvBool("ANTFLY_METAL_DISABLE_BERT_QKV")) blk: {
             if (try cb.decoderRuntimeApplyLinearQkv(&.{
                 .q_slot = bertLinearSlot(layer, .q),
                 .k_slot = bertLinearSlot(layer, .k),
