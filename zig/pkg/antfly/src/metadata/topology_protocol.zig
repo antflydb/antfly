@@ -463,7 +463,9 @@ pub const native_primary_public_create_version: u16 = 294;
 pub const native_primary_retirement_version: u16 = 295;
 /// Metadata Raft records a range fence only after all voters attest apply.
 pub const native_primary_fenced_range_version: u16 = 296;
-pub const current_version: u16 = native_primary_fenced_range_version;
+/// Every metadata responder suppresses these native owners after fencing.
+pub const native_primary_drain_version: u16 = 297;
+pub const current_version: u16 = native_primary_drain_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});

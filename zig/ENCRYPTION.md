@@ -3451,8 +3451,13 @@ intent and admitted range plan. Snapshots preserve that record, so retries
 can recover it without contacting data voters. The private table
 coordinator withdraws the exact publication and advances its remaining
 ranges. A fresh metadata read reports the ranges still pending, or an
-empty list once every range has a durable fence. Public DROP still needs
-to drain owners and release the name before reclaiming storage.
+empty list once every range has a durable fence. A private drain request
+requires metadata protocol floor 297, checks that whole-table cut and
+closes only the ranges assigned to the requested physical store root. Removal stops admission and waits for
+in-flight owner borrowers. Metadata stops supplying mount and preparation
+cuts once a range has a durable fence record, so startup cannot remount
+its retained files. Public DROP still needs to coordinate these drains
+and release the name before reclaiming storage.
 Public backup and restore integration, cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 

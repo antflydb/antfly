@@ -3112,6 +3112,12 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try store.verifyNativePrimaryRetirementSupport(alloc, svc.metadata_group_id, proof);
             break :blk try alloc.dupe(u8, "true");
         },
+        .native_primary_drain_scope => |request| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.nativePrimaryDrainScopeJson(alloc, svc.metadata_group_id, request);
+        },
         .native_primary_retirement_route => |data_group| blk: {
             try context.ensureActive();
             try svc.ensureLinearizableReadWithContext(context);

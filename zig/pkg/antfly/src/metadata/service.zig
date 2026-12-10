@@ -5660,12 +5660,11 @@ pub fn advanceNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, in
     const initial = try std.json.parseFromSlice(wire.Progress, a, initial_json, .{});
     defer initial.deinit();
     if (!std.meta.eql(initial.value.publication, publication)) return error.CatalogGenerationChanged;
+    // All metadata readers must enforce the terminal writer cut before
+    // issuing table-wide drain authority, including on completed retries.
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_drain_version);
     if (initial.value.retiring and initial.value.pending_groups.len == 0)
         return a.dupe(u8, initial_json);
-
-    // Check the higher floor before withdrawing a serving publication, and
-    // resume intents started at the older floor only after the same check.
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_fenced_range_version);
     if (!initial.value.retiring) try commitNativePrimaryRetirementIntent(service, context, publication);
     // From here the intent is known durable even if this request was a retry.
     context.markSQLSubmission();

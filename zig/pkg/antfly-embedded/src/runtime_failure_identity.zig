@@ -102,6 +102,7 @@ const mappings = [_]Mapping{
     .{ .status = .persistent_descriptor_admission_exhausted, .err = error.PersistentDescriptorAdmissionExhausted },
     .{ .status = .unsupported_node_filter_query, .err = error.UnsupportedNodeFilterQuery },
     .{ .status = .storage_owner_admission_pending, .err = error.StorageOwnerAdmissionPending },
+    .{ .status = .native_primary_retired, .err = error.NativePrimaryRetired },
     .{ .status = .raft_apply_writer_unavailable, .err = error.RaftApplyWriterUnavailable },
     .{ .status = .read_transient_failure, .err = error.ReadTransientFailure },
     .{ .status = .read_request_failed, .err = error.ReadRequestFailed },

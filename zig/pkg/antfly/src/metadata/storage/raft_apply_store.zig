@@ -26752,6 +26752,11 @@ pub const RaftApplyStore = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
+        // A confirmed fence already contains a durable apply proof from
+        // every voter. Prepared files remain on disk for retirement cleanup,
+        // but an offline or just-drained owner must not remount them.
+        if (try self.nativePrimaryFencedRangeTxn(a, &txn, group, data_group) != null)
+            return error.NativePrimaryRetired;
         var cut = try self.nativePrimaryBirthCutTxn(a, &txn, group, data_group);
         if (writer_admission) if (cut) |*scope| {
             var key: [256]u8 = undefined;
@@ -27023,39 +27028,74 @@ pub const RaftApplyStore = struct {
         defer txn.abort();
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const scratch = arena.allocator();
-        const header = try nativePrimaryHeader(scratch, &txn, group, publication.table_id);
-        const original = (try nativePrimaryPublicationTxn(&txn, group, header)) orelse return error.CatalogGenerationChanged;
+        const selection = try self.nativePrimaryRetirementSelectionTxn(arena.allocator(), &txn, group, publication, null);
+        return std.json.Stringify.valueAlloc(a, selection.progress, .{});
+    }
+
+    /// Certify the whole table in one read, then select only the exact
+    /// enrolled ranges assigned to this physical root.
+    pub fn nativePrimaryDrainScopeJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: native_birth.Retirement.DrainRequest) ![]u8 {
+        try request.validate();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const selection = try self.nativePrimaryRetirementSelectionTxn(arena.allocator(), &txn, group, request.publication, request.target);
+        if (!selection.progress.retiring or selection.progress.pending_groups.len != 0) return error.StorageOwnerAdmissionPending;
+        _ = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.native_primary_drain_version);
+        if (selection.local_ranges.len == 0) return error.StoreRootEnrollmentChanged;
+        return std.json.Stringify.valueAlloc(a, native_birth.Retirement.DrainScope{
+            .authority = selection.authority,
+            .request = request,
+            .ranges = selection.local_ranges,
+        }, .{});
+    }
+
+    fn nativePrimaryRetirementSelectionTxn(self: *RaftApplyStore, scratch: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, publication: native_birth.Publication, target: ?native_birth.Target) !struct {
+        authority: @FieldType(native_birth.PreparationCut, "authority"),
+        progress: native_birth.Retirement.Progress,
+        local_ranges: []const native_birth.Retirement.FencedRange,
+    } {
+        const header = try nativePrimaryHeader(scratch, txn, group, publication.table_id);
+        const original = (try nativePrimaryPublicationTxn(txn, group, header)) orelse return error.CatalogGenerationChanged;
         if (!std.meta.eql(publication, original)) return error.CatalogGenerationChanged;
-        const retiring = try nativePrimaryRetirementTxn(&txn, group, original);
+        const retiring = try nativePrimaryRetirementTxn(txn, group, original);
         const intent = native_birth.Retirement.intent(header.authority, original);
         const count = header.table.min_ranges;
         if (count == 0 or count > topology_protocol.max_initial_ranges) return error.InvalidCatalogRecord;
         const pending = try scratch.alloc(u64, count);
+        const local = try scratch.alloc(native_birth.Retirement.FencedRange, if (target != null) count else 0);
+        var local_used: usize = 0;
         var used: usize = 0;
         var key: [256]u8 = undefined;
         for (0..count) |ordinal| {
             const data_group = try @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(header.table.name, @intCast(ordinal), count, original.transition_generation);
-            const claim = (try stagingGet(&txn, try native_birth.groupKey(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
+            const claim = (try stagingGet(txn, try native_birth.groupKey(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
             const shard = try std.json.parseFromSliceLeaky(native_birth.Shard, scratch, claim, .{});
             if (shard.table_id != original.table_id or shard.ordinal != ordinal) return error.InvalidCatalogRecord;
-            if (try self.readNativePrimaryFencedRangeTxn(&txn, group, data_group)) |record| {
+            if (try self.readNativePrimaryFencedRangeTxn(txn, group, data_group)) |record| {
                 if (!retiring or record.table_id != original.table_id or
                     !std.crypto.timing_safe.eql([32]u8, record.fence.intent, intent)) return error.InvalidCatalogRecord;
-                const admitted = (try stagingGet(&txn, try native_readiness.key(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
+                const admitted = (try stagingGet(txn, try native_readiness.key(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
                 if (!std.crypto.timing_safe.eql(native_readiness.Digest, try native_readiness.decodeDigest(admitted), record.plan))
                     return error.InvalidCatalogRecord;
+                if (target) |selected| for (shard.targets) |member| {
+                    if (member.node_id != selected.node_id or member.store_id != selected.store_id) continue;
+                    if (!std.meta.eql(member, selected)) return error.StoreRootEnrollmentChanged;
+                    local[local_used] = record;
+                    local_used += 1;
+                    break;
+                };
             } else {
                 pending[used] = data_group;
                 used += 1;
             }
         }
-        return std.json.Stringify.valueAlloc(a, native_birth.Retirement.Progress{
-            .publication = original,
-            .intent = intent,
-            .retiring = retiring,
-            .pending_groups = pending[0..used],
-        }, .{});
+        return .{
+            .authority = header.authority,
+            .progress = .{ .publication = original, .intent = intent, .retiring = retiring, .pending_groups = pending[0..used] },
+            .local_ranges = local[0..local_used],
+        };
     }
 
     pub fn nativePrimaryFencedRange(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) !?native_readiness.RetirementFenceReceipt {
@@ -68455,9 +68495,16 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectEqualStrings("null", try retiring_store.nativePrimaryPointRouteJson(a, group, low));
     try std.testing.expectEqualStrings(retiring_low, try retiring_store.nativePrimaryRetirementRouteJson(a, group, first_private_group));
     try std.testing.expectEqualStrings(retiring_high, try retiring_store.nativePrimaryRetirementRouteJson(a, group, second_group));
-    const writer_cut = try retiring_store.nativePrimaryWriterCutJson(a, group, first_private_group);
+    try std.testing.expectError(error.NativePrimaryRetired, retiring_store.nativePrimaryWriterCutJson(a, group, first_private_group));
+    try std.testing.expectError(error.NativePrimaryRetired, retiring_store.nativePrimaryPreparationCutJson(a, group, first_private_group));
+    const writer_cut = try retiring_store.nativePrimaryWriterCutJson(a, group, second_group);
     const reopened_writer = (try std.json.parseFromSliceLeaky(?native_birth.PreparationCut, a, writer_cut, .{})) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(private_plan.digest, reopened_writer.admitted_plan.?);
+    try std.testing.expectEqual(second_plan.digest, reopened_writer.admitted_plan.?);
+    var drain_request: native_birth.Retirement.DrainRequest = .{
+        .publication = publication,
+        .target = retirement_scope.point.endpoints[0].target,
+    };
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, retiring_store.nativePrimaryDrainScopeJson(a, group, drain_request));
     const resumed_retirement = try std.json.parseFromSliceLeaky(RetirementProgress, a, try retiring_store.nativePrimaryRetirementProgressJson(a, group, publication), .{});
     try std.testing.expectEqualDeep(partial_retirement, resumed_retirement);
 
@@ -68482,6 +68529,17 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectEqual(publication, completed_retirement.publication);
     try std.testing.expectEqual(retirement_scope.intent, completed_retirement.intent);
     try std.testing.expectEqual(@as(usize, 0), completed_retirement.pending_groups.len);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, retiring_store.nativePrimaryDrainScopeJson(a, group, drain_request));
+    upgraded.version = topology_protocol.native_primary_drain_version;
+    try retiring_store.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+    const drain = try std.json.parseFromSliceLeaky(native_birth.Retirement.DrainScope, a, try retiring_store.nativePrimaryDrainScopeJson(a, group, drain_request), .{});
+    try std.testing.expectEqual(reserve.authority, drain.authority);
+    try std.testing.expectEqual(drain_request, drain.request);
+    try std.testing.expectEqual(@as(usize, 2), drain.ranges.len);
+    try std.testing.expect(drain.ranges[0].data_group != drain.ranges[1].data_group);
+    for (drain.ranges) |record| try std.testing.expectEqual(applied_binding.fence, record.fence);
+    drain_request.target.root_incarnation += 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, retiring_store.nativePrimaryDrainScopeJson(a, group, drain_request));
 }
 
 test "metadata raft apply store snapshot key registry covers every durable projection class" {

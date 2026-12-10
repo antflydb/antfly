@@ -2019,6 +2019,11 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(internal_routes.native_primary_retirement_applied, retirement_applied_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementApplied))
         else
             try server.post(internal_routes.native_primary_retirement_applied, httpx.Handler.bind(self, internalNativePrimaryRetirementApplied));
+        const retirement_drain_limit = @import("../metadata/native_primary_birth.zig").Retirement.DrainRequest.max_encoded_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_retirement_drain, retirement_drain_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementDrain))
+        else
+            try server.post(internal_routes.native_primary_retirement_drain, httpx.Handler.bind(self, internalNativePrimaryRetirementDrain));
         const retirement_fence_limit = @import("../metadata/native_primary_readiness.zig").max_mount_command_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.native_primary_retirement_fence, retirement_fence_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementFence))
@@ -4981,6 +4986,31 @@ pub const AntflyApiHandler = struct {
             else => return managedPointFailure(ctx, err),
         };
         return ctx.json(receipt);
+    }
+
+    fn internalNativePrimaryRetirementDrain(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../metadata/native_primary_birth.zig").Retirement;
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_primary_retirement_drain orelse return textResponse(ctx, 503, "native primary retirement drain unavailable");
+        @import("../request_deadline.zig").tighten(ctx, @import("../metadata/native_primary_readiness.zig").prepare_timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary drain request required");
+        if (body.len > wire.DrainRequest.max_encoded_bytes) return textResponse(ctx, 413, "native primary drain request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(wire.DrainRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native primary drain request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary drain request");
+        const count = port.drain(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(.{ .ranges = count });
     }
 
     fn internalNativePrimaryRetirementFence(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {

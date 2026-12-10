@@ -275,6 +275,31 @@ pub const Retirement = struct {
         }
     };
 
+    pub const DrainRequest = struct {
+        publication: Publication,
+        target: Target,
+
+        pub const max_encoded_bytes = 1536;
+
+        pub fn validate(self: DrainRequest) !void {
+            try self.publication.validate();
+            try validateTargets(&.{self.target}, 1);
+        }
+    };
+
+    pub const DrainScope = struct {
+        authority: primary_placement.Authority,
+        request: DrainRequest,
+        ranges: []const FencedRange,
+
+        pub const max_encoded_bytes = 1536 + 640 * protocol.max_initial_ranges;
+    };
+
+    pub const DrainPort = struct {
+        ptr: *anyopaque,
+        drain: *const fn (*anyopaque, std.mem.Allocator, DrainRequest, @import("antfly_local_sources").api_operation.RequestContext) anyerror!u32,
+    };
+
     pub const Progress = struct {
         publication: Publication,
         intent: [32]u8,
