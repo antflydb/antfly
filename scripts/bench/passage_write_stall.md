@@ -555,3 +555,17 @@ On the same VM, candidate `68a5102737` accepted a new synthetic unit vector on a
 * **Cold search.** First identify the dominant production operation in a frozen eight-query wave and the reason for each unsuccessful request. Exercise that operation through its production Zig entry point with deterministic queries and an independent ranking oracle. Compare one and eight callers, cold and warm, with the same resource limits. Record physical reads and bytes, errors, wave completion time and slowest caller. Require the fixture to exhibit the production failure or contention signature on the control. Across repeated counterbalanced trials, require correct ordered tenant-scoped results for every request, lower cold maximum and wave time beyond control variability, and check warm latency, sparse-read amplification and memory. Report the cold-cache reset and verify it with device counters.
 * **Continued serving.** Pause recovery preparation at a deterministic barrier, keep a known-positive tenant reader active, acknowledge vector-bearing writes, and require successful reads that overlap writes. Verify document ID, tenant and projected contents, plus denial of foreign documents. After releasing the barrier, keep readers active until the replacement reaches the last acknowledged sequence in the same process. Verify the supplied vector by ID and at rank one in a broad tenant query. A stale publication must be rejected. Demonstrate the test detects a known-bad revision or an injected fault, including a wrong or empty active result.
 * **Qualification.** Run these focused tests without building the full server. Once both gates pass, use one exact-revision matched replay to check the same invariants on the retained corpus, including skipped arrivals, failures and per-phase latency. Keep failed requests in the denominator.
+
+#### Matched-VM latency targets
+
+Use the 4-vCPU, 8-GiB Wolfspider VM for absolute times. These are engineering acceptance targets. The local Zig tests check the failure mechanism, correctness and repeatable relative improvement.
+
+| Workload | Target |
+|---|---|
+| Cold dense search | p95 ≤2 s across repeated independently cold waves. For every eight-reader wave, slowest request and whole wave each ≤5 s. |
+| Warm dense search | p95 ≤300 ms and p99 ≤1 s over at least 1,000 requests. |
+| Serving during replacement at 2 scheduled reads/s | p95 ≤1 s, p99 ≤2 s, maximum ≤5 s. Every scheduled read must complete with the expected scoped result. |
+| Supplied-vector writes, 32 rows per batch, `sync_level=write` | Batch acknowledgement p95 ≤500 ms and maximum ≤2 s. Verify acknowledged rows recover. |
+| Replacement freshness under continued reads | From final acknowledgement, first correct targeted hit ≤2 s. Applied sequence must reach the acknowledged target and broad tenant search must return the final vector at rank one within 10 s in the same process. Record both observations independently. |
+
+Time search from client dispatch to the complete response, and each concurrent wave from release of the readers to the last completion. For scheduled serving, start at scheduled arrival to include client queueing. Require zero errors, skipped arrivals, timeouts, scope violations and ranking mismatches. Report counts alongside latency quantiles and identify any target lacking enough samples or receipt fields as unverified.
