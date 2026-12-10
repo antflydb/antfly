@@ -3259,8 +3259,18 @@ streams right-side records under a distinct child store identity, retaining
 the newest value and any deletion marker. Embedded callers supply the child
 scope in `DB.splitWithOptions` through `destination_protection` and use it
 to reopen the child. A same-store native checkpoint copies or hard-links ciphertext
-runs and seals the exported manifest. Catalog-driven table selection and
-distributed replica provisioning remain open.
+runs and seals the exported manifest.
+
+The native database opener can admit a catalog key policy when its caller
+supplies the authenticated replica binding and a matching directory key.
+The binding identifies the metadata incarnation, physical replica root,
+Raft group, table, shard and range. The opener checks the owner identity
+and the directory envelope's index format before using that store. It
+installs the policy marker on a new empty primary and requires the same
+policy on reopen. Existing populated roots need an explicit migration.
+Ordinary distributed table creation still needs to resolve this binding
+on each assigned node and admit matching consensus and data-apply storage
+before it enables writes.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

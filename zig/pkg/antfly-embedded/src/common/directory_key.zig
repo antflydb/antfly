@@ -61,6 +61,8 @@ pub const Managed = struct {
     owner: []const u8,
     /// Creation policy. Existing roots take the authenticated on-disk version.
     index_format: IndexFormat = .primary,
+    /// Required authenticated coverage on creation and reopen.
+    minimum_index_format: IndexFormat = .primary,
     /// Policy for new records. Existing records identify their own suite.
     wal_cipher: ?WalCipher = null,
 
@@ -87,6 +89,7 @@ pub const Material = struct {
     }
 
     pub fn wrap(self: *const Material, alloc: std.mem.Allocator, io: std.Io, managed: Managed) ![]u8 {
+        if (!self.index_format.includes(managed.minimum_index_format)) return error.LsmDirectoryIndexProtectionRequired;
         var payload: [payload_bytes + 1]u8 = undefined;
         defer std.crypto.secureZero(u8, &payload);
         @memcpy(payload[0..16], &self.store_id);
@@ -107,6 +110,7 @@ pub fn open(alloc: std.mem.Allocator, managed: Managed, encoded: []const u8) !Ma
         if (encoded_format == .primary) return error.CorruptInput;
         break :blk encoded_format;
     };
+    if (!format.includes(managed.minimum_index_format)) return error.LsmDirectoryIndexProtectionRequired;
     return .{ .index_format = format, .store_id = payload.bytes[0..16].*, .key = payload.bytes[16..][0..32].* };
 }
 

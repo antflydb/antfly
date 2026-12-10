@@ -130,6 +130,7 @@ const backend_types = @import("../backend_types.zig");
 const backup_codec = @import("../backup_codec.zig");
 const docstore_mod = @import("../docstore.zig");
 const table_storage_mod = @import("../../common/table_storage.zig");
+const primary_key_policy = @import("../../common/primary_key_policy.zig");
 pub const vector_migration = @import("../vector_migration.zig");
 const vector_payload_store_mod = @import("../vector_payload_store.zig");
 const segment_mod = @import("../../segment.zig");
@@ -760,6 +761,9 @@ pub const OpenOptions = struct {
     /// owner; opening a namespace must not rebuild an unrelated projection.
     defer_derived_replay_on_open: bool = false,
     table_storage: ?table_storage_mod.Settings = null,
+    /// Supplied by a storage owner from authenticated placement and local
+    /// root identity. The caller must mount the matching directory key.
+    managed_primary_binding: ?primary_key_policy.Binding = null,
     sql_persistence: ?@import("../../common/relation_persistence.zig").Descriptor = null,
     sql_persistence_context: ?@import("../../common/relation_persistence.zig").Context = null,
     persistence_boot: ?@import("../../common/relation_persistence.zig").Boot = null,
@@ -4284,7 +4288,6 @@ pub const DB = struct {
             // options until a runtime has adopted them so partial opens have
             // exactly one cleanup owner.
             errdefer if (opts.enrichment) |*cfg| deinitOwnedEnrichmentConfig(alloc, cfg);
-            if (opts.table_storage) |settings| try settings.requireServerPrimaryAvailable();
             if (opts.sql_persistence) |descriptor| {
                 const context = opts.sql_persistence_context orelse return error.InvalidSqlRelationPersistence;
                 if (opts.identity_namespace == null) return error.InvalidSqlRelationPersistence;
@@ -4338,6 +4341,7 @@ pub const DB = struct {
                     }
                 }
             }
+            const admitted_primary_policy = try validatePrimaryPolicyOpen(&opts);
             const runtime_alloc = backgroundRuntimeAllocator(alloc);
             var owned_backend_runtime: ?background_runtime_mod.BackendRuntimeHandle = null;
             errdefer if (owned_backend_runtime) |*handle| handle.deinit();
@@ -4506,6 +4510,13 @@ pub const DB = struct {
                 failed_primary.store.close();
                 failed_primary.owner.close(alloc);
             };
+            const stored_settings = try readTableStorageSettings(alloc, &opened_primary.store);
+            if (stored_settings) |settings| {
+                try requirePrimaryPolicy(settings, admitted_primary_policy);
+            } else if (admitted_primary_policy != null) {
+                if (openModeRequiresReadOnlyBackends(opts.open_mode)) return error.MissingTableStorageSettings;
+                if (try storeHasUserDataBounded(&opened_primary.store)) return error.ImmutableTableStorageSettings;
+            }
             // Process-owned row durability is a property of the physical
             // catalog, not a caller-selected WAL switch. Never reinterpret an
             // existing permanent image or reopen a volatile image through the
@@ -4806,7 +4817,7 @@ pub const DB = struct {
                 db.source_pin_cleanup.epoch.store(0, .release);
             }
             const table_storage_started_ns = monotonicTimeNs();
-            try db.initializeTableStorage(opts.table_storage);
+            try db.initializeTableStorage(opts.table_storage, stored_settings, admitted_primary_policy);
             profile.table_storage_ns = elapsedSince(table_storage_started_ns);
             if (opts.physical_root_mode == .filesystem_managed) {
                 if (comptime builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
@@ -5177,29 +5188,61 @@ pub const DB = struct {
         };
     }
 
-    fn initializeTableStorage(self: *DB, requested: ?table_storage_mod.Settings) !void {
-        var migration_job = try vector_migration.load(self.alloc, self.core.store);
-        defer if (migration_job) |*job| job.deinit();
-        const raw = self.core.store.get(self.alloc, &internal_keys.table_storage_settings_key) catch |err| switch (err) {
-            error.NotFound => null,
+    fn validatePrimaryPolicyOpen(opts: *OpenOptions) !?primary_key_policy.PolicyId {
+        const settings = opts.table_storage orelse table_storage_mod.Settings{};
+        const id = settings.primary_key_policy_id orelse {
+            if (opts.managed_primary_binding != null) return error.InvalidPrimaryKeyPolicyBinding;
+            return null;
+        };
+        const binding = opts.managed_primary_binding orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+        if (settings.engine != .local or opts.physical_root_mode != .filesystem_managed or
+            opts.primary_runtime_store != null or opts.primary_backend != .lsm or
+            binding.role != .table_primary or opts.prefer_existing_identity_namespace)
+            return error.InvalidPrimaryKeyPolicyBinding;
+        const namespace = opts.identity_namespace orelse return error.InvalidPrimaryKeyPolicyBinding;
+        const bound = binding.role.table_primary;
+        if (namespace.table_id != bound.table_id or namespace.shard_id != bound.shard_id or namespace.range_id != bound.range_id)
+            return error.InvalidPrimaryKeyPolicyBinding;
+        const owner = try binding.owner(id);
+        const managed = if (opts.primary_backend.lsm.directory_key) |*key| key else return error.ManagedPrimaryKeyPolicyUnavailable;
+        if (!std.mem.eql(u8, &owner, managed.owner)) return error.InvalidPrimaryKeyPolicyBinding;
+        if (!managed.index_format.includes(.paged_vector_metadata)) return error.LsmDirectoryIndexProtectionRequired;
+        managed.minimum_index_format = .paged_vector_metadata;
+        return id;
+    }
+
+    fn readTableStorageSettings(alloc: Allocator, store: *docstore_mod.DocStore) !?table_storage_mod.Settings {
+        const raw = store.get(alloc, &internal_keys.table_storage_settings_key) catch |err| switch (err) {
+            error.NotFound => return null,
             else => return err,
         };
-        defer if (raw) |value| self.alloc.free(value);
-        if (raw) |value| {
-            var parsed = try std.json.parseFromSlice(table_storage_mod.Settings, self.alloc, value, .{});
-            defer parsed.deinit();
-            try parsed.value.requireServerPrimaryAvailable();
+        defer alloc.free(raw);
+        var parsed = try std.json.parseFromSlice(table_storage_mod.Settings, alloc, raw, .{});
+        defer parsed.deinit();
+        return parsed.value;
+    }
+
+    fn requirePrimaryPolicy(settings: table_storage_mod.Settings, admitted: ?primary_key_policy.PolicyId) !void {
+        const recorded = settings.primary_key_policy_id;
+        if (recorded != null and admitted == null) return error.ManagedPrimaryKeyPolicyUnavailable;
+        if (!std.meta.eql(recorded, admitted)) return error.ImmutableTableStorageSettings;
+    }
+
+    fn initializeTableStorage(self: *DB, requested: ?table_storage_mod.Settings, stored_settings: ?table_storage_mod.Settings, admitted: ?primary_key_policy.PolicyId) !void {
+        var migration_job = try vector_migration.load(self.alloc, self.core.store);
+        defer if (migration_job) |*job| job.deinit();
+        if (stored_settings) |stored| {
             if (requested) |settings| {
-                if (settings.dense_embeddings != parsed.value.dense_embeddings) {
+                if (settings.dense_embeddings != stored.dense_embeddings) {
                     // Only this table's durable ownership publication can
                     // bridge a catalog update interrupted after DB commit.
                     const job = if (migration_job) |job| job.value else return error.ImmutableTableStorageSettings;
                     try self.validateVectorMigrationIdentity(job);
                     if (!job.published() or settings.dense_embeddings != .primary_lsm or
-                        parsed.value.dense_embeddings != .vector_store) return error.ImmutableTableStorageSettings;
+                        stored.dense_embeddings != .vector_store) return error.ImmutableTableStorageSettings;
                 }
             }
-            self.local_execution.table_storage = parsed.value;
+            self.local_execution.table_storage = stored;
             if (self.local_execution.table_storage.dense_embeddings == .vector_store) {
                 const source_open_started = monotonicTimeNs();
                 try self.openSourceVectors(false);
@@ -5218,8 +5261,8 @@ pub const DB = struct {
             }
         } else if (requested) |settings| {
             if (openModeRequiresReadOnlyBackends(self.open_mode)) {
-                if (settings.dense_embeddings != .primary_lsm) return error.MissingTableStorageSettings;
-            } else try self.configureTableStorage(settings);
+                if (settings.dense_embeddings != .primary_lsm or admitted != null) return error.MissingTableStorageSettings;
+            } else try self.installTableStorage(settings, admitted);
         }
         if (migration_job) |job| {
             try self.validateVectorMigrationIdentity(job.value);
@@ -5787,32 +5830,32 @@ pub const DB = struct {
     /// cannot be changed, and populated roots require an explicit migration.
     pub fn configureTableStorage(self: *DB, settings: table_storage_mod.Settings) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("configureTableStorage", .{ self, settings });
-        try settings.requireServerPrimaryAvailable();
+        return self.installTableStorage(settings, null);
+    }
+
+    fn installTableStorage(self: *DB, settings: table_storage_mod.Settings, admitted: ?primary_key_policy.PolicyId) !void {
+        try requirePrimaryPolicy(settings, admitted);
         if (settings.engine != .local) return error.ObjectStorageRequiresHostedTable;
         lockApply(self);
         defer self.core.unlockApply();
-        const raw = self.core.store.get(self.alloc, &internal_keys.table_storage_settings_key) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        defer if (raw) |value| self.alloc.free(value);
-        if (raw) |value| {
-            var parsed = try std.json.parseFromSlice(table_storage_mod.Settings, self.alloc, value, .{});
-            defer parsed.deinit();
-            try parsed.value.requireServerPrimaryAvailable();
-            if (parsed.value.dense_embeddings != settings.dense_embeddings) return error.ImmutableTableStorageSettings;
+        if (try readTableStorageSettings(self.alloc, self.core.store)) |stored| {
+            try requirePrimaryPolicy(stored, admitted);
+            if (stored.dense_embeddings != settings.dense_embeddings) return error.ImmutableTableStorageSettings;
             return;
         }
-        if (settings.dense_embeddings == .vector_store) {
+        if (settings.dense_embeddings == .vector_store or admitted != null) {
             var txn = try self.core.store.beginReadTxn();
             defer txn.abort();
             var cursor = try txn.openCursor();
             defer cursor.close();
             if (try cursor.seekAtOrAfter(&.{internal_keys.user_namespace})) |entry| {
-                if (internal_keys.isInternalUserKey(entry.key)) return error.VectorStoreRequiresEmptyTable;
+                if (internal_keys.isInternalUserKey(entry.key)) {
+                    if (admitted != null) return error.ImmutableTableStorageSettings;
+                    return error.VectorStoreRequiresEmptyTable;
+                }
             }
-            try self.openSourceVectors(true);
         }
+        if (settings.dense_embeddings == .vector_store) try self.openSourceVectors(true);
         const encoded = try std.json.Stringify.valueAlloc(self.alloc, settings, .{});
         defer self.alloc.free(encoded);
         // A failed primary append/sync may have persisted the marker. Fence
@@ -103416,6 +103459,132 @@ test "db managed primary key policy rejects unresolved creation and persisted se
         try db.core.store.put(&internal_keys.table_storage_settings_key, encoded);
     }
     try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, DB.open(a, dir.path(), options));
+}
+
+test "db managed primary key policy binds document and relational directory owners across reopen" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var key_files = std.testing.tmpDir(.{});
+    defer key_files.cleanup();
+    try key_files.dir.writeFile(io, .{ .sub_path = "keyring.json", .data =
+        \\{"active":"table","keys":[{"id":"table","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try key_files.dir.realPathFileAlloc(io, "keyring.json", a);
+    defer a.free(path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = path };
+
+    const policy_id: primary_key_policy.PolicyId = .{ .bytes = @splat(1) };
+    const binding: primary_key_policy.Binding = .{
+        .metadata_incarnation = @splat('2'),
+        .replica_root_incarnation = 3,
+        .group_id = 4,
+        .role = .{ .table_primary = .{ .table_id = 5, .shard_id = 6, .range_id = 7 } },
+    };
+    const owner = try binding.owner(policy_id);
+    const directory: lsm_backend_mod.DirectoryKey = .{
+        .io = io,
+        .provider = ring.provider(),
+        .owner = &owner,
+        .index_format = .paged_vector_metadata,
+    };
+    var opts: OpenOptions = .{
+        .table_storage = .{ .primary_key_policy_id = policy_id },
+        .managed_primary_binding = binding,
+        .identity_namespace = .{ .table_id = 5, .shard_id = 6, .range_id = 7 },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .primary_backend = .{ .lsm = db_config.primary_lsm_options_default },
+    };
+
+    var store_path = try TestDirectory.init("managed-primary-admission");
+    defer store_path.cleanup();
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, DB.open(a, store_path.path(), opts));
+    opts.primary_backend.lsm.directory_key = directory;
+    var wrong = opts;
+    wrong.managed_primary_binding.?.replica_root_incarnation += 1;
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, DB.open(a, store_path.path(), wrong));
+    wrong = opts;
+    wrong.identity_namespace.?.range_id += 1;
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, DB.open(a, store_path.path(), wrong));
+    wrong = opts;
+    wrong.primary_backend.lsm.directory_key.?.index_format = .source_vectors;
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, DB.open(a, store_path.path(), wrong));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, store_path.path(), .{}));
+
+    {
+        var db = try DB.open(a, store_path.path(), opts);
+        defer db.close();
+        try db.batch(.{ .writes = &.{.{ .key = "row:1", .value = "{\"private\":\"bound primary\"}" }} });
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, db.configureTableStorage(.{}));
+    }
+    var no_admission = opts;
+    no_admission.managed_primary_binding = null;
+    no_admission.table_storage = null;
+    // A mounting key alone cannot admit a policy-bound table.
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, DB.open(a, store_path.path(), no_admission));
+
+    var reader_opts = opts;
+    reader_opts.open_mode = .query_readonly;
+    {
+        var db = try DB.open(a, store_path.path(), reader_opts);
+        defer db.close();
+        const row = (try db.get(a, "row:1")).?;
+        defer a.free(row);
+        try std.testing.expectEqualStrings("{\"private\":\"bound primary\"}", row);
+    }
+
+    var relational_path = try TestDirectory.init("managed-relational-primary");
+    defer relational_path.cleanup();
+    var relational = opts;
+    relational.identity_namespace.?.table_id = 8;
+    relational.managed_primary_binding.?.role.table_primary.table_id = 8;
+    const relational_owner = try relational.managed_primary_binding.?.owner(policy_id);
+    relational.primary_backend.lsm.directory_key.?.owner = &relational_owner;
+    {
+        var db = try DB.open(a, relational_path.path(), relational);
+        defer db.close();
+        try db.setSchema(.{
+            .version = 1,
+            .storage_mode = .relational,
+            .relational_columns = &.{.{ .name = "private", .path = "private", .column_type = .string }},
+        });
+        try db.batch(.{ .writes = &.{.{ .key = "row:2", .value = "{\"private\":\"bound relational\"}" }} });
+    }
+    try std.testing.expectError(error.CorruptInput, DB.open(a, relational_path.path(), reader_opts));
+    relational.open_mode = .query_readonly;
+    {
+        var db = try DB.open(a, relational_path.path(), relational);
+        defer db.close();
+        const key = try internal_keys.relationalRowKeyAlloc(a, "row:2");
+        defer a.free(key);
+        const stored_row = try db.core.store.get(a, key);
+        defer a.free(stored_row);
+        const row = (try db.get(a, "row:2")).?;
+        defer a.free(row);
+        try std.testing.expectEqualStrings("{\"private\":\"bound relational\"}", row);
+    }
+
+    var legacy_path = try TestDirectory.init("legacy-managed-primary");
+    defer legacy_path.cleanup();
+    var legacy = no_admission;
+    legacy.primary_backend.lsm.directory_key.?.index_format = .source_vectors;
+    {
+        var db = try DB.open(a, legacy_path.path(), legacy);
+        defer db.close();
+        try db.batch(.{ .writes = &.{.{ .key = "row:1", .value = "{}" }} });
+    }
+    // The authenticated envelope, rather than the creation hint, determines
+    // whether the already installed index layouts meet the floor.
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, DB.open(a, legacy_path.path(), opts));
+
+    var historical_path = try TestDirectory.init("historical-managed-primary");
+    defer historical_path.cleanup();
+    {
+        var db = try DB.open(a, historical_path.path(), no_admission);
+        defer db.close();
+        try db.batch(.{ .writes = &.{.{ .key = "row:1", .value = "{}" }} });
+    }
+    try std.testing.expectError(error.ImmutableTableStorageSettings, DB.open(a, historical_path.path(), opts));
 }
 
 test "db managed directory key splits with a durable independent child identity" {
