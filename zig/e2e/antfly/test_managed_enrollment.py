@@ -1733,18 +1733,21 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
             "connection": BACKUP_CONNECTION,
             "destination_primary_key_policy_id": public_policy,
         }
-        public_headers = {"Idempotency-Key": "encrypted-document-restore"}
 
-        def admit_public_restore():
+        def admit_public_restore(
+            table_name=public_restore_name,
+            restore_request=public_request,
+            idempotency_key="encrypted-document-restore",
+        ):
             leader = cluster.metadata_leader_id_once(request_timeout_s=2)
             if leader is None:
                 return None
             base_url = cluster.metadata_public_urls[leader - 1]
             response = session.post(
                 base_url
-                + f"/databases/default/namespaces/public/tables/{public_restore_name}/restore",
-                json=public_request,
-                headers=public_headers,
+                + f"/databases/default/namespaces/public/tables/{table_name}/restore",
+                json=restore_request,
+                headers={"Idempotency-Key": idempotency_key},
                 timeout=18,
             )
             if response.status_code == 503:
@@ -1760,19 +1763,24 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
         assert json.loads(lease_path.read_bytes())["manifest_sha256"] == source_digest
         displaced_ref = repository / "stored-metadata-ref"
 
-        def observe_public_restore():
+        def request_restore_job(job_id, *, cancel=False):
             leader = cluster.metadata_leader_id_once(request_timeout_s=2)
             if leader is None:
                 return None
-            response = session.get(
-                cluster.metadata_public_urls[leader - 1]
-                + f"/restore/jobs/{accepted_job['job_id']}",
+            response = session.request(
+                "DELETE" if cancel else "GET",
+                cluster.metadata_public_urls[leader - 1] + f"/restore/jobs/{job_id}",
                 timeout=8,
             )
             if response.status_code in (404, 503):
                 return None
             response.raise_for_status()
-            job = response.json()
+            return response.json()
+
+        def observe_public_restore():
+            job = request_restore_job(accepted_job["job_id"])
+            if job is None:
+                return None
             assert job["phase"] not in ("failed", "cancelled"), (
                 job,
                 cluster.debug_logs(),
@@ -1809,6 +1817,55 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
         public_response.raise_for_status()
         assert public_response.json() == {"secret": private_value}
         assert int(public_response.headers["X-Antfly-Version"]) == source_version
+
+        cancelled_name = name + "_cancelled_restore"
+        cancelled_policy = secrets.token_hex(16)
+        cancelled_request = {
+            **public_request,
+            "destination_primary_key_policy_id": cancelled_policy,
+        }
+
+        def admit_cancelled_restore():
+            return admit_public_restore(
+                cancelled_name, cancelled_request, "cancel-encrypted-document-restore"
+            )
+
+        pending_job = wait_until(admit_cancelled_restore, timeout_s=40)
+        assert pending_job is not None, cluster.debug_logs()
+        pending_id = pending_job["job_id"]
+        (cancelled_lease,) = (repository / "leases").glob("restore-*")
+        assert (
+            json.loads(cancelled_lease.read_bytes())["manifest_sha256"] == source_digest
+        )
+        cancellation = wait_until(
+            lambda: request_restore_job(pending_id, cancel=True), timeout_s=40
+        )
+        assert cancellation is not None and cancellation["cancel_requested"], (
+            cancellation,
+            cluster.debug_logs(),
+        )
+
+        def observe_cancelled_restore():
+            job = request_restore_job(pending_id)
+            if job is None:
+                return None
+            assert job["phase"] not in ("failed", "succeeded"), (
+                job,
+                cluster.debug_logs(),
+            )
+            return job if job["phase"] == "cancelled" else None
+
+        cancelled_job = wait_until(observe_cancelled_restore, timeout_s=50)
+        assert cancelled_job is not None, cluster.debug_logs()
+        assert cancelled_job["published_table_count"] == 0
+        assert wait_until(lambda: not cancelled_lease.exists(), timeout_s=15), (
+            cluster.debug_logs()
+        )
+        _write_keyring(cluster.primary_keyrings / f"{cancelled_policy}.json")
+        cancelled_document = (
+            table.removesuffix(name) + cancelled_name + "/documents/account"
+        )
+        assert session.get(cancelled_document, timeout=10).status_code == 404
 
         assert wait_until(read, timeout_s=45) == {"secret": private_value}, (
             last_read,
