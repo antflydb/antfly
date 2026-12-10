@@ -345,3 +345,30 @@ These local Linux trials used four container CPUs, 512 MiB and a 300-read-IOPS c
 On a first mapped metadata lookup, the row index and the metadata it authenticates occupy adjacent parts of the same block. Issuing one bounded hint for the block lets Linux fetch both before the reader verifies the index and then the metadata. The combined hint is limited to 256 KiB and the maximum possible leaf-plane size must be at most one quarter of the hinted span. Larger and leaf-heavy blocks retain separate hints. The reader verifies both checksums before returning the value.
 
 In two metadata-only cold trials the slowest caller fell from 7.699–7.704 s to 3.696–3.800 s. Device operations fell from 2,306–2,318 to 1,124–1,126, and bytes increased from 18,399,232 to 18,444,288 (0.24%). In the mixed fixture, the slowest broad caller fell from 7.89–7.91 s to 4.303–4.398 s, with 1,302 device reads versus 2,374. The slowest sparse caller in each mixed candidate wave took 99 and 108 ms. The sparse-only candidate read 323,584 bytes in 16 operations versus 307,200 bytes in 27 operations in the earlier bounded trial. Sparse maximum latency varied substantially between trials. These are storage-fixture measurements on the local capped Linux VM.
+
+### Matched replay at `32bc1c7c96`
+
+The 4-vCPU, 8-GiB VM acknowledged all 128 batches (16,384 rows) in 66.185 s, or 247.55 rows/s. Batch p95, p99 and maximum were 0.962, 1.772 and 2.261 s. Neither this run nor its predecessor recorded a vector WAL suffix-limit wait. In the slowest batch, 1.770 s elapsed in primary LSM WAL append and sync, and 0.319 s in source WAL sync. Moving the vector checkpoint trigger earlier would leave both durable operations on the write path.
+
+| Phase | Successful / scheduled | Skipped at client limit | Timeouts | Successful p95 / p99 / max (s) |
+|---|---:|---:|---:|---:|
+| Serving only, cold start | 186 / 408 | 222 | 0 | 22.697 / 59.101 / 60.051 |
+| During passage writes | 99 / 99 | 0 | 0 | 2.139 / 3.576 / 3.576 |
+
+All 28,500 hits respected the tenant filter. Eight queries completed in both phases and preserved their rankings. The predecessor's cold maximum was 50.063 s with 194 skipped arrivals. Device mean read latency during the cold phase rose from 36.11 to 89.16 ms across these runs. The scheduled arrivals that the client skipped have no request latency observation.
+
+After restart, the first catalog response arrived at 1.301 s, the last acknowledged document at 3.255 s and the missing-document 404 at 3.304 s. The first successful dense request completed at 29.234 s after four five-second timeouts. At the 90-second quiet check, the replacement had applied sequence 8560 against target 8689. It had advanced to 8658 at the last observation of that process. An untimed follow-up restarted the same disposable volume again with no new ingestion. By its 5.078-second sample the replacement had applied 8689 of 8689 and indexed 1,112,064 rows. The last acknowledged vector ranked first in a broad top-100 search (8.448 s) and in an ID-scoped lookup (178 ms). Time to convergence during the first restart remains unknown.
+
+### Bounded checksum reads across concurrent queries
+
+On the four-CPU local Linux fixture capped at 300 read IOPS, eight readers issued identical requests in each arm. A process-wide 1 MiB budget limits page-aligned hints held through checksum consumption. A reader that cannot reserve space proceeds by demand paging. Large mapped posting payloads and segment indexes feed the existing CRC in chunks of at most 256 KiB. Heap-backed input and already verified entries keep their direct paths.
+
+| Cold fixture, two trials | Demand CRC, slowest caller | Bounded CRC, slowest caller | Device reads, demand / bounded | Device bytes in each trial |
+|---|---:|---:|---:|---:|
+| Centroid directory | 6.513–6.604 s | 0.599–0.686 s | 1,978 / 176–200 | 8,101,888 |
+| Quantized postings | 1.503–1.598 s | 1.504–1.600 s | 464 / 464 | 8,859,648 |
+| Centroids, postings and metadata | 11.895–12.000 s | 5.897–6.100 s | 3,585 / 1,775–1,832 | 35,676,160 |
+
+Use `ANTFLY_BENCH_POSTING_PLANE=centroid|posting|together` with the posting fixture. Set `ANTFLY_BENCH_POSTING_DEMAND_CRC=1` for the demand control. Both arms use the same production nested-directory advice. The centroid check scores the same 2,624 candidates, validates every first coordinate and checks the top-ranked ID. The combined arm also checks posting codes and metadata IDs. Each wave reports elapsed time, slowest caller, reads and bytes, then repeats warm.
+
+In the separate metadata overlay fixture, set `ANTFLY_BENCH_POSTING_METADATA_ONLY=1` and `ANTFLY_BENCH_POSTING_DELTAS=0|1|4`. Each immutable delta replaces or deletes every eighth ID and the test checks every result. Before adding chunked segment CRCs, the slowest cold caller was 3.697–3.769 s for the base, 3.693–3.695 s with one delta and 3.694–3.763 s with four. Opening the readers took 0.030–0.196, 1.209–1.299 and 4.610–4.696 s respectively. The retained serving shard had only a base segment. These synthetic deltas exercise precedence and segment-open costs.
