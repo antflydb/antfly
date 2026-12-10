@@ -16,6 +16,7 @@
 """Observe a stable serving row and a separately acknowledged replacement row."""
 
 import json
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -79,10 +80,11 @@ def observe(query, expected, *, targeted):
 
 
 class LifecycleProbes:
-    def __init__(self, path, *, interval=0.5):
+    def __init__(self, path, *, interval=0.5, scheduled=False):
         if interval <= 0:
             raise ValueError("interval must be positive")
         self.path = path
+        self.scheduled = scheduled
         self.interval = interval
         self.lock = threading.Lock()
 
@@ -107,20 +109,36 @@ class LifecycleProbes:
             if not pre["match"]:
                 raise RuntimeError("active serving preflight failed; see probe receipt")
 
-            def reader():
-                while not stop.is_set():
-                    began = time.monotonic()
-                    result = observe(query, expected, targeted=True)
-                    self.record(
-                        "active",
-                        began_s=began - self.start,
-                        ended_s=time.monotonic() - self.start,
-                        **result,
+            def read(scheduled_at=None):
+                began = time.monotonic()
+                result = observe(query, expected, targeted=True)
+                ended = time.monotonic()
+                fields = {}
+                if scheduled_at is not None:
+                    fields = dict(
+                        scheduled_s=scheduled_at - self.start,
+                        arrival_latency_s=ended - scheduled_at,
                     )
+                self.record(
+                    "active",
+                    began_s=began - self.start,
+                    ended_s=ended - self.start,
+                    **fields,
+                    **result,
+                )
+                with self.lock:
                     if result["match"]:
                         self.active_ok += 1
                     else:
                         self.active_failed += 1
+                return began
+
+            def reader():
+                if self.scheduled:
+                    self.run_schedule(stop, read)
+                    return
+                while not stop.is_set():
+                    began = read()
                     wake_reader.wait(max(0, self.interval - (time.monotonic() - began)))
                     wake_reader.clear()
 
@@ -137,6 +155,32 @@ class LifecycleProbes:
                         successful=self.active_ok,
                         failed=self.active_failed,
                     )
+
+    def run_schedule(self, stop, read):
+        # The coordinator owns the pending set. Workers never queue behind a
+        # saturated client: every scheduled arrival is dispatched or counted.
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            pending = set()
+            arrival = time.monotonic()
+            while not stop.wait(max(0, arrival - time.monotonic())):
+                now = time.monotonic()
+                for future in tuple(pending):
+                    if future.done():
+                        future.result()
+                        pending.remove(future)
+                if now - arrival >= self.interval or len(pending) == 8:
+                    self.record(
+                        "active_skipped",
+                        scheduled_s=arrival - self.start,
+                        reason="scheduler_late"
+                        if now - arrival >= self.interval
+                        else "client_limit",
+                    )
+                else:
+                    pending.add(workers.submit(read, arrival))
+                arrival += self.interval
+            for future in pending:
+                future.result()
 
     def freshness(self, expected, targeted, broad, status, *, ack_time, deadline):
         """Report first observed matching targeted hit and broad rank one separately."""
@@ -247,16 +291,61 @@ def qualify(
             ack_time=ack,
             deadline=ack + timeout,
         )
+    skipped = overlapping = arrivals = failed = write_skips = 0
+    good = []
     with probes.path.open() as events:
-        overlapping = sum(
-            e["probe"] == "active"
-            and e["began_s"] <= ack - probes.start
-            and e["ended_s"] >= dispatch
-            for e in map(json.loads, events)
+        for event in map(json.loads, events):
+            kind = event["probe"]
+            if kind not in ("active", "active_skipped"):
+                continue
+            if kind == "active_skipped":
+                skipped += 1
+            elif (
+                event["began_s"] <= ack - probes.start and event["ended_s"] >= dispatch
+            ):
+                overlapping += 1
+            if (
+                not probes.scheduled
+                or not dispatch <= event["scheduled_s"] <= ack - probes.start
+            ):
+                continue
+            arrivals += 1
+            if kind == "active_skipped":
+                write_skips += 1
+            elif event["match"]:
+                good.append(event["arrival_latency_s"])
+            else:
+                failed += 1
+    schedule = {}
+    if probes.scheduled:
+        good.sort()
+        p95 = good[math.ceil(0.95 * len(good)) - 1] if good else None
+        p99 = good[math.ceil(0.99 * len(good)) - 1] if good else None
+        maximum = good[-1] if good else None
+        schedule = dict(
+            scheduled_write_window=dict(
+                arrivals=arrivals,
+                successful=len(good),
+                failed=failed,
+                skipped=write_skips,
+                p95_s=p95,
+                p99_s=p99,
+                max_s=maximum,
+                passed=bool(good)
+                and failed == 0
+                and write_skips == 0
+                and p95 <= 1
+                and p99 <= 2
+                and maximum <= 5,
+            ),
+            active_skipped=skipped,
         )
     return dict(
         active_reads_overlapping_write=overlapping,
-        active_verified=probes.active_ok > 0 and probes.active_failed == 0,
+        active_verified=probes.active_ok > 0
+        and probes.active_failed == 0
+        and skipped == 0,
+        **schedule,
         **{
             k: freshness[k]
             for k in (
@@ -279,6 +368,7 @@ def run_http(
     writer_auth,
     timeout=120,
     write_schedule=None,
+    scheduled=False,
 ):
     """Run one write on a disposable replacement table. Auth values are full headers."""
     from pathlib import Path
@@ -354,7 +444,7 @@ def run_http(
         freshness_deadline = time.monotonic() + timeout
 
     return qualify(
-        LifecycleProbes(Path(receipt)),
+        LifecycleProbes(Path(receipt), scheduled=scheduled),
         active_row=source,
         active_query=lookup(a, source, active_auth, True),
         replacement_row=row,
@@ -378,6 +468,11 @@ if __name__ == "__main__":
     parser.add_argument("plan", type=Path)
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--timeout", type=float, default=120)
+    parser.add_argument(
+        "--scheduled",
+        action="store_true",
+        help="Schedule two active reads per second with at most eight outstanding",
+    )
     args = parser.parse_args()
     result = run_http(
         args.url,
@@ -387,10 +482,12 @@ if __name__ == "__main__":
         replacement_auth=os.environ["ANTFLY_REPLACEMENT_AUTH"],
         writer_auth=os.environ["ANTFLY_WRITER_AUTH"],
         timeout=args.timeout,
+        scheduled=args.scheduled,
     )
     print(json.dumps(result))
     if (
-        not result["active_verified"]
+        (args.scheduled and not result["scheduled_write_window"]["passed"])
+        or not result["active_verified"]
         or not result["active_reads_overlapping_write"]
         or not result["sequence_samples"]
         or result["scope_violations"]
