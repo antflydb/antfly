@@ -581,10 +581,10 @@ fn describeBlock(reader: anytype, length: usize, target: u64, ticks: u64, scale:
             size.* = 0;
             while (true) {
                 const value = try reader.byte();
-                size.* = try std.math.add(usize, size.*, value);
+                size.* = std.math.add(usize, size.*, value) catch return error.UnsupportedAudioFormat;
                 if (value != 255) break;
             }
-            total = try std.math.add(usize, total, size.*);
+            total = std.math.add(usize, total, size.*) catch return error.UnsupportedAudioFormat;
         },
         2 => {
             const remaining = length - reader.position;
@@ -602,9 +602,9 @@ fn describeBlock(reader: anytype, length: usize, target: u64, ticks: u64, scale:
                 const encoded = try BlockCursor.vint(reader);
                 if (encoded.is_unknown) return error.UnsupportedAudioFormat;
                 const bias = (@as(i64, 1) << @intCast(7 * encoded.len - 1)) - 1;
-                previous = try std.math.add(i64, previous, @as(i64, @intCast(encoded.value)) - bias);
+                previous = std.math.add(i64, previous, @as(i64, @intCast(encoded.value)) - bias) catch return error.UnsupportedAudioFormat;
                 size.* = std.math.cast(usize, previous) orelse return error.UnsupportedAudioFormat;
-                total = try std.math.add(usize, total, size.*);
+                total = std.math.add(usize, total, size.*) catch return error.UnsupportedAudioFormat;
             }
         },
         0 => {},

@@ -21,6 +21,8 @@ const builtin = @import("builtin");
 const VEC_LEN = if (builtin.cpu.arch == .wasm32) 4 else 8;
 const F32xN = @Vector(VEC_LEN, f32);
 const max_frames_per_packet = 48;
+const max_frame_bytes = 1275;
+const max_packet_duration_us = 120_000;
 
 const tone_opus_bytes = @embedFile("../testdata/codec-corpus/tone-stereo.opus");
 const tone_opus_ogg_bytes = @embedFile("../testdata/codec-corpus/tone-stereo-opus.ogg");
@@ -892,6 +894,7 @@ pub fn splitFramesAlloc(allocator: std.mem.Allocator, packet: []const u8) !Frame
 
     switch (toc.code) {
         0 => {
+            if (packet.len - 1 > max_frame_bytes) return error.UnsupportedAudioFormat;
             const frames = try allocator.alloc([]const u8, 1);
             errdefer allocator.free(frames);
             frames[0] = packet[1..];
@@ -899,8 +902,9 @@ pub fn splitFramesAlloc(allocator: std.mem.Allocator, packet: []const u8) !Frame
         },
         1 => {
             const payload = packet[1..];
-            if (payload.len == 0 or payload.len % 2 != 0) return error.UnsupportedAudioFormat;
+            if (payload.len % 2 != 0) return error.UnsupportedAudioFormat;
             const half = payload.len / 2;
+            if (half > max_frame_bytes) return error.UnsupportedAudioFormat;
             const frames = try allocator.alloc([]const u8, 2);
             errdefer allocator.free(frames);
             frames[0] = payload[0..half];
@@ -912,6 +916,7 @@ pub fn splitFramesAlloc(allocator: std.mem.Allocator, packet: []const u8) !Frame
             const payload = packet[1 + header_len ..];
             if (frame0_len > payload.len) return error.UnsupportedAudioFormat;
             const frame1_len = payload.len - frame0_len;
+            if (frame1_len > max_frame_bytes) return error.UnsupportedAudioFormat;
             const frames = try allocator.alloc([]const u8, 2);
             errdefer allocator.free(frames);
             frames[0] = payload[0..frame0_len];
@@ -935,7 +940,6 @@ pub fn packetSamples(packet: []const u8, sample_rate: u32) !u16 {
 
     const frame_samples = @as(u32, split.toc.frame_duration_us) * sample_rate / 1_000_000;
     const total = frame_samples * @as(u32, @intCast(split.frames.len));
-    if (total == 0 or total > 5760) return error.UnsupportedAudioFormat;
     return @intCast(total);
 }
 
@@ -1048,7 +1052,8 @@ fn parseCode3FramesAlloc(allocator: std.mem.Allocator, toc: Toc, payload: []cons
     const frame_count = payload[0] & 0x3f;
     const has_padding = (payload[0] & 0x40) != 0;
     const is_vbr = (payload[0] & 0x80) != 0;
-    if (frame_count == 0 or frame_count > max_frames_per_packet) return error.UnsupportedAudioFormat;
+    if (frame_count == 0 or frame_count > max_frames_per_packet or
+        toc.frame_duration_us * frame_count > max_packet_duration_us) return error.UnsupportedAudioFormat;
 
     var cursor: usize = 1;
     var packet_end = payload.len;
@@ -1072,6 +1077,7 @@ fn parseCode3FramesAlloc(allocator: std.mem.Allocator, toc: Toc, payload: []cons
         const frame_bytes = packet_end - cursor;
         if (frame_bytes % frame_count != 0) return error.UnsupportedAudioFormat;
         const per_frame = frame_bytes / frame_count;
+        if (per_frame > max_frame_bytes) return error.UnsupportedAudioFormat;
         for (0..frame_count) |i| {
             frames[i] = payload[cursor + i * per_frame .. cursor + (i + 1) * per_frame];
         }
@@ -1085,6 +1091,7 @@ fn parseCode3FramesAlloc(allocator: std.mem.Allocator, toc: Toc, payload: []cons
         cursor += header_len;
         frame_lengths[i] = frame_len;
     }
+    if (bytes_remaining > max_frame_bytes) return error.UnsupportedAudioFormat;
     frame_lengths[frame_count - 1] = bytes_remaining;
     for (0..frame_count) |i| {
         const frame_len = frame_lengths[i];
@@ -1100,6 +1107,40 @@ test "Opus packet duration supports the maximum frame count without heap scratch
     // 48 CBR frames of 2.5 ms with one payload byte each.
     const packet = [_]u8{ (16 << 3) | 3, max_frames_per_packet } ++ @as([max_frames_per_packet]u8, @splat(0));
     try std.testing.expectEqual(@as(u16, 5760), try packetSamples(&packet, 48_000));
+}
+
+test "Opus framing validates implicit lengths for every packet code" {
+    const payload = @as([2 * (max_frame_bytes + 1)]u8, @splat(0));
+    const single = [_]u8{16 << 3} ++ payload;
+    const equal_pair = [_]u8{(16 << 3) | 1} ++ payload;
+    const vbr_pair = [_]u8{ (16 << 3) | 2, 0 } ++ payload;
+    const cbr_multiple = [_]u8{ (16 << 3) | 3, 2 } ++ payload;
+    const vbr_multiple = [_]u8{ (16 << 3) | 3, 0x82, 0 } ++ payload;
+    const cases = .{
+        .{ &single, 1, 1 },
+        .{ &equal_pair, 1, 2 },
+        .{ &vbr_pair, 2, 1 },
+        .{ &cbr_multiple, 2, 2 },
+        .{ &vbr_multiple, 3, 1 },
+    };
+    inline for (cases) |case| {
+        const bytes, const header, const implicit_frames = case;
+        const limit = header + implicit_frames * max_frame_bytes;
+        _ = try packetSamples(bytes[0..limit], 48_000);
+        try std.testing.expectError(error.UnsupportedAudioFormat, packetSamples(bytes[0 .. limit + implicit_frames], 48_000));
+    }
+    // Code 1 can contain two zero-byte DTX frames.
+    try std.testing.expectEqual(@as(u16, 240), try packetSamples(equal_pair[0..1], 48_000));
+}
+
+test "Opus framing enforces the same maximum duration at every sample rate" {
+    // Code 3 with 60 ms frames. Two frames are allowed at every sample rate.
+    const packet = [_]u8{ (3 << 3) | 3, 2, 0, 0 };
+    const over_duration = [_]u8{ (3 << 3) | 3, 3, 0, 0, 0 };
+    for ([_]u32{ 8_000, 12_000, 16_000, 24_000, 48_000 }) |rate| {
+        try std.testing.expectEqual(@as(u16, @intCast(rate * 120 / 1000)), try packetSamples(&packet, rate));
+        try std.testing.expectError(error.UnsupportedAudioFormat, packetSamples(&over_duration, rate));
+    }
 }
 
 test "Opus VBR lengths cannot read beyond the unclaimed byte budget" {
