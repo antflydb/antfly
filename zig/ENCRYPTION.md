@@ -617,6 +617,23 @@ restored signer can reuse the signing state required by LMS or XMSS
 unless that state is protected independently of the database lifecycle.
 [Soghoian's analysis](https://soghoian.net/blog/internet-needs-new-locks/)
 
+#### Recovery software trust
+
+The recovery executable handles plaintext keys and can bypass archive
+verification if it is compromised. Include the exact recovery binaries and
+container images in post-quantum qualification. Evaluate a stateless
+SLH-DSA signature over the canonical release ledger alongside the existing
+build provenance. Bind the release identity and artifact digests, with a
+signing key separate from archive signers. Provision the release verifier
+and its minimum policy independently of the recovery media.
+[Antfly release workflow](../.github/workflows/antfly-release.yml) · [NIST SLH-DSA](https://csrc.nist.gov/pubs/fips/205/final)
+
+In a cold recovery drill, verify the recovery executable against the signed
+ledger before giving it any credentials. Repeat with a substituted binary,
+a modified ledger and an older release below the configured minimum.
+Treat this as a release qualification item until the packaged workflow and
+offline verifier enforce it.
+
 #### Deployment qualification
 
 Use the native S3 and KMS policies to require ML-KEM on backup traffic.
