@@ -32,10 +32,16 @@ describe("answerRetrieval", () => {
     const request = answerRetrieval("docs", "q", {
       retrievalMode: "planned",
       semanticIndexes: ["body"],
+      filterQuery: { term: { field: "kind", value: "guide" } },
+      exclusionQuery: { term: { field: "status", value: "draft" } },
     });
     expect(request.queries?.[0]).toMatchObject({ table: "docs", indexes: ["body"] });
     expect(request.queries?.[0]).not.toHaveProperty("retrievers");
     expect(request.queries?.[0]?.query).toBeUndefined();
+    expect(request.queries?.[0]?.filter_query).toEqual({ term: { field: "kind", value: "guide" } });
+    expect(request.queries?.[0]?.exclusion_query).toEqual({
+      term: { field: "status", value: "draft" },
+    });
     expect(request.max_internal_iterations).toBe(8);
   });
 });
