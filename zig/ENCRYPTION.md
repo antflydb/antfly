@@ -50,6 +50,18 @@ Compilation ran on the same host, and peak RSS includes the entire CLI.
 | AFB | 44,925,658 | 7.81 s | 61.70 s | 3.35 s | 601.9 MiB | 822.2 MiB | 105.2 MiB |
 | AFE with AES-256-GCM | 44,929,633 | 7.54 s | 67.16 s | 7.15 s | 487.3 MiB | 508.7 MiB | 104.1 MiB |
 
+Two paired macOS arm64 Debug trials restored the same 44,929,641-byte
+AES-256-GCM archive to new encrypted Lite files. Both builds verified all
+1,024 restored values and rejected opening the destination without its key.
+Only restore is timed. Other builds ran on the host during the comparison.
+This comparison covers the initial same-namespace map reuse in
+`80160a7d4f`. [Paired benchmark command](BACKUPS.md#encrypted-afb-exports)
+
+| CLI revision | Restore samples | Median restore | Highest restore RSS |
+| --- | ---: | ---: | ---: |
+| `75c5917ff4` | 94.83 s, 80.75 s | 87.79 s | 462.8 MiB |
+| `80160a7d4f` | 70.38 s, 67.46 s | 68.92 s | 473.7 MiB |
+
 A separate Python SDK run exported an encrypted Lite database with records in
 both the root and a named table. Each record held 32 KiB of seeded random
 bytes encoded as hex. Four trials per format alternated order on macOS arm64
