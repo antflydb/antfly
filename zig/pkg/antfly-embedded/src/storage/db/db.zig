@@ -134953,6 +134953,53 @@ test "db removing one repair pin preserves pressure gate for another index" {
     try std.testing.expect(!db.async_context.index_repair_replay_pinned.load(.acquire));
 }
 
+test "dense replacement publishes a vector acknowledged after its build snapshot" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("dense-activation-replay");
+    defer tmp.cleanup();
+    const path = std.mem.span(tmp.path().ptr);
+    const options: OpenOptions = .{
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .start_index_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    const Interleave = struct {
+        acknowledged: bool = false,
+        fn afterSnapshot(ptr: *anyopaque, db: *DB, _: []const u8, _: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.acknowledged) return error.UnexpectedSecondSnapshot;
+            try db.batch(.{ .writes = &.{.{ .key = "last", .value = "{\"title\":\"ack\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .write });
+            self.acknowledged = true;
+        }
+        fn check(db: *DB) !void {
+            var doc = (try db.lookup(a, "last", .{ .fields = &.{"title"} })) orelse return error.MissingAcknowledgedWrite;
+            defer doc.deinit(a);
+            var hits = try db.search(a, .{ .index_name = "vec", .dense = .{ .vector = &.{ 0, 1 }, .k = 1 }, .limit = 1 });
+            defer hits.deinit();
+            try std.testing.expectEqual(@as(usize, 1), hits.hits.len);
+            try std.testing.expectEqualStrings("last", hits.hits[0].id);
+        }
+    };
+    {
+        var db = try DB.open(a, path, options);
+        defer db.close();
+        try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}" });
+        try db.batch(.{ .writes = &.{.{ .key = "seed", .value = "{\"_embeddings\":{\"vec\":[1,0]}}" }}, .sync_level = .full_index });
+        var interleave = Interleave{};
+        db.shadow_index_repair_hook = .{ .ptr = &interleave, .after_snapshot_build = Interleave.afterSnapshot };
+        defer db.shadow_index_repair_hook = null;
+        var repair = try db.repairArtifactIssuesWithRequest(a, .{ .target = .index, .artifact_kind = .embedding, .index_name = "vec", .limit = 1, .force = true });
+        defer repair.deinit(a);
+        try std.testing.expect(interleave.acknowledged);
+        try std.testing.expectEqual(@as(u64, 1), repair.indexes_rebuilt);
+        try std.testing.expect(!try db.hasPendingIndexRepairIntents(a));
+        try Interleave.check(&db);
+    }
+    var reopened = try DB.open(a, path, options);
+    defer reopened.close();
+    try Interleave.check(&reopened);
+}
+
 test "db healthy dense generation remains searchable until replacement activation" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
