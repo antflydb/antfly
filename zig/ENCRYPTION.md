@@ -844,8 +844,9 @@ activation and lets the owner publish the recovered generation.
 [Native owner regression](pkg/antfly/src/data/runtime.zig)
 
 For logical replication, upgrade all metadata voters and the data owners that
-can sign subscription bootstrap proofs. Prepare and enroll an ML-DSA-87 key for
-each eligible physical root. Set `ANTFLY_REQUIRE_PQ_REPLICATION_BOOTSTRAP=1` on
+can sign subscription bootstrap proofs. Each eligible physical root needs its
+Ed25519 enrollment before its ML-DSA-87 verifier can be enrolled.
+Set `ANTFLY_REQUIRE_PQ_REPLICATION_BOOTSTRAP=1` on
 every metadata coordinator. The first hybrid bootstrap or routed page proof
 that commits activates the requirement for fresh proofs in that metadata
 group. Keep the setting on replacement metadata coordinators, and enroll a
@@ -1232,6 +1233,13 @@ A table may share a WAL, Raft log, or storage file with other tables. A per-tabl
 Suppose `patients.notes` requires a decrypt grant. A user who can search for “diabetes” and see matching patient IDs learns something about those notes. Encrypting the index files on disk still permits that disclosure through the search API. A snippet can reveal the original text directly.
 
 Exclude protected fields from indexing, enrichment and external model calls by default. An owner who authorizes a use must specify which producer can read the plaintext and which principals may query or retrieve the output. Carry the policy through chunks, embeddings, graph edges, snippets, caches and indexes built from multiple artifact streams. Enforce it before returning matches, counts or highlights. A rebuild or alias swap must enforce the same policy as the original index. [Artifact-backed indexes](../docs/guides/artifact-indexes.mdx)
+
+On package `e6280dd55b`, document, graph traversal and filter-query artifacts
+were withheld after a source-row image changed. A fresh publication
+restored eligible access, and a historical dependency report remained
+withheld from the row-filtered reader. The document case also verified
+inherited row evidence for a descendant artifact. Transitive graph and
+query membership proof remains open. [Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured
 source tables and the sources in retained manifests. They also check the

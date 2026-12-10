@@ -50,20 +50,24 @@ fn enrollOwnedTestRoot(ctx: *Context, root_dir: []const u8, require_mldsa87: boo
         .root_incarnation = root.root_incarnation,
         .public_key = root.public_key,
     };
+    try approveOwnedTestRoot(ctx, try enrollment.Request.sign(identity, root.seed));
+    if (!require_mldsa87) return;
+
+    const enrollment_http = @import("../../store_root_enrollment_http.zig");
+    var pq = try keys.preparePqIdentity(ctx.alloc, ctx.io, root_dir);
+    defer std.crypto.secureZero(u8, &pq.seed);
+    const encoded = try enrollment_http.encodePqEnrollmentAlloc(ctx.alloc, identity, root, pq);
+    defer ctx.alloc.free(encoded);
+    const envelope = try std.json.parseFromSlice(enrollment_http.Request, ctx.alloc, encoded, .{});
+    defer envelope.deinit();
+    try approveOwnedTestRoot(ctx, try envelope.value.toDomain());
+}
+
+fn approveOwnedTestRoot(ctx: *Context, approval: @import("../../../metadata/store_root_enrollment.zig").Request) !void {
+    const local = @import("antfly_local_sources");
+    const enrollment = @import("../../../metadata/store_root_enrollment.zig");
     const source = http_server.StatusSource.fromMetadataHttpService(ctx.metadata.server.svc);
     const context: local.api_operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform.time.monotonicNs() +| 15 * std.time.ns_per_s };
-    var approval = try enrollment.Request.sign(identity, root.seed);
-    const enrollment_http = @import("../../store_root_enrollment_http.zig");
-    var pq_envelope: ?std.json.Parsed(enrollment_http.Request) = null;
-    defer if (pq_envelope) |*envelope| envelope.deinit();
-    if (require_mldsa87) {
-        var pq = try keys.preparePqIdentity(ctx.alloc, ctx.io, root_dir);
-        defer std.crypto.secureZero(u8, &pq.seed);
-        const encoded = try enrollment_http.encodePqEnrollmentAlloc(ctx.alloc, identity, root, pq);
-        defer ctx.alloc.free(encoded);
-        pq_envelope = try std.json.parseFromSlice(enrollment_http.Request, ctx.alloc, encoded, .{ .allocate = .alloc_always });
-        approval = try pq_envelope.?.value.toDomain();
-    }
     const response = source.systemCatalog(ctx.alloc, context, .{ .store_root_enroll = approval }) catch |err| switch (err) {
         error.MetadataMutationOutcomeUnknown => null,
         else => return err,
