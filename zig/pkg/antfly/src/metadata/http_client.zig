@@ -5915,6 +5915,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .reserve_managed_cohort_files => 256,
         .assemble_managed_replica_cohort => @import("managed_replica_cohort.zig").max_bytes,
         .managed_cohort_attestation_scope => @import("managed_replica_cohort.zig").max_attestation_bytes,
+        .native_primary_preparation_cut => @import("native_primary_birth.zig").max_cut_bytes,
         .managed_file_provision_ticket => @import("managed_table_file.zig").max_ticket_bytes,
         .managed_raft_bootstrap_ticket => @import("managed_table_file.zig").max_bootstrap_ticket_bytes,
         .start_managed_checkpoint_policy => @import("managed_checkpoint_rollout.zig").StartResult.max_wire_bytes,

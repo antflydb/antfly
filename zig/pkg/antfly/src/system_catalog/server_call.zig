@@ -245,6 +245,7 @@ pub const Call = union(enum) {
     managed_file_offer_assignment: @import("../metadata/managed_table_file.zig").TicketRequest,
     assemble_managed_replica_cohort: @import("../metadata/managed_replica_cohort.zig").AssemblyRequest,
     managed_cohort_attestation_scope: @import("../metadata/managed_table_file.zig").TicketRequest,
+    native_primary_preparation_cut: u64,
     managed_file_provision_ticket: @import("../metadata/managed_table_file.zig").TicketRequest,
     managed_file_work_page: @import("../metadata/managed_table_file.zig").WorkRequest,
     managed_table_readiness: @import("../metadata/managed_table_birth.zig").ReadyRequest,
@@ -547,7 +548,7 @@ pub const Call = union(enum) {
         // The owner narrows visibility and requires a body-bound read grant;
         // capturing a cohort never mutates the catalog or its topology.
         if (self == .sql_snapshot_cohort or self == .sql_population_lineage) return false;
-        if (self == .store_report_basis or self == .sql_relation_boot_read or self == .sql_relation_lifetime_page or self == .managed_table_readiness or self == .managed_table_enrollment_status or self == .managed_table_point_route or self == .managed_cohort_attestation_scope or self == .managed_file_offer_assignment) return false;
+        if (self == .store_report_basis or self == .sql_relation_boot_read or self == .sql_relation_lifetime_page or self == .managed_table_readiness or self == .managed_table_enrollment_status or self == .managed_table_point_route or self == .managed_cohort_attestation_scope or self == .managed_file_offer_assignment or self == .native_primary_preparation_cut) return false;
         if (self == .query_population_job) return self.query_population_job.isMutation();
         if (self == .query_population_prepare) return false;
         return self == .managed_table_file or self == .reserve_managed_table or self == .admit_managed_replica_cohort or self == .schema_validation_submit or self == .mutate or self == .fk_initial_retirement_ack or self == .relational_index_owner_ack or self == .relational_index_publish_decide or self == .relational_index_cancel or self == .relational_index_source_accept or self == .relational_index_source_complete or

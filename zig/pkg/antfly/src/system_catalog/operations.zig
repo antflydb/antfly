@@ -3077,6 +3077,12 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         },
         .advance_managed_table => |request| @import("../metadata/service.zig").advanceManagedTable(svc, alloc, context, request),
         .reserve_managed_cohort_files => |request| @import("../metadata/service.zig").reserveManagedCohortFiles(svc, alloc, context, request),
+        .native_primary_preparation_cut => |data_group| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.nativePrimaryPreparationCutJson(alloc, svc.metadata_group_id, data_group);
+        },
         .managed_cohort_attestation_scope => |request| blk: {
             try context.ensureActive();
             try svc.ensureLinearizableReadWithContext(context);

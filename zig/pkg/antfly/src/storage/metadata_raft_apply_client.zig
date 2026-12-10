@@ -1465,6 +1465,15 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection(Status, a, group, .{ .native_primary_table_readiness = table_id });
     }
 
+    pub fn nativePrimaryBirthControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_birth_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn nativePrimaryPreparationCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_preparation_cut = data_group });
+    }
+
     pub fn nativePrimaryReadinessControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
         const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_readiness_control = .{ .bytes = bytes, .observe = observe } });
         if (!ok) return error.MetadataMutationOutcomeUnknown;

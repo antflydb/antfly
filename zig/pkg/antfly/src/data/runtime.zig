@@ -10675,6 +10675,16 @@ pub const DataServer = struct {
             return error.InvalidNativePrimaryReadiness;
         node.storage_context = self.storageKernelContextHandle();
         node.snapshot_registry = self.snapshot_key_registry;
+        const bytes = try self.status_source.systemCatalog(a, context, .{ .native_primary_preparation_cut = request.data_group });
+        defer a.free(bytes);
+        const native_birth = @import("../metadata/native_primary_birth.zig");
+        var scoped = try std.json.parseFromSlice(?native_birth.PreparationCut, a, bytes, .{});
+        defer scoped.deinit();
+        if (scoped.value) |*preparation| {
+            const snapshot = preparation.snapshot();
+            try context.ensureActive();
+            return @import("managed_replica.zig").Replica.prepareNativeReadiness(a, setup.io, node, setup.authority, &snapshot, request.data_group, request.plan);
+        }
         var cut = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
         defer self.status_source.freeAdminSnapshot(&cut);
         try context.ensureActive();
