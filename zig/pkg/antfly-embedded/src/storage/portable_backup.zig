@@ -3726,19 +3726,19 @@ fn validateAndImportPortableStagingAfterHeader(
             .doc_identity_batch => {
                 // The importer validates the identity namespace while applying
                 // the same decoded entries to unpublished staging.
-                try importIdentityBatch(alloc, store, block.payload);
+                try importRawPortableBatch(alloc, store, block.payload, .doc_identity_batch);
                 imported_identity = true;
             },
             .metadata_batch => if (!probe.metadata_primed) try validateAndImportMetadataBatchPayload(alloc, store, block.payload, &archive),
-            .chunk_batch => if (opts.import_derived_indexes) try importChunkBatch(alloc, store, block.payload),
-            .artifact_batch => if (opts.import_derived_indexes) try importPublicArtifactBatch(alloc, store, block.payload, .asset),
+            .chunk_batch => if (opts.import_derived_indexes) try importMappedArtifactBatch(alloc, store, block.payload, .chunk_batch),
+            .artifact_batch => if (opts.import_derived_indexes) try importMappedArtifactBatch(alloc, store, block.payload, .artifact_batch),
             .artifact_lineage_batch => {
                 // An independent restore has no admitted destination map.
                 // Validation can read the archive, but no staged proof is
                 // installed by this path.
                 try validateArchivedLineageBatch(alloc, block.payload, &archive);
             },
-            .resolution_batch => if (opts.import_derived_indexes) try importResolutionArtifactBatch(alloc, store, block.payload),
+            .resolution_batch => if (opts.import_derived_indexes) try importMappedArtifactBatch(alloc, store, block.payload, .resolution_batch),
             .embedding_batch => if (opts.import_derived_indexes) try importEmbeddingBatch(alloc, store, block.payload, opts.embedding_source_fields),
             .sparse_batch => if (opts.import_derived_indexes) try importSparseBatch(alloc, store, block.payload, opts.embedding_source_fields),
             .edge_batch => if (opts.import_derived_indexes) try importEdgeBatch(alloc, store, block.payload),
@@ -3790,10 +3790,10 @@ fn importPortablePrimaryBlocks(alloc: Allocator, store: *DocStore, reader: anyty
         switch (block.block_type) {
             .document_batch => try importDocumentBatch(alloc, store, block.payload),
             .doc_identity_batch => {
-                try importIdentityBatch(alloc, store, block.payload);
+                try importRawPortableBatch(alloc, store, block.payload, .doc_identity_batch);
                 imported_identity = true;
             },
-            .metadata_batch => try importMetadataBatch(alloc, store, block.payload),
+            .metadata_batch => try importRawPortableBatch(alloc, store, block.payload, .metadata_batch),
             .graph_relationship_batch => try importRelationshipBatch(alloc, store, block.payload, false),
             // Skip: derived indexes in the first pass; they are restored after documents.
             .cluster_manifest, .table_manifest, .shard_header, .shard_footer, .file_footer => {},
@@ -3968,9 +3968,9 @@ fn importPortableDerivedBlocks(alloc: Allocator, store: *DocStore, reader: anyty
         defer alloc.free(block.payload);
 
         switch (block.block_type) {
-            .chunk_batch => try importChunkBatch(alloc, store, block.payload),
-            .artifact_batch => try importPublicArtifactBatch(alloc, store, block.payload, .asset),
-            .resolution_batch => try importResolutionArtifactBatch(alloc, store, block.payload),
+            .chunk_batch => try importMappedArtifactBatch(alloc, store, block.payload, .chunk_batch),
+            .artifact_batch => try importMappedArtifactBatch(alloc, store, block.payload, .artifact_batch),
+            .resolution_batch => try importMappedArtifactBatch(alloc, store, block.payload, .resolution_batch),
             .embedding_batch => try importEmbeddingBatch(alloc, store, block.payload, opts.embedding_source_fields),
             .sparse_batch => try importSparseBatch(alloc, store, block.payload, opts.embedding_source_fields),
             .edge_batch => try importEdgeBatch(alloc, store, block.payload),
@@ -4605,7 +4605,7 @@ fn validatePortableImportBlockPayload(
         .source_artifact_batch => try validateSourceArtifactBatch(alloc, payload, archive, null),
         .source_proof_batch => try validateSourceProofBatch(alloc, payload, archive, null),
         .document_batch => try validateDocumentBatchPayload(alloc, payload, archive),
-        .doc_identity_batch => try validateIdentityBatchPayload(alloc, payload),
+        .doc_identity_batch => try validateIdentityBatchPayload(payload),
         .metadata_batch => try validateMetadataBatchPayload(alloc, payload, archive),
         .chunk_batch => if (opts.import_derived_indexes) try validatePublicArtifactBatchPayload(alloc, payload, .chunk),
         .artifact_batch => if (opts.import_derived_indexes) try validatePublicArtifactBatchPayload(alloc, payload, .asset),
@@ -5380,14 +5380,13 @@ fn validatePortableDocumentEntry(entry: backup_codec.DocumentEntry) !void {
     _ = relational_store.rowSchemaVersion(entry.value) catch return error.InvalidBackupRequest;
 }
 
-fn validateIdentityBatchPayload(alloc: Allocator, payload: []const u8) !void {
-    const entries = try backup_codec.decodeKeyValueBatch(alloc, payload);
-    defer freeKeyValueEntries(alloc, entries);
-    for (entries) |entry| {
-        if (entry.key.len == 0 or entry.key[0] != internal_keys.identity_namespace) {
-            return error.InvalidDocIdentityBatch;
-        }
-    }
+fn validateIdentityBatchPayload(payload: []const u8) !void {
+    var reader = try backup_codec.KeyValueBatchReader.init(payload);
+    while (try reader.next()) |entry| try validateIdentityKey(entry.key);
+}
+
+fn validateIdentityKey(key: []const u8) !void {
+    if (key.len == 0 or key[0] != internal_keys.identity_namespace) return error.InvalidDocIdentityBatch;
 }
 
 fn validateMetadataBatchPayload(alloc: Allocator, payload: []const u8, archive: *PortableArchiveValidation) !void {
@@ -5820,199 +5819,53 @@ fn importDecodedDocumentEntriesWithExtra(alloc: Allocator, store: *DocStore, ent
         try store.putBatch(writes.items, if (index_effects) |effects| effects.deletes else &.{});
 }
 
-fn importIdentityBatch(alloc: Allocator, store: *DocStore, payload: []const u8) !void {
-    const entries = try backup_codec.decodeKeyValueBatch(alloc, payload);
-    defer {
-        for (entries) |e| {
-            alloc.free(e.key);
-            alloc.free(e.value);
+fn importRawPortableBatch(alloc: Allocator, store: *DocStore, payload: []const u8, comptime kind: backup_codec.BlockType) !void {
+    var reader = try backup_codec.KeyValueBatchReader.init(payload);
+    const writes = try alloc.alloc(KVPair, reader.remaining);
+    defer alloc.free(writes);
+
+    for (writes) |*write| {
+        const entry = (try reader.next()).?;
+        switch (kind) {
+            .doc_identity_batch => try validateIdentityKey(entry.key),
+            .metadata_batch => if (!isPortableMetadataKey(entry.key)) return error.InvalidMetadataBatch,
+            else => @compileError("expected identity or metadata block"),
         }
-        alloc.free(entries);
+        write.* = .{ .key = entry.key, .value = entry.value };
     }
 
-    var writes = std.ArrayListUnmanaged(KVPair).empty;
-    defer writes.deinit(alloc);
-
-    for (entries) |e| {
-        if (e.key.len == 0 or e.key[0] != internal_keys.identity_namespace) {
-            return error.InvalidDocIdentityBatch;
-        }
-        try writes.append(alloc, .{ .key = e.key, .value = e.value });
-    }
-
-    if (writes.items.len > 0) {
-        try store.putBatch(writes.items, &.{});
-    }
+    if (writes.len != 0) try store.putBatch(writes, &.{});
 }
 
-fn importMetadataBatch(alloc: Allocator, store: *DocStore, payload: []const u8) !void {
-    const entries = try backup_codec.decodeKeyValueBatch(alloc, payload);
-    defer {
-        for (entries) |e| {
-            alloc.free(e.key);
-            alloc.free(e.value);
-        }
-        alloc.free(entries);
+fn importMappedArtifactBatch(alloc: Allocator, store: *DocStore, payload: []const u8, comptime kind: backup_codec.BlockType) !void {
+    var reader = try backup_codec.KeyValueBatchReader.init(payload);
+    const writes = try alloc.alloc(KVPair, reader.remaining);
+    defer alloc.free(writes);
+
+    var keys = std.heap.ArenaAllocator.init(alloc);
+    defer keys.deinit();
+    for (writes) |*write| {
+        const entry = (try reader.next()).?;
+        const key = switch (kind) {
+            .chunk_batch, .artifact_batch => key: {
+                var ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, entry.key)) orelse return error.InvalidBackupRequest;
+                defer ref.deinit(alloc);
+                try validatePortableArtifactEntry(alloc, ref, entry.value, if (kind == .chunk_batch) .chunk else .asset);
+                break :key try artifact_ids.internalKeyForArtifactRefAlloc(keys.allocator(), ref);
+            },
+            .resolution_batch => key: {
+                var ref = (try decodeResolutionPublicIdAlloc(alloc, entry.key)) orelse return error.InvalidBackupRequest;
+                defer ref.deinit(alloc);
+                break :key try internal_keys.resolutionArtifactKeyAlloc(keys.allocator(), ref.doc_key, ref.artifact_name);
+            },
+            else => @compileError("expected portable artifact block"),
+        };
+        // The authenticated block owns the value until this synchronous
+        // batch finishes. Only the translated storage key needs allocation.
+        write.* = .{ .key = key, .value = entry.value };
     }
 
-    var writes = std.ArrayListUnmanaged(KVPair).empty;
-    defer writes.deinit(alloc);
-
-    for (entries) |e| {
-        if (!isPortableMetadataKey(e.key)) return error.InvalidMetadataBatch;
-        try writes.append(alloc, .{ .key = e.key, .value = e.value });
-    }
-
-    if (writes.items.len > 0) {
-        try store.putBatch(writes.items, &.{});
-    }
-}
-
-fn importChunkBatch(
-    alloc: Allocator,
-    store: *DocStore,
-    payload: []const u8,
-) !void {
-    const entries = try backup_codec.decodeKeyValueBatch(alloc, payload);
-    defer freeKeyValueEntries(alloc, entries);
-
-    var writes = std.ArrayListUnmanaged(KVPair).empty;
-    defer writes.deinit(alloc);
-    var owned_keys = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_keys.items) |k| alloc.free(k);
-        owned_keys.deinit(alloc);
-    }
-    var owned_vals = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_vals.items) |v| alloc.free(v);
-        owned_vals.deinit(alloc);
-    }
-
-    for (entries) |entry| {
-        var artifact_ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, entry.key)) orelse return error.InvalidBackupRequest;
-        defer artifact_ref.deinit(alloc);
-        if (artifact_ref.kind != .chunk) return error.InvalidBackupRequest;
-
-        const store_key = try artifact_ids.internalKeyForArtifactRefAlloc(alloc, artifact_ref);
-        var store_key_owned = true;
-        errdefer if (store_key_owned) alloc.free(store_key);
-        try owned_keys.append(alloc, store_key);
-        store_key_owned = false;
-
-        const store_value = try alloc.dupe(u8, entry.value);
-        var store_value_owned = true;
-        errdefer if (store_value_owned) alloc.free(store_value);
-        try owned_vals.append(alloc, store_value);
-        store_value_owned = false;
-
-        try writes.append(alloc, .{
-            .key = store_key,
-            .value = store_value,
-        });
-    }
-
-    if (writes.items.len > 0) {
-        try store.putBatch(writes.items, &.{});
-    }
-}
-
-fn importPublicArtifactBatch(
-    alloc: Allocator,
-    store: *DocStore,
-    payload: []const u8,
-    allowed_kind: db_types.ArtifactKind,
-) !void {
-    const entries = try backup_codec.decodeKeyValueBatch(alloc, payload);
-    defer freeKeyValueEntries(alloc, entries);
-
-    var writes = std.ArrayListUnmanaged(KVPair).empty;
-    defer writes.deinit(alloc);
-    var owned_keys = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_keys.items) |k| alloc.free(k);
-        owned_keys.deinit(alloc);
-    }
-    var owned_vals = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_vals.items) |v| alloc.free(v);
-        owned_vals.deinit(alloc);
-    }
-
-    for (entries) |entry| {
-        var artifact_ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, entry.key)) orelse return error.InvalidBackupRequest;
-        defer artifact_ref.deinit(alloc);
-        try validatePortableArtifactEntry(alloc, artifact_ref, entry.value, allowed_kind);
-
-        const store_key = try artifact_ids.internalKeyForArtifactRefAlloc(alloc, artifact_ref);
-        var store_key_owned = true;
-        errdefer if (store_key_owned) alloc.free(store_key);
-        try owned_keys.append(alloc, store_key);
-        store_key_owned = false;
-
-        const store_value = try alloc.dupe(u8, entry.value);
-        var store_value_owned = true;
-        errdefer if (store_value_owned) alloc.free(store_value);
-        try owned_vals.append(alloc, store_value);
-        store_value_owned = false;
-
-        try writes.append(alloc, .{
-            .key = store_key,
-            .value = store_value,
-        });
-    }
-
-    if (writes.items.len > 0) {
-        try store.putBatch(writes.items, &.{});
-    }
-}
-
-fn importResolutionArtifactBatch(
-    alloc: Allocator,
-    store: *DocStore,
-    payload: []const u8,
-) !void {
-    const entries = try backup_codec.decodeKeyValueBatch(alloc, payload);
-    defer freeKeyValueEntries(alloc, entries);
-
-    var writes = std.ArrayListUnmanaged(KVPair).empty;
-    defer writes.deinit(alloc);
-    var owned_keys = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_keys.items) |k| alloc.free(k);
-        owned_keys.deinit(alloc);
-    }
-    var owned_vals = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (owned_vals.items) |v| alloc.free(v);
-        owned_vals.deinit(alloc);
-    }
-
-    for (entries) |entry| {
-        var artifact_ref = (try decodeResolutionPublicIdAlloc(alloc, entry.key)) orelse return error.InvalidBackupRequest;
-        defer artifact_ref.deinit(alloc);
-
-        const store_key = try internal_keys.resolutionArtifactKeyAlloc(alloc, artifact_ref.doc_key, artifact_ref.artifact_name);
-        var store_key_owned = true;
-        errdefer if (store_key_owned) alloc.free(store_key);
-        try owned_keys.append(alloc, store_key);
-        store_key_owned = false;
-
-        const store_value = try alloc.dupe(u8, entry.value);
-        var store_value_owned = true;
-        errdefer if (store_value_owned) alloc.free(store_value);
-        try owned_vals.append(alloc, store_value);
-        store_value_owned = false;
-
-        try writes.append(alloc, .{
-            .key = store_key,
-            .value = store_value,
-        });
-    }
-
-    if (writes.items.len > 0) {
-        try store.putBatch(writes.items, &.{});
-    }
+    if (writes.len != 0) try store.putBatch(writes, &.{});
 }
 
 fn freeKeyValueEntries(alloc: Allocator, entries: []backup_codec.KeyValueEntry) void {
@@ -6152,9 +6005,8 @@ fn embeddingSourceHashForDocument(
 }
 
 fn validateRelationshipBatchPayload(alloc: Allocator, payload: []const u8, include_relationships: bool) !void {
-    const entries = try backup_codec.decodeKeyValueBatch(alloc, payload);
-    defer freeKeyValueEntries(alloc, entries);
-    for (entries) |entry| {
+    var reader = try backup_codec.KeyValueBatchReader.init(payload);
+    while (try reader.next()) |entry| {
         if (internal_keys.isGraphRetirementKey(entry.key)) {
             _ = @import("graph_cleanup_contract.zig").retirementGeneration(entry.value) catch return error.InvalidBackupRequest;
             continue;
@@ -6178,12 +6030,11 @@ fn validateRelationshipBatchPayload(alloc: Allocator, payload: []const u8, inclu
 fn importRelationshipBatch(alloc: Allocator, store: *DocStore, payload: []const u8, include_relationships: bool) !void {
     // Staging imports also validate records before publishing any identity.
     try validateRelationshipBatchPayload(alloc, payload, include_relationships);
-    const entries = try backup_codec.decodeKeyValueBatch(alloc, payload);
-    defer freeKeyValueEntries(alloc, entries);
-    const writes = try alloc.alloc(KVPair, entries.len);
+    var reader = try backup_codec.KeyValueBatchReader.init(payload);
+    const writes = try alloc.alloc(KVPair, reader.remaining);
     defer alloc.free(writes);
     var count: usize = 0;
-    for (entries) |entry| {
+    while (try reader.next()) |entry| {
         if (!include_relationships and !internal_keys.isGraphRetirementKey(entry.key)) continue;
         writes[count] = .{ .key = entry.key, .value = entry.value };
         count += 1;
@@ -8319,6 +8170,39 @@ test "export and import asset artifacts round trip with public artifact ids" {
     const restored_unit_asset = try dst.get(alloc, unit_asset_key);
     defer alloc.free(restored_unit_asset);
     try std.testing.expectEqualStrings(unit_asset_value, restored_unit_asset);
+}
+
+test "portable artifact batch borrows large values and rejects an invalid final entry atomically" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try openTestStore(alloc, &tmp);
+    defer store.close();
+
+    const key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:source", "asset", "report");
+    defer alloc.free(key);
+    var ref = (try artifact_ids.decodeArtifactRefAlloc(alloc, key)).?;
+    defer ref.deinit(alloc);
+    const public_key = try artifact_ids.artifactPublicIdAlloc(alloc, ref);
+    defer alloc.free(public_key);
+    const value = try alloc.alloc(u8, 128 * 1024);
+    defer alloc.free(value);
+    @memset(value, 0xa5);
+    const valid: backup_codec.KeyValueEntry = .{ .key = public_key, .value = value };
+    const invalid = try backup_codec.encodeKeyValueBatch(alloc, &.{ valid, .{ .key = "invalid", .value = "" } });
+    defer alloc.free(invalid);
+    const payload = try backup_codec.encodeKeyValueBatch(alloc, &.{valid});
+    defer alloc.free(payload);
+
+    var bounded = @import("test_allocator.zig").BoundedAllocator.init(alloc, 8 * 1024);
+    defer std.testing.expectEqual(@as(usize, 0), bounded.deinit()) catch unreachable;
+    const work = bounded.allocator();
+    try std.testing.expectError(error.InvalidBackupRequest, importMappedArtifactBatch(work, &store, invalid, .artifact_batch));
+    try std.testing.expectError(error.NotFound, store.get(alloc, key));
+    try importMappedArtifactBatch(work, &store, payload, .artifact_batch);
+    const restored = try store.get(alloc, key);
+    defer alloc.free(restored);
+    try std.testing.expectEqualSlices(u8, value, restored);
 }
 
 test "export and import resolution artifacts round trip with public artifact ids" {

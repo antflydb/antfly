@@ -1865,6 +1865,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "relational restore plans",
             "export and import chunk artifacts round trip with public artifact ids",
             "export and import asset artifacts round trip with public artifact ids",
+            "portable artifact batch borrows large values and rejects an invalid final entry atomically",
             "export and import resolution artifacts round trip with public artifact ids",
             "portable graph conversion accepts generation-less v1 edge artifacts",
             "export and import graph edge artifacts round trip with arbitrary ids",
