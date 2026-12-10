@@ -122496,6 +122496,90 @@ test "resident writer resumes derived embeddings with a scoped primary reader du
     try std.testing.expectEqual(@as(usize, 1), probe.publications);
 }
 
+test "resident writer resumes derived embeddings at the latest acknowledged version after SIGKILL" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var options: OpenOptions = .{
+        .primary_backend = .{ .lsm = db_config.primary_lsm_options_default },
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+    };
+    const current = "{\"body\":\"current\",\"_embeddings\":{\"given\":[0,1]}}";
+    const other = "{\"body\":\"other\",\"_embeddings\":{\"given\":[1,0]}}";
+    if (std.c.getenv("ANTFLY_TEST_ACK_KILL_PATH")) |path| {
+        const InFlight = struct {
+            entered: std.Io.Event = .unset,
+            release: std.Io.Event = .unset,
+            expired: std.atomic.Value(bool) = .init(false),
+            fn embed(ptr: *anyopaque, _: Allocator, _: []const u8, text: []const u8, _: u32) ![]f32 {
+                const gate: *@This() = @ptrCast(@alignCast(ptr));
+                if (!std.mem.eql(u8, text, "superseded")) return error.UnexpectedInput;
+                gate.entered.set(std.testing.io);
+                gate.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+                gate.expired.store(true, .release);
+                return error.EmbedRateLimited;
+            }
+        };
+        var gate: InFlight = .{};
+        options.start_optional_runtimes = true;
+        options.start_index_workers = true;
+        options.enrichment = .{ .owner_id = "recover", .dense_embedder = .{ .ptr = &gate, .dense_embed_fn = InFlight.embed } };
+        var db = try DB.open(a, std.mem.span(path), options);
+        try db.addIndex(.{ .name = "given", .kind = .dense_vector, .config_json = "{\"field\":\"v\",\"dims\":2,\"external\":true}" });
+        try db.addIndex(.{ .name = "generated", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"from_body\"}}" });
+        try db.batch(.{ .writes = &.{.{ .key = "first", .value = "{\"body\":\"superseded\"}" }}, .sync_level = .write });
+        try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+        try db.batch(.{ .writes = &.{ .{ .key = "first", .value = current }, .{ .key = "second", .value = other } }, .sync_level = .write });
+        if (gate.expired.load(.acquire)) return error.EnrichmentBlockedAcknowledgement;
+        _ = std.c.kill(std.c.getpid(), .KILL);
+        return error.SigkillFailed;
+    }
+
+    var tmp = try TestDirectory.init("vector-ack-crash");
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("ANTFLY_TEST_ACK_KILL_PATH", tmp.path());
+    const exe = try std.process.executablePathAlloc(io, a);
+    defer a.free(exe);
+    var child = try std.process.spawn(io, .{ .argv = &.{ exe, "--test-filter", "resident writer resumes derived embeddings at the latest acknowledged version after SIGKILL" }, .environ_map = &env });
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .KILL }, try child.wait(io));
+
+    var model = embedder_mod.DeterministicDenseEmbedder{};
+    options.enrichment = .{ .owner_id = "recover", .dense_embedder = model.interface() };
+    options.start_optional_runtimes = true;
+    options.start_index_workers = true;
+    var db = try DB.open(a, tmp.path(), options);
+    defer db.close();
+    try db.runUntilIdle();
+    for ([_][]const u8{ "first", "second" }, [_][]const u8{ "current", "other" }, [_][2]f32{ .{ 0, 1 }, .{ 1, 0 } }) |key, body, expected| {
+        const raw = (try db.get(a, key)) orelse return error.MissingAcknowledgedDocument;
+        defer a.free(raw);
+        var doc = try std.json.parseFromSlice(struct { body: []const u8 }, a, raw, .{ .ignore_unknown_fields = true });
+        defer doc.deinit();
+        try std.testing.expectEqualStrings(body, doc.value.body);
+        const supplied_key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, key, "given");
+        defer a.free(supplied_key);
+        const supplied = try db.core.store.get(a, supplied_key);
+        defer a.free(supplied);
+        const vector = try enrichment_artifact_codec.decodeDenseEmbeddingAlloc(a, supplied);
+        defer a.free(vector);
+        try std.testing.expectEqualSlices(f32, &expected, vector);
+        const generated_key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, key, "from_body");
+        defer a.free(generated_key);
+        const generated = try db.core.store.get(a, generated_key);
+        defer a.free(generated);
+        try expectDenseEmbeddingArtifactValue(a, generated, enrichment_artifact_codec.hashSource(body), 3);
+        const actual = try enrichment_artifact_codec.decodeDenseEmbeddingAlloc(a, generated);
+        defer a.free(actual);
+        const wanted = try model.interface().embedDense(a, "", body, 3);
+        defer a.free(wanted);
+        try std.testing.expectEqualSlices(f32, wanted, actual);
+    }
+}
+
 test "resident writer resumes derived embeddings from durable log with workers" {
     try checkReopenedDerivedEmbeddings(true);
 }

@@ -4322,8 +4322,42 @@ test "cold mapped exact candidate latency benchmark" {
     defer file.close(io);
     const concurrent = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COLD_CONCURRENT");
     const clients: usize = if (concurrent) 8 else 1;
+    // Fixture-only comparison of persisted member references in the candidate
+    // stream versus a second immutable, ID-keyed metadata lookup. Both read
+    // real exact vectors and group each wave by physical block location.
+    const ReferenceFile = struct {
+        file: std.Io.File,
+        map: []align(std.heap.page_size_min) u8,
+        fn create(dir: std.Io.Dir, name: []const u8, bytes: []const u8) !@This() {
+            const f = try dir.createFile(std.testing.io, name, .{ .read = true });
+            errdefer f.close(std.testing.io);
+            try f.writeStreamingAll(std.testing.io, bytes);
+            try f.sync(std.testing.io);
+            const m = try std.posix.mmap(null, bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
+            return .{ .file = f, .map = m };
+        }
+        fn evict(self: @This()) !void {
+            try std.posix.madvise(self.map.ptr, self.map.len, std.posix.MADV.DONTNEED);
+            try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(self.file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
+        }
+        fn close(self: @This()) void {
+            std.posix.munmap(self.map);
+            self.file.close(std.testing.io);
+        }
+        fn record(row: usize) [24]u8 {
+            var r: [24]u8 = undefined;
+            std.mem.writeInt(u64, r[0..8], row + 1, .little);
+            std.mem.writeInt(u64, r[8..16], 1, .little);
+            std.mem.writeInt(u32, r[16..20], 0, .little);
+            std.mem.writeInt(u32, r[20..24], @intCast(row), .little);
+            return r;
+        }
+    };
     const Query = struct {
         requests: [709]ExactReadRequest,
+        candidate_bytes: []const u8 = &.{},
+        separate: ?*vectorindex.hbc_vector_directory.Reader = null,
+        count: usize = 709,
         elapsed_ns: u64 = 0,
         failure: ?anyerror = null,
 
@@ -4343,8 +4377,47 @@ test "cold mapped exact candidate latency benchmark" {
 
         fn read(self: *@This(), snapshot: *const Opened, read_io: std.Io) !void {
             var count: usize = 0;
-            while (count < self.requests.len) {
-                const end = @min(count + 128, self.requests.len);
+            while (count < self.count) {
+                const end = @min(count + 128, self.count);
+                if (self.candidate_bytes.len != 0) {
+                    // Use the sorted batch resolver used by production for misses.
+                    const Order = struct {
+                        member: u64,
+                        slot: usize,
+                        fn less(_: void, lhs: @This(), rhs: @This()) bool {
+                            return lhs.member < rhs.member;
+                        }
+                    };
+                    var restored: [128]?[]const u8 = undefined;
+                    if (self.separate) |directory| {
+                        var order: [128]Order = undefined;
+                        const n = end - count;
+                        for (order[0..n], 0..) |*row, i| row.* = .{
+                            .member = std.mem.readInt(u64, self.candidate_bytes[(count + i) * 8 ..][0..8], .little),
+                            .slot = i,
+                        };
+                        std.mem.sort(Order, order[0..n], {}, Order.less);
+                        var ids: [128]u64 = undefined;
+                        var values: [128]?[]const u8 = undefined;
+                        for (order[0..n], 0..) |row, i| ids[i] = row.member;
+                        try directory.getManySorted(.metadata, ids[0..n], values[0..n]);
+                        for (order[0..n], values[0..n]) |row, value| restored[row.slot] = value;
+                    }
+                    for (self.requests[count..end], count..) |*request, i| {
+                        const stride: usize = if (self.separate == null) 24 else 8;
+                        const candidate = self.candidate_bytes[i * stride ..][0..stride];
+                        const member = std.mem.readInt(u64, candidate[0..8], .little);
+                        const ref = if (self.separate != null) restored[i - count] orelse return error.MissingCandidate else candidate;
+                        if (ref.len != 24 or std.mem.readInt(u64, ref[0..8], .little) != member or
+                            std.mem.readInt(u64, ref[8..16], .little) != snapshot.readers[0].generation or
+                            std.mem.readInt(u32, ref[16..20], .little) != snapshot.readers[0].shard_id) return error.StaleCandidateReference;
+                        const row = std.mem.readInt(u32, ref[20..24], .little);
+                        const found = try snapshot.readers[0].locationAt(row);
+                        if (found != .vector or found.vector.revision != member) return error.WrongCandidateReference;
+                        request.* = .{ .located = .{ .block = .{ .reader_index = 0, .reader_generation = snapshot.readers[0].generation, .reader_shard_id = snapshot.readers[0].shard_id, .location = found.vector } }, .result_position = member - 1, .scratch = &.{} };
+                    }
+                }
+                if (self.candidate_bytes.len != 0) snapshot.orderExactReadsByLocation(self.requests[count..end]);
                 _ = try snapshot.readExactIntoBatch(read_io, self.requests[count..end]);
                 count = end;
             }
@@ -4389,6 +4462,41 @@ test "cold mapped exact candidate latency benchmark" {
                 opened.orderExactReadsByLocation(query.requests[start..@min(start + 128, query.requests.len)]);
         }
     }
+    const reference_mode = if (std.c.getenv("ANTFLY_BENCH_DENSE_REFERENCE_LAYOUT")) |name| std.mem.span(name) else "";
+    const embedded = std.mem.eql(u8, reference_mode, "embedded");
+    var candidates: ?ReferenceFile = null;
+    defer if (candidates) |f| f.close();
+    var directory: ?ReferenceFile = null;
+    defer if (directory) |f| f.close();
+    var metadata: ?vectorindex.hbc_vector_directory.Reader = null;
+    defer if (metadata) |*m| m.deinit();
+    if (reference_mode.len != 0) {
+        if (mixed or (!embedded and !std.mem.eql(u8, reference_mode, "separate"))) return error.InvalidBenchmarkLayout;
+        if (!embedded) {
+            var writer = try vectorindex.hbc_vector_directory.Writer.init(a);
+            defer writer.deinit();
+            for (0..rows) |i| try writer.appendRow(i + 1, null, &ReferenceFile.record(i));
+            const bytes = try writer.build();
+            defer a.free(bytes);
+            directory = try ReferenceFile.create(tmp.dir, "metadata", bytes);
+            metadata = try vectorindex.hbc_vector_directory.Reader.init(a, directory.?.map);
+            metadata.?.mapped_checksum_reads = true;
+        }
+        const stride: usize = if (embedded) 24 else 8;
+        var records: std.ArrayList(u8) = .empty;
+        defer records.deinit(a);
+        const sparse = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_REFERENCE_SPARSE");
+        for (queries) |*query| {
+            if (sparse) query.count = 1;
+            for (query.requests[0..query.count]) |request| try records.appendSlice(a, ReferenceFile.record(request.result_position)[0..stride]);
+        }
+        candidates = try ReferenceFile.create(tmp.dir, "candidates", records.items);
+        for (queries, 0..) |*query, i| {
+            const length = query.count * stride;
+            query.candidate_bytes = candidates.?.map[i * length ..][0..length];
+            query.separate = if (metadata) |*m| m else null;
+        }
+    }
     // Separate query callers share the same production helper budget, as
     // concurrent requests to one index do. Only the fixture's mapping is evicted.
     var callers = std.Io.Threaded.init(a, .{ .concurrent_limit = .limited(clients) });
@@ -4400,7 +4508,7 @@ test "cold mapped exact candidate latency benchmark" {
     defer a.free(page_users);
     @memset(page_users, 0);
     for (queries, 0..) |*query, qi| {
-        for (&query.requests) |*request| {
+        for (query.requests[0..query.count]) |*request| {
             if (request.located == .wal) continue;
             const loc = request.located.block.location;
             const first_page = loc.vector_offset / page_size;
@@ -4430,6 +4538,8 @@ test "cold mapped exact candidate latency benchmark" {
         manager.dense_read_cold_advice = advice;
         try std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.DONTNEED);
         try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
+        if (candidates) |f| try f.evict();
+        if (directory) |f| try f.evict();
         for ([_]bool{ false, true }) |warm| {
             var ready = std.atomic.Value(usize).init(0);
             var gate: std.Io.Event = .unset;
@@ -4464,7 +4574,7 @@ test "cold mapped exact candidate latency benchmark" {
                     if (query.failure) |err| return err;
                     fastest = @min(fastest, query.elapsed_ns);
                     slowest = @max(slowest, query.elapsed_ns);
-                    for (&query.requests) |*request| {
+                    for (query.requests[0..query.count]) |*request| {
                         if (request.err) |err| return err;
                         const vector = request.value.?.vectorView().?;
                         try std.testing.expectEqual(@as(usize, 768), vector.len);
@@ -4481,7 +4591,7 @@ test "cold mapped exact candidate latency benchmark" {
                         try std.testing.expectEqual(768 * delta * delta, squared_distance);
                     }
                 }
-                std.debug.print("DENSE_RESULT advice={} warm={} candidates={d} ns={d} major_faults={d} clients={d} fastest_ns={d} input_blocks={d} serial={} wave_ns={d}\n", .{ advice, warm, queries[0].requests.len, slowest, after.majflt - before.majflt, clients, fastest, after.inblock - before.inblock, serial, wave_ns });
+                std.debug.print("DENSE_RESULT advice={} warm={} candidates={d} ns={d} major_faults={d} clients={d} fastest_ns={d} input_blocks={d} serial={} wave_ns={d}\n", .{ advice, warm, queries[0].count, slowest, after.majflt - before.majflt, clients, fastest, after.inblock - before.inblock, serial, wave_ns });
             }
         }
     };

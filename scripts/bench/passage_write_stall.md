@@ -386,3 +386,16 @@ The synthetic matched-VM write fixture runs 32 batches of 128 vector-bearing doc
 Run the synthetic fixture with `ANTFLY_BENCH_PASSAGE_WAL=1` and the suite filter `durable passage writes during vector reads benchmark`. Add `ANTFLY_BENCH_WRITE_STALL_TRACE=1` for the per-batch monotonic timestamps. The API workload also accepts `--verify-replacement` to keep a scoped reader active after its scheduled writes and verify last-vector rank in the same process.
 
 With chunked CRC enabled, two cold runs of the capped metadata fixture opened the base in 0.056–0.194 s, one delta in 0.207–0.288 s and four deltas in 0.305–0.611 s. The slowest of the eight lookup callers took 3.695–3.708, 3.596–3.605 and 3.687–3.692 s respectively. All lookups checked update and deletion precedence and repeated warm.
+
+### Ordered WAL and cold rerank controls
+
+In the 59.101 s profiled serving request on `32bc1c7c96`, 4 of 521 rerank members hit the generation-scoped row cache. The remaining 517 needed metadata. The profile attributed 17.435 s to metadata, 9.567 s to vector artifact reads and 14.386 s to child expansion. The 27.002 s vector-load total includes metadata and artifact reads. Of 501 major-fault samples in the overlapping process-wide interval, 262 mapped to the serving shard's posting segment, 198 to the replacement shard's vector blocks, 31 to serving segments and 10 to serving vector blocks. Per-request attribution comes from the query profile. The 60.051 s maximum did not have a request profile.
+
+The supplied-vector WAL control uses the same transactions, source vectors, production primary settings and concurrent reader with `ANTFLY_BENCH_PASSAGE_INLINE_WAL=1`. Inline mode stores the bytes and document in one primary transaction. External mode durably prepares the source bytes before committing the primary reference. Each arm checks all 4,096 documents and vectors on reopen. Two trials in external–inline–inline–external order on the matched disk yielded:
+
+| 32 durable batches of 128 | Write p95 | Throughput (rows/s) | Primary / source WAL append bytes | Reopen storage handles | Concurrent seed lookups/s |
+|---|---:|---:|---:|---:|---:|
+| External payload | 32.4–85.5 ms | 2,612–4,898 | 1,064,830 / 12,978,176 | 20.0–39.0 ms | 385,000–425,000 |
+| Inline primary WAL | 29.5–34.0 ms | 4,788–5,142 | 13,481,598 / 0 | 13.9–19.4 ms | 101,000–107,000 |
+
+The inline control also changes the seed reader's storage path and puts the vector bytes through primary LSM compaction. The fixture does not measure long-run write amplification. Both trials retained the configured durability, and the external layout continues to support dedicated vector access.
