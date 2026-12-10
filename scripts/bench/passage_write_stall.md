@@ -485,3 +485,40 @@ In the one-candidate controls, both versions issued one physical read (20,480 by
 On the predecessor server revision `c254a7ed42`, 141/408 cold arrivals succeeded and 267 were skipped. Successful p95/p99/max were 58.668/63.380/64.482 s. During writes, 174/209 succeeded, 35 were skipped, and p95/p99/max were 9.642/14.243/14.666 s. A separate host compiler overlapped part of the replay. The first cold request spent 24.17 s in rerank metadata lookup, 7.12 s reading artifacts and 5.60 s loading projected documents. These clocks cover different stages and some nested counters overlap. The isolated benchmark reproduces expensive physical lookups but does not reproduce the full 24.17 s. All eight subsequent diagnostic queries used HBC and declined the detached DB snapshot at request eligibility.
 
 All 128 batches acknowledged. In the same process, the replacement reached sequence 8690/8690, and the last acknowledged vector ranked first in both broad and targeted queries. The continuing reader recorded 672 successes and 406 ValueErrors, so the combined continuous-serving check failed. The checker aggregates several positive-control failures under one exception. These counts do not identify which condition failed.
+
+To iterate on a laptop without retained data, generate the deterministic public fixture with the same small executable. It writes 290,936 synthetic rows in the production AFPS/AFVD formats and eight synthetic shortlists with the captured query sizes. It creates new files exclusively. The following ran on local ARM64 Docker Desktop with its data disk at `/dev/vda` (254:0):
+
+```sh
+TARGET=aarch64-linux-musl scripts/bench/build-retained-metadata.sh -femit-bin=/tmp/retained-metadata
+docker run --rm --network none --cpus 4 --memory 512m \
+  --device-read-iops /dev/vda:300 -e ANTFLY_BENCH_DENSE_IO_DEVICE=254:0 \
+  -v /tmp/retained-metadata:/bench:ro alpine:3.22 sh -ec \
+  '/bench --generate /tmp/fixture.afps /tmp/queries.json &&
+   /bench /tmp/fixture.afps /tmp/queries.json 1 &&
+   /bench /tmp/fixture.afps /tmp/queries.json 8'
+```
+
+In the local control/change/change/control comparison the first cold lookup went from 1.39–1.40 s and 422 reads to 0.49–0.50 s and 142 reads. For eight callers the slowest went from 3.70–3.80 s and 1,130–1,132 device reads to 1.70–1.80 s and 527–536 reads at the same 21,946,368 bytes per wave. Warm waves used zero device reads. The synthetic workload favors adjacent requested blocks more often than the retained shortlists.
+
+The contention control keeps the query and its storage layout fixed. Inside the same disposable, IOPS-limited container, generate the fixture as above and run the following script. Keep all readers in the measured cgroup. Device counters now include their reads. The file contains synthetic bytes and is independent of the metadata directory.
+
+```sh
+dd if=/dev/zero of=/tmp/competitor bs=1M count=64 conv=fsync 2>/dev/null
+dd if=/tmp/competitor iflag=direct of=/dev/null bs=4096 count=1
+i=0
+while [ "$i" -lt 16 ]; do
+  (while dd if=/tmp/competitor iflag=direct of=/dev/null bs=4096 \
+     skip=$((i * 768)) count=768 2>/dev/null; do :; done) &
+  i=$((i + 1))
+done
+sleep 1
+/bench /tmp/fixture.afps /tmp/queries.json 1
+```
+
+With those readers running throughout a control/change/change/control comparison, the 521-candidate metadata lookup took 35.40–36.10 s on the control and 12.70–14.10 s with coalescing. Each metadata value matched the oracle. This experiment reproduces a tens-of-seconds metadata delay through device contention. It does not establish which tasks competed with the production query or reproduce end-to-end retrieval. During the retained server's serving-only phase, device reads averaged 132 ms per operation across concurrent activity.
+
+The retained payload-only experiment matched all 5,307 distinct candidate members from the eight queries. Equal vector bytes can belong to distinct document-specific artifact identities. Native positions were resolved using checksummed manifests, block indexes, and committed WAL frames with per-member identity and exact float32 payload checks. The scorer grouped up to 16 candidates per positional-read window, used the same exact cosine arithmetic on both layouts, and verified the ordered scores and member IDs on all four cold/warm pairs. Broad cold waves took 75.50–76.69 s for native physical positions and 67.15–67.91 s for posting order. Physical reads fell from 5,287 to 4,966–4,967 and bytes from 37,511,168 to 29,519,872. These results cover the scorer's disk reads, including WAL-backed positions that may be RAM-resident in the server. The 0.98 MiB duplication estimate compares two *packed* layouts. A separate payload copy alongside the authoritative store would itself require about 339 MiB on this shard.
+
+An equal-storage control separated physical ordering from packing and deduplication. Both arms used one 354,938,880-byte exact-vector file and the same shortlist and scorer. On broad queries, frozen input order issued 4,759–4,761 physical reads (27,799,552 bytes) versus 4,967–4,968 (29,519,872 bytes) for posting order. The slowest caller was 28.64–51.55 s in input order and 50.52–58.47 s in posting order. The eight single-candidate queries read 45,056 bytes in eight operations in both arms. All per-query score/rank hashes agreed across cold and warm runs within each shape. Individual broad shortlists spanned 172–414 posting lists. These results favor retaining the production payload format.
+
+To replay a private placement plan with the standalone scorer, use `zig build-exe -OReleaseFast -target aarch64-linux-musl -lc zig/bench/vectors/retained_payload.zig -femit-bin=/tmp/retained-payload` from the repository root. On Linux, run `/tmp/retained-payload plan.json native` and `/tmp/retained-payload plan.json posting` in isolated containers on the same disk. The JSON plan has a `paths` array (packed file first), and eight `queries`, each carrying an `ordinal`, a 768-float `vector`, and ordered `rows`. Each row has its member `id`, native file index `file`, native byte `offset`, and packed byte `packed_offset`. Compare the SHA-256 of ordered member IDs and exact scores per query before comparing timings.

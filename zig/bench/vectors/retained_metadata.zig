@@ -61,11 +61,67 @@ const Worker = struct {
     }
 };
 
+// A public fixture with the retained shard's approximate row width, block
+// count and query sizes. Neighboring blocks in a wave are interspersed with
+// scattered accesses. The private capture remains the performance control.
+fn generate(io: std.Io, alloc: std.mem.Allocator, segment_path: []const u8, manifest_path: []const u8) !void {
+    const row_count: u64 = 290936;
+    var directory = try vi.hbc_vector_directory.Writer.init(alloc);
+    defer directory.deinit();
+    const counts = [_]usize{ 521, 376, 899, 871, 737, 854, 612, 896 };
+    var queries: [counts.len][]Candidate = undefined;
+    var prng = std.Random.DefaultPrng.init(521);
+    const random = prng.random();
+    for (counts, &queries) |n, *query| {
+        query.* = try alloc.alloc(Candidate, n);
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(alloc);
+        var block: u64 = 0;
+        for (query.*, 0..) |*row, i| {
+            block = if (i % 3 == 0) random.uintLessThan(u64, row_count / 256) else (block + 1) % (row_count / 256);
+            while (true) {
+                const id = 1 + block * 256 + random.uintLessThan(u64, 256);
+                if ((try seen.getOrPut(alloc, id)).found_existing) continue;
+                const expected = try alloc.create([64]u8);
+                expected.* = syntheticValue(id);
+                row.* = .{ .id = id, .expected = expected };
+                break;
+            }
+        }
+    }
+    for (1..row_count + 1) |id| try directory.appendRow(id, "leaf-001", &syntheticValue(id));
+    const raw = try directory.build();
+    defer alloc.free(raw);
+    var segment = vi.posting_segment.Writer.init(alloc);
+    defer segment.deinit();
+    try segment.appendValueBorrowedAt(0, .vector_directory, 1, raw);
+    const bytes = try segment.build();
+    defer alloc.free(bytes);
+    const manifest = try std.json.Stringify.valueAlloc(alloc, queries, .{});
+    const cwd = std.Io.Dir.cwd();
+    const file = try cwd.createFile(io, segment_path, .{ .exclusive = true });
+    defer file.close(io);
+    errdefer cwd.deleteFile(io, segment_path) catch {};
+    const plan = try cwd.createFile(io, manifest_path, .{ .exclusive = true });
+    defer plan.close(io);
+    errdefer cwd.deleteFile(io, manifest_path) catch {};
+    try file.writeStreamingAll(io, bytes);
+    try file.sync(io);
+    try plan.writeStreamingAll(io, manifest);
+}
+
+fn syntheticValue(id: u64) [64]u8 {
+    var bytes: [32]u8 = @splat(0);
+    std.mem.writeInt(u64, bytes[0..8], id, .little);
+    return std.fmt.bytesToHex(bytes, .lower);
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const alloc = init.arena.allocator();
     const args = try init.minimal.args.toSlice(alloc);
     if (args.len != 4) return error.ExpectedSegmentManifestCallerCount;
+    if (std.mem.eql(u8, args[1], "--generate")) return generate(io, alloc, args[2], args[3]);
     const count = try std.fmt.parseInt(usize, args[3], 10);
     const manifest = try std.Io.Dir.cwd().readFileAlloc(io, args[2], alloc, .limited(16 * 1024 * 1024));
     const queries = try std.json.parseFromSliceLeaky([][]Candidate, alloc, manifest, .{});
