@@ -106,14 +106,14 @@ rollback:
   matrix multiplication plus a split/bias epilogue (about 5–6% lower
   extraction latency in same-binary AB/BA runs). It adds 81 MiB of immutable
   resident storage for the 12-layer, 768-wide base/multilingual geometry,
-  included in model admission. `TERMITE_METAL_DISABLE_GLINER_BOUNDARY_PACKED_QKV`
+  included in model admission. `ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_PACKED_QKV`
   disables execution but retains the storage, so it compares execution cost
   rather than the previous memory envelope.
 - **Fused resident FFN** combines bias/exact GELU and
   bias/residual/centered-LayerNorm epilogues while reusing the admitted
   product workspace (a further 4–6% median reduction on Decide requests).
   Missing fused pipelines fall back before acquiring weights or changing
-  scope state. `TERMITE_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN` disables it.
+  scope state. `ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN` disables it.
 
 Decide-1B serving uses a typed Decide span route that avoids the extraction
 JSON round trip; tokenizer listing projects marker metadata without

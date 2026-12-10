@@ -949,7 +949,7 @@ fn monotonicNowNs() u64 {
 /// Metal-owned input/override path that was previously only reachable from
 /// `generation.zig`.
 fn disablePagedKvDebug() bool {
-    const value = c_std.getenv("TERMITE_DISABLE_PAGED_KV") orelse return false;
+    const value = c_std.getenv("ANTFLY_DISABLE_PAGED_KV") orelse return false;
     const slice = std.mem.span(value);
     return std.mem.eql(u8, slice, "1") or
         std.ascii.eqlIgnoreCase(slice, "true") or
@@ -1562,7 +1562,7 @@ const RuntimeContext = struct {
     }
 
     fn decoderRuntimeExecutorEnabled(self: *const RuntimeContext) bool {
-        return self.use_decoder_runtime_executor and !envFlag("TERMITE_METAL_DISABLE_DECODER_RUNTIME_EXECUTOR");
+        return self.use_decoder_runtime_executor and !envFlag("ANTFLY_METAL_DISABLE_DECODER_RUNTIME_EXECUTOR");
     }
 
     fn notePrefill(self: *RuntimeContext, token_count: usize) !void {
@@ -1816,10 +1816,21 @@ const RuntimeContext = struct {
         return self.makeDecodeContext(seq_len, query_seq_len, attention_mode);
     }
 
-    fn beginDecodeStep(self: *RuntimeContext, position: usize, attention_mode: cache_mod.AttentionMode) !struct {
+    const DecodeStep = struct {
         seq_len: usize,
         decode_context: gpt_arch.DecodeContext,
-    } {
+    };
+
+    fn beginGreedyDecodeStep(self: *RuntimeContext, position: usize, mode: cache_mod.AttentionMode) !DecodeStep {
+        if (self.pipelined_kv_advanced_for) |advanced| {
+            if (advanced != position or self.currentTokenCount() != position + 1) return error.InvalidDecodePosition;
+            self.pipelined_kv_advanced_for = null;
+            return .{ .seq_len = position + 1, .decode_context = self.makeDecodeContext(position + 1, 1, mode) };
+        }
+        return self.beginDecodeStep(position, mode);
+    }
+
+    fn beginDecodeStep(self: *RuntimeContext, position: usize, attention_mode: cache_mod.AttentionMode) !DecodeStep {
         try self.validateDecodePosition(position);
         const seq_len = try self.appendGeneratedToken();
         return .{
@@ -1941,49 +1952,30 @@ const RuntimeContext = struct {
             self.drainPipelinedDecode();
         }
         if (!self.pipelined_decode_armed) {
-            var arm_seq_len: usize = 0;
-            var arm_context: gpt_arch.DecodeContext = undefined;
-            if (self.pipelined_kv_advanced_for) |advanced_position| {
-                if (advanced_position != request.position) return null;
-                self.pipelined_kv_advanced_for = null;
-                arm_seq_len = request.position + 1;
-                arm_context = self.makeDecodeContext(arm_seq_len, 1, request.attention_mode);
-            } else {
-                const step = try self.beginDecodeStep(request.position, request.attention_mode);
-                arm_seq_len = step.seq_len;
-                arm_context = step.decode_context;
-            }
-            if (!(try self.ensureDecoderRuntimePrepared())) {
-                // KV already advanced; run the synchronous forward on this state.
-                return try metal_runtime.forwardGreedyTokenFamily(
-                    &self.cb,
-                    allocator,
-                    self.definition.configuration.value,
-                    configured_layer_count,
-                    request.token_id,
-                    arm_seq_len,
-                    &arm_context,
-                );
-            }
-            const armed = try metal_runtime.forwardGreedyTokenPipelinedArmFamily(
+            const step = try self.beginGreedyDecodeStep(request.position, request.attention_mode);
+            const armed = try self.ensureDecoderRuntimePrepared() and try metal_runtime.forwardGreedyTokenPipelinedArmFamily(
                 &self.cb,
                 allocator,
                 self.definition.configuration.value,
                 configured_layer_count,
                 request.token_id,
-                arm_seq_len,
-                &arm_context,
+                step.seq_len,
+                &step.decode_context,
             );
             if (!armed) {
-                return try metal_runtime.forwardGreedyTokenFamily(
+                const token = try metal_runtime.forwardGreedyTokenFamily(
                     &self.cb,
                     allocator,
                     self.definition.configuration.value,
                     configured_layer_count,
                     request.token_id,
-                    arm_seq_len,
-                    &arm_context,
+                    step.seq_len,
+                    &step.decode_context,
                 );
+                // The general greedy path still owns this step if both fast
+                // paths decline. It must consume the existing KV append once.
+                if (token == null) self.pipelined_kv_advanced_for = request.position;
+                return token;
             }
             self.pipelined_decode_armed = true;
             self.pipelined_decode_mode = .greedy;
@@ -2253,8 +2245,8 @@ fn pipelinedDecodeFrameEnabled(gpt_config: gpt_mod.Config) bool {
     const qualified_a4b = gemma4_runtime.isQualifiedA4bArchitecture(gpt_config);
     if (!qualified_a4b) return metal_runtime.pipelinedDecodeFrameEnabled();
     return pipelinedDecodeFrameEnabledForFlags(
-        platform.env.getenvBool("TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
-        platform.env.getenvBool("TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
+        platform.env.getenvBool("ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
+        platform.env.getenvBool("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
         a4b_feature_flags.highMemoryFastPathEnabled(),
         qualified_a4b,
         qualified_a4b and gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
@@ -2262,19 +2254,19 @@ fn pipelinedDecodeFrameEnabled(gpt_config: gpt_mod.Config) bool {
 }
 
 fn decoderRuntimePrefillAfterPrepareRequested() bool {
-    return envFlag("TERMITE_METAL_PREFILL_DIRECT_AFTER_PREPARE");
+    return envFlag("ANTFLY_METAL_PREFILL_DIRECT_AFTER_PREPARE");
 }
 
 fn decoderRuntimePrefillTraceRequested() bool {
-    return envFlag("TERMITE_METAL_PREFILL_TRACE");
+    return envFlag("ANTFLY_METAL_PREFILL_TRACE");
 }
 
 fn decoderRuntimePrepareTraceRequested() bool {
-    return envFlag("TERMITE_METAL_PREPARE_TRACE");
+    return envFlag("ANTFLY_METAL_PREPARE_TRACE");
 }
 
 fn disableDeviceKvReserveRequested() bool {
-    return envFlag("TERMITE_METAL_DISABLE_DEVICE_KV_RESERVE");
+    return envFlag("ANTFLY_METAL_DISABLE_DEVICE_KV_RESERVE");
 }
 
 pub fn supportsSession(session: backends.Session) bool {
@@ -2293,8 +2285,8 @@ fn prewarmEmbeddingWeight(cb: *const ops.ComputeBackend, gpt_config: gpt_mod.Con
 
 fn a4bMappedLayer0PrewarmEnabled(gpt_config: gpt_mod.Config) bool {
     return gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and
-        gemma4_runtime.getenvBool("TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE") and
-        gemma4_runtime.getenvBool("TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_PREWARM");
+        gemma4_runtime.getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE") and
+        gemma4_runtime.getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_PREWARM");
 }
 
 fn prewarmA4bMappedLayer0(cb: *const ops.ComputeBackend, gpt_config: gpt_mod.Config) !void {
@@ -2616,6 +2608,16 @@ fn runtimePrefill(
     try request.check();
     timing_stats.prefill_prepare_nanos += @intCast(monotonicNowNs() - prepare_started_at);
     const decoder_config = runtime_ctx.definition.configuration.value;
+    const reserve_prompt_backing = request.kv_backing_capacity_hint > request.seq_len and
+        request.seq_len == request.query_seq_len and !request.allow_swa_ring and
+        request.attention_mode == .paged_prefill and request.prepared_rows == null and
+        request.kv_only and !request.force_host_logits and a4b_feature_flags.resident_decode_request and
+        gemma4_runtime.isQualifiedA4bArchitecture(decoder_config);
+    const metal_kv_storage = @import("../backends/metal_kv_storage.zig").MetalKvStorage;
+    if (reserve_prompt_backing)
+        metal_kv_storage.setPrefillBackingCapacity(&runtime_ctx.kv_storage, request.kv_backing_capacity_hint);
+    defer if (reserve_prompt_backing)
+        metal_kv_storage.setPrefillBackingCapacity(&runtime_ctx.kv_storage, 0);
     if (request.prepared_rows) |rows| {
         if (gemma4_runtime.hasQualifiedA4bDecoder(decoder_config)) {
             const cb = &runtime_ctx.cb;
@@ -2745,7 +2747,7 @@ fn runtimePrefill(
         // Intermediate prompt chunks populate the paged KV cache. Their hidden
         // rows never contribute a vocabulary projection to the caller.
         if (decoderRuntimePrefillTraceRequested()) std.debug.print("prefill-trace: A4B KV-only rows={d} position={d}\n", .{ request.query_seq_len, request.seq_len });
-        try gpt_arch.forwardHiddenOnlyWithCudaReplay(&runtime_ctx.cb, allocator, decoder_config, request.input_ids, 1, request.seq_len, &decode_context, "metal.a4b.last_logits");
+        try gpt_arch.forwardHiddenOnly(&runtime_ctx.cb, allocator, decoder_config, request.input_ids, 1, request.seq_len, &decode_context);
         return .{};
     }
     const logits = try forwardLastLogits(
@@ -2933,7 +2935,7 @@ fn runtimeDecodeGreedy(
         }
     }
     const begin_started_at = monotonicNowNs();
-    const step = try runtime_ctx.beginDecodeStep(request.position, request.attention_mode);
+    const step = try runtime_ctx.beginGreedyDecodeStep(request.position, request.attention_mode);
     try request.check();
     timing_stats.decode_begin_step_nanos += @intCast(monotonicNowNs() - begin_started_at);
 
@@ -3025,6 +3027,22 @@ fn forwardLastLogits(
     const vocab_size: usize = @intCast(runtime_ctx.definition.configuration.value.vocab_size);
     const last_pos_offset = (query_seq_len - 1) * vocab_size;
     return allocator.dupe(f32, logits[last_pos_offset..][0..vocab_size]);
+}
+
+test "greedy fallback consumes one KV append from a declined pipelined step" {
+    var context: RuntimeContext = undefined;
+    context.kv_metadata = ExecutorKvMetadataLayer.init(std.testing.allocator, 0, false);
+    context.kv_metadata.total_token_count = 871;
+    context.raw_span_state = null;
+    context.pipelined_kv_advanced_for = 870;
+
+    try std.testing.expectError(error.InvalidDecodePosition, context.beginGreedyDecodeStep(869, .paged_decode));
+    try std.testing.expectEqual(@as(?usize, 870), context.pipelined_kv_advanced_for);
+    const step = try context.beginGreedyDecodeStep(870, .paged_decode);
+    try std.testing.expectEqual(@as(usize, 871), step.seq_len);
+    try std.testing.expectEqual(@as(usize, 871), context.currentTokenCount());
+    try std.testing.expect(context.pipelined_kv_advanced_for == null);
+    try std.testing.expectError(error.InvalidDecodePosition, context.beginGreedyDecodeStep(870, .paged_decode));
 }
 
 test "metal executor preserves mixed Gemma global KV history" {

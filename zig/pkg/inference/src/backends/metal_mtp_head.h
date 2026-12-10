@@ -16,14 +16,14 @@
 #pragma once
 // A single bounded workspace per serialized decoder runtime. No request CTs
 // are retained: the current hidden input is copied before each execution.
-typedef struct { uint32_t hidden, vocab, clusters, topk, lm_type, centroid_type; } TermiteMtpHeadParams;
-@interface TermiteMetalMtpHeadWorkspace : NSObject {
+typedef struct { uint32_t hidden, vocab, clusters, topk, lm_type, centroid_type; } AntflyMtpHeadParams;
+@interface AntflyMetalMtpHeadWorkspace : NSObject {
 @public
     id<MTLComputePipelineState> pipelines[4];
     id<MTLBuffer> input, centroids, cluster_ids, scores, tokens, result, params;
     id<MTLBuffer> lm_weight, centroid_weight, ordering;
     NSUInteger lm_offset, centroid_offset, ordering_offset;
     id<MTLIndirectCommandBuffer> commands;
-    TermiteMtpHeadParams geometry;
+    AntflyMtpHeadParams geometry;
 }
 @end

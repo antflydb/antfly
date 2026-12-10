@@ -1,0 +1,345 @@
+{
+  "scope": "Local 36 GiB M4 Max. Wolfspider Nix Zig qualification CLI, explicit compact parallel BF16 expert read profile, internal SSD. A pread/mmap interposer recorded model offsets and request sizes. Only entire per-expert GGUF slices count toward requested bytes. Sweeps separated when layer index decreases. These instrumented runs check answers and read policy. No quiet or paired latency claim.",
+  "package_sha256": "f3e175cae96bf5a8b2a5c93d2a80c5434774104e7528dca8a94c19c328f893c5",
+  "model_sha256": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066",
+  "projector_sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+  "trace_policy": "Same-file byte range is the cache key. Simulated LRU capacities cover only weight payload. Static figures greedily pin the most frequently read ranges using the whole trace and count misses on first access. Actual extent replay uses up to four concurrent reads into bounded reusable storage. Per-process disk reads are macOS counters covering the entire CLI, including non-expert reads. Peak footprint is sampled.",
+  "cases": {
+    "invoice": {
+      "asset_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "prompt_ids_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+      "frozen_output_ids_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+      "matching_output_ids": 15,
+      "expert_ranges": {
+        "trace_sha256": "98843b425eb2af8e027790e83ed26a830f02274c9db673e8f6b707ba2a204c50",
+        "total_expert_read_calls": 13020,
+        "requested_gib": 72.117,
+        "unique_ranges": 6246,
+        "unique_gib": 34.596,
+        "layer_sweeps": [
+          {
+            "reads": 5560,
+            "gib": 30.797,
+            "first_layer": 0,
+            "last_layer": 29
+          },
+          {
+            "reads": 3604,
+            "gib": 19.962,
+            "first_layer": 0,
+            "last_layer": 29
+          },
+          {
+            "reads": 3856,
+            "gib": 21.358,
+            "first_layer": 0,
+            "last_layer": 29
+          }
+        ],
+        "cache_replay": [
+          {
+            "gib": 1,
+            "lru_percent": 0.0,
+            "hindsight_static_percent": 2.76
+          },
+          {
+            "gib": 2,
+            "lru_percent": 0.0,
+            "hindsight_static_percent": 5.54
+          },
+          {
+            "gib": 4,
+            "lru_percent": 0.0,
+            "hindsight_static_percent": 11.09
+          }
+        ],
+        "overlap_groups": 2992,
+        "contiguous_extents": 6260
+      },
+      "first_refinement_layer_read_replay": {
+        "case": "invoice",
+        "scope": "First layer of the second observed 0-to-29 sweep, exact GGUF ranges, bounded 64 MiB reusable staging buffer. Up to four parallel reads per observed overlap group. Warm-file host-read screen; excludes Metal compute and GPU binding.",
+        "bytes_per_arm": 904003584,
+        "groups": 34,
+        "sha256": "b68f424eca04177c94239e035ed7177129c76c5227a551ec9f04d5b1219a7695",
+        "runs": [
+          {
+            "arm": "separate",
+            "ms": 24.959,
+            "calls": 152
+          },
+          {
+            "arm": "contiguous",
+            "ms": 36.324,
+            "calls": 83
+          },
+          {
+            "arm": "contiguous",
+            "ms": 38.941,
+            "calls": 83
+          },
+          {
+            "arm": "separate",
+            "ms": 25.499,
+            "calls": 152
+          },
+          {
+            "arm": "separate",
+            "ms": 25.019,
+            "calls": 152
+          },
+          {
+            "arm": "contiguous",
+            "ms": 35.685,
+            "calls": 83
+          }
+        ],
+        "median_ms": {
+          "separate": 25.019,
+          "contiguous": 36.324
+        }
+      },
+      "cli_instrumented": {
+        "peak_metal_owned_tensor_bytes": 10332590320,
+        "peak_process_rss_bytes": 2850291712,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "total_ns": 594328341000,
+        "first_commit_ns": 594318025000
+      },
+      "sampled_process_io": {
+        "samples": 2562,
+        "disk_read_at_first_sample": 4410167296,
+        "disk_read_at_last_sample": 117717262336,
+        "disk_write_at_last_sample": 4096,
+        "sampled_peak_footprint_bytes": 12273590408
+      }
+    },
+    "forward": {
+      "asset_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "prompt_ids_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "frozen_output_ids_sha256": "549215e4d64ad6ee3e460a90fac1429b0c918df9bc9ee8f0cd8b5646d2cce563",
+      "matching_output_ids": 27,
+      "expert_ranges": {
+        "trace_sha256": "8c35f88de9bf190cdb1e47bbfa50001777684f032128b4fff46f1cbcaf20dc8f",
+        "total_expert_read_calls": 17624,
+        "requested_gib": 97.618,
+        "unique_ranges": 6196,
+        "unique_gib": 34.319,
+        "layer_sweeps": [
+          {
+            "reads": 5190,
+            "gib": 28.747,
+            "first_layer": 0,
+            "last_layer": 29
+          },
+          {
+            "reads": 3644,
+            "gib": 20.184,
+            "first_layer": 0,
+            "last_layer": 29
+          },
+          {
+            "reads": 4478,
+            "gib": 24.803,
+            "first_layer": 0,
+            "last_layer": 29
+          },
+          {
+            "reads": 4312,
+            "gib": 23.884,
+            "first_layer": 0,
+            "last_layer": 29
+          }
+        ],
+        "cache_replay": [
+          {
+            "gib": 1,
+            "lru_percent": 0.0,
+            "hindsight_static_percent": 3.06
+          },
+          {
+            "gib": 2,
+            "lru_percent": 0.0,
+            "hindsight_static_percent": 6.14
+          },
+          {
+            "gib": 4,
+            "lru_percent": 0.0,
+            "hindsight_static_percent": 12.29
+          }
+        ],
+        "overlap_groups": 4007,
+        "contiguous_extents": 8540
+      },
+      "first_refinement_layer_read_replay": {
+        "case": "forward",
+        "scope": "First layer of the second observed 0-to-29 sweep, exact GGUF ranges, bounded 64 MiB reusable staging buffer. Up to four parallel reads per observed overlap group. Warm-file host-read screen; excludes Metal compute and GPU binding.",
+        "bytes_per_arm": 1011056640,
+        "groups": 33,
+        "sha256": "5b809d611695aeade2a7b96f036441436321f4677108cd0dddd445fffb67864d",
+        "runs": [
+          {
+            "arm": "separate",
+            "ms": 27.303,
+            "calls": 170
+          },
+          {
+            "arm": "contiguous",
+            "ms": 46.311,
+            "calls": 73
+          },
+          {
+            "arm": "contiguous",
+            "ms": 47.572,
+            "calls": 73
+          },
+          {
+            "arm": "separate",
+            "ms": 29.476,
+            "calls": 170
+          },
+          {
+            "arm": "separate",
+            "ms": 29.603,
+            "calls": 170
+          },
+          {
+            "arm": "contiguous",
+            "ms": 48.61,
+            "calls": 73
+          }
+        ],
+        "median_ms": {
+          "separate": 29.476,
+          "contiguous": 47.572
+        }
+      },
+      "cli_instrumented": {
+        "peak_metal_owned_tensor_bytes": 10344485104,
+        "peak_process_rss_bytes": 3717513216,
+        "committed_blocks": 1,
+        "decoder_passes": 3,
+        "total_ns": 146214579000,
+        "first_commit_ns": 146202450000
+      }
+    },
+    "reverse": {
+      "asset_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "prompt_ids_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "frozen_output_ids_sha256": "fa7c3aed1f7ce9ff1c6c87504a6bd1aea9aef63db91158f385d3c0af01bc3d6a",
+      "matching_output_ids": 27,
+      "expert_ranges": {
+        "trace_sha256": "212b0630d73e7128d0983db4f50458eb08e51f935dc88d442ae294844829e642",
+        "total_expert_read_calls": 17596,
+        "requested_gib": 97.463,
+        "unique_ranges": 6208,
+        "unique_gib": 34.386,
+        "layer_sweeps": [
+          {
+            "reads": 5146,
+            "gib": 28.503,
+            "first_layer": 0,
+            "last_layer": 29
+          },
+          {
+            "reads": 3628,
+            "gib": 20.095,
+            "first_layer": 0,
+            "last_layer": 29
+          },
+          {
+            "reads": 4526,
+            "gib": 25.069,
+            "first_layer": 0,
+            "last_layer": 29
+          },
+          {
+            "reads": 4296,
+            "gib": 23.795,
+            "first_layer": 0,
+            "last_layer": 29
+          }
+        ],
+        "cache_replay": [
+          {
+            "gib": 1,
+            "lru_percent": 0.0,
+            "hindsight_static_percent": 3.07
+          },
+          {
+            "gib": 2,
+            "lru_percent": 0.0,
+            "hindsight_static_percent": 6.15
+          },
+          {
+            "gib": 4,
+            "lru_percent": 0.0,
+            "hindsight_static_percent": 12.31
+          }
+        ],
+        "overlap_groups": 3947,
+        "contiguous_extents": 8510
+      },
+      "first_refinement_layer_read_replay": {
+        "case": "reverse",
+        "scope": "First layer of the second observed 0-to-29 sweep, exact GGUF ranges, bounded 64 MiB reusable staging buffer. Up to four parallel reads per observed overlap group. Warm-file host-read screen; excludes Metal compute and GPU binding.",
+        "bytes_per_arm": 1011056640,
+        "groups": 34,
+        "sha256": "5b809d611695aeade2a7b96f036441436321f4677108cd0dddd445fffb67864d",
+        "runs": [
+          {
+            "arm": "separate",
+            "ms": 24.674,
+            "calls": 170
+          },
+          {
+            "arm": "contiguous",
+            "ms": 43.81,
+            "calls": 73
+          },
+          {
+            "arm": "contiguous",
+            "ms": 43.322,
+            "calls": 73
+          },
+          {
+            "arm": "separate",
+            "ms": 24.631,
+            "calls": 170
+          },
+          {
+            "arm": "separate",
+            "ms": 36.54,
+            "calls": 170
+          },
+          {
+            "arm": "contiguous",
+            "ms": 45.362,
+            "calls": 73
+          }
+        ],
+        "median_ms": {
+          "separate": 24.674,
+          "contiguous": 43.81
+        }
+      },
+      "cli_instrumented": {
+        "peak_metal_owned_tensor_bytes": 10344485104,
+        "peak_process_rss_bytes": 3935846400,
+        "committed_blocks": 1,
+        "decoder_passes": 3,
+        "total_ns": 511701986000,
+        "first_commit_ns": 511683244000
+      },
+      "sampled_process_io": {
+        "samples": 2520,
+        "disk_read_at_first_sample": 36864,
+        "disk_read_at_last_sample": 133782618112,
+        "disk_write_at_last_sample": 4096,
+        "sampled_peak_footprint_bytes": 12486729912
+      }
+    }
+  },
+  "decision": "Retain the four-reader staging path. A recency cache missed on every captured expert read at all three budgets. Combining adjacent byte ranges reduced system calls but increased staging latency on every sampled first-refinement layer. No fork speed comparison for these rejected candidates."
+}

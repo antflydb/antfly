@@ -204,12 +204,47 @@ def check_concurrent(url, cases):
         list(workers.map(verify, cases[:2]))
 
 
+def check_decode_lanes(url, model):
+    def request(country):
+        text = (
+            f"What is the capital of {country}? Reply with the name of the city only. "
+            "Then count from 1 to 12, separated by commas."
+        )
+        body = {
+            "model": model,
+            "backend": "cuda",
+            "messages": [{"role": "user", "content": text}],
+            "reasoning_effort": "off",
+            "temperature": 0,
+            "max_tokens": 24,
+            "cache_dtype": "f16",
+        }
+        with generate(url, body) as response:
+            result = json.load(response)
+        return result["choices"][0]["message"]["content"], result["usage"]
+
+    countries = ["Japan", "France", "Italy", "Germany"]
+    serial = list(map(request, countries))
+    for (text, usage), city in zip(serial, ["Tokyo", "Paris", "Rome", "Berlin"]):
+        assert city in text and usage["completion_tokens"] == 24, (text, usage)
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        for _ in range(4):
+            concurrent = list(workers.map(request, countries))
+            assert concurrent == serial, (concurrent, serial)
+    print("Four rounds of concurrent F16 decode matched all serial responses.", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8090/ai/v1/generate")
     parser.add_argument("--model", required=True)
+    parser.add_argument("--decode-lanes", action="store_true", help="Check four distinct concurrent requests against serial decode")
     parser.add_argument("comparisons", type=Path, nargs="*")
     args = parser.parse_args()
+    if args.decode_lanes:
+        check_decode_lanes(args.url, args.model)
+        if not args.comparisons:
+            raise SystemExit(0)
     check_efforts(args.url, args.model)
     cases = [check(args.url, args.model, comparison) for comparison in args.comparisons]
     if len(cases) >= 2:

@@ -104,7 +104,7 @@ fn projectorFixtureBytes(allocator: std.mem.Allocator, kind: projector_format_mo
     return allocator.dupe(u8, layout.header_bytes);
 }
 
-test "initOwnedBytes detects termite projector and exposes compat store" {
+test "initOwnedBytes detects antfly projector and exposes compat store" {
     const allocator = std.testing.allocator;
     const bytes = try projectorFixtureBytes(allocator, .antfly_gemma3);
     defer allocator.free(bytes);

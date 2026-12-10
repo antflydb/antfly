@@ -1,0 +1,593 @@
+{
+  "model": "Gemma 4 26B-A4B Q4_0",
+  "host": "Glowworm GB10",
+  "package_sha256": "273acdf922c03aafd158e4a930a56cefc3a9400ec83897cf828d411b8113699a",
+  "reference": "Pinned llama.cpp, same quantized source. Expanded Q4/Q6 matrices to F16 with llama_model_quantize (pure, allow_requantize), F32 KV, flash disabled, zero model layers assigned to GPU. This measures execution precision on the quantized checkpoint.",
+  "observation": "The production head observer reads one winner per 8-column tile. Both competing IDs are in separate tiles. Raw head scores are also reported after the checkpoint soft cap of 30 for comparison with llama.cpp. Every observed first winning ID through the decision was checked against the ordinary sampling path of the same arm.",
+  "references": {
+    "29/token15": {
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "forced_prefix_sha256": "d50730aad1ddbe2efbee48e923740ddfe23c542c1e348b5f7f191d73df72cdd1",
+      "expanded_weights": {
+        "sha256": "cd7f03e2e679a99a91a723658c3aad27b41fe4677d537bdbb45a4f55598e2aae",
+        "top": [
+          [
+            19874,
+            22.878917694091797
+          ],
+          [
+            13403,
+            22.701385498046875
+          ],
+          [
+            4903,
+            20.220054626464844
+          ]
+        ],
+        "margin": 0.17753219604492188
+      },
+      "pinned_quantized": {
+        "sha256": "f5205c58bc95ffc333f737a811487866f6082c58058384fdcf24c9512e256aec",
+        "top": [
+          [
+            19874,
+            22.749441146850586
+          ],
+          [
+            13403,
+            22.64598274230957
+          ],
+          [
+            4903,
+            20.069259643554688
+          ]
+        ],
+        "margin": 0.10345840454101562
+      }
+    },
+    "870/token17": {
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "forced_prefix_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+      "expanded_weights": {
+        "sha256": "d28fb0d9fd5c0aef73fdbbdfe28ac4ea5e9721b7a847092efbd8dce7c0b667c7",
+        "top": [
+          [
+            48835,
+            25.688901901245117
+          ],
+          [
+            8143,
+            25.678709030151367
+          ],
+          [
+            1494,
+            23.873119354248047
+          ]
+        ],
+        "margin": 0.01019287109375
+      },
+      "pinned_quantized": {
+        "sha256": "9b0c0a592ca095b203d1860d11c8d6b2115662adca556335e526927adaba6c7b",
+        "top": [
+          [
+            48835,
+            25.75394630432129
+          ],
+          [
+            8143,
+            25.69765281677246
+          ],
+          [
+            1494,
+            23.834644317626953
+          ]
+        ],
+        "margin": 0.056293487548828125
+      }
+    },
+    "870/token25": {
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "forced_prefix_sha256": "e4e06eb23157ceafacd39dfa77957cb4b22ae12e330f4be16b53e89acaf1eddb",
+      "expanded_weights": {
+        "sha256": "9fa66a64e25444715ddd6ae03a5cd756c1d5cfa1dfe1f20d0374d5ee47fb7c06",
+        "top": [
+          [
+            12496,
+            26.239152908325195
+          ],
+          [
+            1091,
+            26.137712478637695
+          ],
+          [
+            1262,
+            25.579275131225586
+          ]
+        ],
+        "margin": 0.1014404296875
+      }
+    }
+  },
+  "native": {
+    "ordinary": {
+      "matches_frozen_prefix": 128,
+      "observed_matches_uninstrumented_ids": 128,
+      "first_decision": {
+        "raw": [
+          [
+            8143,
+            38.6192284
+          ],
+          [
+            48835,
+            38.3784523
+          ]
+        ],
+        "softcapped_margin": 0.06379004175285141
+      },
+      "token25": {
+        "raw": [
+          [
+            12496,
+            41.2984238
+          ],
+          [
+            1091,
+            40.3320618
+          ]
+        ],
+        "softcapped_margin": 0.2239590869363084
+      }
+    },
+    "resident-control": {
+      "matches_frozen_prefix": 128,
+      "observed_matches_uninstrumented_ids": 128,
+      "first_decision": {
+        "raw": [
+          [
+            8143,
+            38.6192284
+          ],
+          [
+            48835,
+            38.3784523
+          ]
+        ],
+        "softcapped_margin": 0.06379004175285141
+      },
+      "token25": {
+        "raw": [
+          [
+            12496,
+            41.2984238
+          ],
+          [
+            1091,
+            40.3320618
+          ]
+        ],
+        "softcapped_margin": 0.2239590869363084
+      }
+    },
+    "prefill": {
+      "matches_frozen_prefix": 16,
+      "observed_matches_uninstrumented_ids": 128,
+      "first_decision": {
+        "raw": [
+          [
+            48835,
+            38.5542221
+          ],
+          [
+            8143,
+            38.128334
+          ]
+        ],
+        "softcapped_margin": 0.11385417199063608
+      }
+    },
+    "decode": {
+      "matches_frozen_prefix": 24,
+      "observed_matches_uninstrumented_ids": 128,
+      "first_decision": {
+        "raw": [
+          [
+            8143,
+            38.4454041
+          ],
+          [
+            48835,
+            38.2913818
+          ]
+        ],
+        "softcapped_margin": 0.041110937483148646
+      },
+      "token25": {
+        "raw": [
+          [
+            1091,
+            40.3306885
+          ],
+          [
+            12496,
+            40.1149483
+          ]
+        ],
+        "softcapped_margin": 0.05174971041040699
+      }
+    },
+    "both": {
+      "matches_frozen_prefix": 16,
+      "observed_matches_uninstrumented_ids": 128,
+      "first_decision": {
+        "raw": [
+          [
+            48835,
+            38.4823647
+          ],
+          [
+            8143,
+            38.0942764
+          ]
+        ],
+        "softcapped_margin": 0.1040625735412537
+      }
+    },
+    "short": {
+      "matches_frozen_prefix": 512,
+      "observed_matches_uninstrumented_ids": 512,
+      "first_decision": {
+        "raw": [
+          [
+            13403,
+            30.0720615
+          ],
+          [
+            19874,
+            29.6082935
+          ]
+        ],
+        "softcapped_margin": 0.19635809492710266
+      }
+    }
+  },
+  "layer0": {
+    "embedding": {
+      "words": 2449920,
+      "ordinary_sha256": "c3a829596bcabde7648597a40ee3d70f1f9c40b540802da1b52b9fddf06f1faa",
+      "resident_sha256": "c3a829596bcabde7648597a40ee3d70f1f9c40b540802da1b52b9fddf06f1faa",
+      "bitwise_equal": true
+    },
+    "projected_Q": {
+      "words": 3563520,
+      "ordinary_sha256": "b22b327c8c73bc02bea59d27e10538151bf60862e5e52571e36247753813a7a0",
+      "resident_sha256": "b22b327c8c73bc02bea59d27e10538151bf60862e5e52571e36247753813a7a0",
+      "bitwise_equal": true
+    },
+    "projected_K": {
+      "words": 1781760,
+      "ordinary_sha256": "bd29deae5a4bfb9542820334e28e857bbc58e91fc17a63c24e58a6ef699fbd40",
+      "resident_sha256": "bd29deae5a4bfb9542820334e28e857bbc58e91fc17a63c24e58a6ef699fbd40",
+      "bitwise_equal": true
+    },
+    "attention_output_projection": {
+      "words": 2449920,
+      "ordinary_sha256": "acd30a1fe9a03117979ed96df62eea18a95b401c55234c9574df6e15e618cf3a",
+      "resident_sha256": "acd30a1fe9a03117979ed96df62eea18a95b401c55234c9574df6e15e618cf3a",
+      "bitwise_equal": true
+    },
+    "shared_gate": {
+      "words": 1837440,
+      "ordinary_sha256": "cb962e0f893d34334a2c37277100f7d1b92f21e5b1589f247ca7fecf155f0720",
+      "resident_sha256": "cb962e0f893d34334a2c37277100f7d1b92f21e5b1589f247ca7fecf155f0720",
+      "bitwise_equal": true
+    },
+    "shared_up": {
+      "words": 1837440,
+      "ordinary_sha256": "699c1558b17ea2edf1b9611fdc2b28e93d007877495e1e87a26e871dfec1968e",
+      "resident_sha256": "699c1558b17ea2edf1b9611fdc2b28e93d007877495e1e87a26e871dfec1968e",
+      "bitwise_equal": true
+    },
+    "router_logits": {
+      "words": 111360,
+      "ordinary_sha256": "292edb48ff6200c72cb20c213055dc32e4b04df50aa48d380d64f6dea4069d4c",
+      "resident_sha256": "292edb48ff6200c72cb20c213055dc32e4b04df50aa48d380d64f6dea4069d4c",
+      "bitwise_equal": true
+    },
+    "shared_down": {
+      "words": 2449920,
+      "ordinary_sha256": "e490e175f91e9fc76cf91850dc3761fe946a02c427f68f0422d1da1078dc5b3b",
+      "resident_sha256": "b6a4990fa80de2b3738b438cd6ad50048f9fc62820a41418c85e7143ea3828d4",
+      "bitwise_equal": false,
+      "relative_l2": 0.005679124910130347,
+      "max_abs": 0.5328178405761719
+    },
+    "combined_routed_output": {
+      "words": 2449920,
+      "ordinary_sha256": "f6517f118ca89b939095a41d0bf1ca6c0d5c7087995d9c5d5aa5e0fef13e2213",
+      "resident_sha256": "dee4bdfe89d57f71b86615852e3224808fb2e815bf4db544610d361644f80cce",
+      "bitwise_equal": false,
+      "relative_l2": 1.4684065294250455e-05,
+      "max_abs": 0.0001613665372133255
+    },
+    "next_layer_hidden": {
+      "words": 2449920,
+      "ordinary_sha256": "977b1cb22903fe394c21e120e534bcbdb7fd3e48ac584ae4f363d2e10101d553",
+      "resident_sha256": "497d8a17ade17df710c1f7296910f920edc7e74144bdc5f62ab337c11aed23f2",
+      "bitwise_equal": false,
+      "relative_l2": 0.002859902134213936,
+      "max_abs": 0.21156692504882812
+    },
+    "note": "Activations from both packaged 870/32 runs. Q and K are the two projected inputs to head normalization and RoPE. The independent shared and routed FFN inputs to the post-residual operator are both different."
+  },
+  "screen32": [
+    {
+      "arm": "exact",
+      "matching_prefix": 32
+    },
+    {
+      "arm": "flash",
+      "matching_prefix": 32
+    },
+    {
+      "arm": "planes",
+      "matching_prefix": 16
+    },
+    {
+      "arm": "mirror",
+      "matching_prefix": 16
+    },
+    {
+      "arm": "vendor",
+      "matching_prefix": 16
+    },
+    {
+      "arm": "split",
+      "matching_prefix": 24
+    },
+    {
+      "arm": "warp",
+      "matching_prefix": 32
+    },
+    {
+      "arm": "flash-warp",
+      "matching_prefix": 32
+    }
+  ],
+  "head_replay": {
+    "method": "Two Q6_K weight rows from the public greedy head. CPU GGML dequantization and FP64 dot accumulation, scoring captured F32 input before Q8_1 quantization and expanded Q8_1 input. Each replay uses the native hidden state on the frozen history.",
+    "29/token15": {
+      "ids": [
+        13403,
+        19874
+      ],
+      "q8_input": [
+        30.0720626,
+        29.6082935
+      ],
+      "f32_input": [
+        30.056018,
+        29.5947687
+      ],
+      "input_relative_l2": 0.00658189085
+    },
+    "870/token17": {
+      "ids": [
+        8143,
+        48835
+      ],
+      "q8_input": [
+        38.6192271,
+        38.3784496
+      ],
+      "f32_input": [
+        38.5815857,
+        38.4141686
+      ],
+      "input_relative_l2": 0.00626165761
+    }
+  },
+  "selective_package": {
+    "sha256": "3c4cef55b19bfd320fa5604690257e3172a9c640581642e0813b6aae9f64f8b2",
+    "recipe_870_512": {
+      "options": {
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "1392",
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+        "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+        "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+        "ANTFLY_INFERENCE_CUDA_F32_ROUTER_PREFILL": "1",
+        "ANTFLY_INFERENCE_CUDA_Q4_0_TC_HMMA_PREFILL": "0",
+        "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "tc-shapes",
+        "ANTFLY_INFERENCE_CUDA_PACKED_DENSE_Q4_MIRROR_UPLOAD": "1",
+        "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "global"
+      },
+      "arguments": [
+        "--backend",
+        "cuda",
+        "--raw-prompt",
+        "--ignore-eos",
+        "--cache-dtype",
+        "f16",
+        "--temperature",
+        "0",
+        "--print-prompt-token-ids",
+        "--print-token-ids",
+        "--print-timing",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "36864",
+        "--host-budget-mb",
+        "32768",
+        "--a4b-scratch-reserve-mb",
+        "512",
+        "--a4b-load-workers",
+        "8",
+        "--a4b-load-staging-mb",
+        "128",
+        "--prefill-chunk-size",
+        "1024"
+      ]
+    },
+    "capacity_rule": "Round prompt length plus requested output up to a multiple of 16.",
+    "screen": [
+      {
+        "name": "selective",
+        "cap": 32,
+        "prefix": 32,
+        "prefill_ms": 480,
+        "decode_ms": 498,
+        "fresh_s": 10.330613445024937
+      },
+      {
+        "name": "selective-flash",
+        "cap": 32,
+        "prefix": 32,
+        "prefill_ms": 467,
+        "decode_ms": 495,
+        "fresh_s": 3.7923460262827575
+      },
+      {
+        "name": "selective-flash-warp",
+        "cap": 32,
+        "prefix": 32,
+        "prefill_ms": 462,
+        "decode_ms": 502,
+        "fresh_s": 3.83207632182166
+      },
+      {
+        "name": "control",
+        "cap": 32,
+        "prefix": 32,
+        "prefill_ms": 488,
+        "decode_ms": 570,
+        "fresh_s": 3.870250920765102
+      },
+      {
+        "name": "selective-flash-repeat",
+        "cap": 32,
+        "prefix": 32,
+        "prefill_ms": 461,
+        "decode_ms": 498,
+        "fresh_s": 3.819726051297039
+      },
+      {
+        "name": "selective-flash",
+        "cap": 128,
+        "prefix": 128,
+        "prefill_ms": 463,
+        "decode_ms": 1724,
+        "fresh_s": 4.955612036865205
+      },
+      {
+        "name": "selective-flash",
+        "cap": 512,
+        "prefix": 512,
+        "prefill_ms": 514,
+        "decode_ms": 6976,
+        "fresh_s": 11.023627413902432
+      }
+    ],
+    "layer0_without_global_flash": {
+      "ff0-0": {
+        "selective_sha256": "acd30a1fe9a03117979ed96df62eea18a95b401c55234c9574df6e15e618cf3a",
+        "matches_ordinary": true
+      },
+      "ff1-0": {
+        "selective_sha256": "cb962e0f893d34334a2c37277100f7d1b92f21e5b1589f247ca7fecf155f0720",
+        "matches_ordinary": true
+      },
+      "ff1-1": {
+        "selective_sha256": "699c1558b17ea2edf1b9611fdc2b28e93d007877495e1e87a26e871dfec1968e",
+        "matches_ordinary": true
+      },
+      "ff2-0": {
+        "selective_sha256": "292edb48ff6200c72cb20c213055dc32e4b04df50aa48d380d64f6dea4069d4c",
+        "matches_ordinary": true
+      },
+      "ff3-0": {
+        "selective_sha256": "e490e175f91e9fc76cf91850dc3761fe946a02c427f68f0422d1da1078dc5b3b",
+        "matches_ordinary": true
+      },
+      "ff3-1": {
+        "selective_sha256": "f6517f118ca89b939095a41d0bf1ca6c0d5c7087995d9c5d5aa5e0fef13e2213",
+        "matches_ordinary": true
+      },
+      "norm0": {
+        "selective_sha256": "c3a829596bcabde7648597a40ee3d70f1f9c40b540802da1b52b9fddf06f1faa",
+        "matches_ordinary": true
+      },
+      "norm1": {
+        "selective_sha256": "977b1cb22903fe394c21e120e534bcbdb7fd3e48ac584ae4f363d2e10101d553",
+        "matches_ordinary": true
+      },
+      "rope0": {
+        "selective_sha256": "b22b327c8c73bc02bea59d27e10538151bf60862e5e52571e36247753813a7a0",
+        "matches_ordinary": true
+      },
+      "rope1": {
+        "selective_sha256": "bd29deae5a4bfb9542820334e28e857bbc58e91fc17a63c24e58a6ef699fbd40",
+        "matches_ordinary": true
+      }
+    },
+    "fixed_history_pairs": [
+      {
+        "arm": "native",
+        "cap": 512,
+        "prefill_ms": 467,
+        "decode_ms": 7065,
+        "fresh_s": 10.469862723723054,
+        "competing_pids": [],
+        "exact_history": true
+      },
+      {
+        "arm": "pinned",
+        "cap": 512,
+        "prefill_ms": 561.3,
+        "decode_ms": 6856.01,
+        "fresh_s": 10.98700922774151,
+        "competing_pids": [],
+        "exact_history": true
+      },
+      {
+        "arm": "native",
+        "cap": 128,
+        "prefill_ms": 469,
+        "decode_ms": 1748,
+        "fresh_s": 5.198930345941335,
+        "competing_pids": [],
+        "exact_history": true
+      },
+      {
+        "arm": "pinned",
+        "cap": 128,
+        "prefill_ms": 455.09,
+        "decode_ms": 1681.37,
+        "fresh_s": 5.03393075382337,
+        "competing_pids": [],
+        "exact_history": true
+      },
+      {
+        "arm": "native",
+        "cap": 16,
+        "prefill_ms": 468,
+        "decode_ms": 219,
+        "fresh_s": 3.5072440677322447,
+        "competing_pids": [],
+        "exact_history": true
+      },
+      {
+        "arm": "pinned",
+        "cap": 16,
+        "prefill_ms": 439.7,
+        "decode_ms": 211.9,
+        "fresh_s": 4.176099143922329,
+        "competing_pids": [],
+        "exact_history": true
+      }
+    ],
+    "timing_scope": "One fresh-process pair per cap on a warm file cache. GPU process list monitored. Other host CPU activity uncontrolled."
+  }
+}

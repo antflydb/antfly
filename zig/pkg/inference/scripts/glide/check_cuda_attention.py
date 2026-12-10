@@ -56,7 +56,10 @@ def main():
             raise RuntimeError(f"CUDA driver error {code}")
 
     module, function = C.c_void_p(), C.c_void_p()
-    source = Path(__file__).resolve().parents[2] / "src/ops/cuda/glide_attention.ptx"
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "src/ops/cuda/families/qwen35/glide/attention.ptx"
+    )
     image = C.create_string_buffer(source.read_bytes())
     check(driver.cuModuleLoadDataEx(C.byref(module), image, 0, None, None))
     try:

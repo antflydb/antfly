@@ -1002,12 +1002,12 @@ const FallbackNativeBackend = struct {
 
 fn graphPartitionReportRequested() bool {
     if (comptime @import("builtin").os.tag == .freestanding) return false;
-    return platform.env.getenvBool("TERMITE_GRAPH_PARTITION_REPORT");
+    return platform.env.getenvBool("ANTFLY_GRAPH_PARTITION_REPORT");
 }
 
 fn graphPartitionReportPartsRequested() bool {
     if (comptime @import("builtin").os.tag == .freestanding) return false;
-    return platform.env.getenvBool("TERMITE_GRAPH_PARTITION_REPORT_PARTS");
+    return platform.env.getenvBool("ANTFLY_GRAPH_PARTITION_REPORT_PARTS");
 }
 
 fn parseEnvBool(value: []const u8) bool {
@@ -1016,14 +1016,14 @@ fn parseEnvBool(value: []const u8) bool {
 
 fn graphPartitionReportTargetOverride() ?BackendKind {
     if (comptime @import("builtin").os.tag == .freestanding) return null;
-    const value = platform.env.getenv("TERMITE_GRAPH_PARTITION_REPORT_TARGET") orelse return null;
+    const value = platform.env.getenv("ANTFLY_GRAPH_PARTITION_REPORT_TARGET") orelse return null;
     return parsePartitionReportTarget(value);
 }
 
 fn graphRuntimeFailClosedRequested() bool {
     if (comptime @import("builtin").os.tag == .freestanding) return false;
-    const value = std.c.getenv("TERMITE_GRAPH_RUNTIME_FAIL_CLOSED") orelse
-        std.c.getenv("TERMITE_GRAPH_PARTITION_FAIL_CLOSED") orelse
+    const value = std.c.getenv("ANTFLY_GRAPH_RUNTIME_FAIL_CLOSED") orelse
+        std.c.getenv("ANTFLY_GRAPH_PARTITION_FAIL_CLOSED") orelse
         return false;
     return parseEnvBool(std.mem.span(value));
 }
@@ -1031,9 +1031,9 @@ fn graphRuntimeFailClosedRequested() bool {
 fn graphRuntimeRequireNoFallbackRequested() bool {
     if (graphRuntimeFailClosedRequested()) return true;
     if (comptime @import("builtin").os.tag == .freestanding) return false;
-    const value = std.c.getenv("TERMITE_GRAPH_RUNTIME_REQUIRE_NO_FALLBACK") orelse
-        std.c.getenv("TERMITE_GRAPH_RUNTIME_FAIL_ON_FALLBACK") orelse
-        std.c.getenv("TERMITE_GRAPH_PARTITION_TARGET_REQUIRED") orelse
+    const value = std.c.getenv("ANTFLY_GRAPH_RUNTIME_REQUIRE_NO_FALLBACK") orelse
+        std.c.getenv("ANTFLY_GRAPH_RUNTIME_FAIL_ON_FALLBACK") orelse
+        std.c.getenv("ANTFLY_GRAPH_PARTITION_TARGET_REQUIRED") orelse
         return false;
     return parseEnvBool(std.mem.span(value));
 }
@@ -1041,8 +1041,8 @@ fn graphRuntimeRequireNoFallbackRequested() bool {
 fn graphRuntimeRequireNoHostAssistedRequested() bool {
     if (graphRuntimeFailClosedRequested()) return true;
     if (comptime @import("builtin").os.tag == .freestanding) return false;
-    const value = std.c.getenv("TERMITE_GRAPH_RUNTIME_REQUIRE_NO_HOST_ASSISTED") orelse
-        std.c.getenv("TERMITE_GRAPH_RUNTIME_FAIL_ON_HOST_ASSISTED") orelse
+    const value = std.c.getenv("ANTFLY_GRAPH_RUNTIME_REQUIRE_NO_HOST_ASSISTED") orelse
+        std.c.getenv("ANTFLY_GRAPH_RUNTIME_FAIL_ON_HOST_ASSISTED") orelse
         return false;
     return parseEnvBool(std.mem.span(value));
 }
@@ -1326,8 +1326,8 @@ fn backendKindForPartition(kind: BackendKind) BackendKind {
 }
 
 pub fn strategyFromEnv() Strategy {
-    const value = platform.env.getenv("TERMITE_GRAPH_RUNTIME") orelse
-        platform.env.getenv("TERMITE_ONNX_GRAPH_RUNTIME") orelse
+    const value = platform.env.getenv("ANTFLY_GRAPH_RUNTIME") orelse
+        platform.env.getenv("ANTFLY_ONNX_GRAPH_RUNTIME") orelse
         return .interpreter;
     return parseStrategy(value) orelse .interpreter;
 }

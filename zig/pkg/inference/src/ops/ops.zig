@@ -4151,7 +4151,7 @@ pub const ComputeBackend = struct {
         /// GPU-accelerated LoRA gradient accumulation. Writes into grad_a/grad_b (overwrites, not +=).
         /// If null, caller falls back to CPU accumulateLinearLoRAGrads.
         ///
-        /// Shapes (termite-zig convention):
+        /// Shapes (inference convention):
         ///   lora_a: [rank, in_features]
         ///   lora_b: [out_features, rank]
         ///   grad_a: [rank, in_features]  — overwritten on return

@@ -22,17 +22,17 @@
         },
         {
           "label": "QKV project",
-          "kernel": "termite_q4_0_linear_1x_reduce",
+          "kernel": "antfly_q4_0_linear_1x_reduce",
           "family": "matvec"
         },
         {
           "label": "Q/K head norm + RoPE (separate calls)",
-          "kernel": "termite_apply_head_rms_rope",
+          "kernel": "antfly_apply_head_rms_rope",
           "family": "fusion"
         },
         {
           "label": "KV append",
-          "kernel": "termite_paged_f16_kv_seed",
+          "kernel": "antfly_paged_f16_kv_seed",
           "family": "kv"
         }
       ]
@@ -44,17 +44,17 @@
       "ops": [
         {
           "label": "split-GQA stage",
-          "kernel": "termite_paged_attention_kv_decode_gqa_split_stage",
+          "kernel": "antfly_paged_attention_kv_decode_gqa_split_stage",
           "family": "attention"
         },
         {
           "label": "split-GQA reduce",
-          "kernel": "termite_paged_attention_kv_decode_gqa_split_reduce",
+          "kernel": "antfly_paged_attention_kv_decode_gqa_split_reduce",
           "family": "attention"
         },
         {
           "label": "output project",
-          "kernel": "termite_q4_0_linear_1x_reduce",
+          "kernel": "antfly_q4_0_linear_1x_reduce",
           "family": "matvec"
         }
       ]
@@ -70,12 +70,12 @@
         },
         {
           "label": "gate+up pair-fused",
-          "kernel": "termite_q4_0_pair_activation_1x_reduce",
+          "kernel": "antfly_q4_0_pair_activation_1x_reduce",
           "family": "fusion"
         },
         {
           "label": "down project",
-          "kernel": "termite_q4_0_linear_1x_reduce",
+          "kernel": "antfly_q4_0_linear_1x_reduce",
           "family": "matvec"
         },
         {
@@ -95,12 +95,12 @@
         },
         {
           "label": "Q6_K LM head (full vocabulary)",
-          "kernel": "termite_q6_k_linear_1x_reduce",
+          "kernel": "antfly_q6_k_linear_1x_reduce",
           "family": "matvec"
         },
         {
           "label": "greedy argmax (sampled route differs)",
-          "kernel": "termite_argmax_logits_reduce",
+          "kernel": "antfly_argmax_logits_reduce",
           "family": "sampling"
         }
       ]

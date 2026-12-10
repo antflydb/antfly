@@ -13,12 +13,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Opt-in source arithmetic for DiffusionGemma on an Apple GPU.
+//! BF16 source arithmetic for DiffusionGemma on an Apple GPU.
 //! A synchronous invocation scopes its provider to one thread. It takes only
 //! numerical operands and shapes, and has no access to reference tensors.
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
+const platform_env = @import("antfly_platform").env;
+const supports_mps = @import("build_options").enable_metal and @import("builtin").os.tag == .macos;
+const provider_variable = "ANTFLY_DIFFUSIONGEMMA_MPS_REFERENCE";
 
 const Matrix = *const fn ([*]const f32, [*]const f32, [*]f32, usize, usize, usize) callconv(.c) c_int;
 const DeviceRms = *const fn (*anyopaque, ?*anyopaque, *anyopaque, usize, usize, f32) callconv(.c) c_int;
@@ -31,9 +34,34 @@ const DeviceSoftmax = *const fn (*anyopaque, *anyopaque, usize, usize, usize) ca
 const Probabilities = *const fn ([*]const f32, [*]f32, usize, usize, usize) callconv(.c) c_int;
 
 pub fn configuredPath() ?[]const u8 {
-    if (comptime !@import("build_options").enable_metal) return null;
-    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_MPS_REFERENCE") orelse return null;
-    return if (path.len > 0) path else null;
+    if (comptime !supports_mps) return null;
+    const path = platform_env.getenv(provider_variable) orelse return null;
+    return if (path.len == 0 or std.mem.eql(u8, path, "0")) null else path;
+}
+
+pub const Configuration = struct {
+    path: []const u8,
+    use_qualified_defaults: bool = false,
+};
+
+/// Select the same provider for memory admission and synchronous execution.
+pub fn select(store: @import("../models/tensor_store.zig").TensorStore) ?Configuration {
+    if (comptime !supports_mps) return null;
+    if (platform_env.getenv(provider_variable) != null)
+        return .{ .path = configuredPath() orelse return null };
+    if (!@import("diffusion_gemma_arithmetic.zig").hasCanonicalBf16Weights(store)) return null;
+    const qualified_device = @extern(*const fn () callconv(.c) bool, .{ .name = "antfly_mps_bf16_matches_qualified_device" });
+    return if (qualified_device()) .{ .path = "builtin", .use_qualified_defaults = true } else null;
+}
+
+fn option(name: [:0]const u8, enabled_by_default: bool) bool {
+    const value = platform_env.getenv(name) orelse return enabled_by_default;
+    return platform_env.truthy(value);
+}
+
+pub fn qualifiedOption(name: [:0]const u8) bool {
+    const enabled_by_default = if (session) |provider| provider.use_qualified_defaults else false;
+    return option(name, enabled_by_default);
 }
 
 /// Additional peak workspace for the largest BF16 weight bank conversion
@@ -47,6 +75,7 @@ pub fn reserveWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimat
 pub const Provider = struct {
     allocator: std.mem.Allocator,
     lib: ?std.DynLib,
+    use_qualified_defaults: bool = false,
     matrix: Matrix,
     vector: Vector,
     bmm: Bmm,
@@ -58,29 +87,36 @@ pub const Provider = struct {
     device_matrix: ?DeviceMatrix,
     file_matrix: ?FileMatrix,
     device_rms: ?DeviceRms,
+    resident_bf16_weight_calls: usize = 0,
     norms_direct: usize = 0,
     norms_staged: usize = 0,
     resident_calls: usize = 0,
     file_matrix_calls: usize = 0,
     file_vector_calls: usize = 0,
+    file_projector_calls: usize = 0,
     file_view_calls: usize = 0,
     file_projection_batches: usize = 0,
     staged_calls: usize = 0,
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Provider {
+        return openProfile(allocator, .{ .path = path });
+    }
+
+    fn openProfile(allocator: std.mem.Allocator, profile: Configuration) !Provider {
+        const path = profile.path;
         if (std.mem.eql(u8, path, "builtin")) {
-            if (comptime !@import("build_options").enable_metal or @import("builtin").os.tag != .macos) return error.InvalidReferenceProvider;
-            const env = @import("antfly_platform").env;
+            if (comptime !supports_mps) return error.InvalidReferenceProvider;
             return .{
                 .allocator = allocator,
                 .lib = null,
+                .use_qualified_defaults = profile.use_qualified_defaults,
                 .device_rms = @extern(DeviceRms, .{ .name = "antfly_reference_device_rms" }),
-                .file_matrix = if (env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_READ")) @extern(FileMatrix, .{ .name = "antfly_reference_bf16_matrix_file_weight" }) else null,
+                .file_matrix = if (option("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_READ", profile.use_qualified_defaults)) @extern(FileMatrix, .{ .name = "antfly_reference_bf16_matrix_file_weight" }) else null,
                 .device_matrix = @extern(DeviceMatrix, .{ .name = "antfly_reference_device_bf16_matrix" }),
                 .matrix = @extern(Matrix, .{ .name = "antfly_reference_bf16_matrix" }),
                 .vector = @extern(Vector, .{ .name = "antfly_reference_bf16_vector" }),
-                .device_bmm = if (env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_BMM")) @extern(DeviceBmm, .{ .name = "antfly_reference_device_bf16_bmm" }) else null,
+                .device_bmm = if (option("ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_BMM", profile.use_qualified_defaults)) @extern(DeviceBmm, .{ .name = "antfly_reference_device_bf16_bmm" }) else null,
                 .bmm = @extern(Bmm, .{ .name = "antfly_reference_bf16_bmm" }),
-                .device_softmax = if (env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_SOFTMAX")) @extern(DeviceSoftmax, .{ .name = "antfly_reference_device_softmax" }) else null,
+                .device_softmax = if (option("ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_SOFTMAX", profile.use_qualified_defaults)) @extern(DeviceSoftmax, .{ .name = "antfly_reference_device_softmax" }) else null,
                 .probabilities = @extern(Probabilities, .{ .name = "antfly_reference_softmax" }),
             };
         }
@@ -100,31 +136,43 @@ pub const Provider = struct {
             .probabilities = lib.lookup(Probabilities, "antfly_reference_softmax") orelse return error.InvalidReferenceProvider,
         };
     }
-    pub fn openConfigured(allocator: std.mem.Allocator) !?Provider {
-        const path = configuredPath() orelse return null;
-        if (!std.mem.eql(u8, path, "builtin") and !std.fs.path.isAbsolute(path)) return error.InvalidReferenceProvider;
-        var provider = try open(allocator, path);
+    pub fn openConfigured(allocator: std.mem.Allocator, selected: ?Configuration) !?Provider {
+        const profile = selected orelse return null;
+        if (!std.mem.eql(u8, profile.path, "builtin") and !std.fs.path.isAbsolute(profile.path)) return error.InvalidReferenceProvider;
+        var provider = try openProfile(allocator, profile);
         errdefer provider.close();
         if (provider.device_matrix == null or provider.device_rms == null) return error.InvalidReferenceProvider;
+        if (profile.use_qualified_defaults) std.log.info("DiffusionGemma Metal uses its qualified BF16 source profile", .{});
         return provider;
+    }
+
+    fn setMetalDefaults(enabled: bool) void {
+        if (comptime supports_mps) {
+            const set = @extern(*const fn (bool) callconv(.c) void, .{ .name = "antfly_mps_set_qualified_bf16_defaults" });
+            set(enabled);
+        }
     }
 
     pub fn deactivate(self: *Provider) void {
         std.debug.assert(session == self);
+        if (self.use_qualified_defaults) setMetalDefaults(false);
         session = null;
     }
 
     pub fn activate(self: *Provider) !void {
         if (session != null) return error.ReferenceProviderAlreadyActive;
         session = self;
+        if (self.use_qualified_defaults) setMetalDefaults(true);
     }
     pub fn close(self: *Provider) void {
         if (session == self) {
-            session = null;
+            self.deactivate();
             if (self.device_softmax != null or self.device_bmm != null) std.debug.print("reference resident softmax={d} bmm={d}\n", .{ self.resident_softmax_calls, self.resident_bmm_calls });
             if (self.file_matrix != null) std.debug.print("reference compact expert matrices={d} vectors={d}\n", .{ self.file_matrix_calls, self.file_vector_calls });
             if (self.file_projection_batches > 0) std.debug.print("reference file projection batches={d}\n", .{self.file_projection_batches});
+            if (self.resident_bf16_weight_calls > 0) std.debug.print("reference resident BF16 vision projections={d}\n", .{self.resident_bf16_weight_calls});
             if (self.file_view_calls > 0) std.debug.print("reference file projection views={d}\n", .{self.file_view_calls});
+            if (self.file_projector_calls > 0) std.debug.print("reference file projector matrices={d}\n", .{self.file_projector_calls});
             std.debug.print("reference linear resident={d} staged={d} RMS resident={d} staged={d}\n", .{ self.resident_calls, self.staged_calls, self.norms_direct, self.norms_staged });
         }
         if (self.lib) |*lib| lib.close();
@@ -173,12 +221,31 @@ const MatrixWeight = union(enum) {
     file: struct { fd: c_int, offset: u64, run: FileMatrix },
 };
 
+pub fn compactVisionWeightsEnabled() bool {
+    return active() and session.?.lib == null and
+        @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_VISION_PROJECTIONS");
+}
+
+/// The projector cache owns the compact, immutable BF16 weight throughout
+/// every synchronous projection. The input and output precision stays F32.
+pub fn linearResidentBf16(cb: *const ops.ComputeBackend, input: CT, weight: *const MetalTensor, rows: usize, width: usize, columns: usize) !?CT {
+    if (comptime !@import("build_options").enable_metal or @import("builtin").os.tag != .macos) return null;
+    if (cb.kind() != .metal or !compactVisionWeightsEnabled() or rows < 2) return null;
+    if (weight.dtype != .i16 or weight.deviceByteOffset() != 0 or
+        !std.mem.eql(i32, weight.shape(), &.{ @intCast(columns), @intCast(width) })) return null;
+    const handle = weight.deviceHandle() orelse return null;
+    const kernel = @extern(DeviceMatrix, .{ .name = "antfly_bf16_resident_projection_f32" });
+    const result = try runDeviceMatrix(cb, input, .{ .buffer = .{ .handle = handle, .run = kernel } }, rows, width, columns);
+    if (result != null) session.?.resident_bf16_weight_calls += 1;
+    return result;
+}
+
 /// Stream an immutable GGUF matrix into the same BF16 buffer consumed by MPS.
 pub fn linearFile(cb: *const ops.ComputeBackend, input: CT, fd: std.posix.fd_t, offset: u64, rows: usize, width: usize, columns: usize) !?CT {
     if (comptime !@import("build_options").enable_metal) return null;
     if (cb.kind() != .metal or !active() or rows == 0) return null;
     // Older external providers implement the file ABI only for matrices.
-    if (rows == 1 and (session.?.lib != null or width % 8 != 0 or !@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR"))) return null;
+    if (rows == 1 and (session.?.lib != null or width % 8 != 0 or !qualifiedOption("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR"))) return null;
     const run = session.?.file_matrix orelse return null;
     const result = try runDeviceMatrix(cb, input, .{ .file = .{ .fd = fd, .offset = offset, .run = run } }, rows, width, columns);
     if (result != null) {
@@ -187,11 +254,21 @@ pub fn linearFile(cb: *const ops.ComputeBackend, input: CT, fd: std.posix.fd_t, 
     return result;
 }
 
+/// Pass a canonical BF16 projector matrix directly to the MPS matrix path.
+pub fn linearProjectorFile(cb: *const ops.ComputeBackend, input: CT, fd: std.posix.fd_t, offset: u64, rows: usize, width: usize, columns: usize) !?CT {
+    if (comptime !supports_mps) return null;
+    if (cb.kind() != .metal or !active() or rows < 2 or session.?.lib != null) return null;
+    const run = session.?.file_matrix orelse return null;
+    const result = try runDeviceMatrix(cb, input, .{ .file = .{ .fd = fd, .offset = offset, .run = run } }, rows, width, columns);
+    if (result != null) session.?.file_projector_calls += 1;
+    return result;
+}
+
 /// Project a compact expert into its contiguous run in the shared layer output.
 pub fn linearFileInto(cb: *const ops.ComputeBackend, input: CT, output: CT, first_row: usize, fd: std.posix.fd_t, offset: u64, rows: usize, width: usize, columns: usize) !bool {
     if (comptime !@import("build_options").enable_metal or @import("builtin").os.tag != .macos) return false;
     if (cb.kind() != .metal or !active() or session.?.lib != null or session.?.file_matrix == null) return false;
-    if (rows == 1 and (width % 8 != 0 or !@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR"))) return false;
+    if (rows == 1 and (width % 8 != 0 or !qualifiedOption("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR"))) return false;
     const metal = @import("../ops/metal_compute.zig").MetalCompute;
     var x = (try metal.retainDenseDeviceTensor(input)) orelse return false;
     defer x.deinit();
@@ -224,7 +301,7 @@ pub fn linearFileBankInto(cb: *const ops.ComputeBackend, input: CT, output: CT, 
     defer y.deinit();
     const rows = ends[ends.len - 1];
     if (x.dtype != .f32 or y.dtype != .f32 or x.elemCount() != try std.math.mul(usize, rows, width) or y.elemCount() != try std.math.mul(usize, rows, columns)) return false;
-    const vector = width % 8 == 0 and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR");
+    const vector = width % 8 == 0 and qualifiedOption("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR");
     var prev: usize = 0;
     for (ends) |end| {
         if (end < prev or end > rows) return error.InvalidShape;
@@ -337,7 +414,7 @@ pub fn linearPair(cb: *const ops.ComputeBackend, input: CT, gate: CT, up: CT, ro
 fn sourceNormWidth(width: usize) bool {
     return switch (width) {
         256, 512, 2816 => true,
-        72, 1152 => @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_VISION_SOURCE_RMS"),
+        72, 1152 => qualifiedOption("ANTFLY_DIFFUSIONGEMMA_METAL_VISION_SOURCE_RMS"),
         else => false,
     };
 }

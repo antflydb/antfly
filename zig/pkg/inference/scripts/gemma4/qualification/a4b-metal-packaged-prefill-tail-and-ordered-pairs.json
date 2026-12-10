@@ -1,0 +1,689 @@
+{
+  "method": "Wolfspider Nix Zig ReleaseFast Metal inference CLI, resident Q4_0 GGUF, F16 KV, greedy natural output, pre-read model file. Each process ran the same prompt twice, with resident weights and a fresh KV cache on the second request. Each request matched the frozen native IDs. The Wolfspider build included the fresh-context repeat harness. No shader substitution. Timing excludes tracing. First-run shader compilation can affect process latency.",
+  "stinkbug": {
+    "cli_sha256": "2b8fe7590aebbf0697443a08257a0248396aecc78a7951cdaba552152e2b3454",
+    "runs": [
+      {
+        "arm": "control-A",
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 32,
+        "first_prefill_ms": 1015,
+        "second_prefill_ms": 914,
+        "first_decode_ms": 463,
+        "second_decode_ms": 408,
+        "both_requests_wall_s": 8.324176083086058
+      },
+      {
+        "arm": "paired-qkv-B",
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 32,
+        "first_prefill_ms": 927,
+        "second_prefill_ms": 833,
+        "first_decode_ms": 451,
+        "second_decode_ms": 397,
+        "both_requests_wall_s": 2.9021475829649717
+      },
+      {
+        "arm": "paired-qkv-C",
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 32,
+        "first_prefill_ms": 928,
+        "second_prefill_ms": 832,
+        "first_decode_ms": 451,
+        "second_decode_ms": 397,
+        "both_requests_wall_s": 2.857106125098653
+      },
+      {
+        "arm": "control-D",
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 32,
+        "first_prefill_ms": 1006,
+        "second_prefill_ms": 911,
+        "first_decode_ms": 466,
+        "second_decode_ms": 410,
+        "both_requests_wall_s": 3.03767837502528
+      },
+      {
+        "arm": "paired-qkv-512",
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 512,
+        "first_prefill_ms": 926,
+        "second_prefill_ms": 833,
+        "first_decode_ms": 6661,
+        "second_decode_ms": 6594,
+        "both_requests_wall_s": 15.241633375058882
+      }
+    ],
+    "arms": "Control disables paired local attention and shared QKV. Candidate enables ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_QUERY_PAIR and ANTFLY_INFERENCE_METAL_Q4_QKV_SHARED_INPUT. Both use the same resident medium-prompt options.",
+    "pinned_prefill": {
+      "scope": "Same session, same GGUF and 870 prompt IDs, fresh KV and resident weights on request 2. Pinned driver evaluated prefill and first argmax.",
+      "requests": [
+        {
+          "request": 1,
+          "prefill_ms": 654.887,
+          "argmax": 236798
+        },
+        {
+          "request": 2,
+          "prefill_ms": 641.482,
+          "argmax": 236798
+        }
+      ]
+    },
+    "ordinary_resident_profile_switch_screens": [
+      {
+        "arm": "plain-control",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "first_prefill_ms": 1257,
+        "second_prefill_ms": 1153,
+        "second_decode_ms": 410
+      },
+      {
+        "arm": "plain-paired-qkv",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "first_prefill_ms": 1070,
+        "second_prefill_ms": 970,
+        "second_decode_ms": 397
+      },
+      {
+        "arm": "plain-paired-qkv-512",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 512,
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "first_prefill_ms": 1069,
+        "second_prefill_ms": 972,
+        "second_decode_ms": 6593
+      },
+      {
+        "arm": "plain-frame-paired-qkv",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "first_prefill_ms": 995,
+        "second_prefill_ms": 898,
+        "second_decode_ms": 397
+      },
+      {
+        "arm": "plain-frame-paired-qkv-512",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 512,
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "first_prefill_ms": 994,
+        "second_prefill_ms": 900,
+        "second_decode_ms": 6601
+      },
+      {
+        "arm": "frame-rms",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "first_prefill_ms": 943,
+        "second_prefill_ms": 843,
+        "second_decode_ms": 397
+      },
+      {
+        "arm": "frame-pack",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "first_prefill_ms": 987,
+        "second_prefill_ms": 889,
+        "second_decode_ms": 397
+      },
+      {
+        "arm": "frame-rows",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "first_prefill_ms": 995,
+        "second_prefill_ms": 898,
+        "second_decode_ms": 396
+      },
+      {
+        "arm": "frame-rms-pack-rows",
+        "input_tokens": 870,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "first_prefill_ms": 928,
+        "second_prefill_ms": 831,
+        "second_decode_ms": 397
+      },
+      {
+        "arm": "short-control512",
+        "input_tokens": 29,
+        "frozen_output_ids_each_request": 512,
+        "prompt_ids_le_i32_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "first_prefill_ms": 251,
+        "second_prefill_ms": 129,
+        "second_decode_ms": 6389
+      },
+      {
+        "arm": "short-qkv512",
+        "input_tokens": 29,
+        "frozen_output_ids_each_request": 512,
+        "prompt_ids_le_i32_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "first_prefill_ms": 239,
+        "second_prefill_ms": 145,
+        "second_decode_ms": 6186
+      }
+    ],
+    "automatic_package": {
+      "binary": "Wolfspider Nix Zig ReleaseFast inference CLI with fresh-KV qualification hook; single runs leave the hook disabled. Resident eager text, no kernel overrides except in rollback. Process RSS excludes separate GPU accounting.",
+      "runs": [
+        {
+          "arm": "auto-long-on",
+          "length": 3750,
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "verified_output_ids": 32,
+          "process_peak_rss_bytes": 415744000,
+          "active_compilers_after_run": [],
+          "elapsed_s": 7.9489,
+          "first_prefill_ms": 3515,
+          "first_decode_ms": 450,
+          "second_prefill_ms": 3321,
+          "second_decode_ms": 413
+        },
+        {
+          "arm": "auto-long-rollback",
+          "length": 3750,
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "verified_output_ids": 32,
+          "process_peak_rss_bytes": 403390464,
+          "active_compilers_after_run": [],
+          "elapsed_s": 9.8431,
+          "first_prefill_ms": 4451,
+          "first_decode_ms": 462,
+          "second_prefill_ms": 4257,
+          "second_decode_ms": 425
+        },
+        {
+          "arm": "auto-long-single-512",
+          "length": 3750,
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "verified_output_ids": 512,
+          "process_peak_rss_bytes": 407830528,
+          "active_compilers_after_run": [],
+          "elapsed_s": 10.6501,
+          "first_prefill_ms": 3524,
+          "first_decode_ms": 6880
+        },
+        {
+          "arm": "auto-on",
+          "length": 870,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "verified_output_ids": 32,
+          "process_peak_rss_bytes": 410583040,
+          "active_compilers_after_run": [],
+          "elapsed_s": 2.9135,
+          "first_prefill_ms": 972,
+          "first_decode_ms": 449,
+          "second_prefill_ms": 847,
+          "second_decode_ms": 396
+        },
+        {
+          "arm": "auto-on512",
+          "length": 870,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "verified_output_ids": 512,
+          "process_peak_rss_bytes": 411500544,
+          "active_compilers_after_run": [],
+          "elapsed_s": 15.2967,
+          "first_prefill_ms": 942,
+          "first_decode_ms": 6667,
+          "second_prefill_ms": 848,
+          "second_decode_ms": 6587
+        },
+        {
+          "arm": "auto-rollback",
+          "length": 870,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "verified_output_ids": 32,
+          "process_peak_rss_bytes": 412762112,
+          "active_compilers_after_run": [],
+          "elapsed_s": 8.5793,
+          "first_prefill_ms": 1257,
+          "first_decode_ms": 465,
+          "second_prefill_ms": 1153,
+          "second_decode_ms": 409
+        },
+        {
+          "arm": "auto-rollback512",
+          "length": 870,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "verified_output_ids": 512,
+          "process_peak_rss_bytes": 404111360,
+          "active_compilers_after_run": [],
+          "elapsed_s": 16.3369,
+          "first_prefill_ms": 1253,
+          "first_decode_ms": 6880,
+          "second_prefill_ms": 1153,
+          "second_decode_ms": 6799
+        },
+        {
+          "arm": "auto-single-512",
+          "length": 870,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "verified_output_ids": 512,
+          "process_peak_rss_bytes": 404258816,
+          "active_compilers_after_run": [],
+          "elapsed_s": 7.8502,
+          "first_prefill_ms": 943,
+          "first_decode_ms": 6662
+        }
+      ],
+      "cli_sha256": "d67d3d5f419ac211338fd6efb138ebcb3adb11d19f3b887f1e006e6d822d6df1",
+      "untimed_32_output_dispatch_counts": {
+        "antfly_rms_norm_rows_f32_packed4_ordered": 211,
+        "antfly_paged_prefill_f16_hd256_ordered_query_pair": 25,
+        "antfly_q4_0_qkv_mmv_2q1k1v": 775
+      }
+    },
+    "pinned_single_long": {
+      "input_tokens": 3750,
+      "output_tokens": 512,
+      "batch": 896,
+      "ubatch": 896,
+      "prefill_ms": 2881.55,
+      "decode_ms": 5471.06,
+      "wall_s": 9.2766,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "replay_ids_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+      "cli_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f"
+    },
+    "medium_projection_screens": {
+      "context": "Same automatic resident package and 870-token prompt. Two fresh KV contexts per process on the 32-output screen. Reference automatic second-request prefill was 847 ms.",
+      "second_prefill_ms_with_matching_32_ids": {
+        "dense_pair_requested_without_grouped_long_profile": 847,
+        "grouped_long_profile": 1038,
+        "routed_pair": 845,
+        "routed_pair_with_fused_activation": 837
+      },
+      "grouped_long_profile_with_dense_pair": {
+        "first_prefill_ms": 1044,
+        "first_differing_output_index_zero_based": 16,
+        "pair_dispatch_marker": "rows=870 in=2816 out=2048"
+      },
+      "untimed_prefill_trace": {
+        "routed_gate_up_single_projection_encoders": 60,
+        "routed_gate_up_gpu_ms": 176.96,
+        "grouped_down_projection_encoders": 30,
+        "grouped_down_gpu_ms": 87.98,
+        "scope": "Stinkbug automatic 870-row prefill, captured MTL encoder counters. Mixed-encoder time is excluded from these two sums."
+      },
+      "split_prefill_trace": {
+        "scope": "Qualification only. Planned encoder coalescing disabled. Single-kernel MTL encoder durations before the first decode frame. All 32 frozen native IDs matched.",
+        "trace_sha256": "b94d66105e9691b198b234111e1169956982c8a0bf8a9227b2bcf786940b4be6",
+        "largest_single_kernel_totals": [
+          {
+            "kernel": "antfly_q4_0_linear_mm_sg_aligned_tail",
+            "encoders": 150,
+            "gpu_ms": 220.786
+          },
+          {
+            "kernel": "q4_0_f32_routed_projection_32x64",
+            "encoders": 60,
+            "gpu_ms": 176.997
+          },
+          {
+            "kernel": "antfly_q4_0_pair_linear",
+            "encoders": 24,
+            "gpu_ms": 115.641
+          },
+          {
+            "kernel": "q4_0_f32_grouped_projection_32x64",
+            "encoders": 30,
+            "gpu_ms": 87.956
+          },
+          {
+            "kernel": "antfly_rms_norm_rows_f32_packed4_ordered",
+            "encoders": 210,
+            "gpu_ms": 55.914
+          },
+          {
+            "kernel": "antfly_paged_prefill_f16_hd256_ordered_query_pair",
+            "encoders": 25,
+            "gpu_ms": 55.207
+          },
+          {
+            "kernel": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+            "encoders": 5,
+            "gpu_ms": 22.963
+          },
+          {
+            "kernel": "antfly_apply_linear_multi_row_tiled32_m16_f32",
+            "encoders": 30,
+            "gpu_ms": 12.162
+          },
+          {
+            "kernel": "q4_0_routed_short_pair",
+            "encoders": 30,
+            "gpu_ms": 10.57
+          }
+        ],
+        "pinned_source": "a4b-metal-matched-decode-ops.json#/stinkbug/prefill/870"
+      }
+    },
+    "exact_revision": {
+      "revision": "35efb7f3924ae4d8923fa54c21ec6a833be9e0c0",
+      "build": "Clean Wolfspider checkout, Nix Zig ReleaseFast Metal inference package. antfly-inference-dev generate; no diagnostic hook or kernel overrides. One request per process, sequential warm-file procedure.",
+      "runs": [
+        {
+          "arm": "exact-repeat-single-512",
+          "length": 870,
+          "verified_output_ids": 512,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "active_compilers_after_run": [],
+          "process_peak_rss_bytes": 404013056,
+          "prefill_ms": 944,
+          "decode_ms": 6661,
+          "wall_s": 7.8549
+        },
+        {
+          "arm": "exact-single-512",
+          "length": 870,
+          "verified_output_ids": 512,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "active_compilers_after_run": [],
+          "process_peak_rss_bytes": 403701760,
+          "prefill_ms": 946,
+          "decode_ms": 6652,
+          "wall_s": 8.5591
+        }
+      ],
+      "cli_sha256": "049ace36ce7c8cb8971eaf1840dc6e01106b8e272406724821887bd37d8004ac"
+    }
+  },
+  "wolfspider": {
+    "cli_sha256": "2b8fe7590aebbf0697443a08257a0248396aecc78a7951cdaba552152e2b3454",
+    "runs": [
+      {
+        "arm": "control-A",
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 32,
+        "first_prefill_ms": 3737,
+        "second_prefill_ms": 3255,
+        "first_decode_ms": 435,
+        "second_decode_ms": 396,
+        "both_requests_wall_s": 14.281267708167434
+      },
+      {
+        "arm": "tail-B",
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 32,
+        "first_prefill_ms": 3423,
+        "second_prefill_ms": 3184,
+        "first_decode_ms": 433,
+        "second_decode_ms": 395,
+        "both_requests_wall_s": 7.7229788328986615
+      },
+      {
+        "arm": "seed-C",
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 32,
+        "first_prefill_ms": 3418,
+        "second_prefill_ms": 3187,
+        "first_decode_ms": 433,
+        "second_decode_ms": 400,
+        "both_requests_wall_s": 7.71059670811519
+      },
+      {
+        "arm": "control-D",
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 32,
+        "first_prefill_ms": 3503,
+        "second_prefill_ms": 3258,
+        "first_decode_ms": 429,
+        "second_decode_ms": 399,
+        "both_requests_wall_s": 7.881400540936738
+      }
+    ],
+    "arms": "Control executes full intermediate chunks. Tail enables ANTFLY_METAL_A4B_DISCARD_PREFILL_TAIL. Seed additionally enables ANTFLY_METAL_A4B_SEED_FINAL_PREFILL_KV. All use 896-token chunks and the same alternate prompt. QKV fusion is off in all four arms.",
+    "pinned_fixed_history_512": {
+      "arm": "stock-current",
+      "rows": 3750,
+      "cap": 512,
+      "batch": 896,
+      "prefill_ms": 3015.19,
+      "decode_ms": 5293.4,
+      "fresh_s": 9.376,
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+      "exe_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f"
+    },
+    "ordinary_resident_profile_switch_screens": [
+      {
+        "arm": "plain-control",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "first_prefill_ms": 4382,
+        "second_prefill_ms": 4135,
+        "second_decode_ms": 396
+      },
+      {
+        "arm": "tail-plain",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "first_prefill_ms": 4280,
+        "second_prefill_ms": 4025,
+        "second_decode_ms": 386
+      },
+      {
+        "arm": "tail-plain512",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 512,
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "first_prefill_ms": 4322,
+        "second_prefill_ms": 4056,
+        "second_decode_ms": 6431
+      },
+      {
+        "arm": "tail-frame",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "first_prefill_ms": 4030,
+        "second_prefill_ms": 3761,
+        "second_decode_ms": 383
+      },
+      {
+        "arm": "tail-frame512",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 512,
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "first_prefill_ms": 4004,
+        "second_prefill_ms": 3756,
+        "second_decode_ms": 6319
+      },
+      {
+        "arm": "tail-frame-matrix",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "first_prefill_ms": 3722,
+        "second_prefill_ms": 3451,
+        "second_decode_ms": 382
+      },
+      {
+        "arm": "tail-frame-heads",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "first_prefill_ms": 3847,
+        "second_prefill_ms": 3592,
+        "second_decode_ms": 386
+      },
+      {
+        "arm": "tail-frame-matrix-heads",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 32,
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "first_prefill_ms": 3527,
+        "second_prefill_ms": 3281,
+        "second_decode_ms": 383
+      },
+      {
+        "arm": "tail-intended-True-512",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 512,
+        "prompt_ids_le_i32_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "first_prefill_ms": 3539,
+        "second_prefill_ms": 3326,
+        "second_decode_ms": 6361
+      },
+      {
+        "arm": "tail-intended-False-512",
+        "input_tokens": 3750,
+        "frozen_output_ids_each_request": 512,
+        "prompt_ids_le_i32_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "first_prefill_ms": 3634,
+        "second_prefill_ms": 3323,
+        "second_decode_ms": 6304
+      }
+    ],
+    "automatic_package": {
+      "binary": "Wolfspider Nix Zig ReleaseFast inference CLI with fresh-KV qualification hook; single runs leave the hook disabled. Resident eager text, no kernel overrides except in rollback. Process RSS excludes separate GPU accounting.",
+      "runs": [
+        {
+          "arm": "auto-on",
+          "length": 3750,
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "verified_output_ids": 32,
+          "process_peak_rss_bytes": 413532160,
+          "active_compilers_after_run": [],
+          "elapsed_s": 7.713,
+          "first_prefill_ms": 3392,
+          "first_decode_ms": 435,
+          "second_prefill_ms": 3160,
+          "second_decode_ms": 402
+        },
+        {
+          "arm": "auto-on512",
+          "length": 3750,
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "verified_output_ids": 512,
+          "process_peak_rss_bytes": 414269440,
+          "active_compilers_after_run": [],
+          "elapsed_s": 20.0543,
+          "first_prefill_ms": 3381,
+          "first_decode_ms": 6680,
+          "second_prefill_ms": 3158,
+          "second_decode_ms": 6555
+        },
+        {
+          "arm": "auto-original512",
+          "length": 3750,
+          "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+          "verified_output_ids": 512,
+          "process_peak_rss_bytes": 416989184,
+          "active_compilers_after_run": [],
+          "elapsed_s": 19.9641,
+          "first_prefill_ms": 3389,
+          "first_decode_ms": 6582,
+          "second_prefill_ms": 3176,
+          "second_decode_ms": 6543
+        },
+        {
+          "arm": "auto-rollback",
+          "length": 3750,
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "verified_output_ids": 32,
+          "process_peak_rss_bytes": 394674176,
+          "active_compilers_after_run": [],
+          "elapsed_s": 15.066,
+          "first_prefill_ms": 4324,
+          "first_decode_ms": 432,
+          "second_prefill_ms": 4040,
+          "second_decode_ms": 414
+        },
+        {
+          "arm": "auto-rollback512",
+          "length": 3750,
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "verified_output_ids": 512,
+          "process_peak_rss_bytes": 403619840,
+          "active_compilers_after_run": [],
+          "elapsed_s": 22.1059,
+          "first_prefill_ms": 4233,
+          "first_decode_ms": 6848,
+          "second_prefill_ms": 4042,
+          "second_decode_ms": 6706
+        },
+        {
+          "arm": "auto-single-512",
+          "length": 3750,
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "verified_output_ids": 512,
+          "process_peak_rss_bytes": 408059904,
+          "active_compilers_after_run": [],
+          "elapsed_s": 10.299,
+          "first_prefill_ms": 3380,
+          "first_decode_ms": 6643
+        }
+      ],
+      "cli_sha256": "d67d3d5f419ac211338fd6efb138ebcb3adb11d19f3b887f1e006e6d822d6df1",
+      "untimed_32_output_dispatch_counts": {
+        "antfly_rms_norm_rows_f32_packed4_ordered": 1031,
+        "q4_0_f32_dense_pair_32x64": 125,
+        "antfly_paged_attention_prefill_flash_generated_msl_v1_paired_heads": 125,
+        "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 25,
+        "antfly_q4_0_qkv_mmv_2q1k1v": 775
+      }
+    },
+    "exact_revision": {
+      "revision": "35efb7f3924ae4d8923fa54c21ec6a833be9e0c0",
+      "build": "Clean Wolfspider checkout, Nix Zig ReleaseFast Metal inference package. antfly-inference-dev generate; no diagnostic hook or kernel overrides. One request per process, sequential warm-file procedure.",
+      "runs": [
+        {
+          "arm": "exact-original-single-512",
+          "length": 3750,
+          "verified_output_ids": 512,
+          "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+          "active_compilers_after_run": [],
+          "process_peak_rss_bytes": 408092672,
+          "prefill_ms": 3399,
+          "decode_ms": 6629,
+          "wall_s": 10.3132
+        },
+        {
+          "arm": "exact-repeat-single-512",
+          "length": 3750,
+          "verified_output_ids": 512,
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "active_compilers_after_run": [],
+          "process_peak_rss_bytes": 408010752,
+          "prefill_ms": 3389,
+          "decode_ms": 6622,
+          "wall_s": 10.2909
+        },
+        {
+          "arm": "exact-single-512",
+          "length": 3750,
+          "verified_output_ids": 512,
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "active_compilers_after_run": [],
+          "process_peak_rss_bytes": 406323200,
+          "prefill_ms": 3479,
+          "decode_ms": 6506,
+          "wall_s": 15.7206
+        }
+      ],
+      "cli_sha256": "049ace36ce7c8cb8971eaf1840dc6e01106b8e272406724821887bd37d8004ac"
+    }
+  },
+  "ordinary_profile_method": "Same package and fresh-KV repeat harness. Plain control uses the CLI residency and budget arguments without the tuned kernel flags. Frame groups 30 layers. Matrix uses the paired dense Q4 projection and heads uses paired grouped-query attention. RMS enables ordered packed loads and pack enables routed activation packing. The intended long-profile checks combine frame, matrix, heads, tail pruning and shared QKV; explicit switches supply the schedules during these screens."
+}

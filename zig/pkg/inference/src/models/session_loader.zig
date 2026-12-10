@@ -283,7 +283,7 @@ fn loadPreferredWithArtifactsImpl(
         // Once opted-in Metal residency is attempted, preserve its actionable
         // admission/load error rather than silently publishing a CPU session.
         if (laya_resident_attempted) return first_err orelse error.UnsupportedLayaArtifact;
-        if (backend == .metal and laya_candidate and !laya_packed and @import("../ops/laya_metal.zig").enabled()) laya_resident_attempted = true;
+        if (backend == .metal and laya_candidate and !laya_packed and @import("../ops/metal/families/laya.zig").enabled()) laya_resident_attempted = true;
         if (control) |active| try active.check();
         if (host.unhealthy_fn(host.context, model_dir, backend)) {
             rememberPreferredLoadError(&first_err, error.ModelBackendUnhealthy);
@@ -992,7 +992,7 @@ pub const BoundModelSource = struct {
         if (self.kind != .directory) return self.view();
         const directory = &self.directory_manifest.?;
         const man = &directory.manifest;
-        if (man.isQwen4() and (backend != .cuda or !man.usesGgufWeights())) return null;
+        if (man.isQwen4() and (backend != .cuda or !man.hasQwen4CudaWeights())) return null;
         if (man.isInkling2() and backend != .metal and (backend != .cuda or man.usesGgufWeights())) return null;
         if (backend == .wasm or !manifestHasNativeAssets(man.*)) {
             if (man.onnx_path) |selected| {

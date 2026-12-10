@@ -9838,7 +9838,7 @@ fn validateDecisionRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchReq
 fn decisionCollectionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
     var copy = req;
     if (req.hasHitEvaluation()) {
-        copy.limit = req.evaluation_limit;
+        copy.limit = distributedSearchShardLimit(req);
         copy.offset = 0;
         copy.count_only = false;
     } else if (req.relationAggregationsNeedWindow() and req.reranker == null and req.pruner == null and req.graph_metric_rerank == null) {
@@ -21612,6 +21612,8 @@ fn consumerTests() type {
             hits.evaluation_graph = false;
             try std.testing.expectEqual(@as(u32, 20), decisionCollectionRequest(hits).limit);
             try std.testing.expectEqual(@as(u32, 0), distributedCoordinatorPaging(hits).offset);
+            hits.reranker = .{ .provider = .antfly, .field = "body", .candidate_count = 50 };
+            try std.testing.expectEqual(@as(u32, 50), decisionCollectionRequest(hits).limit);
         }
 
         test "distributed reranking widens retrieval and stays coordinator owned" {
@@ -26341,12 +26343,17 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("document_text", owned.req.full_text_queries[0].index_name);
             try std.testing.expectEqualStrings("singularity", owned.req.full_text_queries[0].query.match.text);
 
-            var unsupported = named;
-            unsupported[0].name = "$custom_results";
-            try std.testing.expectError(
-                error.UnsupportedQueryRequest,
-                encodeQueryRequest(alloc, .{ .full_text_queries = &unsupported }),
-            );
+            // A retriever's own name travels with its list, since fusion
+            // weights and graph references name it.
+            var retriever = named;
+            retriever[0].name = "keywords";
+            const encoded_retriever = try encodeQueryRequest(alloc, .{ .full_text_queries = &retriever });
+            defer alloc.free(encoded_retriever);
+            var owned_retriever = try query_contract.parsePublicQueryRequest(alloc, null, "files", encoded_retriever);
+            defer owned_retriever.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 1), owned_retriever.req.full_text_queries.len);
+            try std.testing.expectEqualStrings("keywords", owned_retriever.req.full_text_queries[0].name);
+            try std.testing.expectEqualStrings("document_text", owned_retriever.req.full_text_queries[0].index_name);
         }
 
         test "encode query request rejects invalid public phrase geo and ip values" {

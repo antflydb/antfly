@@ -1,0 +1,134 @@
+{
+  "original_entries": 14,
+  "compared_entries": 14,
+  "retired": [],
+  "candidate_entries": 14,
+  "architectures": [
+    "sm_100",
+    "sm_110",
+    "sm_120",
+    "sm_75",
+    "sm_80",
+    "sm_89",
+    "sm_90"
+  ],
+  "added": [],
+  "changed_instructions": [],
+  "changed_resources": [],
+  "original_image_sha256": "09ea2626191cf7f2f2f785ba816a4bc7c4e8da605ace4b82d78277b5919282ea",
+  "candidate_image_sha256": "cf0b50f1668ec656ebcbea7009d67f9c68d613f64a0f14590d8fd1f158003346",
+  "programs": [
+    {
+      "arch": "sm_100",
+      "function": "antfly_q4_0_down_q8_1_mmv_v1",
+      "original_instructions_sha256": "7147b27cad49bb8f657d8dd4b1cf7e45e961996c22625045e61fb79a7ff3b56c",
+      "candidate_instructions_sha256": "7147b27cad49bb8f657d8dd4b1cf7e45e961996c22625045e61fb79a7ff3b56c",
+      "original_resources_sha256": "fd6e84efdeab0749a5674a48ac0c6bf12c6b27578c1f3d3f0f5ceefbddd61ba5",
+      "candidate_resources_sha256": "fd6e84efdeab0749a5674a48ac0c6bf12c6b27578c1f3d3f0f5ceefbddd61ba5"
+    },
+    {
+      "arch": "sm_100",
+      "function": "antfly_q4_0_pair_activation_q8_1_mmv_v1",
+      "original_instructions_sha256": "4a06e10d39d79ed6d3be20e73ab306ae47909648b88b843801e1b6748d1dfc30",
+      "candidate_instructions_sha256": "4a06e10d39d79ed6d3be20e73ab306ae47909648b88b843801e1b6748d1dfc30",
+      "original_resources_sha256": "2446c911d24905af74eb02348d9236af2adb31e432a1edfd1e78e39c2702c529",
+      "candidate_resources_sha256": "2446c911d24905af74eb02348d9236af2adb31e432a1edfd1e78e39c2702c529"
+    },
+    {
+      "arch": "sm_110",
+      "function": "antfly_q4_0_down_q8_1_mmv_v1",
+      "original_instructions_sha256": "2edd43e4f8f8127b5383224a79af8edfcf332bb8e7b0def8e9d43d700091376b",
+      "candidate_instructions_sha256": "2edd43e4f8f8127b5383224a79af8edfcf332bb8e7b0def8e9d43d700091376b",
+      "original_resources_sha256": "e5eb55bbf6719685576c69a49be10d929b45bb86ad568f5344366764bcf774c7",
+      "candidate_resources_sha256": "e5eb55bbf6719685576c69a49be10d929b45bb86ad568f5344366764bcf774c7"
+    },
+    {
+      "arch": "sm_110",
+      "function": "antfly_q4_0_pair_activation_q8_1_mmv_v1",
+      "original_instructions_sha256": "a69b8d41d12fb4bd5687fcb30aca482ee6ae767354214262bf62039ce0cb722e",
+      "candidate_instructions_sha256": "a69b8d41d12fb4bd5687fcb30aca482ee6ae767354214262bf62039ce0cb722e",
+      "original_resources_sha256": "2446c911d24905af74eb02348d9236af2adb31e432a1edfd1e78e39c2702c529",
+      "candidate_resources_sha256": "2446c911d24905af74eb02348d9236af2adb31e432a1edfd1e78e39c2702c529"
+    },
+    {
+      "arch": "sm_120",
+      "function": "antfly_q4_0_down_q8_1_mmv_v1",
+      "original_instructions_sha256": "93681584f3fe4f7a2752d7994699cd062cf40bc2ab722c99e2fa608d311b7f6c",
+      "candidate_instructions_sha256": "93681584f3fe4f7a2752d7994699cd062cf40bc2ab722c99e2fa608d311b7f6c",
+      "original_resources_sha256": "6062be9bfdd14e2eedcfd1ff43f42d4ebc54994dc4b76b2e97604dff0bc5ed4f",
+      "candidate_resources_sha256": "6062be9bfdd14e2eedcfd1ff43f42d4ebc54994dc4b76b2e97604dff0bc5ed4f"
+    },
+    {
+      "arch": "sm_120",
+      "function": "antfly_q4_0_pair_activation_q8_1_mmv_v1",
+      "original_instructions_sha256": "87f5d745b7dbfd44cc662f35d8b361ba5c1b655d5048a8500293157aa9951e01",
+      "candidate_instructions_sha256": "87f5d745b7dbfd44cc662f35d8b361ba5c1b655d5048a8500293157aa9951e01",
+      "original_resources_sha256": "2446c911d24905af74eb02348d9236af2adb31e432a1edfd1e78e39c2702c529",
+      "candidate_resources_sha256": "2446c911d24905af74eb02348d9236af2adb31e432a1edfd1e78e39c2702c529"
+    },
+    {
+      "arch": "sm_75",
+      "function": "antfly_q4_0_down_q8_1_mmv_v1",
+      "original_instructions_sha256": "3b919deb4fd59e82fe654309aa28465744a92bc5d6a7b889feb5baac5b0f353e",
+      "candidate_instructions_sha256": "3b919deb4fd59e82fe654309aa28465744a92bc5d6a7b889feb5baac5b0f353e",
+      "original_resources_sha256": "b38440cad41a0e3cffc12a7f4a634d1f65ce6f62634a30341e66a8d88b0976d8",
+      "candidate_resources_sha256": "b38440cad41a0e3cffc12a7f4a634d1f65ce6f62634a30341e66a8d88b0976d8"
+    },
+    {
+      "arch": "sm_75",
+      "function": "antfly_q4_0_pair_activation_q8_1_mmv_v1",
+      "original_instructions_sha256": "db4ad2bc2cb2af58fc909adfa7bb2a02a4e1296a23d984a61223045fcfa38fcf",
+      "candidate_instructions_sha256": "db4ad2bc2cb2af58fc909adfa7bb2a02a4e1296a23d984a61223045fcfa38fcf",
+      "original_resources_sha256": "8fe9b07cdb2a2bfb21b16ccc65453a856255bc4a45f643ec33b20a2ce8adda91",
+      "candidate_resources_sha256": "8fe9b07cdb2a2bfb21b16ccc65453a856255bc4a45f643ec33b20a2ce8adda91"
+    },
+    {
+      "arch": "sm_80",
+      "function": "antfly_q4_0_down_q8_1_mmv_v1",
+      "original_instructions_sha256": "865b664399537167da401cd9abe54aea3c47dcb32e1fb0aab62a5a411f707c60",
+      "candidate_instructions_sha256": "865b664399537167da401cd9abe54aea3c47dcb32e1fb0aab62a5a411f707c60",
+      "original_resources_sha256": "93c0944846ddfd6f7189980eaf5a9fbf686aebc25b13322652e442d131ff8758",
+      "candidate_resources_sha256": "93c0944846ddfd6f7189980eaf5a9fbf686aebc25b13322652e442d131ff8758"
+    },
+    {
+      "arch": "sm_80",
+      "function": "antfly_q4_0_pair_activation_q8_1_mmv_v1",
+      "original_instructions_sha256": "0c34b15c3107e1ad3a38f03cf287355b64c828d406a937e8c3d1de3a8b7730cf",
+      "candidate_instructions_sha256": "0c34b15c3107e1ad3a38f03cf287355b64c828d406a937e8c3d1de3a8b7730cf",
+      "original_resources_sha256": "2cf7cf1c4724767d941e15904f8ed2d7e1375367004513e34e2056c5d25d01f2",
+      "candidate_resources_sha256": "2cf7cf1c4724767d941e15904f8ed2d7e1375367004513e34e2056c5d25d01f2"
+    },
+    {
+      "arch": "sm_89",
+      "function": "antfly_q4_0_down_q8_1_mmv_v1",
+      "original_instructions_sha256": "a237b97963d19e53b2eb3441abf73cece145702ca473e13268d7de1c1497a1a2",
+      "candidate_instructions_sha256": "a237b97963d19e53b2eb3441abf73cece145702ca473e13268d7de1c1497a1a2",
+      "original_resources_sha256": "2a7990a324b2c8630d7076621fd5a23b2c18ec5521a78eb54ca79ae43782ebe9",
+      "candidate_resources_sha256": "2a7990a324b2c8630d7076621fd5a23b2c18ec5521a78eb54ca79ae43782ebe9"
+    },
+    {
+      "arch": "sm_89",
+      "function": "antfly_q4_0_pair_activation_q8_1_mmv_v1",
+      "original_instructions_sha256": "23001ba965acd97439911492c01ecdd25df574c227d7f5cbb91f650b58801cde",
+      "candidate_instructions_sha256": "23001ba965acd97439911492c01ecdd25df574c227d7f5cbb91f650b58801cde",
+      "original_resources_sha256": "2cf7cf1c4724767d941e15904f8ed2d7e1375367004513e34e2056c5d25d01f2",
+      "candidate_resources_sha256": "2cf7cf1c4724767d941e15904f8ed2d7e1375367004513e34e2056c5d25d01f2"
+    },
+    {
+      "arch": "sm_90",
+      "function": "antfly_q4_0_down_q8_1_mmv_v1",
+      "original_instructions_sha256": "fd89534f67b98b47a0895473e4c3680ee7ed2f1902dc0e4d69faa74cb1d66dd7",
+      "candidate_instructions_sha256": "fd89534f67b98b47a0895473e4c3680ee7ed2f1902dc0e4d69faa74cb1d66dd7",
+      "original_resources_sha256": "695eee6f85109cc33cacf5a5be906869dab6b3d4015174a37c5df83da110cf2b",
+      "candidate_resources_sha256": "695eee6f85109cc33cacf5a5be906869dab6b3d4015174a37c5df83da110cf2b"
+    },
+    {
+      "arch": "sm_90",
+      "function": "antfly_q4_0_pair_activation_q8_1_mmv_v1",
+      "original_instructions_sha256": "85df168c644bea4d049c2882d65d2e0ea24c334be893f08af08050c88945b375",
+      "candidate_instructions_sha256": "85df168c644bea4d049c2882d65d2e0ea24c334be893f08af08050c88945b375",
+      "original_resources_sha256": "50883f3eed0f1c314d15ecdc020430dc5a5e35446855712f8bbb88fa169c938b",
+      "candidate_resources_sha256": "50883f3eed0f1c314d15ecdc020430dc5a5e35446855712f8bbb88fa169c938b"
+    }
+  ]
+}

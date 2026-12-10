@@ -264,7 +264,7 @@ def unified_server(args, label, evidence, scripts):
         int(getattr(args, "experimental_rotated4", False))
     )
     if getattr(args, "generation_timing", False):
-        overrides["TERMITE_SERVER_GENERATE_TIMING"] = "1"
+        overrides["ANTFLY_SERVER_GENERATE_TIMING"] = "1"
     environment.update(overrides)
     command = standalone_command(args, scripts, data_dir)
     record = {

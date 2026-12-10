@@ -16,7 +16,7 @@
 // Standalone-only Q4_0 W4A16 tensor-core (tc_hmma) correctness prototype.
 // This translation unit is never included by production codegen or runtime
 // dispatch. It carries a self-contained copy of the promoted-candidate
-// termite_linear_q4_0_f32_tc_hmma kernel (MODE 0, no epilogue) plus a host
+// antfly_linear_q4_0_f32_tc_hmma kernel (MODE 0, no epilogue) plus a host
 // main that:
 //   1. generates random GGUF Q4_0 weight blocks (18 bytes: f16 LE scale +
 //      16 quant bytes, low nibble = element i, high nibble = element i+16),
@@ -54,7 +54,7 @@ __device__ __forceinline__ half proto_half_from_le(const unsigned char* src) {
     return __ushort_as_half(bits);
 }
 
-// Mirror of termite_q4_0_tc_value_at in
+// Mirror of antfly_q4_0_tc_value_at in
 // src/ops/cuda/artifacts/inference_cuda_kernels.cu; layout contract lives
 // there.
 __device__ __forceinline__ half proto_q4_0_tc_value_at(

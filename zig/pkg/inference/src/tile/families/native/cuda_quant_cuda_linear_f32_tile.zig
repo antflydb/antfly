@@ -27,29 +27,29 @@ const program_0 =
     \\    unsigned int in_dim,
     \\    unsigned int out_dim
     \\) {
-    \\    termite_linear_bias_f32_tile_rows_cols<2u, 4u, {{literal_2}}>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+    \\    antfly_linear_bias_f32_tile_rows_cols<2u, 4u, {{literal_2}}>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
     \\}
     \\
 ;
 
 pub const source_0 = program.join(&.{
-    program.render(program_0, .{ .name = "termite_linear_bias_f32_tile4_r2", .literal_2 = "0u" }),
+    program.render(program_0, .{ .name = "antfly_linear_bias_f32_tile4_r2", .literal_2 = "0u" }),
 
     \\
     \\
     ,
-    program.render(program_0, .{ .name = "termite_linear_bias_relu_f32_tile4_r2", .literal_2 = "1u" }),
+    program.render(program_0, .{ .name = "antfly_linear_bias_relu_f32_tile4_r2", .literal_2 = "1u" }),
 
     \\
     \\
     ,
-    program.render(program_0, .{ .name = "termite_linear_bias_gelu_f32_tile4_r2", .literal_2 = "2u" }),
+    program.render(program_0, .{ .name = "antfly_linear_bias_gelu_f32_tile4_r2", .literal_2 = "2u" }),
 
     \\
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_bias_add_f32_tile4_r2(
+    \\extern "C" __global__ void antfly_linear_bias_add_f32_tile4_r2(
     \\    float* dst,
     \\    const float* input,
     \\    const float* weight,
@@ -59,17 +59,17 @@ pub const source_0 = program.join(&.{
     \\    unsigned int in_dim,
     \\    unsigned int out_dim
     \\) {
-    \\    termite_linear_bias_f32_tile_rows_cols<2u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
+    \\    antfly_linear_bias_f32_tile_rows_cols<2u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
     \\}
     \\
 });
 
 pub const source_1 = program.join(&.{
-    \\extern "C" __global__ void termite_linear_pair_bias_f32_tile4_r2(ANTFLY_CUDA_LINEAR_PAIR_BIAS_F32_TILE4_R2_PARAMS) {
+    \\extern "C" __global__ void antfly_linear_pair_bias_f32_tile4_r2(ANTFLY_CUDA_LINEAR_PAIR_BIAS_F32_TILE4_R2_PARAMS) {
     \\    float* outputs[] = {dst_a, dst_b};
     \\    const float* weights[] = {weight_a, weight_b};
     \\    const float* biases[] = {bias_a, bias_b};
-    \\    termite_linear_grouped_bias_tile4_r2<2>(outputs, input, weights, biases, rows, in_dim, out_dim);
+    \\    antfly_linear_grouped_bias_tile4_r2<2>(outputs, input, weights, biases, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -78,11 +78,11 @@ pub const source_1 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_triple_bias_f32_tile4_r2(ANTFLY_CUDA_LINEAR_TRIPLE_BIAS_F32_TILE4_R2_PARAMS) {
+    \\extern "C" __global__ void antfly_linear_triple_bias_f32_tile4_r2(ANTFLY_CUDA_LINEAR_TRIPLE_BIAS_F32_TILE4_R2_PARAMS) {
     \\    float* outputs[] = {dst_a, dst_b, dst_c};
     \\    const float* weights[] = {weight_a, weight_b, weight_c};
     \\    const float* biases[] = {bias_a, bias_b, bias_c};
-    \\    termite_linear_grouped_bias_tile4_r2<3>(outputs, input, weights, biases, rows, in_dim, out_dim);
+    \\    antfly_linear_grouped_bias_tile4_r2<3>(outputs, input, weights, biases, rows, in_dim, out_dim);
     \\}
     \\
 });

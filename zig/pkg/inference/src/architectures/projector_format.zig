@@ -889,7 +889,7 @@ pub fn isClip(kind: Kind) bool {
     };
 }
 
-test "detect termite gemma3 projector" {
+test "detect antfly gemma3 projector" {
     const allocator = std.testing.allocator;
     const path = try std.fs.path.join(allocator, &.{ "/tmp", "antfly-projector-format-gemma3.gguf" });
     defer allocator.free(path);

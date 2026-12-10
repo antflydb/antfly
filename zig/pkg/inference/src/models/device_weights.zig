@@ -63,7 +63,7 @@ const directQuantEnabled = host_weights.directQuantEnabled;
 pub fn gpuHostedQuantExecutionMode(direct_quant_enabled: bool) GpuHostedQuantExecutionMode {
     if (!direct_quant_enabled) return .prefer_backend_dense;
 
-    const slice = platform.env.getenv("TERMITE_METAL_QUANT_MODE") orelse return .device_native;
+    const slice = platform.env.getenv("ANTFLY_METAL_QUANT_MODE") orelse return .device_native;
     if (std.ascii.eqlIgnoreCase(slice, "dense") or std.ascii.eqlIgnoreCase(slice, "prefer_backend_dense")) {
         return .prefer_backend_dense;
     }
@@ -77,7 +77,7 @@ pub fn gpuHostedQuantExecutionMode(direct_quant_enabled: bool) GpuHostedQuantExe
 }
 
 fn gpuHostedEagerDenseMaxBytes() u64 {
-    const mb = platform.env.getenvUsize("TERMITE_METAL_EAGER_DENSE_MAX_MB") orelse return 1024 * 1024 * 1024;
+    const mb = platform.env.getenvUsize("ANTFLY_METAL_EAGER_DENSE_MAX_MB") orelse return 1024 * 1024 * 1024;
     return mb * 1024 * 1024;
 }
 
@@ -878,7 +878,7 @@ pub fn prepareMetalReaderTemporalPatch(data: *gpu_hosted_store_mod.WeightStore, 
     if (data.reader_page_source_bytes == 0 or cfg.vision_patch_size != 16 or cfg.vision_temporal_patch_size != 2 or
         (cfg.vision_hidden_size != 768 and cfg.vision_hidden_size != 1024)) return;
     const env = @import("antfly_platform").env;
-    if (env.getenvBool("TERMITE_METAL_UPLOAD_FLOAT32_INPUTS") or env.getenvBool("TERMITE_METAL_PREFER_HOST_LOADED_WEIGHTS") or
+    if (env.getenvBool("ANTFLY_METAL_UPLOAD_FLOAT32_INPUTS") or env.getenvBool("ANTFLY_METAL_PREFER_HOST_LOADED_WEIGHTS") or
         env.getenvBool("ANTFLY_METAL_DISABLE_SHARED_BF16_PROJECTIONS") or env.getenvBool("ANTFLY_METAL_DISABLE_PREPARED_TEMPORAL_PATCH")) return;
     try gpu_hosted_store_mod.prepareTemporalPatch(data, .{ .kernel = "model.visual.patch_embed.proj.weight", .bias = "model.visual.patch_embed.proj.bias", .patch_size = cfg.vision_patch_size, .output_dim = cfg.vision_hidden_size });
 }
@@ -1525,7 +1525,7 @@ pub fn finalizeStableStorage(allocator: std.mem.Allocator, weights: *GpuHostedDa
 const boundary_resident = @import("../ops/gliner_boundary_resident.zig");
 
 fn disablePrefetchWorkerDebug() bool {
-    return platform.env.getenvBool("TERMITE_DISABLE_PREFETCH_WORKER");
+    return platform.env.getenvBool("ANTFLY_DISABLE_PREFETCH_WORKER");
 }
 
 pub const glide_decoder_prepared_bytes: usize = 256 * 1024 * 1024;

@@ -179,7 +179,7 @@ pub const Decoder = struct {
     pub fn loadGguf(a: std.mem.Allocator, runtime: *Runtime, source: *const GgufModel) !Decoder {
         var result = try loadFrom(a, runtime, .{ .gguf = source }, false);
         var gpu_name: [64]u8 = undefined;
-        const length = metal.termite_metal_copy_device_name(&gpu_name, gpu_name.len);
+        const length = metal.antfly_metal_copy_device_name(&gpu_name, gpu_name.len);
         const tuned = length <= gpu_name.len and std.mem.eql(u8, gpu_name[0..length], "Apple M4 Pro");
         for (&result.layers) |*layer| {
             layer.experts.tuned_packed = tuned;
@@ -189,7 +189,7 @@ pub const Decoder = struct {
             };
         }
         var device: metal.MetalDeviceInfo = .{};
-        if (metal.termite_metal_device_info_get(&device) == 0) {
+        if (metal.antfly_metal_device_info_get(&device) == 0) {
             // A command buffer can pin all the expert buffers it references.
             // Leave room for KV, scratch and driver allocations on small GPUs.
             const budget = device.recommended_max_working_set_size;
@@ -893,7 +893,7 @@ pub const Request = struct {
                 defer last.deinit();
                 try self.model.endpoints.logits(runtime, &blocks, &last, sources, stack.rows, stack.indices, self.decode.get(.normalized), logits, if (self.decode.adapter_scratch) |*scratch| scratch else null);
             }
-            if (output == .greedy and metal.termite_metal_decode_runtime_encode_argmax_from_logits_device(
+            if (output == .greedy and metal.antfly_metal_decode_runtime_encode_argmax_from_logits_device(
                 runtime,
                 logits.deviceHandle(),
                 logits.deviceByteOffset(),

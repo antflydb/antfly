@@ -61,7 +61,7 @@ kernel void antfly_q6_k_prepare_q4_bounds(
 kernel void antfly_q6_k_argmax_seed(
     device const float *x [[buffer(0)]], device const uchar *weights [[buffer(1)]],
     device const uint *winner [[buffer(2)]], device float *limits [[buffer(3)]],
-    constant termite_metal_linear_params &p [[buffer(4)]], device const int *suppressed [[buffer(5)]],
+    constant antfly_metal_linear_params &p [[buffer(4)]], device const int *suppressed [[buffer(5)]],
     constant uint &count [[buffer(6)]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint id = winner[0];
     float ss = 0.0f;
@@ -78,13 +78,13 @@ kernel void antfly_q6_k_argmax_seed(
             return;
         }
     }
-    termite_q6_k_scalar_even_impl<1u, 0u, 1u>(x, weights + id * p.row_blocks * 210u, limits, p, nullptr, lane, 0, uint3(0));
+    antfly_q6_k_scalar_even_impl<1u, 0u, 1u>(x, weights + id * p.row_blocks * 210u, limits, p, nullptr, lane, 0, uint3(0));
 }
 
 kernel void antfly_q6_k_argmax_refine(
     device const float *x [[buffer(0)]], device const uchar *weights [[buffer(1)]],
     device float *scores [[buffer(2)]], device const float2 *bounds [[buffer(3)]],
-    device const float *limits [[buffer(4)]], constant termite_metal_linear_params &p [[buffer(5)]],
+    device const float *limits [[buffer(4)]], constant antfly_metal_linear_params &p [[buffer(5)]],
     ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
     uint group [[threadgroup_position_in_grid]]) {
     const uint base = (group * 4u + uint(sg)) * 32u, id = base + lane;
@@ -98,7 +98,7 @@ kernel void antfly_q6_k_argmax_refine(
     uint survivors = simd_or(keep ? (1u << lane) : 0u);
     while (survivors != 0u) {
         const uint row = base + ctz(survivors);
-        termite_q6_k_scalar_even_impl<1u, 0u, 1u>(x, weights + row * p.row_blocks * 210u, scores + row, p, nullptr, lane, 0, uint3(0));
+        antfly_q6_k_scalar_even_impl<1u, 0u, 1u>(x, weights + row * p.row_blocks * 210u, scores + row, p, nullptr, lane, 0, uint3(0));
         survivors &= survivors - 1u;
     }
 }

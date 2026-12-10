@@ -22,7 +22,17 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include <string>
 #include "../../src/graph/templates/cuda_q4_0_bf16_staged.cuh"
+
+// Images built before the rename export termite_ entry points. Resolve the
+// spelling separately for each module.
+static CUresult getFunction(CUfunction* function, CUmodule module, const char* name) {
+    const CUresult current = cuModuleGetFunction(function, module, name);
+    if (current != CUDA_ERROR_NOT_FOUND || std::strncmp(name, "antfly_", 7) != 0) return current;
+    const std::string legacy = std::string("termite_") + (name + 7);
+    return cuModuleGetFunction(function, module, legacy.c_str());
+}
 
 static void check(cudaError_t e) { if (e != cudaSuccess) { std::fprintf(stderr, "%s\n", cudaGetErrorString(e)); std::exit(2); } }
 static void check(CUresult e) { if (e != CUDA_SUCCESS) { const char* s = nullptr; cuGetErrorString(e, &s); std::fprintf(stderr, "%s\n", s); std::exit(2); } }
@@ -48,7 +58,7 @@ template <class F> static float time_ms(F launch, unsigned repeats) {
     check(cudaEventDestroy(start)); check(cudaEventDestroy(end));
     return elapsed / repeats;
 }
-static bool run(CUfunction baseline, CUfunction packaged, unsigned rows, unsigned in_dim, unsigned out_dim, unsigned pattern, unsigned repeats) {
+static bool run(CUfunction baseline, CUfunction packaged, unsigned rows, unsigned in_dim, unsigned out_dim, unsigned pattern, unsigned repeats, unsigned tile_cols) {
     std::mt19937 rng(71 + rows + in_dim + out_dim + pattern);
     std::normal_distribution<float> normal(0.f, 1.f);
     std::vector<float> input(size_t(rows) * in_dim);
@@ -70,11 +80,11 @@ static bool run(CUfunction baseline, CUfunction packaged, unsigned rows, unsigne
     const float baseline_ms = time_ms(original, repeats);
     bool passed = true;
     for (unsigned stage : {16u, 32u, 64u, 128u}) {
-        if (packaged && stage != 32) continue;
+        if (packaged && stage != tile_cols) continue;
         const void* fn = stage == 16 ? (void*)candidate<16> : stage == 32 ? (void*)candidate<32> : stage == 64 ? (void*)candidate<64> : (void*)candidate<128>;
         void* actual_args[] = {&got.p, &x.p, &w.p, &rows, &in_dim, &out_dim};
         auto launch = [&] {
-            if (packaged) check(cuLaunchKernel(packaged, (out_dim + 31) / 32, (rows + 63) / 64, 1, 256, 1, 1, 0, nullptr, actual_args, nullptr));
+            if (packaged) check(cuLaunchKernel(packaged, (out_dim + tile_cols - 1) / tile_cols, (rows + 63) / 64, 1, 256, 1, 1, 0, nullptr, actual_args, nullptr));
             else check(cudaLaunchKernel(fn, dim3((out_dim + 31) / 32, (rows + 63) / 64), dim3(256), actual_args));
         };
         check(cudaMemset(got.p, 0xff, size_t(rows) * out_dim * sizeof(float)));
@@ -90,28 +100,36 @@ static bool run(CUfunction baseline, CUfunction packaged, unsigned rows, unsigne
 }
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
-    bool quick = false;
+    bool quick = false, wide = false;
     const char* candidate_path = nullptr;
     for (int i = 2; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--quick")) quick = true;
+        else if (!std::strcmp(argv[i], "--wide")) wide = true;
         else if (!std::strcmp(argv[i], "--candidate") && i + 1 < argc) candidate_path = argv[++i];
         else return 2;
     }
+    if (wide && !candidate_path) return 2;
     check(cudaSetDevice(0)); check(cudaFree(nullptr));
     CUmodule module; CUfunction baseline;
     check(cuModuleLoad(&module, argv[1]));
-    check(cuModuleGetFunction(&baseline, module, "termite_linear_q4_0_f32_tc_hmma_bf16"));
+    check(getFunction(&baseline, module, "antfly_linear_q4_0_f32_tc_hmma_bf16"));
     CUmodule candidate_module = nullptr; CUfunction packaged = nullptr;
     if (candidate_path) {
         check(cuModuleLoad(&candidate_module, candidate_path));
-        check(cuModuleGetFunction(&packaged, candidate_module, "antfly_linear_q4_0_bf16_staged"));
+        check(getFunction(&packaged, candidate_module, wide ? "antfly_linear_q4_0_bf16_staged_64x64" : "antfly_linear_q4_0_bf16_staged"));
     }
     bool passed = true;
     // Output tails, K-stage tails, row/tile boundaries, E4B projection shapes.
     const unsigned shapes[][3] = {{1,32,1},{2,96,17},{17,256,33},{63,288,65},{65,160,31},{253,2560,512},{256,2560,10240},{256,2560,2560},{256,2048,2560},{256,4096,2560},{256,2560,1024},{256,2560,2048},{256,2560,4096},{512,2560,10240}};
-    for (const auto& s : shapes) {
+    if (wide) {
+        // Include a partial K stage, a partial output tile, and the measured prompt shape.
+        const unsigned medium_shapes[][3] = {{63,96,66}, {65,128,65}, {870,2816,2816}, {870,2816,704}};
+        for (const auto& s : medium_shapes)
+            for (unsigned pattern = 0; pattern < 3; ++pattern)
+                passed &= run(baseline, packaged, s[0], s[1], s[2], pattern, quick ? 1 : 10, 64);
+    } else for (const auto& s : shapes) {
         if (quick && s[0] >= 253 && s[2] != 512) continue;
-        for (unsigned pattern = 0; pattern < 3; ++pattern) passed &= run(baseline, packaged, s[0], s[1], s[2], pattern, quick ? 1 : 10);
+        for (unsigned pattern = 0; pattern < 3; ++pattern) passed &= run(baseline, packaged, s[0], s[1], s[2], pattern, quick ? 1 : 10, 32);
     }
     if (candidate_module) check(cuModuleUnload(candidate_module));
     check(cuModuleUnload(module));

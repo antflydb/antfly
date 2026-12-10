@@ -21,7 +21,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
     _ = @import("focused_tests.zig").addPagingTests(b, target, optimize);
     const plan_step = b.step("mutation-plan-test", "Test concrete mutation and transform read planning without storage");
     inline for (.{ "transform_read_plan", "mutation_plan" }) |name| {
-        const plan = b.addTest(.{ .name = name ++ "-tests", .root_module = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/storage/db/" ++ name ++ ".zig"), .target = target, .optimize = optimize }) });
+        const plan = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .name = name ++ "-tests", .root_module = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/storage/db/" ++ name ++ ".zig"), .target = target, .optimize = optimize }) });
         const plan_run = b.addRunArtifact(plan);
         plan_step.dependOn(&plan_run.step);
     }
@@ -35,7 +35,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
     aggregation_run.step.max_rss = 128 * 1024 * 1024;
     b.step("aggregation-plan-test", "Test concrete query aggregation planning and execution without a database").dependOn(&aggregation_run.step);
 
-    const query_contract_tests = b.addTest(.{ .name = "local-query-contract-tests", .root_module = imports.storage_boundary.query, .filters = &.{"query DB borrow"} });
+    const query_contract_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .name = "local-query-contract-tests", .root_module = imports.storage_boundary.query, .filters = &.{"query DB borrow"} });
     const query_contract_run = b.addRunArtifact(query_contract_tests);
     b.step("local-query-contract-test", "Check fail-closed native query borrows without a database").dependOn(&query_contract_run.step);
 }

@@ -39,7 +39,7 @@ pub const is_wasm64 = effective_memory_model == .wasm64;
 pub const HostSize = if (is_wasm64) u64 else u32;
 
 /// Comptime-selected SIMD width.  Re-exported from `lib/linalg/primitives`
-/// so termite and lib/linalg cannot drift -- both used to carry their own
+/// so the inference runtime and lib/linalg cannot drift -- both used to carry their own
 /// copies with the same per-arch logic, and a wasm64 update applied to one
 /// without the other was a real near-miss before this dedupe.  Selection
 /// rules live in `linalg.primitives.vec_len`.

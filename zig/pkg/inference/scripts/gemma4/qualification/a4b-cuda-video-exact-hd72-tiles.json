@@ -1,0 +1,4996 @@
+{
+  "attribution": {
+    "package_sha256": "916c767e5931bdbca774775e80e01a0905f41ef52a3871d7191a58d9e00d6414",
+    "source_revision": "89f91d526b86b39701278d3c773e596afd6d6933",
+    "inputs": {
+      "goal-video-batch-reuse-distinct.mp4": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+      "goal-media/decoder.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "goal-media/gemma-4-26B-it-mmproj.gguf": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+      "goal-mtmd-variable-frames": "1442c07cc6a4fdbfd8a4c747235410319fdbb6315964f63ffa8fbda7abaeb0bb"
+    },
+    "expected_prompt_i64_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "threshold_ms": 65,
+    "runs": [
+      {
+        "name": "hd72-attribution",
+        "engine": "native",
+        "cap": 16,
+        "flags": {},
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 8.265598152764142,
+        "timing_ms": {
+          "load_model": 2423,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 3172,
+          "total": 5596,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2326,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 630,
+          "decode_inner": 216,
+          "text_decode_inner": 0,
+          "total_inner": 3172
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2956,
+        "decode_ms": 216,
+        "matching_prefix": 16,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 46353804,
+          "prepare_pixels_ns": 11234556,
+          "vision_and_row_copy_ns": 2201356989,
+          "total_ns": 2258945349,
+          "patch_assembly_ns": 664171,
+          "projection_ns": 2200547216,
+          "row_assembly_ns": 145602,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      }
+    ],
+    "pairs": [],
+    "selection": null,
+    "baseline_options": {
+      "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+    }
+  },
+  "kernels": [
+    {
+      "name": "magma_sgemmEx_kernel",
+      "launches": 1146,
+      "sum_ms": 1150.742496
+    },
+    {
+      "name": "antfly_sdpa_f32_hd72_scores_q64k32",
+      "launches": 1080,
+      "sum_ms": 134.57696
+    },
+    {
+      "name": "antfly_sdpa_f32_hd72_values_ordered_q8",
+      "launches": 1296,
+      "sum_ms": 126.064864
+    },
+    {
+      "name": "antfly_sdpa_f32_hd72_scores_q8k32",
+      "launches": 864,
+      "sum_ms": 74.479392
+    },
+    {
+      "name": "antfly_sdpa_f32_hd72_values_ordered",
+      "launches": 648,
+      "sum_ms": 41.761952
+    },
+    {
+      "name": "antfly_spatial_rms_rope_f32_hd72",
+      "launches": 324,
+      "sum_ms": 18.586144
+    }
+  ],
+  "existing_wide": {
+    "package_sha256": "916c767e5931bdbca774775e80e01a0905f41ef52a3871d7191a58d9e00d6414",
+    "source_revision": "89f91d526b86b39701278d3c773e596afd6d6933",
+    "inputs": {
+      "goal-video-batch-reuse-distinct.mp4": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+      "goal-media/decoder.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "goal-media/gemma-4-26B-it-mmproj.gguf": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+      "goal-mtmd-variable-frames": "1442c07cc6a4fdbfd8a4c747235410319fdbb6315964f63ffa8fbda7abaeb0bb"
+    },
+    "expected_prompt_i64_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "threshold_ms": 65,
+    "runs": [
+      {
+        "name": "wide-hd72-control-first",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": ""
+        },
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.418970184866339,
+        "substitutions": {
+          "scores": 0,
+          "values": 0,
+          "score_full": 0,
+          "score_tail": 0,
+          "value_tail": 0
+        },
+        "timing_ms": {
+          "load_model": 2171,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4610,
+          "total": 6783,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2260,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 628,
+          "decode_inner": 1722,
+          "text_decode_inner": 0,
+          "total_inner": 4610
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2888,
+        "decode_ms": 1722,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 48363874,
+          "prepare_pixels_ns": 9038118,
+          "vision_and_row_copy_ns": 2109211524,
+          "total_ns": 2166613516,
+          "patch_assembly_ns": 717065,
+          "projection_ns": 2108356487,
+          "row_assembly_ns": 137972,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "wide-hd72-tail-queries",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "v"
+        },
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.417047958355397,
+        "substitutions": {
+          "scores": 0,
+          "values": 648,
+          "score_full": 0,
+          "score_tail": 0,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2179,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4577,
+          "total": 6757,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2224,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 630,
+          "decode_inner": 1723,
+          "text_decode_inner": 0,
+          "total_inner": 4577
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2854,
+        "decode_ms": 1723,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 48446470,
+          "prepare_pixels_ns": 9002404,
+          "vision_and_row_copy_ns": 2097702091,
+          "total_ns": 2155150965,
+          "patch_assembly_ns": 644409,
+          "projection_ns": 2096919648,
+          "row_assembly_ns": 138034,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "wide-hd72-tail-scores",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "t"
+        },
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.413420194759965,
+        "substitutions": {
+          "scores": 648,
+          "values": 0,
+          "score_full": 0,
+          "score_tail": 648,
+          "value_tail": 0
+        },
+        "timing_ms": {
+          "load_model": 2175,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4571,
+          "total": 6747,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2219,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 628,
+          "decode_inner": 1724,
+          "text_decode_inner": 0,
+          "total_inner": 4571
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2847,
+        "decode_ms": 1724,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 49716082,
+          "prepare_pixels_ns": 8823829,
+          "vision_and_row_copy_ns": 2091821533,
+          "total_ns": 2150361444,
+          "patch_assembly_ns": 653209,
+          "projection_ns": 2091032018,
+          "row_assembly_ns": 136306,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "wide-hd72-all-scores",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "ft"
+        },
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.455304915085435,
+        "substitutions": {
+          "scores": 864,
+          "values": 0,
+          "score_full": 216,
+          "score_tail": 648,
+          "value_tail": 0
+        },
+        "timing_ms": {
+          "load_model": 2181,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4567,
+          "total": 6749,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2210,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 634,
+          "decode_inner": 1723,
+          "text_decode_inner": 0,
+          "total_inner": 4567
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2844,
+        "decode_ms": 1723,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 49404454,
+          "prepare_pixels_ns": 8830942,
+          "vision_and_row_copy_ns": 2079851262,
+          "total_ns": 2138086658,
+          "patch_assembly_ns": 646855,
+          "projection_ns": 2079063542,
+          "row_assembly_ns": 140865,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "wide-hd72-both-tails",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tv"
+        },
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.4146501128561795,
+        "substitutions": {
+          "scores": 648,
+          "values": 648,
+          "score_full": 0,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2191,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4554,
+          "total": 6746,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2204,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 628,
+          "decode_inner": 1722,
+          "text_decode_inner": 0,
+          "total_inner": 4554
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2832,
+        "decode_ms": 1722,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 46357479,
+          "prepare_pixels_ns": 8990940,
+          "vision_and_row_copy_ns": 2079599517,
+          "total_ns": 2134947936,
+          "patch_assembly_ns": 646183,
+          "projection_ns": 2078826693,
+          "row_assembly_ns": 126641,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "wide-hd72-both-all",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "ftv"
+        },
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.414716678671539,
+        "substitutions": {
+          "scores": 864,
+          "values": 648,
+          "score_full": 216,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2193,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4576,
+          "total": 6770,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2216,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 641,
+          "decode_inner": 1719,
+          "text_decode_inner": 0,
+          "total_inner": 4576
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2857,
+        "decode_ms": 1719,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 47421781,
+          "prepare_pixels_ns": 9134347,
+          "vision_and_row_copy_ns": 2080984157,
+          "total_ns": 2137540285,
+          "patch_assembly_ns": 665016,
+          "projection_ns": 2080181060,
+          "row_assembly_ns": 138081,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "wide-hd72-control-last",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": ""
+        },
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.409520499873906,
+        "substitutions": {
+          "scores": 0,
+          "values": 0,
+          "score_full": 0,
+          "score_tail": 0,
+          "value_tail": 0
+        },
+        "timing_ms": {
+          "load_model": 2178,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4589,
+          "total": 6768,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2237,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 632,
+          "decode_inner": 1720,
+          "text_decode_inner": 0,
+          "total_inner": 4589
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2869,
+        "decode_ms": 1720,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 49603412,
+          "prepare_pixels_ns": 8968855,
+          "vision_and_row_copy_ns": 2109202395,
+          "total_ns": 2167774662,
+          "patch_assembly_ns": 694968,
+          "projection_ns": 2108369378,
+          "row_assembly_ns": 138049,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      }
+    ],
+    "pairs": [],
+    "selection": null,
+    "baseline_options": {
+      "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+    }
+  },
+  "tile_replay": [
+    {
+      "family": "score",
+      "first": "0",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "0",
+      "exact_words": "2322432",
+      "elapsed_us": "194.802994"
+    },
+    {
+      "family": "score",
+      "first": "0",
+      "rows": "256",
+      "queries": "32",
+      "rotation": "0",
+      "exact_words": "2322432",
+      "elapsed_us": "88.379005"
+    },
+    {
+      "family": "score",
+      "first": "0",
+      "rows": "256",
+      "queries": "64",
+      "rotation": "0",
+      "exact_words": "2322432",
+      "elapsed_us": "94.028000"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "1",
+      "rotation": "0",
+      "exact_words": "294912",
+      "elapsed_us": "333.402985"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "2",
+      "rotation": "0",
+      "exact_words": "294912",
+      "elapsed_us": "164.876999"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "4",
+      "rotation": "0",
+      "exact_words": "294912",
+      "elapsed_us": "146.246994"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "0",
+      "exact_words": "294912",
+      "elapsed_us": "99.565994"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "16",
+      "rotation": "0",
+      "exact_words": "294912",
+      "elapsed_us": "125.284004"
+    },
+    {
+      "family": "score",
+      "first": "0",
+      "rows": "256",
+      "queries": "32",
+      "rotation": "1",
+      "exact_words": "2322432",
+      "elapsed_us": "88.044998"
+    },
+    {
+      "family": "score",
+      "first": "0",
+      "rows": "256",
+      "queries": "64",
+      "rotation": "1",
+      "exact_words": "2322432",
+      "elapsed_us": "94.031998"
+    },
+    {
+      "family": "score",
+      "first": "0",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "1",
+      "exact_words": "2322432",
+      "elapsed_us": "213.421005"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "2",
+      "rotation": "1",
+      "exact_words": "294912",
+      "elapsed_us": "165.044998"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "4",
+      "rotation": "1",
+      "exact_words": "294912",
+      "elapsed_us": "123.802994"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "1",
+      "exact_words": "294912",
+      "elapsed_us": "99.570000"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "16",
+      "rotation": "1",
+      "exact_words": "294912",
+      "elapsed_us": "145.166000"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "1",
+      "rotation": "1",
+      "exact_words": "294912",
+      "elapsed_us": "332.497009"
+    },
+    {
+      "family": "score",
+      "first": "0",
+      "rows": "256",
+      "queries": "64",
+      "rotation": "2",
+      "exact_words": "2322432",
+      "elapsed_us": "94.151001"
+    },
+    {
+      "family": "score",
+      "first": "0",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "2",
+      "exact_words": "2322432",
+      "elapsed_us": "210.481995"
+    },
+    {
+      "family": "score",
+      "first": "0",
+      "rows": "256",
+      "queries": "32",
+      "rotation": "2",
+      "exact_words": "2322432",
+      "elapsed_us": "88.040001"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "4",
+      "rotation": "2",
+      "exact_words": "294912",
+      "elapsed_us": "123.548004"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "2",
+      "exact_words": "294912",
+      "elapsed_us": "99.299995"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "16",
+      "rotation": "2",
+      "exact_words": "294912",
+      "elapsed_us": "144.869995"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "1",
+      "rotation": "2",
+      "exact_words": "294912",
+      "elapsed_us": "332.643982"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "2",
+      "rotation": "2",
+      "exact_words": "294912",
+      "elapsed_us": "165.005997"
+    },
+    {
+      "family": "score",
+      "first": "0",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "3",
+      "exact_words": "2322432",
+      "elapsed_us": "211.440002"
+    },
+    {
+      "family": "score",
+      "first": "0",
+      "rows": "256",
+      "queries": "32",
+      "rotation": "3",
+      "exact_words": "2322432",
+      "elapsed_us": "88.023994"
+    },
+    {
+      "family": "score",
+      "first": "0",
+      "rows": "256",
+      "queries": "64",
+      "rotation": "3",
+      "exact_words": "2322432",
+      "elapsed_us": "94.282997"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "3",
+      "exact_words": "294912",
+      "elapsed_us": "99.269005"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "16",
+      "rotation": "3",
+      "exact_words": "294912",
+      "elapsed_us": "137.804993"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "1",
+      "rotation": "3",
+      "exact_words": "294912",
+      "elapsed_us": "335.631989"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "2",
+      "rotation": "3",
+      "exact_words": "294912",
+      "elapsed_us": "164.789001"
+    },
+    {
+      "family": "values",
+      "first": "0",
+      "rows": "256",
+      "queries": "4",
+      "rotation": "3",
+      "exact_words": "294912",
+      "elapsed_us": "146.100006"
+    },
+    {
+      "family": "score",
+      "first": "256",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "0",
+      "exact_words": "2322432",
+      "elapsed_us": "194.815994"
+    },
+    {
+      "family": "score",
+      "first": "256",
+      "rows": "256",
+      "queries": "32",
+      "rotation": "0",
+      "exact_words": "2322432",
+      "elapsed_us": "89.916000"
+    },
+    {
+      "family": "score",
+      "first": "256",
+      "rows": "256",
+      "queries": "64",
+      "rotation": "0",
+      "exact_words": "2322432",
+      "elapsed_us": "99.184998"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "1",
+      "rotation": "0",
+      "exact_words": "294912",
+      "elapsed_us": "338.710022"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "2",
+      "rotation": "0",
+      "exact_words": "294912",
+      "elapsed_us": "171.781998"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "4",
+      "rotation": "0",
+      "exact_words": "294912",
+      "elapsed_us": "149.900009"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "0",
+      "exact_words": "294912",
+      "elapsed_us": "101.323997"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "16",
+      "rotation": "0",
+      "exact_words": "294912",
+      "elapsed_us": "127.322998"
+    },
+    {
+      "family": "score",
+      "first": "256",
+      "rows": "256",
+      "queries": "32",
+      "rotation": "1",
+      "exact_words": "2322432",
+      "elapsed_us": "89.685997"
+    },
+    {
+      "family": "score",
+      "first": "256",
+      "rows": "256",
+      "queries": "64",
+      "rotation": "1",
+      "exact_words": "2322432",
+      "elapsed_us": "98.792999"
+    },
+    {
+      "family": "score",
+      "first": "256",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "1",
+      "exact_words": "2322432",
+      "elapsed_us": "214.891006"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "2",
+      "rotation": "1",
+      "exact_words": "294912",
+      "elapsed_us": "171.919998"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "4",
+      "rotation": "1",
+      "exact_words": "294912",
+      "elapsed_us": "127.803001"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "1",
+      "exact_words": "294912",
+      "elapsed_us": "101.410004"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "16",
+      "rotation": "1",
+      "exact_words": "294912",
+      "elapsed_us": "148.541000"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "1",
+      "rotation": "1",
+      "exact_words": "294912",
+      "elapsed_us": "336.423981"
+    },
+    {
+      "family": "score",
+      "first": "256",
+      "rows": "256",
+      "queries": "64",
+      "rotation": "2",
+      "exact_words": "2322432",
+      "elapsed_us": "98.926003"
+    },
+    {
+      "family": "score",
+      "first": "256",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "2",
+      "exact_words": "2322432",
+      "elapsed_us": "194.624008"
+    },
+    {
+      "family": "score",
+      "first": "256",
+      "rows": "256",
+      "queries": "32",
+      "rotation": "2",
+      "exact_words": "2322432",
+      "elapsed_us": "89.822998"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "4",
+      "rotation": "2",
+      "exact_words": "294912",
+      "elapsed_us": "127.522003"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "2",
+      "exact_words": "294912",
+      "elapsed_us": "101.434998"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "16",
+      "rotation": "2",
+      "exact_words": "294912",
+      "elapsed_us": "147.557007"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "1",
+      "rotation": "2",
+      "exact_words": "294912",
+      "elapsed_us": "332.644989"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "2",
+      "rotation": "2",
+      "exact_words": "294912",
+      "elapsed_us": "172.901001"
+    },
+    {
+      "family": "score",
+      "first": "256",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "3",
+      "exact_words": "2322432",
+      "elapsed_us": "205.744995"
+    },
+    {
+      "family": "score",
+      "first": "256",
+      "rows": "256",
+      "queries": "32",
+      "rotation": "3",
+      "exact_words": "2322432",
+      "elapsed_us": "89.957001"
+    },
+    {
+      "family": "score",
+      "first": "256",
+      "rows": "256",
+      "queries": "64",
+      "rotation": "3",
+      "exact_words": "2322432",
+      "elapsed_us": "99.350998"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "8",
+      "rotation": "3",
+      "exact_words": "294912",
+      "elapsed_us": "101.403000"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "16",
+      "rotation": "3",
+      "exact_words": "294912",
+      "elapsed_us": "147.707993"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "1",
+      "rotation": "3",
+      "exact_words": "294912",
+      "elapsed_us": "333.346985"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "2",
+      "rotation": "3",
+      "exact_words": "294912",
+      "elapsed_us": "171.847000"
+    },
+    {
+      "family": "values",
+      "first": "256",
+      "rows": "256",
+      "queries": "4",
+      "rotation": "3",
+      "exact_words": "294912",
+      "elapsed_us": "149.619995"
+    },
+    {
+      "family": "score",
+      "first": "512",
+      "rows": "55",
+      "queries": "8",
+      "rotation": "0",
+      "exact_words": "498960",
+      "elapsed_us": "45.067001"
+    },
+    {
+      "family": "score",
+      "first": "512",
+      "rows": "55",
+      "queries": "32",
+      "rotation": "0",
+      "exact_words": "498960",
+      "elapsed_us": "24.605000"
+    },
+    {
+      "family": "score",
+      "first": "512",
+      "rows": "55",
+      "queries": "64",
+      "rotation": "0",
+      "exact_words": "498960",
+      "elapsed_us": "20.513000"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "1",
+      "rotation": "0",
+      "exact_words": "63360",
+      "elapsed_us": "66.517998"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "2",
+      "rotation": "0",
+      "exact_words": "63360",
+      "elapsed_us": "71.755997"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "4",
+      "rotation": "0",
+      "exact_words": "63360",
+      "elapsed_us": "59.741001"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "8",
+      "rotation": "0",
+      "exact_words": "63360",
+      "elapsed_us": "53.296997"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "16",
+      "rotation": "0",
+      "exact_words": "63360",
+      "elapsed_us": "86.953995"
+    },
+    {
+      "family": "score",
+      "first": "512",
+      "rows": "55",
+      "queries": "32",
+      "rotation": "1",
+      "exact_words": "498960",
+      "elapsed_us": "27.725000"
+    },
+    {
+      "family": "score",
+      "first": "512",
+      "rows": "55",
+      "queries": "64",
+      "rotation": "1",
+      "exact_words": "498960",
+      "elapsed_us": "22.497000"
+    },
+    {
+      "family": "score",
+      "first": "512",
+      "rows": "55",
+      "queries": "8",
+      "rotation": "1",
+      "exact_words": "498960",
+      "elapsed_us": "45.102997"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "2",
+      "rotation": "1",
+      "exact_words": "63360",
+      "elapsed_us": "71.712006"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "4",
+      "rotation": "1",
+      "exact_words": "63360",
+      "elapsed_us": "59.681000"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "8",
+      "rotation": "1",
+      "exact_words": "63360",
+      "elapsed_us": "53.223000"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "16",
+      "rotation": "1",
+      "exact_words": "63360",
+      "elapsed_us": "79.891006"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "1",
+      "rotation": "1",
+      "exact_words": "63360",
+      "elapsed_us": "66.063004"
+    },
+    {
+      "family": "score",
+      "first": "512",
+      "rows": "55",
+      "queries": "64",
+      "rotation": "2",
+      "exact_words": "498960",
+      "elapsed_us": "20.542999"
+    },
+    {
+      "family": "score",
+      "first": "512",
+      "rows": "55",
+      "queries": "8",
+      "rotation": "2",
+      "exact_words": "498960",
+      "elapsed_us": "45.111000"
+    },
+    {
+      "family": "score",
+      "first": "512",
+      "rows": "55",
+      "queries": "32",
+      "rotation": "2",
+      "exact_words": "498960",
+      "elapsed_us": "24.638000"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "4",
+      "rotation": "2",
+      "exact_words": "63360",
+      "elapsed_us": "67.801994"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "8",
+      "rotation": "2",
+      "exact_words": "63360",
+      "elapsed_us": "58.146999"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "16",
+      "rotation": "2",
+      "exact_words": "63360",
+      "elapsed_us": "79.897003"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "1",
+      "rotation": "2",
+      "exact_words": "63360",
+      "elapsed_us": "66.957001"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "2",
+      "rotation": "2",
+      "exact_words": "63360",
+      "elapsed_us": "71.753006"
+    },
+    {
+      "family": "score",
+      "first": "512",
+      "rows": "55",
+      "queries": "8",
+      "rotation": "3",
+      "exact_words": "498960",
+      "elapsed_us": "45.078999"
+    },
+    {
+      "family": "score",
+      "first": "512",
+      "rows": "55",
+      "queries": "32",
+      "rotation": "3",
+      "exact_words": "498960",
+      "elapsed_us": "24.621000"
+    },
+    {
+      "family": "score",
+      "first": "512",
+      "rows": "55",
+      "queries": "64",
+      "rotation": "3",
+      "exact_words": "498960",
+      "elapsed_us": "20.509001"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "8",
+      "rotation": "3",
+      "exact_words": "63360",
+      "elapsed_us": "53.211998"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "16",
+      "rotation": "3",
+      "exact_words": "63360",
+      "elapsed_us": "79.874001"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "1",
+      "rotation": "3",
+      "exact_words": "63360",
+      "elapsed_us": "66.765999"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "2",
+      "rotation": "3",
+      "exact_words": "63360",
+      "elapsed_us": "71.695999"
+    },
+    {
+      "family": "values",
+      "first": "512",
+      "rows": "55",
+      "queries": "4",
+      "rotation": "3",
+      "exact_words": "63360",
+      "elapsed_us": "59.493000"
+    }
+  ],
+  "combined_existing": {
+    "package_sha256": "916c767e5931bdbca774775e80e01a0905f41ef52a3871d7191a58d9e00d6414",
+    "source_revision": "89f91d526b86b39701278d3c773e596afd6d6933",
+    "inputs": {
+      "goal-video-batch-reuse-distinct.mp4": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+      "goal-media/decoder.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "goal-media/gemma-4-26B-it-mmproj.gguf": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+      "goal-mtmd-variable-frames": "1442c07cc6a4fdbfd8a4c747235410319fdbb6315964f63ffa8fbda7abaeb0bb"
+    },
+    "expected_prompt_i64_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "threshold_ms": 65,
+    "runs": [
+      {
+        "name": "combined-hd72-0-control",
+        "engine": "native",
+        "cap": 128,
+        "flags": {},
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.42713686870411,
+        "substitutions": {
+          "scores": 0,
+          "values": 0,
+          "score_full": 0,
+          "score_tail": 0,
+          "value_tail": 0
+        },
+        "timing_ms": {
+          "load_model": 2191,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4635,
+          "total": 6827,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2286,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 627,
+          "decode_inner": 1722,
+          "text_decode_inner": 0,
+          "total_inner": 4635
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2913,
+        "decode_ms": 1722,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 56266448,
+          "prepare_pixels_ns": 12134422,
+          "vision_and_row_copy_ns": 2147208753,
+          "total_ns": 2215609623,
+          "patch_assembly_ns": 749014,
+          "projection_ns": 2146332587,
+          "row_assembly_ns": 127152,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "combined-hd72-1-combined",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tv",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.310029101092368,
+        "substitutions": {
+          "scores": 648,
+          "values": 648,
+          "score_full": 0,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2057,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4574,
+          "total": 6632,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2217,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 627,
+          "decode_inner": 1730,
+          "text_decode_inner": 0,
+          "total_inner": 4574
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2844,
+        "decode_ms": 1730,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 50645714,
+          "prepare_pixels_ns": 11715676,
+          "vision_and_row_copy_ns": 2085125335,
+          "total_ns": 2147486725,
+          "patch_assembly_ns": 747943,
+          "projection_ns": 2084240286,
+          "row_assembly_ns": 137106,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "combined-hd72-2-combined",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tv",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.317994132172316,
+        "substitutions": {
+          "scores": 648,
+          "values": 648,
+          "score_full": 0,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2087,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4578,
+          "total": 6666,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2228,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 627,
+          "decode_inner": 1723,
+          "text_decode_inner": 0,
+          "total_inner": 4578
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2855,
+        "decode_ms": 1723,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 48243155,
+          "prepare_pixels_ns": 8887056,
+          "vision_and_row_copy_ns": 2102487534,
+          "total_ns": 2159617745,
+          "patch_assembly_ns": 677446,
+          "projection_ns": 2101623399,
+          "row_assembly_ns": 186689,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "combined-hd72-3-control",
+        "engine": "native",
+        "cap": 128,
+        "flags": {},
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.31640629703179,
+        "substitutions": {
+          "scores": 0,
+          "values": 0,
+          "score_full": 0,
+          "score_tail": 0,
+          "value_tail": 0
+        },
+        "timing_ms": {
+          "load_model": 2071,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4616,
+          "total": 6688,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2256,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 636,
+          "decode_inner": 1724,
+          "text_decode_inner": 0,
+          "total_inner": 4616
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2892,
+        "decode_ms": 1724,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 48470492,
+          "prepare_pixels_ns": 9219344,
+          "vision_and_row_copy_ns": 2128816598,
+          "total_ns": 2186506434,
+          "patch_assembly_ns": 652359,
+          "projection_ns": 2128033134,
+          "row_assembly_ns": 131105,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      }
+    ],
+    "pairs": [],
+    "selection": null,
+    "baseline_options": {
+      "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+    },
+    "matched_128_improvement_ms": 53
+  },
+  "combined_q32": {
+    "package_sha256": "916c767e5931bdbca774775e80e01a0905f41ef52a3871d7191a58d9e00d6414",
+    "source_revision": "89f91d526b86b39701278d3c773e596afd6d6933",
+    "inputs": {
+      "goal-video-batch-reuse-distinct.mp4": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+      "goal-media/decoder.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "goal-media/gemma-4-26B-it-mmproj.gguf": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+      "goal-mtmd-variable-frames": "1442c07cc6a4fdbfd8a4c747235410319fdbb6315964f63ffa8fbda7abaeb0bb"
+    },
+    "expected_prompt_i64_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "threshold_ms": 65,
+    "runs": [
+      {
+        "name": "mixed-hd72-0-control",
+        "engine": "native",
+        "cap": 128,
+        "flags": {},
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.408856237307191,
+        "substitutions": {
+          "scores": 0,
+          "values": 0,
+          "score_full": 0,
+          "score_tail": 0,
+          "value_tail": 0
+        },
+        "timing_ms": {
+          "load_model": 2183,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4613,
+          "total": 6797,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2255,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 633,
+          "decode_inner": 1725,
+          "text_decode_inner": 0,
+          "total_inner": 4613
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2888,
+        "decode_ms": 1725,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 49575287,
+          "prepare_pixels_ns": 12469933,
+          "vision_and_row_copy_ns": 2124401153,
+          "total_ns": 2186446373,
+          "patch_assembly_ns": 729831,
+          "projection_ns": 2123536586,
+          "row_assembly_ns": 134736,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "mixed-hd72-1-combined",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tvq",
+          "A4B_TRIAL_VIDEO_HD72_CUBIN": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/ordered-tiles.cubin",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.303104063961655,
+        "substitutions": {
+          "scores": 1944,
+          "values": 648,
+          "score_full": 1296,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2061,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4542,
+          "total": 6604,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2182,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 637,
+          "decode_inner": 1722,
+          "text_decode_inner": 1,
+          "total_inner": 4542
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2819,
+        "decode_ms": 1722,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 51738795,
+          "prepare_pixels_ns": 12347516,
+          "vision_and_row_copy_ns": 2047945502,
+          "total_ns": 2112031813,
+          "patch_assembly_ns": 712629,
+          "projection_ns": 2047096553,
+          "row_assembly_ns": 136320,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "mixed-hd72-2-combined",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tvq",
+          "A4B_TRIAL_VIDEO_HD72_CUBIN": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/ordered-tiles.cubin",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.4068986708298326,
+        "substitutions": {
+          "scores": 1944,
+          "values": 648,
+          "score_full": 1296,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2167,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4561,
+          "total": 6729,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2209,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 627,
+          "decode_inner": 1724,
+          "text_decode_inner": 0,
+          "total_inner": 4560
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2836,
+        "decode_ms": 1724,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 55497340,
+          "prepare_pixels_ns": 12112682,
+          "vision_and_row_copy_ns": 2071141553,
+          "total_ns": 2138751575,
+          "patch_assembly_ns": 787574,
+          "projection_ns": 2070213243,
+          "row_assembly_ns": 140736,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "mixed-hd72-3-control",
+        "engine": "native",
+        "cap": 128,
+        "flags": {},
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 7.452338706701994,
+        "substitutions": {
+          "scores": 0,
+          "values": 0,
+          "score_full": 0,
+          "score_tail": 0,
+          "value_tail": 0
+        },
+        "timing_ms": {
+          "load_model": 2192,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4646,
+          "total": 6840,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2282,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 633,
+          "decode_inner": 1731,
+          "text_decode_inner": 0,
+          "total_inner": 4646
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2915,
+        "decode_ms": 1731,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 53268885,
+          "prepare_pixels_ns": 12042068,
+          "vision_and_row_copy_ns": 2146251129,
+          "total_ns": 2211562082,
+          "patch_assembly_ns": 762950,
+          "projection_ns": 2145363299,
+          "row_assembly_ns": 124880,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "mixed-hd72-long",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tvq",
+          "A4B_TRIAL_VIDEO_HD72_CUBIN": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/ordered-tiles.cubin",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": true,
+        "blas_trace": false,
+        "fresh_s": 12.396936590783298,
+        "substitutions": {
+          "scores": 1944,
+          "values": 648,
+          "score_full": 1296,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2173,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9714,
+          "total": 11888,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2174,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 630,
+          "decode_inner": 6910,
+          "text_decode_inner": 0,
+          "total_inner": 9714
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2804,
+        "decode_ms": 6910,
+        "matching_prefix": 512,
+        "exact_output": true,
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 49075722,
+          "prepare_pixels_ns": 8835791,
+          "vision_and_row_copy_ns": 2047020902,
+          "total_ns": 2104932415,
+          "patch_assembly_ns": 657207,
+          "projection_ns": 2046230894,
+          "row_assembly_ns": 132801,
+          "direct_patch_frames": 0
+        },
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "mixed-hd72-512-0-native",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tvq",
+          "A4B_TRIAL_VIDEO_HD72_CUBIN": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/ordered-tiles.cubin",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 12.293896451126784,
+        "substitutions": {
+          "scores": 1944,
+          "values": 648,
+          "score_full": 1296,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2048,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9737,
+          "total": 11787,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2198,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 632,
+          "decode_inner": 6907,
+          "text_decode_inner": 0,
+          "total_inner": 9737
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2830,
+        "decode_ms": 6907,
+        "matching_prefix": 512,
+        "exact_output": true,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "verified-hd72-512-0-native-unpaired",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tvq",
+          "A4B_TRIAL_VIDEO_HD72_CUBIN": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/ordered-tiles.cubin",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 12.30119966622442,
+        "substitutions": {
+          "scores": 1944,
+          "values": 648,
+          "score_full": 1296,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2062,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9719,
+          "total": 11782,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2181,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 634,
+          "decode_inner": 6904,
+          "text_decode_inner": 0,
+          "total_inner": 9719
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2815,
+        "decode_ms": 6904,
+        "matching_prefix": 512,
+        "exact_output": true,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "verified-hd72-512-0-native",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tvq",
+          "A4B_TRIAL_VIDEO_HD72_CUBIN": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/ordered-tiles.cubin",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 12.440949952229857,
+        "substitutions": {
+          "scores": 1944,
+          "values": 648,
+          "score_full": 1296,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2181,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9734,
+          "total": 11917,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2196,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 630,
+          "decode_inner": 6908,
+          "text_decode_inner": 0,
+          "total_inner": 9734
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2826,
+        "decode_ms": 6908,
+        "matching_prefix": 512,
+        "exact_output": true,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "verified-hd72-512-0-llama",
+        "engine": "llama",
+        "cap": 512,
+        "flags": {
+          "LD_PRELOAD": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/media-fixed-history.so",
+          "A4B_PINNED_REPLAY_IDS": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/hd72-canonical-512.i32",
+          "A4B_PINNED_IDS_RECEIPT": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/verified-hd72-512-0-llama.observed.i32"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 13.61022409517318,
+        "timing": {
+          "tokens": 512,
+          "first_token_id": 2094,
+          "output_sha256": "f032e545e1a15e3a2a3289aa6ae84c686cae9433370d06517a6bb33c84bac81b",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 30385,
+          "decode_us": 7477922,
+          "vision_prefill_us": 2883611
+        },
+        "vision_prefill_ms": 2883.611,
+        "decode_ms": 7477.922,
+        "matching_prefix": 512,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "verified-hd72-512-1-llama",
+        "engine": "llama",
+        "cap": 512,
+        "flags": {
+          "LD_PRELOAD": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/media-fixed-history.so",
+          "A4B_PINNED_REPLAY_IDS": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/hd72-canonical-512.i32",
+          "A4B_PINNED_IDS_RECEIPT": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/verified-hd72-512-1-llama.observed.i32"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 13.548601482063532,
+        "timing": {
+          "tokens": 512,
+          "first_token_id": 2094,
+          "output_sha256": "f032e545e1a15e3a2a3289aa6ae84c686cae9433370d06517a6bb33c84bac81b",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 30001,
+          "decode_us": 7473659,
+          "vision_prefill_us": 2842160
+        },
+        "vision_prefill_ms": 2842.16,
+        "decode_ms": 7473.659,
+        "matching_prefix": 512,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "verified-hd72-512-1-native",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tvq",
+          "A4B_TRIAL_VIDEO_HD72_CUBIN": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/ordered-tiles.cubin",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 12.645913625601679,
+        "substitutions": {
+          "scores": 1944,
+          "values": 648,
+          "score_full": 1296,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2145,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9784,
+          "total": 11931,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2240,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 628,
+          "decode_inner": 6916,
+          "text_decode_inner": 0,
+          "total_inner": 9784
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2868,
+        "decode_ms": 6916,
+        "matching_prefix": 512,
+        "exact_output": true,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "verified-hd72-512-2-native",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tvq",
+          "A4B_TRIAL_VIDEO_HD72_CUBIN": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/ordered-tiles.cubin",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 12.59977349312976,
+        "substitutions": {
+          "scores": 1944,
+          "values": 648,
+          "score_full": 1296,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2083,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9752,
+          "total": 11836,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2216,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 630,
+          "decode_inner": 6906,
+          "text_decode_inner": 0,
+          "total_inner": 9752
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2846,
+        "decode_ms": 6906,
+        "matching_prefix": 512,
+        "exact_output": true,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "verified-hd72-512-2-llama",
+        "engine": "llama",
+        "cap": 512,
+        "flags": {
+          "LD_PRELOAD": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/media-fixed-history.so",
+          "A4B_PINNED_REPLAY_IDS": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/hd72-canonical-512.i32",
+          "A4B_PINNED_IDS_RECEIPT": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/verified-hd72-512-2-llama.observed.i32"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 13.588736413046718,
+        "timing": {
+          "tokens": 512,
+          "first_token_id": 2094,
+          "output_sha256": "f032e545e1a15e3a2a3289aa6ae84c686cae9433370d06517a6bb33c84bac81b",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 29316,
+          "decode_us": 7483510,
+          "vision_prefill_us": 2855900
+        },
+        "vision_prefill_ms": 2855.9,
+        "decode_ms": 7483.51,
+        "matching_prefix": 512,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "verified-hd72-16-0-native",
+        "engine": "native",
+        "cap": 16,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tvq",
+          "A4B_TRIAL_VIDEO_HD72_CUBIN": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/ordered-tiles.cubin",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 5.8958505117334425,
+        "substitutions": {
+          "scores": 1944,
+          "values": 648,
+          "score_full": 1296,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2131,
+          "prompt_prep": 1,
+          "scheduler": 1,
+          "backend_setup": 3,
+          "decode_setup": 1,
+          "generate": 3115,
+          "total": 5254,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2223,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 654,
+          "decode_inner": 227,
+          "text_decode_inner": 0,
+          "total_inner": 3104
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2877,
+        "decode_ms": 227,
+        "matching_prefix": 16,
+        "exact_output": true,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      },
+      {
+        "name": "verified-hd72-16-0-llama",
+        "engine": "llama",
+        "cap": 16,
+        "flags": {
+          "LD_PRELOAD": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/media-fixed-history.so",
+          "A4B_PINNED_REPLAY_IDS": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/hd72-canonical-16.i32",
+          "A4B_PINNED_IDS_RECEIPT": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/verified-hd72-16-0-llama.observed.i32"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 6.315289632882923,
+        "timing": {
+          "tokens": 16,
+          "first_token_id": 2094,
+          "output_sha256": "0e040167f4755b7fb62661d9df9ef95fc5d7eea601d173e51219ccfd0fbfb0d8",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 30225,
+          "decode_us": 223796,
+          "vision_prefill_us": 2841476
+        },
+        "vision_prefill_ms": 2841.476,
+        "decode_ms": 223.796,
+        "matching_prefix": 16,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      },
+      {
+        "name": "verified-hd72-16-1-llama",
+        "engine": "llama",
+        "cap": 16,
+        "flags": {
+          "LD_PRELOAD": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/media-fixed-history.so",
+          "A4B_PINNED_REPLAY_IDS": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/hd72-canonical-16.i32",
+          "A4B_PINNED_IDS_RECEIPT": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/verified-hd72-16-1-llama.observed.i32"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 6.552623006049544,
+        "timing": {
+          "tokens": 16,
+          "first_token_id": 2094,
+          "output_sha256": "0e040167f4755b7fb62661d9df9ef95fc5d7eea601d173e51219ccfd0fbfb0d8",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 30716,
+          "decode_us": 224041,
+          "vision_prefill_us": 2843176
+        },
+        "vision_prefill_ms": 2843.176,
+        "decode_ms": 224.041,
+        "matching_prefix": 16,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      },
+      {
+        "name": "verified-hd72-16-1-native",
+        "engine": "native",
+        "cap": 16,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tvq",
+          "A4B_TRIAL_VIDEO_HD72_CUBIN": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/ordered-tiles.cubin",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 5.803012519143522,
+        "substitutions": {
+          "scores": 1944,
+          "values": 648,
+          "score_full": 1296,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2062,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 3006,
+          "total": 5069,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2158,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 633,
+          "decode_inner": 215,
+          "text_decode_inner": 0,
+          "total_inner": 3006
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2791,
+        "decode_ms": 215,
+        "matching_prefix": 16,
+        "exact_output": true,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      },
+      {
+        "name": "verified-hd72-16-2-native",
+        "engine": "native",
+        "cap": 16,
+        "flags": {
+          "A4B_TRIAL_VIDEO_WIDE_HD72": "tvq",
+          "A4B_TRIAL_VIDEO_HD72_CUBIN": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/ordered-tiles.cubin",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 5.959526367019862,
+        "substitutions": {
+          "scores": 1944,
+          "values": 648,
+          "score_full": 1296,
+          "score_tail": 648,
+          "value_tail": 648
+        },
+        "timing_ms": {
+          "load_model": 2199,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 3025,
+          "total": 5225,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2184,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 627,
+          "decode_inner": 214,
+          "text_decode_inner": 0,
+          "total_inner": 3025
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2811,
+        "decode_ms": 214,
+        "matching_prefix": 16,
+        "exact_output": true,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      },
+      {
+        "name": "verified-hd72-16-2-llama",
+        "engine": "llama",
+        "cap": 16,
+        "flags": {
+          "LD_PRELOAD": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/media-fixed-history.so",
+          "A4B_PINNED_REPLAY_IDS": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/hd72-canonical-16.i32",
+          "A4B_PINNED_IDS_RECEIPT": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/verified-hd72-16-2-llama.observed.i32"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 6.642751336097717,
+        "timing": {
+          "tokens": 16,
+          "first_token_id": 2094,
+          "output_sha256": "0e040167f4755b7fb62661d9df9ef95fc5d7eea601d173e51219ccfd0fbfb0d8",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 30953,
+          "decode_us": 223152,
+          "vision_prefill_us": 2853255
+        },
+        "vision_prefill_ms": 2853.255,
+        "decode_ms": 223.152,
+        "matching_prefix": 16,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      }
+    ],
+    "pairs": [
+      {
+        "cap": 512,
+        "rep": 0,
+        "native": "verified-hd72-512-0-native",
+        "llama": "verified-hd72-512-0-llama"
+      },
+      {
+        "cap": 512,
+        "rep": 1,
+        "native": "verified-hd72-512-1-native",
+        "llama": "verified-hd72-512-1-llama"
+      },
+      {
+        "cap": 512,
+        "rep": 2,
+        "native": "verified-hd72-512-2-native",
+        "llama": "verified-hd72-512-2-llama"
+      },
+      {
+        "cap": 16,
+        "rep": 0,
+        "native": "verified-hd72-16-0-native",
+        "llama": "verified-hd72-16-0-llama"
+      },
+      {
+        "cap": 16,
+        "rep": 1,
+        "native": "verified-hd72-16-1-native",
+        "llama": "verified-hd72-16-1-llama"
+      },
+      {
+        "cap": 16,
+        "rep": 2,
+        "native": "verified-hd72-16-2-native",
+        "llama": "verified-hd72-16-2-llama"
+      }
+    ],
+    "selection": {
+      "flags": {
+        "A4B_TRIAL_VIDEO_WIDE_HD72": "tvq",
+        "A4B_TRIAL_VIDEO_HD72_CUBIN": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/ordered-tiles.cubin",
+        "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+      },
+      "long_output_exact": true
+    },
+    "baseline_options": {
+      "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+    },
+    "matched_128_improvement_ms": 74,
+    "pinned_replay_observer_sha256": "21e75e357af66eab944eb7a1648d55c290acc5c7c81d1d9e607748f66348e64a"
+  },
+  "paired_summary": {
+    "16": {
+      "vision_prefill_ms": {
+        "median_native": 2811,
+        "median_pinned": 2843.176,
+        "native_wins": 2
+      },
+      "decode_ms": {
+        "median_native": 215,
+        "median_pinned": 223.796,
+        "native_wins": 2
+      },
+      "fresh_s": {
+        "median_native": 5.8958505117334425,
+        "median_pinned": 6.552623006049544,
+        "native_wins": 3
+      }
+    },
+    "512": {
+      "vision_prefill_ms": {
+        "median_native": 2846,
+        "median_pinned": 2855.9,
+        "native_wins": 2
+      },
+      "decode_ms": {
+        "median_native": 6908,
+        "median_pinned": 7477.922,
+        "native_wins": 3
+      },
+      "fresh_s": {
+        "median_native": 12.59977349312976,
+        "median_pinned": 13.588736413046718,
+        "native_wins": 3
+      }
+    }
+  },
+  "scope": "Glowworm GB10, retained package plus exact standalone kernel substitutions. The native and pinned processes used the same verified Q4_0 decoder, vision projector, raw 24-frame clip, expanded 1,747-position prompt, F16 KV layout, requested context and frozen native output IDs. The pinned fixed-history observer executes its original sampler, returns the same output IDs, and bypasses the media driver's early end-token check for replayed tokens so both engines reach the same cap.",
+  "tile_replay_scope": "Three full/tail offsets from the 567-patch shape, 16 heads, four rotating repetitions. Comparisons are bitwise against the existing ordered FP32 score and value code. These are deterministic synthetic CUDA tensors.",
+  "production_scope": "The native generator has the 32-query program and a model-independent launch choice for four-frame HD72 input. The matched-history pairs used diagnostic interposition. The native package screen exercised the generated CLI opt-in directly and preserved all 512 frozen output IDs.",
+  "canonical_artifacts": {
+    "compiler": "NVCC 13.2.86",
+    "source_manifest_sha256": "aa170bee2dd5e4ac1da8f800bca6b4042e28d21a96949cbb5f53b52a07fe0aa2",
+    "artifacts": {
+      "inference_cuda_kernels.ptx": "5e9ee2e2e2c9e9b64a201e78c8d208d012e8f2f96dfd71b11b727793980dadc0",
+      "inference_cuda_kernels.fatbin": "7be3ff251e1718a875df573fbfa3cbedb9e1416e489b25c74f186a2eabe8dfa3",
+      "inference_cuda_kernels_sm89.cubin": "f24b87ab1b58424db9303371e362a8793846d6ea7d40b6e8a9425dd2d08b1c8b"
+    },
+    "checks": [
+      "Native and quant source freshness checks passed",
+      "Q32 export confirmed in the portable PTX, fatbin and SM89 cubin"
+    ]
+  },
+  "native_package_screen": {
+    "package_sha256": "bcbe5d6b5cb4ef18943a39f0adc7a88b31e01f31f2e486fc7aa2c6f2fa156e1c",
+    "source_revision": "41fba9fd6683f17784a7db045ae1ed868ad31a1b",
+    "inputs": {
+      "goal-video-batch-reuse-distinct.mp4": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+      "goal-media/decoder.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "goal-media/gemma-4-26B-it-mmproj.gguf": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+      "goal-mtmd-variable-frames": "1442c07cc6a4fdbfd8a4c747235410319fdbb6315964f63ffa8fbda7abaeb0bb"
+    },
+    "expected_prompt_i64_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "threshold_ms": 65,
+    "runs": [
+      {
+        "name": "integrated-control",
+        "engine": "native",
+        "cap": 512,
+        "flags": {},
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 12.539083953946829,
+        "timing_ms": {
+          "load_model": 2064,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9758,
+          "total": 11824,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2223,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 630,
+          "decode_inner": 6905,
+          "text_decode_inner": 0,
+          "total_inner": 9758
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2853,
+        "decode_ms": 6905,
+        "matching_prefix": 512,
+        "exact_output": true,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "integrated-long",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 12.451722237747163,
+        "timing_ms": {
+          "load_model": 2186,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9704,
+          "total": 11892,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2173,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 632,
+          "decode_inner": 6899,
+          "text_decode_inner": 0,
+          "total_inner": 9704
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2805,
+        "decode_ms": 6899,
+        "matching_prefix": 512,
+        "exact_output": true,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      }
+    ],
+    "pairs": [],
+    "selection": null,
+    "baseline_options": {
+      "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+    },
+    "dispatch_expected": {
+      "antfly_sdpa_f32_hd72_scores_q32k32": 1296,
+      "antfly_sdpa_f32_hd72_scores_q64k32": 648,
+      "antfly_sdpa_f32_hd72_values_ordered_q8": 1944
+    },
+    "dispatch_traces": [
+      {
+        "run": {
+          "name": "observe-native-dispatch",
+          "engine": "native",
+          "cap": 1,
+          "flags": {
+            "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+            "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+          },
+          "phase_trace": true,
+          "blas_trace": true,
+          "fresh_s": 8.010248725768179,
+          "timing_ms": {
+            "load_model": 2439,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 2926,
+            "total": 5366,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 2286,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 639,
+            "decode_inner": 1,
+            "text_decode_inner": 0,
+            "total_inner": 2926
+          },
+          "raw_prompt_positions": 21,
+          "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+          "vision_prefill_ms": 2925,
+          "decode_ms": 1,
+          "matching_prefix": 1,
+          "exact_output": true,
+          "phases": {
+            "frames": 24,
+            "decoded": 96,
+            "batches": 6,
+            "demux_decode_delivery_ns": 47813017,
+            "prepare_pixels_ns": 11693264,
+            "vision_and_row_copy_ns": 2159248063,
+            "total_ns": 2218754344,
+            "patch_assembly_ns": 800782,
+            "projection_ns": 2158280817,
+            "row_assembly_ns": 166464,
+            "direct_patch_frames": 0
+          },
+          "expanded_prompt_positions": 1747,
+          "expanded_prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "output_sha256": "3e6b4490ecdc947e52bb9d4d9d9e75b3799d48a956dbb7579f926caf4c883d6d"
+        },
+        "native_dispatch_counts": {
+          "antfly_sdpa_f32_hd72_scores_q32k32": 128,
+          "antfly_sdpa_f32_hd72_values_ordered_q8": 191,
+          "antfly_sdpa_f32_hd72_scores_q64k32": 64
+        },
+        "diagnostics": [
+          "Number of incomplete CUPTI events dropped: 7344. Incomplete events appear when GPU timestamp information have not been retrieved at the time the profiling session was stopped.",
+          "Hardware tracing used for CUDA tracing."
+        ]
+      },
+      {
+        "run": {
+          "name": "observe-native-dispatch-flushed",
+          "engine": "native",
+          "cap": 1,
+          "flags": {
+            "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+            "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+          },
+          "phase_trace": true,
+          "blas_trace": true,
+          "fresh_s": 7.599242583848536,
+          "timing_ms": {
+            "load_model": 2314,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 2944,
+            "total": 5259,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 2306,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 638,
+            "decode_inner": 0,
+            "text_decode_inner": 0,
+            "total_inner": 2944
+          },
+          "raw_prompt_positions": 21,
+          "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+          "vision_prefill_ms": 2944,
+          "decode_ms": 0,
+          "matching_prefix": 1,
+          "exact_output": true,
+          "phases": {
+            "frames": 24,
+            "decoded": 96,
+            "batches": 6,
+            "demux_decode_delivery_ns": 49303473,
+            "prepare_pixels_ns": 11186420,
+            "vision_and_row_copy_ns": 2171206531,
+            "total_ns": 2231696424,
+            "patch_assembly_ns": 656607,
+            "projection_ns": 2170400468,
+            "row_assembly_ns": 149456,
+            "direct_patch_frames": 0
+          },
+          "expanded_prompt_positions": 1747,
+          "expanded_prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "output_sha256": "3e6b4490ecdc947e52bb9d4d9d9e75b3799d48a956dbb7579f926caf4c883d6d"
+        },
+        "native_dispatch_counts": {},
+        "diagnostics": [
+          "Number of incomplete CUPTI events dropped: 8128. Incomplete events appear when GPU timestamp information have not been retrieved at the time the profiling session was stopped.",
+          "Hardware tracing used for CUDA tracing."
+        ]
+      },
+      {
+        "run": {
+          "name": "observe-native-dispatch-software",
+          "engine": "native",
+          "cap": 1,
+          "flags": {
+            "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+            "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+          },
+          "phase_trace": true,
+          "blas_trace": true,
+          "fresh_s": 7.624627840239555,
+          "timing_ms": {
+            "load_model": 2308,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 2903,
+            "total": 5211,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 2270,
+            "runtime_prepare_inner": 1,
+            "prefill_inner": 632,
+            "decode_inner": 0,
+            "text_decode_inner": 0,
+            "total_inner": 2903
+          },
+          "raw_prompt_positions": 21,
+          "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+          "vision_prefill_ms": 2902,
+          "decode_ms": 0,
+          "matching_prefix": 1,
+          "exact_output": true,
+          "phases": {
+            "frames": 24,
+            "decoded": 96,
+            "batches": 6,
+            "demux_decode_delivery_ns": 47980612,
+            "prepare_pixels_ns": 11034915,
+            "vision_and_row_copy_ns": 2144228418,
+            "total_ns": 2203243945,
+            "patch_assembly_ns": 648462,
+            "projection_ns": 2143428549,
+            "row_assembly_ns": 151407,
+            "direct_patch_frames": 0
+          },
+          "expanded_prompt_positions": 1747,
+          "expanded_prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "output_sha256": "3e6b4490ecdc947e52bb9d4d9d9e75b3799d48a956dbb7579f926caf4c883d6d"
+        },
+        "native_dispatch_counts": {
+          "antfly_sdpa_f32_hd72_scores_q32k32": 360,
+          "antfly_sdpa_f32_hd72_values_ordered_q8": 540,
+          "antfly_sdpa_f32_hd72_scores_q64k32": 180
+        },
+        "diagnostics": [
+          "Number of incomplete CUPTI events dropped: 6022. Incomplete events appear when GPU timestamp information have not been retrieved at the time the profiling session was stopped.",
+          "Hardware tracing used for CUDA tracing."
+        ]
+      }
+    ],
+    "same_package_improvement_ms": 48,
+    "scope": "Untraced same-package full 512-output screen on the 24-distinct-frame clip. Nix Zig 0.17 ReleaseFast CUDA package built all 28 steps. The CLI used the generated CUDA artifacts directly. Three one-output Nsight runs captured subsets of dispatches and confirmed the expected expanded prompt and first output ID. Truncated traces verify launch presence. The 48 ms same-package improvement was subsequently compared directly with pinned llama.cpp because the remaining gap was narrow."
+  },
+  "native_package_pinned_pairs": {
+    "package_sha256": "bcbe5d6b5cb4ef18943a39f0adc7a88b31e01f31f2e486fc7aa2c6f2fa156e1c",
+    "source_revision": "41fba9fd6683f17784a7db045ae1ed868ad31a1b",
+    "inputs": {
+      "goal-video-batch-reuse-distinct.mp4": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+      "goal-media/decoder.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "goal-media/gemma-4-26B-it-mmproj.gguf": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+      "goal-mtmd-variable-frames": "1442c07cc6a4fdbfd8a4c747235410319fdbb6315964f63ffa8fbda7abaeb0bb"
+    },
+    "expected_prompt_i64_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "runs": [
+      {
+        "name": "pinned-screen-512-0-native",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 12.47664259141311,
+        "timing_ms": {
+          "load_model": 2217,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9731,
+          "total": 11949,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2202,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 627,
+          "decode_inner": 6902,
+          "text_decode_inner": 0,
+          "total_inner": 9731
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2829,
+        "decode_ms": 6902,
+        "matching_prefix": 512,
+        "exact_output": true,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "pinned-screen-512-0-llama",
+        "engine": "llama",
+        "cap": 512,
+        "flags": {
+          "LD_PRELOAD": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/media-fixed-history.so",
+          "A4B_PINNED_REPLAY_IDS": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-hd72-integrated/pinned-screen-512.i32",
+          "A4B_PINNED_IDS_RECEIPT": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-hd72-integrated/pinned-screen-512-0-llama.observed.i32"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 13.856250975281,
+        "timing": {
+          "tokens": 512,
+          "first_token_id": 2094,
+          "output_sha256": "f032e545e1a15e3a2a3289aa6ae84c686cae9433370d06517a6bb33c84bac81b",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 29622,
+          "decode_us": 7466075,
+          "vision_prefill_us": 2837582
+        },
+        "vision_prefill_ms": 2837.582,
+        "decode_ms": 7466.075,
+        "matching_prefix": 512,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "pinned-screen-512-1-llama",
+        "engine": "llama",
+        "cap": 512,
+        "flags": {
+          "LD_PRELOAD": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/media-fixed-history.so",
+          "A4B_PINNED_REPLAY_IDS": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-hd72-integrated/pinned-screen-512.i32",
+          "A4B_PINNED_IDS_RECEIPT": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-hd72-integrated/pinned-screen-512-1-llama.observed.i32"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 13.883695502765477,
+        "timing": {
+          "tokens": 512,
+          "first_token_id": 2094,
+          "output_sha256": "f032e545e1a15e3a2a3289aa6ae84c686cae9433370d06517a6bb33c84bac81b",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 29571,
+          "decode_us": 7477812,
+          "vision_prefill_us": 2840531
+        },
+        "vision_prefill_ms": 2840.531,
+        "decode_ms": 7477.812,
+        "matching_prefix": 512,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "pinned-screen-512-1-native",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 12.58492811024189,
+        "timing_ms": {
+          "load_model": 2080,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9755,
+          "total": 11836,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2204,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 635,
+          "decode_inner": 6916,
+          "text_decode_inner": 0,
+          "total_inner": 9755
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2839,
+        "decode_ms": 6916,
+        "matching_prefix": 512,
+        "exact_output": true,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "pinned-screen-512-2-native",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 12.460269803646952,
+        "timing_ms": {
+          "load_model": 2217,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9686,
+          "total": 11905,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2147,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 637,
+          "decode_inner": 6902,
+          "text_decode_inner": 0,
+          "total_inner": 9686
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2784,
+        "decode_ms": 6902,
+        "matching_prefix": 512,
+        "exact_output": true,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "pinned-screen-512-2-llama",
+        "engine": "llama",
+        "cap": 512,
+        "flags": {
+          "LD_PRELOAD": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/media-fixed-history.so",
+          "A4B_PINNED_REPLAY_IDS": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-hd72-integrated/pinned-screen-512.i32",
+          "A4B_PINNED_IDS_RECEIPT": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-hd72-integrated/pinned-screen-512-2-llama.observed.i32"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 13.609922477975488,
+        "timing": {
+          "tokens": 512,
+          "first_token_id": 2094,
+          "output_sha256": "f032e545e1a15e3a2a3289aa6ae84c686cae9433370d06517a6bb33c84bac81b",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 30142,
+          "decode_us": 7459453,
+          "vision_prefill_us": 2859892
+        },
+        "vision_prefill_ms": 2859.892,
+        "decode_ms": 7459.453,
+        "matching_prefix": 512,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      },
+      {
+        "name": "pinned-screen-16-0-native",
+        "engine": "native",
+        "cap": 16,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 5.907781925983727,
+        "timing_ms": {
+          "load_model": 2145,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 3028,
+          "total": 5175,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2165,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 643,
+          "decode_inner": 220,
+          "text_decode_inner": 0,
+          "total_inner": 3028
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2808,
+        "decode_ms": 220,
+        "matching_prefix": 16,
+        "exact_output": true,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      },
+      {
+        "name": "pinned-screen-16-0-llama",
+        "engine": "llama",
+        "cap": 16,
+        "flags": {
+          "LD_PRELOAD": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/media-fixed-history.so",
+          "A4B_PINNED_REPLAY_IDS": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-hd72-integrated/pinned-screen-16.i32",
+          "A4B_PINNED_IDS_RECEIPT": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-hd72-integrated/pinned-screen-16-0-llama.observed.i32"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 6.415797980967909,
+        "timing": {
+          "tokens": 16,
+          "first_token_id": 2094,
+          "output_sha256": "0e040167f4755b7fb62661d9df9ef95fc5d7eea601d173e51219ccfd0fbfb0d8",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 29365,
+          "decode_us": 223044,
+          "vision_prefill_us": 2866480
+        },
+        "vision_prefill_ms": 2866.48,
+        "decode_ms": 223.044,
+        "matching_prefix": 16,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      },
+      {
+        "name": "pinned-screen-16-1-llama",
+        "engine": "llama",
+        "cap": 16,
+        "flags": {
+          "LD_PRELOAD": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/media-fixed-history.so",
+          "A4B_PINNED_REPLAY_IDS": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-hd72-integrated/pinned-screen-16.i32",
+          "A4B_PINNED_IDS_RECEIPT": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-hd72-integrated/pinned-screen-16-1-llama.observed.i32"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 6.357253593858331,
+        "timing": {
+          "tokens": 16,
+          "first_token_id": 2094,
+          "output_sha256": "0e040167f4755b7fb62661d9df9ef95fc5d7eea601d173e51219ccfd0fbfb0d8",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 30498,
+          "decode_us": 223652,
+          "vision_prefill_us": 2858420
+        },
+        "vision_prefill_ms": 2858.42,
+        "decode_ms": 223.652,
+        "matching_prefix": 16,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      },
+      {
+        "name": "pinned-screen-16-1-native",
+        "engine": "native",
+        "cap": 16,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 6.009666029829532,
+        "timing_ms": {
+          "load_model": 2237,
+          "prompt_prep": 1,
+          "scheduler": 1,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 3065,
+          "total": 5308,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2192,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 635,
+          "decode_inner": 228,
+          "text_decode_inner": 0,
+          "total_inner": 3055
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2827,
+        "decode_ms": 228,
+        "matching_prefix": 16,
+        "exact_output": true,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      },
+      {
+        "name": "pinned-screen-16-2-native",
+        "engine": "native",
+        "cap": 16,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 5.94811292598024,
+        "timing_ms": {
+          "load_model": 2221,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 3005,
+          "total": 5227,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2156,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 635,
+          "decode_inner": 214,
+          "text_decode_inner": 0,
+          "total_inner": 3005
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2791,
+        "decode_ms": 214,
+        "matching_prefix": 16,
+        "exact_output": true,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      },
+      {
+        "name": "pinned-screen-16-2-llama",
+        "engine": "llama",
+        "cap": 16,
+        "flags": {
+          "LD_PRELOAD": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-video-layer-mask/media-fixed-history.so",
+          "A4B_PINNED_REPLAY_IDS": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-hd72-integrated/pinned-screen-16.i32",
+          "A4B_PINNED_IDS_RECEIPT": "/home/ajroetker/antfly/.benchmark-results/a4b/goal-current-cuda-hd72-integrated/pinned-screen-16-2-llama.observed.i32"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 6.356490885838866,
+        "timing": {
+          "tokens": 16,
+          "first_token_id": 2094,
+          "output_sha256": "0e040167f4755b7fb62661d9df9ef95fc5d7eea601d173e51219ccfd0fbfb0d8",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 30001,
+          "decode_us": 223557,
+          "vision_prefill_us": 2874966
+        },
+        "vision_prefill_ms": 2874.966,
+        "decode_ms": 223.557,
+        "matching_prefix": 16,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      }
+    ],
+    "pairs": [
+      {
+        "cap": 512,
+        "rep": 0,
+        "native": "pinned-screen-512-0-native",
+        "llama": "pinned-screen-512-0-llama",
+        "native_advantage": {
+          "vision_prefill_ms": 8.58199999999988,
+          "decode_ms": 564.0749999999998,
+          "fresh_s": 1.3796083838678896
+        }
+      },
+      {
+        "cap": 512,
+        "rep": 1,
+        "native": "pinned-screen-512-1-native",
+        "llama": "pinned-screen-512-1-llama",
+        "native_advantage": {
+          "vision_prefill_ms": 1.530999999999949,
+          "decode_ms": 561.8119999999999,
+          "fresh_s": 1.2987673925235868
+        }
+      },
+      {
+        "cap": 512,
+        "rep": 2,
+        "native": "pinned-screen-512-2-native",
+        "llama": "pinned-screen-512-2-llama",
+        "native_advantage": {
+          "vision_prefill_ms": 75.89199999999983,
+          "decode_ms": 557.4530000000004,
+          "fresh_s": 1.1496526743285358
+        }
+      },
+      {
+        "cap": 16,
+        "rep": 0,
+        "native": "pinned-screen-16-0-native",
+        "llama": "pinned-screen-16-0-llama",
+        "native_advantage": {
+          "vision_prefill_ms": 58.48000000000002,
+          "decode_ms": 3.044000000000011,
+          "fresh_s": 0.5080160549841821
+        }
+      },
+      {
+        "cap": 16,
+        "rep": 1,
+        "native": "pinned-screen-16-1-native",
+        "llama": "pinned-screen-16-1-llama",
+        "native_advantage": {
+          "vision_prefill_ms": 31.420000000000073,
+          "decode_ms": -4.348000000000013,
+          "fresh_s": 0.34758756402879953
+        }
+      },
+      {
+        "cap": 16,
+        "rep": 2,
+        "native": "pinned-screen-16-2-native",
+        "llama": "pinned-screen-16-2-llama",
+        "native_advantage": {
+          "vision_prefill_ms": 83.9659999999999,
+          "decode_ms": 9.556999999999988,
+          "fresh_s": 0.4083779598586261
+        }
+      }
+    ],
+    "selection": null,
+    "baseline_options": {
+      "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+    },
+    "expanded_prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "baseline_candidate_pilot_ms": 48,
+    "pinned_replay_observer_sha256": "21e75e357af66eab944eb7a1648d55c290acc5c7c81d1d9e607748f66348e64a",
+    "paired_summary": {
+      "16": {
+        "vision_prefill_ms": {
+          "native_median": 2808,
+          "pinned_median": 2866.48,
+          "native_wins": 3
+        },
+        "decode_ms": {
+          "native_median": 220,
+          "pinned_median": 223.557,
+          "native_wins": 2
+        },
+        "fresh_s": {
+          "native_median": 5.94811292598024,
+          "pinned_median": 6.357253593858331,
+          "native_wins": 3
+        }
+      },
+      "512": {
+        "vision_prefill_ms": {
+          "native_median": 2829,
+          "pinned_median": 2840.531,
+          "native_wins": 3
+        },
+        "decode_ms": {
+          "native_median": 6902,
+          "pinned_median": 7466.075,
+          "native_wins": 3
+        },
+        "fresh_s": {
+          "native_median": 12.47664259141311,
+          "pinned_median": 13.856250975281,
+          "native_wins": 3
+        }
+      }
+    },
+    "scope": "Three alternating untraced process pairs at each output cap on GB10, with SHA-verified Q4_0 decoder, projector and 24-frame clip. Antfly generated naturally on the opt-in packaged tile path. Pinned llama.cpp ran its ordinary sampler and fixed output replay, with an independent little-endian output receipt. Both engines processed identical expanded prompt IDs. The third 16-output pair was a separate narrow confirmation after the second run lost decode by 4.348 ms."
+  },
+  "stock_policy_screen": {
+    "package_sha256": "bcbe5d6b5cb4ef18943a39f0adc7a88b31e01f31f2e486fc7aa2c6f2fa156e1c",
+    "source_revision": "41fba9fd6683f17784a7db045ae1ed868ad31a1b",
+    "inputs": {
+      "goal-video-batch-reuse-distinct.mp4": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+      "goal-media/decoder.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "goal-media/gemma-4-26B-it-mmproj.gguf": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+      "goal-mtmd-variable-frames": "1442c07cc6a4fdbfd8a4c747235410319fdbb6315964f63ffa8fbda7abaeb0bb"
+    },
+    "expected_prompt_i64_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "runs": [
+      {
+        "name": "default-screen-ordinary",
+        "engine": "native",
+        "cap": 128,
+        "flags": {},
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 9.579377838876098,
+        "timing_ms": {
+          "load_model": 1879,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 7099,
+          "total": 8979,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2577,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2035,
+          "decode_inner": 2487,
+          "text_decode_inner": 0,
+          "total_inner": 7099
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4612,
+        "decode_ms": 2487,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "e39484d46e37bceb5d86d274b51bc982fe9d45eb3e03edb4079936b0a64b0802"
+      },
+      {
+        "name": "default-screen-vision-only",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 9.66163117904216,
+        "timing_ms": {
+          "load_model": 1984,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 7077,
+          "total": 9062,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2549,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2040,
+          "decode_inner": 2488,
+          "text_decode_inner": 0,
+          "total_inner": 7077
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4589,
+        "decode_ms": 2488,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "e39484d46e37bceb5d86d274b51bc982fe9d45eb3e03edb4079936b0a64b0802"
+      },
+      {
+        "name": "default-screen-vision-only-896",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 9.569043616764247,
+        "timing_ms": {
+          "load_model": 1886,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 7016,
+          "total": 8904,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2486,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2041,
+          "decode_inner": 2489,
+          "text_decode_inner": 0,
+          "total_inner": 7016
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4527,
+        "decode_ms": 2489,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "e39484d46e37bceb5d86d274b51bc982fe9d45eb3e03edb4079936b0a64b0802"
+      },
+      {
+        "name": "default-screen-vision-serial-896",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 16.590311319567263,
+        "timing_ms": {
+          "load_model": 1883,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 14176,
+          "total": 16060,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2533,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2043,
+          "decode_inner": 9599,
+          "text_decode_inner": 0,
+          "total_inner": 14175
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4576,
+        "decode_ms": 9599,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "e39484d46e37bceb5d86d274b51bc982fe9d45eb3e03edb4079936b0a64b0802"
+      },
+      {
+        "name": "default-screen-qualified",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 8.43313488131389,
+        "timing_ms": {
+          "load_model": 2194,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 5619,
+          "total": 7814,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2168,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 633,
+          "decode_inner": 2817,
+          "text_decode_inner": 0,
+          "total_inner": 5618
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2801,
+        "decode_ms": 2817,
+        "matching_prefix": 85,
+        "exact_output": false,
+        "output_sha256": "3ca4ba63281cfc515a9177a8d0aa1ba6d9c3270d27560e52f2a46e264d8f4fef"
+      }
+    ],
+    "selection": null,
+    "baseline_options": {
+      "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+    },
+    "conditions": {
+      "ordinary": {
+        "flags": {},
+        "explicit_chunk_896": false
+      },
+      "vision-only": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "explicit_chunk_896": false
+      },
+      "vision-only-896": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "explicit_chunk_896": true
+      },
+      "vision-serial-896": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0"
+        },
+        "explicit_chunk_896": true
+      },
+      "qualified": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both"
+        },
+        "explicit_chunk_896": true
+      }
+    },
+    "raw_prompt_contract": "Each launch uses the same video fixture and CLI prompt string. The ordinary arm clears runtime overrides and uses the CLI's default prompt chunk. All arms request JSON token receipts.",
+    "scope": "One launch per runtime option at 128 outputs. The ordinary run clears environment overrides. Vision-only variants enable the two tile/projection switches. The final qualified reconstruction on this first screen omitted inherited graph and split configuration, so use the separate true qualified control for exactness."
+  },
+  "qualified_policy_screen": {
+    "package_sha256": "bcbe5d6b5cb4ef18943a39f0adc7a88b31e01f31f2e486fc7aa2c6f2fa156e1c",
+    "source_revision": "41fba9fd6683f17784a7db045ae1ed868ad31a1b",
+    "inputs": {
+      "goal-video-batch-reuse-distinct.mp4": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+      "goal-media/decoder.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "goal-media/gemma-4-26B-it-mmproj.gguf": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+      "goal-mtmd-variable-frames": "1442c07cc6a4fdbfd8a4c747235410319fdbb6315964f63ffa8fbda7abaeb0bb"
+    },
+    "expected_prompt_i64_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "runs": [
+      {
+        "name": "default-screen-qualified",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 7.3709549233317375,
+        "timing_ms": {
+          "load_model": 2130,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4522,
+          "total": 6653,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2154,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 640,
+          "decode_inner": 1727,
+          "text_decode_inner": 0,
+          "total_inner": 4521
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2794,
+        "decode_ms": 1727,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "default-screen-no-capture",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 7.701536800246686,
+        "timing_ms": {
+          "load_model": 2195,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4767,
+          "total": 6964,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2159,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 635,
+          "decode_inner": 1973,
+          "text_decode_inner": 0,
+          "total_inner": 4767
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2794,
+        "decode_ms": 1973,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "default-screen-ordinary-chunk",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 7.697831594850868,
+        "timing_ms": {
+          "load_model": 2205,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4786,
+          "total": 6993,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2180,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 630,
+          "decode_inner": 1976,
+          "text_decode_inner": 0,
+          "total_inner": 4786
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2810,
+        "decode_ms": 1976,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "default-screen-without-split32",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 7.736572155728936,
+        "timing_ms": {
+          "load_model": 2227,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4826,
+          "total": 7054,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2217,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 637,
+          "decode_inner": 1972,
+          "text_decode_inner": 0,
+          "total_inner": 4826
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2854,
+        "decode_ms": 1972,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "5b62ab3b3e4d7117c57235cd6fc6dea3820390ea612b0d6ac3942962c31174cf"
+      },
+      {
+        "name": "default-screen-without-f16-warp",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 8.258939357008785,
+        "timing_ms": {
+          "load_model": 2252,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 5251,
+          "total": 7505,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2136,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 635,
+          "decode_inner": 2480,
+          "text_decode_inner": 0,
+          "total_inner": 5251
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2771,
+        "decode_ms": 2480,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "default-screen-no-capture-512",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 13.331766637042165,
+        "timing_ms": {
+          "load_model": 2105,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 10714,
+          "total": 12820,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2198,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 644,
+          "decode_inner": 7872,
+          "text_decode_inner": 0,
+          "total_inner": 10714
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2842,
+        "decode_ms": 7872,
+        "matching_prefix": 512,
+        "exact_output": true,
+        "output_sha256": "14aa6ea245a04ca3b73ef99426c20836edf504fba643b505c0713cc4b6103d21"
+      }
+    ],
+    "selection": null,
+    "baseline_options": {
+      "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+    },
+    "conditions": {
+      "qualified": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "explicit_chunk_896": true
+      },
+      "no-capture": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "explicit_chunk_896": true
+      },
+      "ordinary-chunk": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "explicit_chunk_896": false
+      },
+      "without-split32": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "explicit_chunk_896": true
+      },
+      "without-f16-warp": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "explicit_chunk_896": true
+      }
+    },
+    "raw_prompt_contract": "Each launch uses the same video fixture and CLI prompt string. Trials reduce the verified runtime flags and test the automatic chunk size. All arms request JSON token receipts.",
+    "scope": "Policy checks start with the complete exact-history CUDA profile. Each arm changes only the listed options. Runtime graph capture is removed for the follow-up arms. Removing the forced 32-key split or the F16 warp control is tested independently with the remaining simplified policy."
+  },
+  "qualified_projection_ablation": {
+    "package_sha256": "bcbe5d6b5cb4ef18943a39f0adc7a88b31e01f31f2e486fc7aa2c6f2fa156e1c",
+    "source_revision": "41fba9fd6683f17784a7db045ae1ed868ad31a1b",
+    "inputs": {
+      "goal-video-batch-reuse-distinct.mp4": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+      "goal-media/decoder.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "goal-media/gemma-4-26B-it-mmproj.gguf": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+      "goal-mtmd-variable-frames": "1442c07cc6a4fdbfd8a4c747235410319fdbb6315964f63ffa8fbda7abaeb0bb"
+    },
+    "expected_prompt_i64_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "runs": [
+      {
+        "name": "default-screen-full-qualified",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 7.502121926750988,
+        "timing_ms": {
+          "load_model": 2228,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4561,
+          "total": 6791,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2209,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 629,
+          "decode_inner": 1723,
+          "text_decode_inner": 0,
+          "total_inner": 4561
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2838,
+        "decode_ms": 1723,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "default-screen-on-demand-dense",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 7.161764424294233,
+        "timing_ms": {
+          "load_model": 1956,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4638,
+          "total": 6595,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2166,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 730,
+          "decode_inner": 1742,
+          "text_decode_inner": 0,
+          "total_inner": 4638
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2896,
+        "decode_ms": 1742,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "default-screen-no-q4-vendor",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "0",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 7.43350929627195,
+        "timing_ms": {
+          "load_model": 2199,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4543,
+          "total": 6743,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2188,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 631,
+          "decode_inner": 1724,
+          "text_decode_inner": 0,
+          "total_inner": 4543
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 2819,
+        "decode_ms": 1724,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      },
+      {
+        "name": "default-screen-no-spatial-rope",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "0",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 7.689591101836413,
+        "timing_ms": {
+          "load_model": 2188,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4870,
+          "total": 7059,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2511,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 636,
+          "decode_inner": 1723,
+          "text_decode_inner": 0,
+          "total_inner": 4870
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 3147,
+        "decode_ms": 1723,
+        "matching_prefix": 128,
+        "exact_output": true,
+        "output_sha256": "95832e7cfe6640c8189ae999f3bc5c1e1d1c4892b682c39516dd3ef0a6f07a5a"
+      }
+    ],
+    "selection": null,
+    "baseline_options": {
+      "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+    },
+    "conditions": {
+      "full-qualified": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "explicit_chunk_896": true
+      },
+      "on-demand-dense": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "explicit_chunk_896": true
+      },
+      "no-q4-vendor": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "0",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "explicit_chunk_896": true
+      },
+      "no-spatial-rope": {
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+          "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+          "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+          "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+          "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "0",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP": "1"
+        },
+        "explicit_chunk_896": true
+      }
+    },
+    "raw_prompt_contract": "Each launch uses the same video fixture and CLI prompt string. Trials reduce the verified runtime flags and test the automatic chunk size. All arms request JSON token receipts.",
+    "scope": "From the complete qualified option set, remove either the resident dense BF16 mirror, the temporary Q4 vendor fallback, or fused vision spatial normalization and RoPE. One run per arm at 128 output with identical native IDs."
+  },
+  "vision_automatic_default_eligibility": {
+    "package_sha256": "bcbe5d6b5cb4ef18943a39f0adc7a88b31e01f31f2e486fc7aa2c6f2fa156e1c",
+    "source_revision": "41fba9fd6683f17784a7db045ae1ed868ad31a1b",
+    "inputs": {
+      "goal-video-batch-reuse-distinct.mp4": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+      "goal-media/decoder.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "goal-media/gemma-4-26B-it-mmproj.gguf": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+      "goal-mtmd-variable-frames": "1442c07cc6a4fdbfd8a4c747235410319fdbb6315964f63ffa8fbda7abaeb0bb"
+    },
+    "expected_prompt_i64_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "runs": [
+      {
+        "name": "vision-defaults-128-ordinary",
+        "engine": "native",
+        "cap": 128,
+        "flags": {},
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 9.664190311916173,
+        "timing_ms": {
+          "load_model": 1971,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 7062,
+          "total": 9034,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2543,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2039,
+          "decode_inner": 2480,
+          "text_decode_inner": 0,
+          "total_inner": 7062
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4582,
+        "decode_ms": 2480,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "e39484d46e37bceb5d86d274b51bc982fe9d45eb3e03edb4079936b0a64b0802"
+      },
+      {
+        "name": "vision-defaults-128-fused-vision",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 9.22488082619384,
+        "timing_ms": {
+          "load_model": 2022,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 6696,
+          "total": 8719,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2162,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2044,
+          "decode_inner": 2490,
+          "text_decode_inner": 0,
+          "total_inner": 6696
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4206,
+        "decode_ms": 2490,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "e39484d46e37bceb5d86d274b51bc982fe9d45eb3e03edb4079936b0a64b0802"
+      },
+      {
+        "name": "vision-defaults-512-0-fused-vision",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 16.61101931007579,
+        "timing_ms": {
+          "load_model": 1910,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 14178,
+          "total": 16090,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2190,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2040,
+          "decode_inner": 9948,
+          "text_decode_inner": 0,
+          "total_inner": 14178
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4230,
+        "decode_ms": 9948,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "9fbc4fcd5bee5ff4024d0fa15f38eaee3ceed52bd367199b873bd8f69901ef7a"
+      },
+      {
+        "name": "vision-defaults-512-0-ordinary",
+        "engine": "native",
+        "cap": 512,
+        "flags": {},
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 17.16665512835607,
+        "timing_ms": {
+          "load_model": 1994,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 14583,
+          "total": 16578,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2574,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2046,
+          "decode_inner": 9963,
+          "text_decode_inner": 0,
+          "total_inner": 14583
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4620,
+        "decode_ms": 9963,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "9fbc4fcd5bee5ff4024d0fa15f38eaee3ceed52bd367199b873bd8f69901ef7a"
+      },
+      {
+        "name": "vision-defaults-512-1-ordinary",
+        "engine": "native",
+        "cap": 512,
+        "flags": {},
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 17.03095396095887,
+        "timing_ms": {
+          "load_model": 1853,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 14514,
+          "total": 16368,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2527,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2056,
+          "decode_inner": 9931,
+          "text_decode_inner": 0,
+          "total_inner": 14514
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4583,
+        "decode_ms": 9931,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "9fbc4fcd5bee5ff4024d0fa15f38eaee3ceed52bd367199b873bd8f69901ef7a"
+      },
+      {
+        "name": "vision-defaults-512-1-fused-vision",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 16.9811035040766,
+        "timing_ms": {
+          "load_model": 1999,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 14243,
+          "total": 16243,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2227,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2053,
+          "decode_inner": 9963,
+          "text_decode_inner": 0,
+          "total_inner": 14243
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4280,
+        "decode_ms": 9963,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "9fbc4fcd5bee5ff4024d0fa15f38eaee3ceed52bd367199b873bd8f69901ef7a"
+      }
+    ],
+    "selection": null,
+    "baseline_options": {
+      "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+    },
+    "scope": "Pure stock CLI A/B with the proposed vision defaults represented by the existing two switches. The exactness gate is the stock CLI's natural 512-token history, independent of the previously qualified tuned profile.",
+    "screen_delta_ms": 376,
+    "screen_same_stock_history": true,
+    "same_stock_history_at_512": true,
+    "median_512_vision_prefill_ms": {
+      "ordinary": 4601.5,
+      "fused-vision": 4255.0
+    },
+    "native_default_scope": "The source now defaults these two CUDA kernels on only for resident A4B on SM 12.1 processing four 567-patch inputs with 16 width-72 heads. The measurements used the flags on the retained package. Rebuilding and verifying automatic runtime dispatch remains open."
+  },
+  "automatic_vision_package": {
+    "package_sha256": "76c7e619345858974533f62029d0b32ab9bcc7c93e79e76ee88817469aad7c0a",
+    "source_revision": "41fba9fd6683f17784a7db045ae1ed868ad31a1b",
+    "inputs": {
+      "goal-video-batch-reuse-distinct.mp4": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+      "goal-media/decoder.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "goal-media/gemma-4-26B-it-mmproj.gguf": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+      "goal-mtmd-variable-frames": "1442c07cc6a4fdbfd8a4c747235410319fdbb6315964f63ffa8fbda7abaeb0bb"
+    },
+    "expected_prompt_i64_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "runs": [
+      {
+        "name": "vision-defaults-128-ordinary",
+        "engine": "native",
+        "cap": 128,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "0"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 10.041850521694869,
+        "timing_ms": {
+          "load_model": 2169,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 7197,
+          "total": 9368,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2571,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2046,
+          "decode_inner": 2579,
+          "text_decode_inner": 0,
+          "total_inner": 7196
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4617,
+        "decode_ms": 2579,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "e39484d46e37bceb5d86d274b51bc982fe9d45eb3e03edb4079936b0a64b0802"
+      },
+      {
+        "name": "vision-defaults-128-fused-vision",
+        "engine": "native",
+        "cap": 128,
+        "flags": {},
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 9.490509505849332,
+        "timing_ms": {
+          "load_model": 2199,
+          "prompt_prep": 0,
+          "scheduler": 8,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 6682,
+          "total": 8891,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2165,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2035,
+          "decode_inner": 2482,
+          "text_decode_inner": 0,
+          "total_inner": 6682
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4200,
+        "decode_ms": 2482,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "e39484d46e37bceb5d86d274b51bc982fe9d45eb3e03edb4079936b0a64b0802"
+      },
+      {
+        "name": "vision-defaults-512-0-fused-vision",
+        "engine": "native",
+        "cap": 512,
+        "flags": {},
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 16.96629729727283,
+        "timing_ms": {
+          "load_model": 2008,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 14358,
+          "total": 16368,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2379,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2043,
+          "decode_inner": 9936,
+          "text_decode_inner": 0,
+          "total_inner": 14358
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4422,
+        "decode_ms": 9936,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "9fbc4fcd5bee5ff4024d0fa15f38eaee3ceed52bd367199b873bd8f69901ef7a"
+      },
+      {
+        "name": "vision-defaults-512-0-ordinary",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "0"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 17.124473419971764,
+        "timing_ms": {
+          "load_model": 1956,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 14611,
+          "total": 16568,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2613,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2042,
+          "decode_inner": 9956,
+          "text_decode_inner": 0,
+          "total_inner": 14611
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4655,
+        "decode_ms": 9956,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "9fbc4fcd5bee5ff4024d0fa15f38eaee3ceed52bd367199b873bd8f69901ef7a"
+      },
+      {
+        "name": "vision-defaults-512-1-ordinary",
+        "engine": "native",
+        "cap": 512,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "0",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "0"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 17.05516671994701,
+        "timing_ms": {
+          "load_model": 1870,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 14591,
+          "total": 16463,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2591,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2040,
+          "decode_inner": 9960,
+          "text_decode_inner": 0,
+          "total_inner": 14591
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4631,
+        "decode_ms": 9960,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "9fbc4fcd5bee5ff4024d0fa15f38eaee3ceed52bd367199b873bd8f69901ef7a"
+      },
+      {
+        "name": "vision-defaults-512-1-fused-vision",
+        "engine": "native",
+        "cap": 512,
+        "flags": {},
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 16.542882351204753,
+        "timing_ms": {
+          "load_model": 1877,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 14179,
+          "total": 16058,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2182,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2058,
+          "decode_inner": 9939,
+          "text_decode_inner": 0,
+          "total_inner": 14179
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4240,
+        "decode_ms": 9939,
+        "matching_prefix": 81,
+        "exact_output": false,
+        "output_sha256": "9fbc4fcd5bee5ff4024d0fa15f38eaee3ceed52bd367199b873bd8f69901ef7a"
+      }
+    ],
+    "selection": null,
+    "baseline_options": {
+      "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+    },
+    "scope": "Pure stock CLI A/B on the rebuilt package. Existing operator overrides disable both automatic vision kernels for the ordinary control. The candidate is the stock CLI with no runtime overrides.",
+    "screen_delta_ms": 417,
+    "screen_same_stock_history": true,
+    "same_stock_history_at_512": true
+  },
+  "short_prefetch_package_video_screen": {
+    "package_sha256": "70ef8a541c34f7d04d2975412aa9a4ec93e5cb8117d33eea88b941c0bf2724e0",
+    "source_revision": "prefetch32 package 70ef8a541c34f7d04d2975412aa9a4ec93e5cb8117d33eea88b941c0bf2724e0",
+    "inputs": {
+      "goal-video-batch-reuse-distinct.mp4": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+      "goal-media/decoder.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "goal-media/gemma-4-26B-it-mmproj.gguf": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+      "goal-mtmd-variable-frames": "1442c07cc6a4fdbfd8a4c747235410319fdbb6315964f63ffa8fbda7abaeb0bb"
+    },
+    "expected_prompt_i64_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+    "threshold_ms": 65,
+    "runs": [
+      {
+        "name": "pinned16",
+        "engine": "llama",
+        "cap": 16,
+        "flags": {},
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 6.565445573069155,
+        "timing": {
+          "tokens": 16,
+          "first_token_id": 2094,
+          "output_sha256": "931f99cb02293fab9c0a8624e9b9537db2f538a008bbcc1102d6b074d0b34a59",
+          "prompt_positions": 1747,
+          "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+          "first_sample_us": 29983,
+          "decode_us": 221377,
+          "vision_prefill_us": 2889386
+        },
+        "vision_prefill_ms": 2889.386,
+        "decode_ms": 221.377,
+        "matching_prefix": 4,
+        "output_sha256": "eadafd19173c689fffb2478351a9a08d291d2cb94b51ec3d1af39c3b0f911d60"
+      },
+      {
+        "name": "stock16",
+        "engine": "native",
+        "cap": 16,
+        "flags": {},
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 7.200727387797087,
+        "timing_ms": {
+          "load_model": 1966,
+          "prompt_prep": 1,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 4645,
+          "total": 6614,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2258,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 2059,
+          "decode_inner": 328,
+          "text_decode_inner": 0,
+          "total_inner": 4645
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 4317,
+        "decode_ms": 328,
+        "matching_prefix": 16,
+        "exact_output": true,
+        "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+      },
+      {
+        "name": "tuned16",
+        "engine": "native",
+        "cap": 16,
+        "flags": {
+          "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+          "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+          "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+          "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+          "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+          "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES": "1"
+        },
+        "phase_trace": false,
+        "blas_trace": false,
+        "fresh_s": 6.158488509245217,
+        "timing_ms": {
+          "load_model": 2163,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 3374,
+          "total": 5538,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2186,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 823,
+          "decode_inner": 365,
+          "text_decode_inner": 0,
+          "total_inner": 3374
+        },
+        "raw_prompt_positions": 21,
+        "raw_prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+        "vision_prefill_ms": 3009,
+        "decode_ms": 365,
+        "matching_prefix": 12,
+        "exact_output": false,
+        "output_sha256": "9606c8c232edeb6c549287041ea8302c5007a353d5a3aaf75713bdbe1d0f8a5b"
+      }
+    ],
+    "pairs": [],
+    "selection": null,
+    "baseline_options": {
+      "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+      "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256"
+    },
+    "scope": "Same-package short natural-generation video screen. Matching prompt and continuation recorded independently for each arm."
+  }
+}

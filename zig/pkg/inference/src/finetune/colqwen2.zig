@@ -1255,7 +1255,7 @@ pub fn freePreparedInputsSummary(allocator: std.mem.Allocator, summary: *const P
 }
 
 fn testScratchDir(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
-    const dir_path = try std.fmt.allocPrint(allocator, "/tmp/termite_colqwen2_{s}_{d}", .{ name, std.posix.system.getpid() });
+    const dir_path = try std.fmt.allocPrint(allocator, "/tmp/antfly_colqwen2_{s}_{d}", .{ name, std.posix.system.getpid() });
     errdefer allocator.free(dir_path);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), dir_path) catch {};
     try std.Io.Dir.cwd().createDirPath(compat.testingIo(), dir_path);

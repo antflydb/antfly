@@ -43,17 +43,17 @@ _PERF_PREFIX = (
     r"(?P<logger>common_perf_print|llama_perf_context_print):\s*"
 )
 _POLICY_ENV_NAMES = (
-    "TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
-    "TERMITE_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
-    "TERMITE_METAL_Q4_0_MMV_VARIANT",
-    "TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
-    "TERMITE_METAL_TRACE_Q4_0_MMV_VARIANT",
-    "TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP",
-    "TERMITE_METAL_DISABLE_FAST_PREPARED_FRAME",
-    "TERMITE_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
-    "TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
-    "TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
-    "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
+    "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
+    "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
+    "ANTFLY_METAL_Q4_0_MMV_VARIANT",
+    "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO",
+    "ANTFLY_METAL_TRACE_Q4_0_MMV_VARIANT",
+    "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP",
+    "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME",
+    "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS",
+    "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
+    "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
+    "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE",
     "EXPECT_GENERATED_FLASH_PREFILL_CALLS",
     "EXPECT_GENERATED_FLASH_PREFILL_HD512_CALLS",
     "EXPECT_PREFILL_DIRECT_KV",
@@ -64,14 +64,45 @@ _POLICY_ENV_NAMES = (
     "EXPECT_LLAMA_METAL_DEVICE",
     "EXPECT_LLAMA_OFFLOADED_LAYERS",
 )
-_POLICY_ENV_PREFIXES = (
-    "TERMITE_",
-    "ANTFLY_GEMMA4_",
-    "ANTFLY_INFERENCE_",
-    "LLAMA_ARG_",
-    "LLAMA_LOG_",
-    "GGML_",
+POLICY_ENV_PREFIXES = ("ANTFLY_", "LLAMA_ARG_", "LLAMA_LOG_", "GGML_")
+_HARNESS_ENV_NAMES = frozenset(("ANTFLY_BIN", "ANTFLY_CACHE_DTYPE"))
+_TOKEN_POLICY_NAMES = frozenset(
+    (
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_GREEDY_TOKEN",
+        "ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN",
+        "ANTFLY_INFERENCE_CUDA_PREFILL_GREEDY_TOKEN",
+        "ANTFLY_METAL_DISABLE_PREFILL_GREEDY_TOKEN",
+    )
 )
+_POLICY_CREDENTIAL_SUFFIXES = (
+    "_ACCESS_KEY",
+    "_API_KEY",
+    "_CONNECTION_STRING",
+    "_COOKIE",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_DSN",
+    "_PASSWORD",
+    "_PASSPHRASE",
+    "_PRIVATE_KEY",
+    "_SECRET",
+    "_TOKEN",
+)
+
+
+def is_policy_environment_name(name: str) -> bool:
+    # The runner records its binary identity and cache dtype separately.
+    # Provider credentials play no part in this local-only comparison.
+    return (
+        name not in _HARNESS_ENV_NAMES
+        and name.startswith(POLICY_ENV_PREFIXES)
+        and (
+            name in _TOKEN_POLICY_NAMES
+            or not name.endswith(_POLICY_CREDENTIAL_SUFFIXES)
+        )
+    )
+
+
 _TRUE_ENV_VALUES = frozenset(("1", "true", "yes", "on"))
 _FALSE_ENV_VALUES = frozenset(("0", "false", "no", "off"))
 _BOOTSTRAP_CONFIDENCE = 0.95
@@ -1293,21 +1324,21 @@ def _load_metadata(root: Path, runs: int, requested_tokens: int) -> dict[str, An
                 "canonical benchmark shape/thermal/gate contract violated: "
                 f"{'; '.join(canonical_violations)}: {metadata_path}"
             )
-    if metadata.get("policy_environment_prefixes") != list(_POLICY_ENV_PREFIXES):
+    if metadata.get("policy_environment_prefixes") != list(POLICY_ENV_PREFIXES):
         raise BenchmarkContractError(
             f"policy-environment isolation contract changed: {metadata_path}"
         )
     process_policy_env = metadata.get("process_policy_env")
     if not isinstance(process_policy_env, dict) or any(
         not isinstance(name, str)
-        or not name.startswith(_POLICY_ENV_PREFIXES)
+        or not is_policy_environment_name(name)
         or not isinstance(value, str)
         for name, value in process_policy_env.items()
     ):
         raise BenchmarkContractError(
             f"invalid process policy environment provenance: {metadata_path}"
         )
-    runner_policy_env = {"TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": "1"}
+    runner_policy_env = {"ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": "1"}
     if metadata["canonical_policy"] and process_policy_env != runner_policy_env:
         raise BenchmarkContractError(
             f"canonical benchmark inherited non-runner policy environment: {metadata_path}"
@@ -1355,8 +1386,8 @@ def _load_metadata(root: Path, runs: int, requested_tokens: int) -> dict[str, An
             f"canonical benchmark inherited a dynamic-loader override: {metadata_path}"
         )
     expected_runner_env = {
-        "TERMITE_GEN_STAGE_DEBUG": "1",
-        "TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": "1",
+        "ANTFLY_GEN_STAGE_DEBUG": "1",
+        "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE": "1",
     }
     if loader_audit_mode == "dyld_print_libraries_preflight":
         expected_runner_env["DYLD_PRINT_LIBRARIES"] = (
@@ -1391,8 +1422,8 @@ def _load_metadata(root: Path, runs: int, requested_tokens: int) -> dict[str, An
                 f"missing Metal policy environment value {name}: {metadata_path}"
             )
     for name in (
-        "TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
-        "TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
+        "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT",
+        "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT",
     ):
         raw = policy_env[name]
         normalized = raw.strip().lower() if raw else "auto"
@@ -1400,7 +1431,7 @@ def _load_metadata(root: Path, runs: int, requested_tokens: int) -> dict[str, An
             raise BenchmarkContractError(
                 f"pinned baseline requires {name}=auto or unset, got {raw!r}: {metadata_path}"
             )
-    if policy_env["TERMITE_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE"] != "1":
+    if policy_env["ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE"] != "1":
         raise BenchmarkContractError(
             f"pinned baseline requires runner-owned split-GQA schedule tracing: {metadata_path}"
         )
@@ -1602,8 +1633,8 @@ def _expect_split_gqa(metadata: dict[str, Any]) -> bool:
 
 
 def _expect_q4_mmv_portfolio(metadata: dict[str, Any]) -> bool:
-    disabled = _metadata_env_bool(metadata, "TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO")
-    raw_variant = metadata["metal_policy_env"]["TERMITE_METAL_Q4_0_MMV_VARIANT"]
+    disabled = _metadata_env_bool(metadata, "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO")
+    raw_variant = metadata["metal_policy_env"]["ANTFLY_METAL_Q4_0_MMV_VARIANT"]
     variant = raw_variant.strip().lower() if raw_variant else "auto"
     valid_variants = {"auto", "legacy", "nr4-nsg2", "nr8-nsg2", "nr4-nsg4", "nr8-nsg4"}
     if variant not in valid_variants:
@@ -1683,7 +1714,7 @@ def collect_rows(
     )
     expect_q4_mmv_portfolio = _expect_q4_mmv_portfolio(metadata)
     swa_scan_clamp_enabled = (
-        _metadata_env_bool(metadata, "TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP") is not True
+        _metadata_env_bool(metadata, "ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP") is not True
     )
     if swa_scan_clamp_enabled != expect_swa_scan_clamp:
         raise BenchmarkContractError(

@@ -1,0 +1,41 @@
+{
+  "host": "Stinkbug M4 Max",
+  "package_sha256": "f66d909376de962f7d759cf7e6ab77a395c5bf60bfb596c8a8d09bfa322faaef",
+  "workload": "870 input, 32 natural output tokens, resident Q4_0, f16 KV. Each fresh process executed two requests with distinct empty KV caches. Control had the same diagnostic dispatch observer as the fused candidate.",
+  "runs": [
+    {
+      "arm": "hook-A",
+      "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids_per_request": 32,
+      "local_qkv_groups_per_process": 1550,
+      "first_decode_ms": 465,
+      "second_decode_ms": 410
+    },
+    {
+      "arm": "alt-B",
+      "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids_per_request": 32,
+      "local_qkv_groups_per_process": 1550,
+      "first_decode_ms": 449,
+      "second_decode_ms": 396
+    },
+    {
+      "arm": "alt-C",
+      "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids_per_request": 32,
+      "local_qkv_groups_per_process": 1550,
+      "first_decode_ms": 450,
+      "second_decode_ms": 397
+    },
+    {
+      "arm": "hook-D",
+      "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids_per_request": 32,
+      "local_qkv_groups_per_process": 1550,
+      "first_decode_ms": 466,
+      "second_decode_ms": 410
+    }
+  ],
+  "candidate_math_mode": "safe",
+  "qualification": "Preliminary only. This diagnostic preserved the 32 generated IDs but a subsequent real-activation comparison found unequal Q/K/V words. The corrected production candidate uses the same Metal math mode as the control. See a4b-metal-warm-shared-input-qkv.json."
+}

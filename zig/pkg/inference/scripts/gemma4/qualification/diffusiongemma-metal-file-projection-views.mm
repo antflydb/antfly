@@ -77,9 +77,17 @@ static bool check(id<MTLDevice> device, FILE *file, size_t rows, size_t width, s
   return true;
 }
 
-static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t columns) {
-  const size_t counts[] = {2, 0, 1, 7, 4, 0, 2, 3};
-  const size_t rows = 19;
+enum class BatchComparison { serial, pool, deferred };
+
+static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t columns,
+                       BatchComparison comparison = BatchComparison::serial,
+                       bool singletonHeavy = false) {
+  const bool comparePool = comparison == BatchComparison::pool;
+  const bool compareDeferred = comparison == BatchComparison::deferred;
+  const size_t mixedCounts[] = {2, 0, 1, 7, 4, 0, 2, 3};
+  const size_t singletonCounts[] = {1, 0, 1, 2, 1, 0, 1, 1};
+  const size_t *counts = singletonHeavy ? singletonCounts : mixedCounts;
+  const size_t rows = singletonHeavy ? 7 : 19;
   const size_t prefix = 256;
   const size_t weightBytes = width * columns * sizeof(uint16_t);
   const size_t outBytes = rows * columns * sizeof(float);
@@ -103,9 +111,23 @@ static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t co
   if (fflush(file)) return false;
   const int fd = fileno(file);
   std::vector<uint8_t> expected(y.length, 0x55);
-  for (int rep = 0; rep < 3; ++rep) {
+  for (int rep = 0; rep < (comparison == BatchComparison::serial ? 3 : 8); ++rep) {
+    if (comparison != BatchComparison::serial) {
+      // Refill the same extents with distinct values so retaining an earlier
+      // batch without rereading its bytes cannot pass the oracle.
+      for (size_t j = 0; j < weight.size(); ++j)
+        weight[j] = uint16_t(0x3f00 + (rep * 17 + j * 13) % 128);
+      if (fseek(file, offsets[0], SEEK_SET) ||
+          fwrite(weight.data(), sizeof(uint16_t), weight.size(), file) != weight.size() ||
+          fflush(file)) return false;
+    }
     for (int step = 0; step < 2; ++step) {
-      const bool batch = (step ^ (rep & 1)) != 0;
+      const bool second = (step ^ (rep & 1)) != 0;
+      const bool batch = comparison != BatchComparison::serial || second;
+      if (comparePool)
+        setenv("ANTFLY_INFERENCE_METAL_REUSE_PARALLEL_BF16_STAGING", second ? "1" : "0", 1);
+      if (compareDeferred)
+        setenv("ANTFLY_DIFFUSIONGEMMA_METAL_ASYNC_EXPERT_VECTORS", second ? "1" : "0", 1);
       std::memset(y.contents, 0x55, y.length);
       auto start = std::chrono::steady_clock::now();
       if (batch) {
@@ -124,11 +146,34 @@ static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t co
       }
       const auto elapsed = std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - start).count();
-      if (rep == 0 && !batch)
+      if (comparison != BatchComparison::serial ? step == 0 : rep == 0 && !second)
         std::memcpy(expected.data() + prefix, (uint8_t *)y.contents + prefix, outBytes);
       if (std::memcmp(y.contents, expected.data(), y.length)) return false;
-      std::printf("batch,%zu,%zu,%d,%d,%.6f,%zu\n", width, columns, rep, int(batch), elapsed, rows * columns);
+      std::printf("%s,%zu,%zu,%d,%d,%.6f,%zu\n", compareDeferred ? (singletonHeavy ? "singletons" : "deferred") : comparePool ? "pool" : "batch", width, columns, rep, int(second), elapsed, rows * columns);
     }
+  }
+  if (comparison != BatchComparison::serial) {
+    std::memset(y.contents, 0x55, y.length);
+    offsets[0] = UINT64_MAX;
+    if (!antfly_bf16_file_projection_batch_f32_views((__bridge void *)x, prefix,
+          (__bridge void *)y, prefix, fd, offsets, counts, 8, width, columns)) return false;
+    const auto *bytes = static_cast<const uint8_t *>(y.contents);
+    for (size_t i = 0; i < y.length; ++i) if (bytes[i] != 0x55) return false;
+  }
+  if (compareDeferred && singletonHeavy) {
+    // The first singleton fits, but the next one fails before submission.
+    // Neither deferred row should reach the output buffer.
+    setenv("ANTFLY_DIFFUSIONGEMMA_METAL_ASYNC_EXPERT_VECTORS", "1", 1);
+    offsets[0] = prefix;
+    const size_t lastRow = y.length - columns * sizeof(float);
+    for (const char *shared : {"0", "1"}) {
+      setenv("ANTFLY_INFERENCE_METAL_SHARE_BF16_FILE_COMMAND", shared, 1);
+      if (!antfly_bf16_file_projection_batch_f32_views((__bridge void *)x, prefix,
+            (__bridge void *)y, lastRow, fd, offsets, counts, 8, width, columns)) return false;
+      const auto *bytes = static_cast<const uint8_t *>(y.contents);
+      for (size_t i = 0; i < y.length; ++i) if (bytes[i] != 0x55) return false;
+    }
+    unsetenv("ANTFLY_INFERENCE_METAL_SHARE_BF16_FILE_COMMAND");
   }
   return true;
 }
@@ -138,6 +183,33 @@ int main(int argc, const char **argv) {
     auto device = MTLCreateSystemDefaultDevice();
     FILE *file = tmpfile();
     if (!device || !file) return 1;
+    if (argc == 2 && !std::strcmp(argv[1], "--pool")) {
+      setenv("ANTFLY_INFERENCE_METAL_PARALLEL_BF16_FILE_READS", "1", 1);
+      std::puts("kind,width,columns,rotation,reused,milliseconds,exact_output_words");
+      const bool ok = checkBatch(device, file, 2816, 1408, BatchComparison::pool) &&
+          checkBatch(device, file, 704, 2816, BatchComparison::pool);
+      fclose(file);
+      return ok ? 0 : 4;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--deferred")) {
+      setenv("ANTFLY_INFERENCE_METAL_PARALLEL_BF16_FILE_READS", "1", 1);
+      setenv("ANTFLY_INFERENCE_METAL_REUSE_PARALLEL_BF16_STAGING", "1", 1);
+      std::puts("kind,width,columns,rotation,deferred,milliseconds,exact_output_words");
+      const bool ok = checkBatch(device, file, 2816, 1408, BatchComparison::deferred) &&
+          checkBatch(device, file, 704, 2816, BatchComparison::deferred) &&
+          checkBatch(device, file, 2816, 1408, BatchComparison::deferred, true) &&
+          checkBatch(device, file, 704, 2816, BatchComparison::deferred, true);
+      fclose(file);
+      return ok ? 0 : 5;
+    }
+    if (argc == 2 && (!std::strcmp(argv[1], "--mapped-runs") || !std::strcmp(argv[1], "--shared-command"))) {
+      const char *option = !std::strcmp(argv[1], "--mapped-runs") ?
+          "ANTFLY_INFERENCE_METAL_MAP_BF16_FILE_RUNS" : "ANTFLY_INFERENCE_METAL_SHARE_BF16_FILE_COMMAND";
+      setenv(option, "1", 1);
+      const bool ok = checkBatch(device, file, 2816, 1408) && checkBatch(device, file, 704, 2816);
+      fclose(file);
+      return ok ? 0 : 6;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--batch")) {
       std::puts("kind,width,columns,rotation,batched,milliseconds,exact_output_words");
       const bool ok = checkBatch(device, file, 2816, 1408) && checkBatch(device, file, 704, 2816);

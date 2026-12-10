@@ -163,6 +163,7 @@ pub const StoredPatternFilterExecutor = struct {
 };
 
 pub const SearchResultPostprocessor = struct {
+    visibility_proven: bool = false,
     worker_stop: ?*const std.atomic.Value(bool) = null,
     ctx: ?*anyopaque,
     filter_visible_many_ctx: ?*anyopaque = null,
@@ -2058,7 +2059,7 @@ pub fn postprocessTextSearchResult(
         owned.deinit();
         return error.UnsupportedQueryRequest;
     }
-    var filtered = try filterVisibleSearchResult(alloc, raw, .{
+    var filtered = if (processor.visibility_proven) raw else try filterVisibleSearchResult(alloc, raw, .{
         .ctx = processor.ctx,
         .worker_stop = processor.worker_stop,
         .func = processor.is_visible,
@@ -2068,6 +2069,7 @@ pub fn postprocessTextSearchResult(
     });
     var owns_filtered = true;
     errdefer if (owns_filtered) filtered.deinit();
+    if (processor.visibility_proven) try (@import("../../../search/query.zig").ExecutionControl{ .worker_stop = processor.worker_stop }).check();
     filtered = try applyStoredSearchPatternFilters(alloc, req, filtered, .{
         .ctx = processor.ctx,
         .worker_stop = processor.worker_stop,

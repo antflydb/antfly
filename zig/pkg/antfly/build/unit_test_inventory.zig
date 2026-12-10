@@ -22,6 +22,7 @@ pub fn add(b: *std.Build, aggregate: *std.Build.Step, baseline: ?*std.Build.Step
     const audit = b.addSystemCommand(&.{"python3"});
     audit.addFileArg2(b.path("tools/audit_unit_test_ownership.py"), .{ .make_absolute = true });
     const ownership_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .name = "unit-test-ownership-rule-tests",
         .root_module = b.createModule(.{
             .root_source_file = b.path("pkg/antfly/build/unit_test_ownership.zig"),

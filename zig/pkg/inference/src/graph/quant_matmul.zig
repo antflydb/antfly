@@ -58,8 +58,8 @@ pub const RowBucket = enum(u8) {
 /// Dense format index for the generated small-batch quant kernel dispatch
 /// counters (`antfly_generated_dispatch_counts[format][epilogue]`). Order and
 /// values must stay in lockstep with the
-/// TERMITE_METAL_GENERATED_QUANT_FORMAT_INDEX_* constants and
-/// termite_metal_generated_quant_format_index() in src/backends/metal_kernels.m.
+/// ANTFLY_METAL_GENERATED_QUANT_FORMAT_INDEX_* constants and
+/// antfly_metal_generated_quant_format_index() in src/backends/metal_kernels.m.
 pub const GeneratedQuantFormatIndex = enum(u8) {
     q2_k = 0,
     q3_k = 1,
@@ -76,7 +76,7 @@ pub const GeneratedQuantFormatIndex = enum(u8) {
 };
 
 /// Dense epilogue index for the generated small-batch quant kernel dispatch
-/// counters. Values match TERMITE_METAL_GENERATED_QUANT_EPILOGUE_* in
+/// counters. Values match ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_* in
 /// src/backends/metal_kernels.m.
 pub const GeneratedQuantEpilogueIndex = enum(u8) {
     none = 0,

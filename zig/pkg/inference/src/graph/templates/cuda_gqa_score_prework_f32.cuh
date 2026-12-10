@@ -98,18 +98,18 @@ __device__ __forceinline__ void antfly_gqa_score_prework(ANTFLY_GQA_SCORE_PARAMS
     float scale;
     asm volatile ("rsqrt.approx.f32 %0, %1;" : "=f"(scale) : "f"(scale_input));
     for (unsigned int ki = chunk_begin; ki < chunk_end; ++ki) {
-        const unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+        const unsigned int physical_token = antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         const bool valid = physical_token != 0xffffffffu;
         const unsigned char* k_row = valid ? k + (size_t)physical_token * key_row_bytes : k;
         float partial = 0.0f;
         if (valid && lane < head_dim) {
             const unsigned int value_index = kv_head * head_dim + lane;
             const float key_value = format == 0u
-                ? termite_tq_decode_polar4_at(k_row, value_index)
-                : termite_tq_f16_value(k_row, value_index);
+                ? antfly_tq_decode_polar4_at(k_row, value_index)
+                : antfly_tq_f16_value(k_row, value_index);
             partial = q[q_base + lane] * key_value;
         }
-        const float dot = termite_block_reduce_sum_f32(partial, warp_sums);
+        const float dot = antfly_block_reduce_sum_f32(partial, warp_sums);
         if (lane == 0u && valid) scores[(size_t)head * score_capacity + (ki - key_start)] = dot * scale;
     }
     (void)total_sequence_len;
@@ -206,7 +206,7 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
     const bool parallel = !Tiled && count <= 2560u && scratch_bytes >= (count + groups) * sizeof(unsigned int);
     if (parallel) {
         for (unsigned int i = tile_lane; i < count; i += Threads)
-            score_scratch[i] = termite_tq_physical_token(key_start + i, block_table, block_count, page_size_tokens, physical_token_capacity);
+            score_scratch[i] = antfly_tq_physical_token(key_start + i, block_table, block_count, page_size_tokens, physical_token_capacity);
         __syncthreads();
         antfly_gqa_online_coefficients(scores + (size_t)head * score_capacity, score_scratch, count,
             reinterpret_cast<float*>(score_scratch + count), shared_alpha, shared_beta);
@@ -220,7 +220,7 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
         shared_max_score = -3.402823466e+38f;
         shared_denom = 0.0f;
         for (unsigned int ki = key_start; ki < key_end; ++ki) {
-            const unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+            const unsigned int physical_token = antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
             const bool valid = physical_token != 0xffffffffu;
             const unsigned int recurrence_index = ki - key_start;
             if (valid) {
@@ -256,7 +256,7 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
                     beta[j] = shared_beta[index];
                     if (present[j]) {
                         const unsigned char* row = v + (size_t)physical * value_row_bytes;
-                        values[j] = termite_tq_f16_value(row, column);
+                        values[j] = antfly_tq_f16_value(row, column);
                     }
                 }
 #pragma unroll
@@ -267,7 +267,7 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
             }
         }
         for (; ki < key_end; ++ki) {
-            const unsigned int physical_token = parallel ? score_scratch[ki - key_start] : termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+            const unsigned int physical_token = parallel ? score_scratch[ki - key_start] : antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
             const bool valid = physical_token != 0xffffffffu;
             const unsigned int recurrence_index = ki - key_start;
             acc *= shared_alpha[recurrence_index];
@@ -276,7 +276,7 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
                 const unsigned int value_index = kv_head * head_dim + lane;
                 const float value = value_format == 0u
                     ? reinterpret_cast<const float*>(v_row)[value_index]
-                    : termite_tq_f16_value(v_row, value_index);
+                    : antfly_tq_f16_value(v_row, value_index);
                 acc += shared_beta[recurrence_index] * value;
             }
         }

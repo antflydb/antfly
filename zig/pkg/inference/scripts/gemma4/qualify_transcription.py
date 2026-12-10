@@ -259,7 +259,7 @@ def wav_bytes(samples, rate=16000, channels=1):
     return output.getvalue()
 
 
-def video_bytes(samples, kind):
+def video_bytes(samples, kind, *, video_codec=None):
     import av
     import numpy as np
 
@@ -269,7 +269,9 @@ def video_bytes(samples, kind):
     output = io.BytesIO()
     with av.open(output, mode="w", format=kind) as container:
         # Video first matches ordinary camera/container stream ordering.
-        video = container.add_stream("libvpx" if kind == "webm" else "mpeg4", rate=1)
+        video = container.add_stream(
+            video_codec or ("libvpx" if kind == "webm" else "mpeg4"), rate=1
+        )
         video.width = video.height = 64
         video.pix_fmt = "yuv420p"
         audio = container.add_stream("libopus" if kind == "webm" else "aac", rate=rate)
@@ -521,7 +523,7 @@ def main():
             k: v
             for k, v in os.environ.items()
             if k.startswith("ANTFLY_INFERENCE_CUDA_")
-            or k == "TERMITE_GEMMA4_AUDIO_HOST_OPS"
+            or k == "ANTFLY_GEMMA4_AUDIO_HOST_OPS"
         },
         "thresholds": {
             "corpus_wer": args.max_wer,

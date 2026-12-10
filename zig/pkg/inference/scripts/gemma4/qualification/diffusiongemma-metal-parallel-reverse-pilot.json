@@ -1,0 +1,70 @@
+{
+  "host": "Wolfspider",
+  "package_sha256": "41a44d5fe213f81b025e50cb08439918ded20db483636121aab0f8d9f9963041",
+  "mp4_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+  "environment": {
+    "ANTFLY_DIFFUSIONGEMMA_MPS_REFERENCE": "builtin",
+    "ANTFLY_DIFFUSIONGEMMA_MPS_BOUND_RESULT": "1",
+    "ANTFLY_DIFFUSIONGEMMA_METAL_SHARED_EXPERT_WIDEN": "1",
+    "ANTFLY_DIFFUSIONGEMMA_METAL_PADDED_VISION_ATTENTION": "1",
+    "ANTFLY_DIFFUSIONGEMMA_METAL_VISION_SOURCE_RMS": "1",
+    "ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_BMM": "1",
+    "ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_SOFTMAX": "1",
+    "ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_READ": "1",
+    "ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR": "1",
+    "ANTFLY_DIFFUSIONGEMMA_METAL_GROUP_EXPERT_ACTIVATION": "1",
+    "ANTFLY_DIFFUSIONGEMMA_METAL_EXPERT_PROJECTION_VIEWS": "1",
+    "ANTFLY_INFERENCE_METAL_REUSE_BF16_FILE_STAGING": "1",
+    "ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES": "1"
+  },
+  "runs": [
+    {
+      "pair": 0,
+      "arm": "parallel-reads",
+      "wall_s": 850.6983498330228,
+      "exact_input": true,
+      "exact_output": true,
+      "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10344485104,
+        "peak_process_rss_bytes": 6517653504,
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 307,
+        "output_tokens": 27,
+        "committed_blocks": 1,
+        "decoder_passes": 3,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 630003718000,
+        "media_projection_ns": 583951730000,
+        "prompt_prefill_ns": 56036110000,
+        "refinement_ns": 163996156000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 220032690000,
+        "total_ns": 850036408000,
+        "first_commit_ns": 850036007000,
+        "first_commit_monotonic_ns": 1843340550043000,
+        "first_visible_ns": 850036390000
+      },
+      "first_pass_bytes": 268435456,
+      "first_pass_sha256": "3072b2a4b8d9f9cc4887d286560bf15736c970048207556b5c12ce035a004564",
+      "batches": 3826,
+      "views": 17596,
+      "compact_matrices": 14520,
+      "compact_vectors": 3076,
+      "matches_validated_reverse_first_pass": true
+    },
+    {
+      "pair": 0,
+      "arm": "serial-reads",
+      "completed": false,
+      "timeout_s": 900,
+      "first_pass_bytes": 268435456,
+      "first_pass_sha256": "3072b2a4b8d9f9cc4887d286560bf15736c970048207556b5c12ce035a004564",
+      "matches_validated_reverse_first_pass": true
+    }
+  ],
+  "validated_reverse_first_pass_sha256": "3072b2a4b8d9f9cc4887d286560bf15736c970048207556b5c12ce035a004564",
+  "checkpoint_verification_receipt": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+  "scope": "Raw MP4 correctness and one parallel/serial rotation on T9-hosted BF16 weights. The serial arm timed out, so it provides a lower bound on process time."
+}

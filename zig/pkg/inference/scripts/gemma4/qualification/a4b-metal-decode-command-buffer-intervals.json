@@ -22,5 +22,163 @@
       "inter_buffer_gap_seconds": 0.6117724156938493,
       "median_start_interval_ms": 11.273749871179461
     }
+  },
+  "postmerge_short_fixed_history": {
+    "method": "3750 prompt IDs, 32 frozen native output IDs and pinned replay, F16 KV. From the observer trace take the last 31 native decode buffers and 31 pairs of pinned compute buffers. Separately sample eight native frames, apportioning each GPU frame duration by operation counter ticks. These times include profiling overhead.",
+    "stink-long": {
+      "decode": {
+        "cli_decode_ms": 461,
+        "compute_buffer_gpu_ms": 414.128,
+        "compute_envelope_ms": 423.043,
+        "compute_buffers": 31,
+        "trace_sha256": "ce5708b566c361af5d7c801e516655ead8709f0951054da1aba92e6e300bb124"
+      },
+      "pinned-decode": {
+        "cli_decode_ms": 355.92,
+        "compute_buffer_gpu_ms": 320.005,
+        "compute_envelope_ms": 348.896,
+        "compute_buffers": 62,
+        "trace_sha256": "865ffb146cd163fc33f85952c3a87921702fe12516f6d0713b166f78d70934bc"
+      },
+      "native_eight_frame_ms_per_op": {
+        "paged_attention": 2.738,
+        "tail_lm_head": 2.0161,
+        "moe_gate_up": 2.0045,
+        "shared_ffn": 1.7513,
+        "attention_output_linear": 1.1315,
+        "moe_down": 1.0669,
+        "attention_q_linear": 1.0579,
+        "router_linear": 1.0482,
+        "router_topk": 0.8276,
+        "attention_k_linear": 0.6503,
+        "attention_v_linear": 0.5357,
+        "parallel_ffn_post_residual": 0.3341,
+        "attention_pre_norm": 0.3086,
+        "attention_post_norm_residual": 0.2999,
+        "moe_reduce": 0.2834,
+        "q_head_norm_rope": 0.2474,
+        "moe_activation": 0.2036,
+        "ffn_pre_norm_triple": 0.195,
+        "k_head_norm_rope": 0.19,
+        "kv_write": 0.1374,
+        "v_norm": 0.1255,
+        "layer_output_scale": 0.0841,
+        "tail_argmax": 0.0163,
+        "tail_final_norm": 0.0104,
+        "token_embedding": 0.0055
+      }
+    },
+    "wolf": {
+      "decode": {
+        "cli_decode_ms": 423,
+        "compute_buffer_gpu_ms": 384.358,
+        "compute_envelope_ms": 391.091,
+        "compute_buffers": 31,
+        "trace_sha256": "01b6c48a531e1b04ddf406d1825c5951f7768b712a7964f51605e6e5c9ee3b4c"
+      },
+      "pinned-decode": {
+        "cli_decode_ms": 332.57,
+        "compute_buffer_gpu_ms": 309.695,
+        "compute_envelope_ms": 333.006,
+        "compute_buffers": 62,
+        "trace_sha256": "76c5f5a6ec12ed909a204fd58ebe011d72717da332d0898518fa449f28f15bbd"
+      },
+      "native_eight_frame_ms_per_op": {
+        "paged_attention": 2.2713,
+        "tail_lm_head": 1.9497,
+        "moe_gate_up": 1.8149,
+        "shared_ffn": 1.5747,
+        "attention_output_linear": 1.0842,
+        "moe_down": 0.9938,
+        "attention_q_linear": 0.9813,
+        "router_linear": 0.9644,
+        "router_topk": 0.681,
+        "attention_k_linear": 0.5374,
+        "attention_v_linear": 0.4912,
+        "parallel_ffn_post_residual": 0.2984,
+        "attention_pre_norm": 0.2775,
+        "attention_post_norm_residual": 0.2212,
+        "q_head_norm_rope": 0.2159,
+        "ffn_pre_norm_triple": 0.2139,
+        "moe_reduce": 0.1812,
+        "k_head_norm_rope": 0.1657,
+        "kv_write": 0.1201,
+        "moe_activation": 0.1129,
+        "v_norm": 0.1037,
+        "layer_output_scale": 0.0743,
+        "tail_argmax": 0.0128,
+        "tail_final_norm": 0.0093,
+        "token_embedding": 0.0052
+      }
+    },
+    "stinkbug_split_caps": {
+      "package_sha256": "fdda0159a05b510d9864fcf05780a1ffb7e2f9f4c2ef1c3234d4af26bc62bbce",
+      "runs": [
+        {
+          "arm": "splitcontrol",
+          "cap": 32,
+          "prefill_ms": 3563,
+          "fresh_s": 4.271831916994415,
+          "decode_ms": 451,
+          "matching_ids": 32
+        },
+        {
+          "arm": "swa8",
+          "cap": 32,
+          "prefill_ms": 3566,
+          "fresh_s": 4.296507166000083,
+          "decode_ms": 470,
+          "matching_ids": 32
+        },
+        {
+          "arm": "swa16",
+          "cap": 32,
+          "prefill_ms": 3565,
+          "fresh_s": 4.2817154579097405,
+          "decode_ms": 457,
+          "matching_ids": 32
+        },
+        {
+          "arm": "swa24",
+          "cap": 32,
+          "prefill_ms": 3566,
+          "fresh_s": 4.280886000022292,
+          "decode_ms": 455,
+          "matching_ids": 32
+        },
+        {
+          "arm": "global8",
+          "cap": 32,
+          "prefill_ms": 3565,
+          "fresh_s": 4.311828084057197,
+          "decode_ms": 490,
+          "matching_ids": 32
+        },
+        {
+          "arm": "global16",
+          "cap": 32,
+          "prefill_ms": 3565,
+          "fresh_s": 4.281110750045627,
+          "decode_ms": 459,
+          "matching_ids": 32
+        },
+        {
+          "arm": "global24",
+          "cap": 32,
+          "prefill_ms": 3566,
+          "fresh_s": 4.258301791967824,
+          "decode_ms": 456,
+          "matching_ids": 32
+        },
+        {
+          "arm": "splitcontrol-repeat",
+          "cap": 32,
+          "prefill_ms": 3566,
+          "fresh_s": 4.25281083304435,
+          "decode_ms": 453,
+          "matching_ids": 32
+        }
+      ]
+    }
   }
 }

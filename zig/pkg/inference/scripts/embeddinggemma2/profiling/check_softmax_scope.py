@@ -82,13 +82,17 @@ def main():
             module, function = pointer(), pointer()
             ok(load(C.byref(module), str(path.resolve()).encode()))
             modules.append(module)
-            ok(
-                get(
+            # Release images built before the rename export termite_ symbols;
+            # resolve each image's own spelling.
+            for prefix in (b"antfly_", b"termite_"):
+                result = get(
                     C.byref(function),
                     module,
-                    b"termite_embedding_gemma2_attention_softmax_bf16",
+                    prefix + b"embedding_gemma2_attention_softmax_bf16",
                 )
-            )
+                if result != 500:  # CUDA_ERROR_NOT_FOUND
+                    break
+            ok(result)
             functions.append(function)
         rng = np.random.default_rng(93)
         results = []

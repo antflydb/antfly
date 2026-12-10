@@ -443,6 +443,35 @@ fn usePackagedWarpScore(mode: GeneratedGqaScorePreworkMode, consumer: GeneratedG
     };
 }
 
+fn packagedWarpScoreCapacity(request: GeneratedGqaScorePreworkRequest, route_capacity: u16) u16 {
+    // CUDA graph replay changes the live KV length. Bound the shared score
+    // stride by the captured addressable layout, including any reserved pages.
+    const coverage = if (request.block_count == 0)
+        request.physical_token_capacity
+    else
+        std.math.mul(usize, request.block_count, request.page_size_tokens) catch return route_capacity;
+    if (coverage < request.kv_seq_len) return route_capacity;
+    return @intCast(@min(coverage, route_capacity));
+}
+
+fn contiguousVectorAttentionCapacity(physical: usize, scores: u32, sliding_window: usize) bool {
+    // A local head writes only the visible window into the score workspace.
+    // K/V still uses absolute positions in the larger contiguous allocation.
+    if (physical == 1392 and sliding_window == 1024 and scores == sliding_window) return true;
+    return physical == scores and switch (scores) {
+        160, 544, 896, 1008, 1392 => true,
+        else => false,
+    };
+}
+
+fn fourColumnValueEligible(r: GeneratedGqaScorePreworkRequest, score_capacity: u32, value_addr: u64) bool {
+    const qualified_heads = (r.head_dim == 256 and r.num_kv_heads == 8 and r.sliding_window == 1024) or
+        (r.head_dim == 512 and r.num_kv_heads == 2 and r.sliding_window == 0);
+    return r.batch == 1 and r.q_seq_len == 1 and r.format == 2 and r.block_count == 0 and
+        qualified_heads and r.num_heads == 16 and contiguousVectorAttentionCapacity(r.physical_token_capacity, score_capacity, r.sliding_window) and
+        r.value_format == 2 and r.value_row_bytes % 8 == 0 and value_addr % 8 == 0;
+}
+
 fn generatedGqaScorePreworkTiled64Eligible(
     request: GeneratedGqaScorePreworkRequest,
     selection: GeneratedGqaScorePreworkSelection,
@@ -1614,6 +1643,8 @@ const GqaFlashPrefillRequest = struct {
 const Q16FlashPrefill = enum {
     off,
     hd256,
+    hd256_all_lengths,
+    dense_q16,
     hd512,
     both,
 
@@ -1627,14 +1658,22 @@ const Q16FlashPrefill = enum {
         const base = request.base;
         // The public short-text and two-frame video fixtures changed greedy
         // continuations with fused attention. Keep their existing prefill path.
-        if (base.q_seq_len < 512) return null;
+        if (base.q_seq_len < 512 and self != .hd256_all_lengths and self != .dense_q16) return null;
         const kind: cuda_kernel_renderer.FlashPrefillKernelKind = switch (base.head_dim) {
             256 => if (self != .hd512) .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 else return null,
-            512 => if (self != .hd256) .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 else return null,
+            512 => if (self == .hd512 or self == .both or self == .dense_q16) .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 else return null,
             else => return null,
         };
         const plan = cuda_kernel_renderer.flashPrefillPlanFor(kind).lowering;
-        if (gqaF16PrefillEligibilityForHeads(base, plan.query_heads, plan.kv_heads) != .eligible or
+        // The GB10 global 64-row kernel uses the physical row stride and
+        // addresses head zero for a single KV head.
+        const kv_heads: usize = if (self == .dense_q16 and base.head_dim == 512) 1 else plan.kv_heads;
+        var layout = base;
+        if (self == .dense_q16 and base.head_dim == 256 and layout.mask_len != 0) {
+            if (layout.mask_len != std.math.mul(usize, request.total_sequence_len, request.total_sequence_len) catch return null) return null;
+            layout.mask_len = 0;
+        }
+        if (gqaF16PrefillEligibilityForHeads(layout, plan.query_heads, kv_heads) != .eligible or
             base.page_size_tokens != plan.page_size_tokens or base.physical_token_capacity < base.kv_seq_len or
             !plan.query_length_policy.accepts(base.q_seq_len, request.query_position_offset) or
             request.kv_position_offset != 0 or base.kv_seq_len != request.query_position_offset + base.q_seq_len or
@@ -2763,6 +2802,8 @@ pub const KernelModule = struct {
     gqa_attention_decode_score_prework_hd256_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_consume_hd256_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_tiled64_hd256_f32: driver_mod.CUfunction = null,
+    contiguous_score_f16_hd256_vec2: driver_mod.CUfunction = null,
+    contiguous_score_f16_hd512_pair_vec8: driver_mod.CUfunction = null,
     paged_score_f16_hd256_warp_per_key: driver_mod.CUfunction = null,
     paged_attention_f16_q2_f32: driver_mod.CUfunction = null,
     paged_weights_f16_q2_f32: driver_mod.CUfunction = null,
@@ -2770,6 +2811,9 @@ pub const KernelModule = struct {
     paged_values_f16_q8_c128_f32: driver_mod.CUfunction = null,
     paged_values_f16_q4_c256_f32: driver_mod.CUfunction = null,
     paged_value_f16_warp_prefix: driver_mod.CUfunction = null,
+    value_contiguous_f16_pair2_prefetch32_warp_prefix: driver_mod.CUfunction = null,
+    value_contiguous_f16_cols4_prefetch32_warp_prefix: driver_mod.CUfunction = null,
+    value_contiguous_f16_cols4_full_tiles_warp_prefix: driver_mod.CUfunction = null,
     paged_score_f16_hd512_warp_per_key: driver_mod.CUfunction = null,
     paged_score_hd512_cap5120: driver_mod.CUfunction = null,
     paged_value_serial_hd512_cap5120: driver_mod.CUfunction = null,
@@ -2819,7 +2863,7 @@ pub const KernelModule = struct {
     /// Admitted by a model adapter; all physical/storage/target checks remain
     /// in the shared Flash selector, including explicit rollback profiles.
     grouped_f16_flash_prefill: bool = false,
-    long_single_kv_flash_prefill: bool = false,
+    single_kv_flash_prefill: bool = false,
     q16_flash_prefill: Q16FlashPrefill = .off,
     // Resolved once at module load: the score-prework decision runs per layer
     // per decoded token and getenv is a linear scan of environ.
@@ -2896,6 +2940,7 @@ pub const KernelModule = struct {
     prefix_softmax_bf16_block1024: driver_mod.CUfunction = null,
     row_softmax_f32_warp32: driver_mod.CUfunction = null,
     sdpa_f32_hd72_scores_q8k32: driver_mod.CUfunction = null,
+    sdpa_f32_hd72_scores_q32k32: driver_mod.CUfunction = null,
     sdpa_f32_hd72_scores_q64k32: driver_mod.CUfunction = null,
     sdpa_f32_hd72_values_ordered: driver_mod.CUfunction = null,
     sdpa_f32_hd72_values_ordered_q8: driver_mod.CUfunction = null,
@@ -2937,6 +2982,7 @@ pub const KernelModule = struct {
     linear_q4_0_f32_tc_hmma: driver_mod.CUfunction = null,
     linear_q4_0_f32_tc_hmma_bf16: driver_mod.CUfunction = null,
     linear_q4_0_bf16_staged: driver_mod.CUfunction = null,
+    linear_q4_0_bf16_staged_64x64: driver_mod.CUfunction = null,
     gemma4_vision_norm_rope_f32: driver_mod.CUfunction = null,
     spatial_rms_rope_f32_hd72: driver_mod.CUfunction = null,
     gemma4_vision_attention_registers: driver_mod.CUfunction = null,
@@ -3096,6 +3142,16 @@ pub const KernelModule = struct {
     }
 
     fn bundledSymbol(comptime field: []const u8) ?[:0]const u8 {
+        // These entry points wrap __device__ source programs that own the plain name.
+        inline for (.{
+            "source_pack_bf16",
+            "source_clamp_bf16_values_f32",
+            "source_softplus_bf16_values_f32",
+            "source_sinusoidal_bf16_values_f32",
+            "layer_norm_source_bf16_values_f32",
+            "rms_channel_source_bf16_values_f32",
+            "rms_channel_source_finish_bf16_values_f32",
+        }) |program| if (comptime std.mem.eql(u8, field, program)) return "antfly_" ++ field ++ "_kernel";
         if (std.mem.eql(u8, field, "row_softmax_f32_vec4_block1024")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "categorical_entropy_bf16_rows_256")) return "antfly_" ++ field;
         if (isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2")) return "antfly_" ++ field;
@@ -3110,7 +3166,12 @@ pub const KernelModule = struct {
             std.mem.eql(u8, field, "paged_weights_f16_hd256_page16_q2_f32") or
             std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32") or
             std.mem.eql(u8, field, "paged_values_f16_q4_c256_f32") or
-            std.mem.eql(u8, field, "paged_value_f16_warp_prefix")) return "antfly_" ++ field;
+            std.mem.eql(u8, field, "paged_value_f16_warp_prefix") or
+            std.mem.eql(u8, field, "value_contiguous_f16_pair2_prefetch32_warp_prefix") or
+            std.mem.eql(u8, field, "value_contiguous_f16_cols4_prefetch32_warp_prefix") or
+            std.mem.eql(u8, field, "value_contiguous_f16_cols4_full_tiles_warp_prefix")) return "antfly_" ++ field;
+        if (std.mem.eql(u8, field, "contiguous_score_f16_hd256_vec2") or
+            std.mem.eql(u8, field, "contiguous_score_f16_hd512_pair_vec8")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "paged_score_f16_hd256_warp_per_key") or std.mem.eql(u8, field, "paged_score_f16_hd512_warp_per_key")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
@@ -3120,7 +3181,7 @@ pub const KernelModule = struct {
         if (std.mem.startsWith(u8, field, "sdpa_f32_hd72_")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "prefix_softmax_bf16_warp32") or std.mem.eql(u8, field, "prefix_softmax_bf16_block1024")) return "antfly_" ++ field;
         // Reuse the existing unmasked F32 row program's historical device ABI.
-        if (std.mem.eql(u8, field, "row_softmax_f32_warp32")) return "termite_embedding_gemma2_training_softmax_f32";
+        if (std.mem.eql(u8, field, "row_softmax_f32_warp32")) return "antfly_embedding_gemma2_training_softmax_f32";
         if (std.mem.eql(u8, field, "e4b_head_prefetch_l2")) return "antfly_gemma4_e4b_head_prefetch_l2";
         if (std.mem.eql(u8, field, "e4b_pair_prefetch_l2")) return "antfly_gemma4_e4b_pair_prefetch_l2";
         if (std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return "antfly_gemma4_e4b_down_prefetch_l2";
@@ -3133,6 +3194,7 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "gqa_repeat_split_coefficients")) return "antfly_gqa_repeat_split_coefficients_f32";
         if (std.mem.eql(u8, field, "gqa_repeat_split_values")) return "antfly_gqa_repeat_split_values_f32";
         if (std.mem.eql(u8, field, "linear_q4_0_bf16_staged")) return "antfly_linear_q4_0_bf16_staged";
+        if (std.mem.eql(u8, field, "linear_q4_0_bf16_staged_64x64")) return "antfly_linear_q4_0_bf16_staged_64x64";
         if (std.mem.eql(u8, field, "linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b")) return quant_kernel_compiler.first_e2b_cuda_q4_0_q8_1_argmax_kernel_id;
         if (std.mem.eql(u8, field, "linear_q6_k_q8_1_argmax_generated_k2560")) return quant_kernel_compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id;
         if (std.mem.eql(u8, field, "linear_q6_k_q8_1_argmax_generated_k3840")) return quant_kernel_compiler.first_cuda_q6_k_q8_1_argmax_k3840_kernel_id;
@@ -3184,16 +3246,16 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd256_f32")) return cuda_kernel_renderer.generated_flash_prefill_e4b_hd256_kernel_id;
         if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd512_f32")) return cuda_kernel_renderer.generated_flash_prefill_q16_hd512_kernel_id;
         if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd512_f32")) return cuda_kernel_renderer.generated_flash_prefill_e4b_hd512_kernel_id;
-        if (std.mem.eql(u8, field, "gliner25_attention_softmax_f32")) return "termite_gliner25_attention_softmax_f32_v2";
-        if (std.mem.eql(u8, field, "gliner25_attention_pointer_views_f32")) return "termite_gliner25_attention_pointer_views_f32_v1";
-        if (std.mem.eql(u8, field, "gliner25_attention_stage_bf16")) return "termite_gliner25_attention_stage_bf16_v1";
-        if (std.mem.eql(u8, field, "gliner25_attention_softmax_bf16")) return "termite_gliner25_attention_softmax_bf16_v2";
-        if (std.mem.eql(u8, field, "gliner25_ffn_bias_gelu_bf16")) return "termite_gliner25_ffn_bias_gelu_bf16_v1";
-        if (std.mem.eql(u8, field, "gliner25_attention_pointer_views_bf16")) return "termite_gliner25_attention_pointer_views_bf16_v2";
-        if (std.mem.eql(u8, field, "gliner25_boundary_banded_f32")) return "termite_gliner25_boundary_banded_f32_v1";
-        if (std.mem.eql(u8, field, "gliner25_boundary_parallel_f32")) return "termite_gliner25_boundary_parallel_f32_v1";
-        if (std.mem.eql(u8, field, "gliner25_norm_bf16_mirror")) return "termite_gliner25_norm_bf16_mirror_v1";
-        return "termite_" ++ field;
+        if (std.mem.eql(u8, field, "gliner25_attention_softmax_f32")) return "antfly_gliner25_attention_softmax_f32_v2";
+        if (std.mem.eql(u8, field, "gliner25_attention_pointer_views_f32")) return "antfly_gliner25_attention_pointer_views_f32_v1";
+        if (std.mem.eql(u8, field, "gliner25_attention_stage_bf16")) return "antfly_gliner25_attention_stage_bf16_v1";
+        if (std.mem.eql(u8, field, "gliner25_attention_softmax_bf16")) return "antfly_gliner25_attention_softmax_bf16_v2";
+        if (std.mem.eql(u8, field, "gliner25_ffn_bias_gelu_bf16")) return "antfly_gliner25_ffn_bias_gelu_bf16_v1";
+        if (std.mem.eql(u8, field, "gliner25_attention_pointer_views_bf16")) return "antfly_gliner25_attention_pointer_views_bf16_v2";
+        if (std.mem.eql(u8, field, "gliner25_boundary_banded_f32")) return "antfly_gliner25_boundary_banded_f32_v1";
+        if (std.mem.eql(u8, field, "gliner25_boundary_parallel_f32")) return "antfly_gliner25_boundary_parallel_f32_v1";
+        if (std.mem.eql(u8, field, "gliner25_norm_bf16_mirror")) return "antfly_gliner25_norm_bf16_mirror_v1";
+        return "antfly_" ++ field;
     }
 
     const BundledRequirement = enum { optional, required, required_after_profiles };
@@ -3287,11 +3349,15 @@ pub const KernelModule = struct {
         if (comptime std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd256_f32") or std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd512_f32")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime (std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or std.mem.eql(u8, field, "paged_weights_f16_q2_f32") or std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32"))) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2") or std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
+        if (comptime std.mem.eql(u8, field, "value_contiguous_f16_pair2_prefetch32_warp_prefix") or
+            std.mem.eql(u8, field, "value_contiguous_f16_cols4_prefetch32_warp_prefix") or
+            std.mem.eql(u8, field, "value_contiguous_f16_cols4_full_tiles_warp_prefix")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return gemma4VisionRegisterArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(major, minor), major, minor);
         if (comptime std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "linear_q4_0_f32_tc_hmma_bf16")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "linear_q4_0_bf16_staged")) return major == 8 and minor == 9 and bundledQ4_0TcHmmaBf16Supported(major, minor);
+        if (comptime std.mem.eql(u8, field, "linear_q4_0_bf16_staged_64x64")) return major == 12 and minor == 1 and bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd256_f32") or std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd512_f32")) return !cuda_artifact.uses_jit;
         return true;
     }
@@ -4087,14 +4153,14 @@ pub const KernelModule = struct {
             return error.CudaKernelUnavailable;
         }
         const gliner25_attention = [8]driver_mod.CUfunction{
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_validate_f32"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_validate_control"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_zero"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_forward"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_rows"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_dq"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_dkdv"),
-            loadOptionalFunction(ctx, module, "termite_gliner25_dt_relative"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_validate_f32"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_validate_control"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_zero"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_forward"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_rows"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_dq"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_dkdv"),
+            loadOptionalFunction(ctx, module, "antfly_gliner25_dt_relative"),
         };
 
         try loaded.loadBundledFunctions(ctx, true);
@@ -4124,11 +4190,11 @@ pub const KernelModule = struct {
         }
         errdefer gqa_attention_decode_splitk_online_workspace.free(ctx);
 
-        loaded.bf16_to_f16_in_place = loadOptionalFunction(ctx, module, "termite_bf16_to_f16_in_place");
-        loaded.q4_q8_gate_up_k2560_n10240 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "termite_gemma4_small_ffn_pair_q8_1_f32") else null;
-        loaded.q4_q8_down_k10240_n2560 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "termite_gemma4_small_ffn_down_q8_1_f32") else null;
-        loaded.q4_q8_projection_k2560_n256 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "termite_gemma4_small_ple_gate_q8_1_f32") else null;
-        loaded.q4_q8_projection_k256_n2560 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "termite_gemma4_small_ple_projection_q8_1_f32") else null;
+        loaded.bf16_to_f16_in_place = loadOptionalFunction(ctx, module, "antfly_bf16_to_f16_in_place");
+        loaded.q4_q8_gate_up_k2560_n10240 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "antfly_gemma4_small_ffn_pair_q8_1_f32") else null;
+        loaded.q4_q8_down_k10240_n2560 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "antfly_gemma4_small_ffn_down_q8_1_f32") else null;
+        loaded.q4_q8_projection_k2560_n256 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "antfly_gemma4_small_ple_gate_q8_1_f32") else null;
+        loaded.q4_q8_projection_k256_n2560 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "antfly_gemma4_small_ple_projection_q8_1_f32") else null;
         loaded.gqa_attention_generated_workspace = gqa_attention_generated_workspace;
         loaded.gqa_attention_decode_splitk_online_workspace = gqa_attention_decode_splitk_online_workspace;
         loaded.gqa_decode_profile = gqa_decode_profile;
@@ -6155,8 +6221,8 @@ pub const KernelModule = struct {
 
         var arguments = try quantArgmaxArguments(true, partial_values, partial_indices, input_q8_1, weight_raw, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
         var stage1_params = launch_abi.fieldsFor("Q8_QUANT_ARGMAX", &arguments);
-        const stage1_threads: usize = if (use_a4b_stage1) 192 else if (use_e4b_stage1) 160 else q6KQ8_1Tile8Stage1Threads(row_blocks);
         const stage_head_tile = use_a4b_stage1 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and weight_raw.ptr % 16 == 0;
+        const stage1_threads: usize = if (stage_head_tile and cuda_artifact.is_fatbin) 768 else if (use_a4b_stage1) 192 else if (use_e4b_stage1) 160 else q6KQ8_1Tile8Stage1Threads(row_blocks);
         const shared_bytes = if (stage_head_tile) q6_k_col_tile8 * row_blocks * q6_k_block_bytes else 0;
         try launchBlocksShared(stage1, ctx, partial_count, stage1_threads, shared_bytes, &stage1_params);
         if (prefetch != null) self.noteE4bPrefetchLaunch(.head);
@@ -8580,12 +8646,24 @@ pub const KernelModule = struct {
         try launchBlocks(self.laya_action_features_f32 orelse return error.CudaKernelUnavailable, ctx, batch, 128, &params);
     }
 
-    pub fn launchOrderedAttentionHd72(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, scores: buffer_mod.DeviceBuffer, sequence: usize, heads: usize, first: usize, rows: usize, video_batch_after_first: bool) driver_mod.Error!void {
-        const wide_score = if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and
-            heads == 16 and sequence == 567 and rows >= 128 and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_HD72_SCORE_Q64", video_batch_after_first)) self.sdpa_f32_hd72_scores_q64k32 else null;
+    pub fn launchOrderedAttentionHd72(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, scores: buffer_mod.DeviceBuffer, sequence: usize, heads: usize, first: usize, rows: usize, video_batch_after_first: bool, exact_video_tiles: bool) driver_mod.Error!void {
+        const sm121 = ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
+        const video_shape = sm121 and heads == 16 and sequence == 567;
+        // Use one complete schedule only when both score tiles and the
+        // grouped value consumer are present in the loaded kernel image.
+        const use_exact_tiles = exact_video_tiles and video_shape and (rows == 256 or rows == 55) and
+            self.sdpa_f32_hd72_scores_q32k32 != null and self.sdpa_f32_hd72_scores_q64k32 != null and
+            self.sdpa_f32_hd72_values_ordered_q8 != null;
+        const use_q32 = use_exact_tiles and rows == 256;
+        const wide_score = if (use_q32)
+            self.sdpa_f32_hd72_scores_q32k32
+        else if (use_exact_tiles or (video_shape and rows >= 128 and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_HD72_SCORE_Q64", video_batch_after_first)))
+            self.sdpa_f32_hd72_scores_q64k32
+        else
+            null;
         const score_kernel = wide_score orelse self.sdpa_f32_hd72_scores_q8k32 orelse return error.CudaKernelUnavailable;
-        const score_tile: u32 = if (wide_score != null) 64 else 8;
+        const score_tile: u32 = if (use_q32) 32 else if (wide_score != null) 64 else 8;
         const value_kernel = self.sdpa_f32_hd72_values_ordered orelse return error.CudaKernelUnavailable;
         if (rows == 0 or first > sequence or rows > sequence - first or sequence > 4096 or heads == 0) return error.InvalidCudaState;
         const count = try checkedTensorElements(try checkedTensorElements(sequence, heads), 72);
@@ -8605,7 +8683,7 @@ pub const KernelModule = struct {
         try ctx.makeCurrent();
         try ctx.launchKernel(score_kernel, (n + 31) / 32, (active + score_tile - 1) / score_tile, h, 256, 1, 1, 0, ctx.stream, &score_params, null);
         ctx.noteKernelLaunch();
-        if (rows >= 128 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) {
+        if (use_exact_tiles or (rows >= 128 and sm121)) {
             if (self.sdpa_f32_hd72_values_ordered_q8) |wide| {
                 var params = launch_abi.addresses(.{ &output, &value, &scratch, &n, &h, &offset, &active });
                 try ctx.launchKernel(wide, (active + 31) / 32, h, 1, 128, 1, 1, 0, ctx.stream, &params, null);
@@ -10495,10 +10573,11 @@ pub const KernelModule = struct {
         );
         const f16_prefill_request = r.eligibility(GqaF16PrefillRequest);
         const f16_prefill_eligibility = gqaF16PrefillEligibility(f16_prefill_request);
-        const wide_single_kv = self.long_single_kv_flash_prefill and prefill_profile == .mma and
-            r.num_kv_heads == 1 and r.kv_seq_len > 8192;
+        const long_mqa = prefill_profile == .mma and r.kv_seq_len > 8192;
+        const explicit_flash = prefill_profile == .flash_f16_sm89 or prefill_profile == .required_flash_f16_sm89;
+        const wide_single_kv = self.single_kv_flash_prefill and r.num_kv_heads == 1 and (long_mqa or explicit_flash);
         const wide_flash = r.num_kv_heads == 2 or wide_single_kv;
-        const flash_prefill_profile: GqaPrefillProfile = if (wide_single_kv) .automatic else prefill_profile;
+        const flash_prefill_profile: GqaPrefillProfile = if (wide_single_kv and long_mqa) .automatic else prefill_profile;
         const flash_prefill_request = flashPrefillRequest(ctx, r, wide_single_kv);
         // An explicit Q16 scope overlays automatic prefill only. Overrides requiring
         // the exact, warp, or MMA path retain their existing dispatch semantics.
@@ -11046,7 +11125,34 @@ pub const KernelModule = struct {
 
         var scores_ptr = self.gqa_attention_generated_workspace.ptr;
         var arguments = try r.wire(true);
-        var score_capacity_u32: u32 = selection.score_capacity;
+        const warp_value = if (warp_score != null and consumer == .serial and r.value_format == 2)
+            self.paged_value_f16_warp_prefix
+        else
+            null;
+        var score_capacity_u32: u32 = if (warp_value != null)
+            packagedWarpScoreCapacity(request, selection.score_capacity)
+        else
+            selection.score_capacity;
+        // The paired schedule was qualified for the short contiguous F16
+        // workspace. Keep the paged and longer-context consumers available.
+        const short_contiguous_value = if (warp_value != null and r.block_count == 0 and
+            r.physical_token_capacity <= 544 and score_capacity_u32 <= 544 and
+            r.value_row_bytes % 8 == 0 and r.v.ptr % 4 == 0 and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VALUE_PREFETCH32", false))
+            self.value_contiguous_f16_pair2_prefetch32_warp_prefix
+        else
+            null;
+        // Both short-context shapes preserve the chronological F32 recurrence
+        // with four columns per lane. The global head spans four 128-column tiles.
+        const four_column_value = if (warp_value != null and fourColumnValueEligible(request, score_capacity_u32, r.v.ptr) and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VALUE_COLS4", true) and
+            (r.head_dim == 256 or platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GLOBAL_VALUE_COLS4", true)))
+            if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_VALUE_FULL_KEY_TILES", true))
+                self.value_contiguous_f16_cols4_full_tiles_warp_prefix orelse self.value_contiguous_f16_cols4_prefetch32_warp_prefix
+            else
+                self.value_contiguous_f16_cols4_prefetch32_warp_prefix
+        else
+            null;
         var chunk_count_u32: u32 = cuda_kernel_renderer.generated_attention_score_prework_chunks;
         var chunk_size_u32: u32 = @intCast(
             (@as(usize, score_capacity_u32) + @as(usize, chunk_count_u32) - 1) / @as(usize, chunk_count_u32),
@@ -11065,15 +11171,23 @@ pub const KernelModule = struct {
         if (plan.launch.grid != .batch_query_heads_by_splits or consume_launch.grid != expected_consume_grid) {
             return error.InvalidCudaState;
         }
-        const score_tiles: usize = if (warp_score != null) (selection.score_capacity + 7) / 8 else plan.lowering.kv_splits;
-        const score_grid_x = try toU32(try checkedTensorElements(r.num_heads, score_tiles));
-        const score_threads: u32 = if (warp_score != null) 256 else plan.launch.threads_per_block;
-        const warp_value = if (warp_score != null and consumer == .serial and r.value_format == 2)
-            self.paged_value_f16_warp_prefix
+        const vector_score = if (warp_value != null and r.block_count == 0 and
+            contiguousVectorAttentionCapacity(r.physical_token_capacity, score_capacity_u32, r.sliding_window) and r.num_heads == 16 and r.format == 2 and
+            r.q.ptr % 32 == 0 and r.k.ptr % 16 == 0 and r.key_row_bytes % 16 == 0 and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VECTOR_SCORE", true))
+            switch (r.head_dim) {
+                256 => if (r.num_kv_heads == 8 and r.sliding_window == 1024) self.contiguous_score_f16_hd256_vec2 else null,
+                512 => if (r.num_kv_heads == 2 and r.sliding_window == 0) self.contiguous_score_f16_hd512_pair_vec8 else null,
+                else => null,
+            }
         else
             null;
-        const consume_threads: u32 = if (warp_value != null) 128 else consume_launch.threads_per_block;
-        const column_tiles = if (warp_value != null) r.head_dim / consume_threads else 1;
+        const score_heads = if (vector_score != null and r.head_dim == 512) r.num_heads / 2 else r.num_heads;
+        const score_tiles: usize = if (warp_score != null) (score_capacity_u32 + 7) / 8 else plan.lowering.kv_splits;
+        const score_grid_x = try toU32(try checkedTensorElements(score_heads, score_tiles));
+        const score_threads: u32 = if (warp_score != null) 256 else plan.launch.threads_per_block;
+        const consume_threads: u32 = if (four_column_value != null) 32 else if (short_contiguous_value != null) 64 else if (warp_value != null) 128 else consume_launch.threads_per_block;
+        const column_tiles = if (warp_value != null) r.head_dim / 128 else 1;
         const consume_grid_x = try toU32(try checkedTensorElements(r.num_heads, column_tiles));
         const consume_grid_y: u32 = switch (consumer) {
             .serial => 1,
@@ -11118,7 +11232,7 @@ pub const KernelModule = struct {
         }
         try ctx.makeCurrent();
         try ctx.launchKernel(
-            score,
+            vector_score orelse score,
             score_grid_x,
             1,
             1,
@@ -11141,7 +11255,7 @@ pub const KernelModule = struct {
             r.physical_token_capacity <= 2560 and selection.score_capacity <= 4096) 2560 else 1024;
         const consumer_shared_bytes = if (parallel_coefficients) (coefficient_keys + coefficient_keys / 32) * @sizeOf(u32) else consume_launch.dynamic_shared_memory_bytes;
         try ctx.launchKernel(
-            warp_value orelse consume,
+            four_column_value orelse short_contiguous_value orelse warp_value orelse consume,
             consume_grid_x,
             consume_grid_y,
             1,
@@ -11205,7 +11319,7 @@ pub const KernelModule = struct {
                 else => false,
             },
             16 => self.f16_gqa16_warp_split_enabled and
-                ((num_kv_heads == 8 and head_dim == 256) or (num_kv_heads == 2 and head_dim == 512)),
+                ((num_kv_heads == 8 and head_dim == 256) or ((num_kv_heads == 1 or num_kv_heads == 2) and head_dim == 512)),
             else => false,
         };
         return enabled and self.gqa_attention_decode_f16_warp_stage1_f32 != null and
@@ -12163,7 +12277,7 @@ pub const KernelModule = struct {
             perm[0] == 1 and
             perm[1] == 0 and
             self.primitive_transpose_2d_f32 != null and
-            !platform.env.getenvBoolDefault("TERMITE_CUDA_DISABLE_TILED_TRANSPOSE_2D", false))
+            !platform.env.getenvBoolDefault("ANTFLY_CUDA_DISABLE_TILED_TRANSPOSE_2D", false))
         {
             const transpose = @import("antfly_tile").native_layout;
             const grid = transpose.Transpose.grid(dims[0], dims[1], 1) catch return error.InvalidCudaState;
@@ -13136,11 +13250,14 @@ pub const KernelModule = struct {
         in_dim: usize,
         out_dim: usize,
     ) driver_mod.Error!void {
-        // Qualified for bounded repeat-query chunks on SM89 only. Missing
-        // optional artifacts keep the existing BF16 route; ordinary prefill,
-        // decode and the exact/reference comparison routes remain unchanged.
+        // Packed nibbles follow one half scale per block. The vector load
+        // requires an even number of scales and an aligned activation row.
+        const aligned_nibbles = weight_packed.ptr % 4 == 0 and (out_dim % 2 == 0 or in_dim % 64 == 0);
+        const wide = rows == 870 and input.ptr % 16 == 0 and aligned_nibbles and self.linear_q4_0_bf16_staged_64x64 != null;
         const staged = self.attention_match_repeat and self.attention_match_repeat_split and rows > 1 and rows <= 512;
-        const function = (if (staged) self.linear_q4_0_bf16_staged orelse self.linear_q4_0_f32_tc_hmma_bf16 else self.linear_q4_0_f32_tc_hmma_bf16) orelse return error.CudaSymbolMissing;
+        const candidate = if (wide) self.linear_q4_0_bf16_staged_64x64 else if (staged) self.linear_q4_0_bf16_staged else null;
+        const function = candidate orelse self.linear_q4_0_f32_tc_hmma_bf16 orelse return error.CudaSymbolMissing;
+        const tile_cols: usize = if (wide) 64 else q_tc_hmma_cols;
         if (in_dim == 0 or in_dim % q4_0_values_per_block != 0) return error.InvalidCudaState;
         const row_blocks = in_dim / q4_0_values_per_block;
         const out_count = try checkedTensorElements(rows, out_dim);
@@ -13151,7 +13268,7 @@ pub const KernelModule = struct {
 
         var arguments = .{ .dst = dst.ptr, .input = input.ptr, .weight = weight_packed.ptr, .rows = try toU32(rows), .in_dim = try toU32(in_dim), .out_dim = try toU32(out_dim) };
         var params = launch_abi.fieldsFor("QUANT_LINEAR", &arguments);
-        try launch2d(function, ctx, (out_dim + q_tc_hmma_cols - 1) / q_tc_hmma_cols, (rows + q_tc_hmma_rows - 1) / q_tc_hmma_rows, q_tc_hmma_threads, &params);
+        try launch2d(function, ctx, (out_dim + tile_cols - 1) / tile_cols, (rows + q_tc_hmma_rows - 1) / q_tc_hmma_rows, q_tc_hmma_threads, &params);
     }
 
     // Same BF16 rounding and accumulation, directly from GGUF blocks.
@@ -22048,6 +22165,12 @@ test "SM121 Q16 Flash requires explicit head scope and packed causal page geomet
     try std.testing.expectEqual(@as(?Kind, null), Q16FlashPrefill.off.select(request));
     try std.testing.expectEqual(@as(?Kind, null), Q16FlashPrefill.hd512.select(request));
     try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32, Q16FlashPrefill.hd256.select(request).?);
+    var masked = request;
+    masked.base.mask_len = masked.total_sequence_len * masked.total_sequence_len;
+    try std.testing.expect(Q16FlashPrefill.dense_q16.select(masked) != null);
+    try std.testing.expect(Q16FlashPrefill.both.select(masked) == null);
+    masked.base.mask_len -= 1;
+    try std.testing.expect(Q16FlashPrefill.dense_q16.select(masked) == null);
     for ([_]usize{ 29, 163, 511, 512 }) |rows| {
         var chunk = request;
         chunk.base.q_seq_len = rows;
@@ -22055,6 +22178,7 @@ test "SM121 Q16 Flash requires explicit head scope and packed causal page geomet
         chunk.base.block_count = std.math.divCeil(usize, rows, 16) catch unreachable;
         chunk.total_sequence_len = rows;
         try std.testing.expectEqual(rows >= 512, Q16FlashPrefill.both.select(chunk) != null);
+        try std.testing.expect(Q16FlashPrefill.hd256_all_lengths.select(chunk) != null);
     }
     request.base.q_seq_len = 1702;
     request.base.kv_seq_len = 3750;
@@ -22070,6 +22194,15 @@ test "SM121 Q16 Flash requires explicit head scope and packed causal page geomet
     request.sliding_window = 0;
     try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32, Q16FlashPrefill.hd512.select(request).?);
     try std.testing.expect(Q16FlashPrefill.hd256.select(request) == null);
+    try std.testing.expect(Q16FlashPrefill.hd256_all_lengths.select(request) == null);
+    try std.testing.expect(Q16FlashPrefill.dense_q16.select(request) == null);
+    var single = request;
+    single.base.num_kv_heads = 1;
+    single.base.key_row_bytes = 1024;
+    single.base.base_key_row_bytes = 1024;
+    single.base.value_row_bytes = 1024;
+    try std.testing.expect(Q16FlashPrefill.both.select(single) == null);
+    try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32, Q16FlashPrefill.dense_q16.select(single).?);
     request.base.block_table_present = false;
     try std.testing.expect(Q16FlashPrefill.both.select(request) == null);
     request.base.block_count = 0;
@@ -22348,6 +22481,50 @@ test "GB10 A4B paged score prework selects measured local and global F16 layouts
     const local = generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) orelse return error.MissingScorePreworkSelection;
     try std.testing.expectEqual(GeneratedGqaScorePreworkRoute.gemma4_f16_local, local.route);
     try std.testing.expectEqual(@as(usize, 1024), local.score_capacity);
+    try std.testing.expectEqual(@as(u16, 32), packagedWarpScoreCapacity(request, local.score_capacity));
+    request.block_count = 17;
+    request.physical_token_capacity = 544;
+    try std.testing.expectEqual(@as(u16, 544), packagedWarpScoreCapacity(request, local.score_capacity));
+    request.kv_seq_len = 540;
+    try std.testing.expectEqual(@as(u16, 544), packagedWarpScoreCapacity(request, local.score_capacity));
+    request.block_count = 0;
+    try std.testing.expectEqual(@as(u16, 544), packagedWarpScoreCapacity(request, local.score_capacity));
+    try std.testing.expect(fourColumnValueEligible(request, 544, 8));
+    try std.testing.expect(!fourColumnValueEligible(request, 1024, 8));
+    try std.testing.expect(!fourColumnValueEligible(request, 544, 4));
+    request.physical_token_capacity = 1392;
+    try std.testing.expect(fourColumnValueEligible(request, 1024, 8));
+    try std.testing.expect(!fourColumnValueEligible(request, 1008, 8));
+    try std.testing.expect(!contiguousVectorAttentionCapacity(1392, 1024, 0));
+    request.physical_token_capacity = 160;
+    request.kv_seq_len = 157;
+    try std.testing.expect(fourColumnValueEligible(request, 160, 8));
+    try std.testing.expect(!fourColumnValueEligible(request, 544, 8));
+    request.physical_token_capacity = 48;
+    request.kv_seq_len = 45;
+    try std.testing.expect(!fourColumnValueEligible(request, 48, 8));
+    request.physical_token_capacity = 544;
+    request.kv_seq_len = 540;
+    request.head_dim = 512;
+    try std.testing.expect(!fourColumnValueEligible(request, 544, 8));
+    request.num_kv_heads = 2;
+    request.sliding_window = 0;
+    try std.testing.expect(fourColumnValueEligible(request, 544, 8));
+    try std.testing.expect(!fourColumnValueEligible(request, 1024, 8));
+    request.q_seq_len = 2;
+    try std.testing.expect(!fourColumnValueEligible(request, 544, 8));
+    request.q_seq_len = 1;
+    request.physical_token_capacity = 4288;
+    try std.testing.expect(!fourColumnValueEligible(request, 544, 8));
+    request.physical_token_capacity = 544;
+    request.num_kv_heads = 8;
+    request.sliding_window = 1024;
+    request.head_dim = 256;
+    request.block_count = 17;
+    try std.testing.expect(!fourColumnValueEligible(request, 544, 8));
+    request.kv_seq_len = 29;
+    request.block_count = 1;
+    request.physical_token_capacity = 32;
     try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .disabled, 12, 1) == null);
     try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 8, 9) == null);
     request.kv_seq_len = 4261;
@@ -22355,7 +22532,9 @@ test "GB10 A4B paged score prework selects measured local and global F16 layouts
     request.physical_token_capacity = 4288;
     const extended = generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) orelse return error.MissingScorePreworkSelection;
     try std.testing.expectEqual(local.score_capacity, extended.score_capacity);
+    try std.testing.expectEqual(local.score_capacity, packagedWarpScoreCapacity(request, extended.score_capacity));
     request.block_count = 1;
+    try std.testing.expectEqual(local.score_capacity, packagedWarpScoreCapacity(request, extended.score_capacity));
     try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) == null);
     request.kv_seq_len = 28;
     try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) == null);
@@ -23325,7 +23504,7 @@ test "CUDA launch ABI symbol registry clears every typed export" {
     try std.testing.expectEqual(KernelModule.BundledRequirement.required, KernelModule.bundledSymbolRequirement("fill_f32"));
     try std.testing.expectEqual(KernelModule.BundledRequirement.required_after_profiles, KernelModule.bundledSymbolRequirement("linear_q4_k_f32"));
     try std.testing.expect(!KernelModule.bundledSymbolRequired("copy_f32"));
-    try std.testing.expectEqualStrings("termite_fill_f32", KernelModule.bundledSymbol("fill_f32").?);
+    try std.testing.expectEqualStrings("antfly_fill_f32", KernelModule.bundledSymbol("fill_f32").?);
 }
 
 test "CUDA launch ABI upstream opt-in exports retain native mappings and gates" {
@@ -23338,6 +23517,8 @@ test "CUDA launch ABI upstream opt-in exports retain native mappings and gates" 
     try std.testing.expect(!KernelModule.bundledFunctionEnabled("linear_q4_0_bf16_staged", 7, 5));
     try std.testing.expect(!KernelModule.bundledFunctionEnabled("linear_q4_0_bf16_staged", 10, 0));
     try std.testing.expectEqual(bundledQ4_0TcHmmaBf16Supported(8, 9), KernelModule.bundledFunctionEnabled("linear_q4_0_bf16_staged", 8, 9));
+    try std.testing.expect(!KernelModule.bundledFunctionEnabled("linear_q4_0_bf16_staged_64x64", 8, 9));
+    try std.testing.expectEqual(cuda_artifact.is_fatbin, KernelModule.bundledFunctionEnabled("linear_q4_0_bf16_staged_64x64", 12, 1));
     try std.testing.expectEqual(!cuda_artifact.uses_jit, KernelModule.bundledFunctionEnabled("gqa_attention_prefill_flash_sm89_e4b_hd256_f32", 8, 9));
     try std.testing.expectEqual(!cuda_artifact.uses_jit, KernelModule.bundledFunctionEnabled("gqa_attention_prefill_flash_sm89_e4b_hd512_f32", 8, 9));
 }
@@ -24387,6 +24568,8 @@ test "F16 warp split decode admits only independently enabled head groups" {
     module.f16_gqa16_warp_split_enabled = true;
     try std.testing.expect(module.f16WarpSplitSelected(16, 8, 256, 2, 2));
     try std.testing.expect(module.f16WarpSplitSelected(16, 2, 512, 2, 2));
+    try std.testing.expect(module.f16WarpSplitSelected(16, 1, 512, 2, 2));
+    try std.testing.expect(!module.f16WarpSplitSelected(16, 1, 256, 2, 2));
     try std.testing.expect(!module.f16WarpSplitSelected(16, 2, 256, 2, 2));
     try std.testing.expect(module.f16WarpSplitSelected(8, 2, 256, 2, 2));
     try std.testing.expect(module.f16WarpSplitSelected(8, 2, 512, 2, 2));
@@ -24729,9 +24912,9 @@ test "CUDA immutable packed special leaves preserve integer oracle bounds and ca
     };
     // Exercise the packaged schedules on the available CUDA device without
     // broadening their separately qualified SM89 production admission.
-    module.q4_q8_projection_k256_n2560 = loadOptionalFunction(&ctx, module.module, "termite_gemma4_small_ple_projection_q8_1_f32") orelse return error.CudaKernelUnavailable;
-    module.q4_q8_projection_k2560_n256 = loadOptionalFunction(&ctx, module.module, "termite_gemma4_small_ple_gate_q8_1_f32") orelse return error.CudaKernelUnavailable;
-    module.q4_q8_down_k10240_n2560 = loadOptionalFunction(&ctx, module.module, "termite_gemma4_small_ffn_down_q8_1_f32") orelse return error.CudaKernelUnavailable;
+    module.q4_q8_projection_k256_n2560 = loadOptionalFunction(&ctx, module.module, "antfly_gemma4_small_ple_projection_q8_1_f32") orelse return error.CudaKernelUnavailable;
+    module.q4_q8_projection_k2560_n256 = loadOptionalFunction(&ctx, module.module, "antfly_gemma4_small_ple_gate_q8_1_f32") orelse return error.CudaKernelUnavailable;
+    module.q4_q8_down_k10240_n2560 = loadOptionalFunction(&ctx, module.module, "antfly_gemma4_small_ffn_down_q8_1_f32") orelse return error.CudaKernelUnavailable;
     const Case = struct { rows: usize, width: usize, columns: usize, family: KernelModule.Q4_0Q8_1Recipe.Family, leaf: KernelModule.Q4_0Q8_1Recipe.Leaf };
     for ([_]Case{
         .{ .rows = 1, .width = 256, .columns = 2560, .family = .tile4, .leaf = .k256_n2560 },

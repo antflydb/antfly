@@ -42,7 +42,7 @@ static TernaryFfnWeight ternary_ffn_weight(size_t in, size_t out, bool tl2, floa
     return w;
 }
 
-static int ternary_ffn_call(bool before, bool tl2, termite_metal_decode_runtime *runtime,
+static int ternary_ffn_call(bool before, bool tl2, antfly_metal_decode_runtime *runtime,
     const float *input, const float *residual, size_t h, size_t d, unsigned activation,
     size_t norm, TernaryFfnWeight g, TernaryFfnWeight u, TernaryFfnWeight down, float *output) {
 #define TL1_WEIGHT(W) (W).raw, (W).bytes, (W).scale_off, 128, 64, 32
@@ -52,7 +52,7 @@ static int ternary_ffn_call(bool before, bool tl2, termite_metal_decode_runtime 
 #ifdef ANTFLY_TERNARY_FFN_BASELINE_HEADER
     if (before) return tl2 ? TL2_CALL(at_before_tl2) : TL1_CALL(at_before_tl1);
 #endif
-    return termite_metal_decode_runtime_apply_gated_ffn_residual_ternary_slots(runtime,input,residual,h,d,activation,0,1,norm,2,output);
+    return antfly_metal_decode_runtime_apply_gated_ffn_residual_ternary_slots(runtime,input,residual,h,d,activation,0,1,norm,2,output);
 #undef TL1_CALL
 #undef TL2_CALL
 #undef TL1_WEIGHT
@@ -72,7 +72,7 @@ static uint64_t ternary_ffn_now(void) {
 }
 
 // Capture only the existing command buffer timestamps: no extra GPU work.
-static uint64_t ternary_ffn_gpu_duration(bool before, bool tl2, termite_metal_decode_runtime *runtime,
+static uint64_t ternary_ffn_gpu_duration(bool before, bool tl2, antfly_metal_decode_runtime *runtime,
     const float *x, const float *r, size_t h, size_t d, size_t norm,
     TernaryFfnWeight g, TernaryFfnWeight u, TernaryFfnWeight down, float *out, bool copy) {
     uint64_t ns=0;
@@ -94,7 +94,7 @@ static uint64_t ternary_ffn_gpu_duration(bool before, bool tl2, termite_metal_de
     return ns;
 }
 
-static int check_host_ternary_ffn(termite_metal_decode_runtime *runtime, bool benchmark) {
+static int check_host_ternary_ffn(antfly_metal_decode_runtime *runtime, bool benchmark) {
 #ifndef ANTFLY_TERNARY_FFN_BASELINE_HEADER
     if (benchmark) { fprintf(stderr,"Ternary timing requires a frozen original-function header.\n"); return 2; }
 #endif
@@ -109,13 +109,13 @@ static int check_host_ternary_ffn(termite_metal_decode_runtime *runtime, bool be
         if (!original || !norm) return 20;
         for (size_t i=0;i<h;++i) { x[i]=1.0f/64; r[i]=(float)(i%17)/32; }
         for (size_t i=0;i<d;++i) norm[i]=1;
-        if (termite_metal_decode_runtime_prepare_rms_norm(runtime,0,norm,d)) return 21;
+        if (antfly_metal_decode_runtime_prepare_rms_norm(runtime,0,norm,d)) return 21;
         TernaryFfnWeight weights[3]={g,u,down};
         for(size_t slot=0;slot<3;++slot) {
             const size_t in=slot==2?d:h,out=slot==2?h:d;
             TernaryFfnWeight w=weights[slot];
-            int rc=tl2 ? termite_metal_decode_runtime_prepare_bitnet_tl2_linear_slot(runtime,slot,w.raw,w.bytes,in,out,w.scale_off,w.values,w.signs,128,96,32,w.three_cols,w.two_cols) :
-                termite_metal_decode_runtime_prepare_bitnet_tl1_linear_slot(runtime,slot,w.raw,w.bytes,in,out,w.scale_off,128,64,32);
+            int rc=tl2 ? antfly_metal_decode_runtime_prepare_bitnet_tl2_linear_slot(runtime,slot,w.raw,w.bytes,in,out,w.scale_off,w.values,w.signs,128,96,32,w.three_cols,w.two_cols) :
+                antfly_metal_decode_runtime_prepare_bitnet_tl1_linear_slot(runtime,slot,w.raw,w.bytes,in,out,w.scale_off,128,64,32);
             if(rc)return 21;
         }
         NSData *gs=[NSData dataWithBytes:g.raw length:g.bytes], *us=[NSData dataWithBytes:u.raw length:u.bytes], *ds=[NSData dataWithBytes:down.raw length:down.bytes];
@@ -179,7 +179,7 @@ static int check_host_ternary_ffn(termite_metal_decode_runtime *runtime, bool be
             if(rc!=-17)return 28;++failures;
         }
         const uint32_t format=runtime->quant_linear_formats[1];
-        runtime->quant_linear_formats[1]=TERMITE_METAL_QUANT_FORMAT_Q8_0;
+        runtime->quant_linear_formats[1]=ANTFLY_METAL_QUANT_FORMAT_Q8_0;
         int invalid=ternary_ffn_call(false,tl2,runtime,x,r,h,d,0,SIZE_MAX,g,u,down,y+1);
         runtime->quant_linear_formats[1]=format;if(invalid!=-17)return 28;++failures;
         if (memcmp(g.raw,gs.bytes,g.bytes) || memcmp(u.raw,us.bytes,u.bytes) || memcmp(down.raw,ds.bytes,down.bytes)) return 26;

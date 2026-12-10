@@ -2465,8 +2465,11 @@ test "captured graph wide head and learned arena consume separate exact prefunde
     try std.testing.expectEqual(@as(usize, 128 * 8 * 4), owner.head.len);
     try std.testing.expectEqual(@as(usize, 2), GraphTestDriver.allocations);
     try std.testing.expectEqualDeep(exact, domain.controller.snapshot());
-    owner.plan.?.allocate(1024, 0x1000000);
-    owner.plan.?.release(0x1000000);
+    // Learn the same operation-scratch interval the warm path declares;
+    // recipes distinguish scratch from tensor slots.
+    var learning = plan_mod.Scope.observe(owner.plan.?);
+    learning.recordScratchAllocation(1024, 0x1000000);
+    learning.release(0x1000000);
     try std.testing.expect(owner.plan.?.finishNoOutput());
     owner.phase = .capture;
     var arena: GraphPhase = undefined;

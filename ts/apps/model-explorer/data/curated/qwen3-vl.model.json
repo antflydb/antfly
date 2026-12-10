@@ -113,7 +113,7 @@
               }
             ]
           },
-          "kernels": ["termite_embedding_lookup"],
+          "kernels": ["antfly_embedding_lookup"],
           "backend": "metal"
         },
         {
@@ -231,7 +231,7 @@
               }
             ]
           },
-          "kernels": ["termite_apply_mrope"],
+          "kernels": ["antfly_apply_mrope"],
           "attrs": {
             "note": "interleaved m-RoPE: head-dim sections rotate on text-time, image-height, and image-width position streams (θ = 5e6)"
           },
@@ -268,8 +268,8 @@
             ]
           },
           "envFlagNames": [
-            "TERMITE_METAL_DISABLE_QWEN3VL_DECODE_FRAME",
-            "TERMITE_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION"
+            "ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME",
+            "ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION"
           ],
           "attrs": {
             "gqa": "16 query / 8 KV heads",
@@ -343,7 +343,7 @@
               }
             ]
           },
-          "envFlagNames": ["TERMITE_METAL_DISABLE_QWEN3VL_PREPARED_FFN"],
+          "envFlagNames": ["ANTFLY_METAL_DISABLE_QWEN3VL_PREPARED_FFN"],
           "backend": "metal",
           "attrs": {
             "weightFormat": "q4_k weights; activations use the displayed dtype"
@@ -839,7 +839,7 @@
               }
             ]
           },
-          "kernels": ["termite_embedding_lookup"],
+          "kernels": ["antfly_embedding_lookup"],
           "backend": "metal"
         },
         {
@@ -988,7 +988,7 @@
               }
             ]
           },
-          "kernels": ["termite_apply_mrope"],
+          "kernels": ["antfly_apply_mrope"],
           "attrs": {
             "note": "interleaved m-RoPE: head-dim sections rotate on text-time, image-height, and image-width position streams (θ = 5e6)"
           },
@@ -1025,8 +1025,8 @@
             ]
           },
           "envFlagNames": [
-            "TERMITE_METAL_DISABLE_QWEN3VL_DECODE_FRAME",
-            "TERMITE_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION"
+            "ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME",
+            "ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION"
           ],
           "attrs": {
             "gqa": "16 query / 8 KV heads",
@@ -1100,7 +1100,7 @@
               }
             ]
           },
-          "envFlagNames": ["TERMITE_METAL_DISABLE_QWEN3VL_PREPARED_FFN"],
+          "envFlagNames": ["ANTFLY_METAL_DISABLE_QWEN3VL_PREPARED_FFN"],
           "backend": "metal",
           "attrs": {
             "weightFormat": "q4_k weights; activations use the displayed dtype"

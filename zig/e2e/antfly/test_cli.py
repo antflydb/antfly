@@ -187,6 +187,60 @@ def assert_no_unexpected_semantic_warning(
     assert "--until complete" in warning
 
 
+def test_lite_cli_reopens_dense_index_for_batch_and_query(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    database = tmp_path / "vectors.aflite"
+
+    def run(*command, body=None):
+        args = [binary, "lite", *command, str(database)]
+        if body is not None:
+            request = tmp_path / "request.json"
+            request.write_text(json.dumps(body))
+            args.extend(["--file", str(request)])
+        result = subprocess.run(args, capture_output=True, check=True, timeout=60)
+        return json.loads(result.stdout)
+
+    run("init")
+    run(
+        "index",
+        "create",
+        body={
+            "name": "vectors",
+            "kind": "dense_vector",
+            "config_json": json.dumps(
+                {
+                    "field": "embedding",
+                    "dims": 2,
+                    "metric": "l2_squared",
+                    "external": True,
+                }
+            ),
+        },
+    )
+    written = run(
+        "batch",
+        body={
+            "inserts": {
+                "doc:alpha": {"title": "Alpha", "_embeddings": {"vectors": [1, 0]}}
+            },
+            "sync_level": "full_index",
+        },
+    )
+    assert written["inserted"] == 1
+    response = run(
+        "query",
+        body={
+            "retrievers": {
+                "nearest": {"semantic": {"index": "vectors", "vector": [1, 0], "k": 1}}
+            },
+            "limit": 1,
+        },
+    )
+    assert [hit["_id"] for hit in response["responses"][0]["hits"]["hits"]] == [
+        "doc:alpha"
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Table lifecycle
 # ---------------------------------------------------------------------------
@@ -312,6 +366,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             },
             "chunker": {
                 "provider": "antfly",
+                "store_chunks": True,
                 "text": {
                     "target_tokens": 200,
                     "overlap_tokens": 25,
@@ -480,7 +535,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             "query",
             "--table",
             table,
-            "--semantic-search",
+            "--semantic",
             "alpha concept",
             "--indexes",
             "title_body",
@@ -489,8 +544,12 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
         )
         assert_no_unexpected_semantic_warning(text_query, "title_body")
         text_hits = parse_json(text_query.stdout)["responses"][0]["hits"]["hits"]
-        assert all(hit["_id"] != "doc:beta" for hit in text_hits)
-        assert text_hits and text_hits[0]["_id"] == "doc:alpha", (
+        # The chunked index returns direct matches with source ancestry.
+        assert text_hits and all(
+            hit["hierarchy"]["level"] == "chunk"
+            and hit["hierarchy"]["ancestors"]["source"]["id"] == "doc:alpha"
+            for hit in text_hits
+        ), (
             f"complete semantic query did not return Alpha\n"
             f"partial wait: {text_wait.stdout}\n"
             f"complete wait: {text_complete.stdout}\n"
@@ -804,7 +863,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             "--prompt",
             "Summarize the alpha document",
             "--fields",
-            "title,body",
+            "body",
             "--limit",
             "1",
             "--reranker",
@@ -835,7 +894,8 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
         rag_result = parse_json(rag.stdout)
         assert rag_result["status"] == "completed"
         assert rag_result["generation"]
-        assert rag_result["hits"][0]["_id"] == "doc:alpha"
+        assert rag_result["hits"], rag_result
+        assert rag_result["hits"][0]["_id"] == text_hits[0]["_id"]
     finally:
         embedder_server.release_delay()
         cli("table", "drop", "--table", table, check=False)

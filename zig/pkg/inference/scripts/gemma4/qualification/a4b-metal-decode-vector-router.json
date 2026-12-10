@@ -1,0 +1,370 @@
+{
+  "backend": "Metal",
+  "model": "gemma-4-26B_q4_0-it.gguf",
+  "package_sha256": "770ba1c68363ce1a3b457ce4d88e7515493c760fd4a6779b4cc7db2c9f123a76",
+  "pinned_llama_cpp": "b1b770d90d94cad9e9ea5b993bdbc383a522fb28",
+  "switch": "ANTFLY_INFERENCE_METAL_F32_VECTOR_DOT_2816_128=1",
+  "default": false,
+  "build": "Wolfspider Nix Zig 0.17.0, fast, Metal, tile-kernel-codegen verification passed, 31/31 package steps passed. Both hosts used the same binary.",
+  "timing": "Fresh antfly-inference-dev generate processes with resident weights, f16 cache, raw prompt, greedy, ignore EOS. Fields are measured decode_inner and prefill_inner milliseconds. The comparator replays the frozen native IDs. Pinned timings are one untraced process per workload. Native pairs reverse order between cases.",
+  "budgets_mib": {
+    "resident": 14500,
+    "kv": 5120,
+    "backend": 20480,
+    "combined": 40960
+  },
+  "replay_scope": "Layer 15 after 3750 prompt IDs and 32 forced history IDs, last history token captured at batch size one. Prompt chunks of up to 896, then single-token continuation. Same GGUF bytes, activations, expert IDs and output shapes in each probe. 32 rotating iterations per arm, first four discarded. Standalone command-buffer GPU time includes dispatch. The replay does not measure in-graph cache residency, encoder boundaries or launch-to-exit.",
+  "q4_serving_body_sha256": "d1c49ab6a2c145435d70c380a4874110a393f509dbaadc9b366e9ea449d5ca6c",
+  "legacy_capture": "Existing 896-row fixture reproduced all three original files byte for byte.",
+  "scatter_scope": "Normal pipelined frame, two four-output requests per prompt with the shader probe. Both arms preserved the four frozen outputs. 30 routed layers x 3 decode steps per prompt. Weight and post-scatter comparisons include accumulated upstream differences. The synchronous stage dump with frame batching disabled diverged from the frozen history at output 2 even on control and was excluded.",
+  "evidence_directory": "~/antfly/.benchmark-results/a4b/goal-metal-gap-screen-dec09",
+  "wolfspider": {
+    "original": {
+      "prompt_tokens": 3750,
+      "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "pinned": {
+        "key": "original",
+        "fresh_s": 9.564391791,
+        "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+        "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "history_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "replayed_ids": 512,
+        "decode_reported_ms": 5522.72,
+        "prefill_ms": 2978.92
+      },
+      "package": {
+        "output_count": 512,
+        "output_ids_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "order": [
+          "pkg-off-a",
+          "pkg-on-a",
+          "pkg-on-b",
+          "pkg-off-b",
+          "pkg-on-c",
+          "pkg-off-c"
+        ],
+        "decode_ms": [
+          6232,
+          6185,
+          6141,
+          6180,
+          6182,
+          6490
+        ],
+        "prefill_ms": [
+          10059,
+          3217,
+          3213,
+          3211,
+          3225,
+          3210
+        ]
+      },
+      "q6_package": {
+        "output_count": 128,
+        "output_ids_sha256": "7b3e5ed48c60ff032790f3d55a8419fae60229782abf695dc0a3c2305e141569",
+        "order": [
+          "q6-stock-a",
+          "q6-pair",
+          "q6-stock-b"
+        ],
+        "decode_ms": [
+          1564,
+          1572,
+          1568
+        ],
+        "prefill_ms": [
+          3202,
+          3213,
+          3213
+        ]
+      },
+      "q4_split_note": "The split activation-sum substitution preserved 128 IDs on both prompts. Compiler activity occurred during the comparison, so it was excluded from timing qualification.",
+      "normal_frame_scatter": {
+        "rows": 90,
+        "ids_changed": 0,
+        "weight_words_changed": 718,
+        "max_absolute_weight_error": 4.436075687408447e-05,
+        "post_scatter_words_changed": 252125,
+        "peak_row_relative_l2": 0.0002161827266425359,
+        "control_sha256": "ce89b44ec147074039f06ca271bae7b0143e235edc23d9f269cdd2e1c1feed10",
+        "vector_sha256": "c7692864c11b0786f640392fb2aadfae2f41de62782da6661daff8cd3deaaed1"
+      },
+      "captured_tensor_sha256": {
+        "reference-layer15-geglu.f32": "98eba618c8fee703f00cd8a104591963366845a65abf7d3104e7c39b96897b05",
+        "reference-down.f32": "f724b753347ddef394fc94bcfd2f0c3253f7d2cc3b2e91cde4bcde500196bb29",
+        "reference-router-input.f32": "1a32486fb4a73842a878fa1eca6c2b2f572db3025e87ebcb4f13f094f0568703",
+        "reference-head-input.f32": "e1594ccd4a1779538e2fe74c069611a7cf05fce35c18d74bafcf5f652df1277c",
+        "reference-layer15.u32": "01692695210d3f8ff7748003468099f43647233e13746563dc779e55762874b8",
+        "reference-layer15-hidden.f32": "5cacf082e841b0b528830a45ef4ddd044f190e49d57b75e6c17246a9b0e423ea",
+        "reference-gate-up.f32": "d5045f520f6daddca03240f6da6f98bfa6ee8f6b9cbf89e13a013dec88cabcce"
+      },
+      "weight_offsets": [
+        "blk.15.ffn_gate_up_exps.weight\t7696679456",
+        "blk.15.ffn_down_exps.weight\t7549143584",
+        "token_embd.weight\t15836224",
+        "blk.15.ffn_gate_inp.weight\t7695237664"
+      ],
+      "replay": {
+        "gate-up": {
+          "median_gpu_us": {
+            "control_projection": 55.271,
+            "native_projection": 55.375,
+            "pinned_projection": 55.146,
+            "rows2_projection": 69.708,
+            "rows4_projection": 56.125,
+            "rows8_projection": 56.771
+          },
+          "comparison": [
+            "pinned_replay_vs_graph_relative_l2=0.0",
+            "words=11264 different=0 relative_l2=0.0"
+          ]
+        },
+        "down": {
+          "median_gpu_us": {
+            "control_projection": 36.625,
+            "native_projection": 36.521,
+            "pinned_projection": 37.125,
+            "rows2_projection": 44.584,
+            "rows4_projection": 37.188,
+            "rows8_projection": 37.334
+          },
+          "comparison": [
+            "pinned_replay_vs_graph_relative_l2=0.0",
+            "words=22528 different=0 relative_l2=0.0"
+          ]
+        },
+        "head": {
+          "median_gpu_us": {
+            "native_head": 1600.812,
+            "pinned_head": 1539.125
+          },
+          "comparison": [
+            "words=262144 different=129194 relative_l2=6.46551990735737e-08"
+          ]
+        },
+        "router": {
+          "median_gpu_us": {
+            "control_router": 34.917,
+            "pinned_router": 7.375,
+            "vector_router": 13.042
+          },
+          "comparison": [
+            "router_top8_exact=true max_abs_vector_vs_control=4.76837158203125e-07",
+            "words=128 different=102 relative_l2=1.306598279864072e-07"
+          ]
+        }
+      },
+      "vector_substitution": {
+        "output_count": 512,
+        "output_ids_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "order": [
+          "ctrl512",
+          "vec512"
+        ],
+        "decode_ms": [
+          6322,
+          6070
+        ],
+        "prefill_ms": [
+          3241,
+          3243
+        ]
+      }
+    },
+    "alternate": {
+      "prompt_tokens": 3750,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "pinned": {
+        "key": "alternate",
+        "fresh_s": 9.490231666,
+        "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+        "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "history_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+        "replayed_ids": 512,
+        "decode_reported_ms": 5520.73,
+        "prefill_ms": 2978.95
+      },
+      "package": {
+        "output_count": 512,
+        "output_ids_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+        "order": [
+          "pkg-on-a",
+          "pkg-off-a",
+          "pkg-off-b",
+          "pkg-on-b",
+          "pkg-off-c",
+          "pkg-on-c"
+        ],
+        "decode_ms": [
+          6181,
+          6479,
+          6481,
+          6190,
+          6485,
+          6206
+        ],
+        "prefill_ms": [
+          3198,
+          3205,
+          3196,
+          3199,
+          3208,
+          3205
+        ]
+      },
+      "q6_package": {
+        "output_count": 128,
+        "output_ids_sha256": "6f0e7a918dbaa540864312b611e69e11f1b02d49961743b887df04df6237157c",
+        "order": [
+          "q6-pair-a",
+          "q6-stock",
+          "q6-pair-b"
+        ],
+        "decode_ms": [
+          1569,
+          1563,
+          1573
+        ],
+        "prefill_ms": [
+          3198,
+          3201,
+          3204
+        ]
+      },
+      "q4_split_note": "The split activation-sum substitution preserved 128 IDs on both prompts. Compiler activity occurred during the comparison, so it was excluded from timing qualification.",
+      "normal_frame_scatter": {
+        "rows": 90,
+        "ids_changed": 0,
+        "weight_words_changed": 716,
+        "max_absolute_weight_error": 2.6434659957885742e-05,
+        "post_scatter_words_changed": 252740,
+        "peak_row_relative_l2": 0.0001884760412519062,
+        "control_sha256": "1de6aaec530b95313a1694486ea3027e87fc38da025a9ece4efbb9dda527282b",
+        "vector_sha256": "823c5699f9c70961de4e912c9c01909ab763ae61a58cd00fe494e186923177ce"
+      },
+      "captured_tensor_sha256": {
+        "reference-layer15-geglu.f32": "b79f8962007c916caf36a8061a149c68b41827974e3a235e311360ae1987896a",
+        "reference-down.f32": "852f7b4ba775c8f02e303e588377c82817eda65e87389a5ff503d5f7f3464f11",
+        "reference-router-input.f32": "08ef545ab3b54bd5fd572ceaf2c954cef5c79293f696742398479fa0c2d2ac7f",
+        "reference-head-input.f32": "ff90bf68db3eb8cd2a61ef4d8ed6fede510fa4e0151c9efe11540b0607f52fee",
+        "reference-layer15.u32": "69cbabb86d64294d9c56889da4075cbf5b01efb20bdd183dfe8d80b168a055b7",
+        "reference-layer15-hidden.f32": "2ea573dd2a7a58bc200cc62758bd64f2c47801ea7e59cdcb70abc93f9a6b355b",
+        "reference-gate-up.f32": "5b9a6b82f7a1802942b513f3904dfb4e1368c5a39cd0a8c84817e4f4122ca71e"
+      },
+      "weight_offsets": [
+        "blk.15.ffn_gate_up_exps.weight\t7696679456",
+        "blk.15.ffn_down_exps.weight\t7549143584",
+        "token_embd.weight\t15836224",
+        "blk.15.ffn_gate_inp.weight\t7695237664"
+      ],
+      "replay": {
+        "gate-up": {
+          "median_gpu_us": {
+            "control_projection": 55.062,
+            "native_projection": 55.25,
+            "pinned_projection": 54.875,
+            "rows2_projection": 68.209,
+            "rows4_projection": 55.834,
+            "rows8_projection": 56.605
+          },
+          "comparison": [
+            "pinned_replay_vs_graph_relative_l2=0.0",
+            "words=11264 different=0 relative_l2=0.0"
+          ]
+        },
+        "down": {
+          "median_gpu_us": {
+            "control_projection": 36.604,
+            "native_projection": 36.666,
+            "pinned_projection": 36.855,
+            "rows2_projection": 44.271,
+            "rows4_projection": 37.188,
+            "rows8_projection": 37.417
+          },
+          "comparison": [
+            "pinned_replay_vs_graph_relative_l2=0.0",
+            "words=22528 different=0 relative_l2=0.0"
+          ]
+        },
+        "head": {
+          "median_gpu_us": {
+            "native_head": 1599.667,
+            "pinned_head": 1537.604
+          },
+          "comparison": [
+            "words=262144 different=118708 relative_l2=6.091084475708567e-08"
+          ]
+        },
+        "router": {
+          "median_gpu_us": {
+            "control_router": 34.875,
+            "pinned_router": 7.375,
+            "vector_router": 13.021
+          },
+          "comparison": [
+            "router_top8_exact=true max_abs_vector_vs_control=4.76837158203125e-07",
+            "words=128 different=103 relative_l2=1.267628742696234e-07"
+          ]
+        }
+      },
+      "vector_substitution": {
+        "output_count": 512,
+        "output_ids_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+        "order": [
+          "vec512",
+          "ctrl512"
+        ],
+        "decode_ms": [
+          6067,
+          6333
+        ],
+        "prefill_ms": [
+          3239,
+          3218
+        ]
+      }
+    }
+  },
+  "stinkbug": {
+    "prompt_tokens": 870,
+    "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "pinned": {
+      "key": "medium",
+      "fresh_s": 6.824249458,
+      "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "history_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "replayed_ids": 512,
+      "decode_reported_ms": 5247.64,
+      "prefill_ms": 643.08
+    },
+    "package": {
+      "output_count": 512,
+      "output_ids_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "order": [
+        "ctrl512-a",
+        "vec512-a",
+        "vec512-b",
+        "ctrl512-b"
+      ],
+      "decode_ms": [
+        6345,
+        6048,
+        6050,
+        6355
+      ],
+      "prefill_ms": [
+        923,
+        924,
+        919,
+        918
+      ]
+    }
+  },
+  "build_provenance": {
+    "benchmark_worktree_base": "35efb7f3924ae4d8923fa54c21ec6a833be9e0c0",
+    "metal_kernels_m_sha256": "b51680beea253864c005ed275fb6ca9a764478a42d13c6ea905f6c36d88706e8",
+    "comparison": "Wolfspider reused its existing benchmark worktree with the scoped source patch. Compiled Metal source hash matched the PR worktree. Each native comparison toggled one switch in the same package."
+  }
+}

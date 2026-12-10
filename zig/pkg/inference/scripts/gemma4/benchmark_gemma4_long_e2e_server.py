@@ -308,7 +308,6 @@ CUDA_TIMING_INSTRUMENTATION_ENV = (
 )
 MATERIAL_TUNING_ENV_PREFIXES = (
     "ANTFLY_",
-    "TERMITE_",
     "CUDA_",
     "NVIDIA_",
     "GGML_",
@@ -330,10 +329,7 @@ MATERIAL_TUNING_ENV_PREFIXES = (
     "JEMALLOC_",
     "TCMALLOC_",
 )
-ANTFLY_ENV_OVERRIDE_PREFIXES = (
-    "ANTFLY_",
-    "TERMITE_",
-)
+ANTFLY_ENV_OVERRIDE_PREFIXES = ("ANTFLY_",)
 SENSITIVE_ENV_NAME_PARTS = (
     "SECRET",
     "PASSWORD",
@@ -468,7 +464,7 @@ def parse_antfly_env_override(raw: str) -> tuple[str, str]:
     name, separator, value = raw.partition("=")
     if not separator or not name or not is_antfly_env_override(name):
         raise ValueError(
-            "--antfly-env must be NAME=VALUE for an ANTFLY_* or TERMITE_* runtime setting"
+            "--antfly-env must be NAME=VALUE for an ANTFLY_* runtime setting"
         )
     if any(character in raw for character in ("\0", "\r", "\n")):
         raise ValueError("--antfly-env contains an unsupported control character")
