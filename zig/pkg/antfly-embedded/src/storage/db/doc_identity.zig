@@ -4652,8 +4652,10 @@ test "identity namespace reassignment upgrades the legacy header at the same ide
     {
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
-        try txn.put(&internal_keys.identity_namespace_key, encoded[0..16]);
+        // Install the modern directory marker before introducing the legacy
+        // header. Ordinary metadata writes inspect the current namespace.
         try txn.put(&internal_keys.identity_live_directory_manifest_key, internal_keys.identity_live_directory_manifest_value);
+        try txn.put(&internal_keys.identity_namespace_key, encoded[0..16]);
         try txn.commit();
     }
     try std.testing.expectEqualDeep(namespace, (try loadNamespaceFromStore(&store)).?);
