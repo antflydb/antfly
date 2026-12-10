@@ -48,6 +48,7 @@ const replayable_sources = [_]Source{
     .{ .path = "vopr/secrets.zig", .bytes = @embedFile("secrets.zig") },
     .{ .path = "vopr/data_server.zig", .bytes = @embedFile("data_server.zig") },
     .{ .path = "vopr/db_index_races.zig", .bytes = @embedFile("db_index_races.zig") },
+    .{ .path = "vopr/derived_trace_export.zig", .bytes = @embedFile("derived_trace_export.zig") },
     .{ .path = "vopr/distributed_query.zig", .bytes = @embedFile("distributed_query.zig") },
     .{ .path = "vopr/domain_vopr.zig", .bytes = @embedFile("domain_vopr.zig") },
     .{ .path = "vopr/node_drain.zig", .bytes = @embedFile("node_drain.zig") },
