@@ -3077,6 +3077,19 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         },
         .advance_managed_table => |request| @import("../metadata/service.zig").advanceManagedTable(svc, alloc, context, request),
         .reserve_managed_cohort_files => |request| @import("../metadata/service.zig").reserveManagedCohortFiles(svc, alloc, context, request),
+        .publish_native_primary_routes => |table_id| blk: {
+            const services = @import("../metadata/service.zig");
+            const Service = @TypeOf(svc.*);
+            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
+                break :blk services.publishNativePrimaryRoutes(svc, alloc, context, table_id);
+            return error.UnsupportedOperation;
+        },
+        .native_primary_point_route => |request| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.nativePrimaryPointRouteJson(alloc, svc.metadata_group_id, request);
+        },
         .prepare_native_primary_mounts => |table_id| blk: {
             const services = @import("../metadata/service.zig");
             const Service = @TypeOf(svc.*);

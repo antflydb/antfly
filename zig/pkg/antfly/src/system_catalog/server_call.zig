@@ -248,6 +248,8 @@ pub const Call = union(enum) {
     native_primary_preparation_cut: u64,
     native_primary_writer_cut: u64,
     prepare_native_primary_mounts: u64,
+    publish_native_primary_routes: u64,
+    native_primary_point_route: @import("../metadata/native_primary_birth.zig").PointRouteRequest,
     prepare_native_primary_create: @import("../metadata/native_primary_birth.zig").CreateRequest,
     managed_file_provision_ticket: @import("../metadata/managed_table_file.zig").TicketRequest,
     managed_file_work_page: @import("../metadata/managed_table_file.zig").WorkRequest,
@@ -447,7 +449,7 @@ pub const Call = union(enum) {
     pub fn requiresAdministrativeGrant(self: @This()) bool {
         return switch (self) {
             .managed_table_file => |command| command == .reserve,
-            .prepare_native_primary_create, .prepare_native_primary_mounts => true,
+            .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes => true,
             .reserve_managed_table, .admit_managed_replica_cohort, .assemble_managed_replica_cohort, .reserve_managed_cohort_files, .advance_managed_table, .managed_table_readiness, .managed_table_enrollment_status, .seal_managed_table, .managed_table_point_route, .advance_managed_table_grants, .publish_managed_table => true,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack => true,
             .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => true,
@@ -533,7 +535,7 @@ pub const Call = union(enum) {
     pub fn tracksSQLSubmission(self: @This()) bool {
         return switch (self) {
             .restore_coordinator_apply, .restore_coordinator_ack, .backup_cohort_write, .sql_graph_preparation_admit => true,
-            .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .prepare_native_primary_create, .prepare_native_primary_mounts => true,
+            .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes => true,
             .managed_table_file => |command| command == .acknowledge,
             .query_population_job => true,
             .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => true,
@@ -552,7 +554,7 @@ pub const Call = union(enum) {
         // The owner narrows visibility and requires a body-bound read grant;
         // capturing a cohort never mutates the catalog or its topology.
         if (self == .sql_snapshot_cohort or self == .sql_population_lineage) return false;
-        if (self == .store_report_basis or self == .sql_relation_boot_read or self == .sql_relation_lifetime_page or self == .managed_table_readiness or self == .managed_table_enrollment_status or self == .managed_table_point_route or self == .managed_cohort_attestation_scope or self == .managed_file_offer_assignment or self == .native_primary_preparation_cut or self == .native_primary_writer_cut) return false;
+        if (self == .store_report_basis or self == .sql_relation_boot_read or self == .sql_relation_lifetime_page or self == .managed_table_readiness or self == .managed_table_enrollment_status or self == .managed_table_point_route or self == .managed_cohort_attestation_scope or self == .managed_file_offer_assignment or self == .native_primary_preparation_cut or self == .native_primary_writer_cut or self == .native_primary_point_route) return false;
         if (self == .query_population_job) return self.query_population_job.isMutation();
         if (self == .query_population_prepare) return false;
         return self == .managed_table_file or self == .reserve_managed_table or self == .admit_managed_replica_cohort or self == .schema_validation_submit or self == .mutate or self == .fk_initial_retirement_ack or self == .relational_index_owner_ack or self == .relational_index_publish_decide or self == .relational_index_cancel or self == .relational_index_source_accept or self == .relational_index_source_complete or

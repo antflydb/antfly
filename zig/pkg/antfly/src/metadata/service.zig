@@ -4587,6 +4587,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
         .admit_native_primary => return metadata_topology_protocol.native_primary_readiness_version,
         .confirm_native_primary_mount => return metadata_topology_protocol.native_primary_mount_version,
+        .publish_native_primary_routes => return metadata_topology_protocol.native_primary_publication_version,
         .reserve_native_primary_table => return metadata_topology_protocol.native_primary_birth_version,
         .apply_managed_table_file => |bytes| {
             const parsed = std.json.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
@@ -5499,6 +5500,27 @@ fn confirmNativePrimaryMount(service: anytype, a: std.mem.Allocator, context: ap
     return store.nativePrimaryMountControl(service.metadata_group_id, bytes, true) catch error.MetadataMutationOutcomeUnknown;
 }
 
+/// Make all native point routes visible at one metadata Raft position.
+pub fn publishNativePrimaryRoutes(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64) ![]u8 {
+    if (!input.setting_admin) return error.Forbidden;
+    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_publication_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const group = service.metadata_group_id;
+    const publication = try store.nativePrimaryPublicationPlan(group, table_id);
+    const receipt = blk: {
+        service.lockCatalogMutation();
+        defer service.unlockCatalogMutation();
+        try store.nativePrimaryPublicationControl(group, publication, false);
+        break :blk try proposeCatalogWithContext(service, context, .{ .publish_native_primary_routes = publication });
+    };
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    store.nativePrimaryPublicationControl(group, publication, true) catch return error.MetadataMutationOutcomeUnknown;
+    return std.json.Stringify.valueAlloc(a, publication, .{});
+}
+
 test "native primary preparation coordinator requires setting authority" {
     var service: MetadataService = undefined;
     try std.testing.expectError(error.Forbidden, advanceNativePrimaryTable(&service, std.testing.allocator, .{}, 7));
@@ -5506,6 +5528,7 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expectError(error.Forbidden, reserveNativePrimaryTable(&service, std.testing.allocator, .{}, undefined));
     try std.testing.expectError(error.Forbidden, prepareNativePrimaryCreate(&service, std.testing.allocator, .{}, undefined));
     try std.testing.expectError(error.Forbidden, prepareNativePrimaryMounts(&service, std.testing.allocator, .{}, 7));
+    try std.testing.expectError(error.Forbidden, publishNativePrimaryRoutes(&service, std.testing.allocator, .{}, 7));
     const request: @import("native_primary_birth.zig").CreateRequest = .{
         .name = "encrypted-docs",
         .definition = .{ .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(41) } }, .num_shards = 2 },

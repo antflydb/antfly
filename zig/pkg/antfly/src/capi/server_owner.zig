@@ -3179,6 +3179,18 @@ pub fn metadataApplyStoreProjection(
                     handle.store.managedReplicaCohortControl(group_id, input.bytes, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, true);
                 },
+                .native_primary_publication_plan => |table_id| {
+                    const publication = handle.store.nativePrimaryPublicationPlan(group_id, table_id) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, publication);
+                },
+                .native_primary_publication_control => |input| {
+                    handle.store.nativePrimaryPublicationControl(group_id, input.publication, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, true);
+                },
+                .native_primary_point_route => |lookup| {
+                    const route = handle.store.nativePrimaryPointRouteJson(a, group_id, lookup) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, route);
+                },
                 .native_primary_mount_readiness => |table_id| {
                     var status = handle.store.nativePrimaryMountReadiness(a, group_id, table_id) catch |err| break :blk switch (err) {
                         error.InvalidNativePrimaryReadiness => .invalid_argument,

@@ -1460,6 +1460,20 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
+    pub fn nativePrimaryPublicationPlan(self: *RaftApplyStore, group: u64, table_id: u64) !@import("../metadata/native_primary_birth.zig").Publication {
+        const Publication = @import("../metadata/native_primary_birth.zig").Publication;
+        return self.catalogProjection(Publication, self.alloc, group, .{ .native_primary_publication_plan = table_id });
+    }
+
+    pub fn nativePrimaryPublicationControl(self: *RaftApplyStore, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_publication_control = .{ .publication = serving, .observe = observe } });
+        if (!ok) return error.InvalidNativePrimaryReadiness;
+    }
+
+    pub fn nativePrimaryPointRouteJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").PointRouteRequest) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_point_route = request });
+    }
+
     pub fn nativePrimaryMountReadiness(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table_id: u64) !@import("../metadata/native_primary_readiness.zig").TableStatus {
         const Status = @import("../metadata/native_primary_readiness.zig").TableStatus;
         return self.catalogProjection(Status, a, group, .{ .native_primary_mount_readiness = table_id });

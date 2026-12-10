@@ -3362,9 +3362,13 @@ enrolled Ed25519 and ML-DSA-87 keys. Metadata Raft rechecks every signature
 and retains a 120-byte record per range with its admitted plan, enrolled
 verifier set, and durable Raft position. The private coordinator retries
 pending ranges. Table-wide readiness requires a current record for every
-range and survives metadata snapshot recovery. Public CREATE still needs
-to consume that readiness in an atomic publication transaction and
-activate its serving routes.
+range and survives metadata snapshot recovery. A private metadata Raft
+command rechecks that readiness and publishes a single marker for the
+table's initial routes. Authenticated point-route lookup then selects
+the admitted range by key and returns its plan and voters. The
+certified leader is a routing hint, and the data node must still check
+live Raft authority. The public create, write, and query entry points
+still need to use these routes and reach the mounted writers.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

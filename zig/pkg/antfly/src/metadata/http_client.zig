@@ -1890,7 +1890,7 @@ pub const MetadataHttpClient = struct {
         if (response.status >= 200 and response.status < 300 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) return self.alloc.dupe(u8, response.body);
         if (!std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed)) return error.MetadataMutationOutcomeUnknown;
         possible_submission = false; // Authenticated owner proved non-admission.
-        if (input == .prepare_native_primary_create or input == .prepare_native_primary_mounts) {
+        if (input == .prepare_native_primary_create or input == .prepare_native_primary_mounts or input == .publish_native_primary_routes) {
             inline for (.{ error.StorageOwnerAdmissionPending, error.StoreRootEnrollmentChanged, error.InvalidNativePrimaryReadiness }) |err| {
                 if (response.status == system_catalog.httpStatus(err) and std.mem.eql(u8, response.body, @errorName(err)))
                     return err;
@@ -5923,6 +5923,8 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .managed_cohort_attestation_scope => @import("managed_replica_cohort.zig").max_attestation_bytes,
         .native_primary_preparation_cut, .native_primary_writer_cut => @import("native_primary_birth.zig").max_cut_bytes,
         .prepare_native_primary_create, .prepare_native_primary_mounts => 64 * 1024,
+        .publish_native_primary_routes => 1024,
+        .native_primary_point_route => @import("native_primary_birth.zig").PointRoute.max_encoded_bytes,
         .managed_file_provision_ticket => @import("managed_table_file.zig").max_ticket_bytes,
         .managed_raft_bootstrap_ticket => @import("managed_table_file.zig").max_bootstrap_ticket_bytes,
         .start_managed_checkpoint_policy => @import("managed_checkpoint_rollout.zig").StartResult.max_wire_bytes,

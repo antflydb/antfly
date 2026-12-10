@@ -131,9 +131,13 @@ pub const PointRouteRequest = struct {
     }
 
     pub fn key(self: PointRouteRequest, storage: *[max_key_bytes]u8) ![]const u8 {
-        if (self.key_hex.len == 0 or self.key_hex.len > 2 * storage.len or self.key_hex.len % 2 != 0)
+        return decodeKey(self.key_hex, storage);
+    }
+
+    pub fn decodeKey(key_hex: []const u8, storage: *[max_key_bytes]u8) ![]const u8 {
+        if (key_hex.len == 0 or key_hex.len > 2 * storage.len or key_hex.len % 2 != 0)
             return error.InvalidCatalogMutation;
-        const decoded = std.fmt.hexToBytes(storage[0 .. self.key_hex.len / 2], self.key_hex) catch return error.InvalidCatalogMutation;
+        const decoded = std.fmt.hexToBytes(storage[0 .. key_hex.len / 2], key_hex) catch return error.InvalidCatalogMutation;
         if (decoded[0] == 0) return error.InvalidCatalogMutation;
         return decoded;
     }

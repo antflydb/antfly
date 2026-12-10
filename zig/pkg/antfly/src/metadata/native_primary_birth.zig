@@ -140,6 +140,89 @@ pub const Header = struct {
     reservation: readiness.Digest,
 };
 
+/// The single Raft-committed gate for every initial range of this table.
+pub const Publication = struct {
+    table_id: u64,
+    transition_generation: u64,
+    reservation: readiness.Digest,
+    mount_plan: readiness.Digest,
+
+    const encoded_size = 112;
+
+    pub fn validate(self: Publication) !void {
+        if (self.table_id == 0 or self.transition_generation == std.math.maxInt(u64) or
+            std.mem.allEqual(u8, &self.reservation, 0) or std.mem.allEqual(u8, &self.mount_plan, 0))
+            return error.InvalidNativePrimaryReadiness;
+    }
+
+    pub fn encode(self: Publication) [encoded_size]u8 {
+        var bytes: [encoded_size]u8 = undefined;
+        std.mem.writeInt(u64, bytes[0..8], self.table_id, .big);
+        std.mem.writeInt(u64, bytes[8..16], self.transition_generation, .big);
+        bytes[16..64].* = self.reservation;
+        bytes[64..112].* = self.mount_plan;
+        return bytes;
+    }
+
+    pub fn decode(bytes: []const u8) !Publication {
+        if (bytes.len != encoded_size) return error.InvalidNativePrimaryReadiness;
+        const self: Publication = .{
+            .table_id = std.mem.readInt(u64, bytes[0..8], .big),
+            .transition_generation = std.mem.readInt(u64, bytes[8..16], .big),
+            .reservation = bytes[16..64].*,
+            .mount_plan = bytes[64..112].*,
+        };
+        try self.validate();
+        return self;
+    }
+
+    pub fn matches(self: Publication, header: Header) bool {
+        return self.table_id == header.table.table_id and self.transition_generation == header.transition_generation and
+            std.crypto.timing_safe.eql(readiness.Digest, self.reservation, header.reservation);
+    }
+
+    pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_publication:{d}:", .{group});
+    }
+
+    pub fn key(buf: []u8, group: u64, table_id: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_publication:{d}:{d}", .{ group, table_id });
+    }
+};
+
+pub const PointRouteRequest = struct {
+    table: []const u8,
+    key_hex: []const u8,
+
+    const managed_request = @import("managed_table_birth.zig").PointRouteRequest;
+    pub const max_key_bytes = managed_request.max_key_bytes;
+
+    pub fn key(self: PointRouteRequest, scratch: *[max_key_bytes]u8) ![]const u8 {
+        try tables.validateInternalTableMutationName(self.table);
+        // Use the same binary document-key bounds as managed point routing.
+        return managed_request.decodeKey(self.key_hex, scratch);
+    }
+};
+
+pub const PointRoute = struct {
+    publication: Publication,
+    authority: primary_placement.Authority,
+    group_id: u64,
+    range_id: u64,
+    plan: readiness.Digest,
+    /// The certified leader is a hint. The data router must still establish
+    /// leadership with the mounted Raft group's live state before serving.
+    mounted: readiness.MountPosition,
+    endpoints: []const Endpoint,
+
+    pub const max_encoded_bytes = 256 * 1024;
+
+    pub const Endpoint = struct {
+        target: Target,
+        api_url: ?[]const u8,
+    };
+};
+
 pub const Shard = struct {
     table_id: u64,
     ordinal: u32,
