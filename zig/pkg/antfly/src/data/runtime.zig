@@ -18980,7 +18980,8 @@ pub const DataServer = struct {
             if (local_term != null or descriptor.sql_persistence == null) return error.InvalidSqlRelationPersistence;
             const runtime = try self.ensureBackendRuntime();
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-            const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+            var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
             result.native_empty_acceptance = owner.attestNativeRestoreAcceptance(alloc, group_id, table_name, descriptor, input, result.native_empty_commit orelse return error.RestoreValidationPending, root, options, context) catch |err| {
                 reportRestoreOwnerFailure("acceptance", group_id, input, progress.state, err);
                 return err;
