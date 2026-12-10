@@ -25,7 +25,7 @@ const Source = @import("http_server.zig").StatusSource;
 
 pub const representation = "native-encrypted-portable";
 pub const catalog_path = "catalog.afe";
-const max_shard_bytes = 65 * 1024 * 1024 * 1024;
+pub const max_shard_bytes = 65 * 1024 * 1024 * 1024;
 
 pub const Catalog = struct {
     version: u32 = 1,

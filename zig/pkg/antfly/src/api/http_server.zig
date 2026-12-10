@@ -5992,6 +5992,15 @@ pub const ApiHttpServer = struct {
         return publisher.publish(self.alloc, table, backup_id, try self.boundedBackupRequest(request));
     }
 
+    /// Authenticate the complete source backup before opening destination owners.
+    pub fn prepareNativeBackupRecovery(self: *ApiHttpServer, location: *backups_api.BackupLocation, backup_id: []const u8, keyrings: @import("native_backup_recovery.zig").Keyrings, request: api_operation.RequestContext) !@import("native_backup_recovery.zig").Prepared {
+        const io = self.sharedApiFilesystemIo() orelse return error.BackupStorageUnavailable;
+        const repository_io = self.backupLocationIo(location) orelse return error.BackupStorageUnavailable;
+        const staging_root = self.cfg.backup_staging_root orelse return error.BackupStagingUnavailable;
+        var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location };
+        return @import("native_backup_recovery.zig").prepare(self.alloc, io, adapter.backend(), staging_root, backup_id, keyrings, try self.boundedBackupRequest(request));
+    }
+
     pub fn joinContext(self: *ApiHttpServer) distributed_join.JoinContext {
         return .{
             .ptr = self,
@@ -71624,6 +71633,8 @@ test "native backup repository publishes only complete current encrypted capture
         streams: usize = 0,
         change: bool = false,
         truncate: bool = false,
+        wrong_range: bool = false,
+        keyring_path: []const u8,
         const plan: birth.BackupPlan = .{
             .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
             .publication = .{ .table_id = 7, .transition_generation = 0, .reservation = @splat(1), .mount_plan = @splat(2) },
@@ -71670,7 +71681,35 @@ test "native backup repository publishes only complete current encrypted capture
             const parsed = try std.json.parseFromSlice(transfer.Request, alloc, request.body, .{});
             defer parsed.deinit();
             try std.testing.expectEqual(@as(u64, 14), parsed.value.minimum_index);
-            const bytes = if (parsed.value.route.expected.group_id == 31) "fixture ciphertext one" else "fixture ciphertext two";
+            const binding = parsed.value.route.expected;
+            var scratch = std.testing.tmpDir(.{});
+            defer scratch.cleanup();
+            const root = try scratch.dir.realPathFileAlloc(io, ".", alloc);
+            defer alloc.free(root);
+            const storage_path = try alloc.dupeSentinel(u8, root, 0);
+            defer alloc.free(storage_path);
+            var db = try local.storage_docstore.DocStore.open(alloc, storage_path, .{});
+            defer db.close();
+            try local.storage_db_doc_identity.writeNamespaceToStore(&db, .{
+                .table_id = binding.publication.table_id,
+                .shard_id = binding.group_id,
+                .range_id = binding.range_id,
+            });
+            const doc_key = if (binding.group_id == 31 or self.wrong_range) "z" else "01";
+            const key = try local.storage_internal_keys.documentKeyAlloc(alloc, doc_key);
+            defer alloc.free(key);
+            try db.put(key, "{}");
+            var output = std.Io.Writer.Allocating.init(alloc);
+            defer output.deinit();
+            var ring: local.common_secret_keyring.Keyring = .{ .alloc = alloc, .io = io, .path = self.keyring_path };
+            var sealer = try local.storage_encrypted_backup.Sealer.init(alloc, io, ring.provider(), "", &output.writer);
+            defer sealer.deinit(alloc);
+            try local.storage_portable_backup.exportPortableToWriterWithOptions(alloc, &db, &sealer.interface, .{
+                .table_name = parsed.value.route.table,
+                .backup_id = parsed.value.backup_id,
+            });
+            try sealer.finish();
+            const bytes = output.written();
             var receipt: birth.BackupReceipt = .{
                 .binding = parsed.value.route.expected,
                 .barrier_term = 2,
@@ -71695,7 +71734,6 @@ test "native backup repository publishes only complete current encrypted capture
             return error.TestUnexpectedResult;
         }
     };
-    var fixture: Fixture = .{};
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -71703,6 +71741,7 @@ test "native backup repository publishes only complete current encrypted capture
     try tmp.dir.writeFile(io, .{ .sub_path = "archive-keys.json", .data = "{\"active\":\"backup\",\"keys\":[{\"id\":\"backup\",\"key\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}" });
     const keyring_path = try std.fs.path.join(a, &.{ root, "archive-keys.json" });
     defer a.free(keyring_path);
+    var fixture: Fixture = .{ .keyring_path = keyring_path };
     var location: backups_api.BackupLocation = .{ .file = try std.fs.path.join(a, &.{ root, "repo" }) };
     defer location.deinit(a);
     var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = a, .io = io, .location = &location };
@@ -71720,11 +71759,11 @@ test "native backup repository publishes only complete current encrypted capture
     try std.testing.expectError(error.BackupIntegrityFailure, server.publishNativeBackupToRepository("accounts", "truncated", &location, keyring_path, .{}));
     try std.testing.expect(!try backend.contains(backend.context, "refs/truncated"));
 
-    fixture = .{ .change = true };
+    fixture = .{ .keyring_path = keyring_path, .change = true };
     try std.testing.expectError(error.CatalogGenerationChanged, server.publishNativeBackupToRepository("accounts", "changed", &location, keyring_path, .{}));
     try std.testing.expect(!try backend.contains(backend.context, "refs/changed"));
 
-    fixture = .{};
+    fixture = .{ .keyring_path = keyring_path };
     const digest = try server.publishNativeBackupToRepository("accounts", "daily", &location, keyring_path, .{});
     try std.testing.expectEqual(@as(usize, 2), fixture.plan_reads);
     try std.testing.expectEqual(@as(usize, 2), fixture.streams);
@@ -71754,4 +71793,27 @@ test "native backup repository publishes only complete current encrypted capture
     try std.testing.expectEqualStrings(Fixture.plan.table.description, catalog.value.plan.table.description);
     try catalog.value.plan.requireCoverage(a, catalog.value.attempt_id, catalog.value.receipts);
     try std.testing.expectError(error.BackupAlreadyExists, server.publishNativeBackupToRepository("accounts", "daily", &location, keyring_path, .{}));
+
+    const assigned_keys = @import("native_backup_recovery.zig").Keyrings{ .catalog = keyring_path, .shards = keyring_path };
+    {
+        var recovered = try server.prepareNativeBackupRecovery(&location, "daily", assigned_keys, .{});
+        defer recovered.deinit();
+        try std.testing.expectEqual(digest, recovered.manifest_sha256);
+        try std.testing.expectEqualStrings("daily", recovered.catalog.backup_id);
+        try std.testing.expectEqual(@as(usize, 2), recovered.shards.len);
+        try std.testing.expectEqual(@as(u64, 132), recovered.shards[0].range.group_id);
+        try std.testing.expectEqual(@as(u64, 31), recovered.shards[1].range.group_id);
+    }
+    fixture = .{ .keyring_path = keyring_path, .wrong_range = true };
+    _ = try server.publishNativeBackupToRepository("accounts", "wrong-range", &location, keyring_path, .{});
+    try std.testing.expectError(error.BackupIntegrityFailure, server.prepareNativeBackupRecovery(&location, "wrong-range", assigned_keys, .{}));
+
+    const shard_blob_path = try repository.blobPathAlloc(a, manifest.objects[1].content_sha256);
+    defer a.free(shard_blob_path);
+    const corrupted_path = try std.fs.path.join(a, &.{ "repo", shard_blob_path });
+    defer a.free(corrupted_path);
+    const corrupted = try tmp.dir.openFile(io, corrupted_path, .{ .mode = .read_write });
+    try corrupted.writePositionalAll(io, "!", 0);
+    corrupted.close(io);
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, server.prepareNativeBackupRecovery(&location, "daily", assigned_keys, .{}));
 }

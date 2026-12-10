@@ -3527,8 +3527,11 @@ checks the binding, size, and SHA-256 before returning the receipt.
 The internal table coordinator stores the encrypted shards and an
 encrypted catalog in the content-addressed repository. It checks the
 catalog plan again before publishing a create-only backup reference.
-The public backup route and restore into newly admitted owners remain
-open.
+The recovery reader pins that reference, decrypts the catalog in
+memory, and checks the exact artifact inventory against its receipts.
+It verifies the stored ciphertext, authenticated portable data, source
+namespace, and row bounds before returning the staged shards. The
+public backup route and replay into newly admitted owners remain open.
 Cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 
