@@ -37,6 +37,19 @@ entire CLI process. [Benchmark and command](BACKUPS.md#encrypted-afb-exports)
 | AFB | 22,464,739 | 1.82 s | 22.03 s | 362.4 MiB | 434.8 MiB |
 | AFE | 22,466,887 | 1.39 s | 22.95 s | 342.4 MiB | 411.2 MiB |
 
+A second run on revision `75c5917ff4` used 1,024 documents with 32 KiB of
+seeded random bytes per document. Both the source and restored Lite files
+used AES-256-GCM and independent keys. AFE used a separate archive key and
+an unavailable scratch path. Two alternating macOS arm64 debug trials
+checked every restored value and counted all records during inspection.
+Compilation ran on the same host, and peak RSS includes the entire CLI.
+[Benchmark command](BACKUPS.md#encrypted-afb-exports)
+
+| Portable archive | Bytes | Median export | Median restore | Median inspect | Highest export RSS | Highest restore RSS | Highest inspect RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AFB | 44,925,658 | 7.81 s | 61.70 s | 3.35 s | 601.9 MiB | 822.2 MiB | 105.2 MiB |
+| AFE with AES-256-GCM | 44,929,633 | 7.54 s | 67.16 s | 7.15 s | 487.3 MiB | 508.7 MiB | 104.1 MiB |
+
 A separate Python SDK run exported an encrypted Lite database with records in
 both the root and a named table. Each record held 32 KiB of seeded random
 bytes encoded as hex. Four trials per format alternated order on macOS arm64
