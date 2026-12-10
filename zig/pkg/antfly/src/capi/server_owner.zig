@@ -4186,7 +4186,7 @@ pub fn storageOwnerReconcile(
             if (asStorageOwnerContext(handle.storage_owner_context)) |context| context.inferenceDefaults() else .{},
             &handle.storage_owner_managed_config,
         ) catch |err| return storageOwnerStatusFromError(err);
-    handle.db.enqueueGeneratedArtifactCatalog() catch |err| switch (err) {
+    if (reconciled.state != .busy) handle.db.enqueueGeneratedArtifactCatalog() catch |err| switch (err) {
         error.NotLeader, error.ResourceLimitExceeded, error.ResourceBudgetExceeded, error.ResourceTemporarilyUnavailable => {},
         else => return storageOwnerStatusFromError(err),
     };

@@ -1648,6 +1648,10 @@ pub fn applyLocalTableSchemaJson(
     schema_json: []const u8,
 ) !void {
     if (comptime storage_engine.enabled) return storage_engine.call("writeApplyLocalTableSchemaJson", .{ alloc, db, schema_json });
+    return applyLocalTableSchemaJsonMode(alloc, db, schema_json, false);
+}
+
+fn applyLocalTableSchemaJsonMode(alloc: std.mem.Allocator, db: *db_mod.DB, schema_json: []const u8, reconcile: bool) !void {
     // The absent/empty catalog contract has the same canonical schema as
     // table creation. Never overwrite only the public marker: its validator
     // and the durable runtime layout must be committed in the same epoch.
@@ -1656,13 +1660,13 @@ pub fn applyLocalTableSchemaJson(
     // immediately use the same authoritative validator as API writes.
     // A cold owner may reopen while its durable backup fence is held. Opening
     // an exact descriptor is a read, not a schema mutation or a new HA event.
-    const rehydrated = try db.rehydrateSchemaJson(effective_schema_json);
+    const rehydrated = try db.rehydrateSchemaJsonMode(effective_schema_json, reconcile);
     if (!rehydrated) {
-        try db.setSchemaJson(alloc, effective_schema_json);
+        if (reconcile) try db.trySetOwnerSchemaJson(alloc, effective_schema_json) else try db.setSchemaJson(alloc, effective_schema_json);
     }
     // Propagate schema-derived changes to live algebraic indexes so dynamic
     // template updates take effect without a reopen.
-    try db.reloadAlgebraicSchemaConfigs(effective_schema_json);
+    try db.core.index_manager.reloadAlgebraicSchemaConfigsMode(effective_schema_json, reconcile);
 }
 
 /// Installed producer configuration for a live compiled owner. Reconciliation
@@ -1997,12 +2001,14 @@ pub fn reconcileStorageKernelOwnerDb(
     }.phase;
     defer report(reconcile_id, db, "returned");
     report(reconcile_id, db, "child_fences");
-    if (schema_json.len > 0 and try db.childGenerationSourcePinsSchemaJson(schema_json))
-        return .{ .state = .busy };
-    if (try db.childGenerationSourceDefersOwnerCatalog())
-        return .{ .state = .busy };
+    if (try db.ownerReconcileMustDefer(schema_json)) return .{ .state = .busy };
     report(reconcile_id, db, "schema");
-    if (target_index_name == null and schema_json.len > 0) try applyLocalTableSchemaJson(alloc, db, schema_json);
+    if (target_index_name == null and schema_json.len > 0) {
+        applyLocalTableSchemaJsonMode(alloc, db, schema_json, true) catch |err| switch (err) {
+            error.WriterLocked => return .{ .state = .busy },
+            else => return err,
+        };
+    }
     report(reconcile_id, db, "privacy");
     try persistPrivacyExecution(alloc, db, indexes_json);
     const installed_matches = if (installed) |state| state.matches(indexes_json) else false;

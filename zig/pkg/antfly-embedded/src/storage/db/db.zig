@@ -25846,6 +25846,10 @@ pub const DB = struct {
     /// changed descriptor returns false and must use setSchemaJson instead.
     pub fn rehydrateSchemaJson(self: *DB, schema_json: []const u8) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("rehydrateSchemaJson", .{ self, schema_json });
+        return self.rehydrateSchemaJsonMode(schema_json, false);
+    }
+
+    pub fn rehydrateSchemaJsonMode(self: *DB, schema_json: []const u8, try_apply: bool) !bool {
         var parsed_schema = try public_table_schema.parseValidatedTableSchema(self.alloc, schema_json);
         defer parsed_schema.deinit(self.alloc);
         const runtime_schema = try public_table_schema.deriveRuntimeTableSchema(self.alloc, parsed_schema);
@@ -25867,7 +25871,7 @@ pub const DB = struct {
         else
             null;
         defer if (prepared_recovery) |*prepared| prepared.deinit();
-        try self.lockApplyForPortableRuntime();
+        if (try_apply) try self.tryLockApplyForPortableRuntime() else try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
         if (!try self.core.rehydratePreparedSchemaMetadata(&prepared_schema, &writes)) return false;
         self.publishRelationalRuntimeModePrepared(if (prepared_recovery) |*prepared| prepared else null);
@@ -25876,13 +25880,13 @@ pub const DB = struct {
 
     pub fn setSchemaJson(self: *DB, alloc: Allocator, schema_json: []const u8) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("setSchemaJson", .{ self, alloc, schema_json });
-        return self.setSchemaJsonMode(alloc, schema_json, null, null);
+        return self.setSchemaJsonMode(alloc, schema_json, null, null, false);
     }
 
     /// SQL schema changes pin the version used by the pure DDL translator.
     /// The prepared schema epoch is checked again at atomic publication.
     pub fn compareAndSetSchemaJson(self: *DB, alloc: Allocator, schema_json: []const u8, expected_version: u32) !void {
-        return self.setSchemaJsonMode(alloc, schema_json, null, expected_version);
+        return self.setSchemaJsonMode(alloc, schema_json, null, expected_version, false);
     }
 
     pub const PublishedChildSchema = struct {
@@ -26306,10 +26310,14 @@ pub const DB = struct {
         // old→new catalog comparison; the apply-locked check below still
         // closes the race with another entry.
         if (!publication.native and try self.orderedMutationAlreadyApplied(publication.ordered_receipt)) return;
-        return self.setSchemaJsonMode(alloc, schema_json, publication, null);
+        return self.setSchemaJsonMode(alloc, schema_json, publication, null, false);
     }
 
-    fn setSchemaJsonMode(self: *DB, alloc: Allocator, schema_json: []const u8, publication: ?PublishedChildSchema, expected_version: ?u32) !void {
+    pub fn trySetOwnerSchemaJson(self: *DB, alloc: Allocator, schema_json: []const u8) !void {
+        return self.setSchemaJsonMode(alloc, schema_json, null, null, true);
+    }
+
+    fn setSchemaJsonMode(self: *DB, alloc: Allocator, schema_json: []const u8, publication: ?PublishedChildSchema, expected_version: ?u32, try_apply: bool) !void {
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
         var row_policy_lease = try self.local_execution.row_policy_gate.enterRaw();
         defer row_policy_lease.release();
@@ -26412,7 +26420,7 @@ pub const DB = struct {
             if (!std.mem.eql(u8, &before_digest, &published.before_catalog_digest) or
                 !std.mem.eql(u8, &after_digest, &published.after_catalog_digest)) return error.IntegrityCatalogChanged;
         }
-        try self.lockApplyForPortableRuntime();
+        if (try_apply) try self.tryLockApplyForPortableRuntime() else try self.lockApplyForPortableRuntime();
         var apply_held = true;
         errdefer if (apply_held) self.core.unlockApply();
         if (publication) |published| if (!published.native) switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), published.ordered_receipt)) {
@@ -28092,6 +28100,20 @@ pub const DB = struct {
     /// The metadata successor is visible before its exact Raft schema install.
     /// Callers configuring a reopened owner must retain its old schema and
     /// indexes while the verified child-source fence remains active.
+    /// A reconciliation pass already owns group admission. Treat a busy
+    /// apply fence like a pinned child and retry the complete check later.
+    pub fn ownerReconcileMustDefer(self: *DB, schema_json: []const u8) !bool {
+        const version = if (schema_json.len != 0) v: {
+            var parsed = try public_table_schema.parseValidatedTableSchema(self.alloc, schema_json);
+            defer parsed.deinit(self.alloc);
+            break :v parsed.version;
+        } else null;
+        if (!self.core.tryLockApplyShared()) return true;
+        defer self.core.unlockApplyShared();
+        if (version) |v| if (try childGenerationSourcePinsSchema(self.core, v)) return true;
+        return childGenerationSourceFence(self.core);
+    }
+
     pub fn childGenerationSourcePinsSchemaJson(self: *DB, schema_json: []const u8) !bool {
         var parsed = try public_table_schema.parseValidatedTableSchema(self.alloc, schema_json);
         defer parsed.deinit(self.alloc);
@@ -146230,6 +146252,58 @@ test "db prepared posting refresh rejects index replacement and releases capture
     const result = try db.core.index_manager.publishPreparedDensePostingRefresh(prepared);
     try std.testing.expect(result.pending);
     try std.testing.expectEqual(@as(usize, 0), result.repaired);
+}
+
+test "owner schema reconciliation yields group admission behind live storage locks" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("owner-schema-admission");
+    defer tmp.cleanup();
+    var db = try DB.open(a, std.mem.span(tmp.path().ptr), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const write = @import("../write.zig");
+    const schema = "{\"version\":1}";
+    try db.setSchemaJson(a, schema);
+    const Guard = struct {
+        const Kind = enum { apply_writer, apply_reader, catalog_reader };
+        db: *DB,
+        kind: Kind,
+        held: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        expired: bool = false,
+
+        fn hold(g: *@This()) void {
+            switch (g.kind) {
+                .apply_writer => g.db.core.lockApplyExclusive(),
+                .apply_reader => g.db.core.lockApplyShared(),
+                .catalog_reader => g.db.core.index_manager.catalog_mutex.lockShared(),
+            }
+            defer switch (g.kind) {
+                .apply_writer => g.db.core.unlockApplyExclusive(),
+                .apply_reader => g.db.core.unlockApplyShared(),
+                .catalog_reader => g.db.core.index_manager.catalog_mutex.unlockShared(),
+            };
+            g.held.set(std.testing.io);
+            g.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } }) catch {
+                g.expired = true;
+            };
+        }
+    };
+    for ([_]Guard.Kind{ .apply_writer, .apply_reader, .catalog_reader }) |kind| {
+        var guard = Guard{ .kind = kind, .db = &db };
+        {
+            const thread = try std.Thread.spawn(.{}, Guard.hold, .{&guard});
+            defer {
+                guard.release.set(std.testing.io);
+                thread.join();
+            }
+            guard.held.waitUncancelable(std.testing.io);
+            const observation = try write.reconcileStorageKernelOwnerDb(a, &db, "docs", schema, "", null, false, null, null, .{}, null);
+            try std.testing.expectEqual(.busy, observation.state);
+        }
+        try std.testing.expect(!guard.expired);
+    }
+    const retry = try write.reconcileStorageKernelOwnerDb(a, &db, "docs", schema, "", null, false, null, null, .{}, null);
+    try std.testing.expectEqual(.complete, retry.state);
 }
 
 test "document write progresses while vector writer waits for WAL capacity" {
