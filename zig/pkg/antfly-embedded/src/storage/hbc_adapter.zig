@@ -13106,6 +13106,10 @@ pub const HBCIndex = struct {
             try vectorindex_quantized_directory.VerifiedReader.init(alloc, bytes)
         else
             null;
+        if (opened.segments[0].isMapped()) {
+            if (vector_directory) |*directory| directory.mapped_checksum_reads = true;
+            if (quantized_directory) |*directory| directory.mapped_checksum_reads = true;
+        }
         var quantized_directory_owned = quantized_directory != null;
         errdefer if (quantized_directory_owned) if (quantized_directory) |*directory| directory.deinit();
         const state = try alloc.create(ExperimentalPostingReadState);

@@ -321,6 +321,7 @@ pub const Reader = struct {
     root_offset: usize,
     block_count: usize,
     entry_count: usize,
+    mapped_checksum_reads: bool = false,
     verified_indexes: []@import("antfly_platform").atomic.Value(u64),
     verified_leaf_data: []@import("antfly_platform").atomic.Value(u64),
     verified_metadata_data: []@import("antfly_platform").atomic.Value(u64),
@@ -524,6 +525,7 @@ pub const Reader = struct {
     fn validateBlock(self: Reader, block_index: usize, descriptor_value: Descriptor, verify_data: ?Kind) !void {
         if (!isVerified(self.verified_indexes, block_index)) {
             const index = self.indexBytes(descriptor_value);
+            if (self.mapped_checksum_reads) @import("mapped_checksum_read.zig").advise(index);
             if (Crc32.hash(index) != descriptor_value.index_checksum) return error.VectorDirectoryChecksumMismatch;
             switch (descriptor_value.encoding) {
                 .raw => if (readU64(index, 0) != descriptor_value.first_id or
@@ -588,12 +590,16 @@ pub const Reader = struct {
         if (verify_data) |kind| {
             switch (kind) {
                 .leaf => if (!isVerified(self.verified_leaf_data, block_index)) {
-                    if (Crc32.hash(self.leafDataBytes(descriptor_value)) != descriptor_value.data_checksum)
+                    const bytes = self.leafDataBytes(descriptor_value);
+                    if (self.mapped_checksum_reads) @import("mapped_checksum_read.zig").advise(bytes);
+                    if (Crc32.hash(bytes) != descriptor_value.data_checksum)
                         return error.VectorDirectoryChecksumMismatch;
                     markVerified(self.verified_leaf_data, block_index);
                 },
                 .metadata => if (!isVerified(self.verified_metadata_data, block_index)) {
-                    if (Crc32.hash(self.metadataDataBytes(descriptor_value)) != descriptor_value.metadata_data_checksum)
+                    const bytes = self.metadataDataBytes(descriptor_value);
+                    if (self.mapped_checksum_reads) @import("mapped_checksum_read.zig").advise(bytes);
+                    if (Crc32.hash(bytes) != descriptor_value.metadata_data_checksum)
                         return error.VectorDirectoryChecksumMismatch;
                     markVerified(self.verified_metadata_data, block_index);
                 },
