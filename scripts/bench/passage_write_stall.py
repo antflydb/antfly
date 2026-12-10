@@ -89,7 +89,9 @@ def write_trace(path, batch):
             ours = fields.get("batch") == batch
             include = ours
             if "antfly_stall_apply " in line:
-                lock, event = fields["lock"], fields["event"]
+                lock, event = fields.get("lock"), fields.get("event")
+                if lock is None or event is None:
+                    continue
                 if ours and event == "queued":
                     waiting_apply.add(lock)
                     if lock in active_apply:
@@ -103,23 +105,28 @@ def write_trace(path, batch):
                     active_apply.pop(lock, None)
                 elif ours and event == "abandoned":
                     waiting_apply.discard(lock)
-            elif ours and "antfly_stall_group_holder " in line:
+            elif ours and "antfly_stall_group_holder " in line and "group" in fields:
                 pending_holders[fields["group"]] = fields.get(
-                    "operation", fields["holder"]
+                    "operation", fields.get("holder")
                 )
             elif "antfly_stall_group_release " in line:
-                group = fields["group"]
-                holder = fields.get("operation", fields["holder"])
-                if pending_holders.get(group) == holder:
+                group = fields.get("group")
+                holder = fields.get("operation", fields.get("holder"))
+                if holder is not None and pending_holders.get(group) == holder:
                     include = True
                     del pending_holders[group]
                 include |= fields.get("operation") == batch
             elif "antfly_stall_group_acquired " in line:
                 include |= fields.get("operation") == batch
-            elif ours and fields.get("event") == "waiting" and "checkpoint" in fields:
+            elif (
+                ours
+                and fields.get("event") == "waiting"
+                and "checkpoint" in fields
+                and "epoch" in fields
+            ):
                 waiting_capacity.add((fields["checkpoint"], fields["epoch"]))
             elif "antfly_stall_capacity_wake " in line:
-                wake = fields["checkpoint"], fields["epoch"]
+                wake = fields.get("checkpoint"), fields.get("epoch")
                 if wake in waiting_capacity:
                     include = True
                     waiting_capacity.remove(wake)
