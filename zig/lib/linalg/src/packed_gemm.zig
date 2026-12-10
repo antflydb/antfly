@@ -306,7 +306,7 @@ pub fn transBPrepacked(encoding: Encoding, n_start: usize, n_end: usize, m: usiz
 fn prepackedFewRows(comptime encoding: Encoding, comptime N: usize, comptime panel_nr: usize, comptime depth: usize, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) void {
     const G = prepacked_columns;
     const W = G / N;
-    const rows_max = @max(1, 16 / W);
+    const rows_max: usize = @max(1, 16 / W);
     var i: usize = 0;
     while (i < m) {
         const group_rows = @min(rows_max, m - i);
