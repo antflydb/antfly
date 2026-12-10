@@ -4063,10 +4063,18 @@ pub const Opened = struct {
 
     // Mapped float32 batches can range from already resident to one fault per
     // vector. Let the dispatcher measure the first reads before adding workers.
-    fn allMappedExactReads(self: *const Opened, requests: []const ExactReadRequest) bool {
+    fn adaptiveMappedExactReads(self: *const Opened, requests: []const ExactReadRequest) bool {
         if (requests.len < 2) return false;
-        for (requests) |request| if (!self.exactMappedEnabled(request.located)) return false;
-        return true;
+        var mapped: usize = 0;
+        for (requests) |request| {
+            // WAL records already borrow resident bytes from this read view.
+            // Their presence must not disable cold-page detection and advice
+            // for the mapped portion of a mixed rerank wave.
+            if (request.located == .wal) continue;
+            if (!self.exactMappedEnabled(request.located)) return false;
+            mapped += 1;
+        }
+        return mapped >= 2;
     }
 
     fn adviseColdExactReads(self: *const Opened, requests: []const ExactReadRequest) void {
@@ -4344,18 +4352,41 @@ test "cold mapped exact candidate latency benchmark" {
     };
     const queries = try a.alloc(Query, clients);
     defer a.free(queries);
+    const mixed = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_MIXED_WAL");
+    const wal_stride = 25;
+    const wal_rows = if (mixed) queries.len * ((709 + wal_stride - 1) / wal_stride) else 0;
+    const resident = try a.alloc([768]f32, wal_rows);
+    defer a.free(resident);
+    var wal_index: usize = 0;
     var rng: u32 = 41295;
     for (queries) |*query| {
         query.* = .{ .requests = undefined };
-        for (&query.requests) |*request| {
+        for (&query.requests, 0..) |*request, i| {
             rng = rng *% 1664525 +% 1013904223;
             const row = (rng >> 8) % rows;
+            if (mixed and i % wal_stride == 0) {
+                const components = &resident[wal_index];
+                wal_index += 1;
+                for (components, 0..) |*component, column| component.* = @floatFromInt(row + column);
+                request.* = .{ .located = .{ .wal = .{
+                    .source_sequence = row + 1,
+                    .revision = row + 1,
+                    .dims = 768,
+                    .bytes = std.mem.sliceAsBytes(components),
+                } }, .result_position = row, .scratch = &.{} };
+                continue;
+            }
             request.* = .{ .located = .{ .block = .{
                 .reader_index = 0,
                 .reader_generation = 1,
                 .reader_shard_id = 0,
                 .location = (try opened.readers[0].locationAt(row)).vector,
             } }, .result_position = row, .scratch = &.{} };
+        }
+        if (mixed) {
+            var start: usize = 0;
+            while (start < query.requests.len) : (start += 128)
+                opened.orderExactReadsByLocation(query.requests[start..@min(start + 128, query.requests.len)]);
         }
     }
     // Separate query callers share the same production helper budget, as
@@ -4370,6 +4401,7 @@ test "cold mapped exact candidate latency benchmark" {
     @memset(page_users, 0);
     for (queries, 0..) |*query, qi| {
         for (&query.requests) |*request| {
+            if (request.located == .wal) continue;
             const loc = request.located.block.location;
             const first_page = loc.vector_offset / page_size;
             const last_page = (loc.vector_offset + loc.vector_len - 1) / page_size;
@@ -4392,6 +4424,9 @@ test "cold mapped exact candidate latency benchmark" {
     const compare = !concurrent or @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COMPARE_ADVICE");
     const modes: []const bool = if (compare) &.{ false, true, true, false } else &.{true};
     for (modes) |advice| for (serial_modes) |serial| {
+        // The original all-mapped policy disabled both adaptive dispatch and
+        // advice for each mixed batch. Compare it on the exact same requests.
+        manager.dense_read_adaptive = if (mixed and !advice) false else null;
         manager.dense_read_cold_advice = advice;
         try std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.DONTNEED);
         try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
@@ -4532,7 +4567,7 @@ fn runPositionalReadBatchProfiled(
     }
 
     const adaptive = if (resource_manager) |m|
-        m.dense_read_adaptive orelse (Request == ExactReadRequest and context.allMappedExactReads(requests))
+        m.dense_read_adaptive orelse (Request == ExactReadRequest and context.adaptiveMappedExactReads(requests))
     else
         false;
     const completed = if (adaptive)
@@ -4640,8 +4675,12 @@ test "storage.vector_block_store mapped exact batches validate CRC and retire st
     const located = (try opened.locateHashed("a", vector_block.keyHash("a"), 1, 1)).vector;
     var requests = [_]ExactReadRequest{.{ .located = located, .scratch = &.{} }};
     const mapped_pair = [_]ExactReadRequest{ requests[0], requests[0] };
-    try std.testing.expect(!opened.allMappedExactReads(&requests));
-    try std.testing.expect(opened.allMappedExactReads(&mapped_pair));
+    try std.testing.expect(!opened.adaptiveMappedExactReads(&requests));
+    try std.testing.expect(opened.adaptiveMappedExactReads(&mapped_pair));
+    const resident = ExactReadRequest{ .located = .{ .wal = .{ .source_sequence = 1, .revision = 1, .bytes = "", .dims = 0 } }, .scratch = &.{} };
+    try std.testing.expect(opened.adaptiveMappedExactReads(&.{ resident, requests[0], requests[0] }));
+    try std.testing.expect(!opened.adaptiveMappedExactReads(&.{ resident, requests[0] }));
+    try std.testing.expect(!opened.adaptiveMappedExactReads(&.{ resident, resident }));
     const stats = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expectEqual(@as(u64, 0), stats.physical_reads);
     try std.testing.expectEqual(@as(u64, 1), stats.dispatch.mapped_requests);
@@ -4658,7 +4697,7 @@ test "storage.vector_block_store mapped exact batches validate CRC and retire st
     try std.testing.expect(requests[0].err == null);
     try std.testing.expect(requests[0].value != null);
     manager.dense_exact_mapped = false;
-    try std.testing.expect(!opened.allMappedExactReads(&mapped_pair));
+    try std.testing.expect(!opened.adaptiveMappedExactReads(&mapped_pair));
     _ = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expectEqual(error.BufferTooSmall, requests[0].err.?);
     try std.testing.expect(requests[0].value == null);
