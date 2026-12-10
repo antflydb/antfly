@@ -6718,6 +6718,7 @@ pub const ManagedRaftRanges = struct {
     const QualifiedNativeBackup = struct {
         mount: *NativeRaftMount,
         cut: NativeBackupCut,
+        pin: @import("managed_replica.zig").Replica.NativeBackupPin,
     };
 
     fn qualifyNativeBackup(self: *ManagedRaftRanges, route: NativePointRoute, table: []const u8, pending: *ReadRequest) !?QualifiedNativeBackup {
@@ -6731,9 +6732,10 @@ pub const ManagedRaftRanges = struct {
         const barrier = (try self.qualifyHostRead(mount.host, mount.owner_epoch, pending)) orelse return null;
         if (!try replica.wal.ensureDurablyAppliedThrough(barrier.term, barrier.applied_index)) return null;
         const document = try replica.nativeBackupDocumentPosition(barrier.applied_index);
+        const pin = try replica.pinNativeArchive(table, document);
         pending.completed = true;
         mount.borrowers += 1;
-        return .{ .mount = mount, .cut = .{ .barrier = barrier, .document = document } };
+        return .{ .mount = mount, .cut = .{ .barrier = barrier, .document = document }, .pin = pin };
     }
 
     /// The caller supplies a route from the authoritative catalog and a
@@ -6749,6 +6751,7 @@ pub const ManagedRaftRanges = struct {
             try context.ensureActive();
             if (try self.qualifyNativeBackup(route, table, &pending)) |qualified| {
                 defer self.releaseNativeMount(qualified.mount);
+                defer qualified.pin.deinit();
                 try context.ensureActive();
                 const Callback = struct {
                     fn cancelled(ptr: ?*anyopaque) callconv(.c) u8 {
@@ -6756,14 +6759,10 @@ pub const ManagedRaftRanges = struct {
                         return @intFromBool(token.isCancelled());
                     }
                 };
-                const document = qualified.cut.document;
-                try qualified.mount.host.replica.exportNativeArchive(&.{
-                    .table_name = .fromSlice(table),
+                try qualified.pin.write(&.{
                     .backup_id = .fromSlice(destination.backup_id),
                     .output_path = .fromSlice(destination.path),
                     .wrapping_keyring_path = .fromSlice(destination.wrapping_keyring_path),
-                    .document_term = if (document) |receipt| receipt.term else 0,
-                    .document_index = if (document) |receipt| receipt.index else 0,
                     .execution_deadline_ns = context.deadline_ns orelse std.math.maxInt(u64),
                     .cancellation_ctx = @ptrCast(@constCast(&context.cancellation)),
                     .cancellation_fn = Callback.cancelled,

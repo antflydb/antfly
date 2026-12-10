@@ -2177,17 +2177,21 @@ pub const BackupPinReclaimRequest = extern struct {
     group_id: u64,
 };
 
-/// Internal native-primary export after the data owner qualifies the exact
-/// committed document receipt. Destination and wrapping keyring are local
-/// operator paths. A zero term and index select an empty primary receipt.
-pub const NativePrimaryBackupRequest = extern struct {
+/// Pin the exact qualified receipt. A zero term and index select an empty
+/// primary receipt. The storage owner must outlive the returned handle.
+pub const NativePrimaryBackupPinRequest = extern struct {
     version: u32 = abi_version,
     table_name: BorrowedBytes = .{},
+    document_term: u64 = 0,
+    document_index: u64 = 0,
+};
+
+/// Destination and wrapping keyring are local operator paths.
+pub const NativePrimaryBackupWriteRequest = extern struct {
+    version: u32 = abi_version,
     backup_id: BorrowedBytes = .{},
     output_path: BorrowedBytes = .{},
     wrapping_keyring_path: BorrowedBytes = .{},
-    document_term: u64 = 0,
-    document_index: u64 = 0,
     execution_deadline_ns: u64 = @import("std").math.maxInt(u64),
     cancellation_ctx: ?*anyopaque = null,
     cancellation_fn: ?CancellationCheckFn = null,
@@ -2971,7 +2975,9 @@ pub extern fn antfly_storage_owner_backup_json(
     out_response: *OwnedBytes,
 ) callconv(.c) Status;
 
-pub extern fn antfly_native_primary_backup_afe(owner: ?*anyopaque, request: *const NativePrimaryBackupRequest) callconv(.c) Status;
+pub extern fn antfly_native_primary_backup_pin(owner: ?*anyopaque, request: *const NativePrimaryBackupPinRequest, out: *?*anyopaque) callconv(.c) Status;
+pub extern fn antfly_native_primary_backup_write_afe(pin: ?*anyopaque, request: *const NativePrimaryBackupWriteRequest) callconv(.c) Status;
+pub extern fn antfly_native_primary_backup_release(pin: ?*anyopaque) callconv(.c) void;
 
 pub extern fn antfly_storage_owner_backup_pin_control_json(
     owner: ?*anyopaque,

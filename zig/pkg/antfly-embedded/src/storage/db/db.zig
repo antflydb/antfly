@@ -27478,35 +27478,51 @@ pub const DB = struct {
         return total;
     }
 
-    /// Export one qualified native primary directly to an encrypted file.
-    /// The portable writer pins one transaction for validation and both passes.
-    pub fn backupOrderedPrimaryEncryptedFile(self: *DB, cut: portable_backup.OrderedPrimaryCut, table: []const u8, backup_id: []const u8, destination: []const u8, keyring: []const u8, cancellation: types.CancellationToken) !void {
-        var lease = try self.local_execution.row_policy_gate.enterRawRead();
-        defer lease.release();
-        const checkpoint: RowPolicyOutputCheckpoint = .{ .upstream = cancellation, .lease = &lease };
-        const guarded = checkpoint.token();
-        try guarded.check();
+    /// Owns one immutable view and its revocable read permission. The
+    /// caller keeps the database mounted until deinit.
+    pub const OrderedPrimaryBackup = struct {
+        alloc: Allocator,
+        io: std.Io,
+        scan: docstore_mod.DocStore.Txn,
+        lease: row_policy_gate_mod.Gate.Lease,
+
+        pub fn deinit(self: *OrderedPrimaryBackup) void {
+            self.scan.abort();
+            self.lease.release();
+            self.* = undefined;
+        }
+
+        pub fn writeEncryptedFile(self: *OrderedPrimaryBackup, table: []const u8, backup_id: []const u8, destination: []const u8, keyring: []const u8, cancellation: types.CancellationToken) !void {
+            const checkpoint: RowPolicyOutputCheckpoint = .{ .upstream = cancellation, .lease = &self.lease };
+            const guarded = checkpoint.token();
+            try guarded.check();
+            var staged = try @import("../../common/backup_files.zig").StagedOutput.create(self.alloc, self.io, destination);
+            defer staged.deinit(self.alloc, self.io);
+            var buffer: [64 * 1024]u8 = undefined;
+            var file = staged.file.writer(self.io, &buffer);
+            var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = self.alloc, .io = self.io, .path = keyring };
+            var archive = try @import("../encrypted_backup.zig").Sealer.init(self.alloc, self.io, keys.provider(), "", &file.interface);
+            defer archive.deinit(self.alloc);
+            const restore = @import("../lite/restore_staging.zig");
+            var limited = restore.LimitedWriter.init(&archive.interface, restore.max_afb_file_bytes);
+            portable_backup.exportPinnedPrimaryToWriter(self.alloc, &self.scan, &limited.interface, table, backup_id, guarded) catch |err|
+                return if (limited.exceeded) error.BackupExpansionLimitExceeded else err;
+            try guarded.check();
+            try archive.finish();
+            try file.end();
+            try guarded.check();
+            try staged.publish(self.io);
+        }
+    };
+
+    pub fn pinOrderedPrimaryBackup(self: *DB, cut: portable_backup.OrderedPrimaryCut) !OrderedPrimaryBackup {
         const io = self.backend_runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
-        var staged = try @import("../../common/backup_files.zig").StagedOutput.create(self.alloc, io, destination);
-        defer staged.deinit(self.alloc, io);
-        var buffer: [64 * 1024]u8 = undefined;
-        var file = staged.file.writer(io, &buffer);
-        var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = self.alloc, .io = io, .path = keyring };
-        var archive = try @import("../encrypted_backup.zig").Sealer.init(self.alloc, io, keys.provider(), "", &file.interface);
-        defer archive.deinit(self.alloc);
-        const restore = @import("../lite/restore_staging.zig");
-        var limited = restore.LimitedWriter.init(&archive.interface, restore.max_afb_file_bytes);
-        portable_backup.exportPortableToWriterWithOptions(self.alloc, self.core.store, &limited.interface, .{
-            .ordered_primary = cut,
-            .table_name = table,
-            .backup_id = backup_id,
-            .cancellation = guarded,
-        }) catch |err| return if (limited.exceeded) error.BackupExpansionLimitExceeded else err;
-        try guarded.check();
-        try archive.finish();
-        try file.end();
-        try guarded.check();
-        try staged.publish(io);
+        var lease = try self.local_execution.row_policy_gate.enterRawRead();
+        errdefer lease.release();
+        var read_txn = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        errdefer read_txn.abort();
+        try cut.require(&read_txn);
+        return .{ .alloc = self.alloc, .io = io, .scan = read_txn, .lease = lease };
     }
 
     /// Portable logical rows from the identical immutable cut used by native

@@ -1483,11 +1483,29 @@ pub const Replica = struct {
         return writer.document_position;
     }
 
-    /// Keep the mount borrowed while the kernel checks the selected receipt
-    /// and exports the pinned transaction without the Raft progress lock.
-    pub fn exportNativeArchive(self: *const Replica, args: *const kernel_abi.NativePrimaryBackupRequest) !void {
+    pub const NativeBackupPin = struct {
+        handle: *anyopaque,
+
+        pub fn write(self: NativeBackupPin, args: *const kernel_abi.NativePrimaryBackupWriteRequest) !void {
+            try kernel_errors.statusToError(kernel_abi.antfly_native_primary_backup_write_afe(self.handle, args));
+        }
+
+        pub fn deinit(self: NativeBackupPin) void {
+            kernel_abi.antfly_native_primary_backup_release(self.handle);
+        }
+    };
+
+    /// Pin while the Raft host is serialized. Keep the mount borrowed until
+    /// the pin is released, including throughout file publication.
+    pub fn pinNativeArchive(self: *const Replica, table: []const u8, position: ?OrderedApplyReceipt) !NativeBackupPin {
         const writer = if (self.native_writer) |*value| value else return error.StorageOwnerAdmissionPending;
-        try kernel_errors.statusToError(kernel_abi.antfly_native_primary_backup_afe(writer.handle, args));
+        var handle: ?*anyopaque = null;
+        try kernel_errors.statusToError(kernel_abi.antfly_native_primary_backup_pin(writer.handle, &.{
+            .table_name = .fromSlice(table),
+            .document_term = if (position) |receipt| receipt.term else 0,
+            .document_index = if (position) |receipt| receipt.index else 0,
+        }, &handle));
+        return .{ .handle = handle orelse return error.StorageKernelFailure };
     }
 
     pub fn validateNativeDocumentBatch(self: *const Replica, a: std.mem.Allocator, route: native_birth.PointRoute, table: []const u8, request: local.storage_db_types.BatchRequest) !void {
@@ -3528,23 +3546,40 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         });
         const archive_path = try std.fs.path.join(a, &.{ root, "native-shard.afe" });
         defer a.free(archive_path);
-        const native_owner = host.replica.native_writer.?.handle;
-        var backup: kernel_abi.NativePrimaryBackupRequest = .{
-            .table_name = .fromSlice("accounts"),
+        try std.testing.expectError(error.SourceSnapshotCutMismatch, host.replica.pinNativeArchive("accounts", .{ .term = term, .index = index }));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "native-shard.afe", .{}));
+        const pin = try host.replica.pinNativeArchive("accounts", .{ .term = term, .index = next_index });
+        var pinned = true;
+        defer if (pinned) pin.deinit();
+
+        // The pinned archive must remain on the replayed cut even after the
+        // leader commits a newer row on the same mounted owner.
+        try host.raft.host.campaignGroup(31);
+        for (0..16) |_| _ = try host.raft.runRound(1, 8);
+        const newer_key = "native-after-backup-pin";
+        var newer_index: ?u64 = null;
+        try host.proposeNativeBatch(.{ .writes = &.{.{ .key = newer_key, .value = "{\"counter\":2}" }} }, &newer_index, null);
+        const committed_newer = newer_index orelse return error.TestUnexpectedResult;
+        for (0..32) |_| {
+            _ = try host.raft.runRound(1, 8);
+            if (host.replica.wal.completedAppliedIndex() >= committed_newer) break;
+        }
+        try std.testing.expectEqual(committed_newer, (try host.replica.nativeBackupDocumentPosition(host.replica.wal.completedAppliedIndex())).?.index);
+        const newer = (try host.replica.lookupNativeDocument(a, newer_key)) orelse return error.TestUnexpectedResult;
+        defer a.free(newer.json);
+
+        var backup: kernel_abi.NativePrimaryBackupWriteRequest = .{
             .backup_id = .fromSlice("native-replayed-shard"),
             .output_path = .fromSlice(archive_path),
             .wrapping_keyring_path = .fromSlice(wrapping),
-            .document_term = term,
-            .document_index = index,
+            .execution_deadline_ns = 0,
         };
-        try std.testing.expectError(error.SourceSnapshotCutMismatch, kernel_errors.statusToError(kernel_abi.antfly_native_primary_backup_afe(native_owner, &backup)));
-        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "native-shard.afe", .{}));
-        backup.document_index = next_index;
-        backup.execution_deadline_ns = 0;
-        try std.testing.expectError(error.Timeout, kernel_errors.statusToError(kernel_abi.antfly_native_primary_backup_afe(native_owner, &backup)));
+        try std.testing.expectError(error.Timeout, pin.write(&backup));
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "native-shard.afe", .{}));
         backup.execution_deadline_ns = std.math.maxInt(u64);
-        try kernel_errors.statusToError(kernel_abi.antfly_native_primary_backup_afe(native_owner, &backup));
+        try pin.write(&backup);
+        pin.deinit();
+        pinned = false;
         const wire = try tmp.dir.readFileAlloc(io, "native-shard.afe", a, .limited(16 * 1024 * 1024));
         defer a.free(wire);
         try std.testing.expect(std.mem.indexOf(u8, wire, doc_key) == null);
@@ -3579,8 +3614,6 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         _ = try local.storage_portable_backup.inspectEncryptedPortableBlocks(a, &archive, .{}, &inspected, Inspect.block);
         try std.testing.expectEqual(@as(usize, 1), inspected.count);
 
-        try host.raft.host.campaignGroup(31);
-        for (0..16) |_| _ = try host.raft.runRound(1, 8);
         const untrusted_fence = try host.replica.encodeNativeRetirementProposal(a, retirement_intent);
         defer a.free(untrusted_fence);
         try std.testing.expectError(error.Forbidden, host.raft.host.propose(31, untrusted_fence));

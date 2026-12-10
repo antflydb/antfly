@@ -8487,15 +8487,46 @@ pub fn storageOwnerBackupJson(
     return .ok;
 }
 
-pub fn nativePrimaryBackupAfe(owner: ?*anyopaque, request: *const kernel_owner_abi.NativePrimaryBackupRequest) callconv(.c) kernel_owner_abi.Status {
+const NativePrimaryBackupHandle = struct {
+    alloc: std.mem.Allocator,
+    table: []const u8,
+    snapshot: db_mod.DB.OrderedPrimaryBackup,
+};
+
+pub fn nativePrimaryBackupPin(owner: ?*anyopaque, request: *const kernel_owner_abi.NativePrimaryBackupPinRequest, out: *?*anyopaque) callconv(.c) kernel_owner_abi.Status {
+    out.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const handle = asHandle(owner) orelse return .invalid_argument;
-    if (!borrowedBytesValid(request.table_name) or !borrowedBytesValid(request.backup_id)) return .invalid_argument;
-    backups_api.validateBackupId(request.backup_id.slice()) catch return .invalid_argument;
-    const table = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
+    if (!borrowedBytesValid(request.table_name) or storageOwnerTableName(handle, request.table_name) == null)
+        return .invalid_argument;
     const raw_keys = handle.storage_owner_native_primary_keys orelse return .invalid_argument;
     const keys: *native_primary.Keys = @ptrCast(@alignCast(raw_keys));
     if ((request.document_term == 0) != (request.document_index == 0)) return .invalid_argument;
+    const pin = handle.alloc.create(NativePrimaryBackupHandle) catch return .out_of_memory;
+    const scope = keys.binding.role.table_primary;
+    const snapshot = handle.db.pinOrderedPrimaryBackup(.{
+        .namespace = .{ .table_id = scope.table_id, .shard_id = scope.shard_id, .range_id = scope.range_id },
+        .receipt = if (request.document_index != 0) .{ .term = request.document_term, .index = request.document_index } else null,
+    }) catch |err| {
+        handle.alloc.destroy(pin);
+        return storageOwnerStatusFromError(err);
+    };
+    pin.* = .{ .alloc = handle.alloc, .table = handle.storage_owner_table_name.?, .snapshot = snapshot };
+    out.* = pin;
+    return .ok;
+}
+
+pub fn nativePrimaryBackupRelease(raw: ?*anyopaque) callconv(.c) void {
+    const pin: *NativePrimaryBackupHandle = @ptrCast(@alignCast(raw orelse return));
+    pin.snapshot.deinit();
+    pin.alloc.destroy(pin);
+}
+
+pub fn nativePrimaryBackupWriteAfe(raw: ?*anyopaque, request: *const kernel_owner_abi.NativePrimaryBackupWriteRequest) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const pin: *NativePrimaryBackupHandle = @ptrCast(@alignCast(raw orelse return .invalid_argument));
+    if (!borrowedBytesValid(request.backup_id)) return .invalid_argument;
+    backups_api.validateBackupId(request.backup_id.slice()) catch return .invalid_argument;
     for ([_]kernel_owner_abi.BorrowedBytes{ request.output_path, request.wrapping_keyring_path }) |path| {
         if (!borrowedBytesValid(path) or path.len == 0 or path.len >= std.fs.max_path_bytes or
             std.mem.indexOfScalar(u8, path.slice(), 0) != null or !std.fs.path.isAbsolute(path.slice()))
@@ -8503,8 +8534,8 @@ pub fn nativePrimaryBackupAfe(owner: ?*anyopaque, request: *const kernel_owner_a
     }
     if (!std.mem.endsWith(u8, request.output_path.slice(), ".afe")) return .invalid_argument;
     const cancellation = struct {
-        fn isCancelled(raw: *const anyopaque) bool {
-            const input: *const kernel_owner_abi.NativePrimaryBackupRequest = @ptrCast(@alignCast(raw));
+        fn isCancelled(ptr: *const anyopaque) bool {
+            const input: *const kernel_owner_abi.NativePrimaryBackupWriteRequest = @ptrCast(@alignCast(ptr));
             return if (input.cancellation_fn) |check| check(input.cancellation_ctx) != 0 else false;
         }
     };
@@ -8513,11 +8544,7 @@ pub fn nativePrimaryBackupAfe(owner: ?*anyopaque, request: *const kernel_owner_a
         .cancellation = .{ .ptr = request, .is_cancelled_fn = cancellation.isCancelled },
     };
     control.ensureActive() catch |err| return storageOwnerStatusFromError(err);
-    const scope = keys.binding.role.table_primary;
-    handle.db.backupOrderedPrimaryEncryptedFile(.{
-        .namespace = .{ .table_id = scope.table_id, .shard_id = scope.shard_id, .range_id = scope.range_id },
-        .receipt = if (request.document_index != 0) .{ .term = request.document_term, .index = request.document_index } else null,
-    }, table, request.backup_id.slice(), request.output_path.slice(), request.wrapping_keyring_path.slice(), control.token()) catch |err|
+    pin.snapshot.writeEncryptedFile(pin.table, request.backup_id.slice(), request.output_path.slice(), request.wrapping_keyring_path.slice(), control.token()) catch |err|
         return storageOwnerStatusFromError(err);
     return .ok;
 }

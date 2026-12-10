@@ -3499,12 +3499,11 @@ The native storage owner can export one shard directly to an authenticated
 AFE file under a supplied wrapping keyring. The data server resolves the
 exact table publication and group from a linearizable metadata read.
 The local data leader waits for a quorum-confirmed, durable applied
-prefix and selects its last document receipt. The export checks the
-shard namespace and that receipt in the same pinned read transaction
-used for the portable inventory and payload. If a newer document write
-lands before that transaction opens, the attempt fails without
-publishing the destination. Once pinned, the export streams outside the
-Raft progress lock and publishes the completed file atomically. The
+prefix and pins its last document receipt under the Raft progress lock.
+The storage owner checks the shard namespace and receipt on the pinned
+transaction. The portable inventory and payload both use that view
+while new writes can continue. The scan bypasses retained block-cache
+admission and the writer publishes the completed file atomically. The
 public backup coordinator still needs to collect and retain the full
 set of range cuts, publish repository manifests, and restore the shards
 into newly admitted owners. Cross-range batches, policy-aware

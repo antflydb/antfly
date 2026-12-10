@@ -488,10 +488,6 @@ pub const ExportOptions = struct {
     /// Only export a verified immutable native cohort seal, never a live root.
     /// The proof travels with logical rows; routed enforcement keys do not.
     cohort: ?CohortProof = null,
-    /// An ordered primary export must use the exact namespace and document
-    /// receipt from the caller's qualified cut. A null receipt denotes an
-    /// owner that has applied no documents.
-    ordered_primary: ?OrderedPrimaryCut = null,
     /// Returned only after a complete export, from the exact pinned read
     /// transaction that supplied the AFB blocks. The caller owns the slice.
     source_generation_summary_output: ?struct {
@@ -513,11 +509,13 @@ pub const ExportOptions = struct {
     spool: ?struct { io: std.Io, file: std.Io.File, max_bytes: u64 = std.math.maxInt(u64) } = null,
 };
 
+/// An ordered primary export must match the caller's exact namespace and
+/// document receipt. A null receipt denotes an owner with no applied rows.
 pub const OrderedPrimaryCut = struct {
     namespace: doc_identity.Namespace,
     receipt: ?db_types.OrderedApplyReceipt,
 
-    fn require(self: OrderedPrimaryCut, read: *DocStore.Txn) !void {
+    pub fn require(self: OrderedPrimaryCut, read: *DocStore.Txn) !void {
         const namespace = (try doc_identity.loadNamespaceTxn(read)) orelse return error.IdentityNamespaceMismatch;
         if (!namespace.eql(self.namespace)) return error.IdentityNamespaceMismatch;
         const stored = read.get(&internal_keys.ordered_document_applied_entry_key) catch |err| switch (err) {
@@ -543,12 +541,33 @@ pub fn exportPortableToWriterWithOptions(
     options: ExportOptions,
 ) !void {
     if (comptime @import("engine_selection.zig").enabled) return @import("antfly_source_root").antfly_sources.storage_engine.call("portableExportToWriterWithOptions", .{ alloc, store, sink_writer, options });
+    return exportPortableFrom(alloc, .{ .store = store }, sink_writer, options);
+}
+
+pub fn exportPinnedPrimaryToWriter(
+    alloc: Allocator,
+    scan: *DocStore.Txn,
+    sink_writer: *std.Io.Writer,
+    table: []const u8,
+    backup_id: []const u8,
+    cancellation: @import("antfly_cancellation").CancellationToken,
+) !void {
+    return exportPortableFrom(alloc, .{ .pinned = scan }, sink_writer, .{
+        .table_name = table,
+        .backup_id = backup_id,
+        .cancellation = cancellation,
+    });
+}
+
+fn exportPortableFrom(
+    alloc: Allocator,
+    source: union(enum) { store: *DocStore, pinned: *DocStore.Txn },
+    sink_writer: *std.Io.Writer,
+    options: ExportOptions,
+) !void {
     var certificate_builder: ?source_snapshot.Builder = null;
     if (options.source_generation_summary_output) |output| output.output.* = null;
     if (options.source_copy != null and (options.cohort != null or options.source_certificate == null)) return error.InvalidBackupRequest;
-    if (options.ordered_primary != null and
-        (options.spool != null or options.source_copy != null or options.cohort != null))
-        return error.InvalidBackupRequest;
     if (options.source_generation_summary_output != null and options.cohort == null) return error.InvalidBackupRequest;
     if (options.source_certificate) |certificate| {
         certificate.output.* = null;
@@ -569,18 +588,24 @@ pub fn exportPortableToWriterWithOptions(
         .full => null,
         .delta => |base| base.manifest_sha256,
     };
-    var scan = try store.beginReadTxn();
-    defer scan.abort();
-    if (options.ordered_primary) |cut| try cut.require(&scan);
-    try @import("lite/embedded_catalog.zig").requireExportCoverage(alloc, &scan, options.require_single_embedded_table);
-    try @import("db/artifact_reconcile_intent.zig").requireAbsent(&scan);
+    var owned: ?DocStore.Txn = null;
+    defer if (owned) |*txn| txn.abort();
+    const scan = switch (source) {
+        .store => |store| open: {
+            owned = try store.beginReadTxn();
+            break :open &owned.?;
+        },
+        .pinned => |txn| txn,
+    };
+    try @import("lite/embedded_catalog.zig").requireExportCoverage(alloc, scan, options.require_single_embedded_table);
+    try @import("db/artifact_reconcile_intent.zig").requireAbsent(scan);
     const source_summary: ?[]SourceGenerationAdmissionSummaryEntry = if (options.source_generation_summary_output) |output|
-        try sourceGenerationAdmissionSummaryTxnAlloc(output.alloc, &scan, options.cohort.?)
+        try sourceGenerationAdmissionSummaryTxnAlloc(output.alloc, scan, options.cohort.?)
     else
         null;
     errdefer if (source_summary) |entries| freeSourceGenerationAdmissionSummary(options.source_generation_summary_output.?.alloc, entries);
     if (options.source_certificate) |certificate| {
-        const namespace = try doc_identity.loadNamespaceTxn(&scan) orelse return error.IdentityNamespaceMismatch;
+        const namespace = try doc_identity.loadNamespaceTxn(scan) orelse return error.IdentityNamespaceMismatch;
         if (!namespace.eql(certificate.cut.namespace)) return error.IdentityNamespaceMismatch;
         if (options.source_copy) |proof| {
             // The source admission clock is preserved separately from a
@@ -595,7 +620,7 @@ pub fn exportPortableToWriterWithOptions(
                 std.mem.readInt(u64, marker[8..16], .little) != certificate.cut.applied_index)
                 return error.SourceSnapshotCutMismatch;
         }
-        const retention = try @import("retained_effects.zig").load(&scan) orelse {
+        const retention = try @import("retained_effects.zig").load(scan) orelse {
             return error.SourceSnapshotCutMismatch;
         };
         const namespace_bytes = try scan.get(&internal_keys.identity_namespace_key);
@@ -613,11 +638,11 @@ pub fn exportPortableToWriterWithOptions(
         var spool_writer = spool.file.writer(spool.io, &spool_buffer);
         inventory_out.writer = &spool_writer.interface;
         inventory_out.max_bytes = spool.max_bytes;
-        try exportPortableSnapshot(alloc, &scan, &inventory_out, options.cohort, options.source_copy);
+        try exportPortableSnapshot(alloc, scan, &inventory_out, options.cohort, options.source_copy);
         try spool_writer.end();
         inventory_out.writer = null;
     } else {
-        try exportPortableSnapshot(alloc, &scan, &inventory_out, options.cohort, options.source_copy);
+        try exportPortableSnapshot(alloc, scan, &inventory_out, options.cohort, options.source_copy);
     }
 
     const descriptors = try alloc.alloc(backup_bundle.ObjectDescriptor, objects.items.len);
@@ -739,7 +764,7 @@ pub fn exportPortableToWriterWithOptions(
         }
         _ = try spool_reader.verifiedFingerprint();
     } else {
-        try exportPortableSnapshot(alloc, &scan, &bundle_out, options.cohort, options.source_copy);
+        try exportPortableSnapshot(alloc, scan, &bundle_out, options.cohort, options.source_copy);
         if (bundle_out.source_generation_admission_count != inventory_out.source_generation_admission_count)
             return error.NonDeterministicBackupCapture;
     }
