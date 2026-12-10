@@ -23,9 +23,9 @@ zig build antfly-cold-storage-test
 zig build antfly-cold-split-test
 ```
 
-The queued-batch case pauses startup inspection at the kernel-owner boundary, starts a writer through production group admission, and waits for it to register on the same group. It checks that inspection yields before owner open, the writer finishes, and the exact group remains queued for another inspection. It exercises the scheduling interleaving seen in the Wolfspider trace. The 180-second duration and the operation performing I/O require the matched replay.
+The queued-batch case pauses startup inspection at the kernel-owner boundary, starts a writer through production group admission, and waits for it to register on the same group. It checks that inspection yields before owner open, the writer finishes, and the exact group remains queued for another inspection. It exercises the scheduling interleaving seen in the Wolfspider trace. The retained file and pressure receipts below identify the operation that overlapped the long wait.
 
-The serving suite also holds a read open and checks write admission with and without a queued transition. The storage suite exercises foreground writes during a checkpoint and recovery from a torn WAL tail. The split suite compares reconstructed vectors with their expected generation and matrix position. For the integration test with a real kernel owner, run `zig build antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="query joins cold owner recovery while"`.
+The serving suite also holds a read open and checks write admission with and without a queued transition. The storage suite exercises foreground writes during a checkpoint and recovery from a torn WAL tail. The split suite compares reconstructed vectors with their expected generation and matrix position. For the integration test with a real kernel owner, run `zig build antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="query joins cold owner recovery"`.
 
 To reproduce the cold filtered-query cache path, run `antfly-cold-split-test`. Four readers resolve persisted ordinals and their reverse mappings through the same dense index. A second case grows the cache from four threads and attempts to repopulate a deleted key from an old snapshot. The cold storage test opens 64 native shard files and requires a corrupted key to fail validation.
 
@@ -81,3 +81,30 @@ After restart the catalog succeeded at 2.005 s and the serving table returned a 
 The repeated-patch regression in `antfly-cold-split-test` uses eight synthetic postings, two value kinds and 21 committed updates per value. The retained build-table WAL contained 23,241 replacement patches across the same two kinds, with a maximum of 21 patches per value. The small case verifies ordered reconstruction and the serving-cache accounting independently of guest storage latency.
 
 The adaptive read regression models a warm pair of mapped vectors followed by a cold page in a 128-candidate batch. A deterministic clock checks that the caller offers the remaining reads to the bounded worker pool and consumes an entirely warm suffix inline. In the serving-only run at `17b7ffbfba`, query 136 spent 26.8 s on the read caller while its adaptive probes totaled 8 µs. Those counters span multiple batches. They motivated testing mixed residency within a batch and do not establish the latency benefit of changing dispatch. The current adaptive probe counter includes every timed inline window used to decide whether to dispatch.
+
+## Attributing the 173.784-second write at `17b7ffbfba`
+
+The writer spent 173.176 seconds between source checkpoint admission and reacquiring the primary apply lock. The retained build-table directory identifies the checkpoint. Source-vector generation 72 consists of 128 shard files totaling 51,084,800 bytes. Shards 10 through 127 have consecutive modification times spanning 0.756 to 173.049 seconds after client dispatch. The prior generation of the same byte size completed its shard writes in 3.316 seconds in a different run. File timestamps establish which generation was being built. They cannot separate writing, file sync, and verification within an individual shard.
+
+Across the 174.25 seconds of guest kernel samples bracketing the write, Linux reported full I/O pressure for 93.3% of the interval, 46,272 major page faults and zero swap-ins or swap-outs. Full memory pressure rounded to 0.0%. Sampled faults occurred across both tables. These counters describe the entire guest.
+
+## Reproducing WAL capacity contention independently
+
+On Linux, run the following from `zig/`. The benchmark creates its own temporary source store and needs no corpus files.
+
+```sh
+zig build install-source-vector-checkpoint-bench --release=fast -Dstrip=true
+ANTFLY_BENCH_SOURCE_CHECKPOINT=1 ANTFLY_BENCH_SOURCE_CHECKPOINT_PRESSURE=1 \
+  ANTFLY_BENCH_WRITE_STALL_TRACE=1 zig-out/bin/source-vector-checkpoint-bench \
+  --suite-filter 'source checkpoint foreground write latency benchmark'
+```
+
+The fixture preloads 16,384 generated 768-dimensional vectors, sets the WAL admission limit near the retained byte count, and issues batches of eight while a checkpoint is active. Join `antfly_stall_capacity` and `antfly_stall_checkpoint` on checkpoint ID. The final distribution counts foreground writes started during the checkpoint. Its sample count can decrease when the checkpoint finishes early.
+
+| 128-shard trial on the 4-vCPU, 8-GiB guest | Finish and sync shard files | Verify shard files | Longest of 256 foreground writes |
+| --- | ---: | ---: | ---: |
+| Per-file directory sync, `d49a73fbce` | 6.108 s | 448 ms | 6.619 s |
+| One directory sync per generation, `9893be86ab`, trial 1 | 4.377 s | 422 ms | 4.878 s |
+| One directory sync per generation, `9893be86ab`, trial 2 | 3.338 s | 389 ms | 3.770 s |
+
+Each candidate shard still receives a data-file sync and readback verification. All shard names pass the directory barrier before manifest publication. The failure regression injects an error at that barrier, reopens the preceding generation, retries the checkpoint and verifies both vectors after restart. These small trials measure write-side capacity contention. A serving read workload and the historical guest-wide I/O pressure can add substantial latency.
