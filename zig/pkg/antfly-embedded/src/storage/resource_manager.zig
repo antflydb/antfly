@@ -1165,6 +1165,7 @@ pub const ResourceManager = struct {
     dense_read_inline: bool = false,
     dense_read_single_helper: bool = true,
     dense_read_adaptive: ?bool = null,
+    dense_read_cold_advice: bool = true,
     dense_read_profile: bool = false,
     native_chunks: std.atomic.Value(?*NativeChunks) = .init(null),
     native_chunks_mutex: std.atomic.Mutex = .unlocked,

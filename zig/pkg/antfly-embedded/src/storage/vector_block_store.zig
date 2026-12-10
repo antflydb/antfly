@@ -4006,6 +4006,22 @@ pub const Opened = struct {
         return true;
     }
 
+    fn adviseColdExactReads(self: *const Opened, requests: []const ExactReadRequest) void {
+        if (comptime builtin.os.tag != .linux) return;
+        const page_size = std.heap.pageSize();
+        for (requests) |*request| {
+            if (!self.exactMappedEnabled(request.located)) continue;
+            const block = request.located.block;
+            const owner = block.owner orelse self;
+            _ = owner.readerForLocated(block.reader_index, block.reader_generation, block.reader_shard_id) catch continue;
+            const retained = owner.blocks[block.reader_index];
+            if (retained.shared.payload != .mapped) continue;
+            const mapping = retained.shared.payload.mapped.bytes;
+            const range = exactReadAdviceRange(mapping.len, block.location.vector_offset, block.location.vector_len, page_size) orelse continue;
+            std.posix.madvise(@alignCast(mapping.ptr + range.start), range.end - range.start, std.posix.MADV.WILLNEED) catch {};
+        }
+    }
+
     /// Sort complete requests, including their destinations, by retained file
     /// and offset. No payload copy or persistent physical address is introduced.
     pub fn orderExactReadsByLocation(self: *const Opened, requests: []ExactReadRequest) void {
@@ -4180,6 +4196,104 @@ fn runPositionalReadBatch(
     return runPositionalReadBatchProfiled(Request, context, maybe_io, requests, run, resource_manager, null);
 }
 
+// Limit speculative I/O to the requested float32 payload and at most two
+// OS pages per candidate. All bounds and checksums are rechecked by viewExact.
+fn exactReadAdviceRange(bytes: usize, offset: usize, len: usize, page_size: usize) ?struct { start: usize, end: usize } {
+    if (len == 0 or offset > bytes or len > bytes - offset) return null;
+    const start = std.mem.alignBackward(usize, offset, page_size);
+    const end = offset + len;
+    if (end - start > 2 * page_size) return null;
+    return .{ .start = start, .end = end };
+}
+
+test "cold mapped exact candidate latency benchmark" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COLD_READS")) return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var disk = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer disk.deinit();
+    const rows = 16384;
+    {
+        var store = try Store.open(a, disk.storage(), path);
+        defer store.deinit();
+        var writer = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, rows, .float32);
+        defer writer.deinit();
+        var coords: [768]f32 = undefined;
+        for (0..rows) |i| {
+            for (&coords, 0..) |*v, j| v.* = @floatFromInt(i + j);
+            try writer.appendVector("candidate", i + 1, i + 1, &coords);
+        }
+        const bytes = try writer.build();
+        defer a.free(bytes);
+        store.covered_source_sequence = rows;
+        try store.publishGeneration(1, rows, &.{.{ .shard_id = 0, .bytes = bytes }}, true);
+    }
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(a);
+    manager.dense_exact_mapped = true;
+    var opened = try Store.openWithBlocks(a, disk.storage(), path);
+    defer opened.deinit();
+    opened.resource_manager = &manager;
+    var runtime = std.Io.Threaded.init(a, .{ .concurrent_limit = .limited(4) });
+    defer runtime.deinit();
+    const file_path = try opened.store.blockPathAlloc(1, 0);
+    defer a.free(file_path);
+    const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
+    defer file.close(io);
+    var requests: [709]ExactReadRequest = undefined;
+    var rng: u32 = 41295;
+    for (&requests) |*request| {
+        rng = rng *% 1664525 +% 1013904223;
+        const row = (rng >> 8) % rows;
+        request.* = .{ .located = .{ .block = .{
+            .reader_index = 0,
+            .reader_generation = 1,
+            .reader_shard_id = 0,
+            .location = (try opened.readers[0].locationAt(row)).vector,
+        } }, .result_position = row, .scratch = &.{} };
+    }
+    const mapping = opened.blocks[0].shared.payload.mapped.bytes;
+    for ([_]bool{ false, true, true, false }) |advice| {
+        manager.dense_read_cold_advice = advice;
+        try std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.DONTNEED);
+        try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
+        for ([_]bool{ false, true }) |warm| {
+            const before = std.posix.getrusage(std.posix.rusage.SELF);
+            const start = @import("antfly_platform").time.monotonicNs();
+            var count: usize = 0;
+            while (count < requests.len) {
+                const end = @min(count + 128, requests.len);
+                _ = try opened.readExactIntoBatch(runtime.io(), requests[count..end]);
+                count = end;
+            }
+            const ns = @import("antfly_platform").time.monotonicNs() - start;
+            const after = std.posix.getrusage(std.posix.rusage.SELF);
+            for (&requests) |*request| {
+                if (request.err) |err| return err;
+                const vector = request.value.?.vectorView().?;
+                try std.testing.expectEqual(@as(f32, @floatFromInt(request.result_position)), vector[0]);
+                try std.testing.expectEqual(@as(f32, @floatFromInt(request.result_position + 767)), vector[767]);
+            }
+            std.debug.print("DENSE_RESULT advice={} warm={} candidates={d} ns={d} major_faults={d}\n", .{ advice, warm, requests.len, ns, after.majflt - before.majflt });
+        }
+    }
+}
+
+test "storage.vector_block_store adaptive reads detect cold pages with bounded exact payload advice" {
+    const page = 4096;
+    const range = exactReadAdviceRange(3 * page, page - 20, 3072, page).?;
+    try std.testing.expectEqual(@as(usize, 0), range.start);
+    try std.testing.expectEqual(@as(usize, page - 20 + 3072), range.end);
+    try std.testing.expect(exactReadAdviceRange(page, page - 1, 2, page) == null);
+    try std.testing.expect(exactReadAdviceRange(3 * page, 0, 2 * page + 1, page) == null);
+    try std.testing.expect(exactReadAdviceRange(page, 0, 0, page) == null);
+}
+
 fn adaptiveReadWorkers(remaining: usize, per_read_ns: u64) usize {
     // Dispatch has a fixed cost; require both expensive individual reads and
     // enough remaining work to amortize it. The resource manager still admits
@@ -4274,6 +4388,7 @@ fn runPositionalReadBatchProfiled(
         next: std.atomic.Value(usize) = .init(0),
         manager: ?*resource_manager_mod.ResourceManager,
         profiled: bool,
+        cold_mapped: bool,
         worker_wall_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
         worker_start_delay_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
 
@@ -4291,11 +4406,17 @@ fn runPositionalReadBatchProfiled(
             while (true) {
                 const index = work.next.fetchAdd(1, .monotonic);
                 if (index >= work.requests.len) return;
+                if (comptime builtin.os.tag == .linux and Request == ExactReadRequest and @TypeOf(context) == *const Opened) {
+                    // Only hint after real reads crossed the adaptive latency
+                    // threshold. Hot batches finish inline without system calls.
+                    if (work.cold_mapped and index % 16 == 0)
+                        work.context.adviseColdExactReads(work.requests[index..][0..@min(16, work.requests.len - index)]);
+                }
                 try run(work.context, &work.requests[index]);
             }
         }
     };
-    var work: Work = .{ .context = context, .requests = requests[completed..], .manager = resource_manager, .profiled = stats != null };
+    var work: Work = .{ .context = context, .requests = requests[completed..], .manager = resource_manager, .profiled = stats != null, .cold_mapped = adaptive and completed != 0 and resource_manager.?.dense_read_cold_advice };
     var group = std.Io.Group.init;
     // Drain all tasks even if the caller is cancelled while doing its share:
     // request buffers and the stack-owned queue must never escape this call.
