@@ -8775,7 +8775,7 @@ export interface components {
         /** @description A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies. */
         QueryDependencyError: {
             /** @enum {string} */
-            code: "index_not_found" | "semantic_index_required" | "ambiguous_semantic_index" | "ambiguous_text_index" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
+            code: "index_not_found" | "secret_not_found" | "semantic_index_required" | "ambiguous_semantic_index" | "ambiguous_text_index" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
             message: string;
             /** @description The index the request named that the table does not declare (`index_not_found` only). */
             index?: string;
@@ -13928,8 +13928,12 @@ export interface components {
              *     In pipeline mode (max_internal_iterations=0), these are executed directly.
              *     In agentic mode, these declare which table and indexes are available.
              *
-             *     `filter_query` and `exclusion_query` are mandatory table predicates
-             *     for retrieval-agent execution. Predicates declared by any query for
+             *     Queries use the same stage shape as `/query` (`text`, `vector`, or one
+             *     `retrievers` list; the agent refines one ranked list per query, so put
+             *     fused lists in separate queries). `query` decides membership: its
+             *     `bool.filter` and `bool.must_not` clauses (and the v0.4 `filter_query`
+             *     and `exclusion_query` aliases) are mandatory table predicates for
+             *     retrieval-agent execution. Predicates declared by any query for
              *     a table are conjoined (or unioned for exclusions) and applied to
              *     every initial query, generated refinement, probe, aggregation,
              *     graph/tree traversal, root scan, and follow-up for that table.
@@ -13937,10 +13941,26 @@ export interface components {
              * @example [
              *       {
              *         "table": "docs",
-             *         "semantic_search": "How do I configure OAuth?",
-             *         "indexes": [
-             *           "doc_embeddings"
-             *         ],
+             *         "retrievers": {
+             *           "docs": {
+             *             "semantic": {
+             *               "index": "doc_embeddings",
+             *               "text": "How do I configure OAuth?"
+             *             }
+             *           }
+             *         },
+             *         "query": {
+             *           "bool": {
+             *             "filter": [
+             *               {
+             *                 "term": {
+             *                   "field": "kind",
+             *                   "value": "guide"
+             *                 }
+             *               }
+             *             ]
+             *           }
+             *         },
              *         "limit": 10
              *       }
              *     ]
@@ -14461,8 +14481,9 @@ export interface components {
              */
             query: string;
             /**
-             * @description Authorized table scopes, as for the retrieval agent. `filter_query`
-             *     and `exclusion_query` are mandatory predicates for every researcher.
+             * @description Authorized table scopes, as for the retrieval agent. A query's `query`
+             *     filter and exclusion clauses (or the v0.4 `filter_query` and
+             *     `exclusion_query` aliases) are mandatory predicates for every researcher.
              *     May be empty when web search is enabled.
              */
             queries: components["schemas"]["QueryRequest"][];
@@ -14771,11 +14792,11 @@ export interface components {
         SemanticRetriever: {
             /**
              * @description Embedding index to search. When omitted, Antfly binds the table's only eligible
-             *     embeddings index: for `text`, a managed (non-external) index that can embed the
-             *     query, dense before sparse; for `vector`, an index whose `dimension` matches the
-             *     vector. No eligible index is 400 `semantic_index_required`; several are 400
+             *     embeddings index: for `text`, a non-external index with an `embedder`, dense
+             *     before sparse; for `vector`, an index whose `dimension` matches the vector. No
+             *     eligible index is 400 `semantic_index_required`; several are 400
              *     `ambiguous_semantic_index` listing `candidates`. Antfly never guesses between
-             *     indexes and never falls back to full-text scoring. Embedded Lite requires it.
+             *     indexes and never falls back to full-text scoring. Embedded Lite binds the same way.
              */
             index?: string;
             /** @description Query text embedded with the index's embedder. */
@@ -15144,6 +15165,7 @@ export interface components {
              */
             graph?: components["schemas"]["GraphQueries"];
             /**
+             * @deprecated
              * @description Antfly query for full-text search. Supports all Antfly query types.
              *
              *     See specs/openapi/antfly/query.yaml for complete type definitions.
@@ -15174,6 +15196,7 @@ export interface components {
              */
             full_text_index?: string;
             /**
+             * @deprecated
              * @description Natural language query for vector similarity search. Results are ranked by semantic similarity
              *     to the query and can be combined with full_text_search using Reciprocal Rank Fusion (RRF).
              *
@@ -15210,6 +15233,7 @@ export interface components {
              */
             embedding_template?: string;
             /**
+             * @deprecated
              * @description Embedding index names selected for `semantic_search` or explicit `embeddings`.
              *     Dense and sparse indexes are supported when the corresponding query representation is
              *     supplied. Provisioned deployments require at least one index for `semantic_search`;
@@ -15238,6 +15262,7 @@ export interface components {
              */
             filter_prefix?: string;
             /**
+             * @deprecated
              * @description Antfly query applied as an AND condition. Documents must match both the main query
              *     and this filter. Applied before scoring for better performance.
              *
@@ -15258,6 +15283,7 @@ export interface components {
              */
             filter_query?: components["schemas"]["RawQuery"];
             /**
+             * @deprecated
              * @description Antfly query applied as a NOT condition. Documents matching this query are excluded
              *     from results. Applied before scoring.
              *
@@ -15449,6 +15475,7 @@ export interface components {
             search_before?: unknown[];
             /**
              * Format: float
+             * @deprecated
              * @description Maximum distance threshold for semantic similarity search. Results with distance
              *     greater than this value are excluded. Lower distances indicate higher similarity.
              *
@@ -15458,6 +15485,7 @@ export interface components {
             distance_under?: number;
             /**
              * Format: float
+             * @deprecated
              * @description Minimum distance threshold for semantic similarity search. Results with distance
              *     less than this value are excluded.
              *
@@ -15466,6 +15494,7 @@ export interface components {
              */
             distance_over?: number;
             /**
+             * @deprecated
              * @description Configuration for merging full-text and semantic search results.
              *     Only applies when both `full_text_search` and `semantic_search` are specified.
              */
@@ -15487,6 +15516,7 @@ export interface components {
              */
             profile?: boolean;
             /**
+             * @deprecated
              * @description Optional reranker configuration to improve result relevance.
              *
              *     Rerankers use cross-encoder models that score query-document pairs directly,
@@ -15519,6 +15549,7 @@ export interface components {
             /** @description Blend a published graph metric feature into ordinary search hit scores. Requests may require either any published generation or a generation that is fresh with respect to graph writes. Supplying seed_nodes switches a pagerank metric to a query-seeded personalized PageRank blend computed at query time; that form requires metric_freshness=fresh. Retrieval-agent queries may opt in to automatic seeding with auto_seed=true, which seeds the blend from the query's literal graph-search start keys; only valid for pagerank metrics with metric_freshness=fresh. Caller-supplied seed_nodes always take precedence and are never overwritten. */
             graph_metric_rerank?: components["schemas"]["GraphMetricRerank"];
             /**
+             * @deprecated
              * @description Declarative graph matching, traversal, and path queries. A nested node
              *     `filter` is a typed, non-scoring stored-document predicate. It shares
              *     familiar scalar syntax with document queries but deliberately excludes
@@ -15583,7 +15614,7 @@ export interface components {
              *           "right_field": "id"
              *         },
              *         "right_filters": {
-             *           "filter_query": {"term": {"field": "tier", "value": "premium"}}
+             *           "query": {"term": {"field": "tier", "value": "premium"}}
              *         }
              *       },
              *       "fields": ["order_id", "amount", "customers.name", "customers.email"]
@@ -15866,7 +15897,21 @@ export interface components {
         JoinOperator: "eq" | "neq" | "lt" | "lte" | "gt" | "gte";
         /** @description Filters to apply to a table before joining. */
         JoinFilters: {
-            /** @description Antfly query to filter rows before joining. */
+            /**
+             * @description Structured query deciding which right-table rows join, in the same form as
+             *     `QueryRequest.query`. It filters without scoring; `bool.must_not` clauses are
+             *     not supported here.
+             * @example {
+             *       "term": {
+             *         "field": "tier",
+             *         "value": "premium"
+             *       }
+             *     }
+             */
+            query?: {
+                [key: string]: unknown;
+            };
+            /** @description Antfly query to filter rows before joining. Prefer `query`. */
             filter_query?: components["schemas"]["RawQuery"];
             /** @description Key prefix filter for the table, as literal key text. */
             filter_prefix?: string;
@@ -19654,10 +19699,22 @@ export interface components {
             /** @description Namespace used to resolve unqualified table names (default `public`). */
             namespace?: string;
         };
-        /** @description A filter (tracked live) or a ranked retrieval (a snapshot). Any ranking clause makes the whole query a public QueryRequest executed by the table's query engine, with `{"$source":"/pointer"}` bindings anywhere; `limit` (at most 1000) is then the member count, and paging (`offset`, `search_after`, `search_before`), `count`, `aggregations`, and a top-N `order_by` are rejected. Distributed tables refuse `semantic_search` (data servers have no query embedder); pass precomputed vectors in `embeddings` instead. */
+        /** @description A filter (tracked live) or a ranked retrieval (a snapshot), in the same stage shape as `/query`: `query` decides membership, `retrievers` rank (with `fusion`, `rerank`, `post_filter`, `graph`). Any ranking clause makes the whole query a public QueryRequest executed by the table's query engine, with `{"$source":"/pointer"}` bindings anywhere; `limit` (at most 1000) is then the member count, and paging (`offset`, `search_after`, `search_before`), `count`, `aggregations`, and a top-N `order_by` are rejected. Distributed tables refuse query text embedded at query time (a semantic retriever's `text`, or `semantic_search`; data servers have no query embedder); bind a precomputed vector instead. A semantic retriever must name its `index` here. `text` with `text_field` and `vector` with `vector_index` are v0.4 aliases for a single text or vector retriever. */
         EnrichmentContextQuery: {
             /** @description Table queried; omitted means the enrichment's own table. */
             table?: string;
+            /** @description Membership, as `QueryRequest.query`. Alone it is the live filter (the same leaves as `filter_query`, its v0.4 alias; give one or the other); beside a ranking clause it filters the ranked retrieval without scoring. */
+            query?: Record<string, never>;
+            /** @description Ranking clause: named retrievers (`QueryRequest.retrievers`), e.g. `{"body":{"text":{"query":{"match":{"field":"body","text":{"$source":"/q"}}}}}}` or `{"near":{"semantic":{"index":"emb","vector":{"$source":"/embedding"}}}}`. */
+            retrievers?: Record<string, never>;
+            /** @description How several retrievers combine (`QueryRequest.fusion`). */
+            fusion?: Record<string, never>;
+            /** @description Rerank stages (`QueryRequest.rerank`). */
+            rerank?: Record<string, never>[];
+            /** @description Filter on ranked members (`QueryRequest.post_filter`). */
+            post_filter?: Record<string, never>;
+            /** @description Graph operations in the stage shape (`QueryRequest.graph`); always a snapshot. A live traversal uses `graph_queries`. */
+            graph?: Record<string, never>;
             /** @description An Antfly `filter_query` (Query shape): `bool` (`must`/`filter`/`should`/`must_not`/`minimum_should_match`, filter-context semantics), `conjuncts`, `disjuncts` (`min`), `match_all`, `match_none`, and leaves. Leaves evaluated by context resolution itself: `term`/`terms` (equality; at the top of the conjunction they form indexed subscriptions, at most one bound `terms` set), `range` (`gt`/`gte`/`lt`/`lte`), `numeric_range`/`term_range` (`min`/`max`/`inclusive_*`), `prefix`, `match` and `match_phrase` (pinned `antfly.context.simple.v1` analyzer: lowercase ASCII words; `operator` and|or), and `similar` (`{vector, threshold, metric: cosine|dot, dims, model}` over a vector stored in a document field). Every other row-decidable leaf (wildcard, regexp, fuzzy, date and IP ranges, geo, bool fields, `exists`, doc ids, `equals`/`contains`/`matches`) is lowered at admission into the storage engine's per-row filter and evaluated per changed row. Values are literals or typed bindings `{"$source":"/json/pointer"}` from the source document (in storage-evaluated leaves, string-valued positions only). Corpus-relative text queries (`query_string`, `multi_match`, analyzer-specific `match`) are rejected in a live filter; express them as a ranking clause (`full_text_search`) instead. */
             filter_query?: Record<string, never>;
             /** @description Live filters only: top-N by a field (ties by key); `max_documents` is N. Invalidation tracks the current boundary. */
@@ -19685,10 +19742,10 @@ export interface components {
             sql?: components["schemas"]["EnrichmentContextSql"];
             /** @description Ranked queries: member count. */
             limit?: number;
-            /** @description Shorthand ranking clause: query text literal or `{"$source":"/pointer"}`, with `text_field`. */
+            /** @description v0.4 alias for one text retriever: query text literal or `{"$source":"/pointer"}`, matched on `text_field` (every text field when omitted, as `/query`'s `text`). */
             text?: unknown;
             text_field?: string;
-            /** @description Shorthand ranking clause: `{"$source":"/pointer"}` to a query vector in the dependent row, with `vector_index`. */
+            /** @description v0.4 alias for one semantic retriever: `{"$source":"/pointer"}` to a query vector in the dependent row, searched in `vector_index`. */
             vector?: Record<string, never>;
             vector_index?: string;
             /** @default 10 */
@@ -34180,7 +34237,7 @@ export interface components {
                 "application/json": components["schemas"]["QueryDependencyError"] | components["schemas"]["Error"];
             };
         };
-        /** @description The table does not exist, or the request names an index the table does not declare (`index_not_found`, naming it in `index`). */
+        /** @description The table does not exist, the request names an index the table does not declare (`index_not_found`, naming it in `index`), or a `${secret:...}` reference names no configured secret (`secret_not_found`). */
         QueryNotFound: {
             headers: {
                 [name: string]: unknown;

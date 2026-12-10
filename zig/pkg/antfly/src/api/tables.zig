@@ -2365,7 +2365,7 @@ fn fillDefaultNamedTextIndexes(
             if (inferIndexType(name, config) == .full_text) try names.append(alloc, name);
         };
         if (names.items.len < 2) return error.InvalidQueryRequest;
-        @import("query_request_diagnostics.zig").recordIndexCandidates(names.items);
+        try @import("query_request_diagnostics.zig").recordIndexCandidates(alloc, names.items);
         return error.AmbiguousTextIndex;
     };
     defer alloc.free(active_name);

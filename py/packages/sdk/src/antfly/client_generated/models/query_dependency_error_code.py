@@ -18,6 +18,7 @@ class QueryDependencyErrorCode(StrEnum):
     QUERY_TIMEOUT = "query_timeout"
     RERANKER_RATE_LIMITED = "reranker_rate_limited"
     RERANKER_UPSTREAM_FAILURE = "reranker_upstream_failure"
+    SECRET_NOT_FOUND = "secret_not_found"
     SEMANTIC_INDEX_REQUIRED = "semantic_index_required"
     VALUE_VERIFICATION_LIMIT_EXCEEDED = "value_verification_limit_exceeded"
     VALUE_VERIFICATION_REQUIRES_SCAN = "value_verification_requires_scan"

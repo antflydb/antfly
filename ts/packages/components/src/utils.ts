@@ -90,6 +90,49 @@ export function conjunctsFrom(queries?: Map<string, unknown>): Record<string, un
   return { conjuncts };
 }
 
+/**
+ * The ranking and membership parts of a widget query in the stage shape:
+ * a text retriever over the widget clauses, one semantic retriever per
+ * index (or one whose index the server infers), and a non-scoring `query`.
+ * Several retrievers fuse with reciprocal rank fusion, as hybrid search did.
+ */
+export function stageQuery(parts: {
+  fullText?: Record<string, unknown>;
+  semantic?: { query?: string; indexes?: string[] };
+  filterQuery?: unknown;
+  exclusionQuery?: unknown;
+}): Record<string, unknown> {
+  const retrievers: Record<string, unknown> = {};
+  const text = parts.semantic?.query;
+  if (text) {
+    const indexes = parts.semantic?.indexes ?? [];
+    if (indexes.length === 0) retrievers.semantic = { semantic: { text } };
+    for (const index of indexes) retrievers[index] = { semantic: { index, text } };
+  }
+  // `match_all` constrains nothing; as a list it would only add an arbitrary
+  // constant-score order to the fusion.
+  const unconstrained =
+    parts.fullText !== undefined &&
+    "match_all" in parts.fullText &&
+    Object.keys(parts.fullText).length === 1;
+  if (parts.fullText && !unconstrained) {
+    let name = "keywords";
+    while (name in retrievers) name += "_text";
+    retrievers[name] = { text: { query: parts.fullText } };
+  }
+  const out: Record<string, unknown> = {};
+  if (Object.keys(retrievers).length > 0) out.retrievers = retrievers;
+  if (parts.filterQuery || parts.exclusionQuery) {
+    out.query = {
+      bool: {
+        ...(parts.filterQuery ? { filter: [parts.filterQuery] } : {}),
+        ...(parts.exclusionQuery ? { must_not: [parts.exclusionQuery] } : {}),
+      },
+    };
+  }
+  return out;
+}
+
 export function disjunctsFrom(queries?: Array<Record<string, unknown>>): Record<string, unknown> {
   if (!queries) return { match_all: {} };
   if (queries.length === 0) return { match_none: {} };

@@ -231,11 +231,13 @@ Both sides can be PostgreSQL, and joins nest. This attaches each customer's city
 }
 ```
 
-Every table named in a join must appear in `foreign_sources` or exist in Antfly. To narrow the right side before matching, add `right_filters` to the join with a `filter_query` or `filter_prefix`; left rows whose match is filtered out keep their own fields and get none from the right:
+Every table named in a join must appear in `foreign_sources` or exist in Antfly. To narrow the right side before matching, add `right_filters` to the join with a `query` (the structured filter `/query` uses; `filter_query` is its v0.4 alias) or `filter_prefix`; left rows whose match is filtered out keep their own fields and get none from the right:
 
 ```json
-"right_filters": {"filter_query": {"term": {"field": "name", "value": "Alice"}}}
+"right_filters": {"query": {"term": {"field": "name", "value": "Alice"}}}
 ```
+
+A `${secret:...}` reference in a foreign source that no configured secret source holds fails with 404 `secret_not_found`.
 
 ### 6. Mix a Mirrored Table with Live Lookups
 

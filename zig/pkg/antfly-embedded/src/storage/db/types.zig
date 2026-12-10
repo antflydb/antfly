@@ -2542,6 +2542,11 @@ pub const SearchRequest = struct {
         through: ?struct { table_id: u64, object_generation: u64, wal_lsn: u64 } = null,
     } = null,
     aggregations_json: []const u8 = "",
+    /// Aggregations a caller will compute over this result's hits. When each
+    /// field they read is a typed doc-value column, hits carry those values
+    /// as their stored body instead of the stored document
+    /// (`aggregation_doc_values.zig`); otherwise stored documents load as usual.
+    doc_value_aggregations_json: []const u8 = "",
     count_only: bool = false,
     profile: bool = false,
     full_text: ?TextQuery = null,
@@ -2774,6 +2779,7 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "primary_text_index_name",
     "lake_read",
     "aggregations_json",
+    "doc_value_aggregations_json",
     "count_only",
     "profile",
     "full_text",

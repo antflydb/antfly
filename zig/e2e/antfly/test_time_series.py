@@ -195,17 +195,19 @@ def test_time_series_fixed_buckets_and_algebraic_corrections(stateful_api, shard
             "order_by": [{"field": "observed_at", "desc": True}],
             "limit": 1,
             "profile": True,
-            "filter_query": {
-                "conjuncts": [
-                    {"field": "device_id", "equals": "sensor"},
-                    {
-                        "field": "observed_at",
-                        "start": "2026-11-06T12:00:00Z",
-                        "end": "2026-11-06T13:00:00Z",
-                        "inclusive_start": True,
-                        "inclusive_end": False,
-                    },
-                ]
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"field": "device_id", "equals": "sensor"},
+                        {
+                            "field": "observed_at",
+                            "start": "2026-11-06T12:00:00Z",
+                            "end": "2026-11-06T13:00:00Z",
+                            "inclusive_start": True,
+                            "inclusive_end": False,
+                        },
+                    ]
+                }
             },
         }
         result = api.query_table(name, read)
@@ -270,12 +272,18 @@ def test_sorted_time_range_preflight_and_bidirectional_pages(stateful_api, shard
         "order_by": [{"field": "observed_at", "desc": True}],
         "limit": 1,
         "profile": True,
-        "filter_query": {
-            "field": "observed_at",
-            "start": "2026-11-06T12:00:00Z",
-            "end": "2026-11-06T13:00:00Z",
-            "inclusive_start": True,
-            "inclusive_end": False,
+        "query": {
+            "bool": {
+                "filter": [
+                    {
+                        "field": "observed_at",
+                        "start": "2026-11-06T12:00:00Z",
+                        "end": "2026-11-06T13:00:00Z",
+                        "inclusive_start": True,
+                        "inclusive_end": False,
+                    }
+                ]
+            }
         },
     }
 
@@ -514,7 +522,7 @@ def test_sdk_preset_grouped_materializations(stateful_api, shards):
     )
     # Non-aligned source predicates cannot be answered by whole stored buckets.
     unaligned = copy.deepcopy(fixture["query"])
-    unaligned["filter_query"]["conjuncts"][0]["start"] = "2026-11-06T12:00:01Z"
+    unaligned["query"]["bool"]["filter"][0]["start"] = "2026-11-06T12:00:01Z"
     unaligned["aggregations"]["series"]["sub_aggregations"]["points"]["date_bounds"][
         "start"
     ] = "2026-11-06T12:00:01Z"
@@ -526,9 +534,7 @@ def test_sdk_preset_grouped_materializations(stateful_api, shards):
     # Extra unfiltered dimensions can omit source documents, so exact scanning
     # must retain the source time predicate after declining the temporal plan.
     unfiltered = copy.deepcopy(fixture["query"])
-    unfiltered["filter_query"]["conjuncts"] = unfiltered["filter_query"]["conjuncts"][
-        :1
-    ]
+    unfiltered["query"]["bool"]["filter"] = unfiltered["query"]["bool"]["filter"][:1]
     scan, indexed = [run(name, unfiltered) for name in names]
     assert indexed["aggregations"] == scan["aggregations"]
     assert indexed["profile"].get("aggregation_execution") != "materialized_temporal", (
@@ -1015,7 +1021,7 @@ def test_sdk_retention_preset_lifecycle(stateful_api, shards):
     api.batch_write(name, inserts=documents, sync_level="full_index")
     query = copy.deepcopy(fixture["query"])
     query["table"] = name
-    query["filter_query"]["conjuncts"][0].update(
+    query["query"]["bool"]["filter"][0].update(
         start=stamp(start), end=stamp(start + timedelta(minutes=5))
     )
     histogram = query["aggregations"]["series"]["sub_aggregations"]["points"]
@@ -1270,7 +1276,7 @@ def test_retention_accepts_and_expires_signed_historical_readings(stateful_api, 
         request = copy.deepcopy(fixture["query"])
         request["table"] = name
         bounds = {"start": "1969-12-31T23:55:00Z", "end": "1970-01-01T00:05:00Z"}
-        request["filter_query"]["conjuncts"][0].update(bounds)
+        request["query"]["bool"]["filter"][0].update(bounds)
         request["aggregations"]["series"]["sub_aggregations"]["points"][
             "date_bounds"
         ] = bounds
@@ -1324,17 +1330,19 @@ def test_ordered_series_repeated_first_pages_keep_their_captured_rows(stateful_a
         "limit": 1,
         "profile": True,
         "order_by": [{"field": "observed_at", "desc": True}],
-        "filter_query": {
-            "conjuncts": [
-                {"field": "device_id", "equals": "sensor"},
-                {
-                    "field": "observed_at",
-                    "start": "2026-11-06T12:00:00Z",
-                    "end": "2026-11-06T13:00:00Z",
-                    "inclusive_start": True,
-                    "inclusive_end": False,
-                },
-            ]
+        "query": {
+            "bool": {
+                "filter": [
+                    {"field": "device_id", "equals": "sensor"},
+                    {
+                        "field": "observed_at",
+                        "start": "2026-11-06T12:00:00Z",
+                        "end": "2026-11-06T13:00:00Z",
+                        "inclusive_start": True,
+                        "inclusive_end": False,
+                    },
+                ]
+            }
         },
     }
     heads = []

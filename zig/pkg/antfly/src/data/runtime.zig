@@ -8701,8 +8701,11 @@ pub const DataServer = struct {
     }
 
     fn contextParseQuery(_: *anyopaque, a: std.mem.Allocator, table_name: []const u8, body: []const u8) anyerror!antfly.db.types.SearchRequest {
-        // Arena-owned: the parsed request lives as long as `a`.
-        const owned = try @import("antfly_local_sources").api_query_contract.parseQueryRequest(a, null, table_name, body);
+        // Arena-owned: the parsed request lives as long as `a`. Context
+        // requests take the same stage shape as `/query`, so lower it first.
+        const contract = @import("antfly_local_sources").api_query_contract;
+        const lowered = try contract.lowerPublicQueryShapeAlloc(a, body);
+        const owned = try contract.parseQueryRequest(a, null, table_name, lowered orelse body);
         return owned.req;
     }
 

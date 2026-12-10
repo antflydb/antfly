@@ -111,7 +111,8 @@ pub fn applyHitPostProcessing(
     var stages = req.rerank_order.present(hit_req, &stage_buf);
     var window_buf: [3]u32 = undefined;
     var windows = req.rerank_order.windows(hit_req, &window_buf);
-    if (stages.len > 0 and stages[0] == .graph_metric and req.rerank_order.graphMetricInRetrieval(hit_req)) {
+    const graph_applied = stages.len > 0 and stages[0] == .graph_metric and req.rerank_order.graphMetricInRetrieval(hit_req);
+    if (graph_applied) {
         stages = stages[1..];
         windows = windows[1..];
     }
@@ -127,7 +128,7 @@ pub fn applyHitPostProcessing(
     for (stages, 0..) |stage, position| {
         const last = position + 1 == stages.len;
         // A later stage reranks only the top of its predecessor's output.
-        if (position > 0) try narrowToStageWindow(alloc, result, windows[position]);
+        if (position > 0 or graph_applied) try narrowToStageWindow(alloc, result, windows[position]);
         switch (stage) {
             .model => if (result.hits.len > 0) {
                 candidate_count = try applyReranker(alloc, withModelWindow(req, windows[position]), result, meta, runtime_cfg);

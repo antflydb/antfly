@@ -2079,7 +2079,7 @@ pub const SemanticStatusResolver = struct {
         };
         // A semantic retriever without `index` binds the table's only
         // eligible embedding index before anything reads the request.
-        const selected_body: ?[]u8 = if (index_selection.mentionsAuto(body)) try bindAutoSemanticIndex(alloc, a, indexes_json, body) else null;
+        const selected_body: ?[]u8 = if (try index_selection.mentionsAuto(a, body)) try bindAutoSemanticIndex(alloc, a, indexes_json, body) else null;
         const effective_body = selected_body orelse body;
         errdefer if (selected_body) |owned| alloc.free(owned);
         const aliases = @import("antfly_local_sources").api_index_metadata.aliases;
@@ -2110,28 +2110,14 @@ pub const SemanticStatusResolver = struct {
     /// Binds the placeholder index of a semantic retriever that named none to
     /// the table's only eligible embedding index (`index_selection.choose`).
     fn bindAutoSemanticIndex(alloc: std.mem.Allocator, a: std.mem.Allocator, indexes_json: []const u8, body: []const u8) ![]u8 {
-        const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, indexes_json, .{});
-        if (catalog != .object) return error.InvalidTableIndexMetadata;
-        var query = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .allocate = .alloc_always });
-        if (query != .object) return error.InvalidQueryRequest;
-        var need: index_selection.Need = .{};
-        if (query.object.get("semantic_search")) |text| need.text = text == .string and text.string.len > 0;
-        if (query.object.get("embeddings")) |embeddings| if (embeddings == .object) {
-            if (embeddings.object.get(index_selection.auto_index)) |vector| if (vector == .array) {
-                need.vector_len = vector.array.items.len;
-            };
-        };
-        switch (try index_selection.choose(a, catalog.object, need)) {
-            .index => |name| {
-                try index_selection.bindAuto(a, &query, name);
-                return try std.json.Stringify.valueAlloc(alloc, query, .{});
-            },
-            .none => return error.SemanticIndexRequired,
+        return switch (try index_selection.bindRequest(alloc, a, indexes_json, body)) {
+            .body => |bound| bound,
+            .none => error.SemanticIndexRequired,
             .ambiguous => |names| {
-                query_request_diagnostics.recordIndexCandidates(names);
+                try query_request_diagnostics.recordIndexCandidates(alloc, names);
                 return error.AmbiguousSemanticIndex;
             },
-        }
+        };
     }
 
     fn resolveDenseQuery(
@@ -21580,10 +21566,12 @@ pub const ApiHttpServer = struct {
                         // A live traversal filters the rows it reaches; graph
                         // operations run by the query engine return graph
                         // results the filter does not narrow.
-                        if (target.object.get("graph_queries") != null and
-                            !@import("antfly_local_sources").storage_db_enrichment_context_sources.isLiveTraversal(target.object)) return error.Forbidden;
-                        const next = if (target.object.get("filter_query")) |existing| try conjoinJson(a, existing, row_filter) else row_filter;
-                        try target.object.put(a, "filter_query", next);
+                        if (target.object.get("graph") != null or (target.object.get("graph_queries") != null and
+                            !@import("antfly_local_sources").storage_db_enrichment_context_sources.isLiveTraversal(target.object))) return error.Forbidden;
+                        // Narrow whichever membership spelling the source uses.
+                        const key: []const u8 = if (target.object.get("filter_query") == null and target.object.get("query") != null) "query" else "filter_query";
+                        const next = if (target.object.get(key)) |existing| try conjoinJson(a, existing, row_filter) else row_filter;
+                        try target.object.put(a, key, next);
                     } else {
                         // Key lookups cannot be narrowed.
                         return error.Forbidden;
@@ -28079,6 +28067,8 @@ pub const ApiHttpServer = struct {
                 defer response.deinit(self.alloc);
                 break :blk try contextualResponseFromPublicTable(self.alloc, response);
             },
+            // A `${secret:...}` reference (a foreign source DSN) names no configured secret.
+            error.SecretNotFound => try contextualCodedErrorResponse(true, self.alloc, 404, "secret_not_found", "a ${secret:...} reference in this request names a secret that no configured secret source holds", false),
             error.ReembedBudgetExceeded => try contextualCodedErrorResponse(true, self.alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
             error.ReembedSetupRetry => try contextualCodedErrorResponse(true, self.alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
             error.IncompletePublishedSnapshot => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),

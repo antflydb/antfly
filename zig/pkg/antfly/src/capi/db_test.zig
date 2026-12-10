@@ -5742,6 +5742,38 @@ test "capi search json computes aggregations over named relations" {
     try std.testing.expectEqual(@as(i64, 3), Count.total(aggregations.get("all").?));
 }
 
+test "capi Lite binds an unnamed semantic index like the server" {
+    var test_tmp = try TestDirectory.init("capi");
+    defer test_tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const path = try tempTestPath(alloc, test_tmp.path(), "capi-lite-index-selection");
+    defer alloc.free(path);
+    cleanupTestDir(path);
+    var handle = Handle{ .alloc = alloc, .db = try db_mod.DB.open(alloc, path, .{}) };
+    defer {
+        handle.db.close();
+        cleanupTestDir(path);
+    }
+    var resolver_state = LiteSemanticResolver{ .handle = &handle };
+    defer resolver_state.deinit();
+    const resolver = resolver_state.resolver();
+    const bind = resolver.vtable.bind_index_aliases.?;
+    const vector_request = "{\"indexes\":[\"$auto\"],\"embeddings\":{\"$auto\":[1,0]}}";
+    try std.testing.expectError(error.SemanticIndexRequired, bind(resolver.ptr, alloc, "t", vector_request));
+    try handle.db.addIndex(.{ .name = "first", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\"}" });
+    // A request that names its index is left alone.
+    try std.testing.expect(try bind(resolver.ptr, alloc, "t", "{\"indexes\":[\"first\"]}") == null);
+    const bound = (try bind(resolver.ptr, alloc, "t", vector_request)).?;
+    defer bound.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, bound.body, "\"first\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bound.body, "$auto") == null);
+    // A raw vector index has no embedder, so query text has nothing to bind.
+    try std.testing.expectError(error.SemanticIndexRequired, bind(resolver.ptr, alloc, "t", "{\"indexes\":[\"$auto\"],\"semantic_search\":\"raft\"}"));
+    try handle.db.addIndex(.{ .name = "second", .kind = .dense_vector, .config_json = "{\"field\":\"other\",\"dims\":2,\"metric\":\"l2_squared\"}" });
+    try std.testing.expectError(error.AmbiguousSemanticIndex, bind(resolver.ptr, alloc, "t", vector_request));
+    try std.testing.expectEqualStrings("first, second", resolver_state.candidates.items);
+}
+
 test "capi search json returns stamped identity generation" {
     var test_tmp = try TestDirectory.init("capi");
     defer test_tmp.cleanup();

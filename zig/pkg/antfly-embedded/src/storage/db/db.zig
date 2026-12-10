@@ -54156,7 +54156,62 @@ pub const DB = struct {
 
     pub fn search(self: *DB, alloc: Allocator, req: types.SearchRequest) !types.SearchResult {
         if (comptime storage_engine.enabled) return storage_engine.call("search", .{ self, alloc, req });
+        if (req.doc_value_aggregations_json.len != 0 and req.include_stored) {
+            const Plain = struct {
+                db: *DB,
+                fn run(runner: @This(), a: Allocator, lean: types.SearchRequest) !types.SearchResult {
+                    return runner.db.searchWithExecutionContext(a, lean, .{});
+                }
+            };
+            if (try self.searchWithAggregationDocValues(alloc, req, Plain{ .db = self })) |result| return result;
+        }
         return try self.searchWithExecutionContext(alloc, req, .{});
+    }
+
+    /// Hits whose stored body is the aggregated fields read from typed
+    /// doc-value columns, or null when the stored documents must load:
+    /// a field without an exact column, a privacy-projected or member text
+    /// index, or a column a matching segment lacks.
+    fn searchWithAggregationDocValues(self: *DB, alloc: Allocator, req: types.SearchRequest, runner: anytype) !?types.SearchResult {
+        if (req.doc_value_aggregations_json.len == 0 or !req.include_stored) return null;
+        const doc_values = @import("aggregation_doc_values.zig");
+        // Columns hold unprojected values: only tables without a protective
+        // privacy policy (an all-zero serving version) read them.
+        if (req.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) return null;
+        {
+            var scratch = std.heap.ArenaAllocator.init(alloc);
+            defer scratch.deinit();
+            const serving = try @import("privacy_read.zig").servingVersion(self, scratch.allocator());
+            if (!std.mem.allEqual(u8, &serving, 0)) return null;
+        }
+        const manager = self.core.index_manager;
+        var plan = plan: {
+            const entry = manager.textIndexEntry(req.index_name) orelse return null;
+            if (entry.isPrivacyProjection() or !entry.coversPrimaryDocuments()) return null;
+            entry.lockAnalysisShared();
+            defer entry.unlockAnalysisShared();
+            const schema = entry.runtime_schema orelse return null;
+            const requests = @import("../../api/query_contract.zig").parseAggregationRequestsJson(alloc, req.doc_value_aggregations_json) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return null,
+            };
+            defer @import("../../api/query_contract.zig").freeAggregationRequests(alloc, requests);
+            break :plan (try doc_values.planAlloc(alloc, schema, requests)) orelse return null;
+        };
+        defer plan.deinit(alloc);
+        var lean = req;
+        lean.include_stored = false;
+        lean.doc_value_aggregations_json = "";
+        var result = try runner.run(alloc, lean);
+        errdefer result.deinit();
+        var lease = (try manager.acquireTextQueryLease(alloc, req.index_name, &.{})) orelse {
+            result.deinit();
+            return null;
+        };
+        defer lease.deinit();
+        if (try doc_values.projectHits(result.alloc, lease.snapshot, plan, result.hits)) return result;
+        result.deinit();
+        return null;
     }
 
     /// Execute a general query while retaining the single dense component's
@@ -54284,7 +54339,17 @@ pub const DB = struct {
         var identity_prefix = try db.searchRequestWithIdentityPrefixFilterAlloc(snapshot_req);
         defer identity_prefix.deinit();
         var profile: db_query_search.DenseSearchProfile = .{};
-        const result = try db.searchLockedWithExecutionContextImpl(alloc, identity_prefix.req, .{}, true, if (req.profile) &profile else null);
+        const Locked = struct {
+            db: *DB,
+            profile: ?*db_query_search.DenseSearchProfile,
+            fn run(runner: @This(), a: Allocator, lean: types.SearchRequest) !types.SearchResult {
+                return runner.db.searchLockedWithExecutionContextImpl(a, lean, .{}, true, runner.profile);
+            }
+        };
+        const locked: Locked = .{ .db = db, .profile = if (req.profile) &profile else null };
+        // An aggregation rerun may be answered from typed doc-value columns.
+        const result = (try db.searchWithAggregationDocValues(alloc, identity_prefix.req, locked)) orelse
+            try locked.run(alloc, identity_prefix.req);
         return .{
             .request = snapshot_req,
             .result = result,
@@ -173256,6 +173321,58 @@ test "privacy SQL text sessions enforce fences and release transferred owners on
     // the same session-owned privacy setup used by ordinary row scans.
     try std.testing.checkAllAllocationFailures(a, Exercise.run, .{ &db, options });
     try Exercise.run(a, &db, options);
+}
+
+test "db aggregation reruns read declared doc-value columns instead of stored documents" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("aggregation-doc-values");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a, "{\"version\":1,\"default_type\":\"doc\",\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"properties\":{" ++
+        "\"body\":{\"type\":\"string\",\"x-antfly-field\":{\"type\":\"text\"}}," ++
+        "\"tag\":{\"type\":\"string\",\"x-antfly-field\":{\"type\":\"keyword\",\"sortable\":true}}," ++
+        "\"n\":{\"type\":\"number\",\"x-antfly-field\":{\"type\":\"numeric\",\"sortable\":true}}}}}}}");
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"body\":\"needle\",\"tag\":\"x\",\"n\":1.5,\"extra\":\"long stored text\"}" },
+        .{ .key = "b", .value = "{\"body\":\"needle needle\",\"tag\":\"y\",\"n\":2}" },
+        .{ .key = "c", .value = "{\"body\":\"other\",\"tag\":\"x\",\"n\":3}" },
+    } });
+    try db.catchUpPendingDerivedReplay();
+    var req: types.SearchRequest = .{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "needle" } },
+        .limit = 10,
+        .include_stored = true,
+        .doc_value_aggregations_json = "{\"tags\":{\"type\":\"terms\",\"field\":\"tag\",\"exclude_null\":true,\"sub_aggregations\":{\"avg_n\":{\"type\":\"avg\",\"field\":\"n\"}}}}",
+    };
+    var result = try db.search(a, req);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 2), result.hits.len);
+    for (result.hits) |hit| {
+        // Only the aggregated columns, never the stored document.
+        const body = hit.stored_data.?;
+        try std.testing.expect(std.mem.indexOf(u8, body, "extra") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "needle") == null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 2), parsed.value.object.count());
+        const a_hit = std.mem.eql(u8, hit.id, "a");
+        try std.testing.expectEqualStrings(if (a_hit) "x" else "y", parsed.value.object.get("tag").?.string);
+        const n = parsed.value.object.get("n").?;
+        const number: f64 = switch (n) {
+            .integer => |value| @floatFromInt(value),
+            .float => |value| value,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqual(@as(f64, if (a_hit) 1.5 else 2), number);
+    }
+    // An aggregation the columns cannot reproduce keeps the stored documents.
+    req.doc_value_aggregations_json = "{\"tags\":{\"type\":\"terms\",\"field\":\"tag\"}}";
+    var stored = try db.search(a, req);
+    defer stored.deinit();
+    for (stored.hits) |hit| try std.testing.expect(std.mem.indexOf(u8, hit.stored_data.?, "needle") != null);
 }
 
 test "db document SQL sessions deliver typed timestamp cells and compare pushed conditions" {

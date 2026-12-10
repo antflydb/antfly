@@ -1019,16 +1019,12 @@ pub fn ambiguousSemanticIndexOwnedResponse(alloc: std.mem.Allocator) !OwnedRespo
 }
 
 fn candidatesResponse(alloc: std.mem.Allocator, code: []const u8, lead: []const u8) !OwnedResponse {
-    const joined = query_request_diagnostics.indexCandidates();
-    var candidates = std.ArrayListUnmanaged([]const u8).empty;
-    defer candidates.deinit(alloc);
-    var it = std.mem.splitScalar(u8, joined, ',');
-    while (it.next()) |name| if (name.len > 0) try candidates.append(alloc, name);
-    const message = try std.fmt.allocPrint(alloc, "{s}: {s}; name one with index", .{ lead, joined });
+    const candidates = query_request_diagnostics.indexCandidates();
+    const message = try std.fmt.allocPrint(alloc, "{s}; name one with index", .{lead});
     defer alloc.free(message);
     return .{
         .status = 400,
-        .body = try std.json.Stringify.valueAlloc(alloc, .{ .code = code, .message = message, .candidates = candidates.items, .retryable = false }, .{}),
+        .body = try std.json.Stringify.valueAlloc(alloc, .{ .code = code, .message = message, .candidates = candidates, .retryable = false }, .{}),
         .json = true,
     };
 }

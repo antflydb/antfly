@@ -17,11 +17,11 @@ class SemanticRetriever:
 
         Attributes:
             index (str | Unset): Embedding index to search. When omitted, Antfly binds the table's only eligible
-                embeddings index: for `text`, a managed (non-external) index that can embed the
-                query, dense before sparse; for `vector`, an index whose `dimension` matches the
-                vector. No eligible index is 400 `semantic_index_required`; several are 400
+                embeddings index: for `text`, a non-external index with an `embedder`, dense
+                before sparse; for `vector`, an index whose `dimension` matches the vector. No
+                eligible index is 400 `semantic_index_required`; several are 400
                 `ambiguous_semantic_index` listing `candidates`. Antfly never guesses between
-                indexes and never falls back to full-text scoring. Embedded Lite requires it.
+                indexes and never falls back to full-text scoring. Embedded Lite binds the same way.
             text (str | Unset): Query text embedded with the index's embedder.
             vector (list[float] | Unset): Precomputed query vector.
             k (int | Unset): Nearest neighbors this list contributes; defaults to the candidate window.

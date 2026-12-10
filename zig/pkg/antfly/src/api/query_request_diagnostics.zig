@@ -23,45 +23,43 @@ const reranking = @import("antfly_reranking");
 /// Storage lives on the request stack so reused worker threads and nested
 /// internal queries cannot leak details between requests.
 pub const Context = struct {
+    candidates: ?std.json.Parsed([]const []const u8) = null,
     missing_index: ?struct { alloc: std.mem.Allocator, name: []u8 } = null,
 
     validation: query_contract.ValidationDiagnosticStorage = .{},
     graph: graph.Context = .{},
     reranker_candidate_limit: reranking.CandidateLimitDiagnosticStorage = .{},
 
-    fn clearMissingIndex(self: *Context) void {
+    fn clearIndexes(self: *Context) void {
         if (self.missing_index) |index| index.alloc.free(index.name);
         self.missing_index = null;
+        if (self.candidates) |c| c.deinit();
+        self.candidates = null;
     }
 };
 
 threadlocal var active_context: ?*Context = null;
 
-threadlocal var index_candidates_buf: [1024]u8 = undefined;
-threadlocal var index_candidates_len: usize = 0;
-
-/// The indexes an unnamed retriever could use, for an ambiguity response.
-pub fn recordIndexCandidates(names: []const []const u8) void {
-    var len: usize = 0;
-    for (names, 0..) |name, i| {
-        const separator: []const u8 = if (i == 0) "" else ",";
-        if (len + separator.len + name.len > index_candidates_buf.len) break;
-        @memcpy(index_candidates_buf[len..][0..separator.len], separator);
-        len += separator.len;
-        @memcpy(index_candidates_buf[len..][0..name.len], name);
-        len += name.len;
-    }
-    index_candidates_len = len;
+pub fn recordIndexCandidates(alloc: std.mem.Allocator, names: []const []const u8) !void {
+    const context = active_context orelse return;
+    context.clearIndexes();
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    errdefer alloc.destroy(arena);
+    arena.* = .init(alloc);
+    errdefer arena.deinit();
+    const owned = try arena.allocator().alloc([]const u8, names.len);
+    for (owned, names) |*slot, name| slot.* = try arena.allocator().dupe(u8, name);
+    context.candidates = .{ .arena = arena, .value = owned };
 }
 
-/// Comma-separated candidates last recorded on this thread.
-pub fn indexCandidates() []const u8 {
-    return index_candidates_buf[0..index_candidates_len];
+pub fn indexCandidates() []const []const u8 {
+    const context = active_context orelse return &.{};
+    return if (context.candidates) |c| c.value else &.{};
 }
 
 pub fn recordMissingIndex(alloc: std.mem.Allocator, name: []const u8) !void {
     const context = active_context orelse return;
-    context.clearMissingIndex();
+    context.clearIndexes();
     context.missing_index = .{ .alloc = alloc, .name = try alloc.dupe(u8, name) };
 }
 
@@ -90,7 +88,7 @@ pub const Scope = struct {
     }
 
     pub fn deinit(self: Scope) void {
-        active_context.?.clearMissingIndex();
+        active_context.?.clearIndexes();
         active_context = self.previous;
         self.reranker_candidate_limit.deinit();
         self.graph.deinit();
@@ -99,7 +97,7 @@ pub const Scope = struct {
 };
 
 pub fn reset() void {
-    if (active_context) |context| context.clearMissingIndex();
+    if (active_context) |context| context.clearIndexes();
     query_contract.resetValidationDiagnostic();
     graph.reset();
     reranking.resetCandidateLimitDiagnostic();

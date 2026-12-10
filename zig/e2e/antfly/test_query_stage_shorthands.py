@@ -227,3 +227,182 @@ def test_semantic_retrievers_bind_the_only_eligible_index(stateful_api):
         {"retrievers": {"v": {"semantic": {"index": "second", "vector": [1, 0, 0]}}}},
     )
     assert named.status_code == 200, named.text
+
+
+def test_text_shorthand_searches_declared_text_fields(stateful_api):
+    table = f"declared_text_{time.time_ns()}"
+    schema = {
+        "default_type": "doc",
+        "document_schemas": {
+            "doc": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "body": {"type": "string", "x-antfly-field": {"type": "text"}},
+                        "title": {"type": "string", "x-antfly-field": {"type": "text"}},
+                    },
+                }
+            }
+        },
+    }
+    stateful_api._request(
+        "POST", f"/tables/{table}", {"num_shards": 1, "schema": schema}
+    ).raise_for_status()
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "a": {"body": "a computer laptop", "title": "x"},
+            "b": {"body": "y", "title": "computer"},
+            "c": {"body": "z", "title": "z"},
+        },
+        sync_level="full_index",
+    )
+    # The schema puts nothing in `_all`; text still searches every declared text field.
+    found = _query(stateful_api, table, {"text": "computer", "limit": 10})
+    assert found.status_code == 200, found.text
+    assert {hit["_id"] for hit in found.json()["responses"][0]["hits"]["hits"]} == {
+        "a",
+        "b",
+    }
+
+
+def test_join_right_filters_take_the_structured_query(stateful_api):
+    suffix = time.time_ns()
+    orders, customers = f"orders_{suffix}", f"customers_{suffix}"
+    for table in (orders, customers):
+        stateful_api.create_table(table, num_shards=1)
+    stateful_api.batch_write(
+        customers,
+        inserts={
+            "c1": {"id": "c1", "tier": "premium"},
+            "c2": {"id": "c2", "tier": "free"},
+        },
+        sync_level="full_index",
+    )
+    stateful_api.batch_write(
+        orders,
+        inserts={
+            "o1": {"customer_id": "c1", "amount": 5},
+            "o2": {"customer_id": "c2", "amount": 7},
+        },
+        sync_level="full_index",
+    )
+    response = _query(
+        stateful_api,
+        orders,
+        {
+            "join": {
+                "right_table": customers,
+                "join_type": "inner",
+                "on": {"left_field": "customer_id", "right_field": "id"},
+                "right_filters": {
+                    "query": {"term": {"field": "tier", "value": "premium"}}
+                },
+            },
+            "limit": 10,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert [hit["_id"] for hit in response.json()["responses"][0]["hits"]["hits"]] == [
+        "o1"
+    ]
+
+
+def test_missing_foreign_source_secret_is_named(stateful_api):
+    table = f"foreign_secret_{time.time_ns()}"
+    stateful_api.create_table(table, num_shards=1)
+    response = _query(
+        stateful_api,
+        table,
+        {
+            "join": {
+                "right_table": "pg_customers",
+                "on": {"left_field": "customer_id", "right_field": "id"},
+            },
+            "foreign_sources": {
+                "pg_customers": {
+                    "type": "postgres",
+                    "dsn": "${secret:antfly_e2e_missing_dsn}",
+                    "postgres_table": "customers",
+                }
+            },
+        },
+    )
+    assert response.status_code == 404, response.text
+    assert response.json()["code"] == "secret_not_found", response.text
+
+
+def test_aggregations_read_declared_columns_like_stored_documents(stateful_api):
+    """Declared doc-value columns answer the aggregation rerun; the buckets and
+    metrics equal those computed from stored documents on a schemaless twin."""
+    suffix = time.time_ns()
+    typed, untyped = f"agg_typed_{suffix}", f"agg_untyped_{suffix}"
+    schema = {
+        "default_type": "doc",
+        "document_schemas": {
+            "doc": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "body": {"type": "string", "x-antfly-field": {"type": "text"}},
+                        "tag": {
+                            "type": "string",
+                            "x-antfly-field": {"type": "keyword", "sortable": True},
+                        },
+                        "n": {
+                            "type": "number",
+                            "x-antfly-field": {"type": "numeric", "sortable": True},
+                        },
+                        "at": {
+                            "type": "string",
+                            "format": "date-time",
+                            "x-antfly-field": {"type": "date", "sortable": True},
+                        },
+                    },
+                }
+            }
+        },
+    }
+    stateful_api._request(
+        "POST", f"/tables/{typed}", {"num_shards": 1, "schema": schema}
+    ).raise_for_status()
+    stateful_api.create_table(untyped, num_shards=1)
+    docs = {
+        f"d{i}": {
+            "body": "needle haystack" if i % 3 else "haystack",
+            "tag": f"t{i % 4}",
+            "n": i * 1.5,
+            "at": f"2026-11-06T12:{i % 60:02d}:00Z",
+        }
+        for i in range(40)
+    }
+    for table in (typed, untyped):
+        stateful_api.batch_write(table, inserts=docs, sync_level="full_index")
+    body = {
+        "retrievers": {
+            "t": {"text": {"query": {"match": {"field": "body", "text": "needle"}}}}
+        },
+        "aggregations": {
+            "tags": {
+                "type": "terms",
+                "field": "tag",
+                "exclude_null": True,
+                "size": 10,
+                "sub_aggregations": {"avg_n": {"type": "avg", "field": "n"}},
+            },
+            "spread": {"type": "stats", "field": "n"},
+            "minutes": {
+                "type": "date_histogram",
+                "field": "at",
+                "fixed_interval": "10m",
+            },
+        },
+        "limit": 1,
+    }
+    results = []
+    for table in (typed, untyped):
+        response = _query(stateful_api, table, body)
+        assert response.status_code == 200, response.text
+        results.append(response.json()["responses"][0]["aggregations"])
+    assert results[0] == results[1]
+    assert sum(bucket["doc_count"] for bucket in results[0]["tags"]["buckets"]) == 26

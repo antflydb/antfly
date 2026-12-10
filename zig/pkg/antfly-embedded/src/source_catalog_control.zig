@@ -294,6 +294,7 @@ pub const storage_commit_participant = @import("storage/commit_participant.zig")
 pub const storage_coordinated_ttl = @import("storage/coordinated_ttl.zig");
 pub const storage_coverage_identity = @import("storage/coverage_identity.zig");
 pub const storage_db_aggregations = @import("storage/db/aggregations.zig");
+pub const storage_db_aggregation_doc_values = @import("storage/db/aggregation_doc_values.zig");
 pub const storage_db_aggregations_contract = @import("storage/db/aggregations_contract.zig");
 pub const storage_db_algebraic_adaptive = @import("storage/db/algebraic/adaptive.zig");
 pub const storage_db_algebraic_algebra = @import("storage/db/algebraic/algebra.zig");

@@ -890,9 +890,30 @@ The four questions this design left open are settled:
   They take no qualifiers: a field, an index, `k` or a filter uses the `retrievers`
   form, so every option has one spelling and the top level stays one key per stage.
   Inside `retrievers` a shorthand would be ambiguous with a retriever named `text`.
-  Context sources still spell theirs `text` + `text_field` and `vector` +
-  `vector_index`; they should move to the same retriever-shaped query as `/query`,
-  keeping those keys as v0.4 aliases, so both share one grammar.
+  Context sources take the same retriever-shaped query as `/query` (`retrievers`,
+  `fusion`, `rerank`, `post_filter`, `graph`, and `query` for membership, which alone
+  is the live filter); `text` + `text_field` and `vector` + `vector_index` stay as v0.4
+  aliases for one retriever and keep their direct-search fast path. A bare `text`
+  searches every text field, as the shorthand does.
+- **`_all` means every text field.** A declared schema puts a field in `_all` only
+  when `x-antfly-include-in-all` lists it, so the `text` shorthand on a typical
+  schema'd table searched an empty field. When a schema feeds `_all` nothing, a text
+  query on `_all` expands at query time to a `should` over the declared text fields
+  plus `_all` itself (`search_exec.expandUnfedAllAlloc`). Nothing is reindexed, and
+  tables that do feed `_all` are unchanged.
+- **Aggregations over every match read columns, not documents.** The rerun that feeds
+  ordinary aggregations sends `_doc_value_aggregations`; when each aggregated field is
+  a declared single-valued typed doc-value column, the storage owner answers with
+  hits whose stored body is just those values (`aggregation_doc_values.zig`), and the
+  aggregation code runs unchanged over them. Shards ship compact rows instead of
+  documents. Anything the columns cannot reproduce exactly (`terms` without
+  `exclude_null`, `terms` on dates, cardinality, composite and significant terms,
+  ranges, geo) keeps the stored documents, read with an on-demand JSON path lookup.
+- **A score-only sort pages before it verifies rows.** Reciprocal rank fusion of
+  composed sources orders each source by `_score` so its cursor can continue. The
+  explicit sort used to verify the stored row of every candidate before paging; a
+  score-only order now orders the scored candidates in memory and verifies only the
+  requested window, widening it when rows are missing, like the unordered top-k.
 - **An unnamed index is inferred only when exactly one fits.** An explicit `index`
   always wins. Otherwise lowering emits the placeholder `$auto` and the
   coordinator binds it before parsing (`index_selection.zig`, from
@@ -902,5 +923,7 @@ The four questions this design left open are settled:
   `candidates`; a text retriever without `index` on a table with several full-text
   indexes and none active is 400 `ambiguous_text_index`. Semantic retrieval never falls
   back to BM25, and an index that is rebuilding or whose embedder is down keeps its own
-  error rather than handing over to another candidate. Embedded Lite still requires the
-  index.
+  error rather than handing over to another candidate. Embedded Lite binds the same way
+  from its own catalog (`LiteSemanticResolver.bindIndexAliases`, sharing
+  `index_selection.bindRequest`). Query text needs an index with an `embedder`, the
+  same rule the managed embedder applies, so a raw vector index takes vectors only.

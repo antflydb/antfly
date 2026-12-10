@@ -6975,6 +6975,39 @@ pub fn requestLooksLikePublicQueryJson(bytes: []const u8) bool {
 
 pub const LiteSemanticResolver = struct {
     handle: *Handle,
+    /// Profiles without managed embedders still bind index names.
+    embeds: bool = true,
+    /// Candidate names for an ambiguous unnamed index, for the error detail.
+    candidates: std.ArrayListUnmanaged(u8) = .empty,
+
+    pub fn deinit(self: *LiteSemanticResolver) void {
+        self.candidates.deinit(self.handle.alloc);
+    }
+
+    /// Lite infers a semantic retriever's missing index exactly as the
+    /// server does (`index_selection.bindRequest`), from its own catalog.
+    fn bindIndexAliases(ptr: *anyopaque, alloc: Allocator, table_name: []const u8, body: []const u8) anyerror!?query_api.BoundIndexAliases {
+        _ = table_name;
+        const self: *LiteSemanticResolver = @ptrCast(@alignCast(ptr));
+        const selection = @import("../api/index_selection.zig");
+        if (!try selection.mentionsAuto(alloc, body)) return null;
+        const merged_json = try liteMergedIndexesJsonAlloc(self.handle);
+        defer self.handle.alloc.free(merged_json);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        return switch (try selection.bindRequest(alloc, scratch.allocator(), merged_json, body)) {
+            .body => |bound| .{ .body = bound },
+            .none => error.SemanticIndexRequired,
+            .ambiguous => |names| {
+                self.candidates.clearRetainingCapacity();
+                for (names, 0..) |name, i| {
+                    if (i != 0) try self.candidates.appendSlice(self.handle.alloc, ", ");
+                    try self.candidates.appendSlice(self.handle.alloc, name);
+                }
+                return error.AmbiguousSemanticIndex;
+            },
+        };
+    }
 
     pub fn resolveDenseQuery(
         ptr: *anyopaque,
@@ -6988,6 +7021,7 @@ pub const LiteSemanticResolver = struct {
         _ = table_name;
         if (embedding_template != null) return error.UnsupportedQueryRequest;
         const self: *LiteSemanticResolver = @ptrCast(@alignCast(ptr));
+        if (!self.embeds) return error.UnsupportedQueryRequest;
         const handle = self.handle;
         const merged_json = try liteMergedIndexesJsonAlloc(handle);
         defer handle.alloc.free(merged_json);
@@ -7004,7 +7038,7 @@ pub const LiteSemanticResolver = struct {
     pub fn resolver(self: *LiteSemanticResolver) query_api.SemanticResolver {
         return .{
             .ptr = self,
-            .vtable = &.{ .resolve_dense_query = resolveDenseQuery },
+            .vtable = &.{ .bind_index_aliases = bindIndexAliases, .resolve_dense_query = resolveDenseQuery },
         };
     }
 };
@@ -7046,17 +7080,20 @@ pub fn searchPublicQueryJson(
         }
     }
 
-    var lite_semantic_resolver = LiteSemanticResolver{ .handle = handle };
-    const semantic_resolver: ?query_api.SemanticResolver = if (handle.lite_profile == .native)
-        lite_semantic_resolver.resolver()
-    else
-        null;
+    var lite_semantic_resolver = LiteSemanticResolver{ .handle = handle, .embeds = handle.lite_profile == .native };
+    defer lite_semantic_resolver.deinit();
     var owned = query_api.parsePublicQueryRequest(
         handle.alloc,
-        semantic_resolver,
+        lite_semantic_resolver.resolver(),
         table_name,
         request_json.bytes(),
-    ) catch |err| return capi.mapError(err);
+    ) catch |err| {
+        if (err == error.AmbiguousSemanticIndex and lite_semantic_resolver.candidates.items.len != 0) {
+            var detail: [512]u8 = undefined;
+            return capi.mapErrorContext(err, std.fmt.bufPrint(&detail, "several embeddings indexes fit; name one of: {s}", .{lite_semantic_resolver.candidates.items}) catch "several embeddings indexes fit");
+        }
+        return capi.mapError(err);
+    };
     defer owned.deinit(handle.alloc);
     owned.req.graph_owning_table = table_name;
     owned.req.graph_index_complete_snapshot = true;
@@ -7533,6 +7570,11 @@ pub fn antfly_db_search_json(
             agg_req.offset = 0;
             agg_req.limit = if (result.total_hits == 0) 1 else result.total_hits;
             agg_req.include_stored = true;
+            // The rerun feeds only these aggregations; typed doc-value columns
+            // can answer it without loading every stored document.
+            var aggregations_scratch = std.heap.ArenaAllocator.init(handle.alloc);
+            defer aggregations_scratch.deinit();
+            agg_req.doc_value_aggregations_json = std.json.Stringify.valueAlloc(aggregations_scratch.allocator(), parsed.value.aggregations, .{}) catch |err| return capi.mapError(err);
             full_result = executeLocalSearch(handle, agg_req) catch |err| return capi.mapError(err);
             agg_source_is_full = true;
         }

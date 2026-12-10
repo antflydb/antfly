@@ -42,7 +42,8 @@ pub const Choice = union(enum) {
 };
 
 /// Eligible indexes, in catalog order: embeddings indexes that can embed
-/// text at query time (managed, not external) for `text`; dense indexes of
+/// text at query time (an `embedder` and not external, the same rule the
+/// managed embedder applies) for `text`; dense indexes of
 /// the vector's dimension for `vector_len`. Dense indexes win over sparse
 /// ones when both exist.
 pub fn choose(a: A, indexes: std.json.ObjectMap, need: Need) !Choice {
@@ -58,7 +59,7 @@ pub fn choose(a: A, indexes: std.json.ObjectMap, need: Need) !Choice {
         if (kind != .string or !std.mem.eql(u8, kind.string, "embeddings")) continue;
         const external = flag(config.object.get("external"));
         const is_sparse = flag(config.object.get("sparse"));
-        if (need.text and external) continue;
+        if (need.text and (external or config.object.get("embedder") == null)) continue;
         if (need.vector_len) |len| {
             if (is_sparse) continue;
             const dimension = config.object.get("dimension") orelse continue;
@@ -79,49 +80,95 @@ fn flag(value: ?V) bool {
     return present == .bool and present.bool;
 }
 
-/// Subtrees holding user query text; a request's words are never names.
-const text_keys = [_][]const u8{ "semantic_search", "query", "full_text_search", "filter_query", "exclusion_query", "_full_text_queries" };
+fn member(value: *V, key: []const u8) ?*V {
+    return if (value.* == .object) value.object.getPtr(key) else null;
+}
 
-/// Replaces the placeholder in index names, keys and result-set names
-/// (`$aknn_results.$auto`) throughout a lowered request.
+fn renameKey(a: A, object: *V, index: []const u8) !void {
+    if (object.* != .object) return;
+    const value = object.object.get(auto_index) orelse return;
+    if (object.object.contains(index)) return error.InvalidQueryRequest;
+    _ = object.object.orderedRemove(auto_index);
+    try object.object.put(a, index, value);
+}
+
+fn bindResultRef(a: A, value: *V, index: []const u8) !void {
+    if (value.* == .string and std.mem.eql(u8, value.string, "$aknn_results." ++ auto_index))
+        value.* = .{ .string = try std.mem.concat(a, u8, &.{ "$aknn_results.", index }) };
+}
+
+/// Bind only the index-bearing slots emitted by query_shape.
 pub fn bindAuto(a: A, value: *V, index: []const u8) !void {
-    try bindAutoDepth(a, value, index, 0);
+    const names = member(value, "indexes") orelse return error.InvalidQueryRequest;
+    if (names.* != .array) return error.InvalidQueryRequest;
+    for (names.array.items) |*name| {
+        if (name.* != .string or std.mem.eql(u8, name.string, index)) return error.InvalidQueryRequest;
+        if (std.mem.eql(u8, name.string, auto_index)) name.* = .{ .string = index };
+    }
+    for ([_][]const u8{ "embeddings", "_embedding_limits", "_list_filters" }) |field|
+        if (member(value, field)) |map| try renameKey(a, map, index);
+    if (member(value, "merge_config")) |merge| {
+        if (member(merge, "weights")) |weights| try renameKey(a, weights, index);
+    }
+    for ([_][]const u8{ "graph_queries", "_graph_retrievers" }) |field| {
+        const graphs = member(value, field) orelse continue;
+        if (graphs.* != .object) continue;
+        for (graphs.object.values()) |*graph| {
+            if (member(graph, "start_set")) |start_set| try bindResultRef(a, start_set, index);
+            const traverse = member(graph, "traverse") orelse continue;
+            const start = member(traverse, "start") orelse continue;
+            if (member(start, "result_ref")) |ref| try bindResultRef(a, ref, index);
+        }
+    }
 }
 
-fn bindAutoDepth(a: A, value: *V, index: []const u8, depth: usize) !void {
-    if (depth > 64) return error.InvalidQueryRequest;
-    switch (value.*) {
-        .string => |text| value.* = .{ .string = try bindName(a, text, index) },
-        .array => |*array| for (array.items) |*item| try bindAutoDepth(a, item, index, depth + 1),
-        .object => |*object| {
-            var rebuilt: std.json.ObjectMap = .empty;
-            var it = object.iterator();
-            while (it.next()) |entry| {
-                var child = entry.value_ptr.*;
-                const skip = for (text_keys) |key| {
-                    if (std.mem.eql(u8, entry.key_ptr.*, key)) break true;
-                } else false;
-                if (!skip) try bindAutoDepth(a, &child, index, depth + 1);
-                try rebuilt.put(a, try bindName(a, entry.key_ptr.*, index), child);
-            }
-            value.* = .{ .object = rebuilt };
+pub const Binding = union(enum) {
+    /// The request with the placeholder replaced, owned by the caller.
+    body: []u8,
+    none,
+    /// Candidate names, owned by `scratch`.
+    ambiguous: []const []const u8,
+};
+
+/// Binds a lowered request's placeholder against a table's index catalog
+/// (`indexes_json`, the same object the server and Lite publish). Shared so
+/// every host that runs queries infers the same index.
+pub fn bindRequest(alloc: A, scratch: A, indexes_json: []const u8, body: []const u8) !Binding {
+    const catalog = try std.json.parseFromSliceLeaky(V, scratch, indexes_json, .{});
+    if (catalog != .object) return error.InvalidTableIndexMetadata;
+    var query = try std.json.parseFromSliceLeaky(V, scratch, body, .{ .allocate = .alloc_always });
+    if (query != .object) return error.InvalidQueryRequest;
+    var need: Need = .{};
+    if (query.object.get("semantic_search")) |text| need.text = text == .string and text.string.len > 0;
+    if (query.object.get("embeddings")) |embeddings| if (embeddings == .object) {
+        if (embeddings.object.get(auto_index)) |vector| if (vector == .array) {
+            need.vector_len = vector.array.items.len;
+        };
+    };
+    if (need.vector_len != null) need.text = false;
+    return switch (try choose(scratch, catalog.object, need)) {
+        .index => |name| blk: {
+            try bindAuto(scratch, &query, name);
+            break :blk .{ .body = try std.json.Stringify.valueAlloc(alloc, query, .{}) };
         },
-        else => {},
-    }
+        .none => .none,
+        .ambiguous => |names| .{ .ambiguous = names },
+    };
 }
 
-fn bindName(a: A, text: []const u8, index: []const u8) ![]const u8 {
-    if (std.mem.eql(u8, text, auto_index)) return index;
-    if (std.mem.endsWith(u8, text, "." ++ auto_index)) {
-        return std.fmt.allocPrint(a, "{s}{s}", .{ text[0 .. text.len - auto_index.len], index });
-    }
-    return text;
-}
-
-/// Whether a lowered request still asks for automatic selection.
-pub fn mentionsAuto(body: []const u8) bool {
-    return std.mem.indexOf(u8, body, "\"" ++ auto_index ++ "\"") != null or
-        std.mem.indexOf(u8, body, "." ++ auto_index ++ "\"") != null;
+pub fn mentionsAuto(a: A, body: []const u8) !bool {
+    if (std.mem.indexOf(u8, body, auto_index) == null) return false;
+    const parsed = std.json.parseFromSlice(V, a, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const indexes = parsed.value.object.get("indexes") orelse return false;
+    if (indexes != .array) return false;
+    for (indexes.array.items) |name|
+        if (name == .string and std.mem.eql(u8, name.string, auto_index)) return true;
+    return false;
 }
 
 test "api query contract semantic index selection binds the only eligible index" {
@@ -130,7 +177,8 @@ test "api query contract semantic index selection binds the only eligible index"
     const a = arena.allocator();
     const catalog = try std.json.parseFromSliceLeaky(V, a,
         \\{"full_text_index_v0":{"type":"full_text"},"_index_aliases":{},
-        \\ "body_emb":{"type":"embeddings","dimension":3},
+        \\ "body_emb":{"type":"embeddings","dimension":3,"embedder":{"provider":"antfly","model":"m"}},
+        \\ "raw":{"type":"embeddings","dimension":5},
         \\ "ext":{"type":"embeddings","external":true,"dimension":2},
         \\ "splade":{"type":"embeddings","sparse":true}}
     , .{});
@@ -139,9 +187,11 @@ test "api query contract semantic index selection binds the only eligible index"
     // Vector: matched by dimension, external allowed.
     try std.testing.expectEqualStrings("ext", (try choose(a, catalog.object, .{ .vector_len = 2 })).index);
     try std.testing.expect(try choose(a, catalog.object, .{ .vector_len = 7 }) == .none);
+    // An index without an embedder takes vectors but cannot embed text.
+    try std.testing.expectEqualStrings("raw", (try choose(a, catalog.object, .{ .vector_len = 5 })).index);
 
     const two = try std.json.parseFromSliceLeaky(V, a,
-        \\{"a":{"type":"embeddings","dimension":3},"b":{"type":"embeddings","dimension":3}}
+        \\{"a":{"type":"embeddings","dimension":3,"embedder":{}},"b":{"type":"embeddings","dimension":3,"embedder":{}}}
     , .{});
     const ambiguous = try choose(a, two.object, .{ .text = true });
     try std.testing.expectEqual(@as(usize, 2), ambiguous.ambiguous.len);
@@ -149,8 +199,11 @@ test "api query contract semantic index selection binds the only eligible index"
     var body = try std.json.parseFromSliceLeaky(V, a,
         \\{"indexes":["$auto"],"semantic_search":"$auto","embeddings":{"$auto":[1,0]},"graph_queries":{"g":{"traverse":{"start":{"result_ref":"$aknn_results.$auto"}}}}}
     , .{});
+    try std.testing.expect(!try mentionsAuto(a, "{\"fields\":[\"$auto\"]}"));
+    try body.object.put(a, "table", .{ .string = "logs.$auto" });
     try bindAuto(a, &body, "body_emb");
     try std.testing.expectEqualStrings("body_emb", body.object.get("indexes").?.array.items[0].string);
+    try std.testing.expectEqualStrings("logs.$auto", body.object.get("table").?.string);
     // The user's words are left alone.
     try std.testing.expectEqualStrings("$auto", body.object.get("semantic_search").?.string);
     try std.testing.expect(body.object.get("embeddings").?.object.contains("body_emb"));

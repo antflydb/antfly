@@ -90,6 +90,7 @@ const query_shape = @import("query_shape.zig");
 /// Lowers stage-shaped public requests (`retrievers`, `fusion`, `rerank`, ...)
 /// onto executor fields. Ingress points call it before inspecting raw keys.
 pub const lowerPublicQueryShapeAlloc = query_shape.lowerAlloc;
+pub const mayUsePublicQueryShape = query_shape.mayUseStageShape;
 pub const ProjectionReceipt = field_projection.Receipt;
 test {
     _ = field_projection;
@@ -3139,7 +3140,7 @@ pub fn parseQueryRequestWithDeadline(
     defer if (bound) |value| value.deinit(alloc);
     // A catalog binds a semantic retriever's missing index; without one (no
     // resolver, or Lite) the request must name it.
-    if (@import("index_selection.zig").mentionsAuto(if (bound) |value| value.body else body)) return error.SemanticIndexRequired;
+    if (try @import("index_selection.zig").mentionsAuto(alloc, if (bound) |value| value.body else body)) return error.SemanticIndexRequired;
     var owned = try parseQueryRequestWithDeadlineCore(alloc, semantic_resolver, table_name, if (bound) |value| value.body else body, execution_deadline_ns);
     errdefer owned.deinit(alloc);
     const effective_body = if (bound) |value| value.body else body;
@@ -11784,6 +11785,7 @@ fn freeSearchRequest(alloc: std.mem.Allocator, req: *db_mod.types.SearchRequest)
     if (req.field_projection_json.len > 0) alloc.free(req.field_projection_json);
     if (req.evaluation_json.len > 0) alloc.free(req.evaluation_json);
     if (req.aggregations_json.len > 0) alloc.free(req.aggregations_json);
+    if (req.doc_value_aggregations_json.len > 0) alloc.free(req.doc_value_aggregations_json);
     if (req.filter_prefix.len > 0) alloc.free(req.filter_prefix);
     if (req.highlight) |highlight| freeHighlightRequest(alloc, highlight);
     if (req.reranker) |*reranker| reranker.deinit(alloc);
@@ -13126,6 +13128,7 @@ const internal_shard_field_names = [_][]const u8{
     "_privacy_policy_version",
     "_index_name",
     "_primary_text_index_name",
+    "_doc_value_aggregations",
     "_embedding_limits",
     "_rerank_order",
     query_shape.full_text_queries_field,
@@ -13479,6 +13482,7 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "_privacy_policy_version",
         "_index_name",
         "_primary_text_index_name",
+        "_doc_value_aggregations",
         "_embedding_limits",
         "_rerank_order",
         query_shape.full_text_queries_field,
@@ -14011,6 +14015,10 @@ fn parseInternalDocIdConstraintsAlloc(
             return error.InvalidQueryRequest;
         }
         req.primary_text_index_name = try alloc.dupe(u8, value.string);
+    }
+    if (parsed.value.object.get("_doc_value_aggregations")) |value| {
+        if (value != .object or req.doc_value_aggregations_json.len != 0) return error.InvalidQueryRequest;
+        req.doc_value_aggregations_json = try jsonStringifyAlloc(alloc, value);
     }
     if (parsed.value.object.get("_hierarchy_parent_admitted")) |value| {
         if (value != .bool or !value.bool or req.hierarchy_children == null or req.hierarchy_children.?.artifact_name == null) return error.InvalidQueryRequest;
