@@ -53,6 +53,15 @@ pub const source_0 =
             \\    uint2 row = short_rows[tg.y];
             \\    project_q4_pair_row(input, weight_a, weight_b, output_a, output_b, row.x, forward[row.x] / 8u, row.y, pair, lane, sgitg, tg);
             \\}
+            \\struct q4_weight_view { device const uchar *first; device const uchar *second; };
+            \\kernel void q4_0_indexed_weight_views(device const float *input [[buffer(0)]], constant q4_weight_view *views [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_linear_id_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+            \\    if (tg.y >= p.rows) return;
+            \\    project_q4_indexed_row(input, views[tg.y].first, output, p, tg.y, tg.y, 0u, lane, sgitg, tg);
+            \\}
+            \\kernel void q4_0_paired_weight_views(device const float *input [[buffer(0)]], constant q4_weight_view *views [[buffer(1)]], device float *first [[buffer(2)]], device float *second [[buffer(3)]], constant antfly_metal_linear_pair_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+            \\    if (tg.y >= p.first.rows) return;
+            \\    project_q4_pair_row(input, views[tg.y].first, views[tg.y].second, first, second, tg.y, tg.y, 0u, p, lane, sgitg, tg);
+            \\}
             \\
         ),
     });

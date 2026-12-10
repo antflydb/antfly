@@ -3705,6 +3705,14 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     }
 
     var a4b_moe_checkpoint_started = false;
+    if (cb.kind() == .metal and isDecodeStep(decode_context) and
+        getenvBool("ANTFLY_INFERENCE_METAL_TRACE_EXPERT_SLOT_CHECKPOINT"))
+    {
+        std.log.info("Metal expert checkpoint frame needed={} owned={} foreign={} intermediate_output={} trace={} weight_overrides={}", .{
+            frame_needed,                                      a4b_frame.owns, a4b_frame.foreign, pre_norm_out != null, trace_sink != null,
+            !layer0DecoderOverridesEmpty(effective_overrides),
+        });
+    }
     if (frame_needed and a4b_frame.owns and pre_norm_out == null and trace_sink == null and
         layer0DecoderOverridesEmpty(effective_overrides))
     {

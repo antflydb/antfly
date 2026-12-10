@@ -198,6 +198,14 @@ int main(int argc, const char **argv) {
       fclose(file);
       return ok ? 0 : 5;
     }
+    if (argc == 2 && (!std::strcmp(argv[1], "--mapped-runs") || !std::strcmp(argv[1], "--shared-command"))) {
+      const char *option = !std::strcmp(argv[1], "--mapped-runs") ?
+          "ANTFLY_INFERENCE_METAL_MAP_BF16_FILE_RUNS" : "ANTFLY_INFERENCE_METAL_SHARE_BF16_FILE_COMMAND";
+      setenv(option, "1", 1);
+      const bool ok = checkBatch(device, file, 2816, 1408) && checkBatch(device, file, 704, 2816);
+      fclose(file);
+      return ok ? 0 : 6;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--batch")) {
       std::puts("kind,width,columns,rotation,batched,milliseconds,exact_output_words");
       const bool ok = checkBatch(device, file, 2816, 1408) && checkBatch(device, file, 704, 2816);
