@@ -536,8 +536,8 @@ const ConnectedCampaign = struct {
         const protocol = @import("../../../../metadata/topology_protocol.zig");
         const svc = ctx.metadata.server.svc;
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-        const activated = try store.getRelationalTopologyProtocolActivationVersion(svc.metadata_group_id);
-        try std.testing.expect(activated >= protocol.replication_bootstrap_mldsa87_version);
+        const activated = (try store.topologyActivation(svc.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
+        try std.testing.expect(activated.version >= protocol.replication_bootstrap_mldsa87_version);
     }
 
     pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
