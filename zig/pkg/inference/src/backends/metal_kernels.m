@@ -2478,6 +2478,7 @@ typedef struct antfly_metal_decode_runtime {
     bool routed_down_four_simdgroups;
     bool resident_ordered_prefill_norm;
     bool resident_packed_norm_enabled;
+    bool shared_resident_prefill_slots;
     id<MTLComputePipelineState> resident_packed_norm_pipeline;
     bool resident_scalar_norm_simdgroup;
     uint8_t a4b_selected_page_moe_reported;
@@ -38977,6 +38978,9 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         antfly_metal_stage_timing_initialize(runtime);
         runtime->routed_gate_four_simdgroups = antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_GATE_FOUR_SIMDGROUPS"));
         runtime->routed_down_four_simdgroups = antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_DOWN_FOUR_SIMDGROUPS"));
+        runtime->shared_resident_prefill_slots = device.hasUnifiedMemory &&
+            antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS",
+                [device.name isEqualToString:@"Apple M4 Max"]);
         runtime->resident_packed_norm_enabled = getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS") == NULL && [device.name isEqualToString:@"Apple M4 Max"];
         // On resident 870-row fills, one lane keeps the ordered RMS sum and
         // the entire SIMD group writes the normalized row.
@@ -45661,8 +45665,7 @@ int antfly_metal_decode_runtime_apply_layer_norm(
 static bool antfly_metal_shared_resident_prefill_slot(antfly_metal_decode_runtime *runtime) {
     return antfly_metal_resident_decode_request &&
         runtime->active_frame_regime == ANTFLY_METAL_FRAME_REGIME_PREFILL &&
-        runtime->device.hasUnifiedMemory &&
-        antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS"));
+        runtime->shared_resident_prefill_slots;
 }
 
 static int antfly_metal_decode_runtime_prepare_rms_norm_storage(
