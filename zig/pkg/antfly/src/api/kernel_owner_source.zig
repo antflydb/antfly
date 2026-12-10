@@ -157,6 +157,8 @@ test "query joins cold owner recovery while staged configuration admits an ackno
         revision: u64 = 42,
         change_catalog: bool = false,
         calls: usize = 0,
+        cold_open_active: bool = false,
+        cold_opens: usize = 0,
         failure: ?anyerror = null,
         const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}}" }};
         const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 2, .range_id = 3, .doc_identity_shard_id = 2, .start_key = "" }};
@@ -169,8 +171,21 @@ test "query joins cold owner recovery while staged configuration admits an ackno
             return error.UnexpectedCatalogCall;
         }
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn beginColdOpen(ptr: *anyopaque) bool {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(!f.cold_open_active);
+            f.cold_open_active = true;
+            f.cold_opens += 1;
+            return true;
+        }
+        fn endColdOpen(ptr: *anyopaque) void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(f.cold_open_active);
+            f.cold_open_active = false;
+        }
         fn publication(ptr: *anyopaque) bool {
             const f: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(!f.cold_open_active);
             f.calls += 1;
             f.interleave() catch |err| {
                 f.failure = err;
@@ -204,16 +219,23 @@ test "query joins cold owner recovery while staged configuration admits an ackno
         f.source = &owner;
         const src = owner.pairedWriteSource();
         _ = (try src.batchGroupLocal(a, 2, "docs", .{ .writes = &.{.{ .key = "seed", .value = "{}" }}, .sync_level = .write })) orelse return error.MissingTable;
+    }
+    {
+        var owner = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
+        defer owner.deinit();
+        f.source = &owner;
+        const src = owner.pairedWriteSource();
         for ([_]bool{ false, true }) |change| {
             f.change_catalog = change;
             var result = (try src.reconcileTableGroupLocalObserved(a, 2, "docs", null, false, .{
-                .startup_publication = .{ .ptr = &f, .try_begin = Fixture.publication },
+                .startup_publication = .{ .ptr = &f, .try_begin = Fixture.publication, .cold_open = .{ .try_begin = Fixture.beginColdOpen, .end = Fixture.endColdOpen } },
             }, false)) orelse return error.MissingTable;
             defer result.deinit(a);
             if (f.failure) |err| return err;
             if (change) try std.testing.expectEqual(.busy, result.result.state) else try std.testing.expect(result.result.state != .busy);
         }
         try std.testing.expectEqual(@as(usize, 2), f.calls);
+        try std.testing.expectEqual(@as(usize, 1), f.cold_opens);
     }
     var reopened = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
     defer reopened.deinit();
@@ -4221,11 +4243,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             });
         }
 
-        fn begin(self: *@This()) !bool {
-            if (self.options.cancelled()) return error.Canceled;
-            if (self.options.yield_check) |check| if (check.requested()) return false;
-            const fence = self.options.startup_publication.?;
-            if (!fence.try_begin(fence.ptr)) return false;
+        fn currentCatalog(self: *@This()) !bool {
             const source = self.source;
             const d = self.descriptor;
             const deadline = self.options.admission_deadline_ns;
@@ -4244,6 +4262,17 @@ pub const ProvisionedKernelOwnerSource = struct {
                 std.mem.swap(LoadedDescriptor, &fresh, d);
                 fresh.deinit(source.alloc);
             }
+            return true;
+        }
+
+        fn begin(self: *@This()) !bool {
+            if (self.options.cancelled()) return error.Canceled;
+            if (self.options.yield_check) |check| if (check.requested()) return false;
+            const fence = self.options.startup_publication.?;
+            if (!fence.try_begin(fence.ptr)) return false;
+            if (!try self.currentCatalog()) return false;
+            const source = self.source;
+            const d = self.descriptor;
             if (self.lease) |pin| {
                 if (!source.mutex.tryLock()) return false;
                 defer source.mutex.unlock();
@@ -4281,12 +4310,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (repair_options.yield_check) |check| if (check.requested()) return .{ .result = .{ .state = .busy } };
         var descriptor = try self.loadDescriptorWithDeadline(self.alloc, group_id, table_name, repair_options.admission_deadline_ns);
         defer descriptor.deinit(self.alloc);
-        var shared: ?Lease = if (repair_options.startup_publication != null and descriptor.catalog_observation != null and
-            !advance_index_repair and target_index_name == null and descriptor.schema_json.len != 0 and OpeningLookup.ordinary(descriptor.view()))
-            self.tryPinStartupOwner(group_id, table_name, descriptor.view())
-        else
-            null;
-        defer if (shared) |*pin| pin.deinit();
+        const can_stage = repair_options.startup_publication != null and descriptor.catalog_observation != null and
+            !advance_index_repair and target_index_name == null and descriptor.schema_json.len != 0 and OpeningLookup.ordinary(descriptor.view());
+        var shared: ?Lease = if (can_stage) self.tryPinStartupOwner(group_id, table_name, descriptor.view()) else null;
+        var opened_transient = false;
+        defer if (shared) |*pin| {
+            if (opened_transient) pin.requestTransientRetirement();
+            pin.deinit();
+        };
         var staged_result: ?abi.ReconcileResult = null;
         var publication = StartupOwnerPublication{
             .source = self,
@@ -4295,6 +4326,23 @@ pub const ProvisionedKernelOwnerSource = struct {
             .descriptor = &descriptor,
             .options = repair_options,
         };
+        if (can_stage and shared == null and concurrentDocumentBatches(self)) {
+            const fence = repair_options.startup_publication.?;
+            if (fence.cold_open) |open| {
+                if (!open.try_begin(fence.ptr)) return .{ .result = .{ .state = .busy } };
+                defer open.end(fence.ptr);
+                if (!try publication.currentCatalog()) return .{ .result = .{ .state = .busy } };
+                var controls = descriptor.readControls(.{});
+                controls.allow_deferred_catalog = true;
+                controls.startup_shared_open = true;
+                shared = self.acquireDescriptorOnce(group_id, table_name, descriptor.path, descriptor.view(), .shared, .transient, controls) catch |err| switch (err) {
+                    error.StartupOwnerNeedsExclusiveReconcile => null,
+                    error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerStaleDescriptor, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy => return .{ .result = .{ .state = .busy } },
+                    else => return err,
+                };
+                opened_transient = shared != null;
+            }
+        }
         if (shared) |*pin| {
             publication.lease = pin;
             report(trace_id, group_id, "prepare_schema");
@@ -5303,6 +5351,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     const ReadControls = struct {
+        startup_shared_open: bool = false,
         // Auxiliary query reads can reuse warm owners while retaining their
         // bounded transition timeout. Foreground searches and document lookups join cold recovery.
         recovery: enum { serialize, reuse_warm, join } = .serialize,
@@ -9501,6 +9550,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         var stale_index: ?usize = null;
         for (self.entries.items, 0..) |entry, index| {
             if (!std.meta.eql(entry.frozen_population_scope, scopes.frozen) or entry.group_id != group_id) continue;
+            if (controls.startup_shared_open and (!std.mem.eql(u8, entry.table_name, table_name) or entry.retired or entry.closing or
+                entry.opened_for_historical_apply or !exactApplyDescriptor(entry, descriptor))) return error.StartupOwnerNeedsExclusiveReconcile;
             if (!std.mem.eql(u8, entry.table_name, table_name)) {
                 // A new binding must wait until teardown releases the group directory.
                 if (entry.closing) return error.StorageKernelOwnerTransitionRequired;

@@ -14510,6 +14510,19 @@ pub const ProvisionedTableWriteSource = struct {
         repair: bool,
         held: bool = false,
 
+        // A cold open shares the document-batch admission domain. Storage
+        // owns the single physical writer. Restore, retirement and transitions
+        // remain excluded while the open pins the current database.
+        fn tryBeginColdOpen(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.source.tryBeginDocumentBatch(self.table, self.group);
+        }
+
+        fn endColdOpen(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.source.endGroupOperation(self.table, self.group);
+        }
+
         fn tryBegin(ptr: *anyopaque) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             std.debug.assert(!self.held);
@@ -14545,7 +14558,7 @@ pub const ProvisionedTableWriteSource = struct {
         // candidate, but this outer group slot still excludes writers.
         // Honor both scheduling fences at durable repair page boundaries.
         var options = metadata.index_repair_options;
-        if (local_source.stages_startup_reconciliation) options.startup_publication = .{ .ptr = &publication, .try_begin = StartupPublication.tryBegin };
+        if (local_source.stages_startup_reconciliation) options.startup_publication = .{ .ptr = &publication, .try_begin = StartupPublication.tryBegin, .cold_open = .{ .try_begin = StartupPublication.tryBeginColdOpen, .end = StartupPublication.endColdOpen } };
         var repair_yield = StartupCatchUpYield{ .source = self, .table_name = table_name, .group_id = group_id, .upstream = options.yield_check };
         // Ordinary startup inspection also checks this fence before loading
         // the descriptor and before opening the owner. A batch can arrive
@@ -34566,10 +34579,20 @@ test "cold serving document batch acknowledges during startup preparation" {
             var foreground: GroupBatch = .{ .group_id = group };
             defer foreground.deinit(a);
             try foreground.writes.append(a, .{ .key = "last-ack", .value = "{}" });
+            const publication = options.startup_publication orelse return error.MissingGroupPublicationFence;
+            const cold_open = publication.cold_open orelse return error.MissingColdOpenFence;
+            {
+                try std.testing.expect(cold_open.try_begin(publication.ptr));
+                defer cold_open.end(publication.ptr);
+                try std.testing.expect(!f.source.tryBeginGroupOperation(table, group, @src().fn_name));
+                var open_checks: usize = 0;
+                try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write }, .{ .ptr = &open_checks, .check_fn = detectBlocked });
+                try std.testing.expect(f.acknowledged);
+            }
+            f.acknowledged = false;
             var checks: usize = 0;
             try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write }, .{ .ptr = &checks, .check_fn = detectBlocked });
             try std.testing.expect(f.acknowledged);
-            const publication = options.startup_publication orelse return error.MissingGroupPublicationFence;
             try std.testing.expect(publication.try_begin(publication.ptr));
             try std.testing.expect(!f.source.tryBeginDocumentBatch(table, group));
             return .{ .result = .{ .state = .complete } };
