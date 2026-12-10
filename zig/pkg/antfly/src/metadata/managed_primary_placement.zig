@@ -47,6 +47,30 @@ pub fn requiresManagedSnapshot(catalog: *const metadata.AdminSnapshot, group: u6
     return managed orelse error.UnknownGroup;
 }
 
+/// The table definition used by native encrypted preparation and its proof.
+pub const NativePlacement = struct {
+    storage: StoragePlacement,
+    catalog_range_id: u64,
+    range: local.storage_byte_range.ByteRange,
+    schema_json: []const u8,
+
+    pub fn fromCatalog(authority: Authority, catalog: *const metadata.AdminSnapshot, group: u64, node_id: u64, store_id: u64) !NativePlacement {
+        const placement = try StoragePlacement.fromNativeCatalog(authority, catalog, group, node_id, store_id);
+        const table = for (catalog.tables) |table| {
+            if (table.table_id == placement.namespace.table_id) break table;
+        } else unreachable;
+        const range = for (catalog.ranges) |range| {
+            if (range.group_id == group) break range;
+        } else unreachable;
+        return .{
+            .storage = placement,
+            .catalog_range_id = range.range_id,
+            .range = .{ .start = range.start_key, .end = range.end_key orelse "" },
+            .schema_json = local.api_local_tables.effectiveSchemaJson(table.schema_json),
+        };
+    }
+};
+
 pub const StoragePlacement = struct {
     authority: Authority,
     metadata_epoch: u64,

@@ -1,0 +1,195 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Attest the result of pre-serving native replica preparation. Metadata
+//! reconstructs the group plan and resolves each verifier from enrollment.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const metadata = @import("api.zig");
+const placement = @import("managed_primary_placement.zig");
+const enrollment = @import("store_root_enrollment.zig");
+const signing = local.storage_db_root_signing_identity;
+const Sha384 = std.crypto.hash.sha2.Sha384;
+const Base64 = std.base64.standard_no_pad;
+const proof_context = "antfly/native-primary-readiness/receipt/v1";
+pub const Digest = [Sha384.digest_length]u8;
+
+const Member = struct {
+    node_id: u64,
+    store_id: u64,
+    replica_id: u64,
+    placement_version: u64,
+    root_incarnation: u128,
+    public_key: [32]u8,
+
+    fn lessThan(_: void, lhs: Member, rhs: Member) bool {
+        return lhs.node_id < rhs.node_id;
+    }
+};
+
+pub const Plan = struct {
+    authority: placement.Authority,
+    members: []Member,
+    digest: Digest,
+
+    pub fn fromCatalog(a: std.mem.Allocator, authority: placement.Authority, catalog: *const metadata.AdminSnapshot, group: u64) !Plan {
+        const first = for (catalog.placement_intents) |intent| {
+            if (intent.record.group_id == group) break intent;
+        } else return error.InvalidPrimaryKeyPolicyBinding;
+        const native = try placement.NativePlacement.fromCatalog(authority, catalog, group, first.record.local_node_id, first.store_id);
+        const selected = native.storage;
+        const members = try a.alloc(Member, first.peer_node_ids.len);
+        errdefer a.free(members);
+        var count: usize = 0;
+        for (catalog.placement_intents) |intent| {
+            if (intent.record.group_id != group) continue;
+            const store = for (catalog.stores) |store| {
+                if (store.store_id == intent.store_id) break store;
+            } else unreachable;
+            if (intent.record.metadata_version == 0 or std.mem.allEqual(u8, &store.replica_root_public_key, 0))
+                return error.InvalidNativePrimaryReadiness;
+            members[count] = .{
+                .node_id = intent.record.local_node_id,
+                .store_id = intent.store_id,
+                .replica_id = intent.record.replica_id,
+                .placement_version = intent.record.metadata_version,
+                .root_incarnation = store.replica_root_incarnation,
+                .public_key = store.replica_root_public_key,
+            };
+            count += 1;
+        }
+        std.mem.sort(Member, members, {}, Member.lessThan);
+
+        var hash = Sha384.init(.{});
+        hash.update("antfly/native-primary-readiness/plan/v1\x00");
+        hash.update(&authority.metadata_incarnation);
+        for ([_]u64{
+            authority.metadata_group_id,
+            group,
+            selected.namespace.table_id,
+            selected.namespace.shard_id,
+            selected.namespace.range_id,
+            native.catalog_range_id,
+            @intCast(members.len),
+        }) |value| hashInt(&hash, u64, value);
+        hash.update(&selected.policy_id.bytes);
+        for ([_][]const u8{ native.range.start, native.range.end, native.schema_json }) |bytes| {
+            hashInt(&hash, u64, @intCast(bytes.len));
+            hash.update(bytes);
+        }
+        for (members) |member| {
+            for ([_]u64{ member.node_id, member.store_id, member.replica_id, member.placement_version }) |value|
+                hashInt(&hash, u64, value);
+            hashInt(&hash, u128, member.root_incarnation);
+            hash.update(&member.public_key);
+        }
+        return .{ .authority = authority, .members = members, .digest = hash.finalResult() };
+    }
+
+    pub fn deinit(self: *Plan, a: std.mem.Allocator) void {
+        a.free(self.members);
+        self.* = undefined;
+    }
+
+    /// Receipts are minted only after the three owners have become durable.
+    pub fn signPrepared(self: *const Plan, node_id: u64, store_id: u64, root: signing.State, pq: *const signing.PqIdentity) !Receipt {
+        const member = self.memberForNode(node_id) orelse return error.InvalidNativePrimaryReadiness;
+        if (store_id != member.store_id or root.root_incarnation != member.root_incarnation or pq.root_incarnation != member.root_incarnation or
+            !std.crypto.timing_safe.eql([32]u8, root.public_key, member.public_key)) return error.InvalidNativePrimaryReadiness;
+        const msg = self.message(node_id, pq.key_id);
+        const raw = try pq.sign(&msg, proof_context);
+        var receipt: Receipt = .{
+            .node_id = node_id,
+            .pq_key_id = pq.key_id,
+            .ed25519 = try root.sign(&msg),
+            .mldsa87 = undefined,
+        };
+        _ = Base64.Encoder.encode(&receipt.mldsa87, &raw);
+        return receipt;
+    }
+
+    /// Use an authoritative metadata transaction that reads both the current
+    /// plan and its enrollments. The caller can retain the returned plan digest
+    /// with its activation decision. Receipt order is immaterial.
+    pub fn verifyAll(self: *const Plan, a: std.mem.Allocator, reader: anytype, receipts: []const Receipt) !Digest {
+        if (receipts.len != self.members.len) return error.InvalidNativePrimaryReadiness;
+        for (receipts, 0..) |*receipt, index| {
+            for (receipts[0..index]) |*previous| {
+                if (previous.node_id == receipt.node_id) return error.InvalidNativePrimaryReadiness;
+            }
+            const member = self.memberForNode(receipt.node_id) orelse return error.InvalidNativePrimaryReadiness;
+            try self.verifyMember(a, reader, member, receipt);
+        }
+        return self.digest;
+    }
+
+    fn memberForNode(self: *const Plan, node_id: u64) ?*const Member {
+        for (self.members) |*member| {
+            if (member.node_id == node_id) return member;
+        }
+        return null;
+    }
+
+    fn verifyMember(self: *const Plan, a: std.mem.Allocator, reader: anytype, member: *const Member, receipt: *const Receipt) !void {
+        const group = self.authority.metadata_group_id;
+        var buf: [256]u8 = undefined;
+        const raw = reader.get(try enrollment.key(&buf, group, member.store_id, member.root_incarnation)) catch |err| switch (err) {
+            error.NotFound => return error.StoreRootEnrollmentChanged,
+            else => return err,
+        };
+        try (enrollment.Identity{
+            .metadata_incarnation = self.authority.metadata_incarnation,
+            .node_id = member.node_id,
+            .store_id = member.store_id,
+            .root_incarnation = member.root_incarnation,
+            .public_key = member.public_key,
+            .pq_key_id = receipt.pq_key_id,
+        }).requireEnrolled(a, raw);
+        const public = reader.get(try enrollment.pqKey(&buf, group, member.store_id, member.root_incarnation)) catch |err| switch (err) {
+            error.NotFound => return error.StoreRootEnrollmentChanged,
+            else => return err,
+        };
+        if (public.len != @sizeOf(signing.PqPublicKey)) return error.InvalidNativePrimaryReadiness;
+        const key = public[0..@sizeOf(signing.PqPublicKey)];
+        if (!std.crypto.timing_safe.eql([32]u8, receipt.pq_key_id, signing.pqKeyId(key))) return error.InvalidNativePrimaryReadiness;
+        var signature: signing.PqSignature = undefined;
+        Base64.Decoder.decode(&signature, &receipt.mldsa87) catch return error.InvalidNativePrimaryReadiness;
+        const msg = self.message(receipt.node_id, receipt.pq_key_id);
+        signing.verify(member.public_key, &msg, receipt.ed25519) catch return error.InvalidNativePrimaryReadiness;
+        signing.verifyPq(key, &msg, proof_context, &signature) catch return error.InvalidNativePrimaryReadiness;
+    }
+
+    fn message(self: *const Plan, node_id: u64, pq_key_id: [32]u8) Digest {
+        var hash = Sha384.init(.{});
+        hash.update(proof_context ++ "\x00");
+        hash.update(&self.digest);
+        hashInt(&hash, u64, node_id);
+        hash.update(&pq_key_id);
+        return hash.finalResult();
+    }
+};
+
+pub const Receipt = struct {
+    node_id: u64,
+    pq_key_id: [32]u8,
+    ed25519: [64]u8,
+    mldsa87: [Base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8,
+};
+
+fn hashInt(hash: *Sha384, comptime T: type, value: T) void {
+    var encoded: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &encoded, value, .big);
+    hash.update(&encoded);
+}

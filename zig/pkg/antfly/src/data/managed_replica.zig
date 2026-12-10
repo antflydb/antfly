@@ -22,6 +22,7 @@ const metadata = @import("../metadata/api.zig");
 const storage = @import("../raft/storage/mod.zig");
 const linked = @import("storage_source_options").control_only;
 const apply = if (linked) @import("../storage/data_raft_apply_client.zig") else @import("storage/raft_apply_store.zig");
+const native_readiness = @import("../metadata/native_primary_readiness.zig");
 const policy = local.common_config.primary_key_policy;
 const raft = @import("raft_engine").core;
 const state_machine = @import("../raft/state_machine/mod.zig");
@@ -1174,17 +1175,25 @@ pub const Replica = struct {
     /// apply stores under one unpublished replica directory. The placement
     /// must remain pre-serving throughout this storage-only admission.
     pub fn openNativePlacement(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, catalog: *const metadata.AdminSnapshot, group: u64) !Replica {
-        const placement = try StoragePlacement.fromNativeCatalog(authority, catalog, group, node.node_id, node.store_id);
-        const table = for (catalog.tables) |table| {
-            if (table.table_id == placement.namespace.table_id) break table;
-        } else unreachable;
-        const range = for (catalog.ranges) |range| {
-            if (range.group_id == group) break range;
-        } else unreachable;
-        return openBoundPlacement(a, io, node, placement, null, .{
-            .range = .{ .start = range.start_key, .end = range.end_key orelse "" },
-            .schema_json = @import("../api/tables.zig").effectiveSchemaJson(table.schema_json),
+        const placement = try @import("../metadata/managed_primary_placement.zig").NativePlacement.fromCatalog(authority, catalog, group, node.node_id, node.store_id);
+        return openBoundPlacement(a, io, node, placement.storage, null, .{
+            .range = placement.range,
+            .schema_json = placement.schema_json,
         });
+    }
+
+    pub fn prepareNativeReadiness(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, catalog: *const metadata.AdminSnapshot, group: u64) !native_readiness.Receipt {
+        var plan = try native_readiness.Plan.fromCatalog(a, authority, catalog, group);
+        defer plan.deinit(a);
+        const signing = local.storage_db_root_signing_identity;
+        var root = try signing.load(a, io, node.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
+        var pq = (try signing.loadPqIdentity(a, io, node.replica_root_dir, root.root_incarnation)) orelse
+            return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        var replica = try openNativePlacement(a, io, node, authority, catalog, group);
+        defer replica.deinit();
+        return plan.signPrepared(node.node_id, node.store_id, root, &pq);
     }
 
     pub fn openPlacement(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement) !Replica {
@@ -2464,11 +2473,43 @@ test "controlled native replica publishes the encrypted primary with WAL and app
         .{ .store_id = 20, .node_id = 8, .replica_root_incarnation = physical8.incarnation },
         .{ .store_id = 21, .node_id = 12, .replica_root_incarnation = physical12.incarnation },
     };
+    const signing = local.storage_db_root_signing_identity;
+    const enrollment = @import("../metadata/store_root_enrollment.zig");
+    const enrollment_path = try std.fmt.allocPrintSentinel(a, "{s}/enrollments", .{root}, 0);
+    defer a.free(enrollment_path);
+    var enrollment_db = try local.storage_docstore.DocStore.open(a, enrollment_path.ptr, .{});
+    defer enrollment_db.close();
+    {
+        var txn = try enrollment_db.beginWriteTxn();
+        errdefer txn.abort();
+        for ([_][]const u8{ root, peers[0], peers[1] }, &stores) |path, *store| {
+            var signing_root = try signing.loadOrCreate(a, io, path);
+            defer std.crypto.secureZero(u8, &signing_root.seed);
+            var pq = try signing.preparePqIdentity(a, io, path);
+            defer std.crypto.secureZero(u8, &pq.seed);
+            var pq_pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq.seed);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&pq_pair.secret_key));
+            store.replica_root_public_key = signing_root.public_key;
+            const record = try std.json.Stringify.valueAlloc(a, enrollment.Identity{
+                .metadata_incarnation = authority.metadata_incarnation,
+                .node_id = store.node_id,
+                .store_id = store.store_id,
+                .root_incarnation = store.replica_root_incarnation,
+                .public_key = signing_root.public_key,
+                .pq_key_id = pq.key_id,
+            }, .{});
+            defer a.free(record);
+            var key: [256]u8 = undefined;
+            try txn.put(try enrollment.key(&key, 1, store.store_id, store.replica_root_incarnation), record);
+            try txn.put(try enrollment.pqKey(&key, 1, store.store_id, store.replica_root_incarnation), &pq_pair.public_key.toBytes());
+        }
+        try txn.commit();
+    }
     const Intent = @import("../raft/reconciler.zig").PlacementIntent;
     var intents = [_]Intent{
-        .{ .record = .{ .group_id = 31, .replica_id = 2, .local_node_id = 4, .bootstrap_mode = .empty }, .store_id = 19, .peer_node_ids = &.{ 4, 8, 12 }, .serving_state = .planned },
-        .{ .record = .{ .group_id = 31, .replica_id = 3, .local_node_id = 8, .bootstrap_mode = .empty }, .store_id = 20, .peer_node_ids = &.{ 8, 12, 4 }, .serving_state = .planned },
-        .{ .record = .{ .group_id = 31, .replica_id = 4, .local_node_id = 12, .bootstrap_mode = .empty }, .store_id = 21, .peer_node_ids = &.{ 4, 8, 12 }, .serving_state = .planned },
+        .{ .record = .{ .group_id = 31, .replica_id = 2, .local_node_id = 4, .bootstrap_mode = .empty, .metadata_version = 1 }, .store_id = 19, .peer_node_ids = &.{ 4, 8, 12 }, .serving_state = .planned },
+        .{ .record = .{ .group_id = 31, .replica_id = 3, .local_node_id = 8, .bootstrap_mode = .empty, .metadata_version = 1 }, .store_id = 20, .peer_node_ids = &.{ 8, 12, 4 }, .serving_state = .planned },
+        .{ .record = .{ .group_id = 31, .replica_id = 4, .local_node_id = 12, .bootstrap_mode = .empty, .metadata_version = 1 }, .store_id = 21, .peer_node_ids = &.{ 4, 8, 12 }, .serving_state = .planned },
     };
     var cut: metadata.AdminSnapshot = .{
         .status = .{ .metadata_group_id = 1, .metadata_incarnation = authority.metadata_incarnation, .metadata_epoch = 3, .metrics = .{} },
@@ -2480,7 +2521,7 @@ test "controlled native replica publishes the encrypted primary with WAL and app
         .merge_transitions = &.{},
     };
     const replica_path = "group-31/node-4";
-    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, cfg.prepareControlledNativeReplica(a, io, authority, &cut, 31));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, replica_path, .{}));
 
     const filename = "00112233445566778899aabbccddeeff.json";
@@ -2506,11 +2547,8 @@ test "controlled native replica publishes the encrypted primary with WAL and app
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, replica_path, .{}));
     try tmp.dir.deleteDir(io, "group-31/table-db");
 
-    {
-        var replica = try cfg.openControlledNativeReplica(a, io, authority, &cut, 31);
-        defer replica.deinit();
-        try std.testing.expect(replica.wal.managed_wal);
-    }
+    var receipts: [3]native_readiness.Receipt = undefined;
+    receipts[0] = try cfg.prepareControlledNativeReplica(a, io, authority, &cut, 31);
     for ([_][]const u8{
         replica_path ++ "/native-primary/directory.key",
         replica_path ++ "/raft-log/state-wal/directory.key",
@@ -2518,7 +2556,7 @@ test "controlled native replica publishes the encrypted primary with WAL and app
     }) |file| {
         try std.testing.expectEqual(std.Io.File.Kind.file, (try tmp.dir.statFile(io, file, .{})).kind);
     }
-    for (peers, stores[1..]) |path, store| {
+    for (peers, stores[1..], receipts[1..]) |path, store, *receipt| {
         var peer_cfg = cfg;
         peer_cfg.replica_root_dir = path;
         peer_cfg.primary_key_registry.directory = path;
@@ -2527,15 +2565,65 @@ test "controlled native replica publishes the encrypted primary with WAL and app
         const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
         defer dir.close(io);
         try dir.writeFile(io, .{ .sub_path = filename, .data = keyring });
-        var replica = try peer_cfg.openControlledNativeReplica(a, io, authority, &cut, 31);
-        defer replica.deinit();
-        try std.testing.expect(replica.wal.managed_wal);
+        receipt.* = try peer_cfg.prepareControlledNativeReplica(a, io, authority, &cut, 31);
         var layout = try storage.ReplicaPathLayout.initForLocalNode(a, path, 31, store.node_id);
         defer layout.deinit(a);
         try std.testing.expect(try Replica.hasEnvelope(a, io, layout.root_dir, "native-primary"));
         try std.testing.expect(try Replica.hasEnvelope(a, io, layout.log_dir, "state-wal"));
         try std.testing.expect(try Replica.hasEnvelope(a, io, layout.root_dir, "managed-apply/data-apply-groups/group-31"));
     }
+    var plan = try native_readiness.Plan.fromCatalog(a, authority, &cut, 31);
+    defer plan.deinit(a);
+    {
+        var enrollments = try enrollment_db.beginReadTxn();
+        defer enrollments.abort();
+        try std.testing.expectEqual(plan.digest, try plan.verifyAll(a, &enrollments, &receipts));
+        try std.testing.expectError(error.InvalidNativePrimaryReadiness, plan.verifyAll(a, &enrollments, receipts[0..2]));
+        std.mem.swap(native_readiness.Receipt, &receipts[0], &receipts[2]);
+        try std.testing.expectEqual(plan.digest, try plan.verifyAll(a, &enrollments, &receipts));
+        const pristine = receipts[0];
+        receipts[0] = receipts[1];
+        try std.testing.expectError(error.InvalidNativePrimaryReadiness, plan.verifyAll(a, &enrollments, &receipts));
+        receipts[0] = pristine;
+        receipts[0].mldsa87[0] = '!';
+        try std.testing.expectError(error.InvalidNativePrimaryReadiness, plan.verifyAll(a, &enrollments, &receipts));
+        receipts[0] = pristine;
+        receipts[0].ed25519[0] ^= 1;
+        try std.testing.expectError(error.InvalidNativePrimaryReadiness, plan.verifyAll(a, &enrollments, &receipts));
+        receipts[0] = pristine;
+        const wire = try std.json.Stringify.valueAlloc(a, pristine, .{});
+        defer a.free(wire);
+        const decoded = try std.json.parseFromSlice(native_readiness.Receipt, a, wire, .{});
+        defer decoded.deinit();
+        try std.testing.expectEqualDeep(pristine, decoded.value);
+
+        // The group plan survives a reordered catalog and unrelated changes, but
+        // an ABA re-admission of the same assignment increments its version.
+        cut.status.metadata_epoch += 1;
+        std.mem.swap(Intent, &intents[0], &intents[2]);
+        var reordered = try native_readiness.Plan.fromCatalog(a, authority, &cut, 31);
+        defer reordered.deinit(a);
+        try std.testing.expectEqual(plan.digest, try reordered.verifyAll(a, &enrollments, &receipts));
+        std.mem.swap(Intent, &intents[0], &intents[2]);
+        intents[1].record.metadata_version += 1;
+        var changed = try native_readiness.Plan.fromCatalog(a, authority, &cut, 31);
+        defer changed.deinit(a);
+        try std.testing.expectError(error.InvalidNativePrimaryReadiness, changed.verifyAll(a, &enrollments, &receipts));
+        intents[1].record.metadata_version -= 1;
+    }
+    {
+        var txn = try enrollment_db.beginWriteTxn();
+        errdefer txn.abort();
+        var key: [256]u8 = undefined;
+        try txn.delete(try enrollment.pqKey(&key, 1, stores[0].store_id, stores[0].replica_root_incarnation));
+        try txn.commit();
+    }
+    {
+        var enrollments = try enrollment_db.beginReadTxn();
+        defer enrollments.abort();
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, plan.verifyAll(a, &enrollments, &receipts));
+    }
+
     intents[0].record.bootstrap_mode = .persisted;
     intents[0].serving_state = .bootstrapping;
     {
@@ -2557,7 +2645,7 @@ test "controlled native replica publishes the encrypted primary with WAL and app
     tables[0].schema_json = "";
 
     try tmp.dir.deleteFile(io, replica_path ++ "/native-primary/directory.key");
-    try std.testing.expectError(error.InvalidReplicaState, cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
+    try std.testing.expectError(error.InvalidReplicaState, cfg.prepareControlledNativeReplica(a, io, authority, &cut, 31));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, replica_path ++ "/native-primary/directory.key", .{}));
 }
 
