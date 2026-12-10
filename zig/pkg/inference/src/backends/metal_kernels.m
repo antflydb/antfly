@@ -39202,6 +39202,7 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         if (antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RETAINED_SUM_RMS")))
             antfly_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_sum_rms_rows_pipeline, 1);
         antfly_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_sdpa_f32_hd72_q8_pipeline, 3);
+        antfly_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_relative_score_softmax_pipeline, antfly_metal_index_merge_relative_attention_pipeline - antfly_metal_index_relative_score_softmax_pipeline + 1u);
         const BOOL missing_required_pipeline = antfly_metal_missing_required_pipeline(runtime);
         BOOL missing_requested_generated_pipeline =
             (antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_ATTENTION_1X_GENERATED")) && runtime->attention_1x_generated_pipeline == nil) ||
@@ -39810,7 +39811,7 @@ void antfly_metal_decode_runtime_destroy(antfly_metal_decode_runtime *runtime) {
     memset(runtime->last_frame_blit_source_counts, 0, sizeof(runtime->last_frame_blit_source_counts));
     // The runtime is calloc/free storage: ARC does not destroy its strong
     // fields automatically. Retire these optional and shared-library PSOs too.
-    antfly_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_sdpa_f32_hd72_q24_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
+    antfly_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_merge_relative_attention_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
     runtime->precise_library = nil;
     runtime->library = nil;
     runtime->queue = nil;

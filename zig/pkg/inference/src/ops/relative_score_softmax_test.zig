@@ -33,11 +33,11 @@ pub fn check(cb: *const ops.ComputeBackend) !void {
         defer cb.free(content);
         const relative = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(position, &.{ heads, queries, @intCast(relative_width) }));
         defer cb.free(relative);
-        const result = (try cb.relativeScoreSoftmax(content, relative, queries, keys, heads, factor, true)) orelse return error.TestUnexpectedResult;
+        const result = (try cb.relativeScoreSoftmax(content, relative, queries, keys, heads, factor, true)) orelse return error.RelativeScoreKernelUnavailable;
         defer result.deinit(cb);
         const values = try cb.toFloat32(result.probabilities, allocator);
         defer allocator.free(values);
-        const masses = try cb.toFloat32(result.log_mass orelse return error.TestUnexpectedResult, allocator);
+        const masses = try cb.toFloat32(result.log_mass orelse return error.RelativeScoreMassMissing, allocator);
         defer allocator.free(masses);
         try std.testing.expectEqual(scores.len, values.len);
         try std.testing.expectEqual(heads * queries, masses.len);
@@ -86,7 +86,7 @@ fn checkMerge(cb: *const ops.ComputeBackend) !void {
     defer cb.free(prev_mass);
     const curr_mass = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&next_mass, &.{ heads, queries }));
     defer cb.free(curr_mass);
-    const merged = (try cb.mergeRelativeAttention(.{ .context = prev, .log_mass = prev_mass }, .{ .context = next, .log_mass = curr_mass }, heads, queries, width)) orelse return error.TestUnexpectedResult;
+    const merged = (try cb.mergeRelativeAttention(.{ .context = prev, .log_mass = prev_mass }, .{ .context = next, .log_mass = curr_mass }, heads, queries, width)) orelse return error.RelativeMergeKernelUnavailable;
     defer cb.free(merged.context);
     defer cb.free(merged.log_mass);
     const values = try cb.toFloat32(merged.context, a);
