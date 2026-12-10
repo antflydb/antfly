@@ -399,3 +399,16 @@ The supplied-vector WAL control uses the same transactions, source vectors, prod
 | Inline primary WAL | 29.5–34.0 ms | 4,788–5,142 | 13,481,598 / 0 | 13.9–19.4 ms | 101,000–107,000 |
 
 The inline control also changes the seed reader's storage path and puts the vector bytes through primary LSM compaction. The fixture does not measure long-run write amplification. Both trials retained the configured durability, and the external layout continues to support dedicated vector access.
+
+The subprocess crash regression pauses a real generated-embedding callback on the superseded text. It acknowledges an updated document plus two distinguishable supplied vectors and immediately sends itself SIGKILL. A fresh process opens the same primary LSM and external source store. It verifies both documents, every supplied coordinate, and the new generated coordinates and source hashes. The same-process replacement regression uses a five-second deadline for asynchronous progress and requires coverage of sequence two (the seed and acknowledged update). It passed five consecutive standalone runs on each branch with the old lease held across repair.
+
+The isolated candidate-layout prototype uses the existing eight-caller `cold mapped exact candidate latency benchmark`. Set `ANTFLY_BENCH_DENSE_COLD_READS=1`, `ANTFLY_BENCH_DENSE_COLD_CONCURRENT=1` and `ANTFLY_BENCH_DENSE_REFERENCE_LAYOUT=separate|embedded`. Add `ANTFLY_BENCH_DENSE_REFERENCE_SPARSE=1` for one candidate per caller. Both arms group exact reads by block in bounded waves. Separate mode stores an 8-byte candidate ID and uses sorted metadata batches. Embedded mode stores a 24-byte candidate record with its immutable generation, shard and row. The fixture checks generation, shard, member revision, every coordinate and every exact score against the same oracle.
+
+| Eight callers on Linux, 300 read IOPS | Cold slowest caller | Physical reads | Bytes read | Warm slowest caller |
+|---|---:|---:|---:|---:|
+| Separate, one candidate each | 78.5–81.0 ms | 27–30 | 561,152 | 0.012–0.041 ms |
+| Embedded, one candidate each | 52.7–59.5 ms | 24 | 98,304 | 0.011–0.021 ms |
+| Separate, 709 candidates each | 15.825–15.969 s | 4,760–4,789 | 29,503,488 | 0.901–1.116 ms |
+| Embedded, 709 candidates each | 15.875–15.885 s | 4,767–4,777 | 29,130,752 | 0.698–0.923 ms |
+
+Each arm ran twice with private cold files and zero warm device reads. The eight-caller wave finished within 1.4 ms of the slowest caller in each cold trial. Co-locating references saved sparse lookup I/O. Broad trials still needed roughly 4,770 reads for eight callers. These results support retaining the production format while investigating the actual vector payload reads. The separate WAL layout trials above used the matched VM while a release build was running on the host.
