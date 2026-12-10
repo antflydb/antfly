@@ -198,3 +198,24 @@ Two cold waves per mode on each branch gave these ranges. Device counters are lo
 | Sparse | Linux default | 396–606 ms | 116–178 | 34,500,608–39,743,488 |
 
 The bounded policy hints up to 256 KiB of a contiguous span when first verifying mapped checksummed data. Projection planes with separate verification and already verified blocks keep their original access paths. This measures the storage traversal in isolation. End-to-end latency requires a separate serving trial.
+
+### Matched recovery and serving trial
+
+On the retained 4-vCPU Linux VM (8,112,404 KiB guest RAM), the ReleaseFast candidate `893ebd1790` acknowledged all 128 batches of 128 passages at `sync_level=write`. The first acknowledgement took 193 ms. Across the 60.603 s write window throughput was 270.35 rows/s, with batch p95/p99/max of 1.121/1.325/2.882 s. The prior revision `1f319b71c9` timed out on its first batch at 180.029 s. The replacement index advanced from 1,086,080 to 1,096,704 indexed rows and still reported active repair at the final progress check.
+
+| Dense read phase | Scheduled | HTTP 200 | Timeouts | Skipped at eight in flight | Successful p95 / p99 / max |
+|---|---:|---:|---:|---:|---|
+| Prior, serving only | 408 | 8 | 8 | 392 | 129.685 / 129.685 / 129.685 s |
+| Candidate, serving only | 408 | 223 | 0 | 185 | 24.779 / 30.935 / 34.419 s |
+| Candidate, during writes | 91 | 91 | 0 | 0 | 1.465 / 4.459 / 4.459 s |
+
+The serving-only schedule used the same 408 frozen arrivals on both runs. During-write reads followed the serving-only phase on the same instance and benefited from its warmed state. The prior run ended before that phase. All 31,400 candidate hits passed the tenant and filter oracle. The 21 arrival pairs that succeeded in both candidate phases had identical ordered results. On restart, the catalog succeeded at 1.545 s, the last acknowledged passage matched its stored page, tenant and body at 1.591 s, and the filtered dense probe succeeded at 1.634 s. The earlier failed trial's restart probe read the previously acknowledged control document at 17.985 s.
+
+For the candidate's slowest serving-only request (34.419 s), the matched shard kernel-query interval was 34.416 s. Its inner dense profile covered 6.633 s, including 3.993 s reading reranking vectors and 2.555 s loading the 100 projected hits. The outer kernel interval includes work on either side of that inner profile. A second request took 27.910 s, including 10.923 s reading reranking vectors. These are individual measurements. The single matched replay changed multiple components and does not isolate each component's contribution.
+
+
+### Filtered passage query regression
+
+Run `zig build antfly-filtered-passage-test` from `zig/`. The fixture creates two tenants, writes 256 external 768-dimensional vectors, closes the database, then reopens it and releases eight readers together. Each asks for the top 100 in one tenant subject to a minimum retention period, with only the page field projected. An independent oracle checks every result ID, its rank and its projected JSON. The fixture checks the number of storage batches rather than imposing a machine-dependent latency threshold. The initial regression issued 100 separate projected reads for each query.
+
+On Linux the fixture asks the kernel to evict its own clean files before reopen. For a storage-constrained run, build `install-filtered-passage-bench` with the same Linux target as the posting benchmark and run `filtered-passage-bench` in its limited-I/O container. `PASSAGE_PAGE` reports elapsed DB time for the slowest caller, preparation of its dense request, the inner dense search, and the projected-read portion of that search. The small fixture measures the database entry point used by the local query provider and exercises bounded hydration independently of HTTP transport, the OfficeQA corpus and the full Antfly executable.

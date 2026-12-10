@@ -54337,18 +54337,21 @@ pub const DB = struct {
     /// publishing an ambiguous aggregate.
     pub fn searchWithDenseProfile(self: *DB, alloc: Allocator, req: types.SearchRequest) !SearchWithDenseProfileResult {
         if (comptime storage_engine.enabled) return storage_engine.call("searchWithDenseProfile", .{ self, alloc, req });
+        const started = platform_time.monotonicNs();
         var accounting = QueryRecoveryAccounting{};
         defer accounting.elapsed.deinit(self.alloc);
         while (true) {
             if (req.cancellation) |token| if (token.isCancelled()) return error.Cancelled;
             if (req.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.Timeout;
-            return self.searchWithDenseProfileAttempt(alloc, req, &accounting) catch |err| switch (err) {
+            var measured = self.searchWithDenseProfileAttempt(alloc, req, &accounting) catch |err| switch (err) {
                 error.QueryReadRetry => {
                     try accounting.retry();
                     continue;
                 },
                 else => return err,
             };
+            if (measured.dense_profile) |*p| p.db_request_ns = platform_time.monotonicNs() - started;
+            return measured;
         }
     }
 
@@ -54367,7 +54370,9 @@ pub const DB = struct {
             result.request.identity_read_generation = captured.request.identity_read_generation;
             return result;
         };
+        const access_start = platform_time.monotonicNs();
         const search_access = self.beginDenseSearchAccess(req);
+        const access_ns = platform_time.monotonicNs() - access_start;
         defer self.endDenseSearchAccess(search_access);
         var external_work = DenseExternalWork.init(self, search_access, accounting);
         external_work.activate();
@@ -54376,6 +54381,7 @@ pub const DB = struct {
         const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
         var dense_profile: db_query_search.DenseSearchProfile = .{};
         const result = try self.searchLockedWithExecutionContextImpl(alloc, snapshot_req, .{}, true, &dense_profile);
+        dense_profile.db_access_wait_ns = access_ns;
         return .{
             .request = snapshot_req,
             .result = result,
@@ -54770,11 +54776,13 @@ pub const DB = struct {
         else
             try self.searchLockedWithExecutionContextRaw(alloc, request, exec_ctx, externalize_artifact_ids, dense_profile_sink);
         errdefer result.deinit();
+        const finalize_start = if (dense_profile_sink != null) platform_time.monotonicNs() else 0;
         if (conditional_source) try self.hydrateFieldProjection(alloc, req, &result);
         if (req.profile and req.value_search_work == null) {
             result.value_search_profile_json = try value_work.profileAlloc(alloc);
         }
         try self.attachDistributedDocumentAuthority(alloc, req, &result);
+        if (dense_profile_sink) |profile| profile.result_finalize_ns = platform_time.monotonicNs() - finalize_start;
         return result;
     }
 
@@ -58969,10 +58977,9 @@ pub const DB = struct {
         // itself skips applying it natively for a chunk-backed member/chunk-mode
         // query and instead carries it through to applyStoredSearchPatternFilters'
         // parent-aware matcher, same as the full-text arm (issue #931/#957).
-        const chunk_backed_for_filter = if (self.core.denseIndex(req.index_name)) |entry|
-            entry.memberBacked()
-        else
-            false;
+        const selected_dense = self.core.denseIndex(req.index_name);
+        const chunk_backed_for_filter = if (selected_dense) |entry| entry.memberBacked() else false;
+        const batch_row_projection = if (selected_dense) |entry| !chunk_backed_for_filter and entry.embedding_names.len == 0 else false;
         const member_mode_for_filter = req.return_mode == .member or req.return_mode == .chunk;
         const suppress_dense_doc_num_filter = chunk_backed_for_filter and member_mode_for_filter;
         var algebraic_filter = if (suppress_dense_doc_num_filter)
@@ -59028,6 +59035,7 @@ pub const DB = struct {
             .live_filter_doc_set = liveFilterDocSetCallback,
             .nonvisible_doc_set = nonVisibleDocSetCallback,
             .load_projected_document = loadRequiredProjectedSearchDocumentCallback,
+            .load_projected_documents = if (batch_row_projection) loadProjectedSearchDocumentManyCallback else null,
             .hbc_search = if (speculative) speculativeHbcSearch else hbcSearchCallback,
             .hbc_search_profiled = if (speculative) speculativeHbcSearchProfiled else hbcSearchProfiledCallback,
             .exact_dense_search = if (builtin.is_test and speculative) speculativeExactDenseSearch else exactDenseSearchCallback,
@@ -59116,6 +59124,7 @@ pub const DB = struct {
     }
 
     fn searchDenseProfiledAtSnapshot(self: *DB, alloc: Allocator, req: types.SearchRequest, dense: types.DenseKnnQuery) !db_query_search.ProfiledDenseSearchResult {
+        const prepare_start = platform_time.monotonicNs();
         var identity_prefix_filter = try self.searchRequestWithIdentityPrefixFilterAlloc(req);
         defer identity_prefix_filter.deinit();
         // See searchDense: the algebraic resolver would resolve filter_query_json/
@@ -59127,10 +59136,9 @@ pub const DB = struct {
         // same reason as searchDense: db_query_search.searchDense carries it
         // through to applyStoredSearchPatternFilters' parent-aware matcher
         // instead of applying it natively (issue #931/#957).
-        const chunk_backed_for_filter = if (self.core.denseIndex(identity_prefix_filter.req.index_name)) |entry|
-            entry.memberBacked()
-        else
-            false;
+        const selected_dense = self.core.denseIndex(identity_prefix_filter.req.index_name);
+        const chunk_backed_for_filter = if (selected_dense) |entry| entry.memberBacked() else false;
+        const batch_row_projection = if (selected_dense) |entry| !chunk_backed_for_filter and entry.embedding_names.len == 0 else false;
         const member_mode_for_filter = identity_prefix_filter.req.return_mode == .member or identity_prefix_filter.req.return_mode == .chunk;
         const suppress_dense_doc_num_filter = chunk_backed_for_filter and member_mode_for_filter;
         var algebraic_filter = if (suppress_dense_doc_num_filter)
@@ -59154,6 +59162,7 @@ pub const DB = struct {
             algebraic_filter.req.exclusion_text = null;
         }
         try self.proveVectorSearchAccessPath(algebraic_filter.req.index_name, .dense_vector, hasNativeDocIdConstraints(algebraic_filter.req));
+        const prepare_ns = platform_time.monotonicNs() - prepare_start;
         const profiled = db_query_search.searchDenseProfiled(alloc, algebraic_filter.req, dense, .{
             .filter_candidate_presence = true,
             .ctx = self,
@@ -59176,12 +59185,13 @@ pub const DB = struct {
             .live_filter_doc_set = liveFilterDocSetCallback,
             .nonvisible_doc_set = nonVisibleDocSetCallback,
             .load_projected_document = loadRequiredProjectedSearchDocumentCallback,
+            .load_projected_documents = if (batch_row_projection) loadProjectedSearchDocumentManyCallback else null,
             .hbc_search = hbcSearchCallback,
             .hbc_search_profiled = hbcSearchProfiledCallback,
             .exact_dense_search = exactDenseSearchCallback,
             .postprocess = postprocessVectorSearchResultCallback,
         });
-        return profiled catch |err| {
+        var measured = profiled catch |err| {
             if (err == error.IndexNotFound) {
                 const index_configs = self.listIndexes(alloc) catch |list_err| {
                     std.log.err("dense profiled search missing index requested={s} list_err={s}", .{
@@ -59204,6 +59214,8 @@ pub const DB = struct {
             }
             return err;
         };
+        measured.profile.request_prepare_ns = prepare_ns;
+        return measured;
     }
 
     pub fn searchSparse(self: *DB, alloc: Allocator, req: types.SearchRequest, sparse: types.SparseKnnQuery) !types.SearchResult {
@@ -160627,6 +160639,133 @@ test "document write progresses while vector writer waits for WAL capacity" {
     defer hits.deinit();
     try std.testing.expectEqual(@as(usize, 1), hits.hits.len);
     try std.testing.expectEqualStrings("vector", hits.hits[0].id);
+}
+
+test "filtered passage page projects top 100 with bounded source reads" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("passage-page");
+    defer tmp.cleanup();
+    const path = std.mem.span(tmp.path().ptr);
+    const opts: OpenOptions = .{ .start_optional_runtimes = false, .start_index_workers = false, .table_storage = .{ .dense_embeddings = .vector_store } };
+    {
+        var seed = try DB.open(a, path, opts);
+        defer seed.close();
+        try seed.setSchemaJson(a,
+            \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+        );
+        try seed.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+        try seed.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"l2_squared\",\"external\":true}" });
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var writes: [256]types.BatchWrite = undefined;
+        for (&writes, 0..) |*w, i| {
+            const key = try std.fmt.allocPrint(scratch, "doc-{d}", .{i});
+            var vector: [768]f32 = @splat(0);
+            vector[0] = @floatFromInt(i);
+            vector[1] = 1;
+            w.* = .{ .key = key, .value = try std.json.Stringify.valueAlloc(scratch, .{
+                .tenant = @as([]const u8, if (i % 2 == 0) "archive" else "other"),
+                .page = key,
+                .retention_years = @as(u32, if (i % 16 == 0) 1 else 7),
+                .body = "private text",
+                ._embeddings = .{ .vec = &vector },
+            }, .{}) };
+        }
+        try seed.batch(.{ .writes = &writes, .sync_level = .write });
+        try seed.runUntilIdle();
+    }
+    // Evict only clean files belonging to this fixture. Database open may
+    // subsequently warm metadata; other processes keep their page caches.
+    if (builtin.os.tag == .linux) {
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, path, .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        var walker = try dir.walk(a);
+        defer walker.deinit();
+        while (try walker.next(std.testing.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const file = try dir.openFile(std.testing.io, entry.path, .{});
+            defer file.close(std.testing.io);
+            try file.sync(std.testing.io);
+            try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
+        }
+    }
+    var db = try DB.open(a, path, opts);
+    defer db.close();
+    const Reader = struct {
+        db: *DB,
+        gate: *std.Io.Event,
+        target: usize,
+        err: ?anyerror = null,
+        elapsed: u64 = 0,
+        prepare: u64 = 0,
+        inner: u64 = 0,
+        projection: u64 = 0,
+        fn run(r: *@This()) void {
+            r.gate.waitUncancelable(std.testing.io);
+            r.check() catch |err| {
+                r.err = err;
+            };
+        }
+        fn check(r: *@This()) !void {
+            const started = platform_time.monotonicNs();
+            var vector: [768]f32 = @splat(0);
+            vector[0] = @floatFromInt(r.target);
+            vector[1] = 1;
+            var result = try r.db.searchWithDenseProfile(std.testing.allocator, .{
+                .index_name = "vec",
+                .primary_text_index_name = "text",
+                .limit = 100,
+                .filter_query_json = "{\"conjuncts\":[{\"term\":{\"tenant\":\"archive\"}},{\"numeric_range\":{\"field\":\"retention_years\",\"min\":7,\"inclusive_min\":true}}]}",
+                .fields = &.{"page"},
+                .include_all_fields = false,
+                .profile = true,
+                .dense = .{ .vector = &vector, .k = 100 },
+            });
+            r.elapsed = platform_time.monotonicNs() - started;
+            defer result.result.deinit();
+            const profile = result.dense_profile orelse return error.MissingDenseProfile;
+            try std.testing.expect(profile.db_request_ns >= profile.total_ns);
+            r.prepare = profile.request_prepare_ns;
+            r.inner = profile.total_ns;
+            r.projection = profile.load_projected_document_ns;
+            try std.testing.expectEqual(@as(usize, 100), result.result.hits.len);
+            var next: usize = r.target;
+            for (result.result.hits) |hit| {
+                if (next % 16 == 0) next = if (r.target == 0) next + 2 else next - 2;
+                var buf: [24]u8 = undefined;
+                const expected = try std.fmt.bufPrint(&buf, "doc-{d}", .{next});
+                next = if (r.target == 0) next + 2 else next - 2;
+                try std.testing.expectEqualStrings(expected, hit.id);
+                const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, hit.stored_data orelse return error.MissingPageProjection, .{});
+                defer parsed.deinit();
+                try std.testing.expectEqual(@as(usize, 1), parsed.value.object.count());
+                try std.testing.expectEqualStrings(expected, parsed.value.object.get("page").?.string);
+            }
+            try std.testing.expectEqual(@as(u64, 1), profile.projected_document_batches);
+        }
+    };
+    var gate: std.Io.Event = .unset;
+    var readers: [8]Reader = undefined;
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    {
+        defer {
+            gate.set(std.testing.io);
+            for (threads[0..spawned]) |t| t.join();
+        }
+        for (&readers, &threads, 0..) |*reader, *t, i| {
+            reader.* = .{ .db = &db, .gate = &gate, .target = if (i % 2 == 0) 0 else 254 };
+            t.* = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Reader.run, .{reader});
+            spawned += 1;
+        }
+    }
+    var slowest = readers[0];
+    for (readers) |r| {
+        if (r.err) |err| return err;
+        if (r.elapsed > slowest.elapsed) slowest = r;
+    }
+    std.debug.print("PASSAGE_PAGE callers=8 hits=100 db_ns={d} prepare_ns={d} dense_ns={d} projection_ns={d}\n", .{ slowest.elapsed, slowest.prepare, slowest.inner, slowest.projection });
 }
 
 test "source vector checkpoint serves filtered dense reads and retries snapshot replacement independently" {
