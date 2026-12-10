@@ -137,5 +137,191 @@
       "first_commit_monotonic_ns": 1971042512915000,
       "first_visible_ns": 148960894000
     }
-  }
+  },
+  "additional_screens": {
+    "ordered-medium-profile": {
+      "host": "stinkbug.local",
+      "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+      "runs": [
+        {
+          "prompt": "medium",
+          "arm": "medium-bracket",
+          "exact": true,
+          "prefill_ms": 919,
+          "decode_ms": 431,
+          "fresh_s": 1.6062451669713482,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "ordered-long",
+          "exact": true,
+          "prefill_ms": 995,
+          "decode_ms": 429,
+          "fresh_s": 1.8440043339505792,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "ordered-matrix",
+          "exact": true,
+          "prefill_ms": 994,
+          "decode_ms": 430,
+          "fresh_s": 1.887532457942143,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "medium-bracket-2",
+          "exact": true,
+          "prefill_ms": 917,
+          "decode_ms": 430,
+          "fresh_s": 1.7841806660871953,
+          "first_difference": null
+        }
+      ]
+    },
+    "attention-contiguous": {
+      "host": "stinkbug.local",
+      "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+      "runs": [
+        {
+          "prompt": "medium",
+          "arm": "attn-control-a",
+          "exact": true,
+          "prefill_ms": 920,
+          "decode_ms": 418,
+          "fresh_s": 1.661478416994214,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "attention-contiguous",
+          "exact": true,
+          "prefill_ms": 920,
+          "decode_ms": 430,
+          "fresh_s": 6.0907690830063075,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "attn-control-b",
+          "exact": true,
+          "prefill_ms": 917,
+          "decode_ms": 431,
+          "fresh_s": 5.981768000056036,
+          "first_difference": null
+        }
+      ]
+    },
+    "dense-order": {
+      "host": "stinkbug.local",
+      "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+      "runs": [
+        {
+          "prompt": "medium",
+          "arm": "dense-order-control-a",
+          "exact": true,
+          "prefill_ms": 920,
+          "decode_ms": 431,
+          "fresh_s": 1.7979005000088364,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "dense-order",
+          "exact": true,
+          "prefill_ms": 974,
+          "decode_ms": 431,
+          "fresh_s": 6.354991582920775,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "dense-order-control-b",
+          "exact": true,
+          "prefill_ms": 917,
+          "decode_ms": 432,
+          "fresh_s": 6.026079250033945,
+          "first_difference": null
+        }
+      ]
+    },
+    "select-full": {
+      "host": "stinkbug.local",
+      "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+      "runs": [
+        {
+          "prompt": "medium",
+          "arm": "sel-base-a",
+          "exact": true,
+          "prefill_ms": 920,
+          "decode_ms": 6356,
+          "fresh_s": 7.5310272090137005,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "sel-fast",
+          "exact": true,
+          "prefill_ms": 919,
+          "decode_ms": 6261,
+          "fresh_s": 11.972971457988024,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "sel-base-b",
+          "exact": true,
+          "prefill_ms": 924,
+          "decode_ms": 6370,
+          "fresh_s": 12.019416707917117,
+          "first_difference": null
+        }
+      ]
+    },
+    "pair-unroll": {
+      "host": "stinkbug.local",
+      "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+      "runs": [
+        {
+          "prompt": "medium",
+          "arm": "pair-control-a",
+          "exact": true,
+          "prefill_ms": 919,
+          "decode_ms": 430,
+          "fresh_s": 1.6460237500723451,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "pair-unroll4",
+          "exact": true,
+          "prefill_ms": 922,
+          "decode_ms": 430,
+          "fresh_s": 6.1068251670803875,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "pair-unroll16",
+          "exact": true,
+          "prefill_ms": 949,
+          "decode_ms": 431,
+          "fresh_s": 6.135354125057347,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "pair-control-b",
+          "exact": true,
+          "prefill_ms": 918,
+          "decode_ms": 431,
+          "fresh_s": 6.205043833004311,
+          "first_difference": null
+        }
+      ]
+    }
+  },
+  "additional_screens_method": "Stinkbug, 870 input IDs and resident weights. The Q4 unroll, dense MMA synchronization, contiguous attention and route selector trials substituted only the target shader body. The ordered long-profile trial used the packaged switches. The selector ran to 512 outputs and the remaining candidates to 32. Compile/interception cost affects fresh time."
 }
