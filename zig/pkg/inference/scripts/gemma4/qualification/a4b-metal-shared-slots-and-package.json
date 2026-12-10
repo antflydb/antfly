@@ -448,21 +448,34 @@
     ]
   },
   "packaged_decode_trace": {
-    "scope": "Stinkbug, last 24 complete decode command buffers from 870/32. Same GPU observer with separate encoders. Means over encoder tick intervals in ms per generated step. End-to-end timings use uninstrumented runs.",
+    "scope": "Stinkbug, last 24 complete 646-dispatch decode command buffers from 870/32. Excludes auxiliary buffers. Means over encoder ticks in ms per step. Separate encoders increase instrumentation overhead.",
     "control": {
-      "command_buffer_median": 14.277,
-      "router_linear": 0.719
+      "command_buffer_median": 14.3408,
+      "router_linear": 0.8216
     },
     "packaged": {
-      "command_buffer_median": 13.702,
-      "router_linear": 0.282,
-      "routed_expert_chain": 2.376,
-      "vocabulary_head_with_norm_and_argmax": 1.413,
-      "small_dense_q4": 1.057,
-      "qkv": 0.851,
-      "local_attention_including_merge": 0.761,
-      "paired_activation_projection": 0.749,
-      "router_selection": 0.517
+      "command_buffer_median": 13.7475,
+      "operation_ms": {
+        "antfly_q4_0_linear_id_a4b_gate_up + antfly_moe_merged_gate_up_activation + antfly_q4_0_linear_id_a4b_down + antfly_moe_slot_reduce": 2.7163,
+        "antfly_apply_rms_norm_1x_reduce + antfly_q6_k_linear_1x_reduce_nbodd_nr4_nsg1 + antfly_argmax_logits_partials + antfly_argmax_logits_reduce_tg": 1.6145,
+        "antfly_q4_0_linear_1x_reduce_small": 1.2114,
+        "antfly_q4_0_qkv_mmv_2q1k1v": 0.9718,
+        "antfly_paged_gqa_f16_pair_hd256_sg2 + antfly_paged_attention_kv_decode_gqa_split_reduce": 0.8697,
+        "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4": 0.8546,
+        "antfly_moe_route_select_tg_register": 0.5909,
+        "antfly_q4_0_linear_1x_reduce": 0.5316,
+        "antfly_apply_head_rms_rope": 0.373,
+        "antfly_apply_linear_1x_reduce": 0.3231,
+        "antfly_apply_parallel_ffn_post_residual_simd4": 0.2701,
+        "antfly_paged_attention_kv_decode_gqa_split_stage + antfly_paged_attention_kv_decode_gqa_split_reduce": 0.2634,
+        "antfly_apply_rms_norm_1x_reduce": 0.2399,
+        "antfly_apply_rms_norm_add_scale_simd4": 0.2075,
+        "antfly_apply_rms_norm_rows_triple_simd4_reduce": 0.1494,
+        "antfly_paged_f16_kv_seed": 0.1037,
+        "antfly_apply_rms_norm_rows_simd4_reduce": 0.0902,
+        "antfly_apply_scale_1x": 0.0643,
+        "antfly_q6_k_get_rows + antfly_apply_scale_1x": 0.0044
+      }
     }
   },
   "matched_command_buffers": {
@@ -548,7 +561,8 @@
       "tied_q6_head": 1.527,
       "expert_gate_up": 1.56,
       "expert_down": 0.87,
-      "expert_geglu": 0.112
+      "expert_geglu": 0.112,
+      "norm_plus_top8_selection": 0.155
     },
     "pinned_trace_sha256": {
       "attention": "0cb4449c6abc55426239c0882de5fbfe47e3529878d13e6eeef118a948ee178a",
