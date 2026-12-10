@@ -156,6 +156,8 @@ class LifecycleProbes:
                         raise ValueError("invalid sequence")
                     sequence_samples += 1
                 except Exception as exc:
+                    if isinstance(exc, HTTPError):
+                        exc.close()
                     seq = dict(status_error=type(exc).__name__)
                 sampled = time.monotonic()
                 if sampled >= deadline:
