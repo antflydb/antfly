@@ -1113,8 +1113,9 @@ pub const RelativeScoreRows = struct {
         const q = std.math.cast(u32, queries) orelse return null;
         const k = std.math.cast(u32, keys) orelse return null;
         const h = std.math.cast(u32, heads) orelse return null;
-        if (q == 0 or k == 0 or h == 0) return null;
+        if (q == 0 or k == 0 or h == 0 or k > std.math.maxInt(u32) - 31) return null;
         const rows = std.math.mul(u32, h, q) catch return null;
+        if (rows > std.math.maxInt(u32) / 32) return null;
         const relative_width = std.math.add(u32, k, q - 1) catch return null;
         _ = std.math.mul(u32, rows, relative_width) catch return null;
         return .{ .heads = h, .queries = q, .keys = k, .relative_width = relative_width, .rows = rows };

@@ -249,11 +249,11 @@ pub const Model = struct {
             .compute = opened.compute,
             .host_decoder = decoder,
             .weight_bytes = opened.weight_bytes + if (decoder) |host| host.weight_bytes else 0,
-            .positions = .{ .allocator = allocator },
+            .positions = .{ .allocator = allocator, .max_bytes = if (backend == .native) 256 << 20 else 96 << 20 },
             .profile_sections = profile_sections,
         };
         errdefer model.convolutions.deinit(&model.compute, allocator);
-        errdefer model.positions.deinit();
+        errdefer model.positions.deinit(&model.compute);
         if (backend == .native) model.warmUp() catch {} else try model.warmUp();
         return model;
     }
@@ -383,7 +383,7 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         self.convolutions.deinit(&self.compute, self.allocator);
-        self.positions.deinit();
+        self.positions.deinit(&self.compute);
         if (self.host_decoder) |host| host.owner.deinit(self.allocator, host.compute);
         self.backend_owner.deinit(self.allocator, self.compute);
         self.vocab.deinit();
@@ -418,7 +418,7 @@ pub const Model = struct {
             var features = try features_mod.compute(self.allocator, self.config, piece);
             defer features.deinit(self.allocator);
             timing.features_ns += platform.time.monotonicNs() -| feature_start;
-            const positions = if (self.backend_owner == .native) &self.positions else null;
+            const positions = &self.positions;
             const decoder_cb = if (self.host_decoder) |*host| &host.compute else null;
             var transcript = try parakeet_arch.transcribeFeatures(cb, self.allocator, self.config, features.data, features.frames, positions, &self.convolutions, self.profile_sections, decoder_cb);
             defer transcript.deinit(self.allocator);

@@ -58925,7 +58925,7 @@ int antfly_metal_decode_runtime_relative_score_softmax_f32(
     if (runtime == NULL || output_handle == NULL || content_handle == NULL || relative_handle == NULL) return -1;
     id<MTLComputePipelineState> pipeline = runtime->relative_score_softmax_pipeline;
     if (pipeline == nil || pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < 128) return -2;
-    if (rows == 0 || queries == 0 || keys == 0) return -3;
+    if (rows == 0 || rows > UINT32_MAX / 32u || queries == 0 || keys == 0 || keys > UINT32_MAX - 31u) return -3;
     const uint64_t relative_width = (uint64_t)queries + keys - 1u;
     if (relative_width > UINT32_MAX / rows) return -3;
     @autoreleasepool {

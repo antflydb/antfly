@@ -54907,6 +54907,17 @@ test "LightOnOCR3 streaming topology validates configured frame count and one ar
     try std.testing.expectEqual(@as(u64, 3), stats[2]);
 }
 
+test "Metal relative score softmax matches the rectangular row oracle" {
+    if (!build_options.enable_metal or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var store = testMetalWeightStoreInit(a);
+    defer store.lazy_weights.deinit(a);
+    var compute = try MetalCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    try @import("relative_score_softmax_test.zig").check(&cb);
+}
+
 test "LightOnOCR3 strict resident vision rejects fallbacks and restores ordinary execution" {
     if (!build_options.enable_metal or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;

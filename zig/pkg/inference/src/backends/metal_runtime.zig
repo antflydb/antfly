@@ -6903,7 +6903,10 @@ pub fn decoderRuntimeRelativeScoreSoftmaxF32(self: anytype, content: MetalTensor
     if (content.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime)) or
         relative.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
     const count = @as(usize, geometry.rows) * geometry.keys;
-    var output = try MetalTensor.deviceAllocate(runtime, count * @sizeOf(f32), .private, content.shape());
+    const bytes = count * @sizeOf(f32);
+    const relative_bytes = @as(usize, geometry.rows) * geometry.relative_width * @sizeOf(f32);
+    if (content.deviceByteLen() != bytes or relative.deviceByteLen() != relative_bytes) return error.InvalidShape;
+    var output = try MetalTensor.deviceAllocate(runtime, bytes, .private, content.shape());
     errdefer output.deinit();
     var mass = if (publish_mass) try MetalTensor.deviceAllocate(runtime, @as(usize, geometry.rows) * @sizeOf(f32), .private, &.{ @intCast(geometry.heads), @intCast(geometry.queries) }) else null;
     errdefer if (mass) |*tensor| tensor.deinit();

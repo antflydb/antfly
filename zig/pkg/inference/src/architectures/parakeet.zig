@@ -262,55 +262,54 @@ pub fn relativePositions(allocator: std.mem.Allocator, t: usize, dim: usize) ![]
     return out;
 }
 
-/// Per-layer relative-position projections `relative_k_proj(positions)`
-/// kept across transcriptions. They depend only on the frame count, and the
-/// rows for `T` frames are the centre rows of those for any longer input,
-/// so one projection at the longest input seen serves every shorter one.
+/// One resident projection per layer. The table for a shorter request is the
+/// center of the cached longer table, on the same backend as the encoder.
 pub const PositionCache = struct {
     allocator: std.mem.Allocator,
-    /// Largest cached projection size; longer inputs project per call.
     max_bytes: usize = 256 << 20,
     frames: usize = 0,
-    /// `[2 * frames - 1, hidden]` per layer; empty until that layer runs.
-    layers: [][]f32 = &.{},
+    layers: []?CT = &.{},
 
-    pub fn deinit(self: *PositionCache) void {
-        self.clear();
-    }
-
-    fn clear(self: *PositionCache) void {
-        for (self.layers) |layer| self.allocator.free(layer);
+    pub fn deinit(self: *PositionCache, cb: *const ComputeBackend) void {
+        for (self.layers) |layer| if (layer) |value| cb.free(value);
         self.allocator.free(self.layers);
         self.layers = &.{};
         self.frames = 0;
     }
 
-    /// Make room for `t` frames over `layers` layers. False when `t`
-    /// frames exceed the budget and must be projected per call.
-    fn reserve(self: *PositionCache, t: usize, layers: usize, dim: usize) !bool {
+    fn reserve(self: *PositionCache, cb: *const ComputeBackend, t: usize, layers: usize, dim: usize) !bool {
         if (t <= self.frames and self.layers.len == layers) return true;
-        const bytes = std.math.mul(usize, (2 * t - 1) * dim * @sizeOf(f32), layers) catch return false;
-        if (bytes > self.max_bytes) return false;
-        self.clear();
-        const slots = try self.allocator.alloc([]f32, layers);
-        for (slots) |*slot| slot.* = &.{};
+        const per_frame = std.math.mul(usize, dim, @sizeOf(f32)) catch return false;
+        const all_layers = std.math.mul(usize, per_frame, layers) catch return false;
+        if (t == 0 or all_layers == 0) return false;
+        const available_rows = self.max_bytes / all_layers;
+        const max_frames = available_rows / 2 + available_rows % 2;
+        if (t > max_frames) return false;
+        const capacity = switch (cb.kind()) {
+            .cuda, .metal => @min(max_frames, std.mem.alignForward(usize, t, 64)),
+            else => t,
+        };
+        const slots = try self.allocator.alloc(?CT, layers);
+        @memset(slots, null);
+        self.deinit(cb);
         self.layers = slots;
-        self.frames = t;
+        self.frames = capacity;
         return true;
     }
 
-    /// Whether a projection of `t` frames may fill `layer`. Only one made at
-    /// the cache's own size can, so slicing by `frames` stays in bounds even
-    /// after an earlier input stopped partway and left layers empty.
-    fn accepts(self: *const PositionCache, layer: usize, t: usize) bool {
-        return t == self.frames and self.layers[layer].len == 0;
+    fn rows(self: *const PositionCache, cb: *const ComputeBackend, layer: usize, t: usize, dim: usize) !?PositionProjection {
+        const value = self.layers[layer] orelse return null;
+        if (t == self.frames) return .{ .tensor = value, .owned = false };
+        return .{ .tensor = try cb.sliceRows2D(self.allocator, value, self.frames - t, 2 * t - 1, dim), .owned = true };
     }
+};
 
-    /// Cached rows for `t` frames, or null when the layer is not filled yet.
-    fn rows(self: *const PositionCache, layer: usize, t: usize, dim: usize) ?[]const f32 {
-        const values = self.layers[layer];
-        if (values.len == 0) return null;
-        return values[(self.frames - t) * dim ..][0 .. (2 * t - 1) * dim];
+const PositionProjection = struct {
+    tensor: CT,
+    owned: bool,
+
+    fn deinit(self: PositionProjection, cb: *const ComputeBackend) void {
+        if (self.owned) cb.free(self.tensor);
     }
 };
 
@@ -388,7 +387,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     // 2. Relative positions, shared by every layer, projected per layer
     // unless the cache already holds that layer's projection.
     var cache: ?*PositionCache = position_cache;
-    if (cache) |value| if (!try value.reserve(t, config.num_hidden_layers, d)) {
+    if (cache) |value| if (!try value.reserve(cb, t, config.num_hidden_layers, d)) {
         cache = null;
     };
     var positions = Positions{ .cache = cache, .t = t, .dim = d };
@@ -399,10 +398,13 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     // the full encoder. The first run fills the immutable convolution cache
     // outside a frame because folding needs host readback.
     const layers_per_frame = 4;
-    const batch_commands = cb.kind() == .metal and t <= relative_attention_key_tile and sections == null and
+    const batch_commands = cb.kind() == .metal and sections == null and
         if (convolution_cache) |value| value.ready(config.num_hidden_layers) else false;
-    if (batch_commands) try positions.ensureTable(cb, allocator);
+    if (batch_commands and (cache == null or std.mem.indexOfScalar(?CT, cache.?.layers, null) != null)) {
+        try positions.ensureTable(cb, allocator);
+    }
     var frame = false;
+    positions.command_frame = if (batch_commands) &frame else null;
     errdefer if (frame) cb.decoderRuntimeCancelFrame() catch {};
     for (0..config.num_hidden_layers) |layer| {
         if (batch_commands and layer % layers_per_frame == 0) {
@@ -428,6 +430,7 @@ const Positions = struct {
     t: usize,
     dim: usize,
     table: ?CT = null,
+    command_frame: ?*bool = null,
 
     fn deinit(self: *Positions, cb: *const ComputeBackend) void {
         if (self.table) |table| cb.free(table);
@@ -435,22 +438,22 @@ const Positions = struct {
 
     fn ensureTable(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator) !void {
         if (self.table != null) return;
-        const host = try relativePositions(allocator, self.t, self.dim);
+        const frames = if (self.cache) |cache| cache.frames else self.t;
+        const host = try relativePositions(allocator, frames, self.dim);
         defer allocator.free(host);
-        self.table = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(host, &shapeI32(.{ 2 * self.t - 1, self.dim })));
+        self.table = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(host, &shapeI32(.{ 2 * frames - 1, self.dim })));
     }
 
-    fn projected(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator, w: *Weights, layer: usize) !CT {
-        const p = 2 * self.t - 1;
-        const shape = shapeI32(.{ p, self.dim });
-        if (self.cache) |cache| if (cache.rows(layer, self.t, self.dim)) |values| return cb.fromFloat32Shape(values, &shape);
+    fn projected(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator, w: *Weights, layer: usize) !PositionProjection {
+        if (self.cache) |cache| if (try cache.rows(cb, layer, self.t, self.dim)) |cached| return cached;
         try self.ensureTable(cb, allocator);
-        const r = try w.linear(self.table.?, p, self.dim, self.dim, false, "encoder.layers.{d}.self_attn.relative_k_proj", .{layer});
-        errdefer cb.free(r);
-        if (self.cache) |cache| if (cache.accepts(layer, self.t)) {
-            cache.layers[layer] = try cb.toFloat32(r, cache.allocator);
-        };
-        return r;
+        const frames = if (self.cache) |cache| cache.frames else self.t;
+        const r = try w.linear(self.table.?, 2 * frames - 1, self.dim, self.dim, false, "encoder.layers.{d}.self_attn.relative_k_proj", .{layer});
+        if (self.cache) |cache| {
+            cache.layers[layer] = r;
+            return (try cache.rows(cb, layer, self.t, self.dim)).?;
+        }
+        return .{ .tensor = r, .owned = true };
     }
 };
 
@@ -522,8 +525,9 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     defer cb.free(q);
     defer cb.free(k);
     defer cb.free(v);
-    const r = try positions.projected(cb, allocator, w, layer);
-    defer cb.free(r);
+    const projection = try positions.projected(cb, allocator, w, layer);
+    defer projection.deinit(cb);
+    const r = projection.tensor;
 
     // Metal's lazy weight handles pin checkpoint storage and cannot be
     // reshaped into independent aliases. Materialize them before flattening.
@@ -550,7 +554,7 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
         return w.linear(fused, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
     }
     const context = switch (cb.kind()) {
-        .cuda, .metal => try relativeAttentionBatched(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, if (span) |*value| value else null),
+        .cuda, .metal => try relativeAttentionBatched(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, if (span) |*value| value else null, positions.command_frame),
         else => blk: {
             const position = try positionBias(cb, allocator, q_v, r, t, heads, head_dim);
             defer cb.free(position);
@@ -574,13 +578,13 @@ const relative_attention_key_tile = 512;
 
 /// Small inputs use one vendor batch. With longer sequences, bound both
 /// score dimensions and combine key tiles with an online softmax.
-fn relativeAttentionBatched(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, span: ?*Clock.Span) !CT {
+fn relativeAttentionBatched(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, span: ?*Clock.Span, command_frame: ?*bool) !CT {
     const queries = if (t <= 384) t else 128;
     const keys = @min(t, relative_attention_key_tile);
-    return relativeAttentionTiled(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, queries, keys, span);
+    return relativeAttentionTiled(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, queries, keys, span, command_frame);
 }
 
-fn relativeAttentionTiled(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, query_tile: usize, key_tile: usize, span: ?*Clock.Span) !CT {
+fn relativeAttentionTiled(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, query_tile: usize, key_tile: usize, span: ?*Clock.Span, command_frame: ?*bool) !CT {
     const k_heads = try headMajor(cb, k, t, heads, head_dim);
     defer cb.free(k_heads);
     const v_heads = try headMajor(cb, v, t, heads, head_dim);
@@ -591,7 +595,7 @@ fn relativeAttentionTiled(cb: *const ComputeBackend, allocator: std.mem.Allocato
     var start: usize = 0;
     while (start < t) {
         const queries = @min(query_tile, t - start);
-        const rows = try relativeQueryTile(cb, allocator, q_u, q_v, k_heads, v_heads, r, t, heads, head_dim, start, queries, key_tile, span);
+        const rows = try relativeQueryTile(cb, allocator, q_u, q_v, k_heads, v_heads, r, t, heads, head_dim, start, queries, key_tile, span, command_frame);
         if (context) |previous| {
             defer cb.free(rows);
             context = try cb.concatRows2D(allocator, previous, rows, start, queries, output_dim);
@@ -612,10 +616,10 @@ const RelativeTile = struct {
     }
 };
 
-fn relativeQueryTile(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, start: usize, queries: usize, key_tile: usize, span: ?*Clock.Span) !CT {
-    const qu = try sliceRowHeads(cb, q_u, start, queries, t, heads, head_dim);
+fn relativeQueryTile(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, start: usize, queries: usize, key_tile: usize, span: ?*Clock.Span, command_frame: ?*bool) !CT {
+    const qu = try sliceRowHeads(cb, allocator, q_u, start, queries, t, heads, head_dim);
     defer cb.free(qu);
-    const qv = try sliceRowHeads(cb, q_v, start, queries, t, heads, head_dim);
+    const qv = try sliceRowHeads(cb, allocator, q_v, start, queries, t, heads, head_dim);
     defer cb.free(qv);
     const query_shape = shapeI64(.{ heads, queries, head_dim });
     var running: ?RelativeTile = null;
@@ -624,7 +628,8 @@ fn relativeQueryTile(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_
     while (next_key < t) {
         // Metal commands retain their buffers until submission. Complete each
         // key tile before accumulating the next one's score intermediates.
-        var frame = cb.kind() == .metal and key_tile < t and span == null and try cb.decoderRuntimeBeginFrame();
+        const outer = if (command_frame) |active| active.* else false;
+        var frame = !outer and cb.kind() == .metal and key_tile < t and span == null and try cb.decoderRuntimeBeginFrame();
         errdefer if (frame) cb.decoderRuntimeCancelFrame() catch {};
         if (frame) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
         const keys = @min(key_tile, t - next_key);
@@ -634,11 +639,17 @@ fn relativeQueryTile(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_
             running = try mergeRelativeTiles(cb, previous, tile, heads, queries, head_dim);
             previous.deinit(cb);
         } else running = tile;
+        next_key += keys;
         if (frame) {
             try cb.decoderRuntimeSubmitAndWaitFrame();
             frame = false;
+        } else if (outer and key_tile < t and (next_key < t or start + queries < t)) {
+            const active = command_frame.?;
+            try cb.decoderRuntimeSubmitAndWaitFrame();
+            active.* = false;
+            active.* = try cb.decoderRuntimeBeginFrame();
+            if (active.*) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
         }
-        next_key += keys;
     }
     const result = running orelse return error.InvalidShape;
     const rows = try cb.primTranspose(result.context, &.{ 1, 0, 2 }, &query_shape);
@@ -657,7 +668,7 @@ fn relativeKeyTile(cb: *const ComputeBackend, allocator: std.mem.Allocator, qu: 
     const score_shape = shapeI64(.{ heads, queries, keys });
     const softmax = blk: {
         const raw = position: {
-            const positions = try sliceRowHeads(cb, r, rel_start, rel_count, 2 * t - 1, heads, head_dim);
+            const positions = try sliceRowHeads(cb, allocator, r, rel_start, rel_count, 2 * t - 1, heads, head_dim);
             defer cb.free(positions);
             break :position try cb.primDotGeneral(qv, positions, &query_shape, &shapeI64(.{ heads, rel_count, head_dim }), &.{2}, &.{2}, &.{0}, &.{0});
         };
@@ -758,10 +769,10 @@ fn scaleAttentionRows(cb: *const ComputeBackend, context: CT, weights: CT, heads
     return cb.multiply(context, broadcast);
 }
 
-fn sliceRowHeads(cb: *const ComputeBackend, input: CT, start: usize, rows: usize, total: usize, heads: usize, head_dim: usize) !CT {
+fn sliceRowHeads(cb: *const ComputeBackend, allocator: std.mem.Allocator, input: CT, start: usize, rows: usize, total: usize, heads: usize, head_dim: usize) !CT {
     if (start == 0 and rows == total) return headMajor(cb, input, total, heads, head_dim);
     const width = heads * head_dim;
-    const sliced = try cb.primSlice(input, &shapeI64(.{ start, 0 }), &shapeI64(.{ start + rows, width }), &.{ 1, 1 }, &shapeI64(.{ total, width }));
+    const sliced = try cb.sliceRows2D(allocator, input, start, rows, width);
     defer cb.free(sliced);
     return headMajor(cb, sliced, rows, heads, head_dim);
 }
@@ -1395,7 +1406,7 @@ test "parakeet batched relative shift matches per-head reference" {
         const want_values = try cb.toFloat32(want, a);
         defer a.free(want_values);
         for ([_][2]usize{ .{ t, t }, .{ 3, t }, .{ 3, 4 } }) |tile| {
-            const got = try relativeAttentionTiled(&cb, a, q, q, q, q, r, t, heads, width, tile[0], tile[1], null);
+            const got = try relativeAttentionTiled(&cb, a, q, q, q, q, r, t, heads, width, tile[0], tile[1], null, null);
             defer cb.free(got);
             const got_values = try cb.toFloat32(got, a);
             defer a.free(got_values);
@@ -1405,35 +1416,35 @@ test "parakeet batched relative shift matches per-head reference" {
     }
 }
 
-test "position cache serves shorter inputs from the centre rows of a longer projection" {
+test "position cache preserves resident shorter views and its byte budget" {
     const a = std.testing.allocator;
+    const native = @import("../ops/native_compute.zig");
+    var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    defer store.deinitOwned();
+    var compute = native.NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
     var cache = PositionCache{ .allocator = a };
-    defer cache.deinit();
-    try std.testing.expect(try cache.reserve(5, 2, 4));
-    try std.testing.expect(cache.rows(0, 5, 4) == null);
-    cache.layers[1] = try relativePositions(a, 5, 4);
-    try std.testing.expect(try cache.reserve(3, 2, 4));
+    defer cache.deinit(&cb);
+    try std.testing.expect(try cache.reserve(&cb, 5, 2, 4));
+    try std.testing.expect(try cache.rows(&cb, 0, 5, 4) == null);
+    const long = try relativePositions(a, 5, 4);
+    defer a.free(long);
+    cache.layers[1] = try cb.fromFloat32Shape(long, &.{ 9, 4 });
+    const entire = (try cache.rows(&cb, 1, 5, 4)).?;
+    try std.testing.expect(!entire.owned);
+    try std.testing.expectEqual(cache.layers[1], entire.tensor);
+
+    try std.testing.expect(try cache.reserve(&cb, 3, 2, 4));
+    const slice = (try cache.rows(&cb, 1, 3, 4)).?;
+    defer slice.deinit(&cb);
+    const values = try cb.toFloat32(slice.tensor, a);
+    defer a.free(values);
     const short = try relativePositions(a, 3, 4);
     defer a.free(short);
-    try std.testing.expectEqualSlices(f32, short, cache.rows(1, 3, 4).?);
-    cache.max_bytes = 0;
-    try std.testing.expect(!try cache.reserve(6, 2, 4));
-    try std.testing.expectEqual(@as(usize, 5), cache.frames);
-}
+    try std.testing.expectEqualSlices(f32, short, values);
 
-test "position cache only takes projections made at its own size" {
-    const a = std.testing.allocator;
-    var cache = PositionCache{ .allocator = a };
-    defer cache.deinit();
-    // A 5-frame input filled layer 1, then stopped before layer 0.
-    try std.testing.expect(try cache.reserve(5, 2, 4));
-    try std.testing.expect(cache.accepts(1, 5));
-    cache.layers[1] = try relativePositions(a, 5, 4);
-    try std.testing.expect(!cache.accepts(1, 5));
-    // A shorter input projects layer 0 itself and must not store its 2*3-1
-    // rows where 2*5-1 are expected.
-    try std.testing.expect(try cache.reserve(3, 2, 4));
-    try std.testing.expect(!cache.accepts(0, 3));
-    try std.testing.expect(cache.rows(0, 3, 4) == null);
-    try std.testing.expect(cache.accepts(0, 5));
+    cache.max_bytes = 0;
+    try std.testing.expect(!try cache.reserve(&cb, 6, 2, 4));
+    try std.testing.expectEqual(@as(usize, 5), cache.frames);
 }

@@ -52823,6 +52823,18 @@ test "CUDA stage snapshot metadata OOM preserves real source before SDK allocati
     try std.testing.expectEqualSlices(f32, &.{ 1, -2, 3, 4 }, host);
 }
 
+test "CUDA relative score softmax matches the rectangular row oracle" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    var compute = CudaCompute.init(std.testing.allocator) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    if (compute.ctx.info.compute_major * 10 + compute.ctx.info.compute_minor < 75) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    try @import("../relative_score_softmax_test.zig").check(&cb);
+}
+
 test "CUDA dense seq2seq policy refuses wrong owner before context and leaves default F32" {
     var compute = metadataOnlyTestCompute();
     compute.capability_profile = .clipclap;
