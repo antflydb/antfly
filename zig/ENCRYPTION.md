@@ -20,11 +20,13 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Named embedded tables can replace both data keys in resumable pages and recover the resulting encrypted backup with the successor keys. Retained archives preserve the historical envelopes they need for recovery. [Named table rotation](#rotating-a-named-tables-wrapping-keys) | Qualify live IAM recovery and fleet-wide rotation. Qualify large managed-field migrations, extend migration to clustered owners and reconcile retained copies before retiring a key. |
 
 Three packaged cold-recovery cases passed with the complete-image
-validation reuse in `b08a904199`. Lite
-recovered with independent credentials after the writer and archive keys
-were removed. The directory case checked the retained envelope against its
-enrolled owner, and server restore read a portable table directly from
-authenticated ciphertext with the configured scratch path unavailable.
+validation reuse in `b08a904199` and with the borrowed batch payloads
+in `fc4aff6211`. Lite recovered with independent credentials after
+removal of the writer and archive keys. The directory case checked the
+retained envelope against its enrolled owner. Server restore recovered
+the table with scratch unavailable. A separate run on `fc4aff6211`
+rejected a wrong key, a modified terminator and a truncated terminator
+before creating the destination table or repository.
 [Portable recovery cases](e2e/antfly/test_encrypted_volume_recovery.py)
 
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
