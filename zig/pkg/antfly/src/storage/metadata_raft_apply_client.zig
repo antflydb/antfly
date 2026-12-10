@@ -1483,8 +1483,8 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection(Publication, self.alloc, group, .{ .native_restore_publication_plan = request });
     }
 
-    pub fn nativeRestorePublicationControl(self: *RaftApplyStore, group: u64, publication: @import("../metadata/native_primary_birth.zig").Publication, observe: bool) !void {
-        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_restore_publication_control = .{ .publication = publication, .observe = observe } });
+    pub fn nativeRestorePublicationControl(self: *RaftApplyStore, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_restore_publication_control = .{ .publication = serving, .observe = observe } });
         if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
