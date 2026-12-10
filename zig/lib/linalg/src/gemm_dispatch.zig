@@ -150,8 +150,8 @@ pub fn sgemmPanelsSelected(encoding: PanelEncoding, layout: PanelLayout, n_start
 /// multiples of it so every worker keeps full register tiles.
 pub fn transBPanelColumns() usize {
     if (comptime x86.enabled) switch (x86.selected()) {
-        .avx512 => return panels.PanelTile(16).nr,
-        .avx2 => return panels.PanelTile(8).nr,
+        .avx512 => return panels.PanelTile(16, 32).nr,
+        .avx2 => return panels.PanelTile(8, 16).nr,
         .portable => {},
     };
     return panels.panel_tile.nr;

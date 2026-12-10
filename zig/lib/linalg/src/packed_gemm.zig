@@ -123,19 +123,31 @@ pub const Encoding = enum(u8) {
 /// packed block, `block_columns` columns of B per packed block. One block
 /// of B (depth x block_columns f32, 256 KiB) lives on the calling thread's
 /// stack; A is read in place.
-pub fn PanelTile(comptime vector: usize) type {
+///
+/// The register tile follows the target's register file. Each k step holds
+/// `mr * panel_vectors` sums, `panel_vectors` vectors of B and one broadcast
+/// value of A, so six rows fill it: 6 x 2 + 2 + 1 = 15 of AVX2's 16 ymm, and
+/// 6 x 4 + 4 + 1 = 29 of the 32 zmm (AVX-512) or q (Neon) registers.
+pub fn PanelTile(comptime vector: usize, comptime registers: usize) type {
     return struct {
         pub const lanes = vector;
-        // AVX-512: 6 x 4 zmm accumulators; AVX2: 6 x 2 ymm. Measured at
-        // 16-750 rows, 1024-4096 columns and depths.
-        pub const panel_vectors = if (lanes == 16) 4 else 2;
+        // AVX-512 and AVX2 measured at 16-750 rows, 1024-4096 columns and
+        // depths. Neon's 6 x 4 awaits an Arm host sweep (cpu-gemm-vs-openblas.md).
+        // Targets without a known file (wasm, 8-lane vectors split over
+        // 128-bit registers) keep 4 or 6 rows by two vectors.
+        pub const panel_vectors = if (registers >= 32) 4 else 2;
         pub const nr = lanes * panel_vectors;
-        pub const mr = if (lanes >= 8) 6 else 4;
+        pub const mr = if (lanes >= 8 or registers >= 32) 6 else 4;
         pub const depth = 256;
         pub const block_columns = 256;
     };
 }
-pub const panel_tile = PanelTile(width);
+
+/// SIMD registers of the compiling target: 32 on AArch64 and AVX-512, else
+/// the 16 of SSE/AVX2 (wasm engines lower to those too).
+pub const vector_registers = if (builtin.cpu.arch == .aarch64 or
+    (builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx512f))) 32 else 16;
+pub const panel_tile = PanelTile(width, vector_registers);
 
 /// How B is stored for a panel GEMM over output columns.
 pub const Layout = enum(u8) {
