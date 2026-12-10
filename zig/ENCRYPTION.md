@@ -855,6 +855,11 @@ after activation leaves classical proof requests unable to advance
 bootstrap. Keep the verifier enrollments referenced by retained metadata
 and backups.
 
+The metadata regression admits legacy proofs before activation, verifies a
+hybrid proof against its enrolled verifier, and rejects classical proofs
+after replaying the requirement and installing a Raft snapshot. An older
+snapshot cannot remove the requirement. [Metadata recovery test](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+
 Include off-site backups and key-recovery copies in the same inventory.
 For each retained backup, identify its data-encryption algorithm, wrapping
 provider and key version, and the channel used to send the backup and its
