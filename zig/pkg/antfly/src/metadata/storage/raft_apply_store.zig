@@ -5785,6 +5785,34 @@ test "store root PQ migration pins authority across snapshot restore and refuses
     try seeded.importHotStandbyCheckpoint(std.testing.io, checkpoint_path, checkpoint.size_bytes);
     try std.testing.expectEqualSlices(u8, &pq.key_id, try seeded.store.get(a, required_key));
 
+    // A normal store removal preserves enrollment history. The successor
+    // first registers its classical identity, then enrolls its own PQ key.
+    const rotated_seed: [32]u8 = @splat(33);
+    const rotated_ed = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(rotated_seed);
+    const rotated_root: keys.State = .{ .seed = rotated_seed, .public_key = rotated_ed.public_key.toBytes(), .root_incarnation = 9 };
+    var rotated = identity;
+    rotated.root_incarnation = rotated_root.root_incarnation;
+    rotated.public_key = rotated_root.public_key;
+    try seeded.applyStandaloneCommand(group, .{ .remove_store = .{ .store_id = identity.store_id } });
+    try seeded.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = rotated.store_id, .node_id = rotated.node_id, .reporter_incarnation = 5, .replica_root_incarnation = rotated.root_incarnation, .replica_root_public_key = rotated.public_key, .role = "data", .native_generation_restore_version = metadata_table_manager.native_generation_restore_finalization_version } });
+    try seeded.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try store_root_enrollment.Request.sign(rotated, rotated_seed), .{}) });
+    const boot: sql_relation_boots.Record = .{ .node_id = rotated.node_id, .identity = rotated, .reporter_incarnation = 5, .generation = 1, .instance = @splat(1), .claim_digest = @splat(2), .unclean_restart = false, .phase = .ready };
+    {
+        var read = try seeded.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, seeded.nativeRestoreMldsa87KeyIdTxn(&read, group, boot));
+        try std.testing.expect(!try seeded.storeHasNativeRestorePqHistoryTxn(&read, group, peer.store_id));
+    }
+    const rotated_public = (try keys.MLDSA87.KeyPair.generateDeterministic(@splat(17))).public_key.toBytes();
+    const rotated_pq: keys.PqIdentity = .{ .seed = @splat(17), .root_incarnation = rotated.root_incarnation, .key_id = keys.pqKeyId(&rotated_public) };
+    const rotated_envelope = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, rotated, rotated_root, rotated_pq), .{});
+    try seeded.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try rotated_envelope.toDomain(), .{}) });
+    {
+        var read = try seeded.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqual(rotated_pq.key_id, (try seeded.nativeRestoreMldsa87KeyIdTxn(&read, group, boot)).?);
+    }
+
     const required_snapshot = try source.snapshotBuilder().buildSnapshot(a, group);
     try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 4, required_snapshot));
     try std.testing.expectEqualSlices(u8, &pq.key_id, try target.store.get(a, required_key));
@@ -24000,14 +24028,15 @@ pub const RaftApplyStore = struct {
     }
 
     fn verifyNativeRestorePqMarkerTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, parent: []const u8, marker: []const u8) !void {
-        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_restore_mldsa87_version);
+        const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_restore_mldsa87_version);
         const raw = (try stagingGet(txn, parent)) orelse return error.StoreRootEnrollmentChanged;
         var parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, self.alloc, raw, .{});
         defer parsed.deinit();
         const enrolled = parsed.value;
         try enrolled.validate();
         var buf: [256]u8 = undefined;
-        if (!std.mem.eql(u8, parent, try store_root_enrollment.key(&buf, group, enrolled.store_id, enrolled.root_incarnation)) or
+        if (!std.meta.eql(activation.incarnation, enrolled.metadata_incarnation) or
+            !std.mem.eql(u8, parent, try store_root_enrollment.key(&buf, group, enrolled.store_id, enrolled.root_incarnation)) or
             !std.mem.eql(u8, marker, &(enrolled.pq_key_id orelse return error.StoreRootEnrollmentChanged)))
             return error.StoreRootEnrollmentChanged;
         _ = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.StoreRootEnrollmentChanged;
@@ -24026,13 +24055,16 @@ pub const RaftApplyStore = struct {
     }
 
     fn nativeRestoreMldsa87ActiveTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, enrolled: store_root_enrollment.Identity, reporter: u64, pinned: ?[]const u8) !bool {
+        // Current receipts use an exact key lookup. Only an as-yet unpinned
+        // root needs to consult its store's earlier physical enrollments.
+        const required = pinned != null or try self.storeHasNativeRestorePqHistoryTxn(txn, group, enrolled.store_id);
         const key_id = enrolled.pq_key_id orelse {
-            if (pinned != null) return error.StoreRootEnrollmentChanged;
+            if (required) return error.StoreRootEnrollmentChanged;
             return false;
         };
         if (pinned) |id| if (!std.mem.eql(u8, id, &key_id)) return error.StoreRootEnrollmentChanged;
         _ = self.requireTopologyActivationTxn(txn, group, topology_protocol.native_restore_mldsa87_version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => if (pinned == null) return false else return err,
+            error.TableTopologyProtocolUpgradeRequired => if (!required) return false else return err,
             else => return err,
         };
         const current = (try self.loadStoreHeaderTxn(txn, group, enrolled.store_id)) orelse return error.StoreRootEnrollmentChanged;
@@ -24040,7 +24072,23 @@ pub const RaftApplyStore = struct {
         if (!current.live or current.node_id != enrolled.node_id or current.reporter_incarnation != reporter or
             current.replica_root_incarnation != enrolled.root_incarnation or !std.mem.eql(u8, &current.replica_root_public_key, &enrolled.public_key))
             return error.StoreRootEnrollmentChanged;
-        return pinned != null or current.native_generation_restore_version >= metadata_table_manager.native_generation_restore_mldsa87_version;
+        return required or current.native_generation_restore_version >= metadata_table_manager.native_generation_restore_mldsa87_version;
+    }
+
+    fn storeHasNativeRestorePqHistoryTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, store_id: u64) !bool {
+        var buf: [96]u8 = undefined;
+        const prefix = try store_root_enrollment.storePrefix(&buf, group, store_id);
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var entry = try cursor.seekAtOrAfter(prefix);
+        while (entry) |row| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, row.key, prefix)) break;
+            if (store_root_enrollment.nativeRestorePqRequiredParent(group, row.key)) |parent| {
+                try self.verifyNativeRestorePqMarkerTxn(txn, group, parent, row.value);
+                return true;
+            }
+        }
+        return false;
     }
 
     fn nativeRestoreMldsa87KeyIdTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, boot: sql_relation_boots.Record) !?[32]u8 {

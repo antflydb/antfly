@@ -229,6 +229,10 @@ pub fn prefix(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:", .{group_id});
 }
 
+pub fn storePrefix(buf: []u8, group_id: u64, store_id: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:{x:0>16}:", .{ group_id, store_id });
+}
+
 pub fn key(buf: []u8, group_id: u64, store_id: u64, root: u128) ![]const u8 {
     return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:{x:0>16}:{x:0>32}", .{ group_id, store_id, root });
 }
