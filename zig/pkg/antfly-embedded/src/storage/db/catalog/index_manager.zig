@@ -53797,6 +53797,8 @@ fn testPublicDenseSnapshot(native_only: bool, with_authority: bool, with_scope: 
         try std.testing.expectEqualStrings(expected_route, result.profiled.profile.search_route);
     }
     if (with_scope) {
+        // Exercise the production scoped default with the broad experiment off.
+        resources.dense_query_snapshot = false;
         var scoped: types.SearchRequest = .{ .index_name = "dense_idx", .include_stored = false, .limit = 1, .filter_doc_ids = &.{"doc:a"}, .filter_doc_ids_positive = true };
         var allowed = try db.searchDenseProfiledWithCapturedRequest(alloc, scoped, dense);
         defer allowed.profiled.result.deinit();
