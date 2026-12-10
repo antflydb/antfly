@@ -1248,11 +1248,20 @@ export interface paths {
          *
          *     ## Query Examples
          *
-         *     **Full-text search:**
+         *     **Text search** across every text field:
          *     ```json
          *     {
          *       "table": "wikipedia",
-         *       "full_text_search": {"query": "body:computer"},
+         *       "text": "computer",
+         *       "limit": 10
+         *     }
+         *     ```
+         *
+         *     **Text search in one field:**
+         *     ```json
+         *     {
+         *       "table": "wikipedia",
+         *       "retrievers": {"body": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}}},
          *       "limit": 10
          *     }
          *     ```
@@ -1261,8 +1270,10 @@ export interface paths {
          *     ```json
          *     {
          *       "table": "articles",
-         *       "semantic_search": "artificial intelligence applications",
-         *       "indexes": ["title_body_embedding"],
+         *       "retrievers": {
+         *         "meaning": {"semantic": {"index": "title_body_embedding", "text": "artificial intelligence
+         *     applications"}}
+         *       },
          *       "limit": 20
          *     }
          *     ```
@@ -1271,10 +1282,18 @@ export interface paths {
          *     ```json
          *     {
          *       "table": "products",
-         *       "full_text_search": {"query": "laptop gaming"},
-         *       "semantic_search": "high performance gaming computers",
-         *       "indexes": ["product_embedding"],
-         *       "filter_query": {"query": "+price:<2000 +in_stock:true"},
+         *       "query": {
+         *         "bool": {
+         *           "filter": [
+         *             {"range": {"price": {"lt": 2000}}},
+         *             {"term": {"field": "in_stock", "value": true}}
+         *           ]
+         *         }
+         *       },
+         *       "retrievers": {
+         *         "keywords": {"text": {"query": {"match": {"field": "name", "text": "laptop gaming"}}}},
+         *         "meaning": {"semantic": {"index": "product_embedding", "text": "high performance gaming computers"}}
+         *       },
          *       "fields": ["name", "price", "description"],
          *       "limit": 15
          *     }
@@ -1284,9 +1303,15 @@ export interface paths {
          *     ```json
          *     {
          *       "table": "users",
-         *       "filter_prefix": "tenant:acme:",
-         *       "full_text_search": {"query": "active:true"},
-         *       "exclusion_query": {"query": "status:deleted"},
+         *       "query": {
+         *         "bool": {
+         *           "filter": [
+         *             {"prefix": {"field": "_id", "value": "tenant:acme:"}},
+         *             {"term": {"field": "active", "value": true}}
+         *           ],
+         *           "must_not": [{"term": {"field": "status", "value": "deleted"}}]
+         *         }
+         *       },
          *       "limit": 50
          *     }
          *     ```
@@ -1295,8 +1320,8 @@ export interface paths {
          *     For bulk queries, send multiple queries as NDJSON with `Content-Type: application/x-ndjson`.
          *     Each line must end with `\n`:
          *     ```
-         *     {"table":"wiki","semantic_search":"AI","indexes":["emb"],"limit":5}
-         *     {"table":"docs","full_text_search":{"query":"tutorial"},"limit":10}
+         *     {"table":"wiki","retrievers":{"meaning":{"semantic":{"index":"emb","text":"AI"}}},"limit":5}
+         *     {"table":"docs","text":"tutorial","limit":10}
          *     ```
          */
         post: operations["globalQuery"];
@@ -8283,7 +8308,12 @@ export interface components {
          * @description Ordinal result rows with corresponding logical column metadata. SQL NULL
          *     is JSON null; sql_nulls distinguishes it from a JSON column containing
          *     the JSON literal null. Integer-typed values are exact decimal strings; datetime
-         *     values are strings. Objects and arrays in JSON columns remain JSON.
+         *     values are strings in PostgreSQL ISO output, the same text pgwire returns
+         *     (timestamptz as `2026-11-06 12:00:00+00` in UTC, with up to six fraction
+         *     digits when present). Document properties declared as timestamps
+         *     (an `x-antfly-field` type of `date`, `datetime` or `timestamp`, or
+         *     `format: date-time`) are timestamptz columns. Objects and arrays in JSON
+         *     columns remain JSON.
          *     Array-typed columns contain SQLArrayValue envelopes, with their element
          *     descriptor in the corresponding SQLColumn. They are not JSON columns.
          */
@@ -8745,10 +8775,12 @@ export interface components {
         /** @description A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies. */
         QueryDependencyError: {
             /** @enum {string} */
-            code: "index_not_found" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
+            code: "index_not_found" | "semantic_index_required" | "ambiguous_semantic_index" | "ambiguous_text_index" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
             message: string;
             /** @description The index the request named that the table does not declare (`index_not_found` only). */
             index?: string;
+            /** @description The indexes a retriever without `index` could use (`ambiguous_semantic_index` and `ambiguous_text_index`); name one. */
+            candidates?: string[];
             retryable: boolean;
         };
         /** @description A hierarchy traversal cursor bound to an older source-artifact revision. */
@@ -14737,7 +14769,15 @@ export interface components {
         };
         /** @description Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same template, effort and distance bounds. */
         SemanticRetriever: {
-            index: string;
+            /**
+             * @description Embedding index to search. When omitted, Antfly binds the table's only eligible
+             *     embeddings index: for `text`, a managed (non-external) index that can embed the
+             *     query, dense before sparse; for `vector`, an index whose `dimension` matches the
+             *     vector. No eligible index is 400 `semantic_index_required`; several are 400
+             *     `ambiguous_semantic_index` listing `candidates`. Antfly never guesses between
+             *     indexes and never falls back to full-text scoring. Embedded Lite requires it.
+             */
+            index?: string;
             /** @description Query text embedded with the index's embedder. */
             text?: string;
             /** @description Precomputed query vector. */
@@ -15016,29 +15056,22 @@ export interface components {
                 [key: string]: unknown;
             };
             /**
-             * @description Shorthand for one text retriever named `text`: `{"text": "raft snapshots"}`
-             *     is `{"retrievers": {"text": {"text": {"query": {"match": {"text": "raft snapshots"}}}}}}`.
-             *     Context sources spell their shorthand the same way. May not be combined
-             *     with `retrievers`; with `vector`, the two lists are fused like any two
-             *     retrievers.
+             * @description Shorthand for one text retriever named `text` matching every text field:
+             *     `{"text": "raft snapshots"}` is
+             *     `{"retrievers": {"text": {"text": {"query": {"match": {"field": "_all", "text": "raft snapshots"}}}}}}`.
+             *     May not be combined with `retrievers`; with `vector`, the two lists are fused
+             *     like any two retrievers. To scope a field or name an index, use the
+             *     `retrievers` form.
              * @example raft snapshots
              */
             text?: string;
             /**
-             * @description Field the `text` shorthand matches. Omit it to match every text field.
-             * @example body
-             */
-            text_field?: string;
-            /**
-             * @description Shorthand for one semantic retriever named `vector` over `vector_index`:
-             *     a precomputed query vector. May not be combined with `retrievers`.
+             * @description Shorthand for one semantic retriever named `vector` over the table's only
+             *     embeddings index of the vector's dimension (400 `semantic_index_required`
+             *     when none fits, `ambiguous_semantic_index` when several do). May not be
+             *     combined with `retrievers`; to name the index, use the `retrievers` form.
              */
             vector?: number[];
-            /**
-             * @description Embedding index the `vector` shorthand searches. Required with `vector`.
-             * @example body_embedding
-             */
-            vector_index?: string;
             /**
              * @description Named ranked sources. Each retriever produces one ranked list; with several,
              *     `fusion` combines them. When retrievers are present, `query` decides
@@ -15541,7 +15574,7 @@ export interface components {
              *     ```json
              *     {
              *       "table": "orders",
-             *       "full_text_search": {"query": "status:pending"},
+             *       "query": {"term": {"field": "status", "value": "pending"}},
              *       "join": {
              *         "right_table": "customers",
              *         "join_type": "inner",
@@ -15550,7 +15583,7 @@ export interface components {
              *           "right_field": "id"
              *         },
              *         "right_filters": {
-             *           "filter_query": {"query": "tier:premium"}
+             *           "filter_query": {"term": {"field": "tier", "value": "premium"}}
              *         }
              *       },
              *       "fields": ["order_id", "amount", "customers.name", "customers.email"]
@@ -15587,18 +15620,18 @@ export interface components {
              *     This enables joining Antfly search results with structured relational data (customer records,
              *     product catalogs, etc.) without ingesting that data into Antfly.
              *
-             *     **Supported operations on foreign tables:** filter_query, filter_prefix, field selection,
+             *     **Supported operations on foreign tables:** `query` (membership; also the v0.4 `filter_query` alias), filter_prefix, field selection,
              *     order_by, limit/offset, joins (including nested joins and joins between two foreign tables),
              *     and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as
              *     SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422.
-             *     **Not supported when the foreign table drives the query:** full_text_search, semantic_search,
-             *     graph_queries, reranker, search_after.
+             *     **Not supported when the foreign table drives the query:** `retrievers` and the other ranking
+             *     stages (`fusion`, `rerank`), `graph`, search_after.
              *
              *     **Example - Join Antfly products with Postgres customers:**
              *     ```json
              *     {
              *       "table": "products",
-             *       "full_text_search": {"query": "category:electronics"},
+             *       "query": {"term": {"field": "category", "value": "electronics"}},
              *       "join": {
              *         "right_table": "pg_customers",
              *         "on": {"left_field": "customer_id", "right_field": "id"}
@@ -34138,6 +34171,15 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description The request is invalid; a semantic retriever without `index` that matches no embedding index (`semantic_index_required`) or several (`ambiguous_semantic_index`, listing `candidates`) returns a query dependency error. */
+        QueryBadRequest: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["QueryDependencyError"] | components["schemas"]["Error"];
+            };
+        };
         /** @description The table does not exist, or the request names an index the table does not declare (`index_not_found`, naming it in `index`). */
         QueryNotFound: {
             headers: {
@@ -37324,15 +37366,7 @@ export interface operations {
                     "application/json": components["schemas"]["QueryResponses"];
                 };
             };
-            /** @description Invalid query request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Error"];
-                };
-            };
+            400: components["responses"]["QueryBadRequest"];
             409: components["responses"]["QueryConflict"];
             413: components["responses"]["QueryPayloadTooLarge"];
             422: components["responses"]["QueryUnprocessable"];
@@ -37832,7 +37866,7 @@ export interface operations {
                     "application/json": components["schemas"]["QueryResponses"];
                 };
             };
-            400: components["responses"]["BadRequest"];
+            400: components["responses"]["QueryBadRequest"];
             404: components["responses"]["QueryNotFound"];
             409: components["responses"]["QueryConflict"];
             413: components["responses"]["QueryPayloadTooLarge"];
@@ -41070,7 +41104,7 @@ export interface operations {
                     "application/json": components["schemas"]["QueryResponses"];
                 };
             };
-            400: components["responses"]["BadRequest"];
+            400: components["responses"]["QueryBadRequest"];
             404: components["responses"]["QueryNotFound"];
             409: components["responses"]["QueryConflict"];
             500: components["responses"]["InternalServerError"];

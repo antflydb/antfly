@@ -865,97 +865,106 @@ tags:
       - How do I improve search relevance?
       - What's the difference between RAG and Retrieval Agent?
     description: >
-      Execute queries across tables using full-text search, vector similarity search,
+      Execute queries across tables with text retrieval, vector similarity, graph
 
-      or hybrid approaches combining both with Reciprocal Rank Fusion (RRF).
+      traversal, or several of them fused with Reciprocal Rank Fusion (RRF). A request
 
+      is a pipeline: `query` decides which documents may match, `retrievers` rank them,
 
-      ## Query Types
+      `fusion` combines several rankings, `rerank` stages reorder the candidates, and
 
-
-      ### Full-Text Search
-
-      Uses Antfly query syntax for powerful text searching:
-
-      - Field-specific queries: `body:computer`
-
-      - Boolean operators: `AND`, `OR`, `NOT`
-
-      - Range queries: `year:>2020`
-
-      - Phrase queries: `"exact phrase"`
+      `post_filter` narrows the returned page.
 
 
-      ### Semantic Search
+      ## Retrievers
 
-      Natural language queries using vector similarity:
 
-      - Searches across specified embedding indexes
+      ### Text
 
-      - Returns semantically similar documents
+      Structured text queries scored with BM25:
 
-      - Supports multiple embedding models
+      ```json
+
+      {"retrievers": {"text": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}}}}
+
+      ```
+
+      The shortest form is the `text` shorthand, which matches every text field:
+
+      ```json
+
+      {"text": "computer"}
+
+      ```
+
+
+      ### Semantic
+
+      Natural-language queries ranked by vector similarity over an embedding index:
+
+      ```json
+
+      {"retrievers": {"meaning": {"semantic": {"index": "title_body_nomic", "text": "artificial intelligence"}}}}
+
+      ```
 
 
       ### Hybrid Search (RRF)
 
-      Combines full-text and semantic search using Reciprocal Rank Fusion:
+      Several retrievers fuse into one ranking:
 
       ```json
 
       {
-        "full_text_search": {"query": "body:computer"},
-        "semantic_search": "artificial intelligence",
-        "indexes": ["title_body_nomic"]
+        "retrievers": {
+          "keywords": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}},
+          "meaning": {"semantic": {"index": "title_body_nomic", "text": "artificial intelligence"}}
+        },
+        "fusion": {"method": "rrf", "weights": {"keywords": 1, "meaning": 2}}
       }
 
       ```
 
 
-      ## Filtering and Exclusion
+      ## Membership
 
 
-      Refine results with powerful filtering:
+      `query` decides membership with structured predicates and never scores when
+
+      retrievers are present:
+
+      ```json
+
+      {
+        "query": {
+          "bool": {
+            "filter": [
+              {"term": {"field": "category", "value": "technology"}},
+              {"range": {"year": {"gt": 2020}}}
+            ],
+            "must_not": [{"terms": {"field": "status", "values": ["deprecated", "archived"]}}]
+          }
+        },
+        "text": "computer"
+      }
+
+      ```
 
 
-      ### Filter Prefix
+      ### Key Prefix
 
       Only return documents whose keys start with a specific string:
 
       ```json
 
-      {"filter_prefix": "user:"}
+      {"query": {"prefix": {"field": "_id", "value": "user:"}}}
 
       ```
 
-      Returns only keys like "user:123", "user:456"
+      Returns only keys like "user:123", "user:456".
 
 
-      ### Filter Query
-
-      Apply an Antfly query as an AND condition:
-
-      ```json
-
-      {"filter_query": {"query": "+category:technology +year:>2020"}}
-
-      ```
-
-      Documents must match both the main query and filter query.
-
-
-      ### Exclusion Query
-
-      Exclude documents matching an Antfly query (NOT condition):
-
-      ```json
-
-      {"exclusion_query": {"query": "category:deprecated OR status:archived"}}
-
-      ```
-
-
-      **Performance Note**: All filters are applied before scoring and ranking, improving query performance.
+      **Performance Note**: Membership is resolved before scoring and ranking.
 
 
       ## RAG (Retrieval-Augmented Generation)
@@ -989,50 +998,43 @@ tags:
       ## Improving Search Relevance
 
 
-      Antfly provides several techniques to improve search result quality:
+      ### 1. Hybrid Search
 
+      Combine a text retriever and a semantic retriever. Their rankings fuse with RRF to
 
-      ### 1. Hybrid Search (Combine Full-Text + Semantic)
-
-      Use both `full_text_search` and `semantic_search` together. Results are merged using
-
-      Reciprocal Rank Fusion (RRF) to balance keyword matching and semantic similarity.
+      balance keyword matching and semantic similarity.
 
 
       ### 2. Reranking
 
-      Apply a cross-encoder model to re-score results based on query-document relevance.
+      A cross-encoder model re-scores the fused candidates. Rerankers are more accurate
 
-      Rerankers are more accurate than embedding models but slower, so use them on
-
-      already-filtered results (e.g., top 50-100).
-
+      than embedding models but slower, so give them a bounded window:
 
       ```json
 
       {
-        "semantic_search": "gaming laptops",
-        "limit": 10,
-        "reranker": {
-          "provider": "antfly",
-          "model": "mixedbread-ai/mxbai-rerank-base-v1",
-          "field": "description",
-          "candidate_count": 100
-        }
+        "retrievers": {"meaning": {"semantic": {"index": "description_embedding", "text": "gaming laptops"}}},
+        "rerank": [
+          {"model": {"provider": "antfly", "model": "mixedbread-ai/mxbai-rerank-base-v1", "field": "description",
+      "candidate_count": 100}}
+        ],
+        "limit": 10
       }
 
       ```
+
+      Stages run in order; each one's `candidate_count` is the window it reranks.
 
 
       ### 3. Result Pruning
 
       Filter out low-quality results by detecting score gaps or setting minimum thresholds:
 
-
       ```json
 
       {
-        "semantic_search": "machine learning",
+        "retrievers": {"meaning": {"semantic": {"index": "body_embedding", "text": "machine learning"}}},
         "pruner": {
           "min_score_ratio": 0.5,
           "max_score_gap_percent": 30.0
@@ -1047,31 +1049,31 @@ tags:
       - `max_score_gap_percent`: Stop when a consecutive score gap exceeds X% of the total score range
 
 
-      ### 4. Merge Strategies
+      ### 4. Fusion Methods
 
-      Choose how full-text and semantic results are combined:
+      Choose how retriever rankings combine with `fusion.method`:
 
       - `rrf` (default): Reciprocal Rank Fusion - balanced, works well in most cases
 
       - `rsf`: Relative Score Fusion - normalizes and weights scores differently
 
 
-      ### 5. Query Filtering
+      ### 5. Membership First
 
-      Use `filter_query` and `filter_prefix` to pre-filter before scoring, improving
+      Use `query` to remove irrelevant documents before scoring, improving both
 
-      both performance and relevance by removing irrelevant documents early.
+      performance and relevance.
 
 
       **Best Practice**: Combine techniques for optimal results:
 
-      1. Start with hybrid search (full-text + semantic)
+      1. Start with hybrid retrieval (text + semantic)
 
-      2. Apply filters to narrow the domain
+      2. Narrow the domain with `query`
 
-      3. Use reranker on top results
+      3. Rerank the top candidates
 
-      4. Apply pruner to remove outliers
+      4. Prune outliers
   - name: index_management
     x-displayName: Index Management
     x-docsaf-questions:
@@ -1587,11 +1589,11 @@ tags:
       ```json
 
       {
-        "full_text_search": {
-          "multi_match": {
-            "query": "lap",
-            "type": "bool_prefix",
-            "fields": ["name"]
+        "retrievers": {
+          "typeahead": {
+            "text": {
+              "query": {"multi_match": {"query": "lap", "type": "bool_prefix", "fields": ["name"]}}
+            }
           }
         }
       }
@@ -5065,13 +5067,26 @@ paths:
         ## Query Examples
 
 
-        **Full-text search:**
+        **Text search** across every text field:
 
         ```json
 
         {
           "table": "wikipedia",
-          "full_text_search": {"query": "body:computer"},
+          "text": "computer",
+          "limit": 10
+        }
+
+        ```
+
+
+        **Text search in one field:**
+
+        ```json
+
+        {
+          "table": "wikipedia",
+          "retrievers": {"body": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}}},
           "limit": 10
         }
 
@@ -5084,8 +5099,10 @@ paths:
 
         {
           "table": "articles",
-          "semantic_search": "artificial intelligence applications",
-          "indexes": ["title_body_embedding"],
+          "retrievers": {
+            "meaning": {"semantic": {"index": "title_body_embedding", "text": "artificial intelligence
+        applications"}}
+          },
           "limit": 20
         }
 
@@ -5098,10 +5115,18 @@ paths:
 
         {
           "table": "products",
-          "full_text_search": {"query": "laptop gaming"},
-          "semantic_search": "high performance gaming computers",
-          "indexes": ["product_embedding"],
-          "filter_query": {"query": "+price:<2000 +in_stock:true"},
+          "query": {
+            "bool": {
+              "filter": [
+                {"range": {"price": {"lt": 2000}}},
+                {"term": {"field": "in_stock", "value": true}}
+              ]
+            }
+          },
+          "retrievers": {
+            "keywords": {"text": {"query": {"match": {"field": "name", "text": "laptop gaming"}}}},
+            "meaning": {"semantic": {"index": "product_embedding", "text": "high performance gaming computers"}}
+          },
           "fields": ["name", "price", "description"],
           "limit": 15
         }
@@ -5115,9 +5140,15 @@ paths:
 
         {
           "table": "users",
-          "filter_prefix": "tenant:acme:",
-          "full_text_search": {"query": "active:true"},
-          "exclusion_query": {"query": "status:deleted"},
+          "query": {
+            "bool": {
+              "filter": [
+                {"prefix": {"field": "_id", "value": "tenant:acme:"}},
+                {"term": {"field": "active", "value": true}}
+              ],
+              "must_not": [{"term": {"field": "status", "value": "deleted"}}]
+            }
+          },
           "limit": 50
         }
 
@@ -5132,9 +5163,9 @@ paths:
 
         ```
 
-        {"table":"wiki","semantic_search":"AI","indexes":["emb"],"limit":5}
+        {"table":"wiki","retrievers":{"meaning":{"semantic":{"index":"emb","text":"AI"}}},"limit":5}
 
-        {"table":"docs","full_text_search":{"query":"tutorial"},"limit":10}
+        {"table":"docs","text":"tutorial","limit":10}
 
         ```
       operationId: globalQuery
@@ -5157,11 +5188,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/QueryResponses'
         '400':
-          description: Invalid query request
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
+          $ref: '#/components/responses/QueryBadRequest'
         '409':
           $ref: '#/components/responses/QueryConflict'
         '413':
@@ -5961,7 +5988,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/QueryResponses'
         '400':
-          $ref: '#/components/responses/BadRequest'
+          $ref: '#/components/responses/QueryBadRequest'
         '409':
           $ref: '#/components/responses/QueryConflict'
         '413':
@@ -9913,7 +9940,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/QueryResponses'
         '400':
-          $ref: '#/components/responses/BadRequest'
+          $ref: '#/components/responses/QueryBadRequest'
         '409':
           $ref: '#/components/responses/QueryConflict'
         '404':
@@ -26816,7 +26843,17 @@ components:
 
         the JSON literal null. Integer-typed values are exact decimal strings; datetime
 
-        values are strings. Objects and arrays in JSON columns remain JSON.
+        values are strings in PostgreSQL ISO output, the same text pgwire returns
+
+        (timestamptz as `2026-11-06 12:00:00+00` in UTC, with up to six fraction
+
+        digits when present). Document properties declared as timestamps
+
+        (an `x-antfly-field` type of `date`, `datetime` or `timestamp`, or
+
+        `format: date-time`) are timestamptz columns. Objects and arrays in JSON
+
+        columns remain JSON.
 
         Array-typed columns contain SQLArrayValue envelopes, with their element
 
@@ -27707,6 +27744,9 @@ components:
           type: string
           enum:
             - index_not_found
+            - semantic_index_required
+            - ambiguous_semantic_index
+            - ambiguous_text_index
             - embedding_index_not_found
             - query_embedding_input_too_large
             - query_embedding_overloaded
@@ -27728,6 +27768,12 @@ components:
           type: string
           description: The index the request named that the table does not declare (`index_not_found`
             only).
+        candidates:
+          type: array
+          items:
+            type: string
+          description: The indexes a retriever without `index` could use (`ambiguous_semantic_index` and
+            `ambiguous_text_index`); name one.
         retryable:
           type: boolean
     HierarchyCursorStaleError:
@@ -37768,14 +37814,24 @@ components:
     SemanticRetriever:
       type: object
       additionalProperties: false
-      required:
-        - index
       description: Exactly one of `text` or `vector`. Every semantic retriever in a request shares one
         query text and the same template, effort and distance bounds.
       properties:
         index:
           type: string
           minLength: 1
+          description: >
+            Embedding index to search. When omitted, Antfly binds the table's only eligible
+
+            embeddings index: for `text`, a managed (non-external) index that can embed the
+
+            query, dense before sparse; for `vector`, an index whose `dimension` matches the
+
+            vector. No eligible index is 400 `semantic_index_required`; several are 400
+
+            `ambiguous_semantic_index` listing `candidates`. Antfly never guesses between
+
+            indexes and never falls back to full-text scoring. Embedded Lite requires it.
         text:
           type: string
           description: Query text embedded with the index's embedder.
@@ -38311,6 +38367,10 @@ components:
                   - required:
                       - retrievers
                   - required:
+                      - text
+                  - required:
+                      - vector
+                  - required:
                       - fusion
                   - required:
                       - rerank
@@ -38433,35 +38493,31 @@ components:
           type: string
           minLength: 1
           description: >
-            Shorthand for one text retriever named `text`: `{"text": "raft snapshots"}`
+            Shorthand for one text retriever named `text` matching every text field:
 
-            is `{"retrievers": {"text": {"text": {"query": {"match": {"text": "raft snapshots"}}}}}}`.
+            `{"text": "raft snapshots"}` is
 
-            Context sources spell their shorthand the same way. May not be combined
+            `{"retrievers": {"text": {"text": {"query": {"match": {"field": "_all", "text": "raft snapshots"}}}}}}`.
 
-            with `retrievers`; with `vector`, the two lists are fused like any two
+            May not be combined with `retrievers`; with `vector`, the two lists are fused
 
-            retrievers.
+            like any two retrievers. To scope a field or name an index, use the
+
+            `retrievers` form.
           example: raft snapshots
-        text_field:
-          type: string
-          minLength: 1
-          description: Field the `text` shorthand matches. Omit it to match every text field.
-          example: body
         vector:
           type: array
           minItems: 1
           items:
             type: number
           description: >
-            Shorthand for one semantic retriever named `vector` over `vector_index`:
+            Shorthand for one semantic retriever named `vector` over the table's only
 
-            a precomputed query vector. May not be combined with `retrievers`.
-        vector_index:
-          type: string
-          minLength: 1
-          description: Embedding index the `vector` shorthand searches. Required with `vector`.
-          example: body_embedding
+            embeddings index of the vector's dimension (400 `semantic_index_required`
+
+            when none fits, `ambiguous_semantic_index` when several do). May not be
+
+            combined with `retrievers`; to name the index, use the `retrievers` form.
         retrievers:
           type: object
           minProperties: 1
@@ -39245,7 +39301,7 @@ components:
 
             {
               "table": "orders",
-              "full_text_search": {"query": "status:pending"},
+              "query": {"term": {"field": "status", "value": "pending"}},
               "join": {
                 "right_table": "customers",
                 "join_type": "inner",
@@ -39254,7 +39310,7 @@ components:
                   "right_field": "id"
                 },
                 "right_filters": {
-                  "filter_query": {"query": "tier:premium"}
+                  "filter_query": {"term": {"field": "tier", "value": "premium"}}
                 }
               },
               "fields": ["order_id", "amount", "customers.name", "customers.email"]
@@ -39308,7 +39364,8 @@ components:
             product catalogs, etc.) without ingesting that data into Antfly.
 
 
-            **Supported operations on foreign tables:** filter_query, filter_prefix, field selection,
+            **Supported operations on foreign tables:** `query` (membership; also the v0.4 `filter_query`
+            alias), filter_prefix, field selection,
 
             order_by, limit/offset, joins (including nested joins and joins between two foreign tables),
 
@@ -39317,9 +39374,9 @@ components:
 
             SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422.
 
-            **Not supported when the foreign table drives the query:** full_text_search, semantic_search,
+            **Not supported when the foreign table drives the query:** `retrievers` and the other ranking
 
-            graph_queries, reranker, search_after.
+            stages (`fusion`, `rerank`), `graph`, search_after.
 
 
             **Example - Join Antfly products with Postgres customers:**
@@ -39328,7 +39385,7 @@ components:
 
             {
               "table": "products",
-              "full_text_search": {"query": "category:electronics"},
+              "query": {"term": {"field": "category", "value": "electronics"}},
               "join": {
                 "right_table": "pg_customers",
                 "on": {"left_field": "customer_id", "right_field": "id"}
@@ -77424,6 +77481,16 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    QueryBadRequest:
+      description: The request is invalid; a semantic retriever without `index` that matches no embedding
+        index (`semantic_index_required`) or several (`ambiguous_semantic_index`, listing `candidates`)
+        returns a query dependency error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/QueryDependencyError'
+              - $ref: '#/components/schemas/Error'
     QueryNotFound:
       description: The table does not exist, or the request names an index the table does not declare
         (`index_not_found`, naming it in `index`).

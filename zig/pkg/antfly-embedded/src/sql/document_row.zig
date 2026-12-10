@@ -240,11 +240,47 @@ pub fn propertyType(property: anytype) ast.ColumnType {
     if (std.mem.eql(u8, name, "number") or std.mem.eql(u8, name, "numeric")) return .number;
     if (std.mem.eql(u8, name, "boolean")) return .boolean;
     if (std.mem.eql(u8, name, "datetime")) return .datetime;
+    if (declaresTimestamp(property, name)) return .datetime;
     if (property.format != null and std.mem.eql(u8, property.format.?, "uuid") and
         (std.mem.eql(u8, name, "keyword") or std.mem.eql(u8, name, "string") or std.mem.eql(u8, name, "text"))) return .uuid;
     if (std.mem.eql(u8, name, "string") or std.mem.eql(u8, name, "text") or
         std.mem.eql(u8, name, "keyword") or std.mem.eql(u8, name, "html") or std.mem.eql(u8, name, "link")) return .string;
     return .json;
+}
+
+/// A JSON string that the document schema declares a timestamp: an
+/// `x-antfly-field` of a temporal type (the names `parseAntflyType` in
+/// storage/schema.zig maps to datetime, which field capabilities report) or
+/// `format: date-time`. Indexing already treats these as timestamps; SQL reads
+/// them as timestamptz so temporal functions apply without a cast.
+fn declaresTimestamp(property: anytype, name: []const u8) bool {
+    if (!std.mem.eql(u8, name, "string") and !std.mem.eql(u8, name, "keyword")) return false;
+    if (comptime @hasField(@TypeOf(property), "antfly_field")) {
+        if (property.antfly_field) |field| if (field.field_type) |declared| {
+            for ([_][]const u8{ "datetime", "date", "timestamp" }) |temporal| {
+                if (std.mem.eql(u8, declared, temporal)) return true;
+            }
+            return false;
+        };
+    }
+    return property.format != null and std.mem.eql(u8, property.format.?, "date-time");
+}
+
+test "SQL document columns read declared timestamps as timestamptz" {
+    const Field = struct { field_type: ?[]const u8 = null };
+    const Property = struct { field_type: ?[]const u8 = "string", format: ?[]const u8 = null, integer_only: bool = false, antfly_field: ?Field = null };
+    try std.testing.expectEqual(ast.ColumnType.datetime, propertyType(Property{ .antfly_field = .{ .field_type = "date" } }));
+    try std.testing.expectEqual(ast.ColumnType.datetime, propertyType(Property{ .antfly_field = .{ .field_type = "timestamp" } }));
+    try std.testing.expectEqual(ast.ColumnType.datetime, propertyType(Property{ .format = "date-time" }));
+    // An explicit non-temporal field type wins over the JSON format.
+    try std.testing.expectEqual(ast.ColumnType.string, propertyType(Property{ .format = "date-time", .antfly_field = .{ .field_type = "keyword" } }));
+    try std.testing.expectEqual(ast.ColumnType.string, propertyType(Property{}));
+    try std.testing.expectEqual(ast.ColumnType.number, propertyType(Property{ .field_type = "number", .format = "date-time" }));
+    // Writes keep instants before 1970.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const stored = try coerce(arena.allocator(), .{ .string = "1969-12-31T23:57:00Z" }, .datetime);
+    try std.testing.expectEqualStrings("1969-12-31T23:57:00.000000000Z", stored.string);
 }
 
 test "SQL document assignments distinguish absent SQL NULL nullable scalars and raw JSON null" {
@@ -763,13 +799,17 @@ fn coerce(alloc: std.mem.Allocator, value: Json, kind: ast.ColumnType) !Json {
             else => return err,
         } } else error.SqlTypeMismatch,
         .datetime => blk: {
-            const ns: u64 = switch (value) {
-                .integer => |integer| std.math.cast(u64, integer) orelse return error.SqlTypeMismatch,
-                .number_string => |text| std.fmt.parseInt(u64, text, 10) catch return error.SqlTypeMismatch,
-                .string => |text| datetime.parseDateTimeToNs(text) orelse (std.fmt.parseInt(u64, text, 10) catch return error.SqlTypeMismatch),
+            // Signed: documents may hold instants before 1970.
+            const ns: i128 = switch (value) {
+                .integer => |integer| integer,
+                .number_string => |text| std.fmt.parseInt(i128, text, 10) catch return error.SqlTypeMismatch,
+                .string => |text| datetime.parseDateTimeToSignedNs(text) orelse (std.fmt.parseInt(i128, text, 10) catch return error.SqlTypeMismatch),
                 else => return error.SqlTypeMismatch,
             };
-            break :blk .{ .string = try datetime.formatDateTimeNsAlloc(alloc, ns) };
+            break :blk .{ .string = datetime.formatDateTimeSignedNsAlloc(alloc, ns) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.SqlTypeMismatch,
+            } };
         },
     };
 }

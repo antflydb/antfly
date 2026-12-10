@@ -173258,6 +173258,43 @@ test "privacy SQL text sessions enforce fences and release transferred owners on
     try Exercise.run(a, &db, options);
 }
 
+test "db document SQL sessions deliver typed timestamp cells and compare pushed conditions" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("document-sql-typed-timestamps");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    // A string the schema declares a timestamp is a timestamptz column.
+    try db.setSchemaJson(a, "{\"version\":1,\"storage_mode\":\"document\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"at\":{\"type\":\"string\",\"format\":\"date-time\",\"x-antfly-field\":{\"type\":\"date\"}}}}}}}");
+    try db.batch(.{ .writes = &.{
+        .{ .key = "early", .value = "{\"at\":\"1969-12-31T23:59:00Z\"}" },
+        .{ .key = "late", .value = "{\"at\":\"2026-11-06T12:00:00Z\"}" },
+    } });
+    const Read = struct {
+        fn ids(database: *DB, alloc: Allocator, conditions: []const types.RelationalRowQuery.Condition) ![]const u8 {
+            const session = try database.openDocumentReadSession(alloc, "", "", .{ .limit = 10, .relational_query = .{ .fields = &.{"at"}, .schema_version = 1, .conditions = conditions } });
+            defer session.deinit();
+            var page = try session.next(alloc, 10);
+            defer page.deinit();
+            var out: std.ArrayList(u8) = .empty;
+            for (page.rows) |row| {
+                // The row carries its native cell, not an empty JSON value.
+                const cell = try row.cell("at");
+                try std.testing.expect(cell.temporal() != null);
+                try out.appendSlice(alloc, row.id);
+                try out.append(alloc, ' ');
+            }
+            return out.toOwnedSlice(alloc);
+        }
+    };
+    const all = try Read.ids(&db, a, &.{});
+    defer a.free(all);
+    try std.testing.expectEqualStrings("early late ", all);
+    const after_epoch = try Read.ids(&db, a, &.{.{ .column = "at", .op = .gte, .value = .{ .string = "1970-01-01T00:00:00Z" } }});
+    defer a.free(after_epoch);
+    try std.testing.expectEqualStrings("late ", after_epoch);
+}
+
 test "privacy ordinary SQL session projects genuine receipts and rejects text and mutation preimages" {
     const a = std.testing.allocator;
     const privacy = @import("../../privacy/document.zig");

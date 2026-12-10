@@ -1830,7 +1830,12 @@ components:
         Ordinal result rows with corresponding logical column metadata. SQL NULL
         is JSON null; sql_nulls distinguishes it from a JSON column containing
         the JSON literal null. Integer-typed values are exact decimal strings; datetime
-        values are strings. Objects and arrays in JSON columns remain JSON.
+        values are strings in PostgreSQL ISO output, the same text pgwire returns
+        (timestamptz as `2026-11-06 12:00:00+00` in UTC, with up to six fraction
+        digits when present). Document properties declared as timestamps
+        (an `x-antfly-field` type of `date`, `datetime` or `timestamp`, or
+        `format: date-time`) are timestamptz columns. Objects and arrays in JSON
+        columns remain JSON.
         Array-typed columns contain SQLArrayValue envelopes, with their element
         descriptor in the corresponding SQLColumn. They are not JSON columns.
       properties:

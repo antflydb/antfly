@@ -2353,6 +2353,9 @@ from .query_retriever import QueryRetriever
 from .query_retriever_filter import QueryRetrieverFilter
 from .query_retriever_traverse import QueryRetrieverTraverse
 from .query_score_details import QueryScoreDetails
+from .query_source_fusion import QuerySourceFusion
+from .query_source_fusion_method import QuerySourceFusionMethod
+from .query_source_fusion_weights import QuerySourceFusionWeights
 from .query_strategy import QueryStrategy
 from .query_string_query import QueryStringQuery
 from .query_table_privacy_findings_response_403 import QueryTablePrivacyFindingsResponse403
@@ -4996,6 +4999,9 @@ __all__ = (
     "QueryRetrieverFilter",
     "QueryRetrieverTraverse",
     "QueryScoreDetails",
+    "QuerySourceFusion",
+    "QuerySourceFusionMethod",
+    "QuerySourceFusionWeights",
     "QueryStrategy",
     "QueryStringQuery",
     "QueryTablePrivacyFindingsResponse403",

@@ -2,6 +2,8 @@ from enum import StrEnum
 
 
 class QueryDependencyErrorCode(StrEnum):
+    AMBIGUOUS_SEMANTIC_INDEX = "ambiguous_semantic_index"
+    AMBIGUOUS_TEXT_INDEX = "ambiguous_text_index"
     DECISION_LIMIT_EXCEEDED = "decision_limit_exceeded"
     DECISION_PROVIDER_UNAVAILABLE = "decision_provider_unavailable"
     DECISION_RATE_LIMITED = "decision_rate_limited"
@@ -16,6 +18,7 @@ class QueryDependencyErrorCode(StrEnum):
     QUERY_TIMEOUT = "query_timeout"
     RERANKER_RATE_LIMITED = "reranker_rate_limited"
     RERANKER_UPSTREAM_FAILURE = "reranker_upstream_failure"
+    SEMANTIC_INDEX_REQUIRED = "semantic_index_required"
     VALUE_VERIFICATION_LIMIT_EXCEEDED = "value_verification_limit_exceeded"
     VALUE_VERIFICATION_REQUIRES_SCAN = "value_verification_requires_scan"
 

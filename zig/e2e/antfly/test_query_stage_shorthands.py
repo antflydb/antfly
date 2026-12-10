@@ -96,7 +96,8 @@ def test_text_shorthand_and_traverse_scores(stateful_api, num_shards):
         node["key"]
         for node in seeded.json()["responses"][0]["graph_results"]["next"]["nodes"]
     }
-    assert reached == {"c", "d"}
+    # `c` matches by title, so it is a start node rather than a reached one.
+    assert reached == {"d"}
     mixed = _query(
         stateful_api,
         table,

@@ -25,6 +25,27 @@ from conftest import finish_create_table
 from helpers import PhaseTimings
 
 
+def _instant(value):
+    """One spelling for an instant, whichever side produced it.
+
+    `/sql` renders timestamptz as PostgreSQL text (`2026-11-06 12:00:00+00`),
+    the same text pgwire returns; `/query` buckets and fixtures use RFC 3339.
+    """
+    from datetime import UTC, datetime
+
+    if not isinstance(value, str):
+        return value
+    text = value.replace("Z", "+00:00")
+    if len(text) >= 3 and text[-3] in "+-" and text[-2:].isdigit():
+        text += ":00"
+    head, _, rest = text.partition(".")
+    if rest:
+        digits = len(rest) - len(rest.lstrip("0123456789"))
+        text = f"{head}.{rest[: min(digits, 6)]}{rest[digits:]}"
+    parsed = datetime.fromisoformat(text.replace(" ", "T", 1)).astimezone(UTC)
+    return parsed.isoformat().replace("+00:00", "Z")
+
+
 def _schema():
     return {
         "default_type": "reading",
@@ -624,7 +645,7 @@ def test_signed_origin_and_bounded_nesting_rejection(stateful_api):
             "statement": f"SELECT date_bin('5m', observed_at, '1970-01-01T00:02:00Z'::datetime) FROM \"{name}\""
         },
     )
-    assert str(sql["rows"][0][0]).startswith("1969-12-31T23:57:00"), sql
+    assert _instant(sql["rows"][0][0]) == "1969-12-31T23:57:00Z", sql
     nested = copy.deepcopy(histogram)
     nested["sub_aggregations"] = {"nested": histogram}
     rejected = api._request(
@@ -917,10 +938,9 @@ def test_sdk_generated_sql_matches_group_selection_and_measurements(stateful_api
         assert sql_response.status_code == 200, (case["name"], sql, sql_response.text)
         answer = sql_response.json()
         actual = answer["rows"]
-        # SQL datetime output retains nine fraction digits; normalize only keys.
         key_position = len(case["options"]["groupBy"])
         for row in actual:
-            row[key_position] = row[key_position].replace(".000000000Z", "Z")
+            row[key_position] = _instant(row[key_position])
             row[-1] = int(row[-1])  # SQL bigint counts use lossless decimal strings.
         assert actual == expected, (case["name"], actual, expected)
         assert len({tuple(row[:key_position]) for row in actual}) == 2
@@ -1160,7 +1180,7 @@ def test_sdk_nested_sql_and_json_paths_agree(stateful_api, shards):
     assert response.status_code == 200, response.text
     actual = response.json()["rows"]
     for row in actual:
-        row[2] = row[2].replace(".000000000Z", "Z")
+        row[2] = _instant(row[2])
         row[-1] = int(row[-1])
     assert actual == expected
 
@@ -1406,4 +1426,15 @@ def test_sdk_sql_output_aliases_are_unique_and_preserve_results(stateful_api):
         names = [column["name"] for column in result["columns"]]
         assert names == case["columns"], (case["name"], result)
         assert len(set(names)) == len(names), (case["name"], result)
-        assert result["rows"] == case["rows"], (case["name"], result)
+        instants = [column["type"] == "datetime" for column in result["columns"]]
+
+        def spelled(rows):
+            return [
+                [
+                    _instant(cell) if instant else cell
+                    for cell, instant in zip(row, instants)
+                ]
+                for row in rows
+            ]
+
+        assert spelled(result["rows"]) == spelled(case["rows"]), (case["name"], result)
