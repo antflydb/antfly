@@ -1,0 +1,141 @@
+{
+  "shared_slots": {
+    "host": "stinkbug.local",
+    "package": "baabae629ea49d5f18e731f8c26c7d2ee52429d300df187763748daad4f25d73",
+    "runs": [
+      {
+        "prompt": "medium",
+        "arm": "slot-control",
+        "exact": true,
+        "prefill_ms": 917,
+        "decode_ms": 6244,
+        "fresh_s": 7.438169292057864,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "slot-shared",
+        "exact": true,
+        "prefill_ms": 898,
+        "decode_ms": 6246,
+        "fresh_s": 7.45052787498571,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "slot-control2",
+        "exact": true,
+        "prefill_ms": 915,
+        "decode_ms": 6251,
+        "fresh_s": 7.604885624954477,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "slot-control",
+        "exact": true,
+        "prefill_ms": 3356,
+        "decode_ms": 6408,
+        "fresh_s": 10.205040417029522,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "slot-shared",
+        "exact": true,
+        "prefill_ms": 3330,
+        "decode_ms": 6411,
+        "fresh_s": 10.15620383399073,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "slot-control2",
+        "exact": true,
+        "prefill_ms": 3358,
+        "decode_ms": 6414,
+        "fresh_s": 10.211535208974965,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "slot-control",
+        "exact": true,
+        "prefill_ms": 3353,
+        "decode_ms": 6412,
+        "fresh_s": 10.187272540992126,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "slot-shared",
+        "exact": true,
+        "prefill_ms": 3329,
+        "decode_ms": 6416,
+        "fresh_s": 10.21100245800335,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "slot-control2",
+        "exact": true,
+        "prefill_ms": 3342,
+        "decode_ms": 6415,
+        "fresh_s": 10.154699916951358,
+        "first_difference": null
+      }
+    ]
+  },
+  "trace": {
+    "scope": "Stinkbug from embedding through first vocabulary projection. Both arms submitted 1141 dispatches in the main prefill buffer.",
+    "control": {
+      "buffers": 132,
+      "gpu_span_ms": 915.19,
+      "gpu_busy_sum_ms": 799.76,
+      "longest_gap_ms": 75.23
+    },
+    "shared": {
+      "buffers": 12,
+      "gpu_span_ms": 901.54,
+      "gpu_busy_sum_ms": 801.11,
+      "longest_gap_ms": 80.33
+    }
+  },
+  "pinned_medium_870_512": {
+    "prefill_ms": 637.94,
+    "decode_ms": 5218.61,
+    "binary_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "frozen_output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+    "method": "Stinkbug, replay 512 frozen native IDs. The harness checked both prompt and output IDs."
+  },
+  "diffusion_invoice": {
+    "accuracy_only": true,
+    "concurrent_compiler": true,
+    "projector_calls": 189,
+    "first_pass_f32_words": 67108864,
+    "actual_and_reference_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+    "answer": "The invoice number is 12345.",
+    "timing": {
+      "peak_cuda_owned_device_buffer_bytes": null,
+      "peak_metal_owned_tensor_bytes": 10332590320,
+      "peak_process_rss_bytes": 7704707072,
+      "model_dir": "../goal-metal-internal-projector-recovery",
+      "architecture": "diffusion-gemma",
+      "prompt_tokens": 287,
+      "output_tokens": 15,
+      "committed_blocks": 1,
+      "decoder_passes": 2,
+      "finish_reason": "eos",
+      "load_and_prompt_ns": 37666776000,
+      "media_projection_ns": 3313747000,
+      "prompt_prefill_ns": 44472108000,
+      "refinement_ns": 66821172000,
+      "committed_block_encode_ns": 0,
+      "request_ns": 111294258000,
+      "total_ns": 148961034000,
+      "first_commit_ns": 148960216000,
+      "first_commit_monotonic_ns": 1971042512915000,
+      "first_visible_ns": 148960894000
+    }
+  }
+}
