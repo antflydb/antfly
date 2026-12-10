@@ -1,4 +1,256 @@
 {
+  "qualified_precise_library_package": {
+    "source": "9cbf2b772a",
+    "build": "Wolfspider Nix Zig ReleaseFast, metal enabled, PJRT disabled, -j1. 31/31 steps passed. tile-kernel-codegen -- --check passed. The same binary digest was verified on both M4 Max hosts.",
+    "scope": "Read the entire Q4_0 GGUF before each timed fresh process; warm read excluded. Resident profile, F16 KV, 870-row medium and 896-row long chunks, greedy 512-token natural Antfly generations. Validate the full prompt hash and 512 frozen Antfly IDs before comparing with the exact same history replayed by pinned llama.cpp. Each host/prompt has one untraced observation per primary arm. Medium and original run selector-off, pinned, default; alternate reverses the native arms. On Stinkbug the two pinned long replays followed the native arms. Switching library settings can increase load time. Repeat rows use consecutive native defaults. Each native arm shares all settings except the selector switch. Cross-engine natural agreement is untested here.",
+    "model": "gemma-4-26B_q4_0-it.gguf",
+    "pinned_commit": "b1b770d90d94cad9e9ea5b993bdbc383a522fb28",
+    "checks": {
+      "precise_selector": {
+        "cases": 192,
+        "expert_id_words": 1536,
+        "weight_fp32_words": 1536,
+        "matched": 3072,
+        "scope": "Both production selector branches compiled with mathMode.safe. Included ties, nonfinite logits and zero, negative, extreme and nonfinite scales."
+      },
+      "router_projection_matched_fp32_words": 4096
+    },
+    "trace_scope": "Stinkbug decode command timestamps span 511 steps, including auxiliary command buffers. Per-family means come from the last 24 complete 646-dispatch decode buffers, measured with separate encoders in a different 32-output process. Both instrumented native processes matched frozen IDs. Pinned isolated family times from matched_encoder_diagnostics use a separate annotated trace.",
+    "hosts": [
+      {
+        "host": "wolfspider.local",
+        "package_sha256": "99cb0291d34a38318a77e90a8344cf79fa1a9888a4df6aafac637572a70c4629",
+        "runs": [
+          {
+            "prompt": "original",
+            "arm": "precise-top8-off",
+            "exact": true,
+            "prefill_ms": 3187,
+            "decode_ms": 6176,
+            "fresh_s": 15.882884624879807,
+            "first_difference": null,
+            "load_model_ms": 4871
+          },
+          {
+            "prompt": "original",
+            "arm": "precise-default",
+            "exact": true,
+            "prefill_ms": 3182,
+            "decode_ms": 5970,
+            "fresh_s": 11.781730333110318,
+            "first_difference": null,
+            "load_model_ms": 2481
+          },
+          {
+            "prompt": "original",
+            "arm": "precise-default-repeat",
+            "exact": true,
+            "prefill_ms": 3184,
+            "decode_ms": 5940,
+            "fresh_s": 9.418879915960133,
+            "first_difference": null,
+            "load_model_ms": 172
+          },
+          {
+            "prompt": "alternate",
+            "arm": "precise-top8-off",
+            "exact": true,
+            "prefill_ms": 3186,
+            "decode_ms": 6184,
+            "fresh_s": 12.006216750014573,
+            "first_difference": null,
+            "load_model_ms": 2478
+          },
+          {
+            "prompt": "alternate",
+            "arm": "precise-default",
+            "exact": true,
+            "prefill_ms": 3175,
+            "decode_ms": 5956,
+            "fresh_s": 9.501105458009988,
+            "first_difference": null,
+            "load_model_ms": 170
+          },
+          {
+            "prompt": "alternate",
+            "arm": "precise-default-repeat",
+            "exact": true,
+            "prefill_ms": 3182,
+            "decode_ms": 5987,
+            "fresh_s": 9.47142512514256,
+            "first_difference": null,
+            "load_model_ms": 172
+          }
+        ],
+        "pinned": [
+          {
+            "key": "original",
+            "fresh_s": 9.508042042,
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+            "history_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5497.99,
+            "prefill_ms": 2989.78
+          },
+          {
+            "key": "alternate",
+            "fresh_s": 9.423547833,
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+            "history_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5487.15,
+            "prefill_ms": 2981.6
+          }
+        ]
+      },
+      {
+        "host": "stinkbug.local",
+        "package_sha256": "99cb0291d34a38318a77e90a8344cf79fa1a9888a4df6aafac637572a70c4629",
+        "runs": [
+          {
+            "prompt": "medium",
+            "arm": "precise-top8-off",
+            "exact": true,
+            "prefill_ms": 901,
+            "decode_ms": 6051,
+            "fresh_s": 12.43030320899561,
+            "first_difference": null,
+            "load_model_ms": 4554
+          },
+          {
+            "prompt": "medium",
+            "arm": "precise-default",
+            "exact": true,
+            "prefill_ms": 901,
+            "decode_ms": 5840,
+            "fresh_s": 9.20382229203824,
+            "first_difference": null,
+            "load_model_ms": 2349
+          },
+          {
+            "prompt": "medium",
+            "arm": "precise-default-repeat",
+            "exact": true,
+            "prefill_ms": 904,
+            "decode_ms": 5842,
+            "fresh_s": 7.1581574579468,
+            "first_difference": null,
+            "load_model_ms": 169
+          },
+          {
+            "prompt": "original",
+            "arm": "precise-top8-off",
+            "exact": true,
+            "prefill_ms": 3332,
+            "decode_ms": 6228,
+            "fresh_s": 12.17129249998834,
+            "first_difference": null,
+            "load_model_ms": 2364
+          },
+          {
+            "prompt": "original",
+            "arm": "precise-default",
+            "exact": true,
+            "prefill_ms": 3334,
+            "decode_ms": 6013,
+            "fresh_s": 11.83617437502835,
+            "first_difference": null,
+            "load_model_ms": 2346
+          },
+          {
+            "prompt": "alternate",
+            "arm": "precise-top8-off",
+            "exact": true,
+            "prefill_ms": 3334,
+            "decode_ms": 6230,
+            "fresh_s": 12.040103500010446,
+            "first_difference": null,
+            "load_model_ms": 2360
+          },
+          {
+            "prompt": "alternate",
+            "arm": "precise-default",
+            "exact": true,
+            "prefill_ms": 3331,
+            "decode_ms": 6009,
+            "fresh_s": 9.76865474996157,
+            "first_difference": null,
+            "load_model_ms": 169
+          }
+        ],
+        "pinned": [
+          {
+            "key": "medium",
+            "fresh_s": 6.825115083,
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+            "history_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5278.44,
+            "prefill_ms": 638.28
+          },
+          {
+            "key": "original",
+            "fresh_s": 9.260326958,
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+            "history_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5489.42,
+            "prefill_ms": 2879.55
+          },
+          {
+            "key": "alternate",
+            "fresh_s": 9.356155083,
+            "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+            "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+            "history_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+            "replayed_ids": 512,
+            "decode_reported_ms": 5546.11,
+            "prefill_ms": 2852.98
+          }
+        ],
+        "decode_command_timestamps": {
+          "native": {
+            "steps": 511,
+            "buffers": 571,
+            "span_ms": 5809.44,
+            "busy_ms": 5627.01,
+            "gaps_ms": 182.44
+          },
+          "pinned": {
+            "steps": 511,
+            "buffers": 1533,
+            "span_ms": 5343.46,
+            "busy_ms": 5102.15,
+            "gaps_ms": 241.31
+          }
+        },
+        "separate_encoder_trace_mean_ms_per_step": {
+          "antfly_q4_0_linear_id_a4b_gate_up + antfly_moe_merged_gate_up_activation + antfly_q4_0_linear_id_a4b_down + antfly_moe_slot_reduce": 2.6868,
+          "antfly_apply_rms_norm_1x_reduce + antfly_q6_k_linear_1x_reduce_nbodd_nr4_nsg1 + antfly_argmax_logits_partials + antfly_argmax_logits_reduce_tg": 1.6109,
+          "antfly_q4_0_linear_1x_reduce_small": 1.2007,
+          "antfly_q4_0_qkv_mmv_2q1k1v": 0.9717,
+          "antfly_paged_gqa_f16_pair_hd256_sg2 + antfly_paged_attention_kv_decode_gqa_split_reduce": 0.8656,
+          "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4": 0.848,
+          "antfly_q4_0_linear_1x_reduce": 0.5273,
+          "antfly_apply_head_rms_rope": 0.3736,
+          "antfly_apply_linear_1x_reduce": 0.3214,
+          "antfly_apply_parallel_ffn_post_residual_simd4": 0.2699,
+          "antfly_paged_attention_kv_decode_gqa_split_stage + antfly_paged_attention_kv_decode_gqa_split_reduce": 0.2635,
+          "antfly_apply_rms_norm_1x_reduce": 0.2405,
+          "antfly_moe_route_select_tg_register": 0.2137,
+          "antfly_apply_rms_norm_add_scale_simd4": 0.2103,
+          "antfly_apply_rms_norm_rows_triple_simd4_reduce": 0.1499,
+          "antfly_paged_f16_kv_seed": 0.1038,
+          "antfly_apply_rms_norm_rows_simd4_reduce": 0.0902,
+          "antfly_apply_scale_1x": 0.0641
+        }
+      }
+    ]
+  },
   "postmerge_precise_selector_and_q4_screen": {
     "scope": "Stinkbug, post-merge package, Q4_0, resident profile and F16 KV. Fresh processes read the entire GGUF before timing. Each Q4 candidate replaces only the aligned-tail projection shader. All seven 32-output trials matched their frozen histories. Substituted shader results remain diagnostics.",
     "dense_q4_prefill_ms": {
@@ -27,6 +279,23 @@
         "dispatches_per_step": 646
       },
       "independent_hardware_oracle": "Wolfspider, source 9cbf2b772a, actual precise Metal compile mode, 1,024 IDs and 1,024 weight words matched across 128 cases."
+    },
+    "paired_scalar_q4_vector_load": {
+      "prompt": 870,
+      "output_cap": 32,
+      "prefill_ms": 898,
+      "first_differing_token_one_based": 17,
+      "scope": "Grouped input and Q4 reads in fours along K for the ordered four-row paired projection. No whole-prefill saving and the sampled continuation diverged."
+    },
+    "prefill_separated_encoders_ms": {
+      "total_sampled_before_first_head": 808.73,
+      "aligned_dense_q4": 220.84,
+      "dense_q4_pair": 115.63,
+      "routed_q4_gate_and_up": 177.01,
+      "grouped_q4_down": 87.94,
+      "local_attention": 54.49,
+      "global_attention": 22.97,
+      "scope": "Stinkbug 870-token package d8061d38. Each listed label is timed exclusively. Separate mixed encoders and smaller operations account for the remainder."
     }
   },
   "postmerge_diffusion_raw_invoice_pilot": {
