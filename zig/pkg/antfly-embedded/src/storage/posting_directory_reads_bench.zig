@@ -56,10 +56,30 @@ const Caller = struct {
     elapsed: u64 = 0,
     failure: ?anyerror = null,
     sparse: bool,
+    metadata_only: bool,
 
     fn read(self: *Caller, q: *vi.quantized_directory.VerifiedReader, v: *vi.hbc_vector_directory.Reader) !void {
         var rand = std.Random.DefaultPrng.init(4001 + self.id);
         const random = rand.random();
+        if (self.metadata_only) {
+            var remaining: usize = 521;
+            while (remaining != 0) {
+                var storage: [256]u64 = undefined;
+                const ids = storage[0..@min(storage.len, remaining)];
+                for (ids) |*id| id.* = 1 + random.uintLessThan(usize, rows * leaves);
+                std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+                var values: [256]?[]const u8 = undefined;
+                try v.getManySorted(.metadata, ids, values[0..ids.len]);
+                for (ids, values[0..ids.len]) |id, maybe_value| {
+                    const value = maybe_value orelse return error.MissingMetadata;
+                    var expected: [52]u8 = @splat('x');
+                    std.mem.writeInt(u64, expected[0..8], id, .little);
+                    if (!std.mem.eql(u8, &expected, value)) return error.WrongMetadata;
+                }
+                remaining -= ids.len;
+            }
+            return;
+        }
         for (0..if (self.sparse) @as(usize, 1) else 64) |_| {
             const leaf = 1 + random.uintLessThan(usize, leaves);
             const view = (try q.get(leaf)) orelse return error.MissingPosting;
@@ -97,12 +117,18 @@ test "cold posting directory traversal benchmark" {
         try file.sync(io);
         break :blk segment.len;
     };
-    const Mode = enum { random, normal, checksum };
+    const Mode = enum { random, normal, checksum, directory };
     const sparse = std.c.getenv("ANTFLY_BENCH_POSTING_SPARSE") != null;
     const mixed = std.c.getenv("ANTFLY_BENCH_POSTING_MIXED") != null;
+    const metadata_only = std.c.getenv("ANTFLY_BENCH_POSTING_METADATA_ONLY") != null;
+    if (metadata_only and (mixed or sparse)) return error.ConflictingBenchShapes;
     if (mixed and sparse) return error.ConflictingBenchShapes;
-    for ([_]Mode{ .random, .checksum, .normal, .normal, .checksum, .random }) |mode| {
+    for ([_]Mode{ .random, .checksum, .directory, .normal, .normal, .directory, .checksum, .random }) |mode| {
+        if (mode == .directory and !metadata_only) continue;
         try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
+        const Device = @import("benchmark_device_io.zig").Device;
+        const open_device = if (metadata_only) try Device.sample() else null;
+        const open_start = clock.monotonicNs();
         const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
         defer std.posix.munmap(map);
         try std.posix.madvise(map.ptr, map.len, if (mode == .normal) std.posix.MADV.NORMAL else std.posix.MADV.RANDOM);
@@ -114,13 +140,23 @@ test "cold posting directory traversal benchmark" {
         defer v.deinit();
         v.mapped_checksum_reads = mode == .checksum;
         q.mapped_checksum_reads = mode == .checksum;
+        if (mode == .directory) {
+            // Start all three readers with random advice. Isolate changing
+            // the nested metadata mapping after opening and validating roots.
+            const page = std.heap.pageSize();
+            const start = std.mem.alignBackward(usize, @intFromPtr(v.data.ptr), page);
+            try std.posix.madvise(@ptrFromInt(start), @intFromPtr(v.data.ptr) - start + v.data.len, std.posix.MADV.NORMAL);
+        }
+        if (open_device) |begin| {
+            const end = (try Device.sample()).?;
+            std.debug.print("POSTING_OPEN mode={s} ns={d} reads={d} bytes={d}\n", .{ @tagName(mode), clock.monotonicNs() - open_start, end.reads - begin.reads, end.bytes - begin.bytes });
+        }
         for ([_]bool{ false, true }) |warm| {
             var gate: std.Io.Event = .unset;
             var ready = std.atomic.Value(usize).init(0);
             var callers: [8]Caller = undefined;
             var threads: [8]std.Thread = undefined;
             var started: usize = 0;
-            const Device = @import("benchmark_device_io.zig").Device;
             const device_start = try Device.sample();
             var before: std.c.rusage = undefined;
             try std.testing.expectEqual(@as(c_int, 0), std.c.getrusage(std.c.rusage.SELF, &before));
@@ -130,7 +166,7 @@ test "cold posting directory traversal benchmark" {
                     for (threads[0..started]) |thread| thread.join();
                 }
                 for (&callers, 0..) |*caller, id| {
-                    caller.* = .{ .id = id, .sparse = sparse or (mixed and id % 2 == 1) };
+                    caller.* = .{ .id = id, .metadata_only = metadata_only, .sparse = sparse or (mixed and id % 2 == 1) };
                     threads[id] = try std.Thread.spawn(.{}, Caller.run, .{ caller, &q, &v, &gate, &ready });
                     started += 1;
                 }
@@ -146,6 +182,7 @@ test "cold posting directory traversal benchmark" {
                 slowest = @max(slowest, c.elapsed);
                 if (c.sparse) slowest_sparse = @max(slowest_sparse, c.elapsed) else slowest_broad = @max(slowest_broad, c.elapsed);
             }
+            if (metadata_only) std.debug.print("POSTING_METADATA advice={s} warm={} callers=8 ids_per_caller=521 slowest_ns={d}\n", .{ @tagName(mode), warm, slowest });
             if (mixed) std.debug.print("POSTING_MIXED advice={s} warm={} broad_clients=4 sparse_clients=4 broad_max_ns={d} sparse_max_ns={d}\n", .{ @tagName(mode), warm, slowest_broad, slowest_sparse });
             if (device_start) |begin| {
                 const end = (try Device.sample()).?;
