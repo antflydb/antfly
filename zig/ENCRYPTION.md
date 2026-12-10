@@ -1283,11 +1283,18 @@ Exclude protected fields from indexing, enrichment and external model calls by d
 On package `e6280dd55b`, document, graph traversal and filter-query artifacts
 were withheld after a source-row image changed. A fresh publication
 restored eligible access, and a historical dependency report remained
-withheld from the row-filtered reader. The document case also verified
-inherited row evidence for a descendant artifact. Package tests also
-verified that filter-query and Cypher producers apply the declarer's row
-policy before sending inputs to the generator. Transitive graph and query
-membership proof remains open. [Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
+withheld from the row-filtered reader. Package tests also verified that
+filter-query and Cypher producers apply the declarer's row policy before
+sending inputs to the generator.
+
+Descendants can inherit exact row evidence from an unordered live filter
+query when the producer captured every match and bound each source-row
+image. The owner checks the recorded member count and digest before
+extending the proof. A packaged-server test verified access after a cold
+restart, withholding from a reader whose filter excluded one matched row,
+and withholding after a source-row image changed. Transitive graph, ranked
+query, and restored query membership evidence remain open.
+[Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured
 source tables and the sources in retained manifests. They also check the
