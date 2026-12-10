@@ -2517,6 +2517,9 @@ the passphrase-derived key encrypts that session key. The supported
 test exchanged text and binary values with PostgreSQL 18.7 in both
 directions, using AES-128 for the session and AES-256 for wrapping,
 and with the algorithms reversed.
+Antfly can also read integrity-protected AES messages that PostgreSQL
+created with simple or salted S2K (modes 0 and 1). New encryption uses
+iterated and salted S2K (mode 3).
 [Pgcrypto interoperability test](e2e/antfly/test_pgcrypto.py)
 
 Keep two explicit interfaces. Offer PostgreSQL function names only for a documented subset with compatible argument types, return types, options and OpenPGP ciphertext. Test PostgreSQL-to-Antfly and Antfly-to-PostgreSQL decryption, including binary values, wrong passphrases and damaged input. Expose Antfly-managed keys and decrypt grants through a separate policy interface shared by SQL and document clients. Keep passphrases, keys and decrypted values out of query logs, traces and error messages.

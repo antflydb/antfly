@@ -354,20 +354,24 @@ fn mdc(bytes: []const u8, out: *[20]u8, work: *Context) !void {
     sha.final(out);
 }
 
-fn s2kDigest(comptime Hash: type, password: []const u8, salt: *const [8]u8, code: u8, extended: bool, work: *Context) ![Hash.digest_length]u8 {
-    const iter_bytes: usize = s2kByteCount(code);
+fn s2kDigest(comptime Hash: type, password: []const u8, salt: []const u8, code: ?u8, extended: bool, work: *Context) ![Hash.digest_length]u8 {
     const period = std.math.add(usize, salt.len, password.len) catch return error.PgpValueTooLarge;
-    var remaining = @max(iter_bytes, period);
+    var remaining = if (code) |iterated| @max(s2kByteCount(iterated), period) else period;
     const hashed_bytes = std.math.add(usize, remaining, @intFromBool(extended)) catch return error.PgpValueTooLarge;
     try work.charge(std.math.divCeil(usize, hashed_bytes, 64) catch unreachable);
     var sha = Hash.init(.{});
     defer std.crypto.secureZero(u8, std.mem.asBytes(&sha));
     if (extended) sha.update(&.{0});
+    if (code == null) {
+        sha.update(salt);
+        try hashPart(&sha, password, work);
+        return sha.finalResult();
+    }
     var buffer: [4096]u8 = undefined;
     defer std.crypto.secureZero(u8, &buffer);
     if (period <= buffer.len) {
-        @memcpy(buffer[0..8], salt);
-        @memcpy(buffer[8..period], password);
+        @memcpy(buffer[0..salt.len], salt);
+        @memcpy(buffer[salt.len..period], password);
         const n = buffer.len / period * period;
         var filled = period;
         while (filled < n) {
@@ -392,7 +396,7 @@ fn s2kDigest(comptime Hash: type, password: []const u8, salt: *const [8]u8, code
 }
 
 /// SEIPD v1 uses full-block CFB with a zero IV and no prefix resynchronization.
-fn crypt(comptime decrypting: bool, options: Options, bytes: []u8, password: []const u8, salt: *const [8]u8, code: u8, work: *Context) !void {
+fn crypt(comptime decrypting: bool, options: Options, bytes: []u8, password: []const u8, salt: []const u8, code: ?u8, work: *Context) !void {
     switch (options.cipher) {
         inline else => |which| {
             const Aes = if (which == .aes128) std.crypto.core.aes.Aes128 else std.crypto.core.aes.Aes256;
@@ -613,7 +617,16 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
     var input = ciphertext;
     const session = try Packet.read(alloc, &input, 3, s2k_packet_len + 33);
     defer session.deinit(alloc);
-    if (session.bytes.len < s2k_packet_len or session.bytes[0] != 4 or session.bytes[2] != 3) return error.UnsupportedPgpProfile;
+    if (session.bytes.len < 4 or session.bytes[0] != 4) return error.UnsupportedPgpProfile;
+    const descriptor_len: usize = switch (session.bytes[2]) {
+        0 => 4, // Simple S2K, retained data only.
+        1 => 12, // Salted S2K without an iteration count.
+        3 => s2k_packet_len,
+        else => return error.UnsupportedPgpProfile,
+    };
+    if (session.bytes.len < descriptor_len) return error.InvalidPgpMessage;
+    const salt = if (descriptor_len == 4) &.{} else session.bytes[4..12];
+    const code: ?u8 = if (descriptor_len == s2k_packet_len) session.bytes[12] else null;
     const options: Options = .{
         .cipher = std.enums.fromInt(Cipher, session.bytes[1]) orelse return error.UnsupportedPgpProfile,
         .s2k_hash = std.enums.fromInt(S2kHash, session.bytes[3]) orelse return error.UnsupportedPgpProfile,
@@ -628,15 +641,15 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
         std.crypto.secureZero(u8, plain);
         alloc.free(plain);
     };
-    const wrapped_key = session.bytes[s2k_packet_len..];
+    const wrapped_key = session.bytes[descriptor_len..];
     if (wrapped_key.len == 0) {
-        try crypt(true, options, plain, password, session.bytes[4..12], session.bytes[12], work);
+        try crypt(true, options, plain, password, salt, code, work);
     } else {
         if (wrapped_key.len != 17 and wrapped_key.len != 33) return error.InvalidPgpMessage;
         var session_key: [33]u8 = undefined;
         defer std.crypto.secureZero(u8, &session_key);
         @memcpy(session_key[0..wrapped_key.len], wrapped_key);
-        try crypt(true, options, session_key[0..wrapped_key.len], password, session.bytes[4..12], session.bytes[12], work);
+        try crypt(true, options, session_key[0..wrapped_key.len], password, salt, code, work);
         const cipher = std.enums.fromInt(Cipher, session_key[0]) orelse return error.InvalidPgpMessage;
         if (wrapped_key.len != 1 + cipher.keyLen()) return error.InvalidPgpMessage;
         try cryptWithSessionKey(true, cipher, plain, session_key[1..wrapped_key.len], work);
@@ -817,6 +830,28 @@ test "pgcrypto AES symmetric messages from PostgreSQL 18.7" {
         if (case.kind == .binary) try std.testing.expectError(error.PgpBinaryData, decrypt(std.testing.allocator, .text, encrypted, "pgcrypto-fixture", 1024, &work));
         encrypted[encrypted.len - 1] ^= 1;
         try std.testing.expectError(error.InvalidPgpMessage, decrypt(std.testing.allocator, case.kind, encrypted, "pgcrypto-fixture", 1024, &work));
+    }
+}
+
+test "pgcrypto reads PostgreSQL 18.7 values with simple and salted S2K" {
+    const a = std.testing.allocator;
+    var work: Context = .{ .alloc = a };
+    const password = "legacy-fixture";
+    const cases = [_]struct { kind: Kind, encrypted: []const u8 }{
+        .{ .kind = .text, .encrypted = "c30404070002d23b01a0f93da913fa14beff8a9a99db00b282b5e8c2918263c789e46dd2ab71ed52458cbb4f56fcf2a32432582c4415198a17f9dee1dfe1ba79d5017e" },
+        .{ .kind = .binary, .encrypted = "c325040700023aa268db5365a9b201153a44ac51fb1a396c87ef5b3d75707bd8bb2e6b6e525492d23401b59f7d94f0b7e5754055518e1febc3ad89ae9e93aa216658f1446b9b0ba976ccb5fe5fcc769a8216312283a425f38165a255fa" },
+        .{ .kind = .text, .encrypted = "c30c04070102fa579a353deb8137d23b01205761984533cebecdd8ae010ce6751fca5cdae4212ddce75966b65d5c92447fae2cf6802982bc7e07b18546a76e20942cbdad7620aa2f3b160c" },
+        .{ .kind = .binary, .encrypted = "c32d040701028e13f37e7af62ca4da70aed712bd92a388e9d981ee77c2912c17cc958cf01c72120cc7cd1c8b0e9be9d234014de0e60bdc5aa186f0208ff70b602727cecb595064d1d9cb6702f49f770b46f6eff1a655cefd235afb6480626382fee73f6ea6" },
+    };
+    for (cases) |case| {
+        var buffer: [128]u8 = undefined;
+        const encrypted = try std.fmt.hexToBytes(&buffer, case.encrypted);
+        const recovered = try decrypt(a, case.kind, encrypted, password, 1024, &work);
+        defer a.free(recovered);
+        try std.testing.expectEqualStrings(if (case.kind == .text) "legacy 雪" else "\x00\xff\x7f", recovered);
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, case.kind, encrypted, "wrong key", 1024, &work));
+        encrypted[encrypted.len - 1] ^= 1;
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, case.kind, encrypted, password, 1024, &work));
     }
 }
 

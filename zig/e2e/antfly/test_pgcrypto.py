@@ -73,6 +73,24 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
             reference.execute("CREATE EXTENSION pgcrypto")
             password = secrets.token_hex(20)
             text = "雪-" + secrets.token_hex(20)
+            for mode in (0, 1):
+                for session_key in (0, 1):
+                    options = (
+                        f"s2k-mode={mode},sess-key={session_key},"
+                        "cipher-algo=aes256,s2k-cipher-algo=aes128"
+                    )
+                    for suffix, data in (("", text), ("_bytea", b"\x00\xff\x7f")):
+                        ciphertext = reference.execute(
+                            f"SELECT pgp_sym_encrypt{suffix}(%s, %s, %s)",
+                            (data, password, options),
+                        ).fetchone()[0]
+                        assert (
+                            antfly.execute(
+                                f"SELECT pgp_sym_decrypt{suffix}(%s, %s)",
+                                (ciphertext, password),
+                            ).fetchone()[0]
+                            == data
+                        )
             for data in (text, "", b"\x00\xff\x80\r\n", bytes(range(256)) * 100):
                 is_text = isinstance(data, str)
                 suffix = "" if is_text else "_bytea"
