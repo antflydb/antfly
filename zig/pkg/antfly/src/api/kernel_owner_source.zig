@@ -351,7 +351,7 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
             self.proceed.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch self.expired.store(true, .release);
         }
 
-        fn query(src: *Source, group: u64, path: []const u8, document: bool) !void {
+        fn query(src: *Source, group: u64, path: []const u8, document: bool) anyerror!void {
             const desc: descriptor_contract.Descriptor = .{
                 .lsm_root_generation = table_reads.backend_current_root_generation,
                 .identity = .{ .table_id = group, .shard_id = group, .range_id = group },
@@ -401,13 +401,24 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
     // Final release drains C's physical owner while B is paused inside open.
     transient.deinit();
     try std.testing.expect(!gate.expired.load(.acquire));
-    var second = try io.concurrent(Fixture.query, .{ &source, 2, b_path, true });
+    // The retained cold wave has eight callers. Hold the physical opener
+    // until every other caller has joined, then release them together.
+    var joiners: [7]std.Io.Future(anyerror!void) = undefined;
+    var started: usize = 0;
     defer {
         gate.proceed.set(io);
-        second.await(io) catch {};
+        for (joiners[0..started]) |*reader| reader.await(io) catch {};
+    }
+    for (&joiners, 0..) |*reader, index| {
+        reader.* = try io.concurrent(Fixture.query, .{ &source, 2, b_path, index == 0 });
+        started += 1;
     }
     const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
-    while (!source.cold_open.hasPendingRechecks()) {
+    while (true) {
+        Source.lock(&source.cold_open.mutex);
+        const joined = source.cold_open.pending_rechecks;
+        source.cold_open.mutex.unlock();
+        if (joined == joiners.len) break;
         if (platform_time.monotonicNs() >= deadline) return error.ColdReaderDidNotJoin;
         try io.sleep(.fromMilliseconds(1), .awake);
     }
@@ -431,7 +442,7 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
     try std.testing.expect(!gate.expired.load(.acquire));
     gate.proceed.set(io);
     try first.await(io);
-    try second.await(io);
+    for (&joiners) |*reader| try reader.await(io);
     try std.testing.expectEqual(@as(usize, 1), gate.opens.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), source.ownerCountForTest());
 }
