@@ -11756,7 +11756,7 @@ fn beginRequestUsing(ctx: *anyopaque, current: CacheCleanup) anyerror!void {
     try retireDecoderReplayScratch(self);
     self.gemma4.request_replay_capacity = null;
     self.gemma4.request_replay_disabled = false;
-    self.gemma4.request_short_a4b_replay = false;
+    self.gemma4.request_a4b_replay = false;
     if (self.temp_slot_config.autoplan_enabled or
         platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SERVER_REQUEST_GRAPH_RESET", false))
     {
@@ -15112,7 +15112,7 @@ pub fn cudaRequestDecodeGraphReplayMode(self: *const CudaCompute) CudaDecodeGrap
     if (self.gemma4.request_replay_disabled) return .off;
     if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY") != null)
         return cudaDecodeGraphReplayMode();
-    return if ((self.gemma4.e4b_sm89_qualified or self.gemma4.request_short_a4b_replay or automaticNativeDecodeReplayQualified(self)) and self.gemma4.request_replay_capacity != null) .auto else .off;
+    return if ((self.gemma4.e4b_sm89_qualified or self.gemma4.request_a4b_replay or automaticNativeDecodeReplayQualified(self)) and self.gemma4.request_replay_capacity != null) .auto else .off;
 }
 
 const max_temp_pinned_slots = 16_384;
@@ -25596,7 +25596,7 @@ fn linearF32NoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, inpu
         self.dispatch_stats.note(self.allocator, .linear_no_bias, .f32, .dense_blas, .none, .none, rows, in_dim, out_dim, 0);
     } else if (!primitive_training and self.gemma4.a4b_runtime != null and self.kernels.linear_f32_m32n32k32_k2816_n128 != null and
         @import("../dense_projection_policy.zig").f32M32N32K32Eligible(rows, in_dim, out_dim) and
-        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F32_ROUTER_PREFILL"))
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F32_ROUTER_PREFILL", rows == 870 and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1))
     {
         try self.kernels.launchLinearF32M32N32K32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows);
         self.stats.a4b_router_f32_prefill_calls +|= 1;

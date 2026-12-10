@@ -454,15 +454,21 @@ fn packagedWarpScoreCapacity(request: GeneratedGqaScorePreworkRequest, route_cap
     return @intCast(@min(coverage, route_capacity));
 }
 
-fn contiguousVectorAttentionCapacity(physical: usize, scores: u32) bool {
-    return physical == scores and (scores == 160 or scores == 544);
+fn contiguousVectorAttentionCapacity(physical: usize, scores: u32, sliding_window: usize) bool {
+    // A local head writes only the visible window into the score workspace.
+    // K/V still uses absolute positions in the larger contiguous allocation.
+    if (physical == 1392 and sliding_window == 1024 and scores == sliding_window) return true;
+    return physical == scores and switch (scores) {
+        160, 544, 896, 1008, 1392 => true,
+        else => false,
+    };
 }
 
 fn fourColumnValueEligible(r: GeneratedGqaScorePreworkRequest, score_capacity: u32, value_addr: u64) bool {
     const qualified_heads = (r.head_dim == 256 and r.num_kv_heads == 8 and r.sliding_window == 1024) or
         (r.head_dim == 512 and r.num_kv_heads == 2 and r.sliding_window == 0);
     return r.batch == 1 and r.q_seq_len == 1 and r.format == 2 and r.block_count == 0 and
-        qualified_heads and r.num_heads == 16 and contiguousVectorAttentionCapacity(r.physical_token_capacity, score_capacity) and
+        qualified_heads and r.num_heads == 16 and contiguousVectorAttentionCapacity(r.physical_token_capacity, score_capacity, r.sliding_window) and
         r.value_format == 2 and r.value_row_bytes % 8 == 0 and value_addr % 8 == 0;
 }
 
@@ -2976,6 +2982,7 @@ pub const KernelModule = struct {
     linear_q4_0_f32_tc_hmma: driver_mod.CUfunction = null,
     linear_q4_0_f32_tc_hmma_bf16: driver_mod.CUfunction = null,
     linear_q4_0_bf16_staged: driver_mod.CUfunction = null,
+    linear_q4_0_bf16_staged_64x64: driver_mod.CUfunction = null,
     gemma4_vision_norm_rope_f32: driver_mod.CUfunction = null,
     spatial_rms_rope_f32_hd72: driver_mod.CUfunction = null,
     gemma4_vision_attention_registers: driver_mod.CUfunction = null,
@@ -3187,6 +3194,7 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "gqa_repeat_split_coefficients")) return "antfly_gqa_repeat_split_coefficients_f32";
         if (std.mem.eql(u8, field, "gqa_repeat_split_values")) return "antfly_gqa_repeat_split_values_f32";
         if (std.mem.eql(u8, field, "linear_q4_0_bf16_staged")) return "antfly_linear_q4_0_bf16_staged";
+        if (std.mem.eql(u8, field, "linear_q4_0_bf16_staged_64x64")) return "antfly_linear_q4_0_bf16_staged_64x64";
         if (std.mem.eql(u8, field, "linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b")) return quant_kernel_compiler.first_e2b_cuda_q4_0_q8_1_argmax_kernel_id;
         if (std.mem.eql(u8, field, "linear_q6_k_q8_1_argmax_generated_k2560")) return quant_kernel_compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id;
         if (std.mem.eql(u8, field, "linear_q6_k_q8_1_argmax_generated_k3840")) return quant_kernel_compiler.first_cuda_q6_k_q8_1_argmax_k3840_kernel_id;
@@ -3349,6 +3357,7 @@ pub const KernelModule = struct {
         if (comptime std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "linear_q4_0_f32_tc_hmma_bf16")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "linear_q4_0_bf16_staged")) return major == 8 and minor == 9 and bundledQ4_0TcHmmaBf16Supported(major, minor);
+        if (comptime std.mem.eql(u8, field, "linear_q4_0_bf16_staged_64x64")) return major == 12 and minor == 1 and bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd256_f32") or std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd512_f32")) return !cuda_artifact.uses_jit;
         return true;
     }
@@ -6212,8 +6221,8 @@ pub const KernelModule = struct {
 
         var arguments = try quantArgmaxArguments(true, partial_values, partial_indices, input_q8_1, weight_raw, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
         var stage1_params = launch_abi.fieldsFor("Q8_QUANT_ARGMAX", &arguments);
-        const stage1_threads: usize = if (use_a4b_stage1) 192 else if (use_e4b_stage1) 160 else q6KQ8_1Tile8Stage1Threads(row_blocks);
         const stage_head_tile = use_a4b_stage1 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and weight_raw.ptr % 16 == 0;
+        const stage1_threads: usize = if (stage_head_tile and cuda_artifact.is_fatbin) 768 else if (use_a4b_stage1) 192 else if (use_e4b_stage1) 160 else q6KQ8_1Tile8Stage1Threads(row_blocks);
         const shared_bytes = if (stage_head_tile) q6_k_col_tile8 * row_blocks * q6_k_block_bytes else 0;
         try launchBlocksShared(stage1, ctx, partial_count, stage1_threads, shared_bytes, &stage1_params);
         if (prefetch != null) self.noteE4bPrefetchLaunch(.head);
@@ -11163,7 +11172,7 @@ pub const KernelModule = struct {
             return error.InvalidCudaState;
         }
         const vector_score = if (warp_value != null and r.block_count == 0 and
-            contiguousVectorAttentionCapacity(r.physical_token_capacity, score_capacity_u32) and r.num_heads == 16 and r.format == 2 and
+            contiguousVectorAttentionCapacity(r.physical_token_capacity, score_capacity_u32, r.sliding_window) and r.num_heads == 16 and r.format == 2 and
             r.q.ptr % 32 == 0 and r.k.ptr % 16 == 0 and r.key_row_bytes % 16 == 0 and
             platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VECTOR_SCORE", true))
             switch (r.head_dim) {
@@ -13241,11 +13250,14 @@ pub const KernelModule = struct {
         in_dim: usize,
         out_dim: usize,
     ) driver_mod.Error!void {
-        // Qualified for bounded repeat-query chunks on SM89 only. Missing
-        // optional artifacts keep the existing BF16 route; ordinary prefill,
-        // decode and the exact/reference comparison routes remain unchanged.
+        // Packed nibbles follow one half scale per block. The vector load
+        // requires an even number of scales and an aligned activation row.
+        const aligned_nibbles = weight_packed.ptr % 4 == 0 and (out_dim % 2 == 0 or in_dim % 64 == 0);
+        const wide = rows == 870 and input.ptr % 16 == 0 and aligned_nibbles and self.linear_q4_0_bf16_staged_64x64 != null;
         const staged = self.attention_match_repeat and self.attention_match_repeat_split and rows > 1 and rows <= 512;
-        const function = (if (staged) self.linear_q4_0_bf16_staged orelse self.linear_q4_0_f32_tc_hmma_bf16 else self.linear_q4_0_f32_tc_hmma_bf16) orelse return error.CudaSymbolMissing;
+        const candidate = if (wide) self.linear_q4_0_bf16_staged_64x64 else if (staged) self.linear_q4_0_bf16_staged else null;
+        const function = candidate orelse self.linear_q4_0_f32_tc_hmma_bf16 orelse return error.CudaSymbolMissing;
+        const tile_cols: usize = if (wide) 64 else q_tc_hmma_cols;
         if (in_dim == 0 or in_dim % q4_0_values_per_block != 0) return error.InvalidCudaState;
         const row_blocks = in_dim / q4_0_values_per_block;
         const out_count = try checkedTensorElements(rows, out_dim);
@@ -13256,7 +13268,7 @@ pub const KernelModule = struct {
 
         var arguments = .{ .dst = dst.ptr, .input = input.ptr, .weight = weight_packed.ptr, .rows = try toU32(rows), .in_dim = try toU32(in_dim), .out_dim = try toU32(out_dim) };
         var params = launch_abi.fieldsFor("QUANT_LINEAR", &arguments);
-        try launch2d(function, ctx, (out_dim + q_tc_hmma_cols - 1) / q_tc_hmma_cols, (rows + q_tc_hmma_rows - 1) / q_tc_hmma_rows, q_tc_hmma_threads, &params);
+        try launch2d(function, ctx, (out_dim + tile_cols - 1) / tile_cols, (rows + q_tc_hmma_rows - 1) / q_tc_hmma_rows, q_tc_hmma_threads, &params);
     }
 
     // Same BF16 rounding and accumulation, directly from GGUF blocks.
@@ -22480,6 +22492,10 @@ test "GB10 A4B paged score prework selects measured local and global F16 layouts
     try std.testing.expect(fourColumnValueEligible(request, 544, 8));
     try std.testing.expect(!fourColumnValueEligible(request, 1024, 8));
     try std.testing.expect(!fourColumnValueEligible(request, 544, 4));
+    request.physical_token_capacity = 1392;
+    try std.testing.expect(fourColumnValueEligible(request, 1024, 8));
+    try std.testing.expect(!fourColumnValueEligible(request, 1008, 8));
+    try std.testing.expect(!contiguousVectorAttentionCapacity(1392, 1024, 0));
     request.physical_token_capacity = 160;
     request.kv_seq_len = 157;
     try std.testing.expect(fourColumnValueEligible(request, 160, 8));
@@ -23501,6 +23517,8 @@ test "CUDA launch ABI upstream opt-in exports retain native mappings and gates" 
     try std.testing.expect(!KernelModule.bundledFunctionEnabled("linear_q4_0_bf16_staged", 7, 5));
     try std.testing.expect(!KernelModule.bundledFunctionEnabled("linear_q4_0_bf16_staged", 10, 0));
     try std.testing.expectEqual(bundledQ4_0TcHmmaBf16Supported(8, 9), KernelModule.bundledFunctionEnabled("linear_q4_0_bf16_staged", 8, 9));
+    try std.testing.expect(!KernelModule.bundledFunctionEnabled("linear_q4_0_bf16_staged_64x64", 8, 9));
+    try std.testing.expectEqual(cuda_artifact.is_fatbin, KernelModule.bundledFunctionEnabled("linear_q4_0_bf16_staged_64x64", 12, 1));
     try std.testing.expectEqual(!cuda_artifact.uses_jit, KernelModule.bundledFunctionEnabled("gqa_attention_prefill_flash_sm89_e4b_hd256_f32", 8, 9));
     try std.testing.expectEqual(!cuda_artifact.uses_jit, KernelModule.bundledFunctionEnabled("gqa_attention_prefill_flash_sm89_e4b_hd512_f32", 8, 9));
 }

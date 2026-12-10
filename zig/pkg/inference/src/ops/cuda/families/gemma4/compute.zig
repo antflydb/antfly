@@ -101,7 +101,7 @@ pub const State = struct {
     ple_host: buffer_mod.MappedHostBuffer = .{},
     request_replay_capacity: ?usize = null,
     request_replay_disabled: bool = false,
-    request_short_a4b_replay: bool = false,
+    request_a4b_replay: bool = false,
     dense_qualified: bool = false,
     e4b_sm89_qualified: bool = false,
     chunked_upload: bool = false,
@@ -707,18 +707,18 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     });
 }
 
-fn shortA4bReplayShape(prompt: usize, output: usize) bool {
+fn a4bRequestReplayShape(prompt: usize, output: usize) bool {
     const capacity: usize = switch (output) {
         16 => 48,
         128 => 160,
         512 => 544,
         else => return false,
     };
-    return gemma4RequestReplayCapacity(prompt, output) == capacity;
+    return prompt == 870 or gemma4RequestReplayCapacity(prompt, output) == capacity;
 }
 
-fn shortA4bReplayEligible(self: *const CudaCompute, prompt: usize, output: usize) bool {
-    if (!shortA4bReplayShape(prompt, output) or self.ctx.info.compute_major != 12 or
+fn a4bRequestReplayEligible(self: *const CudaCompute, prompt: usize, output: usize) bool {
+    if (!a4bRequestReplayShape(prompt, output) or self.ctx.info.compute_major != 12 or
         self.ctx.info.compute_minor != 1) return false;
     const runtime = if (self.gemma4.a4b_runtime) |*resident| resident else return false;
     const budget: u64 = 16 * 1024 * 1024 * 1024;
@@ -727,16 +727,18 @@ fn shortA4bReplayEligible(self: *const CudaCompute, prompt: usize, output: usize
         self.kernels.value_contiguous_f16_cols4_prefetch32_warp_prefix != null;
 }
 
-test "short A4B request replay admits only qualified output caps and prompt pages" {
+test "A4B request replay admits only qualified output caps and prompt pages" {
     for ([_]usize{ 16, 128, 512 }) |output| {
-        try std.testing.expect(!shortA4bReplayShape(16, output));
-        try std.testing.expect(shortA4bReplayShape(17, output));
-        try std.testing.expect(shortA4bReplayShape(29, output));
-        try std.testing.expect(shortA4bReplayShape(32, output));
-        try std.testing.expect(!shortA4bReplayShape(33, output));
+        try std.testing.expect(!a4bRequestReplayShape(16, output));
+        try std.testing.expect(a4bRequestReplayShape(17, output));
+        try std.testing.expect(a4bRequestReplayShape(29, output));
+        try std.testing.expect(a4bRequestReplayShape(32, output));
+        try std.testing.expect(!a4bRequestReplayShape(33, output));
+        try std.testing.expect(a4bRequestReplayShape(870, output));
+        try std.testing.expect(!a4bRequestReplayShape(871, output));
     }
-    try std.testing.expect(!shortA4bReplayShape(29, 127));
-    try std.testing.expect(!shortA4bReplayShape(3750, 512));
+    try std.testing.expect(!a4bRequestReplayShape(29, 127));
+    try std.testing.expect(!a4bRequestReplayShape(3750, 512));
 }
 
 /// Only the serialized, request-owned generation path calls this after
@@ -751,9 +753,9 @@ pub fn configureGemma4RequestReplayCapacity(cb: *const ops.ComputeBackend, promp
     // share the same bounded paged-KV contract. Default promotion still
     // requires pure greedy generation and every capture/storage safety gate.
     const planned_replay = self.gemma4.dense_qualified and self.gemma4.native_plan != null and (explicit_mode or automaticNativeDecodeReplayQualified(self));
-    const short_a4b = allow_default and shortA4bReplayEligible(self, prompt, output);
+    const bounded_a4b = allow_default and a4bRequestReplayEligible(self, prompt, output);
     const dense_q16_replay = explicit_mode and self.gemma4.dense_qualified and self.kernels.f16_gqa16_warp_split_enabled;
-    if ((!self.gemma4.e4b_sm89_qualified and !planned_replay and !short_a4b and !dense_q16_replay) or (explicit_mode and !cudaDecodeGraphReplayEnabled()) or
+    if ((!self.gemma4.e4b_sm89_qualified and !planned_replay and !bounded_a4b and !dense_q16_replay) or (explicit_mode and !cudaDecodeGraphReplayEnabled()) or
         (!explicit_mode and (!allow_default or
             !cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor) or
             !self.capture_gates.persistent_replay or !self.capture_gates.device_scalars or
@@ -774,7 +776,7 @@ pub fn configureGemma4RequestReplayCapacity(cb: *const ops.ComputeBackend, promp
         return null;
     };
     self.gemma4.request_replay_capacity = capacity;
-    self.gemma4.request_short_a4b_replay = short_a4b;
+    self.gemma4.request_a4b_replay = bounded_a4b;
     return capacity;
 }
 
