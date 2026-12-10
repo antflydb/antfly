@@ -464,5 +464,99 @@
       "paired_activation_projection": 0.749,
       "router_selection": 0.517
     }
+  },
+  "matched_command_buffers": {
+    "method": "Same 870 prompt, 512 frozen IDs, compiled package and pinned llama.cpp, completion handler timestamps with no encoder sampling. The final 511 labeled native decode frames include interleaved auxiliary buffers. Each pinned step submitted three buffers. Span and busy time use the same process clock interval.",
+    "native_reported_decode_ms": 6066,
+    "pinned_reported_decode_ms": 5295.24,
+    "package": {
+      "full": {
+        "tokens": 511,
+        "buffers": 571,
+        "span_ms": 6027.94,
+        "gpu_busy_ms": 5847.14,
+        "between_buffers_ms": 180.8,
+        "mean_busy_ms_per_step": 11.4425
+      },
+      "early": {
+        "tokens": 32,
+        "buffers": 62,
+        "span_ms": 386.26,
+        "gpu_busy_ms": 363.29,
+        "between_buffers_ms": 22.97,
+        "mean_busy_ms_per_step": 11.3528
+      },
+      "late": {
+        "tokens": 32,
+        "buffers": 32,
+        "span_ms": 377.25,
+        "gpu_busy_ms": 368.24,
+        "between_buffers_ms": 9.01,
+        "mean_busy_ms_per_step": 11.5074
+      },
+      "steady": {
+        "tokens": 480,
+        "buffers": 510,
+        "span_ms": 5652.89,
+        "gpu_busy_ms": 5495.05,
+        "between_buffers_ms": 157.84,
+        "mean_busy_ms_per_step": 11.448
+      }
+    },
+    "pinned": {
+      "full": {
+        "tokens": 511,
+        "buffers": 1533,
+        "span_ms": 5352.6,
+        "gpu_busy_ms": 5103.16,
+        "between_buffers_ms": 249.44,
+        "mean_busy_ms_per_step": 9.9866
+      },
+      "early": {
+        "tokens": 32,
+        "buffers": 96,
+        "span_ms": 329.45,
+        "gpu_busy_ms": 314.59,
+        "between_buffers_ms": 14.86,
+        "mean_busy_ms_per_step": 9.8309
+      },
+      "late": {
+        "tokens": 32,
+        "buffers": 96,
+        "span_ms": 336.42,
+        "gpu_busy_ms": 321.78,
+        "between_buffers_ms": 14.65,
+        "mean_busy_ms_per_step": 10.0555
+      },
+      "steady": {
+        "tokens": 480,
+        "buffers": 1440,
+        "span_ms": 5026.87,
+        "gpu_busy_ms": 4797.85,
+        "between_buffers_ms": 229.01,
+        "mean_busy_ms_per_step": 9.9955
+      }
+    }
+  },
+  "matched_encoder_diagnostics": {
+    "method": "Instrumented 870/32 on Stinkbug. Pinned replay verified all IDs. Means for isolated complete encoder groups across 31 pinned decode steps. Native attribution used last 24 complete step buffers. Absolute times include different profiler overheads and fused groups are not individually comparable.",
+    "pinned_ms_per_decode_step": {
+      "local_attention_with_merge": 0.776,
+      "global_attention_with_merge": 0.174,
+      "router_linear": 0.217,
+      "dense_q4_matvecs": 3.344,
+      "tied_q6_head": 1.527,
+      "expert_gate_up": 1.56,
+      "expert_down": 0.87,
+      "expert_geglu": 0.112
+    },
+    "pinned_trace_sha256": {
+      "attention": "0cb4449c6abc55426239c0882de5fbfe47e3529878d13e6eeef118a948ee178a",
+      "dense": "d91385739a03d4617cd43ff30df023f0bfd51b419435b890e400e7fd2380f346",
+      "expert": "1d1118af975fff2a1a8f5aaad19e2aeb7097694dc796d61ac3dc05be4f6a8d53"
+    },
+    "native_normal_encoder_count_per_step": 1,
+    "native_dispatches_per_step": 646,
+    "native_separated_encoder_count_per_step": 522
   }
 }
