@@ -18,6 +18,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <dispatch/dispatch.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <unistd.h>
@@ -872,8 +873,24 @@ extern "C" int antfly_bf16_file_projection_batch_f32_views(
       !width || !columns || width > SIZE_MAX / columns / sizeof(uint16_t)) return 2;
   @autoreleasepool {
     id<MTLBuffer> source = (__bridge id<MTLBuffer>)input;
-    id<MTLBuffer> weights[8] = {};
+    id<MTLBuffer> destination = (__bridge id<MTLBuffer>)output;
+    if (source.device != destination.device || inputOffset % sizeof(float) ||
+        outputOffset % sizeof(float) || inputOffset > source.length ||
+        outputOffset > destination.length) return 2;
     const size_t matrixBytes = width * columns * sizeof(uint16_t);
+    const size_t rowCapacity = std::min(
+        (source.length - inputOffset) / sizeof(float) / width,
+        (destination.length - outputOffset) / sizeof(float) / columns);
+    // MPSGraph can submit part of a command buffer during encoding. Validate
+    // every view before any projection can write into the destination.
+    size_t totalRows = 0;
+    for (size_t i = 0; i < groups; ++i) {
+      if (!rowCounts[i]) continue;
+      if (rowCounts[i] > rowCapacity - totalRows || fileOffsets[i] > INT64_MAX ||
+          matrixBytes > INT64_MAX - fileOffsets[i]) return 2;
+      totalRows += rowCounts[i];
+    }
+    id<MTLBuffer> weights[8] = {};
     const char *reuseSetting = std::getenv("ANTFLY_INFERENCE_METAL_REUSE_PARALLEL_BF16_STAGING");
     const bool reuse = reuseSetting && std::strcmp(reuseSetting, "1") == 0 && matrixBytes <= (8u << 20);
     if (int status = preloadBf16BatchWeights(source.device, fd, fileOffsets, rowCounts,
@@ -894,11 +911,6 @@ extern "C" int antfly_bf16_file_projection_batch_f32_views(
     for (size_t i = 0; i < groups && !status; ++i) {
       const size_t rows = rowCounts[i];
       if (!rows) continue;
-      if (rows > (SIZE_MAX - inputOffset) / sizeof(float) / width ||
-          rows > (SIZE_MAX - outputOffset) / sizeof(float) / columns) {
-        status = 2;
-        break;
-      }
       if (!weights[i] && mapRuns && i >= runEnd) {
         runEnd = i + 1;
         while (runEnd < groups && rowCounts[runEnd] != 0 &&
@@ -909,7 +921,6 @@ extern "C" int antfly_bf16_file_projection_batch_f32_views(
         runOffset = 0;
         const size_t runCount = runEnd - i;
         if (runCount > 1 && matrixBytes <= SIZE_MAX / runCount) {
-          id<MTLBuffer> source = (__bridge id<MTLBuffer>)input;
           runBuffer = mappedBf16Buffer(source.device, fd, fileOffsets[i],
                                       matrixBytes * runCount, &runOffset);
         }
