@@ -527,4 +527,25 @@ To replay a private placement plan with the standalone scorer, use `zig build-ex
 
 Run `python3 scripts/bench/passage_lifecycle.py URL PLAN.json RECEIPT.jsonl` against a disposable replacement table. The plan supplies `active_table`, `replacement_table`, `active_row`, and `replacement_row`. Each row needs `id`, `tenant`, `page`, and a numeric `vec`. Choose a previously verified active document and a fresh replacement ID with a distinct vector. Provide tenant API-key Authorization headers through `ANTFLY_ACTIVE_AUTH` and `ANTFLY_REPLACEMENT_AUTH`, and a writer header through `ANTFLY_WRITER_AUTH`. The runner inserts one replacement document and leaves it available for inspection. For a scheduled workload, pass its write dispatcher to `run_http(..., write_schedule=...)`; it must return immediately after the last tracked acknowledgement. Extra probe traffic belongs in a diagnostic run or a declared common schedule.
 
-The runner first verifies the active result and checks the new replacement ID is absent. A separate reader repeats the targeted active lookup throughout writes and catch-up. Every query records transport status, inner query status, hit count, ID match, tenant match, projection match, rank and duration; the receipt omits document contents and credentials. A zero count of active reads overlapping dispatch and acknowledgement means the test did not sample that interval and the CLI exits unsuccessfully. After a committed write the runner samples applied and target sequences, a targeted replacement query, and a broad tenant-scoped query. It records first observed targeted visibility and first observed broad rank one separately from the ACK. These are polling observations. The sequences are sampled before the query pair, and successful rank alone does not prove the replacement has drained its entire backlog.
+The runner first verifies the active result and checks the new replacement ID is absent. A separate reader repeats the targeted active lookup throughout writes and catch-up. Dispatch wakes the reader so even a short write can overlap a sample. Every query records transport status, inner query status, hit count, ID match, tenant match, projection match, rank and duration; the receipt omits document contents and credentials. A zero count of active reads overlapping dispatch and acknowledgement means the test did not sample that interval and the CLI exits unsuccessfully. After a committed write the runner samples applied and target sequences, a targeted replacement query, and a broad tenant-scoped query. It records first observed targeted visibility and first observed broad rank one separately from the ACK. These are polling observations. Each probe samples the sequences before its own lookup and allows one outstanding request, and successful rank alone does not prove the replacement has drained its entire backlog.
+
+#### Eight frozen queries on the retained serving index
+
+On the matched 4-vCPU, 8-GiB VM, each binary served one cold wave and one warm wave of eight requests. A successful request had to return the frozen ordered results under the tenant credential. The two binaries succeeded on different cold requests. The cold latency comparison uses the five ordinals that succeeded on both.
+
+| Metric | Control `c254a7ed42` | Candidate `68a5102737` |
+|---|---:|---:|
+| Cold requests matching the frozen ranking | 6/8 | 6/8 |
+| Cold end-to-end median, five shared successes | 95.72 s | 107.43 s |
+| Cold end-to-end maximum, five shared successes | 95.98 s | 107.60 s |
+| Median HBC search time, five shared successes | 78.42 s | 92.65 s |
+| Median reranked vectors, five shared successes | 737 | 737 |
+| Maximum rerank metadata time, five shared successes | 23.78 s | 18.78 s |
+| Warm requests matching the frozen ranking | 8/8 | 8/8 |
+| Warm end-to-end median, eight successes | 0.16 s | 0.10 s |
+
+Each binary returned two first-pass API errors. The receipt preserved the failure class but omitted the specific response codes. The lower metadata maximum coincided with a higher end-to-end median in this single cold wave. These paired timings describe successful requests only.
+
+#### One acknowledged vector on the retained replacement index
+
+On the same VM, candidate `68a5102737` accepted a new synthetic unit vector on a disposable copy in 119 ms with `sync_level=write`. The active tenant query returned the expected document in 124/124 reads, including one that overlapped the write. Independent targeted and broad replacement queries first returned the expected row at rank one 0.75 s and 70.44 s after acknowledgement, respectively. The status samples preceding those successful queries showed applied/target sequences of 8692/8693 and 8693/8693. No response exposed a foreign tenant. Poll completion times include request latency. This one-row exercise verifies the observation protocol and gives no distribution for migration latency.
