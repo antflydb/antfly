@@ -1307,6 +1307,9 @@ pub fn create(b: *std.Build) ?Artifacts {
         object.bundle_compiler_rt = false;
         object.bundle_ubsan_rt = false;
         const image = native.nativeExecutableLink(b, object, "antfly");
+        // Lite CLI commands open storage on the main thread. Match the 32 MiB
+        // Debug stack used by embedded runtime-open workers for dense indexes.
+        image.link.addArgs(&.{ "-stack_size", "0x2000000" });
         native.addNativeExecutableLinks(b, image, object, antfly_main.root_module);
         break :native_debug &b.addInstallFileWithDir(image.binary, .bin, antfly_bin_name).step;
     } else &b.addInstallArtifact(antfly_main, .{ .dest_sub_path = antfly_bin_name }).step;
