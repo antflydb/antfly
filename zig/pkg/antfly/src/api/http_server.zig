@@ -2097,8 +2097,7 @@ pub const SemanticStatusResolver = struct {
             return inferred;
         }
         self.pinned_indexes_json = compact;
-        var query = try std.json.parseFromSliceLeaky(std.json.Value, a, effective_body, .{ .allocate = .alloc_always });
-        try aliases.bindQuery(a, catalog, &query);
+        var query = try aliases.parseBoundQuery(a, catalog, effective_body);
         if (query.object.getPtr("_index_alias_fences")) |fences| for (fences.array.items) |*fence| {
             if (fence.object.get("incarnation").?.integer != 0) continue;
             const name = fence.object.get("name").?.string;
