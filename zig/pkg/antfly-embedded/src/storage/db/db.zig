@@ -31306,20 +31306,44 @@ pub const DB = struct {
         return self.rehydrateSchemaJsonMode(schema_json, false);
     }
 
-    pub fn rehydrateSchemaJsonMode(self: *DB, schema_json: []const u8, try_apply: bool) !bool {
+    /// Borrows the descriptor bytes and pins the source schema and index generations.
+    /// The owner pin must outlive this candidate, including its destruction.
+    const PreparedSchemaRehydration = struct {
+        db: *DB,
+        schema: db_core.PreparedSchemaMetadata,
+        recovery: ?db_core.PreparedRecoveryRelationalState,
+        writes: [2]docstore_mod.KVPair,
+
+        fn deinit(candidate: *@This()) void {
+            if (candidate.recovery) |*prepared| prepared.deinit();
+            candidate.schema.deinit();
+            candidate.db.alloc.free(candidate.writes[1].key);
+        }
+
+        fn publish(candidate: *@This(), try_apply: bool) !bool {
+            const db = candidate.db;
+            if (try_apply) try db.tryLockApplyForPortableRuntime() else try db.lockApplyForPortableRuntime();
+            defer db.core.unlockApply();
+            if (!try db.core.rehydratePreparedSchemaMetadata(&candidate.schema, &candidate.writes)) return false;
+            db.publishRelationalRuntimeModePrepared(if (candidate.recovery) |*prepared| prepared else null);
+            return true;
+        }
+    };
+
+    fn prepareSchemaRehydration(self: *DB, schema_json: []const u8) !PreparedSchemaRehydration {
         var parsed_schema = try public_table_schema.parseValidatedTableSchema(self.alloc, schema_json);
         defer parsed_schema.deinit(self.alloc);
         const runtime_schema = try public_table_schema.deriveRuntimeTableSchema(self.alloc, parsed_schema);
         defer schema_mod.freeSchema(self.alloc, runtime_schema);
         const versioned_public_key = try public_table_schema.versionedSchemaKeyAlloc(self.alloc, runtime_schema.version);
-        defer self.alloc.free(versioned_public_key);
+        errdefer self.alloc.free(versioned_public_key);
         const writes = [_]docstore_mod.KVPair{
             .{ .key = public_schema_json_key, .value = schema_json },
             .{ .key = versioned_public_key, .value = schema_json },
         };
         var prepared_schema = try self.core.prepareSchemaMetadata(runtime_schema, &writes);
-        defer prepared_schema.deinit();
-        var prepared_recovery = if (self.transaction_recovery_identity_context != null)
+        errdefer prepared_schema.deinit();
+        const prepared_recovery = if (self.transaction_recovery_identity_context != null)
             try db_core.PreparedRecoveryRelationalState.init(
                 self.runtime_alloc,
                 if (runtime_schema.storage_mode == .relational) runtime_schema.relational_columns else null,
@@ -31327,12 +31351,13 @@ pub const DB = struct {
             )
         else
             null;
-        defer if (prepared_recovery) |*prepared| prepared.deinit();
-        if (try_apply) try self.tryLockApplyForPortableRuntime() else try self.lockApplyForPortableRuntime();
-        defer self.core.unlockApply();
-        if (!try self.core.rehydratePreparedSchemaMetadata(&prepared_schema, &writes)) return false;
-        self.publishRelationalRuntimeModePrepared(if (prepared_recovery) |*prepared| prepared else null);
-        return true;
+        return .{ .db = self, .schema = prepared_schema, .recovery = prepared_recovery, .writes = writes };
+    }
+
+    pub fn rehydrateSchemaJsonMode(self: *DB, schema_json: []const u8, try_apply: bool) !bool {
+        var candidate = try self.prepareSchemaRehydration(schema_json);
+        defer candidate.deinit();
+        return candidate.publish(try_apply);
     }
 
     pub fn setSchemaJson(self: *DB, alloc: Allocator, schema_json: []const u8) !void {
@@ -160192,6 +160217,44 @@ test "db prepared posting refresh rejects index replacement and releases capture
     const result = try db.core.index_manager.publishPreparedDensePostingRefresh(prepared);
     try std.testing.expect(result.pending);
     try std.testing.expectEqual(@as(usize, 0), result.repaired);
+}
+
+test "prepared owner schema permits a durable vector write and rejects stale publication" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("owner-schema-publication");
+    defer tmp.cleanup();
+    const path = std.mem.span(tmp.path().ptr);
+    const options: OpenOptions = .{
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    };
+    {
+        var db = try DB.open(a, path, options);
+        defer db.close();
+        const initial = "{\"version\":1}";
+        try db.setSchemaJson(a, initial);
+        try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" });
+        {
+            var candidate = try db.prepareSchemaRehydration(initial);
+            defer candidate.deinit();
+            try db.batch(.{ .writes = &.{.{ .key = "passage", .value = "{\"title\":\"ack\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .write });
+            try std.testing.expect(try candidate.publish(true));
+        }
+        var stale = try db.prepareSchemaRehydration(initial);
+        defer stale.deinit();
+        try db.setSchemaJson(a, "{\"version\":2}");
+        try std.testing.expectError(error.PreparedGenerationChanged, stale.publish(true));
+    }
+    var reopened = try DB.open(a, path, options);
+    defer reopened.close();
+    var found = (try reopened.lookup(a, "passage", .{ .fields = &.{"title"} })) orelse return error.MissingAcknowledgedWrite;
+    defer found.deinit(a);
+    try reopened.runUntilIdle();
+    var hits = try reopened.search(a, .{ .index_name = "vec", .dense = .{ .vector = &.{ 0, 1 }, .k = 1 }, .limit = 1 });
+    defer hits.deinit();
+    try std.testing.expectEqual(@as(usize, 1), hits.hits.len);
+    try std.testing.expectEqualStrings("passage", hits.hits[0].id);
 }
 
 test "owner schema reconciliation yields group admission behind live storage locks" {
