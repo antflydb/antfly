@@ -2547,14 +2547,9 @@ pub const SearchRequest = struct {
     /// as their stored body instead of the stored document
     /// (`aggregation_doc_values.zig`); otherwise stored documents load as usual.
     doc_value_aggregations_json: []const u8 = "",
-    /// A full-window aggregation rerun: when the identity layer proves every
-    /// candidate visible at the read generation, its members need no
-    /// per-hit stored-row verification. Page hits always verify.
-    trust_identity_visibility: bool = false,
-    /// Set by the text executor on post-processing when identity proved the
-    /// snapshot's candidates visible (all visible, or the live identity filter
-    /// was applied natively) and the request trusts identity visibility.
-    identity_visibility_proven: bool = false,
+    /// Set by the local storage owner after selecting a column-backed
+    /// aggregation plan. Derived membership may then rely on live identity.
+    aggregation_doc_value_scan: bool = false,
     count_only: bool = false,
     profile: bool = false,
     full_text: ?TextQuery = null,
@@ -2788,8 +2783,7 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "lake_read",
     "aggregations_json",
     "doc_value_aggregations_json",
-    "trust_identity_visibility",
-    "identity_visibility_proven",
+    "aggregation_doc_value_scan",
     "count_only",
     "profile",
     "full_text",

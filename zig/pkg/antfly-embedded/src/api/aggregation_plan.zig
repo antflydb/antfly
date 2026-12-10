@@ -334,8 +334,6 @@ pub noinline fn collectFullResult(
     // from typed doc-value columns rather than loading every stored document.
     var full_req = full_req_in;
     if (full_req.doc_value_aggregations_json.len == 0) full_req.doc_value_aggregations_json = original.aggregations_json;
-    // Every match is read; identity proves membership without per-row reads.
-    full_req.trust_identity_visibility = true;
     const budget = aggregationFullResultBudget();
     switch (try aggregationDomainPlan(original, full_req, budget)) {
         .unchanged => {

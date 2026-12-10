@@ -775,7 +775,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db native document filters preserve paged totals across representations",
         "db document SQL sessions deliver typed timestamp cells and compare pushed conditions",
         "db aggregation reruns read declared doc-value columns instead of stored documents",
-        "db full-window reruns trust identity visibility instead of reading every stored row",
         "db text totals require presence proof beyond the requested page",
         "db document extraction chunks units through source artifact enrichment",
         "composed fusion preserves the coordinator reranker window",

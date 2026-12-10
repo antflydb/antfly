@@ -321,19 +321,27 @@ pub const SearchTextQueryExecutor = struct {
         alloc: Allocator,
         generation: ?u64,
     ) anyerror!?doc_set.ResolvedDocSet = null,
-    postprocess_controlled: ?*const fn (?*anyopaque, Allocator, types.SearchRequest, types.SearchResult, bool, *const std.atomic.Value(bool)) anyerror!types.SearchResult = null,
-    postprocess: *const fn (
+    postprocess_with_visibility: ?*const fn (
+        ?*anyopaque,
+        Allocator,
+        types.SearchRequest,
+        types.SearchResult,
+        bool,
+        ?*const std.atomic.Value(bool),
+        bool,
+    ) anyerror!types.SearchResult = null,
+    postprocess: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
         req: types.SearchRequest,
         raw: types.SearchResult,
         chunk_backed: bool,
-    ) anyerror!types.SearchResult,
+    ) anyerror!types.SearchResult = null,
 
-    fn postprocessResult(self: @This(), a: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool) !types.SearchResult {
-        if (self.worker_stop) |stop| if (self.postprocess_controlled) |run|
-            return run(self.ctx, a, req, raw, chunk_backed, stop);
-        return self.postprocess(self.ctx, a, req, raw, chunk_backed);
+    fn postprocessResult(self: @This(), a: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool, identity_visibility_proven: bool) !types.SearchResult {
+        if (self.postprocess_with_visibility) |run|
+            return run(self.ctx, a, req, raw, chunk_backed, self.worker_stop, identity_visibility_proven);
+        return self.postprocess.?(self.ctx, a, req, raw, chunk_backed);
     }
 };
 
@@ -17298,6 +17306,33 @@ const ProvenTextPage = struct {
     }
 };
 
+/// Keep the ranked prefix and its boundary ties. The DB sort resolves public
+/// IDs within each tie. An unordered scorer result takes the full sort path.
+fn scoreWindowCandidates(
+    hits: []const search_mod.ScoredHit,
+    window: usize,
+    req: types.SearchRequest,
+    worker_stop: ?*const std.atomic.Value(bool),
+) ![]const search_mod.ScoredHit {
+    if (hits.len <= window) return hits;
+    const control: QueryExecutionControl = .{
+        .worker_stop = worker_stop,
+        .cancellation = req.cancellation,
+        .deadline_ns = req.execution_deadline_ns,
+    };
+    const boundary = hits[window - 1].score;
+    var kept = window;
+    var previous = hits[0].score;
+    for (hits, 0..) |hit, i| {
+        if (i % 1024 == 0) try control.check();
+        // Leave invalid scores to the same validation as an untrimmed page.
+        if (!std.math.isFinite(hit.score) or hit.score > previous) return hits;
+        if (i >= window and hit.score == boundary) kept = i + 1;
+        previous = hit.score;
+    }
+    return hits[0..kept];
+}
+
 pub fn searchTextQuery(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -17612,7 +17647,7 @@ pub fn searchTextQuery(
             .total_hits = 0,
             .sort_profile = score_profile,
             .graph_results = &.{},
-        }, chunk_backed);
+        }, chunk_backed, false);
     }
     const late_visibility_paginate = try searchTextNeedsLateVisibilityFilter(
         executor,
@@ -17851,7 +17886,6 @@ pub fn searchTextQuery(
             postprocess_req.resolved_doc_filter = effective_req.resolved_doc_filter;
             postprocess_req.resolved_doc_filter_owned = effective_req.resolved_doc_filter_owned;
         }
-        postprocess_req.identity_visibility_proven = identity_visibility_proven and effective_req.trust_identity_visibility and !chunk_backed;
         if (collect_window_candidates) {
             postprocess_req.offset = 0;
             postprocess_req.limit = candidate_limit;
@@ -17888,33 +17922,10 @@ pub fn searchTextQuery(
         else
             null;
 
-        // A first score-ordered page needs only the top window: keep the
-        // highest scores plus every candidate tied with the last of them, so
-        // the `_id` tie-break stays exact, and materialize just those.
-        const RawHit = @TypeOf(result.hits[0]);
-        var window_candidates: ?[]RawHit = null;
-        defer if (window_candidates) |kept| alloc.free(kept);
-        if (score_only_window and effective_req.search_after.len == 0 and effective_req.search_before.len == 0 and
-            result.hits.len > score_window)
-        {
-            const order = try alloc.alloc(u32, result.hits.len);
-            defer alloc.free(order);
-            for (order, 0..) |*slot, i| slot.* = @intCast(i);
-            const ByScore = struct {
-                raw: []const RawHit,
-                fn greater(ctx: @This(), a: u32, b: u32) bool {
-                    return ctx.raw[a].score > ctx.raw[b].score;
-                }
-            };
-            std.mem.sort(u32, order, ByScore{ .raw = result.hits }, ByScore.greater);
-            const boundary = result.hits[order[score_window - 1]].score;
-            var kept_len: usize = score_window;
-            while (kept_len < order.len and result.hits[order[kept_len]].score == boundary) kept_len += 1;
-            const kept = try alloc.alloc(RawHit, kept_len);
-            for (kept, order[0..kept_len]) |*slot, index| slot.* = result.hits[index];
-            window_candidates = kept;
-        }
-        const candidate_hits: []const RawHit = window_candidates orelse result.hits;
+        const candidate_hits = if (score_only_window and effective_req.search_after.len == 0 and effective_req.search_before.len == 0)
+            try scoreWindowCandidates(result.hits, score_window, effective_req, executor.worker_stop)
+        else
+            result.hits;
 
         const hits_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
         var hits = try alloc.alloc(types.SearchHit, candidate_hits.len);
@@ -17999,7 +18010,7 @@ pub fn searchTextQuery(
             window_req.offset = 0;
             window_req.limit = score_window;
             try sortAndPageSearchResultInPlace(&window, window_req, executor.ctx, executor.load_stored, field_sort_plan, null);
-            skipped_score_candidates = window.hits.len < hits.len;
+            skipped_score_candidates = window.hits.len < result.hits.len;
             score_window_full = window.hits.len >= score_window;
             hits = window.hits;
         }
@@ -18019,7 +18030,7 @@ pub fn searchTextQuery(
                 .gte => .gte,
             },
             .graph_results = &.{},
-        }, chunk_backed);
+        }, chunk_backed, identity_visibility_proven and effective_req.aggregation_doc_value_scan and !chunk_backed);
         errdefer out.deinit();
         if (collect_score_timing) postprocess_ns += platform_time.monotonicNs() - postprocess_start_ns;
 
