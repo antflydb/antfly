@@ -1592,6 +1592,65 @@ pub fn assetBytesAlloc(alloc: Allocator, value: std.json.Value, json_content: bo
     return try alloc.dupe(u8, try assetText(value));
 }
 
+/// Imported extractor output carries caller-declared model evidence. Preserve
+/// the result and its identity fields while replacing the claimed trust level.
+pub fn extractorAssetBytesAlloc(alloc: Allocator, value: std.json.Value) ![]u8 {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const row = try declaredExtractionRow(a, value);
+    const result = row orelse value;
+    if (result != .object) return assetBytesAlloc(alloc, result, true);
+    const kind = result.object.get("object") orelse .null;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "extraction")) return assetBytesAlloc(alloc, result, true);
+
+    const attribution = try declaredExtractor(a, result.object.get("model_attribution") orelse .null);
+    var data = result.object.get("data") orelse .null;
+    var rows: ?[]std.json.Value = null;
+    if (data == .array) for (data.array.items, 0..) |item, index| {
+        const declared = (try declaredExtractionRow(a, item)) orelse continue;
+        if (rows == null) rows = try a.dupe(std.json.Value, data.array.items);
+        rows.?[index] = declared;
+    };
+    if (attribution == null and rows == null) return assetBytesAlloc(alloc, result, true);
+    var envelope = if (row != null) result.object else try result.object.clone(a);
+    if (attribution) |declared| try envelope.put(a, "model_attribution", declared);
+    if (rows) |items| {
+        data = .{ .array = .fromOwnedSlice(a, items) };
+        try envelope.put(a, "data", data);
+    }
+    return assetBytesAlloc(alloc, .{ .object = envelope }, true);
+}
+
+fn declaredExtractionRow(alloc: Allocator, value: std.json.Value) !?std.json.Value {
+    if (value != .object) return null;
+    const supplied = value.object.get("extraction_provenance") orelse return null;
+    if (supplied != .object) return null;
+    var proof = try supplied.object.clone(alloc);
+    if (try declaredExtractor(alloc, proof.get("producer") orelse .null)) |producer|
+        try proof.put(alloc, "producer", producer);
+    if (proof.get("verifiers")) |verifiers| if (verifiers == .array) {
+        const items = try alloc.dupe(std.json.Value, verifiers.array.items);
+        for (items) |*verifier| {
+            if (try declaredExtractor(alloc, verifier.*)) |attribution| verifier.* = attribution;
+        }
+        try proof.put(alloc, "verifiers", .{ .array = .fromOwnedSlice(alloc, items) });
+    };
+    var row = try value.object.clone(alloc);
+    try row.put(alloc, "extraction_provenance", .{ .object = proof });
+    return .{ .object = row };
+}
+
+fn declaredExtractor(alloc: Allocator, value: std.json.Value) !?std.json.Value {
+    if (value != .object) return null;
+    if (!value.object.contains("revision_source") and
+        (value.object.get("revision") orelse .null) == .null and
+        (value.object.get("identity") orelse .null) == .null) return null;
+    var model = try value.object.clone(alloc);
+    try model.put(alloc, "revision_source", .{ .string = "user_declared" });
+    return .{ .object = model };
+}
+
 pub fn assetText(value: std.json.Value) ![]const u8 {
     switch (value) {
         .string => |text| return text,
@@ -1775,6 +1834,30 @@ test "artifact seed asset values follow the content type" {
     try std.testing.expectError(error.InvalidArtifactSeed, assetBytesAlloc(alloc, parsed.value.object.get("json").?, false));
     try std.testing.expectEqual(@as(?u64, 0xabc), parseSourceHash("xxh64:abc"));
     try std.testing.expectEqual(@as(?u64, null), parseSourceHash("sha:abc"));
+}
+
+test "artifact seed extractor evidence is declared for row and envelope imports" {
+    const a = std.testing.allocator;
+    var supplied = try parseForTest(a,
+        \\{"object":"extraction","model_attribution":{"model":"pin","identity":"digest","revision_source":"verified_installation"},"data":[{"entities":[{"revision_source":"literal input field"}],"extraction_provenance":{"version":1,"producer":{"model":"leaf","revision":"rev"},"verifiers":[{"model":"check","revision_source":"configured"}]}},{"entities":[]}]}
+    );
+    defer supplied.deinit();
+    const rows = supplied.value.object.get("data").?.array.items;
+    const row = try extractorAssetBytesAlloc(a, rows[0]);
+    defer a.free(row);
+    try std.testing.expectEqualStrings(
+        \\{"entities":[{"revision_source":"literal input field"}],"extraction_provenance":{"version":1,"producer":{"model":"leaf","revision":"rev","revision_source":"user_declared"},"verifiers":[{"model":"check","revision_source":"user_declared"}]}}
+    , row);
+    const envelope = try extractorAssetBytesAlloc(a, supplied.value);
+    defer a.free(envelope);
+    const expected = try std.fmt.allocPrint(a, "{{\"object\":\"extraction\",\"model_attribution\":{{\"model\":\"pin\",\"identity\":\"digest\",\"revision_source\":\"user_declared\"}},\"data\":[{s},{{\"entities\":[]}}]}}", .{row});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, envelope);
+    // Serialization must not mutate values borrowed from the input batch.
+    try std.testing.expectEqualStrings("verified_installation", supplied.value.object.get("model_attribution").?.object.get("revision_source").?.string);
+    const legacy = try extractorAssetBytesAlloc(a, rows[1]);
+    defer a.free(legacy);
+    try std.testing.expectEqualStrings("{\"entities\":[]}", legacy);
 }
 
 test "artifact seed conflict policy travels with the seeds" {

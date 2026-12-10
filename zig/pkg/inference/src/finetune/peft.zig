@@ -792,7 +792,7 @@ test "parse target presets" {
 
 test "runtime adapter registry selects disables and weighted-combines adapters" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_peft_runtime_registry_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_peft_runtime_registry_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     try std.Io.Dir.cwd().createDirPath(compat.testingIo(), root);
@@ -858,7 +858,7 @@ test "runtime adapter registry selects disables and weighted-combines adapters" 
 
 test "trainable token adapter saves loads inspects and applies embedding deltas" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_trainable_token_adapter_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_trainable_token_adapter_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     defer std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
@@ -911,7 +911,7 @@ test "trainable token adapter saves loads inspects and applies embedding deltas"
 
 test "trainable token adapter rejects out-of-range token indices" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_trainable_token_adapter_oob_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_trainable_token_adapter_oob_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     defer std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
@@ -940,7 +940,7 @@ test "trainable token adapter rejects out-of-range token indices" {
 
 test "trainable token adapter rejects duplicate token indices" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_trainable_token_adapter_duplicate_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_trainable_token_adapter_duplicate_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     defer std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};

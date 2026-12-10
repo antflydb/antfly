@@ -1,0 +1,196 @@
+{
+  "host": "Local Mac, M4 Max, 36 GiB",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "native_sha256": "7d6594cb0e06052a8d7af626e9633c8b9991d7793bf29d4e2665099e1894e91b",
+  "cache_dtype": "F16",
+  "model_cache": "GGUF read through before each fresh process",
+  "output_tokens": 512,
+  "runs": [
+    {
+      "arm": "both",
+      "rep": 0,
+      "prompt_tokens": 29,
+      "output_tokens": 512,
+      "prefill_ms": 456.0,
+      "decode_ms": 5973.0,
+      "fresh_s": 6.822752165999191,
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+    },
+    {
+      "arm": "expert",
+      "rep": 0,
+      "prompt_tokens": 29,
+      "output_tokens": 512,
+      "prefill_ms": 1840.0,
+      "decode_ms": 6045.0,
+      "fresh_s": 15.824649000000136,
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+    },
+    {
+      "arm": "pinned",
+      "rep": 0,
+      "prompt_tokens": 29,
+      "output_tokens": 512,
+      "prefill_ms": 86.22,
+      "decode_ms": 5468.72,
+      "fresh_s": 6.961251624999932,
+      "output_sha256": null
+    },
+    {
+      "arm": "both",
+      "rep": 1,
+      "prompt_tokens": 29,
+      "output_tokens": 512,
+      "prefill_ms": 583.0,
+      "decode_ms": 5923.0,
+      "fresh_s": 6.975604207998913,
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+    },
+    {
+      "arm": "expert",
+      "rep": 1,
+      "prompt_tokens": 29,
+      "output_tokens": 512,
+      "prefill_ms": 469.0,
+      "decode_ms": 5924.0,
+      "fresh_s": 6.789761833000739,
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+    },
+    {
+      "arm": "pinned",
+      "rep": 1,
+      "prompt_tokens": 29,
+      "output_tokens": 512,
+      "prefill_ms": 85.11,
+      "decode_ms": 5626.65,
+      "fresh_s": 7.1587495830008265,
+      "output_sha256": null
+    },
+    {
+      "arm": "both",
+      "rep": 2,
+      "prompt_tokens": 29,
+      "output_tokens": 512,
+      "prefill_ms": 492.0,
+      "decode_ms": 5925.0,
+      "fresh_s": 6.8922895830000925,
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+    },
+    {
+      "arm": "expert",
+      "rep": 2,
+      "prompt_tokens": 29,
+      "output_tokens": 512,
+      "prefill_ms": 520.0,
+      "decode_ms": 6171.0,
+      "fresh_s": 7.106319874999826,
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+    },
+    {
+      "arm": "pinned",
+      "rep": 2,
+      "prompt_tokens": 29,
+      "output_tokens": 512,
+      "prefill_ms": 83.19,
+      "decode_ms": 5301.91,
+      "fresh_s": 6.7757472499997675,
+      "output_sha256": null
+    },
+    {
+      "arm": "both",
+      "rep": 0,
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "prefill_ms": 3363.0,
+      "decode_ms": 6836.0,
+      "fresh_s": 10.640340166999522,
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "arm": "expert",
+      "rep": 0,
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "prefill_ms": 2671.0,
+      "decode_ms": 6545.0,
+      "fresh_s": 9.665857916999812,
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "arm": "pinned",
+      "rep": 0,
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "prefill_ms": 709.4,
+      "decode_ms": 6411.42,
+      "fresh_s": 8.719778375001624,
+      "output_sha256": null
+    },
+    {
+      "arm": "both",
+      "rep": 1,
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "prefill_ms": 3496.0,
+      "decode_ms": 6994.0,
+      "fresh_s": 10.956900750001296,
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "arm": "expert",
+      "rep": 1,
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "prefill_ms": 2812.0,
+      "decode_ms": 6401.0,
+      "fresh_s": 9.66320658299992,
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "arm": "pinned",
+      "rep": 1,
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "prefill_ms": 701.92,
+      "decode_ms": 5489.69,
+      "fresh_s": 7.630039667001256,
+      "output_sha256": null
+    },
+    {
+      "arm": "both",
+      "rep": 2,
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "prefill_ms": 3186.0,
+      "decode_ms": 6287.0,
+      "fresh_s": 9.941996165998717,
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "arm": "expert",
+      "rep": 2,
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "prefill_ms": 2589.0,
+      "decode_ms": 6256.0,
+      "fresh_s": 9.209223874999225,
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "arm": "pinned",
+      "rep": 2,
+      "prompt_tokens": 870,
+      "output_tokens": 512,
+      "prefill_ms": 701.82,
+      "decode_ms": 5357.62,
+      "fresh_s": 7.4448087089986075,
+      "output_sha256": null
+    }
+  ],
+  "arms": {
+    "both": "prepared decode and high-memory kernels",
+    "expert": "both plus grouped expert matmul",
+    "pinned": "llama-completion"
+  },
+  "conditions": "Other Zig processes were observed during the local screen. One native model-load attempt was denied by live host memory admission; the 870/512 repetition succeeded on retry under the same limits."
+}

@@ -1,0 +1,46 @@
+{
+  "package_sha256": "46413347d7e91dfe377a22150e12ce4e921f277e07d1d53b44ca67caa6dbb73a",
+  "prompt_tokens": 870,
+  "output_tokens": 64,
+  "frozen_sha256": "1ccb49acf331a8e074ed5b7f4a19d66061e2b16a44207bf32639a143b90dba27",
+  "runs": [
+    {
+      "split": 32,
+      "input_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "1ccb49acf331a8e074ed5b7f4a19d66061e2b16a44207bf32639a143b90dba27",
+      "frozen_prefix": 64,
+      "prefill_ms": 351,
+      "decode_ms": 834,
+      "fresh_s": 4.517653262009844
+    },
+    {
+      "split": 128,
+      "input_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "1ccb49acf331a8e074ed5b7f4a19d66061e2b16a44207bf32639a143b90dba27",
+      "frozen_prefix": 64,
+      "prefill_ms": 329,
+      "decode_ms": 831,
+      "fresh_s": 4.330455925082788
+    }
+  ],
+  "host": "Glowworm",
+  "order": [
+    "native split 32",
+    "native split 128",
+    "pinned"
+  ],
+  "qualification": "Short natural-generation screen with one launch per setting. Same warm-file procedure on the CUDA host.",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "prefill_chunk_size": 512,
+  "decode_kv_capacity": 2048,
+  "pinned": {
+    "binary_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+    "sampler_probe_sha256": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc",
+    "prefill_ms": 414.06,
+    "decode_ms": 831.31,
+    "fresh_s": 4.572532874997705,
+    "input_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "output_sha256": "1ccb49acf331a8e074ed5b7f4a19d66061e2b16a44207bf32639a143b90dba27",
+    "frozen_prefix": 64
+  }
+}

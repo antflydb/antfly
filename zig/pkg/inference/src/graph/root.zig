@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Termite-specific graph IR bridge.
+// Antfly Inference graph IR bridge.
 //
-// Connects the reusable `ml` graph library to termite's ComputeBackend
+// Connects the reusable `ml` graph library to the inference ComputeBackend
 // VTable. The tracing backend records ops into a Graph; the interpreter
 // replays a Graph through a real backend.
 

@@ -1,0 +1,9 @@
+engine,family,launches,total_gpu_ms
+native,attention_scores,660,505.666
+native,attention_values,660,333.43
+native,expert_down,60,255.575
+native,expert_gate_up,60,479.528
+native,other,1893,464.477
+llama,flash_attention,540,78.961
+llama,other,10542,297.113
+llama,quantized_matmul,2080,695.62

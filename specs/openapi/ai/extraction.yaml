@@ -697,10 +697,48 @@ components:
         score:
           type: number
           format: float
+    ExtractionModelAttribution:
+      type: object
+      required: [alias, provider, model]
+      properties:
+        alias:
+          type: string
+          description: Model selector configured for the producing or verifying leaf.
+        provider:
+          type: string
+        model:
+          type: string
+          description: Concrete model and variant when verified or reported by the execution owner.
+        revision:
+          type: string
+        revision_source:
+          type: string
+          enum: [configured, verified_installation, user_declared]
+        identity:
+          type: string
+          description: Model configuration fingerprint captured for the execution.
+    ExtractionProvenance:
+      type: object
+      required: [version, producer]
+      properties:
+        version:
+          type: integer
+          enum: [1]
+        producer:
+          $ref: '#/components/schemas/ExtractionModelAttribution'
+        verifiers:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/ExtractionModelAttribution'
+          description: Independent models that corroborated the accepted result.
     ExtractionObject:
       type: object
       properties:
         model: { type: string }
+        extraction_provenance:
+          $ref: '#/components/schemas/ExtractionProvenance'
+          description: Model attribution for the accepted extraction row and its fields.
         probability_source:
           type: string
           enum: [token_logprobs, verdict]
@@ -762,6 +800,9 @@ components:
           - extraction
         model:
           type: string
+        model_attribution:
+          $ref: '#/components/schemas/ExtractionModelAttribution'
+          description: Shared producing model for direct extraction rows without per-row provenance.
         schema_version:
           allOf:
           - $ref: '#/components/schemas/ExtractionSchemaVersion'

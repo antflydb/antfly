@@ -49,7 +49,9 @@ if TYPE_CHECKING:
     from ..models.phrase_query import PhraseQuery
     from ..models.prefix_query import PrefixQuery
     from ..models.query_string_query import QueryStringQuery
+    from ..models.reachable_query import ReachableQuery
     from ..models.regexp_query import RegexpQuery
+    from ..models.similar_query import SimilarQuery
     from ..models.term_query import TermQuery
     from ..models.term_range_query import TermRangeQuery
     from ..models.wildcard_query import WildcardQuery
@@ -67,6 +69,14 @@ class AggregationRequest:
             - Bucketing: terms, range, date_range, histogram, date_histogram
             - Geo: geohash_grid, geo_distance
             - Analytics: significant_terms
+        from_ (str | Unset): Relation a top-level aggregation reads, like a CTE name:
+            `$matches` (default for field aggregations), every document the request
+            matches; `$candidates` (default for `_computed.<name>` aggregations, which
+            also accept `$hits`), the candidate window the rerank stages and
+            `post_filter` see; `$fused`, the fused window before reranking; `$hits`, the returned
+            page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the
+            nodes a graph operation returned in this table. Every aggregation type
+            works over every relation.
         field (str | Unset): Field to aggregate on. Required unless `fields` is supplied for a multi-field terms
             aggregation.
         mode (CardinalityMode | Unset): Exact-vs-approximate selection for a cardinality aggregation:
@@ -107,8 +117,8 @@ class AggregationRequest:
             ContainsQuery | DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery |
             GeoBoundingBoxQuery | GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery
             | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
-            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
-            Unset | WildcardQuery):
+            NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery |
+            TermQuery | TermRangeQuery | Unset | WildcardQuery):
         algorithm (SignificanceAlgorithm | Unset): Algorithm for computing term significance:
             - jlh: JLH algorithm (default)
             - mutual_information: Mutual Information
@@ -119,6 +129,7 @@ class AggregationRequest:
     """
 
     type_: AggregationType
+    from_: str | Unset = _attrs_field(default=UNSET, kw_only=True)
     field: str | Unset = UNSET
     mode: CardinalityMode | Unset = UNSET
     fields: list[str] | Unset = UNSET
@@ -164,7 +175,9 @@ class AggregationRequest:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -190,6 +203,7 @@ class AggregationRequest:
         from ..models.geo_bounding_box_query import GeoBoundingBoxQuery
         from ..models.geo_bounding_polygon_query import GeoBoundingPolygonQuery
         from ..models.geo_distance_query import GeoDistanceQuery
+        from ..models.geo_shape_query import GeoShapeQuery
         from ..models.ip_range_query import IPRangeQuery
         from ..models.match_all_query import MatchAllQuery
         from ..models.match_none_query import MatchNoneQuery
@@ -202,12 +216,15 @@ class AggregationRequest:
         from ..models.phrase_query import PhraseQuery
         from ..models.prefix_query import PrefixQuery
         from ..models.query_string_query import QueryStringQuery
+        from ..models.reachable_query import ReachableQuery
         from ..models.regexp_query import RegexpQuery
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
         from ..models.wildcard_query import WildcardQuery
 
         type_ = self.type_.value
+
+        from_ = self.from_
 
         field = self.field
 
@@ -333,6 +350,10 @@ class AggregationRequest:
             background_filter = self.background_filter.to_dict()
         elif isinstance(self.background_filter, GeoBoundingPolygonQuery):
             background_filter = self.background_filter.to_dict()
+        elif isinstance(self.background_filter, GeoShapeQuery):
+            background_filter = self.background_filter.to_dict()
+        elif isinstance(self.background_filter, ReachableQuery):
+            background_filter = self.background_filter.to_dict()
         else:
             background_filter = self.background_filter.to_dict()
 
@@ -355,6 +376,8 @@ class AggregationRequest:
                 "type": type_,
             }
         )
+        if from_ is not UNSET:
+            field_dict["from"] = from_
         if field is not UNSET:
             field_dict["field"] = field
         if mode is not UNSET:
@@ -435,13 +458,17 @@ class AggregationRequest:
         from ..models.phrase_query import PhraseQuery
         from ..models.prefix_query import PrefixQuery
         from ..models.query_string_query import QueryStringQuery
+        from ..models.reachable_query import ReachableQuery
         from ..models.regexp_query import RegexpQuery
+        from ..models.similar_query import SimilarQuery
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
         from ..models.wildcard_query import WildcardQuery
 
         d = dict(src_dict)
         type_ = AggregationType(d.pop("type"))
+
+        from_ = d.pop("from", UNSET)
 
         field = d.pop("field", UNSET)
 
@@ -553,7 +580,9 @@ class AggregationRequest:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -801,11 +830,27 @@ class AggregationRequest:
                 return componentsschemas_query_type_29
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                return componentsschemas_query_type_30
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+            componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-            return componentsschemas_query_type_30
+            return componentsschemas_query_type_32
 
         background_filter = _parse_background_filter(d.pop("background_filter", UNSET))
 
@@ -832,6 +877,7 @@ class AggregationRequest:
 
         aggregation_request = cls(
             type_=type_,
+            from_=from_,
             field=field,
             mode=mode,
             fields=fields,

@@ -1,0 +1,3 @@
+test_bf16_qkv,status,wall_s,argmax_matches,rows,relative_l2,peak_rss_kib
+0,1,44.76,159,256,0.260621,6055220
+1,1,42.787,42,256,0.335414,6271472

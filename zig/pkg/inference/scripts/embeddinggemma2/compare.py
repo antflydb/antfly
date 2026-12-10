@@ -1289,7 +1289,7 @@ def main():
             if key.startswith(
                 (
                     "ANTFLY_EMBEDDINGGEMMA2_",
-                    "TERMITE_METAL_EMBEDDINGGEMMA2_",
+                    "ANTFLY_METAL_EMBEDDINGGEMMA2_",
                     "ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_",
                 )
             )

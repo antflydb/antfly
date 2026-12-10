@@ -19,8 +19,8 @@ run as durable tasks: the call returns a task id at once and you poll for the re
 ## Retrieval arguments
 
 - `query`: the user's question, verbatim.
-- `queries`: one or more retrieval queries. Each needs a `table`; add `semantic_search` or
-  `full_text_search`, `indexes`, `fields` and `limit` as you would in a `QueryRequest`. A bare `tableName`
+- `queries`: one or more retrieval queries. Each needs a `table`; add `retrievers` (`text` or `semantic`),
+  `fields` and `limit` as you would in a `QueryRequest`. A bare `tableName`
   is shorthand for one full-text query against that table.
 - `steps`: optional native retrieval steps (for example `generation` with a `generator` or `chain`). Without a
   generation step the agent returns ranked evidence only.

@@ -1,0 +1,5 @@
+layer,side,attention,router_relative_l2,routed_relative_l2,residual_relative_l2,shared_relative_l2,output_relative_l2
+0,encoder,sliding_attention,0.000000,0.004400,0.000000,0.000027,0.002985
+5,encoder,full_attention,0.000000,0.004203,0.000000,0.000169,0.002331
+0,decoder,sliding_attention,0.000066,0.004137,0.000011,0.000286,0.002946
+5,decoder,full_attention,0.000060,0.004194,0.000000,0.000096,0.002433

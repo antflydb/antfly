@@ -172,8 +172,8 @@ consumed by the runtime; handlers preserve automatic retry registration rather
 than deleting it on entry. Empty and terminal coordinators explicitly retire
 future alarms. Discovery reads at most four queries concurrently from each
 16-query page and validates compact v2 record identity, expiry, status and tenant
-before waking a coordinator. Only legacy unscoped records require downloading
-and authenticating the full immutable plan.
+before waking a coordinator. If submission has published a plan but has yet to
+create the query record, recovery authenticates the plan to locate its coordinator.
 
 
 Execution cleanup reports separate `deleted`/`more` results for execution state,

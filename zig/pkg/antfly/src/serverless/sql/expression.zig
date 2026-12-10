@@ -29,7 +29,7 @@ pub const Program = struct {
     parameter_values: ?[]const Parameter = null,
     pub const Parameter = struct { sql_null: bool = false, value: std.json.Value = .null, text: bool = false };
     const Wire = struct {
-        version: u16 = 1,
+        version: u16,
         instructions: []scalar.Instruction,
         root: u32,
         output: scalar.Type,
@@ -105,7 +105,7 @@ pub const Program = struct {
         return if (self.parameter_values) |values| values.len else self.parameters.len;
     }
     pub fn validate(self: Program, width: usize) !void {
-        if ((self.version != 1 and self.version != 2) or self.instructions.len == 0 or self.instructions.len > 4096 or self.root >= self.instructions.len or self.parameterCount() > 256 or (self.parameter_values != null and (self.version != 2 or self.parameters.len != 0))) return error.InvalidSqlDistributedPlan;
+        if (self.version != 2 or self.instructions.len == 0 or self.instructions.len > 4096 or self.root >= self.instructions.len or self.parameterCount() > 256 or (self.parameter_values != null and self.parameters.len != 0)) return error.InvalidSqlDistributedPlan;
         scalar.validateTypedInstructions(self.instructions, self.root, self.output) catch return error.InvalidSqlDistributedPlan;
         for (self.instructions) |instruction| if (!wireTypeSupported(instruction.type)) return error.SqlDistributedJoinUnsupported;
         if (!wireTypeSupported(self.output)) return error.SqlDistributedJoinUnsupported;
@@ -832,14 +832,17 @@ test "distributed SQL typed parameter frames preserve exact numbers arrays JSON 
             try std.testing.expect(try unframed_restored.matches(a, &.{}));
         }
     }
-    // Legacy V1 plans retain typed ingress and lossless literal decoding.
-    var legacy_arena = std.heap.ArenaAllocator.init(a);
-    defer legacy_arena.deinit();
-    const legacy = try std.json.parseFromSliceLeaky(Program, legacy_arena.allocator(),
-        \\{"version":1,"instructions":[{"type":{"kind":"number","element_type":"numeric"},"operation":{"parameter":0}},{"type":{"kind":"number","element_type":"numeric"},"operation":{"literal":9007199254740993.1200}},{"type":{"kind":"boolean"},"operation":{"binary":{"op":"eq","left":0,"right":1}}}],"root":2,"output":{"kind":"boolean"},"parameters":[9007199254740993.1200]}
-    , .{});
-    try legacy.validate(0);
-    try std.testing.expect(try legacy.matches(a, &.{}));
+    const fields =
+        \\"instructions":[{"type":{"kind":"boolean"},"operation":{"literal":true}}],"root":0,"output":{"kind":"boolean"}
+    ;
+    const released = try std.json.parseFromSlice(Program, a, "{\"version\":2," ++ fields ++ "}", .{});
+    defer released.deinit();
+    try released.value.validate(0);
+    try std.testing.expect(try released.value.matches(a, &.{}));
+    const retired = try std.json.parseFromSlice(Program, a, "{\"version\":1," ++ fields ++ "}", .{});
+    defer retired.deinit();
+    try std.testing.expectError(error.InvalidSqlDistributedPlan, retired.value.validate(0));
+    try std.testing.expectError(error.MissingField, std.json.parseFromSlice(Program, a, "{" ++ fields ++ "}", .{}));
 }
 
 test "distributed SQL typed parameter ownership unwinds allocation failures" {

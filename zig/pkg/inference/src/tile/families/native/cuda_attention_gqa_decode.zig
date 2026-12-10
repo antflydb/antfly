@@ -20,19 +20,19 @@ const cuda_phases = @import("cuda_phases.zig");
 
 pub const source_0 =
     program.render(
-        \\extern "C" __global__ void termite_gqa_attention_decode_f32(
+        \\extern "C" __global__ void antfly_gqa_attention_decode_f32(
         \\{{dense_gqa_parameters}}
         \\    unsigned int bias_mode
         \\) {
-        \\    termite_gqa_scalar_decode_impl<false>(dst, q, k, v, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, nullptr);
+        \\    antfly_gqa_scalar_decode_impl<false>(dst, q, k, v, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, nullptr);
         \\}
         \\
-        \\extern "C" __global__ void termite_gqa_attention_decode_scalars_f32(
+        \\extern "C" __global__ void antfly_gqa_attention_decode_scalars_f32(
         \\{{dense_gqa_parameters}}
         \\    unsigned int bias_mode,
         \\    const unsigned int* decode_scalars
         \\) {
-        \\    termite_gqa_scalar_decode_impl<true>(dst, q, k, v, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, decode_scalars);
+        \\    antfly_gqa_scalar_decode_impl<true>(dst, q, k, v, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, decode_scalars);
         \\}
         \\
     , cuda_phases.attention);

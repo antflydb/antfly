@@ -20,6 +20,19 @@ const internal_keys = @import("../internal_keys.zig");
 
 const public_id_prefix = "af1:";
 
+/// Whether `key` is spelled as a public artifact id (not that it decodes).
+pub fn isPublicArtifactId(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, public_id_prefix);
+}
+
+/// Graph nodes can also be ordinary document keys that begin with "af1:".
+pub fn graphArtifactRef(alloc: Allocator, key: []const u8) !?types.ArtifactRef {
+    return decodeArtifactPublicIdAlloc(alloc, key) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
 pub const PublicIdentity = struct {
     id: []u8,
     artifact_ref: ?types.ArtifactRef = null,

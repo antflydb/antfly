@@ -1,0 +1,612 @@
+{
+  "workload": "Same BF16 GGUF on Glowworm, 45 prompt IDs and a 512-token cap. Software CUDA tracing covers each whole process, including startup and model loading. GPU times are sums of individual device kernel durations. Each engine uses its frozen per-engine output as the profiling control.",
+  "nsight": "2025.6.3 cuda-sw with per-node graph activity",
+  "engines": {
+    "native": {
+      "total_device_ms": 12194.004778,
+      "total_launches": 297835,
+      "top": [
+        {
+          "kernel": "termite_primitive_broadcast_f32",
+          "calls": 13080,
+          "device_ms": 2221.8512
+        },
+        {
+          "kernel": "void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_16x16_128x2_tn_align8>(T1::Params)",
+          "calls": 33189,
+          "device_ms": 1427.958076
+        },
+        {
+          "kernel": "void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_16x16_128x1_tn_align8>(T1::Params)",
+          "calls": 33189,
+          "device_ms": 746.093841
+        },
+        {
+          "kernel": "termite_elementwise_f32",
+          "calls": 26210,
+          "device_ms": 595.73968
+        },
+        {
+          "kernel": "void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x128_64x3_tn_align8>(T1::Params)",
+          "calls": 7891,
+          "device_ms": 577.297266
+        },
+        {
+          "kernel": "nvjet_sm121_tst_mma_64x32x64_8_16x32x64_tmaAB_alignCD4_bz_TNNN",
+          "calls": 11803,
+          "device_ms": 493.379328
+        },
+        {
+          "kernel": "std::enable_if<!T7, void>::type internal::gemvx::kernel<int, int, __nv_bfloat16, __nv_bfloat16, __nv_bfloat16, float, (bool)0, (bool)1, (bool)1, (bool)0, (int)6, (bool)0, cublasGemvParamsEx<int, cublasGemvTensorStridedBatched<const __nv_bfloat16>, cublasGemvTensorStridedBatched<const __nv_bfloat16>, cublasGemvTensorStridedBatched<__nv_bfloat16>, float>>(T13)",
+          "calls": 9259,
+          "device_ms": 487.159568
+        },
+        {
+          "kernel": "termite_round_bf16_f32",
+          "calls": 33677,
+          "device_ms": 485.807232
+        },
+        {
+          "kernel": "antfly_rms_contiguous_source_bf16_values_f32",
+          "calls": 10315,
+          "device_ms": 381.361568
+        },
+        {
+          "kernel": "nvjet_sm121_tst_mma_128x32x64_4_128x32x64_tmaAB_alignCD4_bz_TNNN",
+          "calls": 10818,
+          "device_ms": 366.963008
+        },
+        {
+          "kernel": "void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_32x32_128x1_tn_align2>(T1::Params)",
+          "calls": 8293,
+          "device_ms": 348.386424
+        },
+        {
+          "kernel": "termite_primitive_transpose_f32",
+          "calls": 3720,
+          "device_ms": 344.02896
+        }
+      ],
+      "verified_native_passes": 29,
+      "verified_output_ids": 512,
+      "broadcast_shapes": [
+        {
+          "blocks_x": 2816,
+          "threads": 256,
+          "calls": 7200,
+          "device_ms": 945.09888
+        },
+        {
+          "blocks_x": 8912,
+          "threads": 256,
+          "calls": 800,
+          "device_ms": 327.197664
+        },
+        {
+          "blocks_x": 4096,
+          "threads": 256,
+          "calls": 1500,
+          "device_ms": 294.40032
+        },
+        {
+          "blocks_x": 4816,
+          "threads": 256,
+          "calls": 730,
+          "device_ms": 167.942816
+        },
+        {
+          "blocks_x": 2048,
+          "threads": 256,
+          "calls": 1500,
+          "device_ms": 159.908064
+        },
+        {
+          "blocks_x": 17824,
+          "threads": 256,
+          "calls": 160,
+          "device_ms": 124.383552
+        },
+        {
+          "blocks_x": 8192,
+          "threads": 256,
+          "calls": 300,
+          "device_ms": 109.332864
+        },
+        {
+          "blocks_x": 9632,
+          "threads": 256,
+          "calls": 140,
+          "device_ms": 60.192544
+        },
+        {
+          "blocks_x": 1024,
+          "threads": 256,
+          "calls": 300,
+          "device_ms": 16.965024
+        },
+        {
+          "blocks_x": 495,
+          "threads": 256,
+          "calls": 240,
+          "device_ms": 8.278208
+        },
+        {
+          "blocks_x": 720,
+          "threads": 256,
+          "calls": 100,
+          "device_ms": 4.585696
+        },
+        {
+          "blocks_x": 1440,
+          "threads": 256,
+          "calls": 20,
+          "device_ms": 1.700384
+        },
+        {
+          "blocks_x": 360,
+          "threads": 256,
+          "calls": 50,
+          "device_ms": 1.322176
+        },
+        {
+          "blocks_x": 127,
+          "threads": 256,
+          "calls": 30,
+          "device_ms": 0.397888
+        },
+        {
+          "blocks_x": 180,
+          "threads": 256,
+          "calls": 10,
+          "device_ms": 0.14512
+        }
+      ]
+    },
+    "fork": {
+      "total_device_ms": 7891.10634,
+      "total_launches": 186309,
+      "top": [
+        {
+          "kernel": "void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_bf16_16x16_128x2_tn_align8>(T1::Params)",
+          "calls": 33005,
+          "device_ms": 1404.922324
+        },
+        {
+          "kernel": "void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_bf16_16x16_128x1_tn_align8>(T1::Params)",
+          "calls": 33005,
+          "device_ms": 741.625719
+        },
+        {
+          "kernel": "void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_128x128_64x3_tn_align8>(T1::Params)",
+          "calls": 7755,
+          "device_ms": 569.741659
+        },
+        {
+          "kernel": "nvjet_sm121_tss_mma_64x32x64_8_16x32x64_tmaAB_alignCD4_bz_TNNN",
+          "calls": 11716,
+          "device_ms": 480.343938
+        },
+        {
+          "kernel": "void cutlass::Kernel2<cutlass_80_tensorop_h16816gemm_128x128_64x3_tn_align8>(T1::Params)",
+          "calls": 29,
+          "device_ms": 388.80176
+        },
+        {
+          "kernel": "nvjet_sm121_tss_mma_128x32x64_4_128x32x64_tmaAB_alignCD4_bz_TNNN",
+          "calls": 11015,
+          "device_ms": 371.489472
+        },
+        {
+          "kernel": "void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_bf16_32x32_128x1_tn_align2>(T1::Params)",
+          "calls": 8535,
+          "device_ms": 355.521632
+        },
+        {
+          "kernel": "void mul_mat_vec_f<__nv_bfloat16, float, (int)1, (int)256, (bool)0, (bool)0, __nv_bfloat16>(const T1 *, const T7 *, const int *, ggml_cuda_mm_fusion_args_device, float *, int, uint3, int, int, int, uint3, int, int, int, uint3, int, int, int, int)",
+          "calls": 8570,
+          "device_ms": 332.521323
+        },
+        {
+          "kernel": "nvjet_sm121_tss_mma_64x64x64_6_16x32x64_tmaAB_alignCD4_bz_TNNN",
+          "calls": 11705,
+          "device_ms": 298.28151
+        },
+        {
+          "kernel": "void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_128x256_32x3_tn_align8>(T1::Params)",
+          "calls": 29,
+          "device_ms": 287.739328
+        },
+        {
+          "kernel": "void soft_max_f32<(bool)0, (int)0, (int)0, float>(const float *, const T4 *, const float *, float *, soft_max_params)",
+          "calls": 29,
+          "device_ms": 226.899264
+        },
+        {
+          "kernel": "void k_get_rows_float_vec<float>(const T1 *, const int *, T1 *, long, long, uint3, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long)",
+          "calls": 1829,
+          "device_ms": 217.41808
+        }
+      ],
+      "verified_commits": 2
+    }
+  },
+  "short_native_startup": {
+    "tool": "Separate warm-file short request under strace, POSIX_FADV_DONTNEED applies to the checkpoint descriptor. MADV timings include syscall overhead.",
+    "advice_counts_bytes_seconds": {
+      "MADV_SEQUENTIAL": [
+        61,
+        45691928640,
+        0.008841000000000002
+      ],
+      "MADV_RANDOM": [
+        1,
+        50525013248,
+        0.000225
+      ],
+      "MADV_DONTNEED": [
+        1416,
+        49744841664,
+        0.7067759999999998
+      ],
+      "POSIX_FADV_DONTNEED": [
+        5,
+        4060086272,
+        0.08134200000000001
+      ],
+      "MADV_POPULATE_READ": [
+        1410,
+        45679067296,
+        8.893845
+      ]
+    },
+    "filesystem_inputs_512B": 8105448,
+    "answer": "Paris",
+    "timing": {
+      "peak_cuda_owned_device_buffer_bytes": 51898762992,
+      "peak_metal_owned_tensor_bytes": null,
+      "peak_process_rss_bytes": 5951213568,
+      "model_dir": "/home/ajroetker/antfly/.benchmark-results/diffusiongemma/text-bf16.gguf",
+      "architecture": "diffusion-gemma",
+      "prompt_tokens": 22,
+      "output_tokens": 5,
+      "committed_blocks": 1,
+      "decoder_passes": 2,
+      "finish_reason": "eos",
+      "load_and_prompt_ns": 39763383388,
+      "media_projection_ns": 0,
+      "prompt_prefill_ns": 591606027,
+      "refinement_ns": 765154633,
+      "committed_block_encode_ns": 0,
+      "request_ns": 1356886590,
+      "total_ns": 41120269978,
+      "first_commit_ns": 41120148241,
+      "first_visible_ns": 41120239960
+    }
+  },
+  "grouped_query_control": {
+    "device": "Glowworm CUDA",
+    "operation": "PyTorch BF16 bmm on captured checkpoint Q/K/V. Both arms use 16 query heads, 256 query positions and 267 key positions. Sliding attention has 8 KV heads of width 256. Full attention has 2 KV heads of width 512. The expanded arm repeats each KV head. The collapsed arm folds its adjacent query heads into rows. The value test uses identical BF16 softmax probabilities from the expanded score product.",
+    "timing": "Median CUDA-event milliseconds per invocation across ten alternating batches of ten calls. These small GEMMs and the repeated operand preparation are timed independently of the CLI.",
+    "runs": [
+      {
+        "kind": "sliding",
+        "phase": "scores",
+        "words": 1093632,
+        "different": 0,
+        "expanded_ms": 0.050785601139068604,
+        "collapsed_ms": 0.03161759972572327
+      },
+      {
+        "kind": "sliding",
+        "phase": "value",
+        "words": 1048576,
+        "different": 0,
+        "expanded_ms": 0.033169600367546084,
+        "collapsed_ms": 0.025286400318145753
+      },
+      {
+        "kind": "full",
+        "phase": "scores",
+        "words": 1093632,
+        "different": 0,
+        "expanded_ms": 0.07601920068264008,
+        "collapsed_ms": 0.05998879969120026
+      },
+      {
+        "kind": "full",
+        "phase": "value",
+        "words": 2097152,
+        "different": 0,
+        "expanded_ms": 0.05604959726333618,
+        "collapsed_ms": 0.04134880006313324
+      }
+    ],
+    "cublas_extent_sweep": {
+      "method": "GB10 cublasGemmStridedBatchedEx algorithm 99 with captured checkpoint Q/K/V sliced or repeated to each extent. Compared compact and explicitly repeated K/V for BF16 scores and value products.",
+      "total_words": 37678272,
+      "cases": [
+        {
+          "attention": "sliding",
+          "rows": 1,
+          "keys": 1,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 16,
+          "value_words": 4096
+        },
+        {
+          "attention": "sliding",
+          "rows": 5,
+          "keys": 5,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 400,
+          "value_words": 20480
+        },
+        {
+          "attention": "sliding",
+          "rows": 11,
+          "keys": 11,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1936,
+          "value_words": 45056
+        },
+        {
+          "attention": "sliding",
+          "rows": 45,
+          "keys": 45,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 32400,
+          "value_words": 184320
+        },
+        {
+          "attention": "sliding",
+          "rows": 256,
+          "keys": 256,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1048576,
+          "value_words": 1048576
+        },
+        {
+          "attention": "sliding",
+          "rows": 287,
+          "keys": 287,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1317904,
+          "value_words": 1175552
+        },
+        {
+          "attention": "sliding",
+          "rows": 307,
+          "keys": 307,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1507984,
+          "value_words": 1257472
+        },
+        {
+          "attention": "sliding",
+          "rows": 256,
+          "keys": 301,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1232896,
+          "value_words": 1048576
+        },
+        {
+          "attention": "sliding",
+          "rows": 256,
+          "keys": 557,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 2281472,
+          "value_words": 1048576
+        },
+        {
+          "attention": "sliding",
+          "rows": 256,
+          "keys": 267,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1093632,
+          "value_words": 1048576
+        },
+        {
+          "attention": "full",
+          "rows": 1,
+          "keys": 1,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 16,
+          "value_words": 8192
+        },
+        {
+          "attention": "full",
+          "rows": 5,
+          "keys": 5,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 400,
+          "value_words": 40960
+        },
+        {
+          "attention": "full",
+          "rows": 11,
+          "keys": 11,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1936,
+          "value_words": 90112
+        },
+        {
+          "attention": "full",
+          "rows": 45,
+          "keys": 45,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 32400,
+          "value_words": 368640
+        },
+        {
+          "attention": "full",
+          "rows": 256,
+          "keys": 256,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1048576,
+          "value_words": 2097152
+        },
+        {
+          "attention": "full",
+          "rows": 287,
+          "keys": 287,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1317904,
+          "value_words": 2351104
+        },
+        {
+          "attention": "full",
+          "rows": 307,
+          "keys": 307,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1507984,
+          "value_words": 2514944
+        },
+        {
+          "attention": "full",
+          "rows": 256,
+          "keys": 301,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1232896,
+          "value_words": 2097152
+        },
+        {
+          "attention": "full",
+          "rows": 256,
+          "keys": 557,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 2281472,
+          "value_words": 2097152
+        },
+        {
+          "attention": "full",
+          "rows": 256,
+          "keys": 267,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1093632,
+          "value_words": 2097152
+        }
+      ]
+    }
+  },
+  "rotary_coefficients": {
+    "method": "Glowworm glibc cosf/sinf versus PyTorch CUDA cos/sin. Both consume the same FP32 angles at positions 0 through 4095 and use the checkpoint registered frequency words, then round to BF16. Counts cover active lanes only.",
+    "rows": [
+      {
+        "attention": "sliding_attention",
+        "op": "cos",
+        "shape": [
+          4096,
+          128
+        ],
+        "different": 6,
+        "inside_first_557": 0,
+        "examples": [
+          [
+            593,
+            33
+          ],
+          [
+            1725,
+            18
+          ],
+          [
+            2545,
+            113
+          ],
+          [
+            2659,
+            106
+          ],
+          [
+            2921,
+            73
+          ]
+        ]
+      },
+      {
+        "attention": "full_attention",
+        "op": "cos",
+        "shape": [
+          4096,
+          64
+        ],
+        "different": 2,
+        "inside_first_557": 0,
+        "examples": [
+          [
+            593,
+            44
+          ],
+          [
+            1725,
+            24
+          ]
+        ]
+      },
+      {
+        "attention": "sliding_attention",
+        "op": "sin",
+        "shape": [
+          4096,
+          128
+        ],
+        "different": 2,
+        "inside_first_557": 0,
+        "examples": [
+          [
+            746,
+            80
+          ],
+          [
+            2402,
+            45
+          ]
+        ]
+      },
+      {
+        "attention": "full_attention",
+        "op": "sin",
+        "shape": [
+          4096,
+          64
+        ],
+        "different": 3,
+        "inside_first_557": 0,
+        "examples": [
+          [
+            2019,
+            46
+          ],
+          [
+            2402,
+            60
+          ],
+          [
+            3334,
+            5
+          ]
+        ]
+      }
+    ]
+  }
+}

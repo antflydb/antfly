@@ -1,0 +1,87 @@
+{
+  "workers": [
+    "Spiderbeetle",
+    "local",
+    "Stinkbug",
+    "Wolfspider"
+  ],
+  "method": "Echo workers verified every position and every byte of each 2816-float synthetic row. Three alternating pairs through real SSH transports. The first token, worker startup and GPU compute are excluded.",
+  "arms": {
+    "before": "separate header and activation writes",
+    "after": "single combined write"
+  },
+  "runs": [
+    {
+      "rep": 0,
+      "arm": "before",
+      "decode_seconds": 10.238705957999628,
+      "stages": [
+        2.668183580994082,
+        0.0027767940064222785,
+        6.6300217479929415,
+        0.9376436270067643
+      ],
+      "decode_rows": 32
+    },
+    {
+      "rep": 0,
+      "arm": "after",
+      "decode_seconds": 11.694002207999802,
+      "stages": [
+        4.587856667001688,
+        0.002709081994908047,
+        5.942814004003594,
+        1.1605057889992167
+      ],
+      "decode_rows": 32
+    },
+    {
+      "rep": 1,
+      "arm": "after",
+      "decode_seconds": 5.975956999998743,
+      "stages": [
+        2.582103957000072,
+        0.0037151239994273055,
+        2.511641666997093,
+        0.8784618770023371
+      ],
+      "decode_rows": 32
+    },
+    {
+      "rep": 1,
+      "arm": "before",
+      "decode_seconds": 12.110408250000546,
+      "stages": [
+        6.6179180439958145,
+        0.003309122001155629,
+        4.438432378996367,
+        1.0506596640079806
+      ],
+      "decode_rows": 32
+    },
+    {
+      "rep": 2,
+      "arm": "before",
+      "decode_seconds": 8.104805625000154,
+      "stages": [
+        5.686842292994697,
+        0.0027003749946743483,
+        1.3491686670058698,
+        1.0660432490058156
+      ],
+      "decode_rows": 32
+    },
+    {
+      "rep": 2,
+      "arm": "after",
+      "decode_seconds": 13.967719833000956,
+      "stages": [
+        4.178974542001015,
+        0.002831498999512405,
+        8.66230966600233,
+        1.1235220429971378
+      ],
+      "decode_rows": 32
+    }
+  ]
+}

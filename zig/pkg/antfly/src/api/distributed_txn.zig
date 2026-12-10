@@ -2009,6 +2009,11 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         .visibility => record.visibility,
         else => 0,
     };
+    const abort_on_version_conflict = record.identity.kind == .session_commit and switch (operation) {
+        .vote, .vote_ordinary, .vote_capture, .vote_dag_source, .vote_dag_authority => true,
+        else => false,
+    };
+    var first_failure: ?anyerror = null;
     const width = fanoutWidth(options, record.participants.len);
     var start: usize = 0;
     while (start < record.participants.len) : (start += width) {
@@ -2022,8 +2027,19 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
             } else ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, dag_source_resolver, &slots[i]);
         }
         if (options.fanout_io) |io| awaitFanout(&group, io);
+        for (slots[start..end]) |slot| if (slot.err) |err| {
+            if (first_failure == null) first_failure = err;
+            // A definite no vote closes this preparing revision. Publish it
+            // before another batch can consume the deadline. Lost replies
+            // alone may hide a successful vote.
+            if (abort_on_version_conflict and err == error.VersionConflict) {
+                const version = try authority.next_version(authority.ptr, record.identity.begin_timestamp);
+                _ = try authority.advance(authority.ptr, a, record, .{ .abort = version });
+                return err;
+            }
+        };
     }
-    for (slots[0..record.participants.len]) |slot| if (slot.err) |err| return err;
+    if (first_failure) |err| return err;
 }
 
 fn collectPublicationVotes(a: std.mem.Allocator, authority: ExternalAuthority, initial: ExternalRecord, limit: ?u64) !ExternalRecord {
@@ -10116,6 +10132,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         catalog_attempts: usize = 0,
         fail_advance: ?ExternalAction = null,
         fail_activation: bool = false,
+        vote_failures: [2]?anyerror = .{ null, null },
         unsupported_ack: bool = false,
         unsupported_single_ack: bool = false,
         unsupported_many_ack: bool = false,
@@ -10196,6 +10213,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
                 try std.testing.expectEqualStrings("db", request.req.row_policy_database);
                 try std.testing.expectEqual(@as(i64, 12), request.req.row_policy_admitted_at_seconds);
                 self.votes += 1;
+                if (self.vote_failures[group - 1]) |err| return err;
             }
         }
         fn resolve(raw: *anyopaque, a: std.mem.Allocator, group: u64, _: []const u8, request: TxnResolveRequest) anyerror!void {
@@ -10369,6 +10387,26 @@ test "distributed txn external coordinator freezes authority and resumes every l
     session_identity.commit_sync_level = .full_index;
     session_identity.gid = "";
     session_identity.session = .{ .owner_node_id = 9, .connection_id = @splat('2') };
+    // A lost vote reply alone cannot decide the transaction. A definite no
+    // from a different participant can, even if the abort reply itself is lost.
+    {
+        var uncertain: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .vote_failures = .{ error.ConnectionResetByPeer, null } };
+        try std.testing.expectError(error.ConnectionResetByPeer, preparation.prepare(a, uncertain.worker(), uncertain.authority(), session_identity, .{}));
+        try std.testing.expect(uncertain.record.decision == null);
+        uncertain.vote_failures[1] = error.VersionConflict;
+        uncertain.fail_advance = .{ .abort = 0 };
+        try std.testing.expectError(error.ConnectionResetByPeer, preparation.prepare(a, uncertain.worker(), uncertain.authority(), session_identity, .{}));
+        try std.testing.expectEqual(.aborted, uncertain.record.decision.?.status);
+        const recovered = try recoverExternalTransaction(a, uncertain.worker(), uncertain.authority(), session_identity.operation_id, 0, .{});
+        try std.testing.expectEqual(external_registry.Phase.retired, recovered.phase);
+        try std.testing.expectEqual(.aborted, recovered.decision.?.status);
+    }
+    {
+        var rejected: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .vote_failures = .{ error.VersionConflict, error.ConnectionResetByPeer } };
+        try std.testing.expectError(error.VersionConflict, preparation.prepare(a, rejected.worker(), rejected.authority(), session_identity, .{}));
+        try std.testing.expectEqual(@as(usize, 1), rejected.votes);
+        try std.testing.expectEqual(.aborted, rejected.record.decision.?.status);
+    }
     const commit_losses = [_]?ExternalAction{ null, .prepare, .{ .commit = .{ .version = 20 } }, .{ .activate = 3 }, .{ .resolve = 3 }, .{ .visibility = .{ .complete = 3 } }, .handoff };
     for (commit_losses) |loss| {
         var harness: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest }, .fail_advance = loss };

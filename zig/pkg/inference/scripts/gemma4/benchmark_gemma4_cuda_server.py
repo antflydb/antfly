@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import pathlib
 
 from benchmark_gemma4_cuda_batching import Server, measure_mode
@@ -71,10 +70,12 @@ def main() -> None:
     if args.tokens < 1 or args.warmups < 0 or args.repeats < 1:
         raise SystemExit("tokens/repeats must be positive and warmups non-negative")
 
-    capacity = (
-        ((len(args.prompt.encode("utf-8")) + 3) // 4 + args.tokens + 64 + 31) // 32 * 32
+    capacity = max(
+        ((len(args.prompt.encode("utf-8")) + 3) // 4 + args.tokens + 64 + 31)
+        // 32
+        * 32,
+        544,
     )
-    os.environ["ANTFLY_CAPTURE_FORCE_KV_CAPACITY"] = str(max(capacity, 544))
     args.output_dir.mkdir(parents=True, exist_ok=True)
     body = {
         "model": str(args.model.resolve()),
@@ -86,7 +87,12 @@ def main() -> None:
         "cache_dtype": args.cache_dtype,
     }
 
-    with Server(args, "off", args.output_dir) as server:
+    with Server(
+        args,
+        "off",
+        args.output_dir,
+        env_overrides={"ANTFLY_CAPTURE_FORCE_KV_CAPACITY": str(capacity)},
+    ) as server:
         result = measure_mode(
             server, [("default", body)], [1], args.warmups, args.repeats
         )
@@ -100,7 +106,7 @@ def main() -> None:
             "cache_dtype": args.cache_dtype,
             "warmups": args.warmups,
             "repeats": args.repeats,
-            "graph_kv_capacity": int(os.environ["ANTFLY_CAPTURE_FORCE_KV_CAPACITY"]),
+            "graph_kv_capacity": capacity,
             "server_prefix": args.server_prefix,
         },
         "deterministic_fingerprint": deterministic,

@@ -29,8 +29,8 @@ curl -X POST http://127.0.0.1:8080/db/v1/agents/retrieval \
     "generator": {"provider": "antfly", "model": "ggml-org/gemma-4-E4B-it-GGUF"},
     "queries": [{
       "table": "runbooks",
-      "full_text_search": {"match": "deployment", "field": "title"},
-      "filter_query": {"term": "published", "field": "status"},
+      "retrievers": {"text": {"text": {"query": {"match": {"field": "title", "text": "deployment"}}}}},
+      "query": {"term": {"field": "status", "value": "published"}},
       "fields": ["title", "body"]
     }],
     "steps": {

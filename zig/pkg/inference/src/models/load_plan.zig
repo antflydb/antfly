@@ -37,6 +37,11 @@ pub const ModelLoadAdmissionPlan = struct {
     /// Maximum simultaneous bytes while parsing/importing/repacking.
     peak: runtime.tier.memory.AdmissionAmounts,
     mapped_host_weight_bytes: usize = 0,
+    /// Optional coherent CUDA file-backed BF16 source. The selected plan
+    /// reclassifies the exact banks under the lifetime of the model lease.
+    bf16_source_bytes: usize = 0,
+    bf16_source_pages: usize = 0,
+    bf16_host_funded: bool = false,
     /// Bytes retained by the completed backend session.
     resident: runtime.tier.memory.AdmissionAmounts,
     /// Minimum serving envelope justified by the same resolved load plan.
@@ -49,6 +54,16 @@ pub const ModelLoadAdmissionPlan = struct {
     /// Explicit operator requests never receive a compatibility fallback.
     optional_cuda_peak_weight_bytes: usize = 0,
     optional_cuda_resident_weight_bytes: usize = 0,
+
+    pub fn mappedBf16Plan(self: @This()) !@This() {
+        var mapped = self;
+        mapped.peak.host_weight_bytes = try std.math.add(usize, self.peak.host_weight_bytes, self.bf16_source_pages);
+        mapped.resident.host_weight_bytes = try std.math.add(usize, self.resident.host_weight_bytes, self.bf16_source_pages);
+        mapped.peak.backend_weight_bytes = try std.math.sub(usize, self.peak.backend_weight_bytes, self.bf16_source_bytes);
+        mapped.resident.backend_weight_bytes = try std.math.sub(usize, self.resident.backend_weight_bytes, self.bf16_source_bytes);
+        mapped.bf16_host_funded = true;
+        return mapped;
+    }
 
     pub fn withoutOptionalCudaMirrors(self: @This()) @This() {
         var mandatory = self;
@@ -186,6 +201,9 @@ pub fn tokenizerLoadAdmissionPlanWithArtifacts(
     if (man.gguf_path) |path| {
         if (artifacts) |source| try source.verifyPath(path);
         var region = try c_file.MmapRegion.init(allocator, path);
+        // Tokenizer admission reads the header just before model loading.
+        // Closing this view must preserve the checkpoint payload cache.
+        region.preserveFileCacheOnDeinit();
         defer region.deinit();
         const encoded = try gguf_format.encodedMetadataBytesWithPrefix(
             region.data,
@@ -577,7 +595,7 @@ pub fn attachSessionRunAdmission(
         resident.backend_weight_bytes,
     ) catch std.math.maxInt(usize);
     const qwen_cfg = if (backend_runtime.backend == .metal and
-        metal_runtime.appleSimdgroupFeatureEnabled("TERMITE_METAL_ENABLE_QWEN3_EMBED_BATCHING", true))
+        metal_runtime.appleSimdgroupFeatureEnabled("ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING", true))
         session_factory.getGptConfig(session.*)
     else
         null;
@@ -656,7 +674,7 @@ pub fn addMetalResidentHostSource(plan: *ModelLoadAdmissionPlan, bytes: usize) !
 }
 
 pub fn withNativeAuxiliaryAdmission(man: manifest_mod.ModelManifest, backend: backends.BackendType, base: ModelLoadAdmissionPlan) !ModelLoadAdmissionPlan {
-    return withNativeAuxiliaryAdmissionForPolicy(man, backend, base, @import("../ops/cuda/ple_host.zig").requested());
+    return withNativeAuxiliaryAdmissionForPolicy(man, backend, base, @import("../ops/cuda/families/gemma4/ple_host.zig").requested());
 }
 
 pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, backend: backends.BackendType, base: ModelLoadAdmissionPlan, host_ple: bool) !ModelLoadAdmissionPlan {
@@ -666,7 +684,9 @@ pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, ba
     const native_plan = @import("../execution/gemma4_native_plan.zig");
     if (backend == .cuda and man.gguf_path != null and native_plan.selected() == .bf16_donors) {
         const explicit = native_plan.explicitSelection() == .bf16_donors;
-        const root = man.source_root orelse return error.UnsupportedModelLoadPlan;
+        // A standalone GGUF has no directory manifest. Use its selected
+        // file path just as the native loader does for architecture lookup.
+        const root = man.source_root orelse man.gguf_path.?;
         const store = try @import("tensor_store.zig").openFromManifest(man.allocator, man);
         defer {
             store.preserveFileCacheOnDeinit();
@@ -790,6 +810,40 @@ pub fn estimateBaseModelLoadAdmission(
     a4b_request: ?backend_contracts.A4bInferenceRequest,
     laya_packed: bool,
 ) !ModelLoadAdmissionPlan {
+    if (man.isDiffusionGemmaGguf()) {
+        if (backend_runtime.backend != .cuda and backend_runtime.backend != .metal) return error.UnsupportedBackend;
+        const gguf = try @import("tensor_store.zig").GgufStore.initAbsolute(man.allocator, man.gguf_path.?);
+        const store = gguf.tensorStore();
+        store.preserveFileCacheOnDeinit();
+        defer store.deinit();
+        const checkpoint = try @import("../pipelines/block_diffusion.zig").CheckpointMemory.inspect(store, backend_runtime.backend);
+        var host = checkpoint.host_weights;
+        var backend = checkpoint.backend_weights;
+        if (man.gguf_projector_path) |path| {
+            const projector = try @import("../architectures/gemma4_projector.zig").ProjectorStore.open(man.allocator, path);
+            defer projector.close();
+            projector.gguf.tensorStore().preserveFileCacheOnDeinit();
+            const sizes = try @import("../pipelines/diffusion_media.zig").projectorMemory(projector);
+            host = try std.math.add(usize, host, sizes.host);
+            backend = try std.math.add(usize, backend, sizes.backend);
+        }
+        const coherent = if (@import("build_options").enable_cuda and backend_runtime.backend == .cuda and
+            checkpoint.mapped_expert_bytes != 0 and @import("../architectures/diffusion_gemma.zig").cudaMappedBf16ExpertSources())
+        supported: {
+            var driver = @import("../ops/cuda/driver.zig").CudaDriver.open() catch break :supported false;
+            defer driver.deinit();
+            break :supported driver.defaultSupportsMappedBf16Banks();
+        } else false;
+        return .{
+            .bf16_source_bytes = if (coherent) checkpoint.mapped_expert_bytes else 0,
+            .bf16_source_pages = if (coherent) checkpoint.mapped_expert_pages else 0,
+            .peak = .{
+                .host_weight_bytes = try std.math.add(usize, host, checkpoint.largest_dense_upload),
+                .backend_weight_bytes = try std.math.add(usize, backend, checkpoint.compact_upload),
+            },
+            .resident = .{ .host_weight_bytes = host, .backend_weight_bytes = backend },
+        };
+    }
     const weights = try estimateModelArtifactBytes(man);
     if (man.isQwen4()) {
         if (backend_runtime.backend != .cuda or !man.usesGgufWeights()) return error.UnsupportedBackend;
@@ -1007,6 +1061,10 @@ test "automatic native load admission uses parsed inventory independent of gener
     const plan = try estimateModelLoadAdmission(path, manifest, .{ .backend = .cuda }, null, false);
     try std.testing.expectEqual(@as(usize, 4508876800), plan.optional_cuda_peak_weight_bytes);
     try std.testing.expectEqual(@as(usize, 4508876800), plan.optional_cuda_resident_weight_bytes);
+    const direct = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .gguf_path = manifest.gguf_path.? };
+    const direct_plan = try withNativeAuxiliaryAdmissionForPolicy(direct, .cuda, .{ .peak = .{}, .resident = .{} }, false);
+    try std.testing.expectEqual(plan.optional_cuda_peak_weight_bytes, direct_plan.optional_cuda_peak_weight_bytes);
+    try std.testing.expectEqual(plan.optional_cuda_resident_weight_bytes, direct_plan.optional_cuda_resident_weight_bytes);
     var loaded = try @import("../architectures/model_definition.zig").LoadedModel.fromOwnedManifest(std.testing.allocator, path, try manifest.clone(std.testing.allocator));
     defer loaded.deinit();
     var prepared = try @import("host_weights.zig").prepare(std.testing.allocator, path, &loaded, .{ .intent = .device_upload });

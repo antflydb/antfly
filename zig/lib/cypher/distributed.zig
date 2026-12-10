@@ -36,6 +36,9 @@ pub const Target = struct {
     fn owns(self: Target, identity: v.Identity) bool {
         if (!std.mem.eql(u8, self.table, identity.table)) return false;
         if (self.ranges.len == 0) return true;
+        // A `_hierarchy` child is named by artifact id (`af1:`), which does not
+        // sort with its source document; only the source's owner returns it.
+        if (std.mem.startsWith(u8, identity.key, "af1:")) return true;
         for (self.ranges) |range| {
             if (std.mem.order(u8, identity.key, range.start) == .lt) continue;
             if (range.end) |end| if (end.len != 0 and std.mem.order(u8, identity.key, end) != .lt) continue;
@@ -1168,6 +1171,9 @@ pub const ReadSet = struct {
         const outgoing = direction != .in and std.mem.eql(u8, identity.table, source) and (peer == null or std.mem.eql(u8, peer.?.table, target));
         const incoming = direction != .out and std.mem.eql(u8, identity.table, target) and (peer == null or std.mem.eql(u8, peer.?.table, source));
         if (!outgoing and !incoming) return false;
+        // `_hierarchy` edges live with the source document, whose placement
+        // an artifact id does not reveal; owners without it answer empty.
+        if (std.mem.eql(u8, mapping.index, "_hierarchy")) return true;
         for (self.snapshots[owner].adjacency_routes) |route| if (std.mem.eql(u8, route.index, mapping.index)) {
             // A bound pair must fit both physical endpoint envelopes in at
             // least one permitted orientation. Unknown proofs stay possible.

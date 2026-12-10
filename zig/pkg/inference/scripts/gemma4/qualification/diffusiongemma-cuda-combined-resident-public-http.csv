@@ -1,0 +1,6 @@
+case,elapsed_s,prompt_tokens,output_tokens,finish,content_events_observed,first_content_s,visible_text_bytes,visible_text_sha256
+Paris,59.099,22,5,stop,,,5,5dd272b4f316b776a7b8e3d0894b37e1e42be3d5d3b204b8a5836cc50597a6b1
+committed,26.483,,,,1,26.465,5,5dd272b4f316b776a7b8e3d0894b37e1e42be3d5d3b204b8a5836cc50597a6b1
+disconnect,245.406,,,,1,245.398,1217,f7934f63b8298515d27d79299e1748bdca9f9bc554c1c2956b53dd0eb0e1285a
+limit,57.612,22,1,length,,,0,e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+retry,25.403,22,5,stop,,,5,5dd272b4f316b776a7b8e3d0894b37e1e42be3d5d3b204b8a5836cc50597a6b1

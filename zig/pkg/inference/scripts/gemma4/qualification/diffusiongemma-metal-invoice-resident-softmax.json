@@ -1,0 +1,137 @@
+{
+  "hardware": "local M4 Max",
+  "binary": "Wolfspider-built registered rotary development CLI",
+  "binary_sha256": "3f129de8943ec366c7a0f8f3d305667bf84be0011e0a87b85d088bc163e5b571",
+  "provider_sha256": "bfe1234aaceb62d20c50f570b862668137e8561c94d667077909a4b64621dd75",
+  "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+  "controls": [
+    {
+      "resident_softmax": false,
+      "resident_softmax_calls": 0,
+      "phase": "gate",
+      "output_tokens": 15,
+      "passes": 2,
+      "answer": "The invoice number is 12345.",
+      "fresh_s": 118.50824070900126,
+      "first_commit_s": 118.048932,
+      "media_projection_s": 15.717762,
+      "prefill_s": 37.133657,
+      "refinement_s": 55.150621,
+      "peak_rss_bytes": 8172584960,
+      "peak_metal_owned_tensor_bytes": 10335473904,
+      "proof": {
+        "count": 67108864,
+        "different_words": 56981691,
+        "relative_l2": 1.8139437964993292e-07,
+        "max_abs": 3.814697265625e-06,
+        "argmax_matches": 256,
+        "passed": true,
+        "threshold": 0.03
+      },
+      "logits_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534"
+    },
+    {
+      "resident_softmax": true,
+      "resident_softmax_calls": 207,
+      "phase": "gate",
+      "output_tokens": 15,
+      "passes": 2,
+      "answer": "The invoice number is 12345.",
+      "fresh_s": 164.11771370799943,
+      "first_commit_s": 163.488023,
+      "media_projection_s": 12.761958,
+      "prefill_s": 46.368423,
+      "refinement_s": 94.056494,
+      "peak_rss_bytes": 6567624704,
+      "peak_metal_owned_tensor_bytes": 10335473904,
+      "proof": {
+        "count": 67108864,
+        "different_words": 56981691,
+        "relative_l2": 1.8139437964993292e-07,
+        "max_abs": 3.814697265625e-06,
+        "argmax_matches": 256,
+        "passed": true,
+        "threshold": 0.03
+      },
+      "logits_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534"
+    }
+  ],
+  "timings": [
+    {
+      "resident_softmax": false,
+      "resident_softmax_calls": 0,
+      "phase": "timing0",
+      "output_tokens": 15,
+      "passes": 2,
+      "answer": "The invoice number is 12345.",
+      "fresh_s": 125.91598879099911,
+      "first_commit_s": 125.476055,
+      "media_projection_s": 17.422936,
+      "prefill_s": 38.36411,
+      "refinement_s": 57.231181,
+      "peak_rss_bytes": 7315734528,
+      "peak_metal_owned_tensor_bytes": 10335473904
+    },
+    {
+      "resident_softmax": false,
+      "resident_softmax_calls": 0,
+      "phase": "timing1",
+      "output_tokens": 15,
+      "passes": 2,
+      "answer": "The invoice number is 12345.",
+      "fresh_s": 113.76764170800016,
+      "first_commit_s": 113.31715,
+      "media_projection_s": 15.259233,
+      "prefill_s": 36.509833,
+      "refinement_s": 52.441438,
+      "peak_rss_bytes": 9044328448,
+      "peak_metal_owned_tensor_bytes": 10335473904
+    },
+    {
+      "resident_softmax": true,
+      "resident_softmax_calls": 207,
+      "phase": "timing0",
+      "output_tokens": 15,
+      "passes": 2,
+      "answer": "The invoice number is 12345.",
+      "fresh_s": 111.27121770899976,
+      "first_commit_s": 110.800791,
+      "media_projection_s": 13.06895,
+      "prefill_s": 34.8989,
+      "refinement_s": 50.595486,
+      "peak_rss_bytes": 7050428416,
+      "peak_metal_owned_tensor_bytes": 10335473904
+    },
+    {
+      "resident_softmax": true,
+      "resident_softmax_calls": 207,
+      "phase": "timing1",
+      "output_tokens": 15,
+      "passes": 2,
+      "answer": "The invoice number is 12345.",
+      "fresh_s": 113.95881612499943,
+      "first_commit_s": 113.521673,
+      "media_projection_s": 11.301582,
+      "prefill_s": 38.387492,
+      "refinement_s": 54.098063,
+      "peak_rss_bytes": 8740814848,
+      "peak_metal_owned_tensor_bytes": 10335473904
+    }
+  ],
+  "untraced_medians": {
+    "False": {
+      "fresh_s": 119.84181524949963,
+      "first_commit_s": 119.3966025,
+      "prefill_s": 37.4369715,
+      "refinement_s": 54.8363095,
+      "peak_rss_bytes": 8180031488.0
+    },
+    "True": {
+      "fresh_s": 112.6150169169996,
+      "first_commit_s": 112.16123200000001,
+      "prefill_s": 36.643196,
+      "refinement_s": 52.3467745,
+      "peak_rss_bytes": 7895621632.0
+    }
+  }
+}

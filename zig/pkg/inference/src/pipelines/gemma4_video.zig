@@ -49,21 +49,44 @@ pub fn transportInspection(a: std.mem.Allocator) embedding_video.InspectionScope
     return .{ .allocator = a, .limit = inspection_bytes };
 }
 
-/// An audiovisual MP4 borrows the same container bytes for both frontends.
+/// An audiovisual clip borrows the same container bytes for both frontends.
 pub fn soundtrack(bytes: []const u8, file: *const @import("../gguf/format.zig").File, control: Control) !?projector_mod.AudioInput {
     const projector_type = @import("../gguf/metadata.zig").View.init(file).getString("clip.audio.projector_type") orelse return null;
     if (!@import("../architectures/projector_format.zig").isGemma4AudioProjectorType(projector_type)) return null;
-    if (@import("inference_audio").detectFormat(bytes) != .mp4) return null;
     if (bytes.len > video.packet_sampling.reference_max_input_bytes) return error.VideoInputTooLarge;
     const work = control.imageWorkControl();
-    if (!try media.mp4_audio.hasSupportedTrack(bytes, .{ .context = work.context, .check_fn = work.check_fn })) return null;
+    const probe_control = media.source.Control{ .context = work.context, .check_fn = work.check_fn };
+    const format = @import("inference_audio").detectFormat(bytes) orelse return null;
+    const supported = switch (format) {
+        .mp4 => media.mp4_audio.hasSupportedTrack(bytes, probe_control) catch |err| return inputError(err),
+        .webm => media.webm_audio.hasSupportedTrack(bytes, probe_control) catch |err| return switch (err) {
+            error.UnsupportedAudioFormat => error.InvalidVideoInput,
+            error.ResourceLimitExceeded => error.VideoInputTooLarge,
+            else => inputError(err),
+        },
+        else => false,
+    };
+    if (!supported) return null;
     return .{ .encoded = bytes };
 }
 
-test "video soundtrack selects AAC metadata without reading packet payloads" {
-    const clip = @embedFile("../testdata/video/codecs/hevc-aac.mp4");
-    try std.testing.expect(try media.mp4_audio.hasSupportedTrack(clip, .{}));
-    try std.testing.expect(!try media.mp4_audio.hasSupportedTrack(@embedFile("../testdata/video/h264-two-pps.mp4"), .{}));
+test "video soundtrack uses the model audio projector and the first supported container track" {
+    const gguf = @import("../gguf/format.zig");
+    var metadata = [_]gguf.MetadataEntry{.{ .key = "clip.audio.projector_type", .value = .{ .string = "gemma4a" } }};
+    var file = gguf.File{ .header = .{ .version = 3, .tensor_count = 0, .metadata_count = 1 }, .metadata = &metadata, .tensors = &.{}, .alignment = 32, .data_region_offset = 0 };
+    inline for (.{ "codecs/hevc-aac.mp4", "vp8-opus-speech.webm" }) |name| {
+        const bytes: []const u8 = @embedFile("../testdata/video/" ++ name);
+        const input = (try soundtrack(bytes, &file, .{})).?;
+        try std.testing.expect(input.encoded.ptr == bytes.ptr);
+        try std.testing.expectEqual(bytes.len, input.encoded.len);
+    }
+    inline for (.{ "h264-two-pps.mp4", "vp8.webm" }) |name| {
+        try std.testing.expect(try soundtrack(@embedFile("../testdata/video/" ++ name), &file, .{}) == null);
+    }
+    try std.testing.expectError(error.InvalidVideoInput, soundtrack("\x1a\x45\xdf\xa3", &file, .{}));
+    file.metadata = &.{};
+    file.header.metadata_count = 0;
+    try std.testing.expect(try soundtrack(@embedFile("../testdata/video/vp8-opus-speech.webm"), &file, .{}) == null);
 }
 
 pub fn promptAllowance(a: std.mem.Allocator, bytes: []const u8, control: Control, inspection: ?*embedding_video.InspectionScope) !usize {
@@ -229,8 +252,8 @@ pub fn encode(cb: *const ComputeBackend, admission: Admission, a: std.mem.Alloca
         // NVDEC takes a narrower set of clips than the catalog advertises, and
         // some rejections only surface mid-bitstream. Portable decoding decides
         // what's really invalid; either route projects on the device.
-        if (!std.mem.startsWith(u8, bytes, "\x1a\x45\xdf\xa3") and !media.transport_stream.isTransportStream(bytes)) {
-            if (projector_mod.encodeProjectedVideoWithSession(cb, a, projector orelse return error.MissingProjector, bytes, admission.explicit_scratch_limit == 0, admission.session)) |projected| {
+        if (!(projector != null and projector.?.diffusion_source) and !std.mem.startsWith(u8, bytes, "\x1a\x45\xdf\xa3") and !media.transport_stream.isTransportStream(bytes)) {
+            if (projector_mod.encodeProjectedVideoWithBudget(cb, a, projector orelse return error.MissingProjector, bytes, admission.explicit_scratch_limit == 0, admission.session, admission.run_budget)) |projected| {
                 return projected;
             } else |err| {
                 // Decoder envelope rejections can retry under portable admission.

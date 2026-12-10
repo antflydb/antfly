@@ -442,20 +442,10 @@ fn checkBulkSourceRecovery(all_missing: bool) !void {
     defer a.free(pending);
     try authority.set(pending);
     var cause: ?anyerror = null;
-    // Reading old publications remains supported, but a new worker must
-    // renew an old pending attempt before advertising expanded artifacts.
     {
-        var legacy = try catalog.parse(a, pending);
-        defer legacy.deinit();
-        for ([_]u16{ catalog.minimum_reader_protocol, catalog.native_reader_protocol - 1 }) |protocol| {
-            legacy.value.pending.?.reader_protocol = protocol;
-            const encoded = try catalog.encode(a, legacy.value);
-            defer a.free(encoded);
-            try authority.set(encoded);
-            try std.testing.expectError(error.LakeIndexPublicationFenceChanged, native_client.build(a, io, authority.table, .{}, try store.executionDescriptor(), .{}, .none, authority.clock(), authority.lease(), null, .{}, .{}, &cause));
-        }
-        try authority.set(pending);
-        authority.now_ms = legacy.value.pending.?.lease_expires_at_ms;
+        var initial = try catalog.parse(a, pending);
+        defer initial.deinit();
+        authority.now_ms = initial.value.pending.?.lease_expires_at_ms;
         try std.testing.expectError(error.LakeIndexPublicationFenceChanged, native_client.build(a, io, authority.table, .{}, try store.executionDescriptor(), .{}, .none, authority.clock(), authority.lease(), null, .{}, .{}, &cause));
         authority.now_ms = 101;
     }

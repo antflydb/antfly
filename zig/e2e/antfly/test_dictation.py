@@ -113,7 +113,9 @@ def test_named_dictation_cleanup_and_streaming(tmp_path, provider):
                     }
                 )
             elif self.path.endswith("/audio/transcriptions"):
-                state["recognition"].append({"multipart": len(body)})
+                # Keep the small WebM fixture and its headers without
+                # retaining the large WAV upload used later in this test.
+                state["recognition"].append({"multipart": body[:16384]})
                 self.reply(
                     {
                         "text": state["raw"],
@@ -317,14 +319,40 @@ def test_named_dictation_cleanup_and_streaming(tmp_path, provider):
         ), empty_segment.text
         assert len(state["cleanup"]) == clean_before
 
+        framed_audio = audio
+        mime = "audio/wav"
+        if provider in ("apple", "openai"):
+            framed_audio = (
+                Path(__file__).resolve().parents[2]
+                / "lib/transcribing/src/testdata/apple-speech.webm"
+            ).read_bytes()
+            mime = "audio/webm;codecs=opus"
         framed_result = requests.post(
             server.url + "/ai/v1/dictate",
-            data=frame({**request, "audio": "attachment:0"}, audio),
+            data=frame({**request, "audio": "attachment:0"}, framed_audio, mime),
             headers={"Content-Type": "application/vnd.antfly.attachments.v1"},
             timeout=40,
         )
         assert framed_result.status_code == 200, framed_result.text
         assert framed_result.json()["transcript"]["text"] == expected_raw
+        if provider == "openai":
+            multipart = state["recognition"][-1]["multipart"]
+            assert b'filename="audio.webm"' in multipart
+            assert b"Content-Type: audio/webm;codecs=opus\r\n" in multipart
+            assert framed_audio in multipart
+        if provider in ("apple", "openai"):
+            inline_result = requests.post(
+                server.url + "/ai/v1/dictate",
+                json={**request, "audio": base64.b64encode(framed_audio).decode()},
+                timeout=40,
+            )
+            assert inline_result.status_code == 200, inline_result.text
+            assert inline_result.json()["transcript"]["text"] == expected_raw
+            if provider == "openai":
+                multipart = state["recognition"][-1]["multipart"]
+                assert b'filename="audio.webm"' in multipart
+                assert b"Content-Type: audio/webm\r\n" in multipart
+                assert framed_audio in multipart
 
         before = len(state["cleanup"])
         response = requests.post(

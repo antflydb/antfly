@@ -6926,7 +6926,7 @@ pub const DataServer = struct {
         }
         _ = self.read_source.withLocalReadSource(owner_source.readSource());
         self.read_source.resident_db = null;
-        _ = self.write_source.withLocalWriteSource(owner_source.writeSource());
+        _ = self.write_source.withLocalWriteSource(owner_source.pairedWriteSource());
         _ = self.write_source.withInitialChildRetirementReader(.{ .ptr = self, .read = readInitialChildRetirementObservation });
         _ = self.write_source.withStorageSnapshotSource(owner_source.snapshotSource());
         _ = self.write_source.withStorageMaintenanceSource(owner_source.maintenanceSource());
@@ -17963,6 +17963,8 @@ pub const DataServer = struct {
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.document_reader_provenance_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_document_reader_provenance_protocol_version);
         if (carriesSeedPreparation(req) or antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.artifact_seed_protocol) or try hasExplicitSeedMembers(alloc, req))
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
         if (forwarding.graphTransactionProtocol(req)) |version| required = @max(required, version);
@@ -25897,10 +25899,11 @@ pub const DataServer = struct {
         const remote_metadata = self.remote_metadata orelse return;
         const registration = self.store_registration orelse return;
         self.store_root_last_probe_at_ms.store(self.backgroundMonotonicMs(), .release);
-        const root_ready = try remote_metadata.storeRootReadiness();
+        const activated_version = try remote_metadata.storeRootActivatedVersion();
+        const root_ready = activated_version != 0;
         // Store identity must be able to bootstrap before a newly introduced
         // runtime-status envelope is activated. Advertise the dense-native
-        // capability only after metadata has durably selected the framed V16
+        // capability only after metadata has durably selected the framed V17
         // profile; the ordinary status heartbeat then upgrades this record and
         // participates in the separate dense-authority capability floor.
         // Key enrollment is immutable for a physical root. Read the prior
@@ -25953,15 +25956,16 @@ pub const DataServer = struct {
             uri
         else
             "";
+        const capabilities = storeCapabilitiesForMetadata(@min(activated_version, protocol_snapshot.status.table_topology_protocol_version));
         var record: antfly.metadata.table_manager.StoreRecord = .{
             .store_id = registration.store_id,
             .node_id = registration.node_id,
             .reporter_incarnation = try self.reporterIncarnation(),
             .replica_root_incarnation = root_incarnation,
             .replica_root_public_key = public_key,
-            .artifact_sources_protocol_version = antfly.metadata.table_manager.artifact_sources_protocol_version,
-            .native_generation_restore_version = antfly.metadata.table_manager.native_generation_restore_protocol_version,
-            .relational_topology_protocol_version = if (self.data_raft != null) antfly.metadata.table_manager.relational_topology_protocol_version else 0,
+            .artifact_sources_protocol_version = capabilities.artifact_sources,
+            .native_generation_restore_version = capabilities.native_restore,
+            .relational_topology_protocol_version = if (self.data_raft != null) capabilities.relational else 0,
             .schema_reader = schema_reader,
             .dense_native_storage_protocol_version = dense_native_capability,
             .api_url = api_url,
@@ -26734,21 +26738,22 @@ pub const DataServer = struct {
                 antfly.metadata.table_manager.dense_native_storage_protocol_version,
         );
         const reporter_incarnation = try self.reporterIncarnation();
-        if (runtimeStatusReadyForStoreRegistration(snapshot.status.runtime_status_protocol_ready_version) and
-            (!storeReporterIncarnationVisible(
-                snapshot.stores,
-                registration.store_id,
-                reporter_incarnation,
-            ) or !storeNativeGenerationRestoreCapabilityVisible(
-                snapshot.stores,
-                registration.store_id,
-            )))
-        {
-            // A process that registered before the V15 safety-profile boundary
-            // has an incomplete record. Re-register once that mandatory
-            // profile is safe; optional activity heartbeats never gate it.
+        const registration_stale = if (findSnapshotStore(snapshot.stores, registration.store_id)) |record| stale: {
+            if (record.reporter_incarnation != reporter_incarnation or record.native_generation_restore_version == 0) break :stale true;
+            // A new leader can support more than the mixed membership has
+            // activated. Bound probes while waiting for that membership to upgrade.
+            if (self.backgroundMonotonicMs() -| self.store_root_last_probe_at_ms.load(.acquire) < 60_000) break :stale false;
+            const supported = storeCapabilitiesForMetadata(snapshot.status.table_topology_protocol_version);
+            break :stale record.native_generation_restore_version < supported.native_restore or
+                record.artifact_sources_protocol_version < supported.artifact_sources or
+                (self.data_raft != null and record.relational_topology_protocol_version < supported.relational);
+        } else true;
+        if (runtimeStatusReadyForStoreRegistration(snapshot.status.runtime_status_protocol_ready_version) and registration_stale) {
             self.store_registration_confirmed = false;
             try self.registerNodeIfConfigured();
+            // The captured store record predates the registration and could
+            // overwrite capabilities just committed for this reporter.
+            return error.StoreReportBaselinePending;
         }
         try self.syncDataRaftFromObservedSnapshot(&snapshot);
         const report_generation = self.local_group_status_generation.load(.acquire);
@@ -26853,14 +26858,19 @@ pub const DataServer = struct {
             snapshot.status.runtime_status_protocol_activated_version,
         );
 
+        // Reuse the registration approved for this reporter and metadata membership.
+        const admitted = if (findSnapshotStore(snapshot.stores, registration.store_id)) |record|
+            if (record.reporter_incarnation == reporter_incarnation) record else null
+        else
+            null;
         const candidate_report: antfly.metadata.table_manager.StoreStatusReport = .{
             .store_id = registration.store_id,
             .embedding_activity_protocol_version = embedding_activity_protocol_version,
             .embedding_activity_sequence = self.embedding_activity_report_sequence.fetchAdd(1, .monotonic),
             .reporter_incarnation = reporter_incarnation,
-            .artifact_sources_protocol_version = antfly.metadata.table_manager.artifact_sources_protocol_version,
+            .artifact_sources_protocol_version = if (admitted) |record| record.artifact_sources_protocol_version else 0,
             .dense_native_storage_protocol_version = dense_native_capability,
-            .relational_topology_protocol_version = if (self.data_raft != null) antfly.metadata.table_manager.relational_topology_protocol_version else 0,
+            .relational_topology_protocol_version = if (admitted) |record| record.relational_topology_protocol_version else 0,
             .schema_reader = registeredSchemaReaderCapability(snapshot.stores, registration.store_id, reporter_incarnation),
             .live = true,
             .health_class = "healthy",
@@ -37589,7 +37599,7 @@ const RemoteMetadataSource = struct {
         self.invalidateCache();
     }
 
-    fn storeRootReadiness(self: *RemoteMetadataSource) !bool {
+    fn storeRootActivatedVersion(self: *RemoteMetadataSource) !u16 {
         // Registration probes readiness before every other metadata call it
         // makes. A deterministic workload that injects an unreachable/stale
         // leader through `fetch_head_error` must see that same fault here,
@@ -37599,9 +37609,9 @@ const RemoteMetadataSource = struct {
         if (@import("builtin").is_test) {
             if (self.test_faults.fetch_head_error) |err| return err;
         }
-        return self.withMetadataApiClient(bool, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, _: void) !bool {
-                return client.storeRootReadiness(base_uri);
+        return self.withMetadataApiClient(u16, struct {
+            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, _: void) !u16 {
+                return client.storeRootActivatedVersion(base_uri);
             }
         }.call, {});
     }
@@ -38577,6 +38587,7 @@ fn storeRegistrationVisible(
             store.reporter_incarnation != record.reporter_incarnation) continue;
         if (store.replica_root_incarnation != record.replica_root_incarnation) continue;
         if (!std.mem.eql(u8, &store.replica_root_public_key, &record.replica_root_public_key)) continue;
+        if (store.artifact_sources_protocol_version != record.artifact_sources_protocol_version) continue;
         if (store.native_generation_restore_version != record.native_generation_restore_version) continue;
         if (store.dense_native_storage_protocol_version != record.dense_native_storage_protocol_version) continue;
         if (store.relational_topology_protocol_version != record.relational_topology_protocol_version) continue;
@@ -38601,35 +38612,29 @@ fn validatePreviousStoreRootSigning(
         return error.StoreRootSigningIdentityChanged;
 }
 
-fn storeReporterIncarnationVisible(
-    stores: []const antfly.metadata.table_manager.StoreRecord,
-    store_id: u64,
-    reporter_incarnation: u64,
-) bool {
-    for (stores) |store| {
-        if (store.store_id == store_id) return store.reporter_incarnation == reporter_incarnation;
-    }
-    return false;
-}
-
-fn storeNativeGenerationRestoreCapabilityVisible(
-    stores: []const antfly.metadata.table_manager.StoreRecord,
-    store_id: u64,
-) bool {
-    for (stores) |store| {
-        if (store.store_id == store_id) {
-            return store.native_generation_restore_version >=
-                antfly.metadata.table_manager.native_generation_restore_base_protocol_version;
-        }
-    }
-    return false;
-}
-
 fn runtimeStatusReadyForStoreRegistration(ready_version: u16) bool {
     return metadata_runtime_status_protocol.profileSatisfies(
         ready_version,
         metadata_runtime_status_protocol.native_restore_identity_record_version,
     );
+}
+
+/// Registration and subsequent reports cross the same strict store decoder.
+fn storeCapabilitiesForMetadata(topology_version: u16) struct { relational: u16, native_restore: u16, artifact_sources: u16 } {
+    const topology = @import("../metadata/topology_protocol.zig");
+    const manager = antfly.metadata.table_manager;
+    if (topology_version >= topology.privacy_version) return .{
+        .relational = manager.relational_topology_protocol_version,
+        .native_restore = manager.native_generation_restore_protocol_version,
+        .artifact_sources = manager.artifact_sources_protocol_version,
+    };
+    // Released v0.3 metadata accepts coordinated integrity. Alias lifecycle
+    // and pinned restore admission first shipped in v0.3.1 and v0.3.2.
+    return .{
+        .relational = manager.coordinated_integrity_protocol_version,
+        .native_restore = if (topology_version >= topology.pinned_restore_job_version) 2 else manager.native_generation_restore_base_protocol_version,
+        .artifact_sources = if (topology_version >= topology.index_alias_lifecycle_version) 4 else if (topology_version >= topology.index_aliases_version) 3 else 2,
+    };
 }
 
 fn denseNativeCapabilityForRuntimeStatusVersion(activated_version: u16) u16 {
@@ -47548,6 +47553,27 @@ fn consumerTests() type {
             try std.testing.expect(!registeredSchemaReaderCapability(&.{record}, 1, 7).known());
         }
 
+        test "store capabilities fit each released metadata decoder" {
+            const manager = antfly.metadata.table_manager;
+            const current = @import("../metadata/topology_protocol.zig").current_version;
+            for ([_][4]u16{
+                .{ 89, 2, 1, 2 },
+                .{ 91, 2, 1, 4 },
+                .{ 100, 2, 2, 4 },
+                .{
+                    current,
+                    manager.relational_topology_protocol_version,
+                    manager.native_generation_restore_protocol_version,
+                    manager.artifact_sources_protocol_version,
+                },
+            }) |case| {
+                const advertised = storeCapabilitiesForMetadata(case[0]);
+                try std.testing.expectEqual(case[1], advertised.relational);
+                try std.testing.expectEqual(case[2], advertised.native_restore);
+                try std.testing.expectEqual(case[3], advertised.artifact_sources);
+            }
+        }
+
         test "data store registration waits for native generation capability acknowledgment" {
             const expected = antfly.metadata.table_manager.StoreRecord{
                 .store_id = 101,
@@ -47555,6 +47581,7 @@ fn consumerTests() type {
                 .role = "data",
                 .reporter_incarnation = 0x1234,
                 .replica_root_incarnation = 0x5678,
+                .artifact_sources_protocol_version = antfly.metadata.table_manager.artifact_sources_protocol_version,
                 .native_generation_restore_version = antfly.metadata.table_manager.native_generation_restore_protocol_version,
                 .dense_native_storage_protocol_version = antfly.metadata.table_manager.dense_native_storage_protocol_version,
             };
@@ -47563,18 +47590,19 @@ fn consumerTests() type {
             committed.dense_native_storage_protocol_version = 0;
 
             try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
-            try std.testing.expect(!storeNativeGenerationRestoreCapabilityVisible(&.{committed}, expected.store_id));
             committed.native_generation_restore_version = antfly.metadata.table_manager.native_generation_restore_protocol_version;
             try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
             committed.dense_native_storage_protocol_version = antfly.metadata.table_manager.dense_native_storage_protocol_version;
             try std.testing.expect(storeRegistrationVisible(&.{committed}, expected));
+            committed.artifact_sources_protocol_version = 0;
+            try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
+            committed.artifact_sources_protocol_version = expected.artifact_sources_protocol_version;
             committed.replica_root_incarnation = 0x5679;
             try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
             committed.replica_root_incarnation = expected.replica_root_incarnation;
             committed.replica_root_public_key = @splat(7);
             try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
             committed.replica_root_public_key = expected.replica_root_public_key;
-            try std.testing.expect(storeNativeGenerationRestoreCapabilityVisible(&.{committed}, expected.store_id));
             try std.testing.expect(!runtimeStatusReadyForStoreRegistration(metadata_runtime_status_protocol.v0_2_0_record_version));
             try std.testing.expect(runtimeStatusReadyForStoreRegistration(metadata_runtime_status_protocol.native_restore_identity_record_version));
             try std.testing.expect(runtimeStatusReadyForStoreRegistration(metadata_runtime_status_protocol.current_record_version));
@@ -47582,9 +47610,10 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u16, 0), denseNativeCapabilityForRuntimeStatusVersion(0));
             try std.testing.expectEqual(@as(u16, 0), denseNativeCapabilityForRuntimeStatusVersion(12));
             try std.testing.expectEqual(@as(u16, 0), denseNativeCapabilityForRuntimeStatusVersion(15));
+            try std.testing.expectEqual(@as(u16, 0), denseNativeCapabilityForRuntimeStatusVersion(16));
             try std.testing.expectEqual(
                 antfly.metadata.table_manager.dense_native_storage_protocol_version,
-                denseNativeCapabilityForRuntimeStatusVersion(16),
+                denseNativeCapabilityForRuntimeStatusVersion(17),
             );
         }
 

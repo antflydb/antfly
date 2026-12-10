@@ -239,9 +239,19 @@ const multiline =
         self.assertEqual(count, 1)
         self.assertEqual(len(authored) + len(tests), len(production + block + after))
 
+    def test_metal_pre_rename_spellings_are_device_source(self):
+        # Comparisons against revisions before the antfly rename must charge
+        # termite_metal_* factories and TERMITE_MSL_* owners the same way.
+        owner = '#define TERMITE_MSL_PHASE \\\n    "first\\n"\n'
+        function = 'static NSString *termite_metal_shader_source(void) {\n    return @"x" TERMITE_MSL_PHASE;\n}'
+        source = "host\n" + owner + "middle\n" + function + "\ntail\n"
+        device, host = accounting.shader(source)
+        self.assertEqual(device, owner + function)
+        self.assertEqual(host, "host\nmiddle\n\ntail\n")
+
     def test_metal_fragment_owners_are_device_source_and_conserve_all_bytes(self):
-        owner = '// Native phase contract.\n#define TERMITE_MSL_PHASE \\\n    "first\\n" \\\n    "second\\n"\n'
-        function = 'static NSString *termite_metal_shader_source(void) {\n    return @"prefix\\n" TERMITE_MSL_PHASE;\n}'
+        owner = '// Native phase contract.\n#define ANTFLY_MSL_PHASE \\\n    "first\\n" \\\n    "second\\n"\n'
+        function = 'static NSString *antfly_metal_shader_source(void) {\n    return @"prefix\\n" ANTFLY_MSL_PHASE;\n}'
         prefix, middle, suffix = "host before\n", "\nhost middle\n", "\nhost after\n"
         source = prefix + owner + middle + function + suffix
         device, host = accounting.shader(source)
@@ -251,7 +261,7 @@ const multiline =
 
     def test_all_shader_factories_are_device_source_and_keep_host_separate(self):
         programs = [
-            "static NSString *termite_metal_"
+            "static NSString *antfly_metal_"
             + name
             + '_source(void) {\n    return @"kernel void f() { }\\n";\n}'
             for name in [
@@ -261,7 +271,7 @@ const multiline =
                 "deberta_training_attention_v1",
             ]
         ]
-        host = 'static NSString *termite_metal_device_name(void) { return @"host"; }\n'
+        host = 'static NSString *antfly_metal_device_name(void) { return @"host"; }\n'
         source = host + "\n".join(programs) + "\n"
         device, remainder = accounting.shader(source)
         for program in programs:
@@ -271,8 +281,8 @@ const multiline =
         self.assertEqual(len(device) + len(remainder), len(source))
 
     def test_secondary_metal_program_is_device_source(self):
-        primary = 'static NSString *termite_metal_shader_source(void) {\n    return @"primary";\n}'
-        secondary = 'static NSString *termite_metal_relative_attention_training_source(void) {\n    return @"training";\n}'
+        primary = 'static NSString *antfly_metal_shader_source(void) {\n    return @"primary";\n}'
+        secondary = 'static NSString *antfly_metal_relative_attention_training_source(void) {\n    return @"training";\n}'
         source = "before\n" + primary + "\nbetween\n" + secondary + "\nafter\n"
         device, host = accounting.shader(source)
         self.assertEqual(device, primary + secondary)

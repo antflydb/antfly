@@ -850,9 +850,6 @@ fn encode(alloc: Allocator, state: *const State) ![]u8 {
         try appendInt(alloc, &out, u8, @backingInt(intent.source_replay_state));
         try appendInt(alloc, &out, u64, intent.candidate_applied_sequence);
         try appendInt(alloc, &out, u64, intent.estimated_candidate_bytes);
-        // Format versions 2 and 3 called this value "reserved". Its on-disk
-        // position is unchanged; only the in-memory name now reflects that a
-        // process-local reservation cannot survive restart.
         try appendInt(alloc, &out, u64, intent.planned_disk_bytes);
         try appendInt(alloc, &out, u64, intent.target_sequence);
         try appendInt(alloc, &out, u8, @backingInt(intent.phase));
@@ -890,7 +887,7 @@ fn decode(alloc: Allocator, raw: []const u8) !State {
     if (Crc32.hash(raw[0..payload_end]) != expected_crc) return error.InvalidIndexRepairState;
     var pos: usize = magic.len;
     const decoded_format_version = try readInt(raw[0..payload_end], &pos, u32);
-    if (decoded_format_version < 1 or decoded_format_version > format_version) return error.InvalidIndexRepairState;
+    if (decoded_format_version < 7 or decoded_format_version > format_version) return error.InvalidIndexRepairState;
     var state = State{ .identity = .{
         .db_identity = try readInt(raw[0..payload_end], &pos, u128),
         .replica_id = try readInt(raw[0..payload_end], &pos, u128),
@@ -907,7 +904,7 @@ fn decode(alloc: Allocator, raw: []const u8) !State {
         var intent = IndexRepairIntent{
             .version = try readInt(raw[0..payload_end], &pos, u8),
             .repair_id = try readInt(raw[0..payload_end], &pos, u128),
-            .revision = if (decoded_format_version >= 4) try readInt(raw[0..payload_end], &pos, u64) else 0,
+            .revision = try readInt(raw[0..payload_end], &pos, u64),
             .control_revision = if (decoded_format_version >= 9) try readInt(raw[0..payload_end], &pos, u64) else 0,
             .db_identity = try readInt(raw[0..payload_end], &pos, u128),
             .group_id = try readInt(raw[0..payload_end], &pos, u64),
@@ -917,8 +914,8 @@ fn decode(alloc: Allocator, raw: []const u8) !State {
             .kind = try readEnum(types.IndexKind, raw[0..payload_end], &pos),
             .config_hash = try readInt(raw[0..payload_end], &pos, u64),
             .trigger = try readEnum(Trigger, raw[0..payload_end], &pos),
-            .operator_job_id = if (decoded_format_version >= 5) try readInt(raw[0..payload_end], &pos, u64) else 0,
-            .operator_job_created_at_ms = if (decoded_format_version >= 5) try readInt(raw[0..payload_end], &pos, u64) else 0,
+            .operator_job_id = try readInt(raw[0..payload_end], &pos, u64),
+            .operator_job_created_at_ms = try readInt(raw[0..payload_end], &pos, u64),
             .candidate_relative_path = null,
             .detected_sequence = 0,
             .target_sequence = 0,
@@ -928,18 +925,14 @@ fn decode(alloc: Allocator, raw: []const u8) !State {
         };
         errdefer intent.deinit(alloc);
         intent.candidate_relative_path = try readOptionalString(alloc, raw[0..payload_end], &pos, max_candidate_path_bytes);
-        if (decoded_format_version >= 3) {
-            const previous_pointer_captured = try readInt(raw[0..payload_end], &pos, u8);
-            if (previous_pointer_captured > 1) return error.InvalidIndexRepairState;
-            intent.previous_pointer_captured = previous_pointer_captured == 1;
-            intent.previous_active_relative_path = try readOptionalString(alloc, raw[0..payload_end], &pos, max_candidate_path_bytes);
-        }
+        const previous_pointer_captured = try readInt(raw[0..payload_end], &pos, u8);
+        if (previous_pointer_captured > 1) return error.InvalidIndexRepairState;
+        intent.previous_pointer_captured = previous_pointer_captured == 1;
+        intent.previous_active_relative_path = try readOptionalString(alloc, raw[0..payload_end], &pos, max_candidate_path_bytes);
         intent.detected_sequence = try readInt(raw[0..payload_end], &pos, u64);
         intent.build_floor_sequence = try readInt(raw[0..payload_end], &pos, u64);
-        if (decoded_format_version >= 6) {
-            intent.build_resume_key = try readOptionalString(alloc, raw[0..payload_end], &pos, max_build_resume_key_bytes);
-            intent.build_reprocessed = try readInt(raw[0..payload_end], &pos, u64);
-        }
+        intent.build_resume_key = try readOptionalString(alloc, raw[0..payload_end], &pos, max_build_resume_key_bytes);
+        intent.build_reprocessed = try readInt(raw[0..payload_end], &pos, u64);
         if (decoded_format_version >= 11) {
             intent.source_replay_resume_key = try readOptionalString(alloc, raw[0..payload_end], &pos, max_build_resume_key_bytes);
             intent.source_replay_reprocessed = try readInt(raw[0..payload_end], &pos, u64);
@@ -951,16 +944,12 @@ fn decode(alloc: Allocator, raw: []const u8) !State {
             };
         }
         intent.candidate_applied_sequence = try readInt(raw[0..payload_end], &pos, u64);
-        if (decoded_format_version >= 2) {
-            intent.estimated_candidate_bytes = try readInt(raw[0..payload_end], &pos, u64);
-            intent.planned_disk_bytes = try readInt(raw[0..payload_end], &pos, u64);
-        }
+        intent.estimated_candidate_bytes = try readInt(raw[0..payload_end], &pos, u64);
+        intent.planned_disk_bytes = try readInt(raw[0..payload_end], &pos, u64);
         intent.target_sequence = try readInt(raw[0..payload_end], &pos, u64);
         intent.phase = try readEnum(Phase, raw[0..payload_end], &pos);
         intent.attempt_count = try readInt(raw[0..payload_end], &pos, u32);
-        if (decoded_format_version >= 6) {
-            intent.failure_streak = try readInt(raw[0..payload_end], &pos, u32);
-        }
+        intent.failure_streak = try readInt(raw[0..payload_end], &pos, u32);
         intent.next_retry_at_ms = try readInt(raw[0..payload_end], &pos, u64);
         intent.started_at_ms = try readInt(raw[0..payload_end], &pos, u64);
         intent.updated_at_ms = try readInt(raw[0..payload_end], &pos, u64);
@@ -1082,6 +1071,40 @@ fn testEntry(alloc: Allocator, identity: ReplicaIdentity, phase: Phase) !Entry {
             .retain_after_sequence = 0,
         },
     };
+}
+
+test "index repair state reads inherited v7 and v12 checkpoints" {
+    const alloc = std.testing.allocator;
+    // The v0.2.0 encoder wrote a v7 building intent with a provisional replay pin.
+    var building = try decode(alloc, @embedFile("../../testdata/index-repair-v7.checkpoint"));
+    defer building.deinit(alloc);
+    try std.testing.expectEqual(@as(u64, 17), building.control_revision);
+    try std.testing.expectEqual(@as(usize, 1), building.entries.items.len);
+    const entry = building.entries.items[0];
+    try std.testing.expectEqual(Phase.building, entry.intent.phase);
+    try std.testing.expectEqual(building.control_revision, entry.intent.control_revision);
+    try std.testing.expectEqualStrings("source:17", entry.intent.build_resume_key.?);
+    try std.testing.expectEqual(@as(u64, 23), entry.intent.build_reprocessed);
+    try std.testing.expectEqual(@as(u32, 3), entry.intent.failure_streak);
+    try std.testing.expectEqualStrings("dense_idx", entry.pin.?.index_name);
+
+    var idle = try decode(alloc, @embedFile("../../testdata/v02-server/native/index_repair.checkpoint"));
+    defer idle.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), idle.entries.items.len);
+}
+
+test "index repair state rejects retired checkpoints with valid checksums" {
+    // An empty v1–v7 checkpoint has two identities, a root generation and a zero entry count.
+    var bytes: [magic.len + 4 + 16 + 16 + 8 + 4 + 4]u8 = @splat(0);
+    @memcpy(bytes[0..magic.len], magic);
+    bytes[magic.len + 4] = 1;
+    bytes[magic.len + 4 + 16] = 2;
+    const end = bytes.len - 4;
+    for (1..7) |retired| {
+        std.mem.writeInt(u32, bytes[magic.len..][0..4], @intCast(retired), .little);
+        std.mem.writeInt(u32, bytes[end..], Crc32.hash(bytes[0..end]), .little);
+        try std.testing.expectError(error.InvalidIndexRepairState, decode(std.testing.allocator, &bytes));
+    }
 }
 
 test "index repair state persists through backend storage" {

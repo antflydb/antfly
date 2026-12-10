@@ -38,7 +38,7 @@ async function open(env,cursor,query,now){
  try{bytes=unbase64(parts[0]);signature=unbase64(parts[1]);}catch{throw Error('InvalidExactScanCursor');}
  if(bytes.length>maxPayload||signature.length!==32||!await crypto.subtle.verify('HMAC',await key(env),signature,bytes))throw Error('InvalidExactScanCursor');
  let payload;try{payload=JSON.parse(text.decode(bytes));}catch{throw Error('InvalidExactScanCursor');}
- if(payload.protocol!=='antfly-exact-v1'||payload.namespace!==env.ANTFLY_INCARNATION||payload.query!==query||!payload.state||![1,2].includes(payload.state.format))throw Error('ExactScanBindingMismatch');
+ if(payload.protocol!=='antfly-exact-v1'||payload.namespace!==env.ANTFLY_INCARNATION||payload.query!==query||!payload.state||payload.state.format!==2)throw Error('ExactScanBindingMismatch');
  if(!Number.isSafeInteger(payload.started)||!Number.isSafeInteger(payload.deadline)||payload.deadline-payload.started!==lifetime||payload.started>now+30000||!Number.isSafeInteger(payload.expires)||payload.expires<=now||payload.expires>payload.deadline||payload.expires>now+ttl+30000||now>=payload.deadline)throw Error('ExactScanExpired');
  return payload;
 }
@@ -59,7 +59,7 @@ export async function exactSearch(env,input,execute,{signal,now=Date.now}={}){
   const before=payload.state;
   result=await execute({...input,cursor:null,fresh:before?false:input.fresh,exact_scan:true,exact_state:before,exact_records:maxRecords});
   steps++;records+=result.step_records??0;
-  if(typeof result.complete!=='boolean'||!Array.isArray(result.hits)||!result.complete&&(!result.exact_state||result.hits.length))throw Error('InvalidExactScanResponse');
+  if(typeof result.complete!=='boolean'||!Array.isArray(result.hits)||!result.complete&&(result.exact_state?.format!==2||result.hits.length))throw Error('InvalidExactScanResponse');
   if(result.complete)break;
   if(before&&(before.generation!==result.exact_state.generation||before.cutoff!==result.exact_state.cutoff||JSON.stringify(before.query)!==JSON.stringify(result.exact_state.query)||BigInt(result.exact_state.scanned)<=BigInt(before.scanned)))throw Error('InvalidExactScanProgress');
   payload={...payload,state:result.exact_state,expires:Math.min(now()+ttl,payload.deadline)};

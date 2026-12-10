@@ -605,7 +605,7 @@ fn readTextsForExtraction(
     image_datas: []const []const u8,
     read_options: readers_mod.ReadOptions,
 ) ![][]const u8 {
-    const fallback_enabled = platform.env.getenv("TERMITE_EXTRACT_DEFAULT_READER_MODEL") == null and ctx.reader_resolver != null;
+    const fallback_enabled = platform.env.getenv("ANTFLY_EXTRACT_DEFAULT_READER_MODEL") == null and ctx.reader_resolver != null;
     var last_candidate_error: ?anyerror = null;
     var attempts: usize = 0;
     while (attempts <= max_reader_fallback_attempts) : (attempts += 1) {
@@ -615,7 +615,7 @@ fn readTextsForExtraction(
         };
         defer ctx.allocator.free(model_path);
 
-        const selected = if (platform.env.getenv("TERMITE_EXTRACT_DEFAULT_READER_MODEL")) |override|
+        const selected = if (platform.env.getenv("ANTFLY_EXTRACT_DEFAULT_READER_MODEL")) |override|
             try resolveNamedModelSelection(ctx, override, "readers")
         else selected: {
             const owned_path = try ctx.allocator.dupe(u8, model_path);
@@ -697,7 +697,7 @@ fn readTextsWithReader(
 }
 
 fn resolveReaderModelPathForExtraction(ctx: Context, extractor_model_name: []const u8) ![]const u8 {
-    if (platform.env.getenv("TERMITE_EXTRACT_DEFAULT_READER_MODEL")) |override| {
+    if (platform.env.getenv("ANTFLY_EXTRACT_DEFAULT_READER_MODEL")) |override| {
         return resolveSupportedNamedReaderPath(ctx, override);
     }
 
@@ -875,14 +875,23 @@ fn resolveNamedModelDirectory(ctx: Context, requested_name: []const u8, task_typ
         return try ctx.allocator.dupe(u8, name_without_variant);
     }
 
-    const root_path = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}", .{ ctx.models_dir, name_without_variant });
-    if (dirExists(root_path)) {
-        return root_path;
+    {
+        const root_path = try std.fs.path.join(ctx.allocator, &.{ ctx.models_dir, name_without_variant });
+        errdefer ctx.allocator.free(root_path);
+        if (try registry_mod.defaultModelDirAlloc(ctx.allocator, ctx.io, ctx.models_dir, name_without_variant)) |default_path| {
+            // A pre-container model may itself have a subdirectory named default.
+            if (!registry_mod.isModelDir(ctx.io, root_path)) {
+                ctx.allocator.free(root_path);
+                return default_path;
+            }
+            ctx.allocator.free(default_path);
+        }
+        if (dirExists(root_path) and !registry_mod.install_layout.isInstallContainer(ctx.io, root_path)) return root_path;
+        ctx.allocator.free(root_path);
     }
-    ctx.allocator.free(root_path);
 
     const task_path = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}/{s}", .{ ctx.models_dir, task_type, name_without_variant });
-    if (dirExists(task_path)) {
+    if (dirExists(task_path) and !registry_mod.install_layout.isInstallContainer(ctx.io, task_path)) {
         return task_path;
     }
     ctx.allocator.free(task_path);

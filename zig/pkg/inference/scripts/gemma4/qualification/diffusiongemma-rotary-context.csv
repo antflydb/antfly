@@ -1,0 +1,5 @@
+kind,mode,positions,active_lanes,different_cos,different_sin
+sliding_attention,current,262144,128,2661683,2663048
+sliding_attention,candidate,262144,128,891,971
+full_attention,current,262144,64,2160679,2161123
+full_attention,candidate,262144,64,103656,103664

@@ -1,0 +1,88 @@
+{
+  "workload": "Four-worker relay transport only, 32 sequential decode steps after one initial frame",
+  "stage_order": [
+    "Spiderbeetle",
+    "caller-local",
+    "Stinkbug",
+    "Wolfspider"
+  ],
+  "coordinator": "caller",
+  "row_bytes": 11264,
+  "header_bytes": 8,
+  "verified": "Every intermediate worker checked frame position and activation bytes. The caller checked all returned token IDs.",
+  "conditions": "Alternating order, pinned SSH host keys. Product build active on Wolfspider. Screening revision before split-path Python loop cleanup.",
+  "runs": [
+    {
+      "rep": 0,
+      "arm": "split",
+      "decode_seconds": 12.361265375,
+      "stages": [
+        8.767724543,
+        0.05392142,
+        2.5590052049999894,
+        0.9805178320000092
+      ],
+      "decode_rows": 32
+    },
+    {
+      "rep": 0,
+      "arm": "coalesced",
+      "decode_seconds": 8.919571666,
+      "stages": [
+        1.8107980010000198,
+        0.035003538999983874,
+        5.931271504000005,
+        1.142231246999991
+      ],
+      "decode_rows": 32
+    },
+    {
+      "rep": 1,
+      "arm": "coalesced",
+      "decode_seconds": 7.284145041000002,
+      "stages": [
+        2.0630810460000077,
+        0.04584936999999911,
+        2.8648295439999885,
+        2.3099239560000058
+      ],
+      "decode_rows": 32
+    },
+    {
+      "rep": 1,
+      "arm": "split",
+      "decode_seconds": 5.886916374999998,
+      "stages": [
+        1.983635459000027,
+        0.0334804989999995,
+        2.9190414569999845,
+        0.9505562509999876
+      ],
+      "decode_rows": 32
+    },
+    {
+      "rep": 2,
+      "arm": "split",
+      "decode_seconds": 12.697166333999995,
+      "stages": [
+        4.109363459000015,
+        0.10251479000001495,
+        6.697715585000012,
+        1.787319957999955
+      ],
+      "decode_rows": 32
+    },
+    {
+      "rep": 2,
+      "arm": "coalesced",
+      "decode_seconds": 17.135596207999995,
+      "stages": [
+        2.934245703000016,
+        0.0586359630000004,
+        12.803717624999997,
+        1.3379036669999849
+      ],
+      "decode_rows": 32
+    }
+  ]
+}

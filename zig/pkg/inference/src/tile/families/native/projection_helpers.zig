@@ -17,16 +17,16 @@ const tile = @import("antfly_tile");
 const program = @import("../../native_program.zig");
 pub const metal = struct {
     pub const source_0 = program.metal(program.render(
-        \\static inline float termite_bf16_to_f32(ushort bits) { return as_type<float>((uint(bits) << 16u)); }
-        \\inline float termite_dense_weight(float x) { return x; }
-        \\inline float termite_dense_weight(half x) { return float(x); }
-        \\inline float termite_dense_weight(ushort x) { return termite_bf16_to_f32(x); }
-        \\template<typename W> inline void termite_dense_scalar(device const float *input, device const W *weight, device const float *bias, device float *output, uint in_dim, uint out_dim, uint row, uint col) {
+        \\static inline float antfly_bf16_to_f32(ushort bits) { return as_type<float>((uint(bits) << 16u)); }
+        \\inline float antfly_dense_weight(float x) { return x; }
+        \\inline float antfly_dense_weight(half x) { return float(x); }
+        \\inline float antfly_dense_weight(ushort x) { return antfly_bf16_to_f32(x); }
+        \\template<typename W> inline void antfly_dense_scalar(device const float *input, device const W *weight, device const float *bias, device float *output, uint in_dim, uint out_dim, uint row, uint col) {
         \\    float acc = bias[col]; uint in_base = row * in_dim; uint w_base = col * in_dim;
         \\{{serial}}
         \\    output[row * out_dim + col] = acc;
         \\}
-        \\template<typename W> inline void termite_dense_reduce(device const float *input, device const W *weight, device const float *bias, device float *output, threadgroup float *partials, uint in_dim, uint out_dim, uint row, uint col, uint lane) {
+        \\template<typename W> inline void antfly_dense_reduce(device const float *input, device const W *weight, device const float *bias, device float *output, threadgroup float *partials, uint in_dim, uint out_dim, uint row, uint col, uint lane) {
         \\    float acc = lane == 0u ? bias[col] : 0.0f; uint in_base = row * in_dim; uint w_base = col * in_dim;
         \\{{parallel}}
         \\{{tree}}
@@ -34,8 +34,8 @@ pub const metal = struct {
         \\}
         \\
     , .{
-        .serial = (tile.native_projection.Dot{ .integer = "uint", .index = "i", .begin = "0u", .end = "in_dim", .left = "input[in_base + i]", .right = "termite_dense_weight(weight[w_base + i])" }).native(),
-        .parallel = (tile.native_projection.Dot{ .integer = "uint", .index = "i", .begin = "lane", .end = "in_dim", .step = "32u", .left = "input[in_base + i]", .right = "termite_dense_weight(weight[w_base + i])" }).native(),
+        .serial = (tile.native_projection.Dot{ .integer = "uint", .index = "i", .begin = "0u", .end = "in_dim", .left = "input[in_base + i]", .right = "antfly_dense_weight(weight[w_base + i])" }).native(),
+        .parallel = (tile.native_projection.Dot{ .integer = "uint", .index = "i", .begin = "lane", .end = "in_dim", .step = "32u", .left = "input[in_base + i]", .right = "antfly_dense_weight(weight[w_base + i])" }).native(),
         .tree = tile.native_statistics.Tree.native(.{ .integer = "uint", .lane = "lane", .threads = "32u", .barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);", .planes = &.{.{ .partial = "partials", .value = "acc" }} }),
     }));
 };
@@ -46,7 +46,7 @@ pub const metal_matrix = struct {
     pub const source_0 = program.metal(program.render(
         \\template<uint Rows, uint Cols> __attribute__((always_inline)) inline void antfly_dot_rows_cols(
         \\    device const float *lhs, device const float *rhs, device float *output,
-        \\    constant termite_metal_dot_general_2d_f32_params &p, threadgroup float *partials,
+        \\    constant antfly_metal_dot_general_2d_f32_params &p, threadgroup float *partials,
         \\    ushort tid, uint3 tpg, uint3 tg) {
         \\    uint row0 = tg.y * Rows; uint col0 = tg.x * Cols; uint width = tpg.x; if (row0 >= p.m || col0 >= p.n || p.k == 0u || width == 0u || p.rhs_contract_axis > 1u) return;
         \\    float acc[Rows * Cols]; for (uint i = 0u; i < Rows * Cols; ++i) acc[i] = 0.0f;

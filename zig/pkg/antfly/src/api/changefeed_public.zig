@@ -1372,10 +1372,7 @@ fn createIceberg(a: A, policy: *Policy, meta: config.Port, key: []const u8, defi
         }
         try policy.authorize(state, request);
         if (capturing) {
-            const iceberg_context = if (positions.len == 1)
-                try changes.encodePosition(turn, scope, positions[0].table_id, positions[0].position)
-            else
-                try changes.encodeVector(turn, scope, positions);
+            const iceberg_context = try changes.encodeVector(turn, scope, positions);
             const provider_context = if (factory != null) try (composed_context.Context{ .iceberg = iceberg_context }).encode(turn) else iceberg_context;
             try change(&client, a, state, .{ .stage_catalog_start = provider_context }, request);
             continue;

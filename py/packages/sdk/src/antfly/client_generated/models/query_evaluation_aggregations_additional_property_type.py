@@ -4,6 +4,8 @@ from enum import StrEnum
 class QueryEvaluationAggregationsAdditionalPropertyType(StrEnum):
     AVG = "avg"
     COUNT = "count"
+    MAX = "max"
+    MIN = "min"
     SUM = "sum"
     TERMS = "terms"
 

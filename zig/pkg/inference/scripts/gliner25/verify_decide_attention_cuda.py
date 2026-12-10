@@ -64,8 +64,8 @@ def main():
     try:
         functions = []
         for name in (
-            b"termite_deberta_attention_fused_f32",
-            b"termite_deberta_attention_stream_f32",
+            b"antfly_deberta_attention_fused_f32",
+            b"antfly_deberta_attention_stream_f32",
         ):
             function = pointer()
             checked(

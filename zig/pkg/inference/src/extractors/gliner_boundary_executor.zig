@@ -1762,7 +1762,13 @@ test "GPU boundary classification windows fit backend-specific reference reserva
         peak: usize = 0,
         failure: ?anyerror = null,
         fn note(self: *@This(), prepared: *const processor.PreparedBatch) void {
-            const planned = device_engine.plan(self.config, prepared, .{ .precision = .fp32, .max_device_bytes = self.options.device.max_encoder_device_bytes }) catch |err| {
+            // Must plan for the same backend this receiver observes under
+            // (.cuda, below): the CUDA device plan reserves an extra fixed
+            // attention workspace (and a small compact-metadata table) that
+            // the default (.metal) plan omits, so leaving `.backend` unset
+            // here would silently re-derive the Metal-sized peak and diverge
+            // from `referenceEncoderDeviceBytes(.cuda, ...)`.
+            const planned = device_engine.plan(self.config, prepared, .{ .backend = .cuda, .precision = .fp32, .max_device_bytes = self.options.device.max_encoder_device_bytes }) catch |err| {
                 self.failure = err;
                 return;
             };

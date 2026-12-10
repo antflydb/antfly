@@ -13,13 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_fill_f32
-extern "C" __global__ void termite_fill_f32(float* dst, unsigned int n, float value) {
+// native-program:entry antfly_fill_f32
+extern "C" __global__ void antfly_fill_f32(float* dst, unsigned int n, float value) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = value;
 }
-// native-program:entry termite_scale_f32
-extern "C" __global__ void termite_scale_f32(
+// native-program:entry antfly_scale_f32
+extern "C" __global__ void antfly_scale_f32(
     float* dst,
     const float* input,
     unsigned int n,
@@ -28,8 +28,8 @@ extern "C" __global__ void termite_scale_f32(
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = input[i] * scale;
 }
-// native-program:entry termite_add_scalar_f32
-extern "C" __global__ void termite_add_scalar_f32(
+// native-program:entry antfly_add_scalar_f32
+extern "C" __global__ void antfly_add_scalar_f32(
     float* dst,
     const float* input,
     unsigned int n,
@@ -38,8 +38,8 @@ extern "C" __global__ void termite_add_scalar_f32(
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = input[i] + value;
 }
-// native-program:entry termite_binary_scalar_f32
-extern "C" __global__ void termite_binary_scalar_f32(
+// native-program:entry antfly_binary_scalar_f32
+extern "C" __global__ void antfly_binary_scalar_f32(
     float* dst,
     const float* input,
     const float* scalar,
@@ -59,8 +59,8 @@ extern "C" __global__ void termite_binary_scalar_f32(
     else if (op == 9u) dst[i] = x / y;
     else dst[i] = x < y ? 1.0f : 0.0f;
 }
-// native-program:entry termite_add_mul_scalar_f32
-extern "C" __global__ void termite_add_mul_scalar_f32(
+// native-program:entry antfly_add_mul_scalar_f32
+extern "C" __global__ void antfly_add_mul_scalar_f32(
     float* dst,
     const float* a,
     const float* b,
@@ -70,8 +70,8 @@ extern "C" __global__ void termite_add_mul_scalar_f32(
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = a[i] * scalar[0] + b[i];
 }
-// native-program:entry termite_add_weighted_scalars_f32
-extern "C" __global__ void termite_add_weighted_scalars_f32(
+// native-program:entry antfly_add_weighted_scalars_f32
+extern "C" __global__ void antfly_add_weighted_scalars_f32(
     float* dst,
     const float* a,
     const float* b,
@@ -82,8 +82,8 @@ extern "C" __global__ void termite_add_weighted_scalars_f32(
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = a[i] * scale_a + b[i] * scale_b;
 }
-// native-program:entry termite_round_f32
-extern "C" __global__ void termite_round_f32(
+// native-program:entry antfly_round_f32
+extern "C" __global__ void antfly_round_f32(
     float* dst,
     const float* input,
     unsigned int count
@@ -92,8 +92,8 @@ extern "C" __global__ void termite_round_f32(
     if (idx >= count) return;
     dst[idx] = nearbyintf(input[idx]);
 }
-// native-program:entry termite_add_bias_rows_f32
-extern "C" __global__ void termite_add_bias_rows_f32(
+// native-program:entry antfly_add_bias_rows_f32
+extern "C" __global__ void antfly_add_bias_rows_f32(
     float* dst,
     const float* bias,
     unsigned int rows,
@@ -105,8 +105,8 @@ extern "C" __global__ void termite_add_bias_rows_f32(
     unsigned int col = idx % out_dim;
     dst[idx] += bias[col];
 }
-// native-program:entry termite_add_bias_relu_rows_f32
-extern "C" __global__ void termite_add_bias_relu_rows_f32(
+// native-program:entry antfly_add_bias_relu_rows_f32
+extern "C" __global__ void antfly_add_bias_relu_rows_f32(
     float* dst,
     const float* bias,
     unsigned int rows,
@@ -119,8 +119,8 @@ extern "C" __global__ void termite_add_bias_relu_rows_f32(
     float value = dst[idx] + bias[col];
     dst[idx] = value > 0.0f ? value : 0.0f;
 }
-// native-program:entry termite_gemma4_a4b_parallel_ffn_post_residual_f32
-extern "C" __global__ void termite_gemma4_a4b_parallel_ffn_post_residual_f32(
+// native-program:entry antfly_gemma4_a4b_parallel_ffn_post_residual_f32
+extern "C" __global__ void antfly_gemma4_a4b_parallel_ffn_post_residual_f32(
     float* dst,
     const float* shared,
     const float* shared_weight,
@@ -175,8 +175,42 @@ extern "C" __global__ void termite_gemma4_a4b_parallel_ffn_post_residual_f32(
         dst[idx] = dst[idx] * combined_scale * combined_weight[i] + residual[idx];
     }
 }
-// native-program:entry termite_elementwise_f32
-extern "C" __global__ void termite_elementwise_f32(
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+extern "C" __global__ void antfly_parallel_ffn_post_residual_f32_register_2816(
+    float* dst, const float* shared, const float* shared_weight, const float* routed,
+    const float* routed_weight, const float* combined_weight, const float* residual,
+    unsigned rows, unsigned dim, float eps) {
+    __shared__ float shared_partial[256], routed_partial[256], combined_partial[256];
+    float x[11], y[11], wx[11], wy[11], wc[11], skip[11], combined[11];
+    float shared_sum = 0.0f, routed_sum = 0.0f, combined_sum = 0.0f;
+    #pragma unroll
+    for (unsigned j = 0; j < 11; ++j) {
+        const unsigned i = threadIdx.x + 256 * j;
+        x[j] = shared[i];
+        y[j] = routed[i];
+        wx[j] = shared_weight[i];
+        wy[j] = routed_weight[i];
+        wc[j] = combined_weight[i];
+        skip[j] = residual[i];
+        shared_sum += x[j] * x[j];
+        routed_sum += y[j] * y[j];
+    }
+    const float shared_scale = antfly_register_row_rms_inverse_2816(shared_sum, shared_partial, eps);
+    const float routed_scale = antfly_register_row_rms_inverse_2816(routed_sum, routed_partial, eps);
+    #pragma unroll
+    for (unsigned j = 0; j < 11; ++j) {
+        combined[j] = x[j] * shared_scale * wx[j] + y[j] * routed_scale * wy[j];
+        combined_sum += combined[j] * combined[j];
+    }
+    const float scale = antfly_register_row_rms_inverse_2816(combined_sum, combined_partial, eps);
+    #pragma unroll
+    for (unsigned j = 0; j < 11; ++j)
+        dst[threadIdx.x + 256 * j] = combined[j] * scale * wc[j] + skip[j];
+}
+#endif
+// native-program:entry antfly_elementwise_f32
+extern "C" __global__ void antfly_elementwise_f32(
     float* dst,
     const float* a,
     const float* b,
@@ -193,13 +227,13 @@ extern "C" __global__ void termite_elementwise_f32(
     } else if (op == 1u) {
         out = x * y;
     } else if (op == 2u) {
-        out = termite_decoder_activation_f32(x, 2u);
+        out = antfly_decoder_activation_precise_f32(x, 2u);
     } else if (op == 3u) {
-        out = termite_decoder_activation_f32(x, 0u);
+        out = antfly_decoder_activation_precise_f32(x, 0u);
     } else if (op == 4u) {
         out = fmaxf(x, 0.0f);
     } else if (op == 5u) {
-        out = termite_decoder_activation_f32(x, 4u);
+        out = antfly_decoder_activation_precise_f32(x, 4u);
     } else if (op == 6u) {
         out = 1.0f / (1.0f + expf(-x));
     } else if (op == 7u) {
@@ -255,8 +289,8 @@ extern "C" __global__ void termite_elementwise_f32(
     }
     dst[i] = out;
 }
-// native-program:entry termite_silu_multiply_f32
-extern "C" __global__ void termite_silu_multiply_f32(
+// native-program:entry antfly_silu_multiply_f32
+extern "C" __global__ void antfly_silu_multiply_f32(
     float* dst,
     const float* gate,
     const float* up,
@@ -265,10 +299,10 @@ extern "C" __global__ void termite_silu_multiply_f32(
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     float x = gate[i];
-    dst[i] = (termite_decoder_activation_f32(x, 2u)) * up[i];
+    dst[i] = (antfly_decoder_activation_precise_f32(x, 2u)) * up[i];
 }
-// native-program:entry termite_activation_multiply_f32
-extern "C" __global__ void termite_activation_multiply_f32(
+// native-program:entry antfly_activation_multiply_f32
+extern "C" __global__ void antfly_activation_multiply_f32(
     float* dst,
     const float* gate,
     const float* up,
@@ -278,11 +312,11 @@ extern "C" __global__ void termite_activation_multiply_f32(
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     float x = gate[i];
-    float act = termite_decoder_activation_f32(x, activation);
+    float act = antfly_decoder_activation_precise_f32(x, activation);
     dst[i] = act * up[i];
 }
-// native-program:entry termite_florence_vision_tail_sources_f32
-extern "C" __global__ void termite_florence_vision_tail_sources_f32(ANTFLY_CUDA_FLORENCE_VISION_TAIL_SOURCES_F32_PARAMS) {
+// native-program:entry antfly_florence_vision_tail_sources_f32
+extern "C" __global__ void antfly_florence_vision_tail_sources_f32(ANTFLY_CUDA_FLORENCE_VISION_TAIL_SOURCES_F32_PARAMS) {
     unsigned int token_count = height * width;
     unsigned int out_seq = token_count + 1u;
     unsigned int total = batch * out_seq * dim;
@@ -295,15 +329,15 @@ extern "C" __global__ void termite_florence_vision_tail_sources_f32(ANTFLY_CUDA_
     unsigned int row_dim = dim / 2u;
     unsigned int col_dim = dim - row_dim;
 
-    float temporal = (has_temporal != 0u && temporal_embed != nullptr) ? termite_load_tail_weight_f32(temporal_embed, temporal_dtype, feature) : 0.0f;
+    float temporal = (has_temporal != 0u && temporal_embed != nullptr) ? antfly_load_tail_weight_f32(temporal_embed, temporal_dtype, feature) : 0.0f;
     if (out_token == 0u) {
         float acc = 0.0f;
         for (unsigned int token = 0u; token < token_count; ++token) {
             unsigned int y = token / width;
             unsigned int x = token - y * width;
             float pos = feature < col_dim
-                ? termite_load_tail_weight_f32(col_embed, col_dtype, x * col_dim + feature)
-                : termite_load_tail_weight_f32(row_embed, row_dtype, y * row_dim + (feature - col_dim));
+                ? antfly_load_tail_weight_f32(col_embed, col_dtype, x * col_dim + feature)
+                : antfly_load_tail_weight_f32(row_embed, row_dtype, y * row_dim + (feature - col_dim));
             acc += tokens[(b * token_count + token) * dim + feature] + pos + temporal;
         }
         dst[idx] = acc / (float)token_count;
@@ -314,26 +348,26 @@ extern "C" __global__ void termite_florence_vision_tail_sources_f32(ANTFLY_CUDA_
     unsigned int y = token / width;
     unsigned int x = token - y * width;
     float pos = feature < col_dim
-        ? termite_load_tail_weight_f32(col_embed, col_dtype, x * col_dim + feature)
-        : termite_load_tail_weight_f32(row_embed, row_dtype, y * row_dim + (feature - col_dim));
+        ? antfly_load_tail_weight_f32(col_embed, col_dtype, x * col_dim + feature)
+        : antfly_load_tail_weight_f32(row_embed, row_dtype, y * row_dim + (feature - col_dim));
     dst[idx] = tokens[(b * token_count + token) * dim + feature] + pos + temporal;
 }
-// native-program:entry termite_dequant_q4_0_bf16
-extern "C" __global__ void termite_dequant_q4_0_bf16(unsigned short* dst, const unsigned char* src, unsigned int block_count) {
+// native-program:entry antfly_dequant_q4_0_bf16
+extern "C" __global__ void antfly_dequant_q4_0_bf16(unsigned short* dst, const unsigned char* src, unsigned int block_count) {
     const size_t pairs = size_t(block_count) * 16u;
     const size_t stride = size_t(gridDim.x) * blockDim.x;
     for (size_t pair = size_t(blockIdx.x) * blockDim.x + threadIdx.x; pair < pairs; pair += stride) {
         const unsigned char* bp = src + (pair / 16u) * 18u;
         const unsigned short h = unsigned(bp[0]) | (unsigned(bp[1]) << 8u);
-        const float d = termite_half_to_float(h);
+        const float d = antfly_half_to_float(h);
         const unsigned char packed = bp[2u + pair % 16u];
         unsigned short* out = dst + (pair / 16u) * 32u + pair % 16u;
-        out[0] = termite_f32_to_bf16(float(int(packed & 15u) - 8) * d);
-        out[16] = termite_f32_to_bf16(float(int(packed >> 4u) - 8) * d);
+        out[0] = antfly_f32_to_bf16(float(int(packed & 15u) - 8) * d);
+        out[16] = antfly_f32_to_bf16(float(int(packed >> 4u) - 8) * d);
     }
 }
-// native-program:entry termite_primitive_softmax_f32
-extern "C" __global__ void termite_primitive_softmax_f32(ANTFLY_CUDA_PRIMITIVE_SOFTMAX_PARAMS) {
+// native-program:entry antfly_primitive_softmax_f32
+extern "C" __global__ void antfly_primitive_softmax_f32(ANTFLY_CUDA_PRIMITIVE_SOFTMAX_PARAMS) {
     unsigned int row = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int rows = count / last_dim;
     if (row >= rows) return;
@@ -347,8 +381,8 @@ extern "C" __global__ void termite_primitive_softmax_f32(ANTFLY_CUDA_PRIMITIVE_S
         output[idx] = log_softmax ? input[idx] - row_max - logf(sum) : expf(input[idx] - row_max) / sum;
     }
 }
-// native-program:entry termite_selected_token_logprobs_f32
-extern "C" __global__ void termite_selected_token_logprobs_f32(
+// native-program:entry antfly_selected_token_logprobs_f32
+extern "C" __global__ void antfly_selected_token_logprobs_f32(
     float* output,
     const float* logits,
     const unsigned int* row_indices,
@@ -379,8 +413,8 @@ extern "C" __global__ void termite_selected_token_logprobs_f32(
 
     if (threadIdx.x == 0) output[selected] = row_logits[token] - row_max - logf(reduction[0]);
 }
-// native-program:entry termite_deberta_scores_softmax_f32
-extern "C" __global__ void termite_deberta_scores_softmax_f32(
+// native-program:entry antfly_deberta_scores_softmax_f32
+extern "C" __global__ void antfly_deberta_scores_softmax_f32(
     float* content_scores,
     const float* c2p_scores,
     const float* p2c_scores,
@@ -429,8 +463,8 @@ extern "C" __global__ void termite_deberta_scores_softmax_f32(
     const float inv_sum = reductions[0] > 0.0f ? 1.0f / reductions[0] : 0.0f;
     for (unsigned int ki = tid; ki < seq_len; ki += kThreads) content_scores[score_base + ki] *= inv_sum;
 }
-// native-program:entry termite_add_mul_scalar_separate_f32
-extern "C" __global__ void termite_add_mul_scalar_separate_f32(
+// native-program:entry antfly_add_mul_scalar_separate_f32
+extern "C" __global__ void antfly_add_mul_scalar_separate_f32(
     float* dst,
     const float* a,
     const float* b,

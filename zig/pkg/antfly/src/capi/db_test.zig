@@ -1062,7 +1062,7 @@ test "capi lite merged indexes JSON discovers a standalone asset extractor and c
     // Standalone `asset` enrichment with a model-backed (non-"copy") extractor
     // producer: also nested nowhere.
     const asset_enrichment_json =
-        \\{"name":"standalone_extract_v1","kind":"asset","field":"body","producer_json":"{\"type\":\"extractor\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-extract\"}}"}
+        \\{"name":"standalone_extract_v1","kind":"asset","field":"body","producer":{"type":"extractor","config":{"provider":"antfly","model":"test-extract"}}}
     ;
     try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_add_enrichment_json(handle, .{
         .ptr = asset_enrichment_json,
@@ -3707,6 +3707,102 @@ test "capi SQL document ranked projections retain JSON null metadata and highlig
     try std.testing.expect(result.output.rows[0][3].bool);
 }
 
+test "capi SQL hierarchy columns read a document's units in position order" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("capi-sql-hierarchy-columns");
+    defer directory.cleanup();
+    var database = try db_mod.DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer database.close();
+    try database.setSchemaJson(a,
+        \\{"version":1,"storage_mode":"document","default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"title":{"type":"string"}},"additionalProperties":true}}}}
+    );
+    try database.addEnrichment(.{
+        .name = "document_units_v1",
+        .kind = .asset,
+        .field = "url",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+    });
+    try database.batch(.{ .writes = &.{
+        .{ .key = "doc:h", .value = "{\"title\":\"report\"}" },
+        .{ .key = "doc:other", .value = "{\"title\":\"other\"}" },
+    }, .sync_level = .write });
+    // More units than one navigation block and one search page.
+    const unit_count: u32 = 150;
+    try @import("antfly_local_sources").storage_db_db.testing_fixtures.installDocumentUnits(&database, a, "doc:h", "document_units_v1", unit_count);
+    try @import("antfly_local_sources").storage_db_db.testing_fixtures.installDocumentUnits(&database, a, "doc:other", "document_units_v1", 2);
+    const sql = @import("antfly_local_sources").capi_sql;
+    var adapter = sql.Adapter(antfly){ .db = &database, .table_name = "docs" };
+    var compiled = try sql.compiler.compile(a,
+        \\SELECT s._id, s._hierarchy_level, s._hierarchy_parent, s._hierarchy_artifact, s._hierarchy_position
+        \\FROM antfly_search('docs', '{}') s
+        \\WHERE s._hierarchy_parent = 'doc:h' AND s._hierarchy_level = 'unit' AND s._hierarchy_artifact = 'document_units_v1'
+        \\ORDER BY s._hierarchy_position LIMIT 200
+    , .{});
+    defer compiled.deinit();
+    var result = try sql.runtime.execute(a, adapter.backend(), &compiled, &.{}, .{ .result_rows = 512 });
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, unit_count), result.output.rows.len);
+    var previous: []const u8 = "";
+    for (result.output.rows, 1..) |row, page| {
+        var ref = (try db_mod.artifact_ids.decodeArtifactPublicIdAlloc(a, row[0].string)).?;
+        defer ref.deinit(a);
+        const expected = try std.fmt.allocPrint(a, "page:{d}", .{page});
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, ref.unit_id.?);
+        try std.testing.expectEqualStrings("unit", row[1].string);
+        try std.testing.expectEqualStrings("doc:h", row[2].string);
+        try std.testing.expectEqualStrings("document_units_v1", row[3].string);
+        try std.testing.expect(std.mem.order(u8, previous, row[4].string) == .lt);
+        previous = row[4].string;
+    }
+
+    // An `antfly_search` window bounds the read across pages.
+    var windowed = try sql.compiler.compile(a,
+        \\SELECT s._id FROM antfly_search('docs', '{}', 120) s
+        \\WHERE s._hierarchy_parent = 'doc:h' ORDER BY s._hierarchy_position LIMIT 200
+    , .{});
+    defer windowed.deinit();
+    var window_rows = try sql.runtime.execute(a, adapter.backend(), &windowed, &.{}, .{ .result_rows = 512 });
+    defer window_rows.deinit();
+    try std.testing.expectEqual(@as(usize, 120), window_rows.output.rows.len);
+
+    var sources = try sql.compiler.compile(a, "SELECT s._id FROM antfly_search('docs', '{}') s WHERE s._hierarchy_level = 'source'", .{});
+    defer sources.deinit();
+    var source_rows = try sql.runtime.execute(a, adapter.backend(), &sources, &.{}, .{});
+    defer source_rows.deinit();
+    try std.testing.expectEqual(@as(usize, 2), source_rows.output.rows.len);
+
+    var members = try sql.compiler.compile(a, "SELECT s._hierarchy_position FROM antfly_search('docs', '{}', 120) s WHERE s._hierarchy_level = 'member' AND s._hierarchy_artifact = 'document_units_v1' AND s._hierarchy_parent = 'doc:h' ORDER BY s._hierarchy_position", .{});
+    defer members.deinit();
+    var member_rows = try sql.runtime.execute(a, adapter.backend(), &members, &.{}, .{ .result_rows = 512 });
+    defer member_rows.deinit();
+    try std.testing.expectEqual(@as(usize, 120), member_rows.output.rows.len);
+    for (member_rows.output.rows) |row| try std.testing.expect(std.mem.startsWith(u8, row[0].string, "am1:"));
+
+    var json_window = try sql.compiler.compile(a,
+        \\SELECT s._id FROM antfly_search('docs', '{"limit":7}') s
+        \\WHERE s._hierarchy_parent = 'doc:h' ORDER BY s._hierarchy_position LIMIT 200
+    , .{});
+    defer json_window.deinit();
+    var json_rows = try sql.runtime.execute(a, adapter.backend(), &json_window, &.{}, .{ .result_rows = 512 });
+    defer json_rows.deinit();
+    try std.testing.expectEqual(@as(usize, 7), json_rows.output.rows.len);
+
+    // LIMIT stops the navigation scan early, still in position order.
+    var limited = try sql.compiler.compile(a,
+        \\SELECT s._id FROM antfly_search('docs', '{}') s
+        \\WHERE s._hierarchy_parent = 'doc:other' ORDER BY s._hierarchy_position LIMIT 1
+    , .{});
+    defer limited.deinit();
+    var first = try sql.runtime.execute(a, adapter.backend(), &limited, &.{}, .{});
+    defer first.deinit();
+    try std.testing.expectEqual(@as(usize, 1), first.output.rows.len);
+    var ref = (try db_mod.artifact_ids.decodeArtifactPublicIdAlloc(a, first.output.rows[0][0].string)).?;
+    defer ref.deinit(a);
+    try std.testing.expectEqualStrings("page:1", ref.unit_id.?);
+}
+
 test "capi SQL relational search highlight values own captured text and match public JSON" {
     const a = std.testing.allocator;
     const sql = @import("antfly_local_sources").capi_sql;
@@ -5408,7 +5504,7 @@ test "capi lite open options validate and configure ttl cleanup" {
     defer antfly_db_close(handle);
 
     const schema_json =
-        \\{"default_type":"doc","ttl_duration_ns":1,"ttl_field":"expires_at","document_schemas":{"doc":{"schema":{"type":"object","properties":{"expires_at":{"type":"datetime"},"title":{"type":"text"}}}}}}
+        \\{"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"expires_at":{"type":"datetime"},"title":{"type":"text"}}}}},"ttl":{"field":"expires_at","duration":"1ns"}}
     ;
     try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_set_schema_json(handle, .{
         .ptr = schema_json,
@@ -5586,6 +5682,66 @@ test "capi search rejects stale identity generation before readable lease hook" 
     ));
 }
 
+test "capi search json computes aggregations over named relations" {
+    var test_tmp = try TestDirectory.init("capi");
+    defer test_tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const path = try tempTestPath(alloc, test_tmp.path(), "capi-search-relation-aggregations");
+    defer alloc.free(path);
+    cleanupTestDir(path);
+
+    var handle = Handle{
+        .alloc = alloc,
+        .db = try db_mod.DB.open(alloc, path, .{}),
+    };
+    const handle_id = try registerTestHandle(&handle);
+    defer unregisterTestHandle(handle_id);
+    defer {
+        handle.db.close();
+        cleanupTestDir(path);
+    }
+    try handle.db.addIndex(.{ .name = "dv_v1", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}" });
+    try handle.db.addIndex(.{ .name = "ft_v1", .kind = .full_text, .config_json = "{}" });
+    try handle.db.batch(.{ .writes = &.{
+        .{ .key = "doc:a", .value = "{\"_embeddings\":{\"dv_v1\":[1,0]},\"title\":\"alpha\",\"tag\":\"x\"}" },
+        .{ .key = "doc:b", .value = "{\"_embeddings\":{\"dv_v1\":[0.9,0.1]},\"title\":\"alpha beta\",\"tag\":\"y\"}" },
+        .{ .key = "doc:c", .value = "{\"_embeddings\":{\"dv_v1\":[0,1]},\"title\":\"gamma\",\"tag\":\"y\"}" },
+    }, .sync_level = .full_index });
+
+    // Ordinary aggregations count every match; `from` reads one relation.
+    const request =
+        \\{"retrievers":{"text":{"text":{"index":"ft_v1","query":{"match":{"field":"title","text":"alpha"}}}},
+        \\ "vec":{"semantic":{"index":"dv_v1","vector":[1,0],"k":3}}},
+        \\ "fusion":{"window_size":3},
+        \\ "aggregations":{"all":{"type":"terms","field":"tag"},
+        \\   "page":{"type":"terms","field":"tag","from":"$hits"},
+        \\   "semantic":{"type":"terms","field":"tag","from":"$retrievers.vec"},
+        \\   "lexical":{"type":"terms","field":"tag","from":"$retrievers.text"}},
+        \\ "limit":1}
+    ;
+    var out: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_search_json(handle_id, .{ .ptr = request.ptr, .len = request.len }, &out));
+    defer freeRawBuffer(out.ptr, out.len);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.ptr.?[0..out.len], .{});
+    defer parsed.deinit();
+    const response = parsed.value.object.get("responses").?.array.items[0].object;
+    const aggregations = response.get("aggregations").?.object;
+    const Count = struct {
+        fn total(value: std.json.Value) i64 {
+            var sum: i64 = 0;
+            const buckets = value.object.get("buckets") orelse return 0;
+            for (buckets.array.items) |bucket| sum += bucket.object.get("doc_count").?.integer;
+            return sum;
+        }
+    };
+    try std.testing.expectEqual(@as(i64, 1), Count.total(aggregations.get("page").?));
+    try std.testing.expectEqual(@as(i64, 3), Count.total(aggregations.get("semantic").?));
+    // Each list keeps the fusion window, so the text list holds both "alpha"
+    // documents while the page holds one.
+    try std.testing.expectEqual(@as(i64, 2), Count.total(aggregations.get("lexical").?));
+    try std.testing.expectEqual(@as(i64, 3), Count.total(aggregations.get("all").?));
+}
+
 test "capi search json returns stamped identity generation" {
     var test_tmp = try TestDirectory.init("capi");
     defer test_tmp.cleanup();
@@ -5616,6 +5772,21 @@ test "capi search json returns stamped identity generation" {
         &rejected,
     ));
     try std.testing.expect(rejected.ptr == null);
+
+    // Reranking and pruning also run only after a coordinator merge. Without
+    // one, storage would return the widened candidate window unranked.
+    for ([_][]const u8{
+        "{\"full_text_search\":{\"match_all\":{}},\"limit\":1,\"reranker\":{\"provider\":\"antfly\",\"field\":\"title\",\"candidate_count\":8}}",
+        "{\"full_text_search\":{\"match_all\":{}},\"limit\":1,\"pruner\":{\"min_score_ratio\":0.5}}",
+    }) |stage_query| {
+        var stage_rejected: capi.Buffer = .{};
+        try std.testing.expectEqual(capi.mapError(error.UnsupportedQueryRequest), antfly_db_search_json(
+            handle_id,
+            .{ .ptr = stage_query.ptr, .len = stage_query.len },
+            &stage_rejected,
+        ));
+        try std.testing.expect(stage_rejected.ptr == null);
+    }
 
     try handle.db.addIndex(.{
         .name = "dv_v1",
@@ -6328,7 +6499,7 @@ test "capi local model drains a Lite embedder through the embedded inference pro
     }));
 
     const enrichment_json =
-        \\{"name":"body_embedder","kind":"embedding","field":"body","vector_space":"body_embedding","producer_json":"{\"type\":\"embedder\",\"config\":{\"provider\":\"antfly\",\"model\":\"Qwen/Qwen3-Embedding-0.6B-GGUF\"}}"}
+        \\{"name":"body_embedder","kind":"embedding","field":"body","vector_space":"body_embedding","producer":{"type":"embedder","config":{"provider":"antfly","model":"Qwen/Qwen3-Embedding-0.6B-GGUF"}}}
     ;
     try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_add_enrichment_json(handle, .{
         .ptr = enrichment_json.ptr,
@@ -8499,7 +8670,7 @@ test "capi native resolver maintenance retries transient inference and survives 
         extern fn antfly_db_create_table_json(?*anyopaque, capi.Slice, capi.Slice) capi.ErrorCode;
     }.antfly_db_create_table_json(handle, .fromSlice("concepts"), .fromSlice("{}")));
     const config =
-        \\{"source":{"artifact":"extraction","path":"$.relations[*]","format":"extraction_relation","mention_edge_type":"about"},"artifact":{"name":"extraction","kind":"asset","source":{"type":"field","value":"text"},"content_type":"application/json","producer_json":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}}},"edge_types":[{"name":"about"}],"resolvers":[{"name":"concepts","table":"concepts","source_artifact":"extraction","resolution_artifact":"resolution","key_template":"concept/{{ uslug _entity.text }}"}]}
+        \\{"source":{"artifact":"extraction","path":"$.relations[*]","format":"extraction_relation","mention_edge_type":"about"},"artifact":{"name":"extraction","kind":"asset","source":{"type":"field","value":"text"},"content_type":"application/json","producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}}},"edge_types":[{"name":"about"}],"resolvers":[{"name":"concepts","table":"concepts","source_artifact":"extraction","resolution_artifact":"resolution","key_template":"concept/{{ uslug _entity.text }}"}]}
     ;
     const index = try std.json.Stringify.valueAlloc(a, .{ .name = "kg", .kind = "graph", .config_json = config }, .{});
     defer a.free(index);
@@ -9474,6 +9645,46 @@ test "capi SQL document search projects native cells without copying unselected 
     var counted = try sql.runtime.execute(a, adapter.backend(), &count, &.{}, .{});
     defer counted.deinit();
     try std.testing.expectEqualStrings("1", counted.output.rows[0][0].string);
+}
+
+test "capi SQL search pushes WHERE conjuncts into the ranked window" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("capi-sql-search-pushdown");
+    defer directory.cleanup();
+    var database = try db_mod.DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer database.close();
+    try database.setSchemaJson(a,
+        \\{"version":1,"storage_mode":"document","default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"body":{"type":"string"},"kind":{"type":"string"},"rank":{"type":"integer"}},"additionalProperties":false}}}}
+    );
+    try database.addIndex(.{ .name = "ft_v1", .kind = .full_text, .config_json = "{\"field\":\"body\"}" });
+    try database.batch(.{ .writes = &.{
+        .{ .key = "top", .value = "{\"body\":\"alpha alpha alpha alpha\",\"kind\":\"news\",\"rank\":1}" },
+        .{ .key = "low", .value = "{\"body\":\"alpha beta gamma delta epsilon\",\"kind\":\"blog\",\"rank\":7}" },
+    } });
+    try database.runUntilIdle();
+    const sql = @import("antfly_local_sources").capi_sql;
+    var adapter = sql.Adapter(antfly){ .db = &database, .table_name = "rows" };
+    // The one-hit window would hold only "top"; WHERE must narrow the search,
+    // not the window, so "low" still comes back.
+    for ([_][]const u8{
+        "SELECT _id FROM antfly_search('rows','body:alpha',1) s WHERE s.kind = 'blog'",
+        "SELECT _id FROM antfly_search('rows','body:alpha',1) s WHERE s.rank >= 5",
+        "SELECT _id FROM antfly_search('rows','body:alpha',1) s WHERE s.kind <> 'news'",
+    }) |text| {
+        var statement = try sql.compiler.compile(a, text, .{});
+        defer statement.deinit();
+        var rows = try sql.runtime.execute(a, adapter.backend(), &statement, &.{}, .{});
+        defer rows.deinit();
+        try std.testing.expectEqual(@as(usize, 1), rows.output.rows.len);
+        try std.testing.expectEqualStrings("low", rows.output.rows[0][0].string);
+    }
+    var scored = try sql.compiler.compile(a, "SELECT _id, _score FROM antfly_search('rows','body:alpha') s ORDER BY s._score DESC", .{});
+    defer scored.deinit();
+    var scored_rows = try sql.runtime.execute(a, adapter.backend(), &scored, &.{}, .{});
+    defer scored_rows.deinit();
+    try std.testing.expectEqual(@as(usize, 2), scored_rows.output.rows.len);
+    try std.testing.expectEqualStrings("top", scored_rows.output.rows[0][0].string);
+    try std.testing.expect(!scored_rows.output.sql_nulls.?[0][1]);
 }
 
 test "capi SQL document ranked hydration pins old primary bytes and retires each scope" {

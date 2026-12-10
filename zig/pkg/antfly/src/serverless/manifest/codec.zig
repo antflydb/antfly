@@ -194,13 +194,6 @@ fn baseSourceEncodedSize(base_source: manifest_types.BaseSourceDescriptor) usize
 }
 
 pub fn encodeAlloc(alloc: Allocator, manifest: manifest_types.Manifest) ![]u8 {
-    return try encodeForVersionAlloc(alloc, manifest, wire_version);
-}
-
-pub fn encodeForVersionAlloc(alloc: Allocator, manifest: manifest_types.Manifest, target_version: u16) ![]u8 {
-    if (target_version != wire_version) {
-        return error.UnsupportedManifestWriteVersion;
-    }
     for (manifest.artifacts) |artifact| {
         if (artifact.kind != .graph_metric_segment) continue;
         if (artifact.metadata_version != artifact_ref.graph_metric_segment_wire_version or
@@ -232,7 +225,7 @@ pub fn encodeForVersionAlloc(alloc: Allocator, manifest: manifest_types.Manifest
     var pos: usize = 0;
     @memcpy(buf[pos..][0..4], wire_magic);
     pos += 4;
-    std.mem.writeInt(u16, buf[pos..][0..2], target_version, .little);
+    std.mem.writeInt(u16, buf[pos..][0..2], wire_version, .little);
     pos += 2;
     std.mem.writeInt(u32, buf[pos..][0..4], @intCast(manifest.namespace.len), .little);
     pos += 4;
@@ -1216,7 +1209,7 @@ test "serverless manifest readers and writers require the latest wire" {
         .stats = .{},
         .artifacts = &.{},
     };
-    const encoded = try encodeForVersionAlloc(alloc, manifest, wire_version);
+    const encoded = try encodeAlloc(alloc, manifest);
     defer alloc.free(encoded);
     try std.testing.expectEqual(wire_version, std.mem.readInt(u16, encoded[4..6], .little));
     var decoded = try decodeAlloc(alloc, encoded);
@@ -1230,7 +1223,6 @@ test "serverless manifest readers and writers require the latest wire" {
         defer alloc.free(forged);
         std.mem.writeInt(u16, forged[4..6], unsupported, .little);
         try std.testing.expectError(error.UnsupportedManifestVersion, decodeAlloc(alloc, forged));
-        try std.testing.expectError(error.UnsupportedManifestWriteVersion, encodeForVersionAlloc(alloc, manifest, unsupported));
     }
     for (0..header_size) |len| {
         try std.testing.expectError(error.InvalidManifest, decodeAlloc(alloc, encoded[0..len]));
@@ -1246,15 +1238,7 @@ test "serverless manifest readers and writers require the latest wire" {
         .graph_metric_routing_footer_len = 1,
     }};
     manifest.artifacts = &graph_artifacts;
-    try std.testing.expectError(
-        error.UnsupportedManifestWriteVersion,
-        encodeForVersionAlloc(alloc, manifest, 15),
-    );
-    try std.testing.expectError(
-        error.UnsupportedManifestWriteVersion,
-        encodeForVersionAlloc(alloc, manifest, 16),
-    );
-    const encoded_current = try encodeForVersionAlloc(alloc, manifest, wire_version);
+    const encoded_current = try encodeAlloc(alloc, manifest);
     defer alloc.free(encoded_current);
     var decoded_current = try decodeAlloc(alloc, encoded_current);
     defer decoded_current.deinit(alloc);
@@ -1264,12 +1248,7 @@ test "serverless manifest readers and writers require the latest wire" {
         defer alloc.free(forged);
         std.mem.writeInt(u16, forged[4..6], old_version, .little);
         try std.testing.expectError(error.UnsupportedManifestVersion, decodeAlloc(alloc, forged));
-        try std.testing.expectError(error.UnsupportedManifestWriteVersion, encodeForVersionAlloc(alloc, manifest, old_version));
     }
-    try std.testing.expectError(
-        error.UnsupportedManifestWriteVersion,
-        encodeForVersionAlloc(alloc, manifest, 13),
-    );
 }
 
 test "serverless manifest rejects malformed descriptor tags without leaking names" {

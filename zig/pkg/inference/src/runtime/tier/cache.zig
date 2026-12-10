@@ -544,9 +544,13 @@ pub const SharedCache = struct {
 
     /// Install process-owner limits before the cache becomes observable by a
     /// request. Zero retains the auto-derived limit for that tier.
-    pub fn configureHardBudget(self: *SharedCache, hard_budget: Budget) void {
-        std.debug.assert(self.host_bytes == 0);
-        std.debug.assert(self.backend_bytes == 0);
+    pub fn configureHardBudget(self: *SharedCache, hard_budget: Budget) !void {
+        // Constructors can import device weights before the serving limits
+        // are bound. Preserve their occupancy and reject the entire update
+        // if either new ceiling cannot contain what is already resident.
+        if ((hard_budget.backend_limit_bytes != 0 and self.backend_bytes > hard_budget.backend_limit_bytes) or
+            (hard_budget.host_limit_bytes != 0 and self.host_bytes > hard_budget.host_limit_bytes))
+            return error.ResourceLimitExceeded;
         self.hard_budget = hard_budget;
         if (hard_budget.host_limit_bytes != 0)
             self.budget.host_limit_bytes = hard_budget.host_limit_bytes;
@@ -566,11 +570,10 @@ pub const SharedCache = struct {
         limits: memory.Limits,
         baseline: Budget,
     ) !void {
-        std.debug.assert(self.host_bytes == 0);
-        // Device weights imported by the constructor consume the same resident
-        // model lease before this cache is bound. Adopt that exact occupancy
-        // once; subsequent growth can use only the remainder of the baseline.
-        if (self.backend_bytes > baseline.backend_limit_bytes) return error.ResourceLimitExceeded;
+        // Imported weights already occupy the model lease. Adopt both tiers
+        // before allowing subsequent growth to draw on the remaining baseline.
+        if (self.host_bytes > baseline.host_limit_bytes or self.backend_bytes > baseline.backend_limit_bytes)
+            return error.ResourceLimitExceeded;
         std.debug.assert(self.admission == null);
         const binding = try allocator.create(AdmissionBinding);
         binding.* = .{
@@ -579,6 +582,7 @@ pub const SharedCache = struct {
             .backend_class = backend_class,
             .limits = limits,
             .baseline = baseline,
+            .host_bytes = self.host_bytes,
             .backend_bytes = self.backend_bytes,
         };
         self.admission = binding;
@@ -1551,13 +1555,24 @@ pub fn defaultBudgetForBackend(backend: planner.BackendClass) Budget {
 test "constructor-owned device matrices occupy the model baseline before cache growth" {
     var controller = memory.AdmissionController{};
     defer controller.deinit();
-    var model = try controller.tryAcquire(.gpu, .{}, .{ .backend_weight_bytes = 100 }, false);
+    var model = try controller.tryAcquire(.gpu, .{}, .{ .host_weight_bytes = 24, .backend_weight_bytes = 100 }, false);
     defer model.release();
     var cache = SharedCache.init(.{});
     cache.noteResident(.backend, 80);
-    try std.testing.expectError(error.ResourceLimitExceeded, cache.configureAdmission(std.testing.allocator, &controller, .gpu, .{}, .{ .backend_limit_bytes = 79 }));
-    try cache.configureAdmission(std.testing.allocator, &controller, .gpu, .{}, .{ .backend_limit_bytes = 100 });
+    cache.noteResident(.host, 24);
+    try std.testing.expectError(error.ResourceLimitExceeded, cache.configureHardBudget(.{ .host_limit_bytes = 32, .backend_limit_bytes = 79 }));
+    try std.testing.expect(cache.hard_budget == null);
+    try std.testing.expectEqual(@as(usize, 0), cache.budget.host_limit_bytes);
+    try cache.configureHardBudget(.{ .backend_limit_bytes = 112 });
+    try std.testing.expectError(error.ResourceLimitExceeded, cache.configureAdmission(std.testing.allocator, &controller, .gpu, .{}, .{ .host_limit_bytes = 24, .backend_limit_bytes = 79 }));
+    try std.testing.expectError(error.ResourceLimitExceeded, cache.configureAdmission(std.testing.allocator, &controller, .gpu, .{}, .{ .host_limit_bytes = 23, .backend_limit_bytes = 100 }));
+    try std.testing.expect(cache.admission == null);
+    try cache.configureAdmission(std.testing.allocator, &controller, .gpu, .{}, .{ .host_limit_bytes = 24, .backend_limit_bytes = 100 });
     defer cache.deinitAdmission();
+    try cache.reserve(.host, 8);
+    try std.testing.expectEqual(@as(usize, 32), controller.snapshot().host_weight_bytes);
+    cache.noteRelease(.host, 32);
+    try std.testing.expectEqual(@as(usize, 24), controller.snapshot().host_weight_bytes);
     try cache.reserve(.backend, 20);
     try std.testing.expectEqual(@as(usize, 100), controller.snapshot().backend_weight_bytes);
     try cache.reserve(.backend, 12);
@@ -1576,7 +1591,10 @@ test "reader solo-fit uses its source baseline once at cold, partial and full ca
     const page = memory.AdmissionAmounts{ .backend_scratch_bytes = solo_without_host_source - backend - other_host };
     const capped = memory.Limits{ .combined_limit_bytes = 17_750 * 1024 * 1024 };
     for ([_]usize{ 0, 1_073_741_824, source }) |prepaid| {
+        // Cache growth always checks live memory. This exercises admission
+        // policy, so it must not depend on the test host's free memory.
         var controller = memory.AdmissionController{};
+        controller.configureLiveMemoryForTesting(.{ .total_bytes = 64 << 30, .available_bytes = 64 << 30, .live_admission_policy = .explicit_process_envelope });
         defer controller.deinit();
         const owned = memory.AdmissionAmounts{ .backend_weight_bytes = backend, .host_weight_bytes = prepaid + other_host };
         var model = try controller.tryAcquire(.gpu, .{}, owned, false);
@@ -1649,7 +1667,7 @@ test "hard cache budget bounds architecture floors" {
         .host_limit_bytes = 1024,
         .backend_limit_bytes = 2048,
     });
-    cache.configureHardBudget(.{
+    try cache.configureHardBudget(.{
         .host_limit_bytes = 512,
         .backend_limit_bytes = 768,
     });

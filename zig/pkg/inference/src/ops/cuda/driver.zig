@@ -15,6 +15,7 @@
 
 const std = @import("std");
 
+const Memset2D32Async = *const fn (dst: CUdeviceptr, pitch_bytes: usize, bits: c_uint, columns: usize, rows: usize, stream: CUstream) callconv(.c) CUresult;
 pub const CUresult = c_int;
 pub const CUdevice = c_int;
 pub const CUdeviceptr = u64;
@@ -40,6 +41,7 @@ pub const CUgraphExecUpdateResult = c_uint;
 pub const CUgraphInstantiateResult = c_uint;
 pub const CUDA_SUCCESS: CUresult = 0;
 pub const CUDA_ERROR_OUT_OF_MEMORY: CUresult = 2;
+pub const CUDA_ERROR_NO_DEVICE: CUresult = 100;
 pub const CU_EVENT_DEFAULT: c_uint = 0;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 2;
 
@@ -160,6 +162,7 @@ pub const CudaDriver = struct {
         cuEventDestroy: *const fn (hEvent: CUevent) callconv(.c) CUresult,
         cuMemGetInfo: *const fn (free_bytes: *usize, total_bytes: *usize) callconv(.c) CUresult,
         cuMemAlloc: *const fn (dptr: *CUdeviceptr, bytesize: usize) callconv(.c) CUresult,
+        cuMemAllocManaged: ?*const fn (*CUdeviceptr, usize, c_uint) callconv(.c) CUresult = null,
         cuMemFree: *const fn (dptr: CUdeviceptr) callconv(.c) CUresult,
         cuMemAllocHost: ?*const fn (pp: *?*anyopaque, bytesize: usize) callconv(.c) CUresult,
         cuMemHostAlloc: ?*const fn (pp: *?*anyopaque, bytesize: usize, flags: c_uint) callconv(.c) CUresult = null,
@@ -168,6 +171,7 @@ pub const CudaDriver = struct {
         cuMemcpyHtoDAsync: *const fn (dstDevice: CUdeviceptr, srcHost: ?*const anyopaque, ByteCount: usize, hStream: CUstream) callconv(.c) CUresult,
         cuMemcpyDtoHAsync: *const fn (dstHost: ?*anyopaque, srcDevice: CUdeviceptr, ByteCount: usize, hStream: CUstream) callconv(.c) CUresult,
         cuMemcpyDtoDAsync: *const fn (dstDevice: CUdeviceptr, srcDevice: CUdeviceptr, ByteCount: usize, hStream: CUstream) callconv(.c) CUresult,
+        cuMemsetD2D32Async: ?Memset2D32Async = null,
         // Only v2 has this argument list. Earlier drivers keep the ordinary copy path.
         cuMemcpyBatchAsync: ?MemcpyBatchAsync = null,
         cuModuleLoadDataEx: *const fn (module: *CUmodule, image: ?*const anyopaque, numOptions: c_uint, options: ?[*]CUjit_option, optionValues: ?[*]?*anyopaque) callconv(.c) CUresult,
@@ -238,6 +242,7 @@ pub const CudaDriver = struct {
                 .cuMemGetInfo = lookup(&lib, @TypeOf(@as(Table, undefined).cuMemGetInfo), "cuMemGetInfo_v2") catch return error.CudaSymbolMissing,
                 .cuMemAlloc = lookup(&lib, @TypeOf(@as(Table, undefined).cuMemAlloc), "cuMemAlloc_v2") catch return error.CudaSymbolMissing,
                 .cuMemFree = lookup(&lib, @TypeOf(@as(Table, undefined).cuMemFree), "cuMemFree_v2") catch return error.CudaSymbolMissing,
+                .cuMemAllocManaged = lookupOptional(&lib, *const fn (*CUdeviceptr, usize, c_uint) callconv(.c) CUresult, "cuMemAllocManaged"),
                 .cuMemAllocHost = lookupOptional(&lib, *const fn (pp: *?*anyopaque, bytesize: usize) callconv(.c) CUresult, "cuMemAllocHost_v2"),
                 .cuMemHostAlloc = lookupOptional(&lib, *const fn (pp: *?*anyopaque, bytesize: usize, flags: c_uint) callconv(.c) CUresult, "cuMemHostAlloc"),
                 .cuMemHostGetDevicePointer = lookupOptional(&lib, *const fn (pdptr: *CUdeviceptr, p: ?*anyopaque, flags: c_uint) callconv(.c) CUresult, "cuMemHostGetDevicePointer_v2"),
@@ -245,6 +250,7 @@ pub const CudaDriver = struct {
                 .cuMemcpyHtoDAsync = lookup(&lib, @TypeOf(@as(Table, undefined).cuMemcpyHtoDAsync), "cuMemcpyHtoDAsync_v2") catch return error.CudaSymbolMissing,
                 .cuMemcpyDtoHAsync = lookup(&lib, @TypeOf(@as(Table, undefined).cuMemcpyDtoHAsync), "cuMemcpyDtoHAsync_v2") catch return error.CudaSymbolMissing,
                 .cuMemcpyDtoDAsync = lookup(&lib, @TypeOf(@as(Table, undefined).cuMemcpyDtoDAsync), "cuMemcpyDtoDAsync_v2") catch return error.CudaSymbolMissing,
+                .cuMemsetD2D32Async = lookupOptional(&lib, Memset2D32Async, "cuMemsetD2D32Async"),
                 .cuMemcpyBatchAsync = lookupOptional(&lib, MemcpyBatchAsync, "cuMemcpyBatchAsync_v2"),
                 .cuModuleLoadDataEx = lookup(&lib, @TypeOf(@as(Table, undefined).cuModuleLoadDataEx), "cuModuleLoadDataEx") catch return error.CudaSymbolMissing,
                 .cuModuleUnload = lookup(&lib, @TypeOf(@as(Table, undefined).cuModuleUnload), "cuModuleUnload") catch return error.CudaSymbolMissing,
@@ -268,10 +274,35 @@ pub const CudaDriver = struct {
         };
     }
 
+    pub fn supportsPageableWeightAddresses(self: *const CudaDriver, device: CUdevice) bool {
+        if (@import("builtin").os.tag != .linux) return false;
+        const attribute = self.fns.cuDeviceGetAttribute orelse return false;
+        for ([_]c_int{ 41, 88, 100 }) |kind| {
+            var supported: c_int = 0;
+            if (attribute(&supported, kind, device) != CUDA_SUCCESS or supported == 0) return false;
+        }
+        return true;
+    }
+
+    /// Match the native device without retaining a primary context during
+    /// managed model preflight. Unsupported drivers use the upload plan.
+    pub fn defaultSupportsMappedBf16Banks(self: *const CudaDriver) bool {
+        if (self.fns.cuInit(0) != CUDA_SUCCESS) return false;
+        var device: CUdevice = 0;
+        if (self.fns.cuDeviceGet(&device, 0) != CUDA_SUCCESS) return false;
+        const attribute = self.fns.cuDeviceGetAttribute orelse return false;
+        var major: c_int = 0;
+        var minor: c_int = 0;
+        return attribute(&major, 75, device) == CUDA_SUCCESS and major == 12 and
+            attribute(&minor, 76, device) == CUDA_SUCCESS and minor == 1 and self.supportsPageableWeightAddresses(device);
+    }
+
     /// Capacity of the device selected by CudaContext.initDefault. No context
     /// is created and no caller thread context is changed.
     pub fn defaultDeviceMemory(self: *const CudaDriver) Error!struct { total_bytes: usize, unified: bool } {
-        try self.check(self.fns.cuInit(0));
+        const initialized = self.fns.cuInit(0);
+        if (initialized == CUDA_ERROR_NO_DEVICE) return error.NoCudaDevices;
+        try self.check(initialized);
         var device: CUdevice = 0;
         try self.check(self.fns.cuDeviceGet(&device, 0));
         var bytes: usize = 0;

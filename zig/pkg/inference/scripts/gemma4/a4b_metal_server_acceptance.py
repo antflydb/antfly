@@ -49,7 +49,7 @@ import urllib.request
 
 
 SCHEMA = "antfly.gemma4_a4b_metal_server_acceptance.v1"
-POLICY_ENV_PREFIXES = ("TERMITE_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_")
+POLICY_ENV_PREFIXES = ("ANTFLY_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_")
 SELECTED_PAGE_LOGICAL_BYTES_PER_ATTEMPT = 26_763_264
 SELECTED_PAGE_ALLOCATIONS_PER_ATTEMPT = 16
 SELECTED_PAGE_MAX_MAPPED_BYTES_PER_ATTEMPT = 64 * 1024 * 1024
@@ -398,18 +398,18 @@ def effective_server_environment(
         for key, value in os.environ.items()
         if not key.startswith(POLICY_ENV_PREFIXES)
     }
-    environment["TERMITE_SERVER_A4B_TELEMETRY"] = "1"
-    environment["TERMITE_SERVER_GENERATE_TIMING"] = "1"
+    environment["ANTFLY_SERVER_A4B_TELEMETRY"] = "1"
+    environment["ANTFLY_SERVER_GENERATE_TIMING"] = "1"
     if debug_metal_timing:
-        environment["TERMITE_DEBUG_METAL_TIMING"] = "1"
+        environment["ANTFLY_DEBUG_METAL_TIMING"] = "1"
     if active_paged_slot_attention_deferred:
-        environment["TERMITE_METAL_ENABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"] = "1"
+        environment["ANTFLY_METAL_ENABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"] = "1"
     if disable_active_paged_slot_attention_deferred:
-        environment["TERMITE_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"] = "1"
+        environment["ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"] = "1"
     if disable_device_moe_route_select:
-        environment["TERMITE_METAL_DISABLE_DEVICE_MOE_ROUTE_SELECT"] = "1"
+        environment["ANTFLY_METAL_DISABLE_DEVICE_MOE_ROUTE_SELECT"] = "1"
     if selected_expert_page_moe:
-        environment["TERMITE_METAL_ENABLE_A4B_SELECTED_EXPERT_PAGE_MOE"] = "1"
+        environment["ANTFLY_METAL_ENABLE_A4B_SELECTED_EXPERT_PAGE_MOE"] = "1"
     return environment
 
 

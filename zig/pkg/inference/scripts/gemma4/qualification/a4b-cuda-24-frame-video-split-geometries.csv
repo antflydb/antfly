@@ -1,0 +1,5 @@
+mode,n,vision_ms,prefill_ms,decode_ms,wall_s,matching_prefix,matching_positions
+ordered,512,5055,733,10066,19.08428,512,512
+global,512,4910,731,8753,17.66116,14,22
+local,512,4902,730,8240,17.17341,47,51
+both,512,5030,739,6960,16.03509,61,70

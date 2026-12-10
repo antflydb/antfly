@@ -41,7 +41,7 @@ export class PreparedPublication {
    if(previous.body.byteLength>(request.max_response_bytes??Infinity))return{status:4};
    return{status:0,json:{bucket:request.bucket,key,etag:previous.etag,content_length:previous.body.byteLength,content_type:previous.contentType},body:request.op==="get"?previous.body.slice():undefined};
   }
-  const allowedWrite=this.format===3?publicationKeyAllowed(this.keys,key):/(?:\/HEAD|\/(?:READ_PINS|DOC_OFFSETS)\/[0-9]+)$/.test(key);
+  const allowedWrite=this.format===3?publicationKeyAllowed(this.keys,key):/(?:\/HEAD|\/READ_PINS\/[0-9]+)$/.test(key);
   const walFold=this.foldWal&&key===this.keys[1]&&previous!=null&&request.if_match_etag===previous.etag&&!request.if_none_match;
   if(request.op!=="put"||!allowedWrite||/\/wal-v1\//.test(key)&&!walFold||request.collection!=null)return{status:3};
   if(walFold)this.expected.set(key,this.initial.get(key)?.etag??null);
@@ -68,7 +68,7 @@ export async function applyPublication(tx,keys,batch,{clock=Date.now}={}){
  for(const[[key,etag],i]of [...expected].map((row,i)=>[row,i]))if(!permits(key)||!isWalFold(key)&&(values[i]?.etag??null)!==etag)throw Error("PublicationConflict");
  let bytes=0;const written=new Set();
  for(const [key,record]of batch.writes){
-  if(!permits(key)||!expected.has(key)||written.has(key)||!(batch.format===3?publicationKeyAllowed(keys,key):/(?:\/HEAD|\/(?:READ_PINS|DOC_OFFSETS)\/[0-9]+)$/.test(key))||/\/wal-v1\//.test(key)&&!isWalFold(key)||!(record?.body instanceof Uint8Array)||record.body.byteLength>4096||typeof record.etag!=="string"||(record.etag.length<1||record.etag.length>64)||record.contentType!=null&&(typeof record.contentType!=="string"||record.contentType.length>4096))throw Error("InvalidPublicationBatch");
+  if(!permits(key)||!expected.has(key)||written.has(key)||!(batch.format===3?publicationKeyAllowed(keys,key):/(?:\/HEAD|\/READ_PINS\/[0-9]+)$/.test(key))||/\/wal-v1\//.test(key)&&!isWalFold(key)||!(record?.body instanceof Uint8Array)||record.body.byteLength>4096||typeof record.etag!=="string"||(record.etag.length<1||record.etag.length>64)||record.contentType!=null&&(typeof record.contentType!=="string"||record.contentType.length>4096))throw Error("InvalidPublicationBatch");
   if(/\/READ_PINS\//.test(key)){
    const value=new TextDecoder().decode(record.body).trim(),prior=values[[...expected.keys()].indexOf(key)];
    if(!/^(0|[1-9][0-9]{0,19})$/.test(value)||BigInt(value)>18446744073709551615n||prior&&BigInt(value)<BigInt(new TextDecoder().decode(prior.body).trim()))throw Error("InvalidPublicationPin");

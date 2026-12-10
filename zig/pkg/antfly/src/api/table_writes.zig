@@ -759,10 +759,7 @@ const dropped_table_trash_dir_name = ".antfly-drop-trash";
 const dropped_table_repair_dir_name = ".antfly-drop-repair";
 const replica_retirement_dir_name = ".antfly-replica-retirement";
 const recovery_quarantine_dir_name = ".antfly-recovery-quarantine";
-const dropped_table_repair_magic_v1 = "AFDROP1\x00";
 const dropped_table_repair_magic = "AFDROP2\x00";
-const replica_retirement_magic_v1 = "AFRTRM1\x00";
-const replica_retirement_magic_v2 = "AFRTRM2\x00";
 const replica_retirement_magic = "AFRTRM3\x00";
 const replica_retirement_batch_magic = "AFRTBT1\x00";
 const replica_retirement_batch_magic_v2 = "AFRTBT2\x00";
@@ -1629,7 +1626,6 @@ const ReplicaRetirementIntentPhase = enum(u8) {
 const LoadedReplicaRetirementIntent = struct {
     group_id: u64,
     phase: ReplicaRetirementIntentPhase,
-    legacy: bool = false,
     table_name: ?[]u8 = null,
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
@@ -1967,10 +1963,11 @@ fn persistReplicaRetirementIntent(
 
 fn loadReplicaRetirementIntent(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !LoadedReplicaRetirementIntent {
     if (consumeTestRecoveryIntentReadFailure()) return error.InputOutput;
-    const encoded_len_v1 = replica_retirement_magic_v1.len + @sizeOf(u64) + std.crypto.hash.sha2.Sha256.digest_length;
-    const encoded_len_v2 = replica_retirement_magic_v2.len + @sizeOf(u64) + @sizeOf(u8) + std.crypto.hash.sha2.Sha256.digest_length;
-    const max_encoded_len = replica_retirement_magic.len + @sizeOf(u64) + @sizeOf(u8) + @sizeOf(u32) +
-        max_replica_retirement_table_name_bytes + std.crypto.hash.sha2.Sha256.digest_length;
+    const phase_offset = replica_retirement_magic.len + @sizeOf(u64);
+    const name_len_offset = phase_offset + 1;
+    const header_len = name_len_offset + @sizeOf(u32);
+    const digest_len = std.crypto.hash.sha2.Sha256.digest_length;
+    const max_encoded_len = header_len + max_replica_retirement_table_name_bytes + digest_len;
     // readFileAlloc's limit is an EOF-detection ceiling, so leave one byte of
     // headroom and reject both truncated and oversized records below.
     const encoded = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_encoded_len + 1)) catch |err| switch (err) {
@@ -1978,50 +1975,24 @@ fn loadReplicaRetirementIntent(alloc: std.mem.Allocator, io: std.Io, path: []con
         else => return err,
     };
     defer alloc.free(encoded);
-    const v1 = encoded.len == encoded_len_v1 and
-        std.mem.eql(u8, encoded[0..replica_retirement_magic_v1.len], replica_retirement_magic_v1);
-    const v2 = encoded.len == encoded_len_v2 and
-        std.mem.eql(u8, encoded[0..replica_retirement_magic_v2.len], replica_retirement_magic_v2);
-    const v3 = encoded.len >= replica_retirement_magic.len + @sizeOf(u64) + @sizeOf(u8) + @sizeOf(u32) +
-        std.crypto.hash.sha2.Sha256.digest_length and
-        std.mem.eql(u8, encoded[0..replica_retirement_magic.len], replica_retirement_magic);
-    if (!v1 and !v2 and !v3) return error.InvalidReplicaRetirementIntent;
-    const magic_len = if (v1) replica_retirement_magic_v1.len else if (v2) replica_retirement_magic_v2.len else replica_retirement_magic.len;
-    const phase_len: usize = if (v1) 0 else @sizeOf(u8);
-    const table_name_len_offset = magic_len + @sizeOf(u64) + phase_len;
-    var table_name: ?[]u8 = null;
-    errdefer if (table_name) |name| alloc.free(name);
-    const payload_end = if (v3) blk: {
-        var encoded_name_len: [@sizeOf(u32)]u8 = undefined;
-        @memcpy(&encoded_name_len, encoded[table_name_len_offset .. table_name_len_offset + @sizeOf(u32)]);
-        const name_len: usize = std.mem.readInt(u32, &encoded_name_len, .little);
-        if (name_len > max_replica_retirement_table_name_bytes) return error.InvalidReplicaRetirementIntent;
-        const name_start = table_name_len_offset + @sizeOf(u32);
-        const end = name_start + name_len;
-        if (end + std.crypto.hash.sha2.Sha256.digest_length != encoded.len)
-            return error.InvalidReplicaRetirementIntent;
-        if (name_len > 0) table_name = try alloc.dupe(u8, encoded[name_start..end]);
-        break :blk end;
-    } else magic_len + @sizeOf(u64) + phase_len;
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(encoded[0..payload_end], &digest, .{});
-    if (!std.mem.eql(u8, &digest, encoded[payload_end..]))
+    if (encoded.len < header_len + digest_len or !std.mem.startsWith(u8, encoded, replica_retirement_magic))
         return error.InvalidReplicaRetirementIntent;
-    const group_id_end = magic_len + @sizeOf(u64);
-    const phase: ReplicaRetirementIntentPhase = if (v1)
-        .prepared
-    else switch (encoded[group_id_end]) {
+    const name_len = std.mem.readInt(u32, encoded[name_len_offset..header_len], .little);
+    const payload_end = encoded.len - digest_len;
+    if (name_len > max_replica_retirement_table_name_bytes or name_len != payload_end - header_len)
+        return error.InvalidReplicaRetirementIntent;
+    var digest: [digest_len]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(encoded[0..payload_end], &digest, .{});
+    if (!std.mem.eql(u8, &digest, encoded[payload_end..])) return error.InvalidReplicaRetirementIntent;
+    const phase: ReplicaRetirementIntentPhase = switch (encoded[phase_offset]) {
         @backingInt(ReplicaRetirementIntentPhase.prepared) => .prepared,
         @backingInt(ReplicaRetirementIntentPhase.committed) => .committed,
         else => return error.InvalidReplicaRetirementIntent,
     };
-    var encoded_group_id: [@sizeOf(u64)]u8 = undefined;
-    @memcpy(&encoded_group_id, encoded[magic_len..group_id_end]);
     return .{
-        .group_id = std.mem.readInt(u64, &encoded_group_id, .little),
+        .group_id = std.mem.readInt(u64, encoded[replica_retirement_magic.len..phase_offset], .little),
         .phase = phase,
-        .legacy = !v3,
-        .table_name = table_name,
+        .table_name = if (name_len != 0) try alloc.dupe(u8, encoded[header_len..payload_end]) else null,
     };
 }
 
@@ -2144,16 +2115,12 @@ fn loadDroppedTableRepairIntent(
     };
     defer alloc.free(encoded);
     const checksum_len = std.crypto.hash.sha2.Sha256.digest_length;
-    if (encoded.len < 20 + checksum_len) return error.InvalidDropRepairIntent;
-    const is_v2 = std.mem.eql(u8, encoded[0..8], dropped_table_repair_magic);
-    const is_v1 = std.mem.eql(u8, encoded[0..8], dropped_table_repair_magic_v1);
-    if (!is_v2 and !is_v1) return error.InvalidDropRepairIntent;
+    const header_len = 36;
+    if (encoded.len < header_len + checksum_len or !std.mem.startsWith(u8, encoded, dropped_table_repair_magic)) return error.InvalidDropRepairIntent;
     const name_len: usize = std.mem.readInt(u32, encoded[8..12], .little);
     const group_count_u64 = std.mem.readInt(u64, encoded[12..20], .little);
-    const header_len: usize = if (is_v2) 36 else 20;
-    if (encoded.len < header_len + checksum_len) return error.InvalidDropRepairIntent;
-    const table_id = if (is_v2) std.mem.readInt(u64, encoded[20..28], .little) else 0;
-    const expected_transition_generation = if (is_v2) std.mem.readInt(u64, encoded[28..36], .little) else 0;
+    const table_id = std.mem.readInt(u64, encoded[20..28], .little);
+    const expected_transition_generation = std.mem.readInt(u64, encoded[28..36], .little);
     const group_count = std.math.cast(usize, group_count_u64) orelse return error.InvalidDropRepairIntent;
     if (name_len > max_dropped_table_repair_name_bytes) return error.InvalidDropRepairIntent;
     const group_bytes = std.math.mul(usize, group_count, @sizeOf(u64)) catch return error.InvalidDropRepairIntent;
@@ -9076,8 +9043,8 @@ pub const ProvisionedTableWriteSource = struct {
                 continue;
             }
             // Promotion repairs the crash window between the atomic catalog
-            // commit and journal phase update. V1 records are upgraded here.
-            if (intent.phase != .committed or intent.legacy) {
+            // commit and journal phase update.
+            if (intent.phase != .committed) {
                 writeReplicaRetirementIntent(alloc, io, dir_path, path, group_id, intent.table_name, .committed, true) catch |err| {
                     std.log.warn("replica-retirement commit marker deferred group_id={d} path={s} err={s}", .{ group_id, path, @errorName(err) });
                     retry_required = true;
@@ -10744,21 +10711,36 @@ pub const ProvisionedTableWriteSource = struct {
         try cancellation.check();
     }
 
-    fn beginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken) !void {
+    const GroupReadAdmission = enum { exclusive, shared_owner };
+
+    const GroupAdmissionBlocker = enum { retiring, structural, restore, reader, status, group_operation, transition, generation };
+
+    fn reportGroupBlocker(id: ?u64, group_id: u64, last: *?GroupAdmissionBlocker, blocker: GroupAdmissionBlocker) void {
+        const batch_id = id orelse return;
+        if (last.* == blocker) return;
+        last.* = blocker;
+        std.log.info("antfly_stall_admission batch={d} group={d} blocker={s}", .{ batch_id, group_id, @tagName(blocker) });
+    }
+
+    fn beginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken, admission: GroupReadAdmission, trace_id: ?u64) !void {
         const io = self.tableActivityIo();
+        var last_blocker: ?GroupAdmissionBlocker = null;
         while (self.retiring_replica_groups.contains(group_id)) {
+            reportGroupBlocker(trace_id, group_id, &last_blocker, .retiring);
             try self.waitForGroupOperation(io, cancellation);
         }
         self.activityEntryLocked(table_name, group_id).operation_waiters += 1;
         errdefer self.cancelGroupOperationWaiterLocked(table_name, group_id);
         while (true) {
             if (self.retiring_replica_groups.contains(group_id)) {
+                reportGroupBlocker(trace_id, group_id, &last_blocker, .retiring);
                 try self.waitForGroupOperation(io, cancellation);
                 continue;
             }
             if (self.findTableActivityLocked(table_name, null)) |index| {
                 const entry = self.active_table_activities.items[index];
-                if (entry.structural_active or entry.restore_preparations > 0 or entry.read_request_active > 0 or entry.status_request_active > 0) {
+                if (entry.structural_active or entry.restore_preparations > 0 or (admission == .exclusive and (entry.read_request_active > 0 or entry.status_request_active > 0))) {
+                    reportGroupBlocker(trace_id, group_id, &last_blocker, if (entry.structural_active) .structural else if (entry.restore_preparations > 0) .restore else if (entry.read_request_active > 0) .reader else .status);
                     try self.waitForGroupOperation(io, cancellation);
                     continue;
                 }
@@ -10766,6 +10748,7 @@ pub const ProvisionedTableWriteSource = struct {
             if (self.findTableActivityLocked(table_name, group_id)) |index| {
                 const entry = self.active_table_activities.items[index];
                 if (entry.operation_active or entry.transition_waiters > 0 or entry.generation_preparation_active) {
+                    reportGroupBlocker(trace_id, group_id, &last_blocker, if (entry.operation_active) .group_operation else if (entry.transition_waiters > 0) .transition else .generation);
                     try self.waitForGroupOperation(io, cancellation);
                     continue;
                 }
@@ -10774,7 +10757,7 @@ pub const ProvisionedTableWriteSource = struct {
             std.debug.assert(entry.operation_waiters > 0);
             entry.operation_waiters -= 1;
             entry.operation_active = true;
-            entry.operation_allows_reads = false;
+            entry.operation_allows_reads = admission == .shared_owner;
             return;
         }
     }
@@ -11163,15 +11146,19 @@ pub const ProvisionedTableWriteSource = struct {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
-        self.beginGroupOperationLocked(table_name, group_id, .none) catch unreachable;
+        self.beginGroupOperationLocked(table_name, group_id, .none, .exclusive, null) catch unreachable;
     }
 
     fn beginDecisionOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken) !void {
+        return self.beginBatchGroupOperation(table_name, group_id, cancellation, .exclusive, null);
+    }
+
+    fn beginBatchGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken, admission: GroupReadAdmission, trace_id: ?u64) !void {
         try cancellation.check();
         const io = self.tableActivityIo();
         try self.table_activity_mutex.lock(io);
         defer self.table_activity_mutex.unlock(io);
-        try self.beginGroupOperationLocked(table_name, group_id, cancellation);
+        try self.beginGroupOperationLocked(table_name, group_id, cancellation, admission, trace_id);
     }
 
     pub fn testingMarkTableRequestActive(self: *ProvisionedTableWriteSource, table_name: []const u8) void {
@@ -20686,6 +20673,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .repair_artifact_issues_group_local_controlled = repairArtifactIssuesGroupLocalControlled,
                 .update_document_artifact_child_range_placement_group_local = updateDocumentArtifactChildRangePlacementGroupLocal,
                 .apply_document_artifact_child_range_batch_group_local = applyDocumentArtifactChildRangeBatchGroupLocal,
+                .published_runtime_statuses = publishedRuntimeStatuses,
                 .local_runtime_statuses = localRuntimeStatuses,
                 .request_table_structural_reconcile = requestTableStructuralReconcile,
                 .request_table_index_structural_reconcile = requestTableIndexStructuralReconcile,
@@ -21828,7 +21816,9 @@ pub const ProvisionedTableWriteSource = struct {
         owner_entry: *WriteCoalesceEntry,
     ) void {
         const io = self.tableActivityIo();
-        self.beginGroupOperation(table_name, group_id);
+        self.table_activity_mutex.lockUncancelable(io);
+        self.beginGroupOperationLocked(table_name, group_id, .none, self.batchReadAdmission(owner_entry.group), null) catch unreachable;
+        self.table_activity_mutex.unlock(io);
         defer self.endGroupOperation(table_name, group_id);
 
         while (true) {
@@ -22070,6 +22060,7 @@ pub const ProvisionedTableWriteSource = struct {
         req: db_mod.types.BatchRequest,
         cancellation: db_mod.types.CancellationToken,
     ) !void {
+        db_mod.types.write_stall_trace.phase(db_mod.types.write_stall_trace.batch(group.writes.items), "owner_open");
         if (group.route_fence) |captured| if (captured.route.execution == .native_local) {
             if (captured.route.group_id != group.group_id) return error.TopologyChanged;
             var fence = captured;
@@ -22301,18 +22292,31 @@ pub const ProvisionedTableWriteSource = struct {
         return error.RaftBatchWritePartialOutcome;
     }
 
+    fn batchReadAdmission(self: *ProvisionedTableWriteSource, group: GroupBatch) GroupReadAdmission {
+        // Only the explicitly paired reader/writer can safely overlap an open.
+        // Other routes must drain readers before adopting a physical DB.
+        const owner = if (group.route_fence != null and group.route_fence.?.route.execution == .native_local)
+            self.groupLocalWriteSource()
+        else
+            self.local_write_source;
+        return if (owner != null and owner.?.shares_group_owner_with_reads) .shared_owner else .exclusive;
+    }
+
     fn applyProvisionedGroupBatch(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, group: GroupBatch, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !void {
+        const trace_id = db_mod.types.write_stall_trace.batch(group.writes.items);
+        db_mod.types.write_stall_trace.phase(trace_id, "group_admission");
+        const admission = self.batchReadAdmission(group);
         if (cancellation.ptr == null and self.canCoalesceProvisionedGroupBatch(group, req)) {
             if (self.writeCoalescerActive(table_name, group.group_id)) {
                 try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
-            } else if (self.tryBeginGroupOperation(table_name, group.group_id)) {
+            } else if (if (admission == .shared_owner) self.tryBeginReadCompatibleGroupOperation(table_name, group.group_id) else self.tryBeginGroupOperation(table_name, group.group_id)) {
                 defer self.endGroupOperation(table_name, group.group_id);
                 try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
             } else {
                 try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
             }
         } else {
-            try self.beginDecisionOperation(table_name, group.group_id, cancellation);
+            try self.beginBatchGroupOperation(table_name, group.group_id, cancellation, admission, trace_id);
             defer self.endGroupOperation(table_name, group.group_id);
             try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
         }
@@ -24577,6 +24581,12 @@ pub const ProvisionedTableWriteSource = struct {
             try db.markTransactionParticipantResolved(txn_id, participant);
             self.finishTransientManagedDbWriteBeforeClose(table_name, group_id, &db);
         }
+    }
+
+    fn publishedRuntimeStatuses(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) !?runtime_status.LocalTableRuntimeStatuses {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        const cache = self.runtime_status_cache orelse return null;
+        return cache.snapshot(alloc, table_name);
     }
 
     fn localRuntimeStatuses(
@@ -34305,6 +34315,41 @@ else
 
 const implementation_tests_only = @hasDecl(@import("antfly_source_root"), "implementation_tests_only") and @import("antfly_source_root").implementation_tests_only;
 
+test "cold serving write admission with a pinned reader and queued transition" {
+    const Probe = struct {
+        calls: usize = 0,
+        fn check(ptr: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.calls += 1;
+            if (self.calls > 1) return error.Canceled;
+        }
+    };
+    var source = ProvisionedTableWriteSource.init("/unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    var read = source.readPreparation().beginRead("docs", .general).?;
+    defer read.deinit();
+    var probe: Probe = .{};
+    const token: db_mod.types.CancellationToken = .{ .ptr = &probe, .check_fn = Probe.check };
+    try source.beginBatchGroupOperation("docs", 7001, token, .shared_owner, null);
+    try std.testing.expect(!source.tryBeginReadCompatibleGroupOperation("docs", 7001));
+    source.endGroupOperation("docs", 7001);
+    probe.calls = 0;
+    try std.testing.expectError(error.Canceled, source.beginBatchGroupOperation("docs", 7001, token, .exclusive, null));
+    const io = source.tableActivityIo();
+    source.table_activity_mutex.lockUncancelable(io);
+    source.activityEntryLocked("docs", 7001).transition_waiters += 1;
+    source.table_activity_mutex.unlock(io);
+    defer {
+        source.table_activity_mutex.lockUncancelable(io);
+        source.activityEntryLocked("docs", 7001).transition_waiters -= 1;
+        source.pruneTableActivityLocked("docs", 7001);
+        source.table_activity_mutex.unlock(io);
+    }
+    probe.calls = 0;
+    try std.testing.expectError(error.Canceled, source.beginBatchGroupOperation("docs", 7001, token, .shared_owner, null));
+    try std.testing.expectEqual(@as(usize, 0), source.testingGroupOperationWaiterCount("docs", 7001));
+}
+
 pub const consumer_tests = consumerTests();
 fn consumerTests() type {
     if (!(@import("builtin").is_test and !implementation_tests_only)) return struct {};
@@ -35976,6 +36021,7 @@ fn consumerTests() type {
                 fn source(self: *@This()) TableWriteSource {
                     return .{
                         .ptr = self,
+                        .shares_group_owner_with_reads = true,
                         .vtable = &.{
                             .batch = unexpectedTopLevelBatch,
                             .batch_group_local = batchGroupLocal,
@@ -36013,13 +36059,23 @@ fn consumerTests() type {
             defer source.deinit();
             _ = source.withLocalWriteSource(capture.source());
 
-            _ = try source.source().batch(std.testing.allocator, "docs", .{
+            var reader = source.readPreparation().beginRead("docs", .general).?;
+            defer reader.deinit();
+            const Deadline = struct {
+                end: u64,
+                fn check(raw: *const anyopaque) !void {
+                    const self: *const @This() = @ptrCast(@alignCast(raw));
+                    if (platform_time.monotonicNs() >= self.end) return error.Timeout;
+                }
+            };
+            const deadline: Deadline = .{ .end = platform_time.monotonicNs() + std.time.ns_per_s };
+            _ = try source.batchWithVisibilityCancellation(std.testing.allocator, "docs", .{
                 .writes = &.{
                     .{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" },
                     .{ .key = "doc:b", .value = "{\"title\":\"beta\"}" },
                 },
                 .sync_level = .write,
-            });
+            }, .{ .ptr = &deadline, .check_fn = Deadline.check });
 
             try std.testing.expectEqual(@as(usize, 1), capture.call_count);
             try std.testing.expectEqual(@as(u64, 7001), capture.group_id);
@@ -40953,7 +41009,30 @@ fn consumerTests() type {
             );
         }
 
-        test "replica retirement recovery discards a legacy orphan whose catalog removal aborted" {
+        test "retired repair intent formats are rejected with a valid checksum" {
+            const a = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/intent.bin", .{tmp.sub_path});
+            defer a.free(path);
+            const group = std.mem.toBytes(std.mem.nativeToLittle(u64, 7001));
+            const drop = "AFDROP1\x00" ++ "\x04\x00\x00\x00" ++ "\x01\x00\x00\x00\x00\x00\x00\x00" ++ "docs" ++ group;
+            const retirement_v1 = "AFRTRM1\x00" ++ group;
+            const retirement_v2 = "AFRTRM2\x00" ++ group ++ [_]u8{@backingInt(ReplicaRetirementIntentPhase.committed)};
+            inline for (.{ drop, retirement_v1, retirement_v2 }, 0..) |body, index| {
+                var bytes: [body.len + std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+                @memcpy(bytes[0..body.len], body[0..]);
+                std.crypto.hash.sha2.Sha256.hash(body[0..], bytes[body.len..], .{});
+                try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "intent.bin", .data = &bytes });
+                if (index == 0) {
+                    try std.testing.expectError(error.InvalidDropRepairIntent, loadDroppedTableRepairIntent(a, std.testing.io, path));
+                } else {
+                    try std.testing.expectError(error.InvalidReplicaRetirementIntent, loadReplicaRetirementIntent(a, std.testing.io, path));
+                }
+            }
+        }
+
+        test "replica retirement recovery discards a prepared orphan whose catalog removal aborted" {
             const alloc = std.testing.allocator;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -40970,29 +41049,6 @@ fn consumerTests() type {
             try std.Io.Dir.cwd().createDirPath(io_impl.io(), db_path);
             var persisted = try persistReplicaRetirementIntent(alloc, replica_root_dir, 7001);
             defer persisted.deinit(alloc);
-            // Simulate a sidecar left by a rolling-upgrade predecessor.
-            {
-                var file = try fs_paths.createFilePortable(io_impl.io(), persisted.path, .{ .truncate = true });
-                defer file.close(io_impl.io());
-                var buffer: [128]u8 = undefined;
-                var writer = file.writer(io_impl.io(), &buffer);
-                var encoded_group_id: [@sizeOf(u64)]u8 = undefined;
-                std.mem.writeInt(u64, &encoded_group_id, 7001, .little);
-                var checksum = std.crypto.hash.sha2.Sha256.init(.{});
-                checksum.update(replica_retirement_magic_v1);
-                checksum.update(&encoded_group_id);
-                var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-                checksum.final(&digest);
-                try writer.interface.writeAll(replica_retirement_magic_v1);
-                try writer.interface.writeAll(&encoded_group_id);
-                try writer.interface.writeAll(&digest);
-                try writer.end();
-                try file.sync(io_impl.io());
-            }
-            var loaded_legacy = try loadReplicaRetirementIntent(alloc, io_impl.io(), persisted.path);
-            defer loaded_legacy.deinit(alloc);
-            try std.testing.expect(loaded_legacy.legacy);
-
             const Ownership = struct {
                 fn classify(_: *anyopaque, group_id: u64) !ProvisionedTableWriteSource.ReplicaRetirementOwnership.State {
                     std.debug.assert(group_id == 7001);

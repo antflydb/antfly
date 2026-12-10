@@ -1,0 +1,27 @@
+host,case,residency,stream,http_status,prompt_tokens,completion_tokens,response_headers_s,first_content_s,end_to_end_s,sampled_peak_physical_bytes,visible_text
+local-m4-max,forward,cold,True,200,307,27,15.187914,209.582286,209.596379,22824250336,"The four colors in order are:
+
+1. Red
+2. Yellow
+3. Green
+4. Blue"
+local-m4-max,invoice,warm,False,200,287,15,110.137683,,110.139881,22734120488,The invoice number is 12345.
+local-m4-max,reverse,warm,False,200,307,27,235.915741,,235.919321,22631016024,"The four colors in order are:
+
+1. Blue
+2. Green
+3. Yellow
+4. Red"
+wolfspider-m4-max,forward,cold,True,200,307,27,91.778545,572.753382,572.761928,21985029040,"The four colors in order are:
+
+1. Red
+2. Yellow
+3. Green
+4. Blue"
+wolfspider-m4-max,invoice,warm,False,200,287,15,281.049089,,281.049600,22435882488,The invoice number is 12345.
+wolfspider-m4-max,reverse,warm,False,200,307,27,554.498185,,554.499524,22046024968,"The four colors in order are:
+
+1. Blue
+2. Green
+3. Yellow
+4. Red"

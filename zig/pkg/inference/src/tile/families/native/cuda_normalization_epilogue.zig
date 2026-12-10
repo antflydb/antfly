@@ -17,9 +17,10 @@ const program = @import("../../native_program.zig");
 const tile = @import("antfly_tile");
 const f = tile.fexpr;
 const expr = tile.native_math.cudaExpression;
-pub const source_0 = tile.native_normalization.cudaRegisterRms(.{ .width = 2560 }) ++ program.render(
+pub const source_0 = tile.native_normalization.cudaRegisterRms(.{ .width = 2560 }) ++
+    "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200\n" ++ tile.native_normalization.cudaRegisterRmsBody(.{ .width = 2816 }) ++ "#endif\n" ++ program.render(
     \\template<bool Weighted, bool Residual, bool Bf16, int ScaleStage>
-    \\__device__ __forceinline__ void termite_rms_norm_impl(
+    \\__device__ __forceinline__ void antfly_rms_norm_impl(
     \\    float* dst, unsigned short* dst_bf16, const float* input,
     \\    const float* weight, const float* residual, const float* scalar,
     \\    unsigned int rows, unsigned int dim, float eps)
@@ -41,7 +42,7 @@ pub const source_0 = tile.native_normalization.cudaRegisterRms(.{ .width = 2560 
     \\        if (Residual) value = {{residual}};
     \\        if (ScaleStage == 2) value = {{output_scale}};
     \\        dst[idx] = value;
-    \\        if (Bf16) dst_bf16[idx] = termite_f32_to_bf16(value);
+    \\        if (Bf16) dst_bf16[idx] = antfly_f32_to_bf16(value);
     \\    }
     \\}
     \\

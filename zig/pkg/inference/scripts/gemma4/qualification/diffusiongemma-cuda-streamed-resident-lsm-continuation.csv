@@ -1,0 +1,3 @@
+mode,prompt,outputs,blocks,passes,exact_streamed_prefix,matching_positions,load_prepare_s,first_commit_s,loaded_s,fresh_s,cuda_bytes,rss_bytes,i32le_sha256
+streamed,45,512,2,31,512,512,7.724,286.087,621.888,630.194,,6069202944,4434333d6624471993d0475cc2cd94191901c2a3985bb3604e277c612b264ccc
+resident_grouped,45,512,2,27,47,74,117.828,346.083,398.541,517.293,60397107728,4846907392,e4cdfd390a666e4c27c3473393d3117ed3927ff078616657f6f94d8ee03b4d5d

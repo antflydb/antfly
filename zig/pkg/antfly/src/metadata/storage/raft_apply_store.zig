@@ -33788,17 +33788,34 @@ pub const RaftApplyStore = struct {
         defer catalog_state.deinit();
         return (@import("../lake_index_lifecycle.zig").State{}).synchronize(a, catalog_state.value);
     }
+    const LakeLifecycleWrite = struct {
+        lifecycle: []u8,
+        source_owner: []u8,
+
+        fn encode(a: std.mem.Allocator, state: @import("../lake_index_lifecycle.zig").State) !LakeLifecycleWrite {
+            const lifecycle = try @import("../lake_index_lifecycle.zig").encode(a, state);
+            errdefer a.free(lifecycle);
+            // Persist an empty owner too, so serving reads stay bounded for unowned sources.
+            const source_owner = try @import("../lake_source_owner_view.zig").encode(a, .{ .dropped = state.dropped, .owner = state.source_owner });
+            return .{ .lifecycle = lifecycle, .source_owner = source_owner };
+        }
+
+        fn deinit(self: LakeLifecycleWrite, a: std.mem.Allocator) void {
+            a.free(self.source_owner);
+            a.free(self.lifecycle);
+        }
+
+        fn put(self: LakeLifecycleWrite, txn: *docstore.DocStore.Txn, group_id: u64, table_id: u64) !void {
+            var buffer: [160]u8 = undefined;
+            try txn.put(try lakeIndexLifecycleKeyForGroup(&buffer, group_id, table_id), self.lifecycle);
+            try txn.put(try lakeSourceOwnerKeyForGroup(&buffer, group_id, table_id), self.source_owner);
+        }
+    };
+
     fn putLakeIndexLifecycleTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, table_id: u64, state: @import("../lake_index_lifecycle.zig").State) !void {
-        var buffer: [160]u8 = undefined;
-        const bytes = try @import("../lake_index_lifecycle.zig").encode(self.alloc, state);
-        defer self.alloc.free(bytes);
-        try txn.put(try lakeIndexLifecycleKeyForGroup(&buffer, group_id, table_id), bytes);
-        // Materialize absence too: unowned sources must not decode retained
-        // lifecycle history on every query just to discover no native owner.
-        const view = @import("../lake_source_owner_view.zig");
-        const projected = try view.encode(self.alloc, .{ .dropped = state.dropped, .owner = state.source_owner });
-        defer self.alloc.free(projected);
-        try txn.put(try lakeSourceOwnerKeyForGroup(&buffer, group_id, table_id), projected);
+        const write = try LakeLifecycleWrite.encode(self.alloc, state);
+        defer write.deinit(self.alloc);
+        try write.put(txn, group_id, table_id);
     }
     fn synchronizeLakeLifecycleState(
         txn: *docstore.DocStore.Txn,
@@ -33817,7 +33834,7 @@ pub const RaftApplyStore = struct {
         return state.synchronize(a, catalog_state);
     }
 
-    fn prepareLakeIndexLifecycleTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, table: metadata.TableRecord) !?[]u8 {
+    fn prepareLakeIndexLifecycleTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, table: metadata.TableRecord) !?LakeLifecycleWrite {
         // Legacy/native tables without lake state don't create maintenance rows.
         var buffer: [160]u8 = undefined;
         const prior = try stagingGet(txn, try lakeIndexLifecycleKeyForGroup(&buffer, group_id, table.table_id));
@@ -33828,7 +33845,7 @@ pub const RaftApplyStore = struct {
         const state = if (prior) |bytes| try @import("../lake_index_lifecycle.zig").parse(a, bytes) else @import("../lake_index_lifecycle.zig").State{};
         var catalog_state = try @import("antfly_local_sources").metadata_lake_index_catalog.parse(a, table.lake_index_catalog_json);
         defer catalog_state.deinit();
-        return try @import("../lake_index_lifecycle.zig").encode(self.alloc, try synchronizeLakeLifecycleState(txn, a, group_id, state, catalog_state.value));
+        return try LakeLifecycleWrite.encode(self.alloc, try synchronizeLakeLifecycleState(txn, a, group_id, state, catalog_state.value));
     }
     fn dropLakeIndexLifecycleTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, table: metadata.TableRecord) !void {
         var buffer: [160]u8 = undefined;
@@ -48720,7 +48737,7 @@ pub const RaftApplyStore = struct {
         identity: struct { table_id: u64, name: []const u8 },
         value: []u8,
         previous_name: ?[]u8,
-        lake_value: ?[]u8,
+        lake_value: ?LakeLifecycleWrite,
         column_identity_value: ?[]u8,
         retire_previous_attributes: bool,
         sequence_defaults: ?sql_sequence_uses.Prepared,
@@ -48740,7 +48757,7 @@ pub const RaftApplyStore = struct {
             collation_layouts.freeSpecs(alloc, self.collation_guards);
             alloc.free(self.value);
             if (self.previous_name) |name| alloc.free(name);
-            if (self.lake_value) |bytes| alloc.free(bytes);
+            if (self.lake_value) |write| write.deinit(alloc);
             if (self.column_identity_value) |bytes| alloc.free(bytes);
             if (self.sequence_defaults) |*prepared| prepared.deinit();
             if (self.foreign_key_dependencies) |*prepared| prepared.deinit();
@@ -48969,7 +48986,7 @@ pub const RaftApplyStore = struct {
             _ = try self.standbyRelationActivationTxn(txn, group_id, topology_protocol.schema_validation_publication_version);
         const lake_value = try self.prepareLakeIndexLifecycleTxn(txn, group_id, record);
         defer if (!prepared_transferred) {
-            if (lake_value) |bytes| self.alloc.free(bytes);
+            if (lake_value) |write| write.deinit(self.alloc);
         };
         const column_preparation = self.prepareTrackedColumnIdentitiesTxn(txn, group_id, record, defaults_changed, objects_changed) catch |err| switch (err) {
             error.ColumnIdentityDefinitionRejected => return null,
@@ -49130,10 +49147,7 @@ pub const RaftApplyStore = struct {
             self.notifyCommittedKeyListeners(.{ .metadata_group_id = group_id, .key = &column_key });
         }
         if (prepared.previous_name) |name| try self.deleteTableNameIndexTxn(txn, group_id, name);
-        if (prepared.lake_value) |bytes| {
-            var buffer: [160]u8 = undefined;
-            try txn.put(try lakeIndexLifecycleKeyForGroup(&buffer, group_id, record.table_id), bytes);
-        }
+        if (prepared.lake_value) |write| try write.put(txn, group_id, record.table_id);
         if (prepared.source_changed) try relation_reconciliation.advanceSource(txn, group_id);
         try putPrivacyWork(self.alloc, txn, group_id, definition);
         try txn.put(key, prepared.value);
@@ -74120,7 +74134,7 @@ test "metadata.lake reader authority survives DROP and snapshots without changin
     try std.testing.expect(control.dropped);
     try std.testing.expectEqual(@as(usize, 1), control.readers.len);
     try std.testing.expectEqual(@as(usize, 1), control.publications.len);
-    const restored_owner = try owner_view.parse(ca, try store.getLakeSourceOwner(ca, group_id, 4));
+    const restored_owner = try owner_view.parse(ca, try store.store.get(ca, try lakeSourceOwnerKeyForGroup(&owner_key, group_id, 4)));
     try std.testing.expect(restored_owner.dropped);
     try std.testing.expectEqualSlices(u8, &source_scope.owner, &restored_owner.owner.?.owner);
 }

@@ -80,12 +80,14 @@ const template_remote = if (builtin.os.tag == .freestanding)
 else
     @import("antfly_local_sources").template_remote;
 const table_catalog = @import("table_catalog.zig");
+const distributed_reachable = @import("distributed_reachable.zig");
 const table_router = @import("table_router.zig");
 const tables_api = @import("tables.zig");
 const query_api = @import("antfly_local_sources").api_query;
 const query_contract = @import("antfly_local_sources").api_query_contract;
 const public_limits = @import("antfly_public_limits");
 const distributed_graph = @import("distributed_graph.zig");
+const distributed_graph_retrievers = @import("distributed_graph_retrievers.zig");
 const runtime_status = @import("antfly_local_sources").api_runtime_status;
 const table_read_source = @import("antfly_local_sources").api_table_read_source;
 const linked_storage = control_only_storage_sources;
@@ -1708,10 +1710,10 @@ const RoutePinnedCatalog = struct {
 
     // Retain the base catalog's compact read/validation capability. Rebuilding
     // a bulk projection here loses sources that deliberately expose only the
-    // exact table route. Callers still compare the fresh result to their fence.
+    // exact table route. Related-table reads resolve their own namespace here.
+    // Fence validation still requires this request's pinned table.
     fn resolveRoute(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: table_catalog.RouteQuery, deadline_ns: ?u64) !table_catalog.RouteResult {
         const self = cast(ptr);
-        if (!std.mem.eql(u8, self.table_name, table_name)) return error.RouteIdentityNotPinned;
         if (self.base.vtable.resolve_route) |resolve|
             return try resolve(self.base.ptr, alloc, table_name, query, deadline_ns);
         return try table_catalog.resolveRoute(alloc, try self.base.routingSource(), table_name, query, deadline_ns);
@@ -2309,11 +2311,7 @@ const AlgebraicPartialResponseInput = struct {
     canonical_axis: []const u8,
     metric: []const u8 = "",
     law: []const u8,
-    // `value_base64` is the canonical binary-safe wire representation. Keep
-    // `value` optional so rolling upgrades can still read responses from an
-    // older peer.
-    value: ?[]const u8 = null,
-    value_base64: ?[]const u8 = null,
+    value_base64: []const u8,
 };
 
 const AlgebraicPartialsResponseInput = struct {
@@ -4310,7 +4308,9 @@ pub const ProvisionedTableReadSource = struct {
             }
         }
         var wait_budget = self.catalog.budget(null);
-        wait_budget.deadline_ns = if (deadline_ns) |deadline| @min(deadline, wait_budget.nowNs() +| 5 * std.time.ns_per_s) else wait_budget.nowNs() +| 5 * std.time.ns_per_s;
+        wait_budget.deadline_ns = wait_budget.nowNs() +| 5 * std.time.ns_per_s;
+        if (wait_budget.deadlineFrom(.{ .deadline_ns = deadline_ns })) |deadline|
+            wait_budget.deadline_ns = @min(wait_budget.deadline_ns.?, deadline);
         while (true) {
             try wait_budget.checkpoint();
             if (cancellation) |token| try token.check();
@@ -4724,6 +4724,7 @@ pub const ProvisionedTableReadSource = struct {
             .graph_hydrate_group_local_routed = graphHydrateGroupLocalRouted,
             .graph_edges_group_local = graphEdgesGroupLocal,
             .graph_edges_group_local_routed = graphEdgesGroupLocalRouted,
+            .published_runtime_statuses = localRuntimeStatuses,
             .local_runtime_statuses = localRuntimeStatuses,
             .lsm_storage_stats = lsmStorageStats,
             .observed_dynamic_field_capability_sets = observedDynamicFieldCapabilitySets,
@@ -4796,6 +4797,8 @@ pub const ProvisionedTableReadSource = struct {
             .reranker_runtime = self.reranker_runtime,
             .remote_content = self.remote_content,
             .remote_capability_cache = if (comptime control_only_storage_sources) null else if (self.cache) |cache| &cache.remote_capability_cache else null,
+            .graph_metric_scores = .{ .ctx = @constCast(self), .read = readProvisionedGraphMetricScores },
+            .relation_aggregations = .{ .ctx = @constCast(self), .read = readProvisionedRelationAggregations },
         };
     }
 
@@ -5510,10 +5513,11 @@ pub const ProvisionedTableReadSource = struct {
         self: *ProvisionedTableReadSource,
         alloc: std.mem.Allocator,
         table_name: []const u8,
-        req: db_mod.types.SearchRequest,
+        requested: db_mod.types.SearchRequest,
         consistency: raft_mod.ReadConsistency,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
+        var req = requested;
         var timing = RoutedQueryTimer.begin(req.profile);
         defer if (timing) |timer| timer.finish();
         try checkQueryDeadline(req);
@@ -5535,9 +5539,21 @@ pub const ProvisionedTableReadSource = struct {
         try rejectNonGlobalGraphMetricFanout(group_ids.len, req);
         try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, routed.catalog, table_name, group_ids.len);
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
+        // A shard sees only the edges it owns, so on several groups the
+        // coordinator resolves `reachable` leaves before fanout. Traversal
+        // workers take table admission themselves; release ours meanwhile.
+        var reachable_rewrite: distributed_reachable.Rewrite = .{};
+        defer reachable_rewrite.deinit(alloc);
+        if (group_ids.len > 1 and distributed_reachable.requestHasLeaf(req)) {
+            prepared.releaseActivity();
+            var worker_ctx = ProvisionedGraphWorkerContext.init(routed);
+            reachable_rewrite = distributed_reachable.resolve(alloc, routed.catalog, worker_ctx.worker(), table_name, &req, consistency) catch |err| return normalizeDistributedQueryOperationalError(err);
+            try routed.reacquirePinnedSpanRead(alloc, table_name, readPreparationKindForQuery(req), &prepared);
+        }
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
-        if (group_ids.len == 1 and !distributed_graph.supportsCrossRange(req)) {
+        try rejectPreRerankHitGraph(req);
+        if (group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, req)) {
             if ((control_only_storage_sources or routed.local_read_source != null) and delivery == null and !queryRequiresCoordinatorFinalization(req)) {
                 const local_source = try routed.groupLocalSourceForGroup(alloc, group_ids[0], table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation);
                 return local_source.queryGroupLocal(alloc, group_ids[0], table_name, graphScopedSearchRequest(req, group_ids.len, table_name, routed.io_impl), .stale) catch |err| switch (err) {
@@ -5557,7 +5573,7 @@ pub const ProvisionedTableReadSource = struct {
                 // results below through the same routed physical provider.
             } else {
                 const local_collection_req = aggregationOnlyCollectionRequest(req);
-                const local_search_req = graphScopedSearchRequest(decisionCollectionRequest(local_collection_req orelse req), group_ids.len, table_name, routed.io_impl);
+                const local_search_req = graphScopedSearchRequest(decisionCollectionRequest(deferGraphMetricForFusedRelation(local_collection_req orelse req)), group_ids.len, table_name, routed.io_impl);
                 var execution = queryHostedLocalDetailed(routed.resident_db, routed.cache, routed.replica_root_dir, routed.catalog, routed.read_safety_barrier, alloc, group_ids[0], routed.visibleRootGeneration(group_ids[0]), routed.managedReadRuntimeConfig(), table_name, local_search_req, .stale, prepared.activity != null) catch |err| switch (err) {
                     error.ResidentDbRetryRequired => {
                         prepared.releaseActivity();
@@ -5567,10 +5583,10 @@ pub const ProvisionedTableReadSource = struct {
                     else => return err,
                 };
                 defer execution.releaseDb();
-                try checkQueryDeadline(execution.request);
                 var result = execution.result;
                 defer result.deinit();
-                var response_req = req;
+                try checkQueryDeadline(execution.request);
+                var response_req = if (req.relation_aggregation_sources.fused) distributed_graph_retrievers.postFusionRequest(req) else req;
                 response_req.identity_read_generation = execution.request.identity_read_generation;
                 var meta: query_api.QueryResponseMeta = .{
                     .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
@@ -5594,9 +5610,39 @@ pub const ProvisionedTableReadSource = struct {
             }
         }
 
-        if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
-            const base_req = graphCoordinatorBaseRequest(req);
-            var merged = queryProvisionedAcrossGroups(routed, alloc, group_ids, base_req, table_name, .stale) catch |err| switch (err) {
+        if (distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, req) and !requiresDistributedGraphCoordinator(group_ids.len, req)) {
+            // Distributed graph execution can cross table boundaries (see the
+            // identical comment on the graph_queries coordinator branch
+            // below). Release admission before the cross-range traversal
+            // fanout and reacquire it once every target-table worker has
+            // completed.
+            prepared.releaseActivity();
+            var worker_ctx = ProvisionedGraphWorkerContext.init(routed);
+            const worker = worker_ctx.worker();
+            var merged = distributed_graph_retrievers.executeCoordinatorFusion(
+                alloc,
+                .{ .ctx = routed, .func = provisionedAcrossGroupsFanoutCallback },
+                routed.catalog,
+                worker,
+                group_ids,
+                table_name,
+                req,
+                .stale,
+            ) catch |err| {
+                try routed.reacquirePinnedSpanRead(alloc, table_name, readPreparationKindForQuery(req), &prepared);
+                return normalizeDistributedQueryOperationalError(err);
+            };
+            defer merged.deinit();
+            try routed.reacquirePinnedSpanRead(alloc, table_name, readPreparationKindForQuery(req), &prepared);
+            try checkQueryDeadline(req);
+            const stamped_req = requestWithResultIdentityGeneration(distributed_graph_retrievers.postFusionRequest(req), merged);
+            var meta: query_api.QueryResponseMeta = .{
+                .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
+                .shard_count = logical_shard_count,
+                .merged = true,
+            };
+            defer meta.deinit(alloc);
+            applyProvisionedQueryAggregations(routed, alloc, group_ids, table_name, stamped_req, &merged, &meta, null, null, .stale) catch |err| switch (err) {
                 error.ResidentDbRetryRequired => {
                     prepared.releaseActivity();
                     try routed.prepareResidentGroupsForReadRetry(alloc, table_name, group_ids);
@@ -5604,8 +5650,42 @@ pub const ProvisionedTableReadSource = struct {
                 },
                 else => return err,
             };
-            try checkQueryDeadline(base_req);
+            try checkQueryDeadline(stamped_req);
+            try applyQueryPostProcessing(alloc, stamped_req, &merged, &meta, routed.managedReadRuntimeConfig().forTable(table_name));
+            return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, stamped_req, meta, merged, delivery);
+        }
+
+        if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
+            const base_req = graphCoordinatorBaseRequest(req);
+            // Several ranked lists fuse once, globally, before graph operations
+            // read the result.
+            const fused_base = distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, base_req);
+            const fused_selection = distributed_graph_retrievers.requiresGroupedSelectionFusion(group_ids.len, base_req);
+            var merged = if (fused_base) fused: {
+                // Traversal retrievers can cross tables, as in the fusion
+                // branch above; graph fanout below runs without admission too.
+                prepared.releaseActivity();
+                var fusion_worker_ctx = ProvisionedGraphWorkerContext.init(routed);
+                break :fused distributed_graph_retrievers.executeCoordinatorFusion(
+                    alloc,
+                    .{ .ctx = routed, .func = provisionedAcrossGroupsFanoutCallback },
+                    routed.catalog,
+                    fusion_worker_ctx.worker(),
+                    group_ids,
+                    table_name,
+                    base_req,
+                    .stale,
+                ) catch |err| return normalizeDistributedQueryOperationalError(err);
+            } else queryProvisionedAcrossGroups(routed, alloc, group_ids, deferGraphMetricForFusedRelation(base_req), table_name, .stale) catch |err| switch (err) {
+                error.ResidentDbRetryRequired => {
+                    prepared.releaseActivity();
+                    try routed.prepareResidentGroupsForReadRetry(alloc, table_name, group_ids);
+                    return err;
+                },
+                else => return err,
+            };
             defer merged.deinit();
+            try checkQueryDeadline(base_req);
             var match_anchor_generations: []?u64 = &.{};
             defer if (match_anchor_generations.len > 0) alloc.free(match_anchor_generations);
             var match_anchor_pager: ProvisionedMatchAnchorPager = undefined;
@@ -5622,7 +5702,7 @@ pub const ProvisionedTableReadSource = struct {
                 };
                 match_anchor_source = .{ .paged = .{ .ctx = &match_anchor_pager, .fetch_fn = ProvisionedMatchAnchorPager.fetch } };
             }
-            const graph_req = requestWithResultIdentityGeneration(req, merged);
+            const graph_req = requestWithResultIdentityGeneration(if (fused_base or fused_selection or req.relation_aggregation_sources.fused) distributed_graph_retrievers.postFusionRequest(req) else req, merged);
 
             var meta: query_api.QueryResponseMeta = .{
                 .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
@@ -5680,7 +5760,7 @@ pub const ProvisionedTableReadSource = struct {
             return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, graph_req, meta, merged, delivery);
         }
         const collection_req = aggregationOnlyCollectionRequest(req);
-        const search_req = graphScopedSearchRequest(decisionCollectionRequest(collection_req orelse req), group_ids.len, table_name, routed.io_impl);
+        const search_req = graphScopedSearchRequest(decisionCollectionRequest(deferGraphMetricForFusedRelation(collection_req orelse req)), group_ids.len, table_name, routed.io_impl);
         var merged = queryProvisionedAcrossGroups(routed, alloc, group_ids, search_req, table_name, .stale) catch |err| switch (err) {
             error.ResidentDbRetryRequired => {
                 prepared.releaseActivity();
@@ -5689,8 +5769,8 @@ pub const ProvisionedTableReadSource = struct {
             },
             else => return err,
         };
-        try checkQueryDeadline(req);
         defer merged.deinit();
+        try checkQueryDeadline(req);
         var meta: query_api.QueryResponseMeta = .{
             .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
             .shard_count = logical_shard_count,
@@ -5708,14 +5788,12 @@ pub const ProvisionedTableReadSource = struct {
         };
         if (collection_req != null) discardAggregationOnlyHits(&merged);
         try checkQueryDeadline(req);
-        try applyQueryPostProcessing(
-            alloc,
-            req,
-            &merged,
-            &meta,
-            routed.managedReadRuntimeConfig().forTable(table_name),
-        );
-        return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, req, meta, merged, delivery);
+        const response_req = if (req.relation_aggregation_sources.fused or distributed_graph_retrievers.requiresGroupedSelectionFusion(group_ids.len, search_req))
+            distributed_graph_retrievers.postFusionRequest(req)
+        else
+            req;
+        try applyQueryPostProcessing(alloc, response_req, &merged, &meta, routed.managedReadRuntimeConfig().forTable(table_name));
+        return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, response_req, meta, merged, delivery);
     }
 
     /// Runtime transforms and cross-table aggregates remain coordinator-owned.
@@ -5723,6 +5801,8 @@ pub const ProvisionedTableReadSource = struct {
     /// under one read lease, before its captured generation is released.
     fn queryRequiresCoordinatorFinalization(req: db_mod.types.SearchRequest) bool {
         return req.evaluation_limit > 0 or req.reranker != null or req.pruner != null or
+            // Aggregations over a named relation run after post-processing.
+            req.relation_aggregations_json.len != 0 or
             // The coordinator verifies final scalar delivery receipts even
             // when a physical owner already evaluated the pure projection.
             req.field_projection_json.len != 0 or
@@ -7063,6 +7143,8 @@ pub const HostedProvisionedTableReadSource = struct {
             .reranker_runtime = self.reranker_runtime,
             .remote_content = self.remote_content,
             .remote_capability_cache = self.remote_capability_cache,
+            .graph_metric_scores = .{ .ctx = @constCast(self), .read = readHostedGraphMetricScores },
+            .relation_aggregations = .{ .ctx = @constCast(self), .read = readHostedRelationAggregations },
         };
     }
 
@@ -8329,10 +8411,17 @@ pub const HostedProvisionedTableReadSource = struct {
         }
         try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, self.catalog, table_name, group_ids.len);
         try rejectUnsupportedGraphQueryMode(group_ids.len, req);
+        // See the provisioned path: resolve `reachable` across groups first.
+        var reachable_rewrite: distributed_reachable.Rewrite = .{};
+        defer reachable_rewrite.deinit(alloc);
+        if (group_ids.len > 1 and distributed_reachable.requestHasLeaf(req)) {
+            reachable_rewrite = distributed_reachable.resolve(alloc, self.catalog, hostedGraphWorker(self), table_name, &req, consistency) catch |err| return normalizeDistributedQueryOperationalError(err);
+        }
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         // Coordinator-owned transforms always use raw retrieval below. Do not
         // resolve the same carrier once here and again for that retrieval.
+        try rejectPreRerankHitGraph(req);
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return null;
             defer route.deinit(alloc);
@@ -8348,11 +8437,54 @@ pub const HostedProvisionedTableReadSource = struct {
                 return try queryResponseRemote(self.internalExecutor(), alloc, route.remote.base_uri, group_ids[0], table_name, graphScopedSearchRequest(req, group_ids.len, table_name, self.io_impl));
         }
 
+        if (distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, req) and !requiresDistributedGraphCoordinator(group_ids.len, req)) {
+            const worker = hostedGraphWorker(self);
+            var merged = distributed_graph_retrievers.executeCoordinatorFusion(
+                alloc,
+                .{ .ctx = self, .func = hostedAcrossGroupsFanoutCallback },
+                self.catalog,
+                worker,
+                group_ids,
+                table_name,
+                req,
+                consistency,
+            ) catch |err| return normalizeDistributedQueryOperationalError(err);
+            defer merged.deinit();
+            try checkQueryDeadline(req);
+            const stamped_req = requestWithResultIdentityGeneration(distributed_graph_retrievers.postFusionRequest(req), merged);
+            var meta: query_api.QueryResponseMeta = .{
+                .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
+                .shard_count = logical_shard_count,
+                .merged = true,
+            };
+            defer meta.deinit(alloc);
+            try applyHostedProvisionedQueryAggregations(self, alloc, group_ids, table_name, stamped_req, &merged, &meta, null, null, consistency);
+            try checkQueryDeadline(stamped_req);
+            try applyQueryPostProcessing(alloc, stamped_req, &merged, &meta, self.managedReadRuntimeConfig().forTable(table_name));
+            return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, stamped_req, meta, merged, delivery);
+        }
+
         if (requiresDistributedGraphCoordinator(group_ids.len, req)) {
             const base_req = graphCoordinatorBaseRequest(req);
-            var merged = try queryHostedAcrossGroups(self, alloc, group_ids, base_req, table_name, consistency);
-            try checkQueryDeadline(base_req);
+            // Several ranked lists fuse once, globally, before graph operations
+            // read the result.
+            const fused_base = distributed_graph_retrievers.requiresCoordinatorFusion(group_ids.len, base_req);
+            const fused_selection = distributed_graph_retrievers.requiresGroupedSelectionFusion(group_ids.len, base_req);
+            var merged = if (fused_base)
+                distributed_graph_retrievers.executeCoordinatorFusion(
+                    alloc,
+                    .{ .ctx = self, .func = hostedAcrossGroupsFanoutCallback },
+                    self.catalog,
+                    hostedGraphWorker(self),
+                    group_ids,
+                    table_name,
+                    base_req,
+                    consistency,
+                ) catch |err| return normalizeDistributedQueryOperationalError(err)
+            else
+                try queryHostedAcrossGroups(self, alloc, group_ids, deferGraphMetricForFusedRelation(base_req), table_name, consistency);
             defer merged.deinit();
+            try checkQueryDeadline(base_req);
             var match_anchor_generations: []?u64 = &.{};
             defer if (match_anchor_generations.len > 0) alloc.free(match_anchor_generations);
             var match_anchor_pager: HostedMatchAnchorPager = undefined;
@@ -8369,7 +8501,7 @@ pub const HostedProvisionedTableReadSource = struct {
                 };
                 match_anchor_source = .{ .paged = .{ .ctx = &match_anchor_pager, .fetch_fn = HostedMatchAnchorPager.fetch } };
             }
-            const graph_req = requestWithResultIdentityGeneration(req, merged);
+            const graph_req = requestWithResultIdentityGeneration(if (fused_base or fused_selection or req.relation_aggregation_sources.fused) distributed_graph_retrievers.postFusionRequest(req) else req, merged);
 
             var meta: query_api.QueryResponseMeta = .{
                 .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
@@ -8400,10 +8532,10 @@ pub const HostedProvisionedTableReadSource = struct {
             return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, graph_req, meta, merged, delivery);
         }
         const collection_req = aggregationOnlyCollectionRequest(req);
-        const search_req = graphScopedSearchRequest(decisionCollectionRequest(collection_req orelse req), group_ids.len, table_name, self.io_impl);
+        const search_req = graphScopedSearchRequest(decisionCollectionRequest(deferGraphMetricForFusedRelation(collection_req orelse req)), group_ids.len, table_name, self.io_impl);
         var merged = try queryHostedAcrossGroups(self, alloc, group_ids, search_req, table_name, consistency);
-        try checkQueryDeadline(req);
         defer merged.deinit();
+        try checkQueryDeadline(req);
         var meta: query_api.QueryResponseMeta = .{
             .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
             .shard_count = logical_shard_count,
@@ -8414,8 +8546,12 @@ pub const HostedProvisionedTableReadSource = struct {
         try applyHostedProvisionedQueryAggregations(self, alloc, group_ids, table_name, search_req, &merged, &meta, null, null, consistency);
         if (collection_req != null) discardAggregationOnlyHits(&merged);
         try checkQueryDeadline(req);
-        try applyQueryPostProcessing(alloc, req, &merged, &meta, self.managedReadRuntimeConfig().forTable(table_name));
-        return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, req, meta, merged, delivery);
+        const response_req = if (req.relation_aggregation_sources.fused or distributed_graph_retrievers.requiresGroupedSelectionFusion(group_ids.len, search_req))
+            distributed_graph_retrievers.postFusionRequest(req)
+        else
+            req;
+        try applyQueryPostProcessing(alloc, response_req, &merged, &meta, self.managedReadRuntimeConfig().forTable(table_name));
+        return try query_api.encodeQueryResponsesWithDelivery(alloc, table_name, response_req, meta, merged, delivery);
     }
 
     fn preflightQuery(
@@ -9705,22 +9841,25 @@ fn decisionCollectionRequest(req: db_mod.types.SearchRequest) db_mod.types.Searc
         copy.limit = req.evaluation_limit;
         copy.offset = 0;
         copy.count_only = false;
+    } else if (req.relationAggregationsNeedWindow() and req.reranker == null and req.pruner == null and req.graph_metric_rerank == null) {
+        // Aggregations read the candidate window; post-processing pages it.
+        copy.limit = distributedSearchShardLimit(req);
+        copy.offset = 0;
     }
     return copy;
 }
 
+fn deferGraphMetricForFusedRelation(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
+    if (!req.relation_aggregation_sources.fused or req.graph_metric_rerank == null) return req;
+    var copy = req;
+    copy.limit = distributedSearchShardLimit(req);
+    copy.offset = 0;
+    copy.graph_metric_rerank = null;
+    return copy;
+}
+
 fn distributedSearchShardLimit(req: db_mod.types.SearchRequest) u32 {
-    if (req.hasHitEvaluation()) return req.evaluation_limit;
-    if (req.graph_metric_rerank) |rerank| {
-        return db_mod.types.graphMetricRerankCandidateCount(rerank, req.offset, req.limit);
-    }
-    if (req.reranker) |reranker| {
-        if (reranker.candidate_count) |candidate_count| return candidate_count;
-        return req.limit +| req.offset;
-    }
-    if (req.search_after.len > 0 or req.search_before.len > 0) return req.limit;
-    const shard_limit = req.limit +| req.offset;
-    return if (shard_limit == 0) req.limit else shard_limit;
+    return distributed_graph_retrievers.control_contract.distributedShardLimit(req);
 }
 
 const DistributedCoordinatorPaging = struct {
@@ -9732,7 +9871,7 @@ const DistributedCoordinatorPaging = struct {
 /// Graph-metric reranking is computed against shard-local published vectors,
 /// then merged by final score using the caller's page at the coordinator.
 fn distributedCoordinatorPaging(req: db_mod.types.SearchRequest) DistributedCoordinatorPaging {
-    if (req.hasHitEvaluation() or req.reranker != null or req.pruner != null) return .{
+    if (req.hasHitEvaluation() or req.reranker != null or req.pruner != null or req.relationAggregationsNeedWindow()) return .{
         .offset = 0,
         .limit = distributedSearchShardLimit(req),
     };
@@ -10335,6 +10474,12 @@ fn mergeSearchResultsWithTableRuntimeSchema(
 ) !db_mod.types.SearchResult {
     const runtime_schema = try queryMergeRuntimeSchemaAlloc(alloc, catalog, table_name);
     defer if (runtime_schema) |schema| storage_schema.freeSchema(alloc, schema);
+    if (req.fusion_union) {
+        // Keep every shard's candidates; the coordinator fuses them itself.
+        var total: usize = 0;
+        for (shard_results) |result| total +|= result.hits.len;
+        return try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, shard_results, 0, @intCast(@min(total, std.math.maxInt(u32))), runtime_schema);
+    }
     return try query_api.mergeSearchResultsWithRuntimeSchema(alloc, req, shard_results, offset, limit, runtime_schema);
 }
 
@@ -10716,6 +10861,35 @@ fn graphScopedSearchRequest(
     return scoped;
 }
 
+/// Type-erases `queryProvisionedAcrossGroups` for
+/// `distributed_graph_retrievers.AcrossGroupsFanout`, which runs several
+/// internal single-list fanouts without knowing which table-read source
+/// owns the request.
+fn provisionedAcrossGroupsFanoutCallback(
+    ctx: ?*anyopaque,
+    alloc: std.mem.Allocator,
+    group_ids: []const u64,
+    req: db_mod.types.SearchRequest,
+    table_name: []const u8,
+    consistency: raft_mod.ReadConsistency,
+) anyerror!db_mod.types.SearchResult {
+    const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ctx.?));
+    return queryProvisionedAcrossGroups(self, alloc, group_ids, req, table_name, consistency);
+}
+
+/// Hosted counterpart of `provisionedAcrossGroupsFanoutCallback`.
+fn hostedAcrossGroupsFanoutCallback(
+    ctx: ?*anyopaque,
+    alloc: std.mem.Allocator,
+    group_ids: []const u64,
+    req: db_mod.types.SearchRequest,
+    table_name: []const u8,
+    consistency: raft_mod.ReadConsistency,
+) anyerror!db_mod.types.SearchResult {
+    const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ctx.?));
+    return queryHostedAcrossGroups(self, alloc, group_ids, req, table_name, consistency);
+}
+
 fn requiresDistributedGraphCoordinator(
     group_count: usize,
     req: db_mod.types.SearchRequest,
@@ -10773,6 +10947,20 @@ fn rejectUnsupportedGraphQueryMode(
     }
 }
 
+/// A graph operation on `$hits` reads the final page, after the coordinator
+/// reranks and evaluates. The coordinator runs every graph query type the
+/// cross-range executor supports there; the rest would run inside the shard
+/// search, before reranking, and read the fused page instead. Refuse that
+/// combination rather than answer from the wrong set.
+fn rejectPreRerankHitGraph(req: db_mod.types.SearchRequest) !void {
+    if (req.graph_queries.len == 0 or distributed_graph.supportsCrossRange(req)) return;
+    if (req.reranker == null and req.evaluation_limit == 0 and req.pruner == null) return;
+    for (req.graph_queries) |graph_query| switch (graph_query.query.start_nodes) {
+        .result_ref => |ref| if (std.mem.eql(u8, ref.ref, "$query_results")) return error.UnsupportedQueryRequest,
+        else => {},
+    };
+}
+
 fn graphRequestHasQualifiedIdentity(req: db_mod.types.SearchRequest) bool {
     for (req.graph_queries) |graph_query| {
         if (selectorHasQualifiedIdentity(graph_query.query.start_nodes)) return true;
@@ -10816,7 +11004,7 @@ fn selectorHasQualifiedIdentity(selector: graph_query_mod.NodeSelector) bool {
 /// positive costs one authoritative capture, while a false negative could mix
 /// table generations across a distributed join.
 fn requiresAuthoritativeRoutingSession(req: db_mod.types.SearchRequest) bool {
-    if (req.graph_queries.len != 0) return true;
+    if (req.graph_queries.len != 0 or req.graph_retrievers.len != 0 or distributed_reachable.requestHasLeaf(req)) return true;
     return std.mem.indexOf(u8, req.aggregations_json, "\"algebraic_join\"") != null;
 }
 
@@ -11884,6 +12072,132 @@ fn hydrateHostedHierarchyNavigationHits(
     try checkQueryDeadline(req);
 }
 
+/// The request that reads published graph metric scores for a window: the
+/// window's own ids, blended with the stage's metric so each shard reports
+/// every node's score in its score details.
+fn graphMetricScoreRequest(req: db_mod.types.SearchRequest, ids: []const []const u8) db_mod.types.SearchRequest {
+    var rerank = req.graph_metric_rerank.?;
+    rerank.candidate_count = @intCast(ids.len);
+    return .{
+        .filter_doc_ids = ids,
+        .filter_doc_ids_positive = true,
+        .graph_metric_rerank = rerank,
+        .limit = @intCast(ids.len),
+        .include_stored = false,
+        .identity_read_generation = req.identity_read_generation,
+        .execution_deadline_ns = req.execution_deadline_ns,
+        .cancellation = req.cancellation,
+    };
+}
+
+/// One aggregation read over a relation's members: the members' documents,
+/// read exactly as the request reads its own, with the ordinary engine.
+fn relationAggregationRequest(req: db_mod.types.SearchRequest, ids: []const []const u8, aggregations_json: []const u8) db_mod.types.SearchRequest {
+    return .{
+        .query = if (ids.len == 0) .{ .match_none = {} } else .match_all,
+        .filter_doc_ids = ids,
+        .filter_doc_ids_positive = true,
+        .aggregations_json = aggregations_json,
+        .limit = 0,
+        .include_stored = false,
+        .authorization_filter_query_json = req.authorization_filter_query_json,
+        .privacy_policy_version = req.privacy_policy_version,
+        .identity_read_generation = req.identity_read_generation,
+        .execution_deadline_ns = req.execution_deadline_ns,
+        .cancellation = req.cancellation,
+    };
+}
+
+fn readProvisionedRelationAggregations(ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, base: *const db_mod.types.SearchResult, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
+    const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ctx));
+    const group_ids = try table_catalog.resolveGroupsForSpan(alloc, self.catalog, table_name, "", "");
+    defer alloc.free(group_ids);
+    const aggregation_req = relationAggregationRequest(requestWithResultIdentityGeneration(req, base.*), ids, aggregations_json);
+    const shard_generations = if (base.shard_identity_read_generations.len != 0)
+        try distributedIdentityGenerationsForGroupsAlloc(alloc, group_ids, base.*)
+    else if (group_ids.len == 1 and aggregation_req.identity_read_generation != null)
+        null
+    else
+        return error.UnsupportedQueryRequest;
+    defer if (shard_generations) |generations| alloc.free(generations);
+    var result = try queryProvisionedAcrossGroupsAtGenerations(self, alloc, group_ids, aggregation_req, table_name, .stale, shard_generations);
+    defer result.deinit();
+    var meta: query_api.QueryResponseMeta = .{};
+    defer meta.deinit(alloc);
+    try applyProvisionedQueryAggregations(self, alloc, group_ids, table_name, aggregation_req, &result, &meta, null, null, .stale);
+    const out = meta.aggregation_results;
+    meta.aggregation_results = &.{};
+    return out;
+}
+
+fn readHostedRelationAggregations(ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, base: *const db_mod.types.SearchResult, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult {
+    const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ctx));
+    const group_ids = try table_catalog.resolveGroupsForSpan(alloc, self.catalog, table_name, "", "");
+    defer alloc.free(group_ids);
+    const aggregation_req = relationAggregationRequest(requestWithResultIdentityGeneration(req, base.*), ids, aggregations_json);
+    const shard_generations = if (base.shard_identity_read_generations.len != 0)
+        try distributedIdentityGenerationsForGroupsAlloc(alloc, group_ids, base.*)
+    else if (group_ids.len == 1 and aggregation_req.identity_read_generation != null)
+        null
+    else
+        return error.UnsupportedQueryRequest;
+    defer if (shard_generations) |generations| alloc.free(generations);
+    var result = try queryHostedAcrossGroupsAtGenerations(self, alloc, group_ids, aggregation_req, table_name, .stale, shard_generations);
+    defer result.deinit();
+    var meta: query_api.QueryResponseMeta = .{};
+    defer meta.deinit(alloc);
+    try applyHostedProvisionedQueryAggregations(self, alloc, group_ids, table_name, aggregation_req, &result, &meta, null, null, .stale);
+    const out = meta.aggregation_results;
+    meta.aggregation_results = &.{};
+    return out;
+}
+
+fn graphMetricScoresFromHits(alloc: std.mem.Allocator, ids: []const []const u8, hits: []const db_mod.types.SearchHit) !query_post_processing.GraphMetricScores {
+    var by_id: std.StringHashMapUnmanaged(*const db_mod.types.GraphMetricRerankScoreDetails) = .empty;
+    defer by_id.deinit(alloc);
+    var generation: u64 = 0;
+    for (hits) |*hit| {
+        const details = if (hit.score_details) |*value| value else continue;
+        generation = @max(generation, details.published_generation);
+        try by_id.put(alloc, hit.id, details);
+    }
+    const scores = try alloc.alloc(?f64, ids.len);
+    for (ids, scores) |id, *score| {
+        score.* = if (by_id.get(id)) |details| details.metric_score else null;
+    }
+    return .{ .scores = scores, .published_generation = generation };
+}
+
+fn readProvisionedGraphMetricScores(ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, base: *const db_mod.types.SearchResult, ids: []const []const u8) anyerror!query_post_processing.GraphMetricScores {
+    const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ctx));
+    const group_ids = try table_catalog.resolveGroupsForSpan(alloc, self.catalog, table_name, "", "");
+    defer alloc.free(group_ids);
+    const generations = if (base.shard_identity_read_generations.len > 0) try distributedIdentityGenerationsForGroupsAlloc(alloc, group_ids, base.*) else null;
+    defer if (generations) |value| alloc.free(value);
+    const read_req = graphMetricScoreRequest(requestWithResultIdentityGeneration(req, base.*), ids);
+    var result = try queryProvisionedAcrossGroupsAtGenerations(self, alloc, group_ids, read_req, table_name, .stale, generations);
+    defer result.deinit();
+    var scores = try graphMetricScoresFromHits(alloc, ids, result.hits);
+    scores.status = result.graph_metric_rerank_status;
+    result.graph_metric_rerank_status = null;
+    return scores;
+}
+
+fn readHostedGraphMetricScores(ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, base: *const db_mod.types.SearchResult, ids: []const []const u8) anyerror!query_post_processing.GraphMetricScores {
+    const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ctx));
+    const group_ids = try table_catalog.resolveGroupsForSpan(alloc, self.catalog, table_name, "", "");
+    defer alloc.free(group_ids);
+    const generations = if (base.shard_identity_read_generations.len > 0) try distributedIdentityGenerationsForGroupsAlloc(alloc, group_ids, base.*) else null;
+    defer if (generations) |value| alloc.free(value);
+    const read_req = graphMetricScoreRequest(requestWithResultIdentityGeneration(req, base.*), ids);
+    var result = try queryHostedAcrossGroupsAtGenerations(self, alloc, group_ids, read_req, table_name, .stale, generations);
+    defer result.deinit();
+    var scores = try graphMetricScoresFromHits(alloc, ids, result.hits);
+    scores.status = result.graph_metric_rerank_status;
+    result.graph_metric_rerank_status = null;
+    return scores;
+}
+
 fn queryProvisionedAcrossGroups(
     self: *ProvisionedTableReadSource,
     alloc: std.mem.Allocator,
@@ -12052,7 +12366,10 @@ fn queryProvisionedAcrossGroupsAtGenerations(
         }
         member_req = admittedMemberRequest(req, authorized);
     };
-    var selected = try queryProvisionedAcrossGroupsPhase(self, alloc, group_ids, member_req, table_name, consistency, distributed_text_stats, false, required_identity_generations, selected_generations);
+    var selected = if (distributed_graph_retrievers.requiresGroupedSelectionFusion(group_ids.len, member_req)) fused: {
+        var worker_ctx = ProvisionedGraphWorkerContext.init(self);
+        break :fused try groupedSelectionFusion(ProvisionedTableReadSource, queryProvisionedAcrossGroupsPhase, self, worker_ctx.worker(), alloc, group_ids, member_req, table_name, consistency, distributed_text_stats, required_identity_generations, selected_generations);
+    } else try queryProvisionedAcrossGroupsPhase(self, alloc, group_ids, member_req, table_name, consistency, distributed_text_stats, false, required_identity_generations, selected_generations);
     errdefer selected.deinit();
     if (req.hierarchy_children != null) {
         if (req.include_stored) try hydrateProvisionedHierarchyNavigationHits(self, alloc, table_name, req, &selected, consistency);
@@ -12232,7 +12549,10 @@ fn queryHostedAcrossGroupsAtGenerations(
         }
         member_req = admittedMemberRequest(req, authorized);
     };
-    var selected = try queryHostedAcrossGroupsPhase(active_self, alloc, group_ids, member_req, table_name, consistency, distributed_text_stats, false, required_identity_generations, selected_generations);
+    var selected = if (distributed_graph_retrievers.requiresGroupedSelectionFusion(group_ids.len, member_req))
+        try groupedSelectionFusion(HostedProvisionedTableReadSource, queryHostedAcrossGroupsPhase, active_self, hostedGraphWorker(active_self), alloc, group_ids, member_req, table_name, consistency, distributed_text_stats, required_identity_generations, selected_generations)
+    else
+        try queryHostedAcrossGroupsPhase(active_self, alloc, group_ids, member_req, table_name, consistency, distributed_text_stats, false, required_identity_generations, selected_generations);
     errdefer selected.deinit();
     if (req.hierarchy_children != null) {
         if (req.include_stored) try hydrateHostedHierarchyNavigationHits(active_self, alloc, table_name, req, &selected, consistency);
@@ -12270,6 +12590,61 @@ fn queryHostedAcrossGroupsAtGenerations(
         consistency,
     );
     return selected;
+}
+
+/// The selection phase of grouped hierarchy matches with several ranked
+/// lists: the parent-level lists fuse once, globally
+/// (`distributed_graph_retrievers.executeCoordinatorFusion`), over a union
+/// fanout that runs this source's own selection phase, so text statistics
+/// and the selected generations the expansion phase pins stay the same.
+fn groupedSelectionFusion(
+    comptime Source: type,
+    comptime phase: anytype,
+    source: *Source,
+    worker: distributed_graph.Worker,
+    alloc: std.mem.Allocator,
+    group_ids: []const u64,
+    req: db_mod.types.SearchRequest,
+    table_name: []const u8,
+    consistency: raft_mod.ReadConsistency,
+    distributed_text_stats: []const distributed_stats_mod.TextFieldStats,
+    required_identity_generations: ?[]const ?u64,
+    selected_generations: []?u64,
+) !db_mod.types.SearchResult {
+    const Context = struct {
+        source: *Source,
+        distributed_text_stats: []const distributed_stats_mod.TextFieldStats,
+        required_identity_generations: ?[]const ?u64,
+        selected_generations: []?u64,
+
+        fn call(
+            ctx: ?*anyopaque,
+            call_alloc: std.mem.Allocator,
+            call_groups: []const u64,
+            call_req: db_mod.types.SearchRequest,
+            call_table: []const u8,
+            call_consistency: raft_mod.ReadConsistency,
+        ) anyerror!db_mod.types.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return phase(self.source, call_alloc, call_groups, call_req, call_table, call_consistency, self.distributed_text_stats, false, self.required_identity_generations, self.selected_generations);
+        }
+    };
+    var context: Context = .{
+        .source = source,
+        .distributed_text_stats = distributed_text_stats,
+        .required_identity_generations = required_identity_generations,
+        .selected_generations = selected_generations,
+    };
+    return distributed_graph_retrievers.executeCoordinatorFusion(
+        alloc,
+        .{ .ctx = &context, .func = Context.call },
+        source.catalog,
+        worker,
+        group_ids,
+        table_name,
+        req,
+        consistency,
+    );
 }
 
 fn queryProvisionedAcrossGroupsPhase(
@@ -16075,6 +16450,7 @@ fn encodeQueryTextStatsRequest(alloc: std.mem.Allocator, req: db_mod.types.Searc
     stats_req.hierarchy_children = null;
     stats_req.hierarchy_grouped_matches = false;
     stats_req.hierarchy_group_level = .source;
+    stats_req.authorization_filter_query_json = "";
     const encoded_query = try encodeQueryRequest(alloc, stats_req);
     defer alloc.free(encoded_query);
     return try std.fmt.allocPrint(alloc, "{{\"query_request\":{s}}}", .{encoded_query});
@@ -16307,7 +16683,10 @@ fn parseAlgebraicPartialsResponse(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) ![]db_mod.algebraic.distributed.Partial {
-    var parsed = try std.json.parseFromSlice(AlgebraicPartialsResponseInput, alloc, body, .{});
+    var parsed = std.json.parseFromSlice(AlgebraicPartialsResponseInput, alloc, body, .{}) catch |err| switch (err) {
+        error.UnknownField, error.MissingField => return error.InvalidQueryRequest,
+        else => return err,
+    };
     defer parsed.deinit();
     const partials = try alloc.alloc(db_mod.algebraic.distributed.Partial, parsed.value.partials.len);
     var initialized: usize = 0;
@@ -16321,19 +16700,14 @@ fn parseAlgebraicPartialsResponse(
     }
     for (parsed.value.partials, 0..) |partial, i| {
         const law_id = std.meta.stringToEnum(db_mod.algebraic.law.Id, partial.law) orelse return error.InvalidQueryRequest;
-        if ((partial.value == null) == (partial.value_base64 == null)) return error.InvalidQueryRequest;
         const canonical_axis = try alloc.dupe(u8, partial.canonical_axis);
         errdefer alloc.free(canonical_axis);
         const metric = try alloc.dupe(u8, partial.metric);
         errdefer alloc.free(metric);
-        const value = if (partial.value_base64) |encoded| blk: {
-            const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return error.InvalidQueryRequest;
-            const decoded = try alloc.alloc(u8, decoded_len);
-            errdefer alloc.free(decoded);
-            std.base64.standard.Decoder.decode(decoded, encoded) catch return error.InvalidQueryRequest;
-            break :blk decoded;
-        } else try alloc.dupe(u8, partial.value.?);
+        const len = std.base64.standard.Decoder.calcSizeForSlice(partial.value_base64) catch return error.InvalidQueryRequest;
+        const value = try alloc.alloc(u8, len);
         errdefer alloc.free(value);
+        std.base64.standard.Decoder.decode(value, partial.value_base64) catch return error.InvalidQueryRequest;
         partials[i] = .{
             .canonical_axis = canonical_axis,
             .metric = metric,
@@ -17521,6 +17895,7 @@ fn queryResponseRemote(
         req.native_query_cut = try cut.forGroup(group_id);
     };
     var client = http_client.ApiHttpClient.init(alloc, executor);
+    client.include_resolved_indexes = !req.omit_resolved_indexes;
     const prepared = try @import("prepared_query_routing.zig").encode(alloc, table_name, req);
     defer if (prepared) |value| alloc.free(value);
     client.prepared_query_routing = prepared;
@@ -17537,7 +17912,23 @@ fn queryResponseRemote(
     var result = if (vector_body != null)
         try client.fetchGroupVectorWorkerWithControl(base_uri, group_id, table_name, body, timeout_ms, cancellation_ptr)
     else
-        try client.fetchGroupQueryWithControl(base_uri, group_id, table_name, body, timeout_ms, cancellation_ptr);
+        client.fetchGroupQueryWithControl(base_uri, group_id, table_name, body, timeout_ms, cancellation_ptr) catch |err| retry: {
+            if (err != error.InvalidQueryRequest or !local_query_contract.hasPrincipalScopedValueVerification(req)) return err;
+            // Older owners reject the private field. The combined predicate
+            // stays in place and those owners can still use their index plan.
+            var legacy = req;
+            legacy.authorization_filter_query_json = "";
+            const legacy_body = try encodeQueryRequest(alloc, legacy);
+            defer alloc.free(legacy_body);
+            break :retry try client.fetchGroupQueryWithControl(
+                base_uri,
+                group_id,
+                table_name,
+                legacy_body,
+                try queryRemainingTimeoutMs(req),
+                cancellation_ptr,
+            );
+        };
     defer result.deinit(alloc);
     const owner = result.owner_allocator orelse alloc;
     const json = if (owner.ptr == alloc.ptr and owner.vtable == alloc.vtable) blk: {
@@ -17549,6 +17940,40 @@ fn queryResponseRemote(
         .json = json,
         .identity_read_generation = result.identity_read_generation,
     };
+}
+
+test "remote group query retains combined policy when an older owner rejects private verification metadata" {
+    const a = std.testing.allocator;
+    const policy =
+        \\{"term":{"path":"/tenant","value":"allowed"}}
+    ;
+    const Remote = struct {
+        calls: usize = 0,
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            var forwarded = try query_contract.parseQueryRequest(alloc, null, "docs", request.body);
+            defer forwarded.deinit(alloc);
+            try std.testing.expectEqualStrings(policy, forwarded.req.filter_query_json);
+            try std.testing.expect(forwarded.req.value_search_execution.allow_scan);
+            if (self.calls == 1) {
+                try std.testing.expectEqualStrings(policy, forwarded.req.authorization_filter_query_json);
+                return .{ .status = 400, .body = try alloc.dupe(u8, "InvalidQueryRequest") };
+            }
+            try std.testing.expectEqualStrings("", forwarded.req.authorization_filter_query_json);
+            return .{ .status = 200, .body = try alloc.dupe(u8, "{}") };
+        }
+    };
+    var remote: Remote = .{};
+    const transport: http_common.RequestExecutor = .{ .ptr = &remote, .vtable = &.{ .execute = Remote.execute } };
+    var result = try queryResponseRemote(transport, a, "http://native.test", 7, "docs", .{
+        .filter_query_json = policy,
+        .authorization_filter_query_json = policy,
+        .order_by = &.{.{ .field = "_id" }},
+        .value_search_execution = .{ .allow_scan = true },
+    });
+    defer result.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), remote.calls);
 }
 
 fn preflightRemote(
@@ -17572,6 +17997,8 @@ fn preflightRemote(
     const timeout_ms = try queryRemainingTimeoutMs(req);
     var cancellation = queryRequestCancellation(req);
     const cancellation_ptr = if (req.cancellation != null) &cancellation else null;
+    // Preflight estimates the combined predicate without executing verification.
+    req.authorization_filter_query_json = "";
     const body = try encodeQueryRequest(alloc, req);
     defer alloc.free(body);
     var summary = try client.fetchGroupQueryPreflightWithControl(base_uri, group_id, table_name, body, max_work, timeout_ms, cancellation_ptr);
@@ -24318,6 +24745,10 @@ fn consumerTests() type {
                 8001,
             );
             try std.testing.expect(related_namespace.eql(.{ .table_id = 9, .shard_id = 8001, .range_id = 31 }));
+            try std.testing.expectError(
+                error.RouteIdentityNotPinned,
+                table_catalog.validateCatalogRouteFenceUntil(std.testing.allocator, pinned_source, "related", fence, null),
+            );
             try std.testing.expectEqual(@as(usize, 2), stale.admin_calls);
         }
 
@@ -25910,12 +26341,17 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("document_text", owned.req.full_text_queries[0].index_name);
             try std.testing.expectEqualStrings("singularity", owned.req.full_text_queries[0].query.match.text);
 
-            var unsupported = named;
-            unsupported[0].name = "$custom_results";
-            try std.testing.expectError(
-                error.UnsupportedQueryRequest,
-                encodeQueryRequest(alloc, .{ .full_text_queries = &unsupported }),
-            );
+            // A retriever's own name travels with its list, since fusion
+            // weights and graph references name it.
+            var retriever = named;
+            retriever[0].name = "keywords";
+            const encoded_retriever = try encodeQueryRequest(alloc, .{ .full_text_queries = &retriever });
+            defer alloc.free(encoded_retriever);
+            var owned_retriever = try query_contract.parsePublicQueryRequest(alloc, null, "files", encoded_retriever);
+            defer owned_retriever.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 1), owned_retriever.req.full_text_queries.len);
+            try std.testing.expectEqualStrings("keywords", owned_retriever.req.full_text_queries[0].name);
+            try std.testing.expectEqualStrings("document_text", owned_retriever.req.full_text_queries[0].index_name);
         }
 
         test "encode query request rejects invalid public phrase geo and ip values" {
@@ -27353,6 +27789,19 @@ fn consumerTests() type {
             try std.testing.expectError(error.InvalidQueryRequest, parseTextStatsRequest(alloc, "docs", mismatched_envelope_generation));
         }
 
+        test "algebraic partial response base64 matches the released v0.3.8 sum" {
+            const a = std.testing.allocator;
+            const released = @embedFile("testdata/v038_algebraic_partials.json");
+            const partials = try parseAlgebraicPartialsResponse(a, released);
+            defer db_mod.algebraic.distributed.freePartials(a, partials);
+            try std.testing.expectEqual(@as(usize, 1), partials.len);
+            try std.testing.expectEqualStrings("all_sum", partials[0].metric);
+            try std.testing.expectEqualStrings("10", partials[0].value);
+            const encoded = try encodeAlgebraicPartialsResponse(a, partials);
+            defer a.free(encoded);
+            try std.testing.expectEqualSlices(u8, released, encoded);
+        }
+
         test "algebraic partial response base64 round trips binary values" {
             const alloc = std.testing.allocator;
             const raw = [_]u8{ 0, 1, 2, 127, 128, 255 };
@@ -27372,12 +27821,10 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), decoded.len);
             try std.testing.expectEqualSlices(u8, raw[0..], decoded[0].value);
 
-            const legacy = try parseAlgebraicPartialsResponse(
-                alloc,
+            for ([_][]const u8{
                 "{\"partials\":[{\"canonical_axis\":\"axis\",\"law\":\"count\",\"value\":\"1\"}]}",
-            );
-            defer db_mod.algebraic.distributed.freePartials(alloc, legacy);
-            try std.testing.expectEqualStrings("1", legacy[0].value);
+                "{\"partials\":[{\"canonical_axis\":\"axis\",\"law\":\"count\",\"value_base64\":\"?===\"}]}",
+            }) |invalid| try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsResponse(alloc, invalid));
         }
 
         test "algebraic partial request preserves planner-owned materialization tensor programs" {
@@ -27417,7 +27864,7 @@ fn consumerTests() type {
             parsed.tensor_access_paths[0].law_ids[0] = .count;
             try std.testing.expectError(error.InvalidQueryRequest, validateAlgebraicProgramPartialsProof(alloc, parsed.tensor_access_paths, &parsed.tensor_program.?));
             parsed.tensor_access_paths[0].law_ids[0] = .sum;
-            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(alloc, "{\"index_name\":\"alg\",\"materializations\":[\"sum_by_customer\"]}"));
+            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(alloc, "{\"index_name\":\"alg\",\"materializations\":[\"sum_by_customer\"]}"));
         }
 
         test "algebraic partial request rejects legacy cardinality bodies" {
@@ -27437,6 +27884,10 @@ fn consumerTests() type {
             try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
                 alloc,
                 "{\"index_name\":\"alg\",\"histogram_cardinality\":{\"aggregation_name\":\"x\",\"field\":\"amount\",\"kind\":\"numeric\",\"interval\":10,\"children\":[]}}",
+            ));
+            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
+                alloc,
+                "{\"tensor_access_paths\":[],\"tensor_exprs\":[],\"cardinality\":null}",
             ));
         }
 
@@ -28755,6 +29206,26 @@ fn consumerTests() type {
             req.graph_table_read_authorizer = null;
             try std.testing.expect(!requiresDistributedGraphCoordinator(1, req));
             try std.testing.expect(requiresDistributedGraphCoordinator(2, req));
+        }
+
+        test "graph retrievers require the distributed coordinator only past one group" {
+            const retrievers = [_]db_mod.types.NamedGraphRetriever{.{
+                .name = "near",
+                .start_set = "$full_text_results",
+                .query = .{
+                    .query_type = .traverse,
+                    .index_name = "graph_idx",
+                    .start_nodes = .{ .result_ref = .{ .ref = "$query_results" } },
+                },
+            }};
+            const req = db_mod.types.SearchRequest{ .graph_retrievers = &retrievers };
+
+            try std.testing.expect(!distributed_graph_retrievers.requiresCoordinatorFusion(1, req));
+            try std.testing.expect(distributed_graph_retrievers.requiresCoordinatorFusion(2, req));
+            try std.testing.expect(distributed_graph_retrievers.requiresCoordinatorFusion(3, req));
+
+            const no_retrievers = db_mod.types.SearchRequest{};
+            try std.testing.expect(!distributed_graph_retrievers.requiresCoordinatorFusion(3, no_retrievers));
         }
 
         test "single-group graph requests carry the complete-snapshot execution scope" {
@@ -38594,4 +39065,8 @@ test "time series owner envelopes retain budgets without native cuts" {
     try std.testing.expect(parsed.value.timeout_ms != null);
     try std.testing.expect(parsed.value.timeout_ms.? > 0 and parsed.value.timeout_ms.? <= 5000);
     try std.testing.expectError(error.Timeout, temporalOwnerBody(a, "readings", .{ .execution_deadline_ns = 0 }, 7, null));
+}
+
+test {
+    _ = distributed_reachable;
 }

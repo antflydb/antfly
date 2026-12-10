@@ -1,0 +1,14 @@
+configuration,first_difference_from_pinned,matched_positions,total_positions,first_difference_rank_on_own_prefix,margin_to_pinned_argmax
+frozen-long-native,18,24,512,2,0.01411819
+exact-exact-blas-grouped-blas-grouped-0,18,32,96,,
+exact-exact-flash-lt-1,37,36,96,,
+exact-exact-lt-lt-0,18,24,96,,
+exact-fast-blas-grouped-blas-grouped-0,18,77,96,,
+exact-fast-flash-lt-1,18,32,96,,
+exact-fast-lt-lt-0,18,77,96,,
+fast-exact-blas-grouped-blas-grouped-0,18,24,96,,
+fast-exact-flash-lt-1,18,24,96,,
+fast-exact-lt-lt-0,18,24,96,,
+fast-fast-blas-grouped-blas-grouped-0,18,77,96,,
+fast-fast-flash-lt-1,18,24,96,,
+fast-fast-lt-lt-0,18,24,96,,

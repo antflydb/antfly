@@ -15,7 +15,7 @@
 // Dev-only generated kernel candidate from graph/quant_kernel_compiler.zig.
 // plan_id=cuda/q4_k/rows_2_8/bias_gelu/small_batch
 // kernel_id=antfly_q4_k_small_batch_bias_gelu_f32_v1
-// production_baseline=termite_linear_q4_k_bias_gelu_f32_tile4_r2
+// production_baseline=antfly_linear_q4_k_bias_gelu_f32_tile4_r2
 // production_enabled=false
 // Not compiled into production artifacts until correctness and benchmark gates
 // beat the handwritten CUDA baseline.

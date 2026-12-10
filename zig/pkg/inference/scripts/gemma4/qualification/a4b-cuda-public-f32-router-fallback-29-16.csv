@@ -1,0 +1,2 @@
+output_tokens,rep,engine,wall_s,load_ms,prefill_ms,decode_ms,source_load_ms,samples,int32le_sha256
+16,0,native,3.57338,2810,86,201,829.859,28,bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd

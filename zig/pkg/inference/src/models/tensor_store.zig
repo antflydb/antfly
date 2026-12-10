@@ -343,6 +343,34 @@ pub const TensorStore = struct {
         return store.rawData();
     }
 
+    pub fn ggufMappedArtifactBytes(self: TensorStore) ?[]const u8 {
+        if (self.vtable != &GgufStore.vtable) return null;
+        const store: *const GgufStore = @ptrCast(@alignCast(self.ptr));
+        return if (store.mmap_region) |mapping| mapping.data else null;
+    }
+
+    /// Borrow the canonical decoder mapping and its open descriptor together.
+    /// A projector-backed store still keeps the two GGUF files independent.
+    pub fn primaryGgufMapping(self: TensorStore) ?struct { bytes: []const u8, fd: std.posix.fd_t } {
+        const primary = if (self.vtable == &CompositeProjectorStore.vtable) blk: {
+            const composite: *CompositeProjectorStore = @ptrCast(@alignCast(self.ptr));
+            break :blk composite.primary.tensorStore();
+        } else self;
+        return .{
+            .bytes = primary.ggufMappedArtifactBytes() orelse return null,
+            .fd = primary.streamedGgufDescriptor() orelse return null,
+        };
+    }
+
+    /// Borrow the opened GGUF on supported hosts for positional reads of streamed
+    /// weights. The descriptor has the same lifetime and identity as the map.
+    pub fn streamedGgufDescriptor(self: TensorStore) ?std.posix.fd_t {
+        if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return null;
+        if (self.vtable != &GgufStore.vtable) return null;
+        const store: *const GgufStore = @ptrCast(@alignCast(self.ptr));
+        return if (store.mmap_region) |mapping| mapping.fd else null;
+    }
+
     pub const NativeQuantizedSource = struct {
         tensor_type: gguf_mod.tensor_types.TensorType,
         raw_bytes: []const u8,
@@ -1593,7 +1621,14 @@ pub fn openFromManifest(allocator: std.mem.Allocator, manifest: manifest_mod.Mod
         .projector => {
             const store = try CompositeProjectorStore.initAbsolute(allocator, manifest.gguf_path.?, manifest.gguf_projector_path.?);
             if (store.hasGemma4AudioEncoder()) return store.tensorStore();
-            store.tensorStore().deinit();
+            // The vision pipeline opens its own projector. Transfer the
+            // already-parsed decoder mapping to the caller and keep clean
+            // projector pages available for the upcoming media request.
+            const primary = store.primary.tensorStore();
+            store.projector.preserveFileCacheOnDeinitImpl();
+            store.projector.deinitSelf();
+            allocator.destroy(store);
+            return primary;
         },
     }
     return switch (manifest.nativeWeightArtifactKind() orelse return error.NoTensorStoreFound) {
@@ -1918,6 +1953,13 @@ test "open gguf checkpoint with its gemma4 audio projector from manifest" {
     const store = try openFromManifest(allocator, manifest);
     defer store.deinit();
     try expectMappedStorageInventory(store, allocator, primary.items.len + projector.items.len);
+    if (builtin.os.tag == .macos or builtin.os.tag == .linux) {
+        const model = store.primaryGgufMapping() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u8, primary.items, model.bytes);
+        const alias = try std.posix.mmap(null, model.bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, model.fd, 0);
+        defer std.posix.munmap(alias);
+        try std.testing.expectEqualSlices(u8, primary.items, alias);
+    }
     try std.testing.expectEqual(StoreKind.gguf, store.kind());
     try std.testing.expect(store.ggufFile() != null);
 
@@ -2108,7 +2150,7 @@ fn appendString(allocator: std.mem.Allocator, data: *std.ArrayListUnmanaged(u8),
 }
 
 fn testScratchDir(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
-    const root = try std.fmt.allocPrint(allocator, "termite-model-tests-{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "antfly-inference-model-tests-{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     const dir_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", root, name });
     errdefer allocator.free(dir_path);

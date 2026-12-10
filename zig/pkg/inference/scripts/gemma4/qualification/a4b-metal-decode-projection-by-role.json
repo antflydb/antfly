@@ -1,0 +1,169 @@
+{
+  "binary_sha256": "d806d36d4c28e7f3a7762938bee247944ee386a3c024d2e5761983c3ab4af593",
+  "runs": [
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "ATTENTION:nr4-nsg2",
+      "rep": 0,
+      "wall_s": 11.758549041929655,
+      "prefill_ms": 4610.0,
+      "decode_ms": 6773.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg2": 61440,
+        "mmv_nr4_nsg4": 15360
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "ATTENTION:nr8-nsg2",
+      "rep": 0,
+      "wall_s": 11.976680582971312,
+      "prefill_ms": 4603.0,
+      "decode_ms": 6965.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr8_nsg2": 61440,
+        "mmv_nr4_nsg4": 15360
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "FFN_DOWN:nr4-nsg2",
+      "rep": 0,
+      "wall_s": 11.756641083047725,
+      "prefill_ms": 4602.0,
+      "decode_ms": 6768.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg2": 15360,
+        "mmv_nr4_nsg4": 61440
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "FFN_DOWN:nr8-nsg2",
+      "rep": 0,
+      "wall_s": 11.790947415982373,
+      "prefill_ms": 4613.0,
+      "decode_ms": 6845.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr8_nsg2": 15360,
+        "mmv_nr4_nsg4": 61440
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control-end",
+      "rep": 0,
+      "wall_s": 11.772285291925073,
+      "prefill_ms": 4603.0,
+      "decode_ms": 6749.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 0,
+      "wall_s": 18.14944229205139,
+      "prefill_ms": 4636.0,
+      "decode_ms": 6740.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "ATTENTION:nr4-nsg2",
+      "rep": 1,
+      "wall_s": 11.852228834060952,
+      "prefill_ms": 4607.0,
+      "decode_ms": 6783.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg2": 61440,
+        "mmv_nr4_nsg4": 15360
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "ATTENTION:nr8-nsg2",
+      "rep": 1,
+      "wall_s": 11.908264375058934,
+      "prefill_ms": 4604.0,
+      "decode_ms": 6968.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr8_nsg2": 61440,
+        "mmv_nr4_nsg4": 15360
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "FFN_DOWN:nr4-nsg2",
+      "rep": 1,
+      "wall_s": 11.735967957996763,
+      "prefill_ms": 4610.0,
+      "decode_ms": 6776.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg2": 15360,
+        "mmv_nr4_nsg4": 61440
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "FFN_DOWN:nr8-nsg2",
+      "rep": 1,
+      "wall_s": 11.895569166983478,
+      "prefill_ms": 4609.0,
+      "decode_ms": 6841.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr8_nsg2": 15360,
+        "mmv_nr4_nsg4": 61440
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control-end",
+      "rep": 1,
+      "wall_s": 11.740714416024275,
+      "prefill_ms": 4605.0,
+      "decode_ms": 6756.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 1,
+      "wall_s": 11.686648542061448,
+      "prefill_ms": 4607.0,
+      "decode_ms": 6747.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    }
+  ]
+}

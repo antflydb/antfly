@@ -51,7 +51,7 @@ const flash_hd256 = "antfly_gqa_attention_prefill_flash_f16_sm89_hd256_swa512_f3
 const flash_hd512 = "antfly_gqa_attention_prefill_flash_f16_sm89_hd512_global_f32_prototype";
 const reference_hd256 = "antfly_gqa_attention_prefill_reference_f16_hd256_swa512_f32_prototype";
 const reference_hd512 = "antfly_gqa_attention_prefill_reference_f16_hd512_global_f32_prototype";
-const canonical_warp = "termite_gqa_attention_prefill_tiled_f16_warp_f32";
+const canonical_warp = "antfly_gqa_attention_prefill_tiled_f16_warp_f32";
 const canonical_flash_hd256 = "antfly_gqa_attention_prefill_flash_sm89_hd256_swa512_f32_v1";
 const canonical_flash_hd512 = "antfly_gqa_attention_prefill_flash_sm89_hd512_global_f32_v1";
 
@@ -368,7 +368,7 @@ const Module = struct {
     fn baselineFunctions(self: Module, ctx: *cuda_context.CudaContext, route: BaselineRoute) !BaselineFunctions {
         return switch (route) {
             .mma => .{
-                .warp = try loadFunction(ctx, self.module, "termite_gqa_attention_prefill_turboquant_mma_f32"),
+                .warp = try loadFunction(ctx, self.module, "antfly_gqa_attention_prefill_turboquant_mma_f32"),
                 .flash256 = null,
                 .flash512 = null,
             },
@@ -1843,9 +1843,9 @@ test "CUDA sources contain real WMMA kernels and no production fallback call" {
     try std.testing.expect(std.mem.indexOf(u8, v3, "kHeadsPerCta = 2u") != null);
     try std.testing.expect(std.mem.indexOf(u8, v3, "kWarpsPerHead = 4u") != null);
     try std.testing.expect(std.mem.indexOf(u8, template, "host-owned") != null);
-    try std.testing.expect(std.mem.indexOf(u8, template, "termite_gqa_attention_prefill_turboquant_fast_f32") == null);
-    try std.testing.expect(std.mem.indexOf(u8, v2, "termite_gqa_attention_prefill_turboquant_fast_f32") == null);
-    try std.testing.expect(std.mem.indexOf(u8, v3, "termite_gqa_attention_prefill_turboquant_fast_f32") == null);
+    try std.testing.expect(std.mem.indexOf(u8, template, "antfly_gqa_attention_prefill_turboquant_fast_f32") == null);
+    try std.testing.expect(std.mem.indexOf(u8, v2, "antfly_gqa_attention_prefill_turboquant_fast_f32") == null);
+    try std.testing.expect(std.mem.indexOf(u8, v3, "antfly_gqa_attention_prefill_turboquant_fast_f32") == null);
 }
 
 test "prototype entry points expose the production F32-Q ABI without status arguments" {

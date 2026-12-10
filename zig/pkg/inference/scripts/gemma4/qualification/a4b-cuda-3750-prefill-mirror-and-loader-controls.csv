@@ -1,0 +1,13 @@
+configuration,case,gpu_samples,wall_s,prefill_ms,decode_ms,output_sha256
+package-mirror-min256,0-antfly,57,13.758609800133854,2644,7202,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+package-mirror-min256,0-llama,62,14.774625662015751,1249.23,7268.39,
+package-mirror-min256,1-llama,54,12.969122458947822,1210.23,7256.59,
+package-mirror-min256,1-antfly,57,13.898895054822788,2641,7191,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+package-mirror-min256,2-antfly,56,13.788339068181813,2682,7215,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+package-mirror-min256,2-llama,53,12.850775516126305,1216.06,7297.28,
+coalesced-load-8-256,0-antfly,53,12.666788058821112,949,7160,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+coalesced-load-8-256,0-llama,50,11.99913974897936,1207.02,7245.19,
+coalesced-load-8-256,1-llama,50,12.228374860016629,1211.95,7304.23,
+coalesced-load-8-256,1-antfly,53,12.644473175983876,949,7160,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+coalesced-load-8-256,2-antfly,54,12.675460061058402,954,7160,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+coalesced-load-8-256,2-llama,50,12.195061266887933,1202.34,7295.61,

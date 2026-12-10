@@ -1613,7 +1613,7 @@ fn evalSavedAdapter(allocator: std.mem.Allocator, owned_opts: OwnedOptions) !Eva
     var metal_weight_store: MetalWeightStore = undefined;
     var metal_backend: if (build_options.enable_metal) metal_compute.MetalCompute else void = undefined;
 
-    const force_native = envFlag("TERMITE_GLINER2_FORCE_NATIVE");
+    const force_native = envFlag("ANTFLY_GLINER2_FORCE_NATIVE");
     const metal_available = if (comptime build_options.enable_metal)
         (!force_native and metal_runtime.metalDeviceAvailable())
     else

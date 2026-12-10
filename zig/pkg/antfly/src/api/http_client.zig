@@ -540,6 +540,7 @@ pub const ApiHttpClient = struct {
     internal_service: ?internal_service_auth.Config = null,
     /// Borrowed, scoped to one internal query/preflight client.
     prepared_query_routing: ?[]const u8 = null,
+    include_resolved_indexes: bool = true,
 
     /// Scoped user authority; native owner grants are minted only after the
     /// exact outgoing body exists. Neither keys nor borrowed request state
@@ -1998,6 +1999,7 @@ pub const ApiHttpClient = struct {
             .method = .POST,
             .uri = uri,
             .content_type = "application/json",
+            .headers = if (self.include_resolved_indexes) &.{.{ .name = routes.resolved_indexes_header, .value = "1" }} else &.{},
             .body = body,
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,
@@ -2008,6 +2010,11 @@ pub const ApiHttpClient = struct {
             400 => return remotePreflightError(resp.body),
             408 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
+            422 => {
+                if (std.mem.eql(u8, resp.body, "ValueSearchLimitExceeded")) return error.ValueSearchLimitExceeded;
+                if (std.mem.eql(u8, resp.body, "ValueSearchRequiresScan")) return error.ValueSearchRequiresScan;
+                return error.UnexpectedHttpStatus;
+            },
             503 => return remoteStorageReadUnavailableError(resp.body),
             else => return error.UnexpectedHttpStatus,
         }
@@ -2900,6 +2907,7 @@ pub const ApiHttpClient = struct {
             .method = .POST,
             .uri = uri,
             .content_type = "application/json",
+            .headers = if (self.include_resolved_indexes) &.{.{ .name = routes.resolved_indexes_header, .value = "1" }} else &.{},
             .body = body,
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,
@@ -7749,8 +7757,9 @@ fn consumerTests() type {
             var status = try client.fetchClusterStatus(base_uri);
             defer status.deinit();
             try std.testing.expectEqual(cluster.ClusterHealth.degraded, status.value.health);
+            // Nodes advertise the batch protocol their history apply supports.
             try std.testing.expectEqual(
-                internal_batch_forwarding.raft_batch_protocol_version,
+                @import("../common/data_raft_protocol.zig").maximumForHistoryApply(@import("storage_source_options").control_only),
                 try client.fetchDataRaftBatchProtocolVersion(base_uri, null, null),
             );
         }
@@ -8597,10 +8606,11 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
 
 test "api http client preserves group query capability errors" {
     const Executor = struct {
+        status: u16 = 400,
         body: []const u8 = "UnsupportedQueryRequest",
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) anyerror!http_common.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return .{ .status = 400, .body = try alloc.dupe(u8, self.body) };
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
         }
     };
     var executor: Executor = .{};
@@ -8608,6 +8618,11 @@ test "api http client preserves group query capability errors" {
     try std.testing.expectError(error.UnsupportedQueryRequest, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
     executor.body = "unknown private failure";
     try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
+    executor.status = 422;
+    executor.body = "ValueSearchLimitExceeded";
+    try std.testing.expectError(error.ValueSearchLimitExceeded, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
+    executor.body = "ValueSearchRequiresScan";
+    try std.testing.expectError(error.ValueSearchRequiresScan, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
 }
 
 test "public graph metric borrowed wire edge batch endpoint capability" {

@@ -1,0 +1,1274 @@
+{
+  "startup-staging-screen": {
+    "host": "Glowworm GB10 SM121",
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "opts": {
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+      "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+      "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+      "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+      "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES": "both",
+      "ANTFLY_INFERENCE_CUDA_PAGEABLE_EXPERT_PLANES": "1",
+      "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS": "1024"
+    },
+    "runs": [
+      {
+        "arm": "stock-screen",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 4.42207492981106,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1191,
+        "decode_ms": 438,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "plan": "stock",
+        "workers": 8,
+        "staging_mib": 128,
+        "load_ms": 2296,
+        "load_phases": {
+          "layers": 30,
+          "sources": 60,
+          "source_mib": 12251,
+          "workspace_mib": 188,
+          "budget_mib": 36864,
+          "workers": 8,
+          "staging_mib": 128,
+          "chunks": 1590,
+          "plan_ms": 0,
+          "host_stage_worker_ms": 1799,
+          "h2d_wall_ms": 266,
+          "finalize_ms": 296,
+          "total_ms": 1049
+        }
+      },
+      {
+        "arm": "wide-screen",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 4.644193508196622,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1183,
+        "decode_ms": 439,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "plan": "wide",
+        "workers": 8,
+        "staging_mib": 512,
+        "load_ms": 2532,
+        "load_phases": {
+          "layers": 30,
+          "sources": 60,
+          "source_mib": 12251,
+          "workspace_mib": 188,
+          "budget_mib": 36864,
+          "workers": 8,
+          "staging_mib": 512,
+          "chunks": 420,
+          "plan_ms": 0,
+          "host_stage_worker_ms": 1953,
+          "h2d_wall_ms": 272,
+          "finalize_ms": 318,
+          "total_ms": 1226
+        }
+      },
+      {
+        "arm": "four-wide-screen",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 4.396210837177932,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1171,
+        "decode_ms": 439,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "plan": "four-wide",
+        "workers": 4,
+        "staging_mib": 256,
+        "load_ms": 2300,
+        "load_phases": {
+          "layers": 30,
+          "sources": 60,
+          "source_mib": 12251,
+          "workspace_mib": 188,
+          "budget_mib": 36864,
+          "workers": 4,
+          "staging_mib": 256,
+          "chunks": 420,
+          "plan_ms": 0,
+          "host_stage_worker_ms": 1164,
+          "h2d_wall_ms": 293,
+          "finalize_ms": 294,
+          "total_ms": 1090
+        }
+      },
+      {
+        "arm": "legacy-screen",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 4.744735725224018,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1176,
+        "decode_ms": 439,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "plan": "legacy",
+        "workers": 8,
+        "staging_mib": 128,
+        "load_ms": 2632,
+        "load_phases": {
+          "layers": 30,
+          "sources": 60,
+          "source_mib": 12251,
+          "workspace_mib": 188,
+          "budget_mib": 36864,
+          "workers": 0,
+          "staging_mib": 0,
+          "chunks": 0,
+          "plan_ms": 0,
+          "host_stage_worker_ms": 0,
+          "h2d_wall_ms": 0,
+          "finalize_ms": 297,
+          "total_ms": 1420
+        }
+      }
+    ],
+    "historical_output_sha256": "ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a",
+    "scope": "CUDA load-staging screen on the exact historic Gemma 4 profile. In the short rotation, only worker count and pinned staging size vary. The winner advances to the full frozen history if the short load phase saves at least 150 ms.",
+    "pinned_sha256": {
+      "llama-completion": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+      "semantics-grid.so": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc"
+    }
+  },
+  "startup-weight-screen": {
+    "host": "Glowworm GB10 SM121",
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "opts": {
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+      "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+      "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+      "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+      "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES": "both",
+      "ANTFLY_INFERENCE_CUDA_PAGEABLE_EXPERT_PLANES": "0",
+      "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS": "1024"
+    },
+    "runs": [
+      {
+        "arm": "stock-0",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 4.589810402132571,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1258,
+        "decode_ms": 439,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "profile": "stock",
+        "round": 0,
+        "env_overrides": {},
+        "load_ms": 2438,
+        "graph_replays": 28
+      },
+      {
+        "arm": "no-mirror-0",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 4.306586863938719,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1372,
+        "decode_ms": 441,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "profile": "no-mirror",
+        "round": 0,
+        "env_overrides": {
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0"
+        },
+        "load_ms": 2050,
+        "graph_replays": 28
+      },
+      {
+        "arm": "raw-dense-0",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 6.722093113232404,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 3753,
+        "decode_ms": 443,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "profile": "raw-dense",
+        "round": 0,
+        "env_overrides": {
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0",
+          "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "0"
+        },
+        "load_ms": 2076,
+        "graph_replays": 28
+      },
+      {
+        "arm": "device-planes-0",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 4.714942886028439,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1198,
+        "decode_ms": 440,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "profile": "device-planes",
+        "round": 0,
+        "env_overrides": {
+          "ANTFLY_INFERENCE_CUDA_PAGEABLE_EXPERT_PLANES": "0"
+        },
+        "load_ms": 2474,
+        "graph_replays": 28
+      }
+    ],
+    "historical_output_sha256": "ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a",
+    "scope": "Warm-file screening of physical CUDA weight choices in the 1024-row resident profile. Frozen text history and CUDA graph replay are the historical controls. Only routes with a 150 ms short process margin and at most 1.30 s prefill advance.",
+    "pinned_sha256": {
+      "llama-completion": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+      "semantics-grid.so": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc"
+    }
+  },
+  "no-mirror-pairs": {
+    "host": "Glowworm GB10 SM121",
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "opts": {
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+      "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+      "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+      "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0",
+      "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+      "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES": "both",
+      "ANTFLY_INFERENCE_CUDA_PAGEABLE_EXPERT_PLANES": "1",
+      "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS": "1024"
+    },
+    "runs": [
+      {
+        "arm": "no-mirror-0",
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 11.172247516922653,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1401,
+        "decode_ms": 7123,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "profile": "no-mirror",
+        "round": 0,
+        "env_overrides": {
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0"
+        },
+        "load_ms": 2208,
+        "graph_replays": 508
+      },
+      {
+        "arm": "pinned-fixed",
+        "round": 0,
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 11.397739441134036,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1189.72,
+        "decode_ms": 7132.43,
+        "gpu_exit_quiet": true
+      },
+      {
+        "arm": "pinned-fixed",
+        "round": 1,
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 11.33095033466816,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1191.35,
+        "decode_ms": 7113.56,
+        "gpu_exit_quiet": true
+      },
+      {
+        "arm": "no-mirror-1",
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 11.017030180897564,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1393,
+        "decode_ms": 7115,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "profile": "no-mirror",
+        "round": 1,
+        "env_overrides": {
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0"
+        },
+        "load_ms": 2067,
+        "graph_replays": 508
+      },
+      {
+        "arm": "no-mirror-2",
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 11.127745104953647,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1370,
+        "decode_ms": 7116,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "profile": "no-mirror",
+        "round": 2,
+        "env_overrides": {
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0"
+        },
+        "load_ms": 2203,
+        "graph_replays": 508
+      },
+      {
+        "arm": "pinned-fixed",
+        "round": 2,
+        "cap": 512,
+        "code": 0,
+        "fresh_s": 11.356101427227259,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1185.7,
+        "decode_ms": 7128.38,
+        "gpu_exit_quiet": true
+      }
+    ],
+    "historical_output_sha256": "ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a",
+    "scope": "Three alternating fresh-process pairs on the 3750-to-512 historic history, with on-demand dense projection conversion replacing retained BF16 mirrors. CUDA graph replay and packed expert banks are retained in the native arm.",
+    "pinned_sha256": {
+      "llama-completion": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+      "semantics-grid.so": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc"
+    },
+    "native_env_overrides": {
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0"
+    },
+    "medians": {
+      "native": {
+        "fresh_s": 11.127745104953647,
+        "prefill_ms": 1393,
+        "decode_ms": 7116
+      },
+      "pinned": {
+        "fresh_s": 11.356101427227259,
+        "prefill_ms": 1189.72,
+        "decode_ms": 7128.38
+      }
+    },
+    "native_pair_wins": {
+      "fresh_s": 3,
+      "prefill_ms": 0,
+      "decode_ms": 2
+    }
+  },
+  "startup-api-trace": {
+    "host": "Glowworm GB10 SM121",
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "opts": {
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "4352",
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+      "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+      "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+      "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+      "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "0",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "1",
+      "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+      "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+      "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0",
+      "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+      "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_PREFILL_PLANES": "both",
+      "ANTFLY_INFERENCE_CUDA_PAGEABLE_EXPERT_PLANES": "1",
+      "ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS": "1024"
+    },
+    "runs": [
+      {
+        "arm": "stock-0",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 7.097266723867506,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1287,
+        "decode_ms": 441,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "profile": "stock",
+        "round": 0,
+        "env_overrides": {},
+        "load_ms": 2575,
+        "graph_replays": 28
+      },
+      {
+        "arm": "no-mirror-0",
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 6.764936531893909,
+        "exact_prompt": true,
+        "exact_output": true,
+        "prefill_ms": 1535,
+        "decode_ms": 445,
+        "flash": true,
+        "planes": true,
+        "gpu_exit_quiet": true,
+        "profile": "no-mirror",
+        "round": 0,
+        "env_overrides": {
+          "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0"
+        },
+        "load_ms": 2367,
+        "graph_replays": 28
+      }
+    ],
+    "historical_output_sha256": "ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a",
+    "scope": "Diagnostic Nsight Systems traces on 3750/32 with and without retained BF16 mirrors.",
+    "pinned_sha256": {
+      "llama-completion": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+      "semantics-grid.so": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc"
+    },
+    "trace_aggregate": {
+      "stock": {
+        "first_embedding_ns": 2657287536,
+        "first_packed_expert_kernel_ns": 2282890224,
+        "sections": {
+          "before_first_embedding": {
+            "RUNTIME": [
+              {
+                "name": "cuMemAlloc_v2",
+                "count": 1045,
+                "total_ms": 653.786256
+              },
+              {
+                "name": "cuEventSynchronize",
+                "count": 1590,
+                "total_ms": 235.445856
+              },
+              {
+                "name": "cuMemcpyHtoDAsync_v2",
+                "count": 2366,
+                "total_ms": 131.180704
+              },
+              {
+                "name": "cuLibraryLoadData",
+                "count": 6,
+                "total_ms": 122.600528
+              },
+              {
+                "name": "cuMemAllocHost_v2",
+                "count": 16,
+                "total_ms": 41.739536
+              },
+              {
+                "name": "cuStreamSynchronize",
+                "count": 604,
+                "total_ms": 27.771616
+              },
+              {
+                "name": "cuMemFreeHost",
+                "count": 16,
+                "total_ms": 14.623872
+              },
+              {
+                "name": "cuModuleLoadDataEx",
+                "count": 1,
+                "total_ms": 10.970896
+              },
+              {
+                "name": "cuLaunchKernel",
+                "count": 297,
+                "total_ms": 2.88792
+              },
+              {
+                "name": "cuEventRecord",
+                "count": 1590,
+                "total_ms": 1.221488
+              }
+            ],
+            "KERNEL": [
+              {
+                "name": "antfly_pack_routed_q4_0_planes8",
+                "count": 90,
+                "total_ms": 144.074048
+              },
+              {
+                "name": "termite_dequant_q4_0_bf16",
+                "count": 205,
+                "total_ms": 20.68912
+              }
+            ],
+            "MEMCPY": [
+              {
+                "stream_id": 14,
+                "kind": 1,
+                "count": 776,
+                "bytes": 2402383480,
+                "total_ms": 117.37488
+              },
+              {
+                "stream_id": 15,
+                "kind": 1,
+                "count": 1590,
+                "bytes": 12846366720,
+                "total_ms": 236.775328
+              }
+            ]
+          },
+          "after_first_embedding": {
+            "RUNTIME": [
+              {
+                "name": "cuEventSynchronize",
+                "count": 30,
+                "total_ms": 411.691632
+              },
+              {
+                "name": "cuLaunchKernel",
+                "count": 6718,
+                "total_ms": 368.366352
+              },
+              {
+                "name": "cuKernelSetAttribute",
+                "count": 610,
+                "total_ms": 344.897664
+              },
+              {
+                "name": "cuMemFree_v2",
+                "count": 1165,
+                "total_ms": 263.029936
+              },
+              {
+                "name": "cuStreamSynchronize",
+                "count": 8,
+                "total_ms": 229.009408
+              },
+              {
+                "name": "cuLibraryLoadData",
+                "count": 11,
+                "total_ms": 188.613024
+              },
+              {
+                "name": "cuMemAlloc_v2",
+                "count": 123,
+                "total_ms": 75.97608
+              },
+              {
+                "name": "cuLaunchKernelEx",
+                "count": 610,
+                "total_ms": 42.098144
+              },
+              {
+                "name": "cuMemcpyDtoDAsync_v2",
+                "count": 271,
+                "total_ms": 8.850464
+              },
+              {
+                "name": "cuModuleUnload",
+                "count": 1,
+                "total_ms": 6.6044
+              },
+              {
+                "name": "cuKernelGetFunction",
+                "count": 330,
+                "total_ms": 2.475248
+              },
+              {
+                "name": "cuLibraryUnload",
+                "count": 1,
+                "total_ms": 1.529904
+              },
+              {
+                "name": "cuGraphLaunch",
+                "count": 28,
+                "total_ms": 1.344496
+              },
+              {
+                "name": "cuGraphInstantiateWithParams",
+                "count": 1,
+                "total_ms": 1.080448
+              }
+            ],
+            "KERNEL": [
+              {
+                "name": "antfly_routed_gate_up_q4_0_planes8_q8_1_mma16x16_f32",
+                "count": 90,
+                "total_ms": 224.436576
+              },
+              {
+                "name": "antfly_routed_down_q4_0_planes8_q8_1_mma16x16_f32",
+                "count": 120,
+                "total_ms": 118.471232
+              },
+              {
+                "name": "antfly_gqa_attention_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32_v1",
+                "count": 100,
+                "total_ms": 115.788832
+              },
+              {
+                "name": "antfly_routed_gate_up_q4_0_q8_1_mma16x8_f32",
+                "count": 30,
+                "total_ms": 97.734688
+              },
+              {
+                "name": "antfly_gqa_attention_prefill_flash_sm121_q16_kv2_hd512_global_f32_v1",
+                "count": 20,
+                "total_ms": 74.5776
+              },
+              {
+                "name": "Kernel2",
+                "count": 330,
+                "total_ms": 69.765728
+              },
+              {
+                "name": "nvjet_sm121_tss_mma_128x176x64_2_32x88x64_tmaAB_alignCD4_bz_TNNN",
+                "count": 280,
+                "total_ms": 51.953472
+              },
+              {
+                "name": "termite_gemma4_a4b_combine_rows_f32",
+                "count": 210,
+                "total_ms": 50.522112
+              },
+              {
+                "name": "termite_f32_to_bf16",
+                "count": 620,
+                "total_ms": 33.076991
+              },
+              {
+                "name": "termite_rms_norm_heads_rope_f32",
+                "count": 420,
+                "total_ms": 30.591936
+              },
+              {
+                "name": "nvjet_sm121_tss_mma_192x144x64_2_48x72x64_tmaAB_alignCD4_bz_TNNN",
+                "count": 180,
+                "total_ms": 29.074912
+              },
+              {
+                "name": "termite_gemma4_a4b_rms_norm_triple_f32",
+                "count": 120,
+                "total_ms": 21.31088
+              },
+              {
+                "name": "termite_gemma4_a4b_parallel_ffn_post_residual_f32",
+                "count": 120,
+                "total_ms": 20.678368
+              },
+              {
+                "name": "termite_quantize_f32_q8_1_rows",
+                "count": 889,
+                "total_ms": 18.470976
+              },
+              {
+                "name": "termite_rms_norm_add_f32",
+                "count": 120,
+                "total_ms": 13.11504
+              },
+              {
+                "name": "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b",
+                "count": 4,
+                "total_ms": 11.090784
+              },
+              {
+                "name": "termite_kv_write_suffix_turboquant_f32",
+                "count": 210,
+                "total_ms": 10.883104
+              },
+              {
+                "name": "nvjet_sm121_tss_mma_128x224x64_2_64x56x64_tmaAB_alignCD4_bz_TNNN",
+                "count": 20,
+                "total_ms": 10.773664
+              },
+              {
+                "name": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+                "count": 390,
+                "total_ms": 8.8552
+              },
+              {
+                "name": "nvjet_sm121_tss_mma_128x160x64_2_64x40x64_tmaAB_alignCD4_bz_TNNN",
+                "count": 60,
+                "total_ms": 8.386528
+              },
+              {
+                "name": "termite_activation_multiply_f32",
+                "count": 210,
+                "total_ms": 8.17696
+              },
+              {
+                "name": "termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32",
+                "count": 90,
+                "total_ms": 7.948928
+              },
+              {
+                "name": "nvjet_sm121_tss_mma_256x128x64_2_64x64x64_tmaAB_alignCD4_bz_TNNN",
+                "count": 15,
+                "total_ms": 7.560832
+              },
+              {
+                "name": "termite_rms_norm_f32",
+                "count": 124,
+                "total_ms": 7.305728
+              },
+              {
+                "name": "termite_binary_scalar_f32",
+                "count": 210,
+                "total_ms": 5.994976
+              },
+              {
+                "name": "termite_gqa_attention_decode_f16_warp_stage1_f32",
+                "count": 90,
+                "total_ms": 5.467712
+              },
+              {
+                "name": "nvjet_sm121_tss_mma_128x256x64_2_32x128x64_tmaAB_alignCD4_bz_TNNN",
+                "count": 50,
+                "total_ms": 5.07968
+              },
+              {
+                "name": "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4",
+                "count": 75,
+                "total_ms": 4.762752
+              },
+              {
+                "name": "termite_rms_norm_bare_f32",
+                "count": 210,
+                "total_ms": 4.6584
+              },
+              {
+                "name": "antfly_routed_down_q4_0_q8_1_f32_tile2_w2",
+                "count": 90,
+                "total_ms": 4.098464
+              },
+              {
+                "name": "termite_gemma4_a4b_topk_rows_f32",
+                "count": 120,
+                "total_ms": 2.993696
+              }
+            ],
+            "MEMCPY": [
+              {
+                "stream_id": 14,
+                "kind": 1,
+                "count": 39,
+                "bytes": 54552,
+                "total_ms": 0.091968
+              },
+              {
+                "stream_id": 14,
+                "kind": 2,
+                "count": 2,
+                "bytes": 8,
+                "total_ms": 0.010592
+              },
+              {
+                "stream_id": 14,
+                "kind": 8,
+                "count": 271,
+                "bytes": 845825144,
+                "total_ms": 4.411616
+              },
+              {
+                "stream_id": 16,
+                "kind": 2,
+                "count": 30,
+                "bytes": 120,
+                "total_ms": 0.046976
+              }
+            ]
+          }
+        }
+      },
+      "no-mirror": {
+        "first_embedding_ns": 2416318816,
+        "first_packed_expert_kernel_ns": 2017656768,
+        "sections": {
+          "before_first_embedding": {
+            "RUNTIME": [
+              {
+                "name": "cuMemAlloc_v2",
+                "count": 837,
+                "total_ms": 608.45424
+              },
+              {
+                "name": "cuEventSynchronize",
+                "count": 1590,
+                "total_ms": 233.620768
+              },
+              {
+                "name": "cuMemcpyHtoDAsync_v2",
+                "count": 2364,
+                "total_ms": 133.64104
+              },
+              {
+                "name": "cuMemAllocHost_v2",
+                "count": 16,
+                "total_ms": 42.715296
+              },
+              {
+                "name": "cuMemFreeHost",
+                "count": 16,
+                "total_ms": 14.812112
+              },
+              {
+                "name": "cuModuleLoadDataEx",
+                "count": 1,
+                "total_ms": 11.196272
+              },
+              {
+                "name": "cuStreamSynchronize",
+                "count": 603,
+                "total_ms": 6.270848
+              },
+              {
+                "name": "cuEventRecord",
+                "count": 1590,
+                "total_ms": 1.908384
+              }
+            ],
+            "KERNEL": [
+              {
+                "name": "antfly_pack_routed_q4_0_planes8",
+                "count": 90,
+                "total_ms": 143.841728
+              }
+            ],
+            "MEMCPY": [
+              {
+                "stream_id": 14,
+                "kind": 1,
+                "count": 774,
+                "bytes": 2402380920,
+                "total_ms": 117.078048
+              },
+              {
+                "stream_id": 15,
+                "kind": 1,
+                "count": 1590,
+                "bytes": 12846366720,
+                "total_ms": 239.960672
+              }
+            ]
+          },
+          "after_first_embedding": {
+            "RUNTIME": [
+              {
+                "name": "cuLaunchKernel",
+                "count": 7738,
+                "total_ms": 442.090208
+              },
+              {
+                "name": "cuEventSynchronize",
+                "count": 30,
+                "total_ms": 415.542288
+              },
+              {
+                "name": "cuLibraryLoadData",
+                "count": 17,
+                "total_ms": 321.674544
+              },
+              {
+                "name": "cuKernelSetAttribute",
+                "count": 610,
+                "total_ms": 316.956928
+              },
+              {
+                "name": "cuStreamSynchronize",
+                "count": 8,
+                "total_ms": 242.580656
+              },
+              {
+                "name": "cuMemFree_v2",
+                "count": 959,
+                "total_ms": 222.01768
+              },
+              {
+                "name": "cuMemAlloc_v2",
+                "count": 122,
+                "total_ms": 86.774832
+              },
+              {
+                "name": "cuLaunchKernelEx",
+                "count": 610,
+                "total_ms": 77.22432
+              },
+              {
+                "name": "cuMemcpyDtoDAsync_v2",
+                "count": 271,
+                "total_ms": 5.253744
+              },
+              {
+                "name": "cuLibraryUnload",
+                "count": 1,
+                "total_ms": 4.834576
+              },
+              {
+                "name": "cuModuleUnload",
+                "count": 1,
+                "total_ms": 4.339808
+              },
+              {
+                "name": "cuKernelGetFunction",
+                "count": 330,
+                "total_ms": 3.0464
+              },
+              {
+                "name": "cuGraphLaunch",
+                "count": 28,
+                "total_ms": 1.426208
+              },
+              {
+                "name": "cuCtxSetCurrent",
+                "count": 11710,
+                "total_ms": 1.184048
+              },
+              {
+                "name": "cuGraphInstantiateWithParams",
+                "count": 1,
+                "total_ms": 1.122128
+              }
+            ],
+            "KERNEL": [
+              {
+                "name": "antfly_routed_gate_up_q4_0_planes8_q8_1_mma16x16_f32",
+                "count": 90,
+                "total_ms": 223.418752
+              },
+              {
+                "name": "antfly_routed_down_q4_0_planes8_q8_1_mma16x16_f32",
+                "count": 120,
+                "total_ms": 119.81552
+              },
+              {
+                "name": "antfly_gqa_attention_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32_v1",
+                "count": 100,
+                "total_ms": 115.087904
+              },
+              {
+                "name": "antfly_routed_gate_up_q4_0_q8_1_mma16x8_f32",
+                "count": 30,
+                "total_ms": 95.270176
+              },
+              {
+                "name": "termite_dequant_q4_0_bf16",
+                "count": 820,
+                "total_ms": 81.422336
+              },
+              {
+                "name": "antfly_gqa_attention_prefill_flash_sm121_q16_kv2_hd512_global_f32_v1",
+                "count": 20,
+                "total_ms": 74.074464
+              },
+              {
+                "name": "Kernel2",
+                "count": 330,
+                "total_ms": 65.797888
+              },
+              {
+                "name": "termite_f32_to_bf16",
+                "count": 820,
+                "total_ms": 65.742923
+              },
+              {
+                "name": "termite_gemma4_a4b_combine_rows_f32",
+                "count": 210,
+                "total_ms": 50.974944
+              },
+              {
+                "name": "nvjet_sm121_tss_mma_128x176x64_2_32x88x64_tmaAB_alignCD4_bz_TNNN",
+                "count": 280,
+                "total_ms": 48.270816
+              },
+              {
+                "name": "termite_rms_norm_heads_rope_f32",
+                "count": 420,
+                "total_ms": 30.340384
+              },
+              {
+                "name": "nvjet_sm121_tss_mma_192x144x64_2_48x72x64_tmaAB_alignCD4_bz_TNNN",
+                "count": 180,
+                "total_ms": 28.568928
+              },
+              {
+                "name": "termite_gemma4_a4b_parallel_ffn_post_residual_f32",
+                "count": 120,
+                "total_ms": 21.07328
+              },
+              {
+                "name": "termite_gemma4_a4b_rms_norm_triple_f32",
+                "count": 120,
+                "total_ms": 20.628512
+              },
+              {
+                "name": "termite_quantize_f32_q8_1_rows",
+                "count": 889,
+                "total_ms": 18.338624
+              },
+              {
+                "name": "termite_rms_norm_add_f32",
+                "count": 120,
+                "total_ms": 12.76064
+              },
+              {
+                "name": "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b",
+                "count": 4,
+                "total_ms": 11.073472
+              },
+              {
+                "name": "nvjet_sm121_tss_mma_128x224x64_2_64x56x64_tmaAB_alignCD4_bz_TNNN",
+                "count": 20,
+                "total_ms": 10.818432
+              },
+              {
+                "name": "termite_kv_write_suffix_turboquant_f32",
+                "count": 210,
+                "total_ms": 10.667776
+              },
+              {
+                "name": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+                "count": 390,
+                "total_ms": 9.113984
+              },
+              {
+                "name": "termite_activation_multiply_f32",
+                "count": 210,
+                "total_ms": 8.6192
+              },
+              {
+                "name": "termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32",
+                "count": 90,
+                "total_ms": 8.026528
+              },
+              {
+                "name": "nvjet_sm121_tss_mma_256x128x64_2_64x64x64_tmaAB_alignCD4_bz_TNNN",
+                "count": 15,
+                "total_ms": 7.312128
+              },
+              {
+                "name": "termite_rms_norm_f32",
+                "count": 124,
+                "total_ms": 7.095168
+              },
+              {
+                "name": "nvjet_sm121_tss_mma_128x160x64_2_64x40x64_tmaAB_alignCD4_bz_TNNN",
+                "count": 60,
+                "total_ms": 7.017056
+              },
+              {
+                "name": "termite_binary_scalar_f32",
+                "count": 210,
+                "total_ms": 6.172736
+              },
+              {
+                "name": "termite_gqa_attention_decode_f16_warp_stage1_f32",
+                "count": 90,
+                "total_ms": 5.208448
+              },
+              {
+                "name": "termite_rms_norm_bare_f32",
+                "count": 210,
+                "total_ms": 5.077376
+              },
+              {
+                "name": "nvjet_sm121_tss_mma_128x256x64_2_32x128x64_tmaAB_alignCD4_bz_TNNN",
+                "count": 50,
+                "total_ms": 4.795072
+              },
+              {
+                "name": "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4",
+                "count": 75,
+                "total_ms": 4.745056
+              },
+              {
+                "name": "antfly_routed_down_q4_0_q8_1_f32_tile2_w2",
+                "count": 90,
+                "total_ms": 4.125536
+              },
+              {
+                "name": "termite_gemma4_a4b_topk_rows_f32",
+                "count": 120,
+                "total_ms": 3.000352
+              }
+            ],
+            "MEMCPY": [
+              {
+                "stream_id": 14,
+                "kind": 1,
+                "count": 39,
+                "bytes": 54552,
+                "total_ms": 0.066528
+              },
+              {
+                "stream_id": 14,
+                "kind": 2,
+                "count": 2,
+                "bytes": 8,
+                "total_ms": 0.0128
+              },
+              {
+                "stream_id": 14,
+                "kind": 8,
+                "count": 271,
+                "bytes": 845825144,
+                "total_ms": 4.565664
+              },
+              {
+                "stream_id": 16,
+                "kind": 2,
+                "count": 30,
+                "bytes": 120,
+                "total_ms": 0.049696
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "contiguous_source_driver_control": {
+    "host": "Glowworm NVIDIA GB10",
+    "source_count": 60,
+    "source_bytes": 12846366720,
+    "scope": "CUDA-driver control for the contiguous device source-bank layout. Both arms touch every byte with deterministic per-extent fills and check both ends of every extent. No model or inference is timed.",
+    "runs": [
+      {
+        "arm": "separate",
+        "index": 0,
+        "allocations": 60,
+        "allocate_ms": 442.837684,
+        "fill_ms": 67.011822,
+        "free_ms": 148.595218,
+        "verified_bytes": 30720
+      },
+      {
+        "arm": "bank",
+        "index": 0,
+        "allocations": 1,
+        "allocate_ms": 432.215371,
+        "fill_ms": 65.083399,
+        "free_ms": 133.742477,
+        "verified_bytes": 30720
+      },
+      {
+        "arm": "bank",
+        "index": 1,
+        "allocations": 1,
+        "allocate_ms": 432.115004,
+        "fill_ms": 65.062808,
+        "free_ms": 131.88671,
+        "verified_bytes": 30720
+      },
+      {
+        "arm": "separate",
+        "index": 1,
+        "allocations": 60,
+        "allocate_ms": 440.509714,
+        "fill_ms": 65.079768,
+        "free_ms": 147.874006,
+        "verified_bytes": 30720
+      },
+      {
+        "arm": "separate",
+        "index": 2,
+        "allocations": 60,
+        "allocate_ms": 441.874492,
+        "fill_ms": 65.065496,
+        "free_ms": 148.518723,
+        "verified_bytes": 30720
+      },
+      {
+        "arm": "bank",
+        "index": 2,
+        "allocations": 1,
+        "allocate_ms": 430.509959,
+        "fill_ms": 66.190866,
+        "free_ms": 131.679848,
+        "verified_bytes": 30720
+      },
+      {
+        "arm": "bank",
+        "index": 3,
+        "allocations": 1,
+        "allocate_ms": 432.64166,
+        "fill_ms": 66.74272,
+        "free_ms": 131.929735,
+        "verified_bytes": 30720
+      },
+      {
+        "arm": "separate",
+        "index": 3,
+        "allocations": 60,
+        "allocate_ms": 441.135731,
+        "fill_ms": 66.893423,
+        "free_ms": 148.073079,
+        "verified_bytes": 30720
+      }
+    ],
+    "medians": {
+      "separate": {
+        "allocate_ms": 441.135731,
+        "fill_ms": 65.079768,
+        "free_ms": 148.073079
+      },
+      "bank": {
+        "allocate_ms": 432.115004,
+        "fill_ms": 66.190866,
+        "free_ms": 131.88671
+      }
+    }
+  }
+}

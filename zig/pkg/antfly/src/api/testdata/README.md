@@ -31,3 +31,9 @@ The two `lake_double_vectors_*.parquet` fixtures use the same generation options
 with `pa.list_(pa.float64())` and values `[float(i) + 1e-8,
 1.0000000000000002]`. The integration test checks the original double values at
 the SQL/JSON boundary before building and reopening the native index families.
+
+The v0.3.8 retained page and algebraic partials were captured from the released
+Darwin arm64 worker over HTTP. The two-shard table contained a single
+`sensor` row with temperature 10. The `--rpc-only` server-upgrade qualifier
+uses the same query and scalar sum. These fixtures preserve the exact bytes
+sent by the worker, including the row version and base64 encoding.

@@ -1,0 +1,171 @@
+{
+  "encoder": {
+    "scores": {
+      "shape": [
+        16,
+        11,
+        11
+      ],
+      "different_fp32_dot": 0,
+      "different_fp64_dot_via_f32": 0,
+      "different_fp64_dot_direct": 0,
+      "different_eight_product_hypothesis": 0,
+      "double_rounding_differences": 0,
+      "cases": []
+    },
+    "values": {
+      "shape": [
+        16,
+        11,
+        256
+      ],
+      "different_fp32_dot": 1,
+      "different_fp64_dot_via_f32": 1,
+      "different_fp64_dot_direct": 0,
+      "different_eight_product_hypothesis": 0,
+      "double_rounding_differences": 1,
+      "cases": [
+        {
+          "head": 14,
+          "row": 4,
+          "column": 255,
+          "f64": -0.3271484225988388,
+          "f32": -0.3271484375,
+          "bf16_via_f32": -0.328125,
+          "bf16_direct": -0.326171875,
+          "cuda": -0.326171875
+        }
+      ]
+    },
+    "softmax": {
+      "shape": [
+        16,
+        11,
+        11
+      ],
+      "different_warp_division": 0,
+      "different_warp_reciprocal_multiply": 0
+    },
+    "fixture_sha256": "05ded8a0d7a3946527ac2d9e48a15ba9dcd3a4452db6acfe3e90ce10c97ed1e4"
+  },
+  "decoder": {
+    "scores": {
+      "shape": [
+        16,
+        256,
+        267
+      ],
+      "different_fp32_dot": 113,
+      "different_fp64_dot_via_f32": 106,
+      "different_fp64_dot_direct": 109,
+      "different_eight_product_hypothesis": 1,
+      "double_rounding_differences": 5,
+      "cases": [
+        {
+          "head": 0,
+          "row": 21,
+          "column": 217,
+          "f64": -0.0030917227268218994,
+          "f32": -0.0030917227268218994,
+          "bf16_via_f32": -0.0030975341796875,
+          "bf16_direct": -0.0030975341796875,
+          "cuda": -0.003082275390625
+        },
+        {
+          "head": 0,
+          "row": 29,
+          "column": 16,
+          "f64": 0.04431000351905823,
+          "f32": 0.04431000351905823,
+          "bf16_via_f32": 0.044189453125,
+          "bf16_direct": 0.044189453125,
+          "cuda": 0.04443359375
+        },
+        {
+          "head": 0,
+          "row": 31,
+          "column": 95,
+          "f64": -0.03479181043803692,
+          "f32": -0.03479181230068207,
+          "bf16_via_f32": -0.034912109375,
+          "bf16_direct": -0.034912109375,
+          "cuda": -0.03466796875
+        },
+        {
+          "head": 0,
+          "row": 32,
+          "column": 254,
+          "f64": 1.0117191597819328,
+          "f32": 1.0117191076278687,
+          "bf16_via_f32": 1.015625,
+          "bf16_direct": 1.015625,
+          "cuda": 1.0078125
+        }
+      ]
+    },
+    "values": {
+      "shape": [
+        16,
+        256,
+        256
+      ],
+      "different_fp32_dot": 157,
+      "different_fp64_dot_via_f32": 158,
+      "different_fp64_dot_direct": 155,
+      "different_eight_product_hypothesis": 34,
+      "double_rounding_differences": 9,
+      "cases": [
+        {
+          "head": 0,
+          "row": 16,
+          "column": 126,
+          "f64": -1.6541448104590017e-06,
+          "f32": -1.6541448530915659e-06,
+          "bf16_via_f32": -1.6540288925170898e-06,
+          "bf16_direct": -1.6540288925170898e-06,
+          "cuda": -1.6614794731140137e-06
+        },
+        {
+          "head": 0,
+          "row": 27,
+          "column": 145,
+          "f64": 0.7792979599484323,
+          "f32": 0.779297947883606,
+          "bf16_via_f32": 0.78125,
+          "bf16_direct": 0.78125,
+          "cuda": 0.77734375
+        },
+        {
+          "head": 0,
+          "row": 54,
+          "column": 82,
+          "f64": 1.5742208725844977,
+          "f32": 1.574220895767212,
+          "bf16_via_f32": 1.578125,
+          "bf16_direct": 1.578125,
+          "cuda": 1.5703125
+        },
+        {
+          "head": 0,
+          "row": 81,
+          "column": 183,
+          "f64": 0.3349610108509095,
+          "f32": 0.3349609971046448,
+          "bf16_via_f32": 0.3359375,
+          "bf16_direct": 0.3359375,
+          "cuda": 0.333984375
+        }
+      ]
+    },
+    "softmax": {
+      "shape": [
+        16,
+        256,
+        267
+      ],
+      "different_warp_division": 4,
+      "different_warp_reciprocal_multiply": 12
+    },
+    "fixture_sha256": "5db6acdd54c2cfdb5d7284641a6355ab283353b27b29a3d6590516b26d091621"
+  }
+}

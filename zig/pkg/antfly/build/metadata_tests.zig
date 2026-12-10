@@ -171,7 +171,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const sql_object_annotation_run = addFilteredTestRunArtifact(b, sql_object_annotation_tests);
     sql_object_annotation_run.addArg("--require-no-skips");
-    const sql_object_model_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const sql_object_model_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/object_annotations_test_root.zig"),
         .target = target,
         .optimize = antfly_test_mod.optimize,
@@ -179,7 +179,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const sql_object_annotation_step = b.step("antfly-metadata-sql-object-annotations-test", "Verify native object annotations, stale bindings, snapshots and cold recovery");
     sql_object_annotation_step.dependOn(&sql_object_annotation_run.step);
     sql_object_annotation_step.dependOn(&b.addRunArtifact(sql_object_model_tests).step);
-    const sql_index_projection_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const sql_index_projection_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/api/index_annotation_projection.zig"),
         .target = target,
         .optimize = antfly_test_mod.optimize,
@@ -275,6 +275,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const store_root_signing_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{
+            "table listing omits control-only store and runtime capabilities",
             "store-root readiness returns only an exact durable v17 activation",
             "store registration preserves physical replica root identity",
             "store root readiness accepts only authenticated complete decoder proof",

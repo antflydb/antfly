@@ -1,0 +1,1147 @@
+{
+  "seed": 137,
+  "device": "NVIDIA GB10",
+  "torch": "2.14.1+cu130",
+  "runs": [
+    {
+      "k": 1152,
+      "n": 4304,
+      "rows": 2268,
+      "words": 9761472,
+      "candidates": [
+        {
+          "algo": [
+            16,
+            4294967296,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            1.7686667442321777,
+            1.7603467305501301
+          ]
+        },
+        {
+          "algo": [
+            85899345940,
+            4294967322,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            1.828821341196696,
+            1.911296049753825
+          ]
+        },
+        {
+          "algo": [
+            98784247828,
+            4294967322,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            1.803285280863444,
+            1.6885387102762859
+          ]
+        },
+        {
+          "algo": [
+            103079215124,
+            4294967322,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            1.6983520189921062,
+            1.807029406229655
+          ]
+        },
+        {
+          "algo": [
+            77309411348,
+            4294967324,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            2.229706605275472,
+            2.2297280629475913
+          ]
+        },
+        {
+          "algo": [
+            73014444052,
+            4294967324,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            2.420368035634359,
+            2.5412267049153647
+          ]
+        },
+        {
+          "algo": [
+            64424509460,
+            4294967324,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            2.9155572255452475,
+            3.0266879399617515
+          ]
+        },
+        {
+          "algo": [
+            60129542164,
+            4294967324,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            3.8450400034586587,
+            3.8488639195760093
+          ]
+        },
+        {
+          "algo": [
+            103079215124,
+            8589934618,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 1224,
+          "unequal_f32_words": 9165657,
+          "cuda_ms": [
+            1.837663968404134,
+            1.9534133275349934
+          ]
+        },
+        {
+          "algo": [
+            98784247828,
+            12884901914,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 1224,
+          "unequal_f32_words": 9271354,
+          "cuda_ms": [
+            2.146501382191976,
+            2.0182933807373047
+          ]
+        },
+        {
+          "algo": [
+            103079215124,
+            12884901914,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 1224,
+          "unequal_f32_words": 9271354,
+          "cuda_ms": [
+            2.0331039428710938,
+            2.043168067932129
+          ]
+        },
+        {
+          "algo": [
+            77309411348,
+            17179869212,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 4896,
+          "unequal_f32_words": 9294355,
+          "cuda_ms": [
+            2.781306584676107,
+            2.9150826136271157
+          ]
+        }
+      ],
+      "calls_in_separate_one_token_cli_trace": 324
+    },
+    {
+      "k": 4304,
+      "n": 1152,
+      "rows": 2268,
+      "words": 2612736,
+      "candidates": [
+        {
+          "algo": [
+            16,
+            4294967296,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            1.6916213035583496,
+            1.690783977508545
+          ]
+        },
+        {
+          "algo": [
+            85899345940,
+            4294967322,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            2.070629278818766,
+            2.0969972610473633
+          ]
+        },
+        {
+          "algo": [
+            103079215124,
+            4294967322,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            1.6620960235595703,
+            1.7707200050354004
+          ]
+        },
+        {
+          "algo": [
+            98784247828,
+            4294967322,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            1.6624053319295247,
+            1.6624852816263835
+          ]
+        },
+        {
+          "algo": [
+            77309411348,
+            4294967324,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            2.514117399851481,
+            2.514592011769613
+          ]
+        },
+        {
+          "algo": [
+            73014444052,
+            4294967324,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            2.7261600494384766,
+            2.5849119822184243
+          ]
+        },
+        {
+          "algo": [
+            64424509460,
+            4294967324,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            3.1812159220377603,
+            3.1972373326619468
+          ]
+        },
+        {
+          "algo": [
+            60129542164,
+            4294967324,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            4.237018585205078,
+            3.9900213877360025
+          ]
+        },
+        {
+          "algo": [
+            98784247828,
+            30064771098,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 324,
+          "unequal_f32_words": 2549475,
+          "cuda_ms": [
+            1.6495946248372395,
+            1.5515839258829753
+          ]
+        },
+        {
+          "algo": [
+            98784247828,
+            17179869210,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 324,
+          "unequal_f32_words": 2547944,
+          "cuda_ms": [
+            1.6504586537679036,
+            1.7461652755737305
+          ]
+        },
+        {
+          "algo": [
+            98784247828,
+            25769803802,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 324,
+          "unequal_f32_words": 2549393,
+          "cuda_ms": [
+            1.6653760274251301,
+            1.5851839383443196
+          ]
+        },
+        {
+          "algo": [
+            103079215124,
+            42949672986,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 360,
+          "unequal_f32_words": 2549507,
+          "cuda_ms": [
+            1.7347680727640789,
+            1.7057813008626301
+          ]
+        },
+        {
+          "algo": [
+            98784247828,
+            8589934618,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 324,
+          "unequal_f32_words": 2528011,
+          "cuda_ms": [
+            1.6997493108113606,
+            1.7010186513264973
+          ]
+        },
+        {
+          "algo": [
+            103079215124,
+            12884901914,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 360,
+          "unequal_f32_words": 2544241,
+          "cuda_ms": [
+            1.7148693402608235,
+            1.842458724975586
+          ]
+        }
+      ],
+      "calls_in_separate_one_token_cli_trace": 162
+    },
+    {
+      "k": 1152,
+      "n": 1152,
+      "rows": 2268,
+      "words": 2612736,
+      "candidates": [
+        {
+          "algo": [
+            16,
+            4294967296,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            0.5130666494369507,
+            0.460970679918925
+          ]
+        },
+        {
+          "algo": [
+            103079215124,
+            4294967322,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            0.476090669631958,
+            0.4773546854654948
+          ]
+        },
+        {
+          "algo": [
+            98784247828,
+            4294967322,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            0.49163734912872314,
+            0.49116798241933185
+          ]
+        },
+        {
+          "algo": [
+            85899345940,
+            4294967322,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            0.5517760117848715,
+            0.6731359958648682
+          ]
+        },
+        {
+          "algo": [
+            77309411348,
+            4294967324,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            0.613701343536377,
+            0.6156426668167114
+          ]
+        },
+        {
+          "algo": [
+            73014444052,
+            4294967324,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            0.7750879923502604,
+            0.6555413405100504
+          ]
+        },
+        {
+          "algo": [
+            64424509460,
+            4294967324,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            0.8029812971750895,
+            0.8027786413828532
+          ]
+        },
+        {
+          "algo": [
+            60129542164,
+            4294967324,
+            0,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 0,
+          "unequal_f32_words": 0,
+          "cuda_ms": [
+            1.055573304494222,
+            1.1430826981862385
+          ]
+        },
+        {
+          "algo": [
+            98784247828,
+            12884901914,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 324,
+          "unequal_f32_words": 2481950,
+          "cuda_ms": [
+            0.5098506609598795,
+            0.5276426474253336
+          ]
+        },
+        {
+          "algo": [
+            103079215124,
+            12884901914,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 360,
+          "unequal_f32_words": 2481950,
+          "cuda_ms": [
+            0.5239306688308716,
+            0.5082453489303589
+          ]
+        },
+        {
+          "algo": [
+            103079215124,
+            8589934618,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 360,
+          "unequal_f32_words": 2453114,
+          "cuda_ms": [
+            0.5763413508733114,
+            0.4890933434168498
+          ]
+        },
+        {
+          "algo": [
+            77309411348,
+            17179869212,
+            1,
+            0,
+            558779540176897,
+            0,
+            292057776128,
+            0
+          ],
+          "workspace": 1296,
+          "unequal_f32_words": 2488464,
+          "cuda_ms": [
+            0.6109866698582967,
+            0.6085706551869711
+          ]
+        }
+      ],
+      "calls_in_separate_one_token_cli_trace": 648
+    }
+  ],
+  "package_sha256": "46413347d7e91dfe377a22150e12ce4e921f277e07d1d53b44ca67caa6dbb73a",
+  "clip_sha256": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+  "batch_screen": [
+    {
+      "phases": {
+        "frames": 24,
+        "decoded": 96,
+        "batches": 6,
+        "demux_decode_delivery_ns": 53293305,
+        "prepare_pixels_ns": 11449047,
+        "vision_and_row_copy_ns": 2103945218,
+        "total_ns": 2168687570
+      },
+      "timing_ms": {
+        "load_model": 3143,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 3161,
+        "total": 6305,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2239,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 637,
+        "decode_inner": 285,
+        "text_decode_inner": 0,
+        "total_inner": 3161
+      },
+      "batch_capacity_requested": 4,
+      "matches_frozen": true,
+      "exact_ids": 16,
+      "engine": "native",
+      "cap": 16,
+      "rep": 0,
+      "fresh": 6.864288876065984
+    },
+    {
+      "phases": {
+        "frames": 24,
+        "decoded": 96,
+        "batches": 8,
+        "demux_decode_delivery_ns": 49291534,
+        "prepare_pixels_ns": 8660049,
+        "vision_and_row_copy_ns": 2199586694,
+        "total_ns": 2257538277
+      },
+      "timing_ms": {
+        "load_model": 2837,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 3238,
+        "total": 6076,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2314,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 639,
+        "decode_inner": 285,
+        "text_decode_inner": 0,
+        "total_inner": 3238
+      },
+      "batch_capacity_requested": 3,
+      "matches_frozen": true,
+      "exact_ids": 16,
+      "engine": "native",
+      "cap": 16,
+      "rep": 0,
+      "fresh": 6.54774205503054
+    },
+    {
+      "phases": {
+        "frames": 24,
+        "decoded": 96,
+        "batches": 12,
+        "demux_decode_delivery_ns": 55308921,
+        "prepare_pixels_ns": 11497773,
+        "vision_and_row_copy_ns": 2312030039,
+        "total_ns": 2378836733
+      },
+      "timing_ms": {
+        "load_model": 2958,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 3363,
+        "total": 6323,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2423,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 654,
+        "decode_inner": 286,
+        "text_decode_inner": 0,
+        "total_inner": 3363
+      },
+      "batch_capacity_requested": 2,
+      "matches_frozen": true,
+      "exact_ids": 16,
+      "engine": "native",
+      "cap": 16,
+      "rep": 0,
+      "fresh": 6.929064890136942
+    }
+  ],
+  "frozen_ids": [
+    2094,
+    2948,
+    563,
+    496,
+    236743,
+    236778,
+    236800,
+    236772,
+    8556,
+    12328,
+    18482,
+    496,
+    1695,
+    529,
+    9351,
+    2258
+  ],
+  "method": "Batch sizes 4, 3, and 2 ran once each with 24 distinct frames and 16 outputs. A separate one-token four-frame CLI cuBLASLt trace reported FP32 operands, COMPUTE_32F, transposed A, zero workspace, and algorithm 16 on all three listed shapes. The algorithm screen used random tensors on the same GPU, up to eight heuristic results each at zero and 32 MiB workspace, and two rotations of six timed GEMMs per candidate. Unequal word counts compare against the first zero-workspace algorithm.",
+  "compute_mode_pilot": {
+    "method": "Separate random-input replay, same three dimensions and seed, zero workspace, first heuristic per mode, two timed rotations of six GEMMs. Mode 68 is FP32, 77 permits TF32 and 78 requests BF16x9 emulation.",
+    "seed": 137,
+    "device": "NVIDIA GB10",
+    "torch": "2.14.1+cu130",
+    "runs": [
+      {
+        "k": 1152,
+        "n": 4304,
+        "rows": 2268,
+        "words": 9761472,
+        "candidates": [
+          {
+            "mode": 68,
+            "relative_l2": 0.0,
+            "algo": [
+              16,
+              4294967296,
+              0,
+              0,
+              558779540176897,
+              0,
+              292057776128,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 0,
+            "cuda_ms": [
+              1.7552213668823242,
+              1.6702186266581218
+            ]
+          },
+          {
+            "mode": 77,
+            "relative_l2": 0.0002938231627922505,
+            "algo": [
+              85899345941,
+              4294967301,
+              0,
+              0,
+              558779540176897,
+              0,
+              330712481792,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 9760538,
+            "cuda_ms": [
+              0.6829546292622884,
+              0.6201866865158081
+            ]
+          },
+          {
+            "mode": 78,
+            "relative_l2": 0.0,
+            "algo": [
+              16,
+              4294967296,
+              0,
+              0,
+              558779540176897,
+              0,
+              335007449088,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 0,
+            "cuda_ms": [
+              1.6714773178100586,
+              1.812869389851888
+            ]
+          }
+        ]
+      },
+      {
+        "k": 4304,
+        "n": 1152,
+        "rows": 2268,
+        "words": 2612736,
+        "candidates": [
+          {
+            "mode": 68,
+            "relative_l2": 0.0,
+            "algo": [
+              16,
+              4294967296,
+              0,
+              0,
+              558779540176897,
+              0,
+              292057776128,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 0,
+            "cuda_ms": [
+              1.6983572642008464,
+              1.6982080141703289
+            ]
+          },
+          {
+            "mode": 77,
+            "relative_l2": 0.0002938327379524708,
+            "algo": [
+              77309411349,
+              4294967302,
+              0,
+              0,
+              558779540176897,
+              0,
+              330712481792,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 2612489,
+            "cuda_ms": [
+              1.0042346318562825,
+              0.9236213366190592
+            ]
+          },
+          {
+            "mode": 78,
+            "relative_l2": 0.0,
+            "algo": [
+              16,
+              4294967296,
+              0,
+              0,
+              558779540176897,
+              0,
+              335007449088,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 0,
+            "cuda_ms": [
+              1.7605706850687664,
+              1.6975305875142415
+            ]
+          }
+        ]
+      },
+      {
+        "k": 1152,
+        "n": 1152,
+        "rows": 2268,
+        "words": 2612736,
+        "candidates": [
+          {
+            "mode": 68,
+            "relative_l2": 0.0,
+            "algo": [
+              16,
+              4294967296,
+              0,
+              0,
+              558779540176897,
+              0,
+              292057776128,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 0,
+            "cuda_ms": [
+              0.46410131454467773,
+              0.4633386532465617
+            ]
+          },
+          {
+            "mode": 77,
+            "relative_l2": 0.00029365308000706136,
+            "algo": [
+              77309411349,
+              4294967302,
+              0,
+              0,
+              558779540176897,
+              0,
+              330712481792,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 2612507,
+            "cuda_ms": [
+              0.17760000626246134,
+              0.1773279905319214
+            ]
+          },
+          {
+            "mode": 78,
+            "relative_l2": 0.0,
+            "algo": [
+              16,
+              4294967296,
+              0,
+              0,
+              558779540176897,
+              0,
+              335007449088,
+              0
+            ],
+            "workspace": 0,
+            "unequal_f32_words": 0,
+            "cuda_ms": [
+              0.4639679988225301,
+              0.4660693407058716
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "packaged_512_output_tf32_screen": {
+    "package_sha256": "c042e87279c1d429d23f87e7509b9acccf3099b7613273ad5e63b7c19e18177e",
+    "pilot": [
+      {
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 63555443,
+          "prepare_pixels_ns": 17426980,
+          "vision_and_row_copy_ns": 1814034322,
+          "total_ns": 1895016745,
+          "patch_assembly_ns": 794171,
+          "projection_ns": 1813102233,
+          "row_assembly_ns": 137918,
+          "direct_patch_frames": 0
+        },
+        "timing_ms": {
+          "load_model": 2130,
+          "prompt_prep": 2,
+          "scheduler": 0,
+          "backend_setup": 2,
+          "decode_setup": 1,
+          "generate": 9549,
+          "total": 11687,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 1976,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 649,
+          "decode_inner": 6913,
+          "text_decode_inner": 0,
+          "total_inner": 9538
+        },
+        "exact_ids": 87,
+        "matching_prefix": 81,
+        "engine": "native",
+        "arm": "tf32",
+        "cap": 512,
+        "rep": 0,
+        "fresh": 12.402641027932987,
+        "stage": "pilot",
+        "package_sha256": "c042e87279c1d429d23f87e7509b9acccf3099b7613273ad5e63b7c19e18177e"
+      },
+      {
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 52225693,
+          "prepare_pixels_ns": 13036490,
+          "vision_and_row_copy_ns": 2068305175,
+          "total_ns": 2133567358,
+          "patch_assembly_ns": 722123,
+          "projection_ns": 2067439085,
+          "row_assembly_ns": 143967,
+          "direct_patch_frames": 0
+        },
+        "timing_ms": {
+          "load_model": 2286,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9651,
+          "total": 11938,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2200,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 626,
+          "decode_inner": 6824,
+          "text_decode_inner": 0,
+          "total_inner": 9650
+        },
+        "exact_ids": 512,
+        "matching_prefix": 512,
+        "engine": "native",
+        "arm": "control",
+        "cap": 512,
+        "rep": 0,
+        "fresh": 12.523008430143818,
+        "stage": "pilot",
+        "package_sha256": "c042e87279c1d429d23f87e7509b9acccf3099b7613273ad5e63b7c19e18177e"
+      }
+    ],
+    "advanced": false,
+    "paired": []
+  }
+}

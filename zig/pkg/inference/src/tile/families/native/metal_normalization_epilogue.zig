@@ -21,16 +21,16 @@ fn emit(comptime expr: f.FExpr, comptime value: []const u8, comptime bias: []con
     return .{ .expr = expr, .source = tile.native_math.metal, .inputs = .{ .value = value, .bias = bias, .gate = gate, .residual = residual } };
 }
 pub const source_0 = program.metal(program.render(
-    \\template<uint Mode> inline float termite_layer_norm_load(device const float *input, device const float *other, device const float *bias, uint index, uint column) {
+    \\template<uint Mode> inline float antfly_layer_norm_load(device const float *input, device const float *other, device const float *bias, uint index, uint column) {
     \\    if (Mode == 2u) return input[index] + bias[column] + other[index];
     \\    if (Mode == 1u) return input[index] + other[index];
     \\    return input[index];
     \\}
-    \\template<uint Mode, bool SaveSum, bool Rows> inline void termite_layer_norm_family(device const float *input, device const float *other, device const float *bias, device const float *gamma, device const float *beta, device float *sum_out, device float *output, constant termite_metal_apply_layer_norm_params &p, threadgroup float *scratch, uint row, uint tid, uint width) {
+    \\template<uint Mode, bool SaveSum, bool Rows> inline void antfly_layer_norm_family(device const float *input, device const float *other, device const float *bias, device const float *gamma, device const float *beta, device float *sum_out, device float *output, constant antfly_metal_apply_layer_norm_params &p, threadgroup float *scratch, uint row, uint tid, uint width) {
     \\    if (p.hidden_size == 0u || (Rows && (width == 0u || tid >= 256u))) return;
     \\    uint row_base = row * p.hidden_size; uint first = Rows ? tid : 0u; uint step = Rows ? width : 1u;
     \\    float sum = 0.0f; float sq = 0.0f;
-    \\    for (uint i = first; i < p.hidden_size; i += step) { float v = termite_layer_norm_load<Mode>(input, other, bias, row_base + i, i); if (SaveSum) sum_out[row_base + i] = v; sum += v; if (Rows) sq += v * v; }
+    \\    for (uint i = first; i < p.hidden_size; i += step) { float v = antfly_layer_norm_load<Mode>(input, other, bias, row_base + i, i); if (SaveSum) sum_out[row_base + i] = v; sum += v; if (Rows) sq += v * v; }
     \\    float mean; float variance;
     \\    if (Rows) {
     \\        threadgroup float *sums = scratch; threadgroup float *sqs = scratch + 256u;
@@ -38,11 +38,11 @@ pub const source_0 = program.metal(program.render(
     \\        mean = sums[0] / float(p.hidden_size); variance = max(sqs[0] / float(p.hidden_size) - mean * mean, 0.0f);
     \\    } else {
     \\        mean = sum / float(p.hidden_size); variance = 0.0f;
-    \\        for (uint i = 0u; i < p.hidden_size; ++i) { float v = SaveSum ? sum_out[row_base + i] : termite_layer_norm_load<Mode>(input, other, bias, row_base + i, i); float centered = v - mean; variance += centered * centered; }
+    \\        for (uint i = 0u; i < p.hidden_size; ++i) { float v = SaveSum ? sum_out[row_base + i] : antfly_layer_norm_load<Mode>(input, other, bias, row_base + i, i); float centered = v - mean; variance += centered * centered; }
     \\        variance /= float(p.hidden_size);
     \\    }
     \\    float inv_std = rsqrt(variance + p.eps);
-    \\    for (uint i = first; i < p.hidden_size; i += step) { float v = SaveSum ? sum_out[row_base + i] : termite_layer_norm_load<Mode>(input, other, bias, row_base + i, i); output[row_base + i] = {{affine}}; }
+    \\    for (uint i = first; i < p.hidden_size; i += step) { float v = SaveSum ? sum_out[row_base + i] : antfly_layer_norm_load<Mode>(input, other, bias, row_base + i, i); output[row_base + i] = {{affine}}; }
     \\}
     \\
 , .{
@@ -57,7 +57,7 @@ pub const source_1 = program.metal(program.render(
     \\{{rms_tree}}
     \\    mean_square = shmem[0] / float(hidden); return rsqrt(mean_square + eps);
     \\}
-    \\template<bool Add, bool Scale, typename Input = float, bool Precomputed = false, bool ExpressionEpilogue = false> __attribute__((always_inline)) inline void termite_rms_norm_tree(device const Input *input, device const float *weight, device const float *residual, device float *output, threadgroup float *shmem, uint base, uint hidden, float eps, float scale, uint tid, uint tpg, device const float *sumsq = nullptr, uint partial_base = 0u) {
+    \\template<bool Add, bool Scale, typename Input = float, bool Precomputed = false, bool ExpressionEpilogue = false> __attribute__((always_inline)) inline void antfly_rms_norm_tree(device const Input *input, device const float *weight, device const float *residual, device float *output, threadgroup float *shmem, uint base, uint hidden, float eps, float scale, uint tid, uint tpg, device const float *sumsq = nullptr, uint partial_base = 0u) {
     \\    if (hidden == 0u) return;
     \\    float inv_rms = antfly_rms_tree_inverse<Input, Precomputed>(input, base, hidden, eps, shmem, tid, tpg, sumsq, partial_base);
     \\    for (uint i = tid; i < hidden; i += tpg) { if (ExpressionEpilogue) { if (Scale) output[base + i] = ({{normalized}} + residual[base + i]) * scale; else output[base + i] = {{normalized}} + residual[base + i]; } else { float value = {{normalized}}; if (Add) value = value + residual[base + i]; if (Scale) value = value * scale; output[base + i] = value; } }
@@ -68,14 +68,14 @@ pub const source_1 = program.metal(program.render(
     .normalized = f.binding(tile.native_math.rms(.scale_then_weight), tile.native_math.metal, .{ .value = "float(input[base + i])", .weight = "weight[i]", .inverse = "inv_rms" }),
 }));
 pub const source_2 = program.metal(program.render(
-    \\template<bool Clamp> inline void termite_rms_norm_simd4_impl(
+    \\template<bool Clamp> inline void antfly_rms_norm_simd4_impl(
     \\    device const float *input, device const float *weight, device float *output,
     \\    uint rows, uint dim, float eps, uint flags, float lo, float hi,
     \\    threadgroup float *shmem, uint tid, uint tpg, uint simd_group, uint simd_lane, uint row) {
     \\    if (row >= rows || dim == 0u || (dim & 3u) != 0u) return;
     \\    uint row_base = row * dim;
     \\    uint vectors = dim >> 2u;
-    \\    float inv_rms = termite_rms_norm_simd4_inverse(input, row_base, dim, eps, shmem, tid, tpg, simd_group, simd_lane);
+    \\    float inv_rms = antfly_rms_norm_simd4_inverse(input, row_base, dim, eps, shmem, tid, tpg, simd_group, simd_lane);
     \\    for (uint v = tid; v < vectors; v += tpg) {
     \\        uint j = v << 2u;
     \\        uint i = row_base + j;

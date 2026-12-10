@@ -548,8 +548,7 @@ const PagedReader = struct {
             }
         }.less);
         const index = self.descriptor.paged.?;
-        const width: usize = index.key_bytes;
-        if (width != 32 and width != 64) return error.InvalidSqlExchange;
+        const width = 32;
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
         var cached: ?usize = null;
@@ -580,7 +579,7 @@ const PagedReader = struct {
                 cached = low;
             }
             var binary: [32]u8 = undefined;
-            const key: []const u8 = if (width == 32) try std.fmt.hexToBytes(&binary, &lookup.key) else &lookup.key;
+            const key = try std.fmt.hexToBytes(&binary, &lookup.key);
             var begin: usize = 0;
             var end = bytes.len / width;
             while (begin < end) {
@@ -702,26 +701,13 @@ test "distributed SQL clustered WAL keys read each exact page once" {
     try std.testing.expect(owner.base_done and owner.cursor_closed);
     try std.testing.expectEqual(@as(usize, 0), owner.base_suppressed.len);
     try std.testing.expectEqual(@as(usize, 1), page_fixture.calls);
-    // Retained capabilities from older writers contain ASCII digest pages.
-    var legacy = loaded;
-    const legacy_pages = try sa.dupe(retained.KeyPage, loaded.paged.?.keys);
-    for (legacy_pages) |*page| {
-        const binary = try retained.readPage(sa, &artifacts, identity_, loaded, page.token, .none);
-        const hex = try sa.alloc(u8, binary.len * 2);
-        for (0..binary.len / 32) |i| @memcpy(hex[i * 64 ..][0..64], &std.fmt.bytesToHex(binary[i * 32 ..][0..32].*, .lower));
-        const envelope = try @import("../../api/lake_generation_envelope.zig").decode(sa, "sql-page1:", page.token, retained.max_bytes);
-        const scope = (try @import("../artifacts/store.zig").uploadScopeFromArtifactId(envelope.id)).?;
-        var object = try artifacts.putScoped(scope, hex, .none);
-        defer object.deinit(artifacts.allocator);
-        page.token = try @import("../../api/lake_generation_envelope.zig").encode(sa, "sql-page1:", object);
-    }
-    legacy.paged.?.keys = legacy_pages;
-    legacy.paged.?.key_bytes = 64;
-    var legacy_reader = try PagedReader.init(a, &artifacts, identity_, legacy, &cut, input, 0, .{});
-    defer legacy_reader.deinit();
-    @memset(suppressed, false);
-    try legacy_reader.suppressBatch(lookups, suppressed);
-    for (suppressed, 0..) |value, index| try std.testing.expectEqual(index < 1500 or index == 1600, value);
+    var retired = loaded;
+    retired.paged.?.key_bytes = 64;
+    const token = try retained.save(sa, &artifacts, identity_, std.testing.io, retired, .none);
+    try std.testing.expectError(error.CatalogGenerationChanged, retained.loadDescriptor(sa, &artifacts, identity_, token, 7, 1, .none));
+    try std.testing.expectError(error.MissingField, std.json.parseFromSliceLeaky(retained.Paged, sa,
+        \\{"count":0,"bytes":0,"changes":[],"keys":[],"bloom":"bloom"}
+    , .{}));
 }
 
 test "distributed SQL filtered typed pages inspect only keys and preserve borrowed payload selections" {

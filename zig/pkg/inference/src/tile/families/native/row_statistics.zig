@@ -60,7 +60,7 @@ pub const cuda_include_column4 = struct {
     pub const source_0 = cudaIncludeTree("partial[c]", "256u", "4u", "tid", false);
 };
 pub const cuda_include_argmax = struct {
-    pub const source_0 = cudaIncludeTree("partial[c]", "256u", "TERMITE_QUANT_ARGMAX_COLUMNS", "tid", false);
+    pub const source_0 = cudaIncludeTree("partial[c]", "256u", "ANTFLY_QUANT_ARGMAX_COLUMNS", "tid", false);
 };
 pub const cuda_include_scalar256 = struct {
     pub const source_0 = cudaIncludeTree("partial", "256u", null, "tid", false);
@@ -145,7 +145,7 @@ pub const metal_indexed_maximum = struct {
 
 pub const bf16_narrow_exports = struct {
     pub const source_0 =
-        \\extern "C" __global__ void termite_embedding_gemma2_attention_normalized_softmax_bf16(
+        \\extern "C" __global__ void antfly_embedding_gemma2_attention_normalized_softmax_bf16(
         \\    __nv_bfloat16* probs, const float* scores, const long long* mask,
         \\    unsigned int sequence, unsigned int query_base, unsigned int rows,
         \\    unsigned int batch_index, unsigned int tile_capacity) {

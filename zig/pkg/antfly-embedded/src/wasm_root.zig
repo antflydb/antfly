@@ -16,13 +16,13 @@
 const std = @import("std");
 const embedded_db = @import("antfly_embedded_db");
 const embedded_api = @import("antfly_embedded_api");
-const termite = @import("inference_runtime");
+const inference_runtime = @import("inference_runtime");
 
-pub const panic = termite.panic;
+pub const panic = inference_runtime.panic;
 pub const std_options_debug_io: std.Io = .failing;
 
 comptime {
-    _ = termite; // force termite export fn declarations into the binary
+    _ = inference_runtime; // force inference export fn declarations into the binary
 }
 
 pub const std_options: std.Options = .{
@@ -42,7 +42,7 @@ const Api = embedded_api.Api;
 const MemoryStorage = embedded_db.MemoryStorage;
 const DenseEmbedder = embedded_db.DenseEmbedder;
 
-// Termite WASM export functions — accessed via linker symbols since they are `export fn`, not `pub fn`
+// Antfly Inference WASM export functions — accessed via linker symbols since they are `export fn`, not `pub fn`
 extern fn tokenize(tok_handle: u32, text_ptr: [*]const u8, text_len: u32, max_len: u32, out_ids_ptr: [*]i32, out_mask_ptr: [*]i32) u32;
 extern fn embed(model_handle: u32, ids_ptr: [*]const i64, ids_len: u32, mask_ptr: [*]const i64, mask_len: u32, batch_size: u32, seq_len: u32, out_ptr: [*]f32) u32;
 
@@ -51,7 +51,7 @@ var last_message_len: usize = 0;
 var last_result: ?[]u8 = null;
 var global_storage: ?MemoryStorage = null;
 var global_api: ?Api = null;
-var local_embedder: ?TermiteDenseEmbedder = null;
+var local_embedder: ?AntflyDenseEmbedder = null;
 
 // --- Host file storage: the browser supplies files (OPFS) through env imports ---
 
@@ -102,16 +102,16 @@ var host_file_storage: embedded_db.HostFileStorage = .init(.{
     .now_ns = host_fs.now,
 });
 
-// --- TermiteDenseEmbedder: bridges antfly's DenseEmbedder vtable to termite WASM exports ---
+// --- AntflyDenseEmbedder: bridges antfly's DenseEmbedder vtable to Antfly Inference WASM exports ---
 
-const TermiteDenseEmbedder = struct {
+const AntflyDenseEmbedder = struct {
     model_handle: u32,
     tok_handle: u32,
     max_seq_len: u32,
     hidden_size: u32,
 
     fn embedDense(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, text: []const u8, dims: u32) anyerror![]f32 {
-        const self: *TermiteDenseEmbedder = @ptrCast(@alignCast(ptr));
+        const self: *AntflyDenseEmbedder = @ptrCast(@alignCast(ptr));
         const wasm_alloc = std.heap.wasm_allocator;
         const max_len = self.max_seq_len;
 
@@ -163,7 +163,7 @@ const TermiteDenseEmbedder = struct {
         return result;
     }
 
-    fn interface(self: *TermiteDenseEmbedder) DenseEmbedder {
+    fn interface(self: *AntflyDenseEmbedder) DenseEmbedder {
         return .{
             .ptr = self,
             .dense_embed_fn = embedDense,

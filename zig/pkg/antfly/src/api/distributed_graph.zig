@@ -46,6 +46,7 @@ const algebraic_law = @import("antfly_local_sources").api_local_graph.algebraic_
 const algebraic_planner = @import("antfly_local_sources").api_local_graph.algebraic_planner;
 
 const table_catalog = @import("table_catalog.zig");
+const hierarchy_graph_index_name = "_hierarchy";
 const metadata_api = @import("../metadata/api.zig");
 const metadata_reconciler = @import("../metadata/reconciler.zig");
 const metadata_table_manager = @import("../metadata/table_manager.zig");
@@ -1843,6 +1844,89 @@ pub fn executeCrossRange(
             else => return err,
         };
     }
+}
+
+/// Executes one `traverse` retriever's graph query across every shard,
+/// seeded from an already globally-merged start list rather than a
+/// shard-local one, and returns the reached nodes as a ranked hit list
+/// scored `1 / (1 + distance)` -- the same convention the shard-local graph
+/// retriever applies (`search_exec.appendGraphRetrieverSets`), built from
+/// the reached nodes (the traversal hydrates no documents). Callers read
+/// `result.hits`/`.total_hits` only; everything else on the returned
+/// `GraphSearchResult` (paths, metrics, matches) is unused here and may be
+/// ignored, but the whole value must still be `deinit`ed.
+///
+/// The request's membership filter applies to the returned nodes only; the
+/// caller admits them (`distributed_graph_retrievers.admitReachedMembers`).
+pub fn executeCrossRangeGraphRetriever(
+    alloc: std.mem.Allocator,
+    catalog: table_catalog.CatalogSource,
+    worker: Worker,
+    table_name: []const u8,
+    req: db_mod.types.SearchRequest,
+    base_result: db_mod.types.SearchResult,
+    retriever_query: graph_query_mod.GraphQuery,
+    retriever_name: []const u8,
+    start_hits: []const db_mod.types.SearchHit,
+    consistency: raft_mod.ReadConsistency,
+) !db_mod.types.GraphSearchResult {
+    if (retriever_query.query_type != .traverse) return error.UnsupportedQueryRequest;
+
+    var query = retriever_query;
+    const selector_limit: usize = switch (query.start_nodes) {
+        .result_ref => |ref| if (ref.limit == 0) start_hits.len else @min(@as(usize, ref.limit), start_hits.len),
+        .keys, .identities => start_hits.len,
+    };
+    const seeds = start_hits[0..selector_limit];
+    const identities = try alloc.alloc(graph_query_mod.NodeIdentity, seeds.len);
+    defer alloc.free(identities);
+    for (seeds, identities) |hit, *identity| identity.* = .{ .key = hit.id, .table = hit.source_table };
+    query.start_nodes = .{ .identities = identities };
+
+    var graph_req = req;
+    graph_req.graph_retrievers = &.{};
+    graph_req.graph_retrievers_json = "";
+    graph_req.resolved_doc_filter = null;
+    graph_req.resolved_doc_filter_owned = false;
+    graph_req.resolved_doc_filter_wire_context = null;
+    const named = [_]db_mod.types.NamedGraphQuery{.{ .name = retriever_name, .query = query }};
+    graph_req.graph_queries = &named;
+
+    const results = try executeCrossRange(alloc, catalog, worker, table_name, graph_req, base_result, consistency);
+    defer alloc.free(results);
+    std.debug.assert(results.len == 1);
+    var result = results[0];
+    errdefer result.deinit(alloc);
+
+    // Traversal results carry reached nodes; hits exist only when documents
+    // were hydrated. Rank the nodes: same-table only, as on the shard path.
+    var ranked = std.ArrayListUnmanaged(db_mod.types.SearchHit).empty;
+    errdefer {
+        for (ranked.items) |*hit| hit.deinit(alloc);
+        ranked.deinit(alloc);
+    }
+    try ranked.ensureTotalCapacity(alloc, result.nodes.len);
+    for (result.nodes) |node| {
+        if (node.table) |node_table| if (!std.mem.eql(u8, node_table, table_name)) continue;
+        ranked.appendAssumeCapacity(.{
+            .id = try alloc.dupe(u8, node.key),
+            .score = @floatCast(1.0 / (1.0 + @max(node.distance, 0))),
+        });
+    }
+    const ranked_hits = try ranked.toOwnedSlice(alloc);
+    for (result.hits) |*hit| hit.deinit(alloc);
+    if (result.hits.len > 0) alloc.free(result.hits);
+    result.hits = ranked_hits;
+    std.mem.sort(db_mod.types.SearchHit, result.hits, {}, struct {
+        fn less(_: void, left: db_mod.types.SearchHit, right: db_mod.types.SearchHit) bool {
+            const l = left.score orelse 0;
+            const r = right.score orelse 0;
+            if (l != r) return l > r;
+            return std.mem.lessThan(u8, left.id, right.id);
+        }
+    }.less);
+    result.total_hits = @intCast(result.hits.len);
+    return result;
 }
 
 pub fn executeCrossRangeWithMatchAnchors(
@@ -3964,6 +4048,52 @@ const DistributedEdgeReader = struct {
         return selection.edges;
     }
 
+    /// `_hierarchy` edges live with their source document: a unit, member or
+    /// chunk is stored under its document's key, so one read on the group
+    /// owning that document answers both directions.
+    fn hierarchyEdgesAlloc(
+        self: @This(),
+        a: std.mem.Allocator,
+        state: anytype,
+        key: []const u8,
+        edge_types: []const []const u8,
+        direction: graph_mod.EdgeDirection,
+        max_edges: usize,
+        max_owned_bytes: usize,
+    ) ![]graph_mod.Edge {
+        const artifact_ids = @import("antfly_local_sources").storage_db_artifact_ids;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const owner = if (try artifact_ids.decodeArtifactPublicIdAlloc(scratch.allocator(), key)) |artifact| artifact.document_id else key;
+        const group_id = (try table_catalog.resolveGroupForKeyPinnedUntil(a, self.catalog, state.table_name, owner, state.topology_epoch, self.worker.routingDeadline(self.catalog))) orelse
+            return error.TableNotFound;
+        try self.admission.preparedEdges();
+        const prepared = self.admission.prepared_edges.?;
+        const keys = [_][]const u8{key};
+        var response = try self.worker.executeGraphGetEdgesBatch(a, group_id, state.table_name, .{
+            .index_name = @constCast(self.index_name),
+            .key = @constCast(key),
+            .keys = @constCast(&keys),
+            .edge_types = @constCast(edge_types),
+            .direction = direction,
+            .tensor_access_path = prepared.path,
+            .tensor_program = prepared.program,
+            .topology_epoch = state.topology_epoch,
+            .identity_read_generation = try state.generationForGroup(group_id),
+            .ttl_now_ns = self.ttl_now_ns,
+            .max_edges = @intCast(@min(max_edges, graph_pattern_mod.default_max_explored_edges)),
+            .max_owned_bytes = @intCast(@min(max_owned_bytes, graph_pattern_mod.default_max_explored_edge_bytes)),
+            .max_scanned_rows = graph_pattern_mod.default_max_explored_edges,
+            .scratch_allocator = scratch.allocator(),
+        }, self.consistency);
+        defer response.deinit(a);
+        // One key, read whole: an incomplete key is over the edge budget.
+        if (response.partial_key != null or response.key_offsets.len != 2) return error.GraphExploredEdgesBudgetExceeded;
+        const edges = response.edges;
+        response.edges = &.{};
+        return edges;
+    }
+
     fn getEdgeSelection(
         self: @This(),
         a: std.mem.Allocator,
@@ -3986,6 +4116,11 @@ const DistributedEdgeReader = struct {
         const table_name = table orelse self.source_table;
         const table_state = try self.admission.ensureTable(table_name);
         if (!table_state.allowed) return .{ .edges = try a.alloc(graph_mod.Edge, 0) };
+        if (std.mem.eql(u8, self.index_name, hierarchy_graph_index_name)) {
+            // `_hierarchy` stays inside the queried table.
+            if (!std.mem.eql(u8, table_name, self.source_table)) return .{ .edges = try a.alloc(graph_mod.Edge, 0) };
+            return .{ .edges = try self.hierarchyEdgesAlloc(a, table_state, key, edge_types, direction, max_edges, max_owned_bytes) };
+        }
         // Cross-table endpoints remain useful result nodes even when their table
         // does not expose the same graph index. Treat those nodes as terminals
         // instead of turning an explicit multi-hop traversal into IndexNotFound.
@@ -6364,7 +6499,8 @@ fn executeDistributedTraverse(
     var read_cache = TraversalReadCache{};
     defer read_cache.deinit();
     const reuse_reads = !state.traversal_deduplicate or (include_paths and state.traversal_seen.count() > 1);
-    const batch_edges = defer_result_limit or result_limit == 0;
+    // `_hierarchy` reads route by owning document, not by batched key range.
+    const batch_edges = (defer_result_limit or result_limit == 0) and !std.mem.eql(u8, graph_query.query.index_name, hierarchy_graph_index_name);
     while (frontier.len > 0 and state.nodes.items.len < collection_limit) {
         var completed_depth: u32 = 0;
         for (frontier) |item| completed_depth = @max(completed_depth, item.depth);
@@ -7860,7 +7996,7 @@ fn supportsSelectorRef(req: db_mod.types.SearchRequest, selector: graph_query_mo
 fn supportsResultRef(req: db_mod.types.SearchRequest, ref: []const u8) bool {
     _ = req;
     if (std.mem.startsWith(u8, ref, "$graph_results.")) return true;
-    return std.mem.eql(u8, ref, "$query_results");
+    return std.mem.eql(u8, ref, "$query_results") or db_mod.types.isCapturedRelationName(ref);
 }
 
 fn appendFrontierBatch(
@@ -11600,7 +11736,6 @@ test "distributed graph paged execution trusts only source-filtered anchors acro
     var rows = try executeDistributedConjunctivePattern(
         alloc,
         edge_reader,
-        source_req,
         row_query,
         .{ .paged = .{ .ctx = &pager, .fetch_fn = Pager.fetch } },
         base_result,
@@ -11634,7 +11769,6 @@ test "distributed graph paged execution trusts only source-filtered anchors acro
     var counts = try executeDistributedConjunctivePattern(
         alloc,
         edge_reader,
-        source_req,
         aggregate_query,
         .{ .paged = .{ .ctx = &pager, .fetch_fn = Pager.fetch } },
         base_result,
@@ -12149,8 +12283,12 @@ fn resolveResultRefNodes(
         return error.GraphResultRefNotImplemented;
     }
 
-    if (!std.mem.eql(u8, result_ref.ref, "$query_results") or result_ref.binding != null) {
-        return error.GraphResultRefNotImplemented;
+    if (result_ref.binding != null) return error.GraphResultRefNotImplemented;
+    if (!std.mem.eql(u8, result_ref.ref, "$query_results")) {
+        // Retriever lists, the fused window and the candidate window, captured
+        // where each exists (`SearchResult.relation_members`).
+        const members = base_result.relationMembers(result_ref.ref) orelse return error.GraphResultRefNotImplemented;
+        return try resolveUniqueKeyNodes(alloc, source_table, members, result_ref.limit);
     }
 
     if (result_ref.limit == 0 and baseResultRefMayBeIncomplete(req, base_result))
@@ -12184,6 +12322,29 @@ fn resolveUniqueGraphResultNodes(
         var node = try cloneGraphNodeIdentityParts(alloc, result_node.key, table);
         errdefer node.deinit(alloc);
         _ = try seen.putIfAbsent(alloc, node.ref(), {});
+        try nodes.append(alloc, node);
+        if (limit > 0 and nodes.items.len >= limit) break;
+    }
+    return try nodes.toOwnedSlice(alloc);
+}
+
+fn resolveUniqueKeyNodes(
+    alloc: std.mem.Allocator,
+    source_table: []const u8,
+    keys: []const []const u8,
+    limit: u32,
+) ![]GraphNodeIdentity {
+    var nodes = std.ArrayListUnmanaged(GraphNodeIdentity).empty;
+    errdefer {
+        for (nodes.items) |*node| node.deinit(alloc);
+        nodes.deinit(alloc);
+    }
+    var seen = std.StringHashMapUnmanaged(void).empty;
+    defer seen.deinit(alloc);
+    for (keys) |key| {
+        if ((try seen.getOrPut(alloc, key)).found_existing) continue;
+        var node = try cloneGraphNodeIdentityParts(alloc, key, canonicalGraphNodeTable(source_table, null));
+        errdefer node.deinit(alloc);
         try nodes.append(alloc, node);
         if (limit > 0 and nodes.items.len >= limit) break;
     }
@@ -12572,6 +12733,8 @@ fn catalogGraphIndexNeedsCanonicalEdgeReads(
     table_name: []const u8,
     index_name: []const u8,
 ) !bool {
+    // `_hierarchy` edges are read where their source document lives.
+    if (std.mem.eql(u8, index_name, hierarchy_graph_index_name)) return true;
     var snapshot = try catalog.adminSnapshot();
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return false;
@@ -12634,6 +12797,7 @@ fn catalogTableHasGraphIndex(
     var snapshot = try catalog.adminSnapshot();
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return false;
+    if (std.mem.eql(u8, index_name, hierarchy_graph_index_name)) return true;
     var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return false;
     defer lookup.deinit();
     return indexes_api.inferIndexType(index_name, lookup.config) == .graph;
@@ -12741,6 +12905,8 @@ fn catalogGraphIndexIdentity(
     var snapshot = try catalog.adminSnapshot();
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return null;
+    // The built-in `_hierarchy` graph has no catalog entry or incarnation.
+    if (std.mem.eql(u8, index_name, hierarchy_graph_index_name)) return .{ .incarnation = 0, .config_hash = 0 };
     var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return null;
     defer lookup.deinit();
     if (indexes_api.inferIndexType(index_name, lookup.config) != .graph) return null;

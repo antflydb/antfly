@@ -230,13 +230,13 @@ def main():
     for key in list(os.environ):
         if key.startswith(
             (
-                "TERMITE_METAL_DISABLE_LIGHTONOCR3",
-                "TERMITE_METAL_DISABLE_QWEN35",
-                "TERMITE_METAL_LIGHTONOCR3_",
+                "ANTFLY_METAL_DISABLE_LIGHTONOCR3",
+                "ANTFLY_METAL_DISABLE_QWEN35",
+                "ANTFLY_METAL_LIGHTONOCR3_",
             )
         ):
             os.environ.pop(key)
-    os.environ["TERMITE_METAL_ENABLE_LIGHTONOCR3_WEIGHT_RESIDENCY"] = "1"
+    os.environ["ANTFLY_METAL_ENABLE_LIGHTONOCR3_WEIGHT_RESIDENCY"] = "1"
     native = ctypes.CDLL(str(native_path))
     native.ocr_pair_runtime_sha.restype = ctypes.c_char_p
     native.ocr_pair_bridge_sha.restype = ctypes.c_char_p

@@ -1,0 +1,96 @@
+--- a/tools/mtmd/mtmd-cli.cpp
++++ b/tools/mtmd/mtmd-cli.cpp
+@@ -215,8 +215,21 @@
+     }
+ };
+
++static FILE * qualification_trace() {
++    static FILE *trace = [] {
++        auto path = std::getenv("ANTFLY_LLAMA_BENCH_TRACE");
++        if (!path) return stderr;
++        FILE *result = std::fopen(path, "w");
++        if (!result) std::abort();
++        return result;
++    }();
++    return trace;
++}
+ static int generate_response(mtmd_cli_context & ctx, int n_predict) {
+     llama_tokens generated_tokens;
++    fprintf(qualification_trace(),"qualify expanded_positions=%d requested=%d\n", ctx.n_past, n_predict);
++    const int64_t start_us = ggml_time_us();
++    int64_t first_sample_us = 0;
+     for (int i = 0; i < n_predict; i++) {
+         if (i > n_predict || !g_is_generating || g_is_interrupted) {
+             LOG("\n");
+@@ -224,10 +237,11 @@
+         }
+
+         llama_token token_id = common_sampler_sample(ctx.smpl, ctx.lctx, -1);
++        if (generated_tokens.empty()) first_sample_us = ggml_time_us();
+         generated_tokens.push_back(token_id);
+         common_sampler_accept(ctx.smpl, token_id, true);
+
+-        if (llama_vocab_is_eog(ctx.vocab, token_id) || ctx.check_antiprompt(generated_tokens)) {
++        if ((!std::getenv("ANTFLY_LLAMA_BENCH_RAW_EOG") && llama_vocab_is_eog(ctx.vocab, token_id)) || ctx.check_antiprompt(generated_tokens)) {
+             LOG("\n");
+             break; // end of generation
+         }
+@@ -249,6 +263,10 @@
+         }
+     }
+
++    const int64_t stop_us = ggml_time_us();
++    fprintf(qualification_trace(),"qualify sampled=%zu first_sample_us=%lld decode_us=%lld\n", generated_tokens.size(), (long long)(first_sample_us-start_us), (long long)(stop_us-first_sample_us));
++    for (auto id : generated_tokens) fprintf(qualification_trace(), "%d ", id);
++    fprintf(qualification_trace(), "\n");
+     std::string generated_text = common_detokenize(ctx.lctx, generated_tokens);
+     common_chat_msg msg;
+     msg.role    = "assistant";
+@@ -384,6 +402,33 @@
+     }
+     segments.push_back(formatted_chat.substr(start));
+
++    if (!ctx.videos.empty()) {
++        if (segments.size() != 2 || ctx.videos.size() != 1 || ctx.bitmaps.entries.size() != 1) return 1;
++        auto * video = ctx.videos.front().get();
++        const auto info = mtmd_helper_video_get_info(video);
++        if (info.fps != 1.0f) return 1;
++        std::vector<std::string> expanded{segments.front()};
++        mtmd::bitmaps frames;
++        while (true) {
++            mtmd_bitmap *frame = nullptr;
++            char *text = nullptr;
++            const int status = mtmd_helper_video_read_next(video, &frame, &text);
++            free(text);
++            if (status == -1) break;
++            if (status != 0) return 1;
++            if (!frame) continue;
++            const int index = static_cast<int>(frames.entries.size());
++            char stamp[32];
++            snprintf(stamp, sizeof(stamp), "%s%02d:%02d ", index ? " " : "", index / 60, index % 60);
++            expanded.back() += stamp;
++            expanded.emplace_back();
++            frames.entries.emplace_back(frame);
++        }
++        if (frames.entries.size() != 2) return 1;
++        expanded.back() += segments.back();
++        segments.swap(expanded);
++        ctx.bitmaps.entries.swap(frames.entries);
++    }
+     auto bitmaps_c_ptr = ctx.bitmaps.c_ptr();
+     if (segments.size() - 1 != bitmaps_c_ptr.size()) {
+         LOG_ERR("Number of media markers (%zu) does not match number of loaded media (%zu)\n",
+@@ -427,6 +472,13 @@
+     for (size_t i = 0; i < n_chunks; i++) {
+         auto chunk = mtmd_input_chunks_get(chunks.ptr.get(), i);
+         auto chunk_type = mtmd_input_chunk_get_type(chunk);
++        fprintf(qualification_trace(),"qualify chunk=%zu type=%d tokens=%zu positions=%d\n", i, int(chunk_type), mtmd_input_chunk_get_n_tokens(chunk), int(mtmd_input_chunk_get_n_pos(chunk)));
++        if (chunk_type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
++            size_t count = 0;
++            const auto *ids = mtmd_input_chunk_get_tokens_text(chunk, &count);
++            for (size_t j=0;j<count;j++) fprintf(qualification_trace(),"%d ",ids[j]);
++            fprintf(qualification_trace(),"\n");
++        }
+
+         if (chunk_type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+             // decode text chunk

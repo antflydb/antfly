@@ -39,8 +39,8 @@ class A100CudaProfileTest(unittest.TestCase):
             "ANTFLY_INFERENCE_CUDA_ALLOW_UNPROMOTED_GENERATED_KERNELS": "1",
             "ANTFLY_INFERENCE_CUDA_Q4_0_QKV_Q8_1_TILE8": "1",
             "ANTFLY_CUDA_QMATMUL_VARIANT": "experimental",
-            "TERMITE_CUDA_DISABLE_TILED_TRANSPOSE_2D": "1",
-            "TERMITE_DISABLE_PAGED_KV": "1",
+            "ANTFLY_CUDA_DISABLE_TILED_TRANSPOSE_2D": "1",
+            "ANTFLY_DISABLE_PAGED_KV": "1",
             "ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB": "17",
             "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_MAX_MB": "33",
             "ANTFLY_INFERENCE_CUDA_CUBLASLT_WORKSPACE_MB": "16",
@@ -81,8 +81,8 @@ class A100CudaProfileTest(unittest.TestCase):
         for key in (
             "ANTFLY_INFERENCE_CUDA_Q4_0_QKV_Q8_1_TILE8",
             "ANTFLY_CUDA_QMATMUL_VARIANT",
-            "TERMITE_CUDA_DISABLE_TILED_TRANSPOSE_2D",
-            "TERMITE_DISABLE_PAGED_KV",
+            "ANTFLY_CUDA_DISABLE_TILED_TRANSPOSE_2D",
+            "ANTFLY_DISABLE_PAGED_KV",
         ):
             self.assertIsNone(environment[key])
         for key in (
