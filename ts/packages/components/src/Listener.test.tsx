@@ -8,6 +8,7 @@ import Facet, { facetFilterMatches } from "./Facet";
 import Listener from "./Listener";
 import QueryBox from "./QueryBox";
 import Results from "./Results";
+import { stageQuery } from "./utils";
 
 // Stage-shaped request accessors.
 const keywordQuery = (query: unknown) =>
@@ -26,6 +27,11 @@ const TestWrapper = ({ children }: { children: React.ReactNode }) => {
 };
 
 describe("Listener", () => {
+  it("retains semantic index names that are also JavaScript object properties", () => {
+    const request = stageQuery({ semantic: { query: "needle", indexes: ["__proto__"] } });
+    expect(Object.keys(request.retrievers as object)).toEqual(["__proto__"]);
+  });
+
   it("applies a facet filter value modifier as a case-insensitive pattern", () => {
     expect(facetFilterMatches("Anderson", "And", (value) => `^${value}.*`)).toBe(true);
     expect(facetFilterMatches("Sandy", "And", (value) => `^${value}.*`)).toBe(false);

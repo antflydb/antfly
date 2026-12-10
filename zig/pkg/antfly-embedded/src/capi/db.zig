@@ -6961,16 +6961,15 @@ pub fn jsonDBStatsProjection(stats: db_mod.types.DBStats, indexes: []JsonDBIndex
     };
 }
 
-pub fn requestLooksLikePublicQueryJson(bytes: []const u8) bool {
-    return std.mem.indexOf(u8, bytes, "\"full_text_search\"") != null or
-        std.mem.indexOf(u8, bytes, "\"embeddings\"") != null or
-        std.mem.indexOf(u8, bytes, "\"graph_queries\"") != null or
-        std.mem.indexOf(u8, bytes, "\"graph_metric\"") != null or
-        std.mem.indexOf(u8, bytes, "\"graph_metric_rerank\"") != null or
-        std.mem.indexOf(u8, bytes, "\"graph_metric_seed\"") != null or
-        std.mem.indexOf(u8, bytes, "\"merge_config\"") != null or
-        std.mem.indexOf(u8, bytes, "\"indexes\"") != null or
-        std.mem.indexOf(u8, bytes, "\"query\"") != null;
+pub fn requestLooksLikePublicQueryJson(alloc: Allocator, bytes: []const u8) !bool {
+    // Only the legacy search envelope requires a top-level mode. Nested
+    // property names and text values have no bearing on dispatch.
+    const raw = @import("antfly-json").rawAtPath(bytes, "mode", '.') catch {
+        const envelope = try std.json.parseFromSlice(struct { mode: ?[]const u8 = null }, alloc, bytes, .{ .ignore_unknown_fields = true });
+        defer envelope.deinit();
+        return envelope.value.mode == null;
+    };
+    return raw == null;
 }
 
 pub const LiteSemanticResolver = struct {
@@ -7450,6 +7449,26 @@ pub fn embeddedSqlCommitReceipt(reserved: *?[]u8, output: antfly.capi_dependenci
     return .{ .ptr = buffer.ptr, .len = buffer.len };
 }
 
+/// Convert the legacy C array to the named object used for aggregation
+/// projection planning. Duplicate names cannot be represented in that object.
+fn aggregationProjectionHint(arena: Allocator, requests: []const JsonSearchAggregationRequest) Allocator.Error!?std.json.Value {
+    var object: std.json.ObjectMap = .empty;
+    for (requests) |request| {
+        if (object.contains(request.name)) return null;
+        var fields: std.json.ObjectMap = .empty;
+        try fields.put(arena, "type", .{ .string = request.type });
+        try fields.put(arena, "field", .{ .string = request.field });
+        if (request.fixed_interval.len != 0) try fields.put(arena, "fixed_interval", .{ .string = request.fixed_interval });
+        if (request.calendar_interval.len != 0) try fields.put(arena, "calendar_interval", .{ .string = request.calendar_interval });
+        if (request.aggregations.len != 0) {
+            const nested = try aggregationProjectionHint(arena, request.aggregations) orelse return null;
+            try fields.put(arena, "sub_aggregations", nested);
+        }
+        try object.put(arena, request.name, .{ .object = fields });
+    }
+    return .{ .object = object };
+}
+
 pub fn antfly_db_search_json(
     handle_ptr: ?*anyopaque,
     request_json: capi.Slice,
@@ -7465,7 +7484,7 @@ pub fn antfly_db_search_json(
     }
     defer guard.leave();
     const handle = guard.handle;
-    if (requestLooksLikePublicQueryJson(request_json.bytes())) {
+    if (requestLooksLikePublicQueryJson(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err)) {
         return searchPublicQueryJson(handle, handle.selected_table_name orelse "docs", request_json, out_buf);
     }
     const Request = struct {
@@ -7574,7 +7593,10 @@ pub fn antfly_db_search_json(
             // can answer it without loading every stored document.
             var aggregations_scratch = std.heap.ArenaAllocator.init(handle.alloc);
             defer aggregations_scratch.deinit();
-            agg_req.doc_value_aggregations_json = std.json.Stringify.valueAlloc(aggregations_scratch.allocator(), parsed.value.aggregations, .{}) catch |err| return capi.mapError(err);
+            const scratch = aggregations_scratch.allocator();
+            if (aggregationProjectionHint(scratch, parsed.value.aggregations) catch |err| return capi.mapError(err)) |hint| {
+                agg_req.doc_value_aggregations_json = std.json.Stringify.valueAlloc(scratch, hint, .{}) catch |err| return capi.mapError(err);
+            }
             full_result = executeLocalSearch(handle, agg_req) catch |err| return capi.mapError(err);
             agg_source_is_full = true;
         }

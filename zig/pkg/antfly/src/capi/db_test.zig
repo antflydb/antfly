@@ -5708,6 +5708,20 @@ test "capi search json computes aggregations over named relations" {
         .{ .key = "doc:c", .value = "{\"_embeddings\":{\"dv_v1\":[0,1]},\"title\":\"gamma\",\"tag\":\"y\"}" },
     }, .sync_level = .full_index });
 
+    const legacy =
+        \\{"mode":"full_text","index_name":"ft_v1","limit":1,"aggregations":[{"name":"all","type":"count","field":""}]}
+    ;
+    var legacy_out: capi.Buffer = .{};
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_search_json(handle_id, .fromSlice(legacy), &legacy_out));
+    defer freeRawBuffer(legacy_out.ptr, legacy_out.len);
+    const legacy_response = try std.json.parseFromSlice(std.json.Value, alloc, legacy_out.ptr.?[0..legacy_out.len], .{});
+    defer legacy_response.deinit();
+    try std.testing.expectEqualStrings("3", legacy_response.value.object.get("aggregations").?.array.items[0].object.get("value_json").?.string);
+
+    try std.testing.expect(try requestLooksLikePublicQueryJson(alloc, "{\"vector\":[1,0]}"));
+    try std.testing.expect(try requestLooksLikePublicQueryJson(alloc, "{\"text\":\"mode\"}"));
+    try std.testing.expect(!try requestLooksLikePublicQueryJson(alloc, "{\"text\":\"query\",\"mode\":\"full_text\"}"));
+
     // Ordinary aggregations count every match; `from` reads one relation.
     const request =
         \\{"retrievers":{"text":{"text":{"index":"ft_v1","query":{"match":{"field":"title","text":"alpha"}}}},

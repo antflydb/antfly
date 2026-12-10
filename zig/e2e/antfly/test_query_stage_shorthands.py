@@ -385,7 +385,7 @@ def test_aggregations_read_declared_columns_like_stored_documents(stateful_api):
             "body": "needle haystack" if i % 3 else "haystack",
             "tag": f"t{i % 4}",
             "n": i * 1.5,
-            "at": f"2026-11-06T12:{i % 60:02d}:00Z",
+            "at": "2026-11-05" if i == 1 else f"2026-11-06T12:{i % 60:02d}:00Z",
         }
         for i in range(40)
     }

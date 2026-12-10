@@ -938,7 +938,7 @@ test "capi Lite promotion graph metrics flow through shared concepts in both dir
     const body =
         \\{"graph_metric":{"index":"knowledge","metric":"ppr","metric_freshness":"fresh","seed_nodes":["concept/shared"],"direction":"both","top_k":3}}
     ;
-    try std.testing.expect(api.requestLooksLikePublicQueryJson(body));
+    try std.testing.expect(try api.requestLooksLikePublicQueryJson(std.testing.allocator, body));
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_search_json(handle_id, .fromSlice(body), &response));
     try std.testing.expect(std.mem.indexOf(u8, response.ptr.?[0..response.len], "claim:a") != null);
     api.antfly_buffer_free(&response);

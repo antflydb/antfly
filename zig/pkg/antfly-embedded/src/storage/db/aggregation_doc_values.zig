@@ -35,10 +35,8 @@ const std = @import("std");
 const types = @import("types.zig");
 const aggregations = @import("aggregations.zig");
 const schema_mod = @import("../schema.zig");
-const index_manager_mod = @import("catalog/index_manager.zig");
 const index_mod = @import("../../index.zig");
 const segment_mod = @import("../../segment.zig");
-const datetime = @import("../../datetime.zig");
 
 const Allocator = std.mem.Allocator;
 const Request = aggregations.SearchAggregationRequest;
@@ -108,6 +106,11 @@ fn collect(alloc: Allocator, schema: schema_mod.TableSchema, requests: []const R
             return false;
         if (need) |required| {
             const resolved = schema_mod.resolveLogicalDocValues(schema, request.field) orelse return false;
+            // A generated multi-field contains its parent's value. It cannot
+            // answer a stored-JSON lookup at the generated field's own name.
+            if (schema_mod.findExactField(schema.exact_fields, resolved.field)) |exact| {
+                if (!std.mem.eql(u8, exact.source_field, request.field)) return false;
+            }
             if (!fits(resolved.mapping.field_type, required)) return false;
             if (!contains(fields.items, request.field)) {
                 const logical = try alloc.dupe(u8, request.field);
@@ -144,7 +147,7 @@ fn contains(fields: []const Field, logical: []const u8) bool {
 /// snapshot's typed columns. False (and the hits untouched) when a hit has
 /// no ordinal, the snapshot cannot map ordinals, or a column is absent from
 /// a segment that holds a hit.
-pub fn projectHits(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, plan: Plan, hits: []types.SearchHit) !bool {
+pub fn projectHits(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, plan: Plan, hits: []types.SearchHit, control: @import("query/search_exec.zig").QueryExecutionControl) !bool {
     if (hits.len == 0) return true;
     if (!(try snapshot.hasDocOrdinalCoverage())) return false;
     var setup_state = std.heap.ArenaAllocator.init(alloc);
@@ -154,9 +157,13 @@ pub fn projectHits(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, p
     const ordinals = try setup.alloc(u32, hits.len);
     for (hits, ordinals) |hit, *ordinal| ordinal.* = hit.doc_ordinal orelse return false;
     var doc_by_ordinal: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    for (try snapshot.docNumsForOrdinalsAlloc(setup, ordinals)) |doc_num| {
-        const ordinal = (try snapshot.docOrdinal(doc_num)) orelse continue;
-        try doc_by_ordinal.put(setup, ordinal, doc_num);
+    var matches = try snapshot.collectOrdinalSortFrontierAlloc(alloc, ordinals, control);
+    defer matches.deinit();
+    var pairs = matches.ordinals.iterator();
+    while (pairs.next()) |pair| {
+        const slot = try doc_by_ordinal.getOrPut(setup, pair.value_ptr.*);
+        if (slot.found_existing) return false;
+        slot.value_ptr.* = pair.key_ptr.*;
     }
     // Flat paths write straight to the body; nested ones build objects.
     const flat = for (plan.fields) |field| {
@@ -172,6 +179,7 @@ pub fn projectHits(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, p
     errdefer for (bodies[0..filled]) |body| alloc.free(body);
     var declined = false;
     for (bodies, ordinals) |*body, ordinal| {
+        try control.check();
         _ = per_hit_state.reset(.retain_capacity);
         const scratch = per_hit_state.allocator();
         body.* = (try hitBodyAlloc(alloc, scratch, &reads, snapshot, plan, flat, doc_by_ordinal.get(ordinal) orelse {
@@ -245,7 +253,7 @@ fn columnValueAlloc(a: Allocator, reads: *segment_mod.TypedReadScope, segment: a
         } else null,
         .bool_val => if (try reader.getBool(local)) |value| std.json.Value{ .bool = value } else null,
         .bytes_val => if (try reader.getBytesAllocWithAllocator(a, local)) |value| std.json.Value{ .string = value } else null,
-        .datetime_ns => if (try reader.getDateTimeNs(local)) |value| std.json.Value{ .string = try datetime.formatDateTimeSignedNsAlloc(a, value) } else null,
+        .datetime_ns => if (try reader.getDateTimeNs(local)) |value| std.json.Value{ .number_string = try std.fmt.allocPrint(a, "{d}", .{value}) } else null,
         .geo_point => error.ColumnUnavailable,
     };
 }
@@ -277,6 +285,7 @@ test "aggregation doc values plan accepts only column-equivalent aggregations" {
     const exact = [_]schema_mod.ExactField{
         .{ .source_field = "at", .field = "at", .mapping = .{ .field_type = .datetime, .doc_values = true } },
         .{ .source_field = "body", .field = "body", .mapping = .{ .field_type = .text } },
+        .{ .source_field = "body", .field = "body.raw", .mapping = .{ .field_type = .keyword, .doc_values = true } },
         .{ .source_field = "n", .field = "n", .mapping = .{ .field_type = .numeric, .doc_values = true } },
         .{ .source_field = "tag", .field = "tag", .mapping = .{ .field_type = .keyword, .doc_values = true } },
     };
@@ -298,6 +307,7 @@ test "aggregation doc values plan accepts only column-equivalent aggregations" {
         // A date's term key is its stored spelling.
         .{ .name = "t", .type = "terms", .field = "at", .exclude_null = true },
         .{ .name = "c", .type = "cardinality", .field = "tag" },
+        .{ .name = "t", .type = "terms", .field = "body.raw", .exclude_null = true },
         // Undeclared and text fields have no exact column.
         .{ .name = "a", .type = "avg", .field = "missing" },
         .{ .name = "t", .type = "terms", .field = "body", .exclude_null = true },

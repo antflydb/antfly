@@ -102,7 +102,7 @@ export function stageQuery(parts: {
   filterQuery?: unknown;
   exclusionQuery?: unknown;
 }): Record<string, unknown> {
-  const retrievers: Record<string, unknown> = {};
+  const retrievers: Record<string, unknown> = Object.create(null);
   const text = parts.semantic?.query;
   if (text) {
     const indexes = parts.semantic?.indexes ?? [];

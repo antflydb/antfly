@@ -16223,7 +16223,7 @@ fn extractTimestampFieldFromStoredJson(alloc: Allocator, raw_json: []const u8, f
         .integer => value.integer,
         .float => null,
         .number_string => std.fmt.parseInt(i128, value.number_string, 10) catch null,
-        .string => try parseRfc3339ToSignedNs(value.string),
+        .string => @import("../../datetime.zig").parseDateTimeToSignedNs(value.string),
         else => null,
     };
 }

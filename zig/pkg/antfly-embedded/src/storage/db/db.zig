@@ -54156,15 +54156,6 @@ pub const DB = struct {
 
     pub fn search(self: *DB, alloc: Allocator, req: types.SearchRequest) !types.SearchResult {
         if (comptime storage_engine.enabled) return storage_engine.call("search", .{ self, alloc, req });
-        if (req.doc_value_aggregations_json.len != 0 and req.include_stored) {
-            const Plain = struct {
-                db: *DB,
-                fn run(runner: @This(), a: Allocator, lean: types.SearchRequest) !types.SearchResult {
-                    return runner.db.searchWithExecutionContext(a, lean, .{});
-                }
-            };
-            if (try self.searchWithAggregationDocValues(alloc, req, Plain{ .db = self })) |result| return result;
-        }
         return try self.searchWithExecutionContext(alloc, req, .{});
     }
 
@@ -54187,7 +54178,11 @@ pub const DB = struct {
         const manager = self.core.index_manager;
         var plan = plan: {
             const entry = manager.textIndexEntry(req.index_name) orelse return null;
-            if (entry.isPrivacyProjection() or !entry.coversPrimaryDocuments()) return null;
+            if (entry.isPrivacyProjection() or !entry.coversPrimaryDocuments() or entry.backfill_active.load(.acquire) != 0) return null;
+            var applied = try self.core.loadAppliedSequence(alloc, entry.config.name);
+            if (self.executor.appliedSequence(entry.config.name)) |live| applied = @max(applied, live);
+            if (applied < self.core.nextDerivedSequence() and
+                applied < try self.managedIndexReplayTargetSequence(alloc, entry.config.name, .full_text, applied)) return null;
             entry.lockAnalysisShared();
             defer entry.unlockAnalysisShared();
             const schema = entry.runtime_schema orelse return null;
@@ -54209,7 +54204,7 @@ pub const DB = struct {
             return null;
         };
         defer lease.deinit();
-        if (try doc_values.projectHits(result.alloc, lease.snapshot, plan, result.hits)) return result;
+        if (try doc_values.projectHits(result.alloc, lease.snapshot, plan, result.hits, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns })) return result;
         result.deinit();
         return null;
     }
@@ -54455,7 +54450,8 @@ pub const DB = struct {
         defer privacy_arena.deinit();
         const privacy_policy = try @import("privacy_read.zig").capture(self, privacy_arena.allocator());
         try @import("privacy_read.zig").requireExpected(privacy_arena.allocator(), req.privacy_policy_version, privacy_policy);
-        if (privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor) {
+        const protected = privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor;
+        if (protected or (req.doc_value_aggregations_json.len != 0 and req.include_stored)) {
             try self.lockApplySharedForPortableRuntime();
             defer self.core.unlockApplyShared();
             _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
@@ -54463,7 +54459,16 @@ pub const DB = struct {
             external_work.activate();
             defer external_work.deinit();
             const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
-            return .{ .request = snapshot_req, .result = try self.searchLockedWithExecutionContext(alloc, snapshot_req, exec_ctx) };
+            const Locked = struct {
+                db: *DB,
+                ctx: types.ExecutionContext,
+                fn run(runner: @This(), a: Allocator, request: types.SearchRequest) !types.SearchResult {
+                    return runner.db.searchLockedWithExecutionContext(a, request, runner.ctx);
+                }
+            };
+            const locked: Locked = .{ .db = self, .ctx = exec_ctx };
+            const result = (try self.searchWithAggregationDocValues(alloc, snapshot_req, locked)) orelse try locked.run(alloc, snapshot_req);
+            return .{ .request = snapshot_req, .result = result };
         }
         if (std.meta.eql(exec_ctx, types.ExecutionContext{})) {
             const snapshot_input = directSingleVectorRequest(req) orelse req;
