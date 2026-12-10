@@ -104728,7 +104728,7 @@ fn testSupersededEmbeddingCompletion(sparse: bool, initial_reprocesses: usize, r
     var directory = try TestDirectory.init("late-A-generation");
     defer directory.cleanup();
     var probe = Probe{ .hold_at = initial_reprocesses + 1, .rollback = rollback, .sparse = sparse, .recreate = recreate };
-    var db = try DB.open(a, directory.path(), .{ .start_optional_runtime_workers = false, .start_index_workers = false, .enrichment = .{ .owner_id = "late-A", .inline_retry_max_attempts = 1, .worker_retry_max_attempts = 1, .dense_embedder = .{ .ptr = &probe, .dense_embed_fn = Probe.embed, .dense_embed_batch_planned_fn = Probe.planned, .capabilities_fn = Probe.caps }, .sparse_embedder = .{ .ptr = &probe, .sparse_embed_fn = Probe.embedSparse, .sparse_embed_batch_planned_fn = Probe.sparsePlanned, .cache_revision_fn = Probe.revision } } });
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtime_workers = false, .start_index_workers = false, .enrichment = .{ .owner_id = "late-A", .inline_retry_max_attempts = 1, .worker_retry_max_attempts = 1, .dense_embedder = .{ .ptr = &probe, .dense_embed_fn = Probe.embed, .dense_embed_batch_planned_fn = Probe.planned, .capabilities_fn = Probe.caps }, .sparse_embedder = .{ .ptr = &probe, .sparse_embed_fn = Probe.embedSparse, .sparse_embed_batch_planned_fn = Probe.sparsePlanned, .cache_revision_fn = Probe.revision, .foreground_bounded = true } } });
     defer db.close();
     probe.db = &db;
     if (relational) try db.setSchemaJson(a,
@@ -105358,7 +105358,7 @@ test "db managed index repair keeps failed OCR manifests as debt" {
 
         // A subsequent successful producer publication can retire the same debt.
         try db.core.store.put(artifact_key,
-            \\{"manifest_version":1,"generation":2,"artifact_id":"empty-but-successful","source_url":"data:text/plain;base64,","source_fingerprint":"new-fingerprint","content_type":"text/plain","route_type":"text","unit_count":0,"chunk_count":0,"ocr_failed_count":0}
+            \\{"manifest_version":1,"generation":2,"artifact_id":"empty-but-successful","source_url":"data:text/plain;base64,","source_fingerprint":"new-fingerprint","content_type":"text/plain","route_type":"text","merge_status":"converged","unit_count":0,"chunk_count":0,"ocr_failed_count":0}
         );
         completion.completed_sequence = issue.sequence;
         encodeArtifactRepairCompletionState(&encoded, completion);
@@ -145652,9 +145652,14 @@ test "source vector table retains artifacts after dropping last consumer and reb
     const relative = (try db.core.index_manager.captureActiveIndexRootPointer("replacement")) orelse return error.TestUnexpectedResult;
     defer alloc.free(relative);
     const candidate_root = std.fs.path.dirname(std.fs.path.dirname(relative).?).?;
-    const map_root = try std.fmt.allocPrint(alloc, "{s}/{s}/vector-blocks", .{ std.mem.span(path), candidate_root });
-    defer alloc.free(map_root);
-    var map = try @import("../vector_block_store.zig").Store.openReadOnlyWithBlocks(alloc, db.core.index_manager.vector_block_storage.?, map_root);
+    const candidate_map = try std.fmt.allocPrint(alloc, "{s}/{s}/vector-blocks", .{ std.mem.span(path), candidate_root });
+    defer alloc.free(candidate_map);
+    const block_storage = db.core.index_manager.vector_block_storage.?;
+    const block_store = @import("../vector_block_store.zig").Store;
+    try std.testing.expectError(error.MissingVectorBlockManifest, block_store.openReadOnlyWithBlocks(alloc, block_storage, candidate_map));
+    const table_map = try std.fmt.allocPrint(alloc, "{s}/vector-blocks", .{std.mem.span(path)});
+    defer alloc.free(table_map);
+    var map = try block_store.openReadOnlyWithBlocks(alloc, block_storage, table_map);
     defer map.deinit();
     try std.testing.expectEqual(.artifact_reference, map.baseEncoding());
 }

@@ -827,7 +827,8 @@ pub const SparseEmbedder = struct {
 
     pub fn withGeneration(self: SparseEmbedder, generation: Generation) SparseEmbedder {
         var copy = self;
-        copy.captured_generation = if (generation.lease == null and generation.revision == null) null else generation;
+        // A revision-only provider uses before/after checks. Only a lease pins a planned batch.
+        copy.captured_generation = if (generation.lease == null) null else generation;
         return copy;
     }
 
