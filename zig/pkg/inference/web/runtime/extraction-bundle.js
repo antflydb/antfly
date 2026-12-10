@@ -98,7 +98,12 @@ function whisperControls(config, tokenizer) {
   const suppressed = new Set([...(config.suppress_tokens ?? []), ...prefix]);
   // suppress_tokens also lists ordinary text the model should not write, so controls are kept apart.
   const control = new Set([...prefix, ...eos]);
-  for (const token of added) if (token?.special || /^<\|.*\|>$/.test(token?.content)) { suppressed.add(token.id); control.add(token.id); }
+  for (const token of added) {
+    if (token?.special || /^<\|.*\|>$/.test(token?.content)) {
+      suppressed.add(token.id);
+      control.add(token.id);
+    }
+  }
   // EOS remains valid before any text, even when listed in begin_suppress_tokens.
   for (const id of eos) suppressed.delete(id);
   const beginSuppressed = new Set((config.begin_suppress_tokens ?? []).filter(id => !eos.has(id)));

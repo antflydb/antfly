@@ -66,18 +66,28 @@ export function selectWhisperToken(logits, vocabSize, { suppressed, beginSuppres
   return eos.has(best) ? null : best;
 }
 
-// A prompt far longer than the decoder can use is cut to its end before it is copied into WASM.
-export const WHISPER_PROMPT_MAX_CHARS = 8192;
+// Bound text before trimming, encoding, or copying it to a worker.
+const WHISPER_PROMPT_MAX_CHARS = 8192;
 
-// OpenAI Whisper conditions on at most half the decoder context, less the
-// token that opens the previous-text slot, and keeps the end of a long prompt.
-export function whisperPromptIds(ids, { startOfPrev, control, timestampStart }, maxTargetPositions) {
+export function normalizeWhisperPrompt(prompt) {
+  if (prompt === undefined) return '';
+  if (typeof prompt !== 'string') throw new TypeError('prompt must be a string');
+  let start = Math.max(0, prompt.length - WHISPER_PROMPT_MAX_CHARS);
+  if (start > 0 && /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(prompt.slice(start - 1, start + 1))) start++;
+  return prompt.slice(start).trim();
+}
+
+// OpenAI Whisper keeps at most half the decoder context, including the token
+// that opens the previous-text slot. Leave room for the model prefix and one output token.
+export function whisperPromptIds(ids, { prefix, startOfPrev, control, timestampStart }, maxTargetPositions) {
   if (startOfPrev === undefined) throw new Error('This Whisper checkpoint has no <|startofprev|> token; prompt is unsupported');
-  const limit = Math.floor(maxTargetPositions / 2) - 1;
-  const text = Array.from(ids.length > limit ? ids.subarray?.(ids.length - limit) ?? ids.slice(-limit) : ids);
-  // The reference tokenizers refuse control tokens spelled out in a prompt; so does this.
-  if (text.some(id => id >= timestampStart || control.has(id))) throw new Error('prompt must not contain Whisper control tokens such as <|endoftext|>');
-  return text.length ? [startOfPrev, ...text] : [];
+  if (ids.some(id => id < 0 || id >= timestampStart || control.has(id))) {
+    throw new Error('prompt must not contain Whisper control tokens such as <|endoftext|>');
+  }
+  if (!ids.length) return [];
+  const limit = Math.min(Math.floor(maxTargetPositions / 2) - 1, maxTargetPositions - prefix.length - 2);
+  if (limit < 1) throw new RangeError('This Whisper checkpoint has no room for a prompt');
+  return [startOfPrev, ...ids.slice(Math.max(0, ids.length - limit))];
 }
 
 // Instantiated only on the thread that owns the model and linear memory.
@@ -198,23 +208,18 @@ export class WhisperSession {
   }
 
   #promptIds(prompt) {
-    if (prompt === undefined) return [];
-    if (typeof prompt !== 'string') throw new TypeError('prompt must be a string');
     const { tok, controls, config } = this.bundle;
     const abi = this.abi;
-    let text = prompt.trim();
-    if (!text) return [];
-    if (text.length > WHISPER_PROMPT_MAX_CHARS) {
-      text = text.slice(-WHISPER_PROMPT_MAX_CHARS);
-      // Do not start on the second half of a surrogate pair.
-      if (/^[\uDC00-\uDFFF]/.test(text)) text = text.slice(1);
-    }
     // Whisper text tokens carry their leading space; a prompt reads as text before the transcript.
-    const bytes = encoder.encode(` ${text}`);
+    const bytes = encoder.encode(` ${prompt}`);
     return withBuffers(abi, alloc => {
-      // A token spans at least one byte, so this capacity cannot truncate.
-      const out = alloc(bytes.length * 4);
-      const count = abi.invoke('tokenize_raw', [tok, alloc(bytes.length, Uint8Array, bytes), abi.size(bytes.length), out, bytes.length]);
+      // Byte-level BPE emits at most one token per byte before merges.
+      // Leave a sentinel slot to detect truncation by a checkpoint's normalizer.
+      const capacity = bytes.length + 1;
+      const out = alloc(capacity * 4);
+      const input = alloc(bytes.length, Uint8Array, bytes);
+      const count = abi.invoke('tokenize_raw', [tok, input, abi.size(bytes.length), out, capacity]);
+      if (count === capacity) throw new RangeError('Whisper tokenizer expanded the prompt beyond its tokenization budget');
       return whisperPromptIds(abi.view(Int32Array, out, count), controls, config.max_target_positions);
     });
   }
@@ -224,7 +229,7 @@ export class WhisperSession {
     if (!this.bundle) throw new Error('Load a Whisper bundle before transcribing');
     const { model, tok, controls, config } = this.bundle;
     const start = performance.now();
-    const initial = [...this.#promptIds(prompt), ...controls.prefix];
+    const initial = prompt ? [...this.#promptIds(prompt), ...controls.prefix] : controls.prefix;
     const available = config.max_target_positions - initial.length;
     const budget = maxTokens === undefined ? Math.min(96, available) : maxTokens;
     if (!Number.isInteger(budget) || budget <= 0 || budget > available) {

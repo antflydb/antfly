@@ -468,7 +468,8 @@ export type EmbeddingResponse = {
  * or names and terms to expect. It biases spelling and style and is not
  * returned. Only its last tokens are used, up to half the target positions
  * less one (223 for OpenAI checkpoints), and they count against `max_tokens`'s bound.
- * Control tokens written out in it, such as `<|endoftext|>`, are an invalid request. */
+ * The runtime reads the last 8,192 UTF-16 code units and rejects control tokens
+ * such as `<|endoftext|>` within that text. */
 export type TranscribeRequest = {
   audio: Blob | ArrayBuffer | Uint8Array;
   max_tokens?: number;

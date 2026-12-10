@@ -129,10 +129,10 @@ The response is text only; the model may return an empty transcript.
 To bias the transcript toward known names and terms, pass `prompt`, as in
 `client.transcribe({ audio: file, prompt: "Glossary: Antfly, GLiNER, EmbeddingGemma." })`.
 Whisper reads the prompt as text that came before the audio, so earlier
-transcript works too. The prompt is not returned. Only its last tokens are used
-(223 for OpenAI checkpoints), and they reduce the positions left for `max_tokens`.
-Text beyond the last 8,192 characters is not read at all, and a prompt that
-spells out a control token such as `<|endoftext|>` is rejected.
+transcript works too. The prompt is not returned. The runtime reads the last 8,192 UTF-16 code units of the prompt and rejects
+control tokens such as `<|endoftext|>` within that text. It keeps up to the last
+223 tokens on OpenAI checkpoints. These tokens reduce the positions available
+for `max_tokens`. A prompt requires a checkpoint with a `<|startofprev|>` token.
 A prompt is a hint: it improves spellings the model nearly had, and on silence
 or a very short clip it can make the model invent a sentence.
 
