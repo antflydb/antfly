@@ -296,6 +296,9 @@ file as the staging path so they must succeed without scratch.
 Add `--cipher aes256-gcm` to measure AES-256-GCM for AFE archives, mounted
 Lite files and local key wrappers. The source and restored Lite files use
 separate keys when running with `--encrypted-files`.
+AES-GCM archive readers and writers reuse the derived key for each existing
+4,096-frame epoch. They clear that key when replacing it or closing the
+stream. Frame authentication, nonces and the archive format are unchanged.
 
 Compare restore performance across builds with `--restore-baseline`. The
 candidate exports one encrypted archive. Both builds restore that archive

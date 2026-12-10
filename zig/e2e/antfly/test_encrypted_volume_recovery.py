@@ -694,6 +694,17 @@ def test_server_recovers_encrypted_portable_table_without_scratch(
         target = node.api_url + "/tables/recovered"
         assert requests.get(target, timeout=10).status_code == 404
         assert not target_repo.exists()
+
+        original = archive.read_bytes()
+        damaged_terminator = original[:-1] + bytes([original[-1] ^ 1])
+        for invalid in (damaged_terminator, original[:-1]):
+            archive.write_bytes(invalid)
+            assert cli(tmp_path, *restore, "--keyring", key, check=False).returncode
+            assert requests.get(target, timeout=10).status_code == 404
+            assert not target_repo.exists()
+            assert scratch.read_bytes() == b"reserved"
+
+        archive.write_bytes(original)
         cli(tmp_path, *restore, "--keyring", key)
         # The running table and its catalog must survive a cold server open
         # after the portable transport and its recovery key have been removed.

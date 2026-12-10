@@ -827,3 +827,41 @@ test "encrypted backup stream derives distinct AES keys at the epoch boundary" {
     try std.testing.expectEqual(@as(?u64, null), epoch.number);
     try std.testing.expect(std.mem.allEqual(u8, &epoch.key, 0));
 }
+
+test "encrypted backup stream reads AES frames across epochs in either direction" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "key", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "key", a);
+    defer a.free(path);
+    var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = path };
+    const file = try tmp.dir.createFile(io, "archive.afe", .{ .read = true });
+    defer file.close(io);
+    var writer_buffer: [8192]u8 = undefined;
+    var writer = file.writer(io, &writer_buffer);
+    var sealer = try Sealer.initWithCipher(a, io, ring.provider(), .aes256_gcm, "", &writer.interface);
+    defer sealer.deinit(a);
+
+    // Short frames cross the real 4096-frame key boundary in a small file.
+    var payload: [96]u8 = @splat(0);
+    for (1..frames_per_gcm_key + 2) |index| {
+        std.mem.writeInt(u64, payload[0..8], index, .little);
+        try sealer.interface.writeAll(&payload);
+        try sealer.writeFrame();
+    }
+    try sealer.finish();
+    try writer.end();
+    const wire_size = (try file.stat(io)).size;
+    var view = try IndexedFile.init(a, io, file, ring.provider(), wire_size, (frames_per_gcm_key + 1) * payload.len);
+    defer view.deinit();
+    try std.testing.expect(view.groups.items.len > 1);
+    var restored: [8]u8 = undefined;
+    for ([_]u64{ 1, frames_per_gcm_key - 1, frames_per_gcm_key, 1, frames_per_gcm_key + 1 }) |index| {
+        try std.testing.expectEqual(restored.len, try view.readAt(&restored, (index - 1) * payload.len));
+        try std.testing.expectEqual(index, std.mem.readInt(u64, &restored, .little));
+    }
+}
