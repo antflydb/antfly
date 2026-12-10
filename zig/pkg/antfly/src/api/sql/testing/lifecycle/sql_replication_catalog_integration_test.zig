@@ -532,14 +532,12 @@ const ConnectedCampaign = struct {
         return error.SubscriptionRowsTimedOut;
     }
 
-    fn expectBootstrapProofMinimum(ctx: *fixture.Context) !void {
-        const attest = @import("../../../../metadata/replication_initialization_attestation.zig");
+    fn expectBootstrapDecoder(ctx: *fixture.Context) !void {
+        const protocol = @import("../../../../metadata/topology_protocol.zig");
         const svc = ctx.metadata.server.svc;
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-        var key_buf: [96]u8 = undefined;
-        const marker = try store.store.get(ctx.alloc, try attest.pqRequiredKey(&key_buf, svc.metadata_group_id));
-        defer ctx.alloc.free(marker);
-        try std.testing.expectEqualStrings(attest.pq_required_marker, marker);
+        const activated = try store.getRelationalTopologyProtocolActivationVersion(svc.metadata_group_id);
+        try std.testing.expect(activated >= protocol.replication_bootstrap_mldsa87_version);
     }
 
     pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
@@ -554,7 +552,7 @@ const ConnectedCampaign = struct {
         try executeStatement(ctx, self.originals[0], "CREATE SUBSCRIPTION");
         try awaitPhase(ctx, "usage_sub", .enabled);
         try awaitRows(ctx, "usage_records", "[[\"1\",\"initial\"]]");
-        try expectBootstrapProofMinimum(ctx);
+        try expectBootstrapDecoder(ctx);
         try self.mutatePublisher(ctx, "UPDATE usage_records SET payload='streamed' WHERE id=1; INSERT INTO usage_records VALUES (2,'second')");
         try awaitRows(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]");
         try executeStatement(ctx, self.originals[2], "ALTER SUBSCRIPTION");
@@ -565,7 +563,7 @@ const ConnectedCampaign = struct {
 
     pub fn afterRestart(self: *@This(), ctx: *fixture.Context) !void {
         ctx.headers = &.{};
-        try expectBootstrapProofMinimum(ctx);
+        try expectBootstrapDecoder(ctx);
         try awaitPhase(ctx, "usage_sub", .disabled);
         try std.testing.expect(try rowsMatch(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]"));
         try executeStatement(ctx, self.originals[3], "ALTER SUBSCRIPTION");
