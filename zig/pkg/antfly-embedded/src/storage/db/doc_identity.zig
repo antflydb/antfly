@@ -4264,6 +4264,36 @@ test "visibility deleted side index removes stale live chunks" {
     try validateStoreAlloc(alloc, &store);
 }
 
+test "complete identity validation keeps a bounded heap across visibility chunks" {
+    const alloc = std.testing.allocator;
+    const mem_backend = @import("../mem_backend.zig");
+    var backend = mem_backend.Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{}));
+    defer store.close();
+
+    for (0..256) |chunk| {
+        {
+            var seed = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
+            defer freeIdentityWrites(alloc, &seed);
+            const start: DocOrdinal = @intCast(chunk * visibility_chunk_size + 1);
+            try appendNextOrdinalWrite(alloc, &seed, start);
+            try store.putBatchWithReplay(null, seed.items, &.{}, null);
+        }
+        var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
+        defer freeIdentityWrites(alloc, &writes);
+        var id_buf: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "doc:{d}", .{chunk});
+        try appendPrimaryDocWrite(alloc, &writes, id);
+        try appendBatchIdentityMetadataAlloc(alloc, &store, 0, 0, 20, &writes, &.{id}, &.{}, null);
+        try store.putBatchWithReplay(null, writes.items, &.{}, null);
+    }
+
+    var bounded = @import("../test_allocator.zig").BoundedAllocator.init(alloc, 2048);
+    defer std.testing.expectEqual(@as(usize, 0), bounded.deinit()) catch unreachable;
+    try std.testing.expect(try validatePrimaryDocumentCanonicalCoverageAlloc(bounded.allocator(), &store));
+}
+
 test "trusted all-new visibility state keeps only open dirty chunks" {
     const alloc = std.testing.allocator;
     var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;

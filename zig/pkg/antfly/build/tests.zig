@@ -1857,6 +1857,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "portable complete image validation reports legacy canonical map gaps",
             "identity validation accepts missing canonical rows but rejects conflicts",
             "visibility deleted side index removes stale live chunks",
+            "complete identity validation keeps a bounded heap across visibility chunks",
             "ordinary portable restore rejects private source graph artifacts",
             "portable merge source copy preserves recorded context audiences",
             "direct portable restore fences context outputs with missing archived audiences",

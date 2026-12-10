@@ -91,6 +91,11 @@ check from archive validation while the destination is unpublished. This
 avoids a second identity scan when the archive already uses the destination's
 namespace. A relational restore regression verifies current row values and
 canonical mappings across both retained and reassigned namespaces.
+Validation streams the identity mappings and checks visibility one chunk
+at a time. The validator compares coverage with the count of verified
+ordinal states and checks deletion projections against their parent chunks.
+A regression validates 256 sparse visibility chunks within a 2 KiB budget
+for the validator's allocations.
 The reassignment path still repairs missing canonical mappings and upgrades
 legacy namespace headers before publication.
 [Identity reassignment tests](pkg/antfly-embedded/src/storage/db/doc_identity.zig)
