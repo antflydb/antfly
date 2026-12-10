@@ -1347,6 +1347,7 @@ const flash_prefill_hd512_shapes = [_]FlashPrefillShape{
 };
 
 const SplitGqaCheckCase = struct {
+    resident: bool = false,
     name: []const u8,
     shape: FlashPrefillShape,
 };
@@ -1387,6 +1388,8 @@ const split_gqa_checks = [_]SplitGqaCheckCase{
     .{ .name = "decode_gqa_split_q2_hd512_global", .shape = .{ .q_len = 2, .kv_tokens = 513, .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .query_position_offset = 511, .sliding_window = 0, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } },
     .{ .name = "decode_gqa_split_q1_kv2003_hd512_global", .shape = .{ .q_len = 1, .kv_tokens = 2003, .num_heads = 8, .num_kv_heads = 2, .head_dim = 512, .query_position_offset = 2002, .sliding_window = 0, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } },
     .{ .name = "decode_gqa_split_a4b_q1_hd256_swa1024", .shape = .{ .q_len = 1, .kv_tokens = 513, .num_heads = 16, .num_kv_heads = 8, .head_dim = 256, .query_position_offset = 512, .sliding_window = 1024, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } },
+    // Reversed pages, a masked prefix, and a partial last value tile.
+    .{ .name = "decode_gqa_split_resident_q1_hd256_swa1024", .resident = true, .shape = .{ .q_len = 1, .kv_tokens = 1039, .num_heads = 16, .num_kv_heads = 8, .head_dim = 256, .query_position_offset = 1038, .sliding_window = 1024, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } },
     .{ .name = "decode_gqa_split_a4b_q1_hd512_global", .shape = .{ .q_len = 1, .kv_tokens = 513, .num_heads = 16, .num_kv_heads = 2, .head_dim = 512, .query_position_offset = 512, .sliding_window = 0, .page_size = 16, .permuted_pages = true, .physical_page_bias = 1 } },
 };
 
@@ -2074,6 +2077,8 @@ fn runSplitGqaCheck(
     check: SplitGqaCheckCase,
     expected_variant: ?SplitGqaVariant,
 ) !SplitGqaCheckResult {
+    const previous_residency = metal_runtime.antfly_metal_set_resident_decode_request(check.resident);
+    defer _ = metal_runtime.antfly_metal_set_resident_decode_request(previous_residency);
     const shape = check.shape;
     const q_len = shape.q_len;
     const kv = shape.kv_tokens;
@@ -2712,12 +2717,12 @@ test "quant kernel metal runtime flash prefill checks cover the generated flash 
 }
 
 test "quant kernel metal runtime split GQA checks cover production shapes and poisoned ragged pages" {
-    try std.testing.expectEqual(@as(usize, 9), split_gqa_checks.len);
+    try std.testing.expectEqual(@as(usize, 10), split_gqa_checks.len);
     try std.testing.expectEqual(@as(usize, 12), split_gqa_short_checks.len);
     try std.testing.expectEqual(@as(usize, 4), split_gqa_concrete_variants.len);
     try std.testing.expectEqual(@as(usize, 5), split_gqa_policy_variants.len);
     try std.testing.expectEqual(@as(usize, 15), split_gqa_policy_kv_boundaries.len);
-    try std.testing.expectEqual(@as(usize, 36), split_gqa_concrete_variants.len * split_gqa_checks.len);
+    try std.testing.expectEqual(@as(usize, 40), split_gqa_concrete_variants.len * split_gqa_checks.len);
     try std.testing.expectEqual(@as(usize, 900), split_gqa_policy_variants.len * 2 * 2 * 2 * split_gqa_policy_kv_boundaries.len + split_gqa_policy_variants.len * 2 * 2 * split_gqa_policy_kv_boundaries.len);
     try std.testing.expect(split_gqa_tensor_tolerance < 5e-2);
     try std.testing.expectEqual(@as(f32, 1e-2), split_gqa_tensor_tolerance);
@@ -2735,6 +2740,9 @@ test "quant kernel metal runtime split GQA checks cover production shapes and po
             try std.testing.expectEqual(@as(usize, 1), shape.q_len);
             try std.testing.expectEqual(@as(usize, 512), shape.head_dim);
             try std.testing.expectEqual(@as(usize, 0), shape.sliding_window);
+        } else if (check.resident) {
+            try std.testing.expectEqual(@as(usize, 1039), shape.kv_tokens);
+            try std.testing.expectEqual(@as(usize, 1024), shape.sliding_window);
         } else {
             try std.testing.expectEqual(@as(usize, 513), shape.kv_tokens);
         }
@@ -2765,12 +2773,12 @@ test "quant kernel metal runtime split GQA checks cover production shapes and po
         try std.testing.expectEqual(shape.kv_tokens - shape.q_len, shape.query_position_offset);
     }
     try std.testing.expectEqual(@as(usize, 2), e2b_count);
-    try std.testing.expectEqual(@as(usize, 7), q1_count);
+    try std.testing.expectEqual(@as(usize, 8), q1_count);
     try std.testing.expectEqual(@as(usize, 2), q2_count);
-    try std.testing.expectEqual(@as(usize, 4), hd256_count);
+    try std.testing.expectEqual(@as(usize, 5), hd256_count);
     try std.testing.expectEqual(@as(usize, 5), hd512_count);
     try std.testing.expectEqual(@as(usize, 2), long_global_count);
-    try std.testing.expectEqual(@as(usize, 2), a4b_count);
+    try std.testing.expectEqual(@as(usize, 3), a4b_count);
     var short_q1_count: usize = 0;
     var short_q2_count: usize = 0;
     for (split_gqa_short_checks) |check| {

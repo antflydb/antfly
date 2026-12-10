@@ -883,7 +883,9 @@ pub fn forwardHiddenOnly(
     var cache_context: DecodeContext = undefined;
     const context = if (cb.kind() == .metal and batch == 1 and query_seq_len > 1 and
         effective_decode_context != null and effective_decode_context.?.attention_mode == .paged_prefill and
-        gemma4_runtime.isQualifiedA4bArchitecture(config) and getenvBool("ANTFLY_METAL_A4B_DISCARD_PREFILL_TAIL"))
+        effective_decode_context.?.kv_batch == null and effective_decode_context.?.selection_query_capture == null and
+        effective_decode_context.?.packed_terminal_rows == null and gemma4_runtime.isQualifiedA4bArchitecture(config) and
+        platform.env.getenvBoolDefault("ANTFLY_METAL_A4B_DISCARD_PREFILL_TAIL", a4b_feature_flags.resident_decode_request and query_seq_len == 896))
     blk: {
         cache_context = effective_decode_context.?.*;
         cache_context.discard_a4b_prefill_tail = true;
@@ -3625,13 +3627,16 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabled() and
         !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
     const prefill_frame_layers: usize = if (a4b_metal_prefill) blk: {
-        // Retain the existing envelope unless the resident frame-size pilot is enabled.
-        const limit: usize = if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_LARGE_FRAMES"))
-            @max(8, config.num_hidden_layers)
-        else
-            8;
-        break :blk std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse
-            @as(usize, if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1), 1, limit);
+        // These resident prompt chunks fit one command frame on the qualified M4 Max.
+        const resident_chunk = a4b_feature_flags.resident_decode_request and
+            decode_context.?.kv_batch == null and decode_context.?.selection_query_capture == null and
+            (query_seq_len == 870 or query_seq_len == 896 or query_seq_len == 166);
+        const large_frames = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_LARGE_FRAMES", resident_chunk);
+        const limit: usize = if (large_frames) @max(8, config.num_hidden_layers) else 8;
+        const default_layers: usize = if (platform.env.getenv("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS") != null)
+            if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1
+        else if (large_frames and resident_chunk) config.num_hidden_layers else 1;
+        break :blk std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse default_layers, 1, limit);
     } else 1;
     const group_prefill_layers = prefill_frame_layers > 1;
     if (trace_cpu) metalPrefillTimestamp("frame_begin", trace_rows);

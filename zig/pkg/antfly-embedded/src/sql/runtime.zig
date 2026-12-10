@@ -28,6 +28,7 @@ const Datum = scalar.Datum;
 
 test {
     _ = @import("explain.zig");
+    _ = @import("page_arena.zig");
 }
 
 pub const resource_limits = @import("resource_limits.zig");
@@ -1374,12 +1375,18 @@ pub const Context = struct {
         const weighted_count = statement.count_all and !metadata_counted and !predicates.empty and
             (self.binding.scalars.predicate == null or self.binding.scalars.predicate.?.repeatable()) and
             try scan_state.weights(self, table_def, scan_request, .exact);
+        // Budget-friendly growth: a std arena would ask for 1.5x its size per
+        // node and fail with most of the statement budget free. Each page
+        // resets them, keeping one chunk sized for the next page.
+        var page_arena = @import("page_arena.zig").PageArena.init(self.alloc);
+        defer page_arena.deinit();
+        var decision_page = @import("page_arena.zig").PageArena.init(self.alloc);
+        defer decision_page.deinit();
         while (!predicates.empty and !metadata_counted) {
             try self.checkpoint();
             page_count += 1;
             if (page_count > self.limits.scan_pages) return error.SqlProgramLimitExceeded;
-            var page_arena = std.heap.ArenaAllocator.init(self.alloc);
-            defer page_arena.deinit();
+            page_arena.reset();
             // Native pages bound scan work independently of the number of
             // residual matches still needed. LIMIT 1 must not impose a
             // 1024-row scan ceiling on a selective scalar predicate.
@@ -1398,8 +1405,7 @@ pub const Context = struct {
             if (page.rows.len > self.limits.scan_rows -| visited) return error.SqlProgramLimitExceeded;
             var first: usize = 0;
             while (first < page.rows.len) {
-                var decision_page = std.heap.ArenaAllocator.init(self.alloc);
-                defer decision_page.deinit();
+                decision_page.reset();
                 const scratch = decision_page.allocator();
                 // Input pages can stay pinned while a blocking producer and
                 // output sink hold the rest of the statement's memory.

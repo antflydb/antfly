@@ -784,7 +784,7 @@ test "system catalog runtime snapshot retains duplicate ordered leaves across re
             try std.testing.expectEqual(@as(u64, 1), snapshot.items[2].indexes[0].doc_count);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "store report workload benchmark acknowledged runtime cache leases" {

@@ -40,9 +40,10 @@ pub fn series_query(
         json!({"series":{"type":"terms","fields":group_by,"exclude_null":true,"size":100,
             "sub_aggregations":{"points":points}}})
     };
+    // A non-scoring filter: the temporal materializations recognize `bool.filter`.
     serde_json::from_value(json!({"table":table,"limit":0,
-        "filter_query":{"field":timestamp,"start":start,"end":end,
-            "inclusive_start":true,"inclusive_end":false},"aggregations":aggregations}))
+        "query":{"bool":{"filter":[{"field":timestamp,"start":start,"end":end,
+            "inclusive_start":true,"inclusive_end":false}]}},"aggregations":aggregations}))
 }
 
 #[cfg(test)]
@@ -68,11 +69,9 @@ mod tests {
             "5m"
         );
         assert_eq!(value["aggregations"]["series"]["exclude_null"], true);
-        assert_eq!(value["filter_query"]["inclusive_end"], false);
-        assert_eq!(
-            value["filter_query"]["start"],
-            "2026-11-06T00:00:00.000000001Z"
-        );
+        let range = &value["query"]["bool"]["filter"][0];
+        assert_eq!(range["inclusive_end"], false);
+        assert_eq!(range["start"], "2026-11-06T00:00:00.000000001Z");
     }
     #[test]
     fn measurement_responses_preserve_float64_precision() {

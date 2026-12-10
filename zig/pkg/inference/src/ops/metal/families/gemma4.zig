@@ -983,10 +983,13 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
 
     var ffn_region = metal_runtime.pushComputeRegion(self.provider_impl.raw_decode_runtime, .ffn);
     defer self.retireTemporaryWorkspaceValue(&ffn_region);
+    // The scoped concurrent encoder requires sole ownership of the current frame.
+    // Pipelined decode can already have the previous frame in flight.
     const use_a4b_ffn_interleave = a4bExplicitCandidateEnabled(
         "ANTFLY_METAL_ENABLE_A4B_FFN_INTERLEAVE",
         "ANTFLY_METAL_DISABLE_A4B_FFN_INTERLEAVE",
-    );
+    ) and metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) and
+        !metal_runtime.hasSubmittedFrame(self.provider_impl.raw_decode_runtime);
     var a4b_ffn_scope_active = false;
     defer if (a4b_ffn_scope_active) {
         metal_runtime.endA4bConcurrentFfnScope(self.provider_impl.raw_decode_runtime) catch {};

@@ -235,27 +235,19 @@ class Gemma4QatCudaTuningTest(unittest.TestCase):
         self.assertEqual(2, completed.returncode)
         self.assertIn("ambiguous legacy GQA prefill booleans", completed.stderr)
 
+    def test_selective_hybrid_mirrors_reach_the_cuda_loader(self):
+        key = "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL"
+        self.assertEqual("tc-shapes", configured_environment(**{key: "tc-shapes"})[key])
+
     def test_bf16_residency_modes_are_mutually_exclusive(self):
-        environment = os.environ.copy()
-        environment.update(
-            ANTFLY_INFERENCE_CUDA_DEQUANTIZE_Q4_0_MATRIX_WEIGHTS_BF16="1",
-            ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL="1",
-        )
-        completed = subprocess.run(
-            [
-                "bash",
-                "-c",
-                'source "$1"; gemma4_qat_cuda_tuning_env 777',
-                "bash",
-                str(TUNING_SCRIPT),
-            ],
-            check=False,
-            capture_output=True,
-            env=environment,
-            text=True,
-        )
-        self.assertEqual(2, completed.returncode)
-        self.assertIn("mutually exclusive", completed.stderr)
+        for hybrid_mode in ("1", "tc-shapes"):
+            with self.subTest(hybrid_mode=hybrid_mode):
+                completed = wrapped_environment(
+                    ANTFLY_INFERENCE_CUDA_DEQUANTIZE_Q4_0_MATRIX_WEIGHTS_BF16="1",
+                    ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL=hybrid_mode,
+                )
+                self.assertEqual(2, completed.returncode)
+                self.assertIn("mutually exclusive", completed.stderr)
 
     def test_generated_attention_defaults_disabled_and_honors_explicit_opt_in(self):
         environment = configured_environment()

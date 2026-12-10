@@ -199,6 +199,7 @@ pub const MetalRooflineOp = enum(u16) {
     tail_lm_head = 23,
     tail_argmax = 24,
     layer_output_scale = 25,
+    attention_qkv_linear = 26,
 };
 
 pub const MetalRooflineLayerKind = enum(u8) {

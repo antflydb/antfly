@@ -149,6 +149,13 @@ pub const public_operation_policies = [_]PublicOperationPolicy{
     .{ .operation_id = "getNamespaceTableIndexPublication", .class = .none },
     .{ .operation_id = "createNamespaceTableIndex", .class = .none },
     .{ .operation_id = "dropNamespaceTableIndex", .class = .none },
+    // Index aliases are catalog bindings; swapping one runs no query.
+    .{ .operation_id = "getNamespaceTableIndexAlias", .class = .none },
+    .{ .operation_id = "putNamespaceTableIndexAlias", .class = .none },
+    .{ .operation_id = "deleteNamespaceTableIndexAlias", .class = .none },
+    .{ .operation_id = "getTableIndexAlias", .class = .none },
+    .{ .operation_id = "putTableIndexAlias", .class = .none },
+    .{ .operation_id = "deleteTableIndexAlias", .class = .none },
     .{ .operation_id = "queryNamespaceTable", .class = .query },
     .{ .operation_id = "renameNamespaceTable", .class = .none },
     .{ .operation_id = "restoreNamespaceTable", .class = .none },
@@ -217,6 +224,8 @@ pub const public_operation_policies = [_]PublicOperationPolicy{
     .{ .operation_id = "closeSQLConnection", .class = .none },
     .{ .operation_id = "closePreparedSQL", .class = .none },
     .{ .operation_id = "executePreparedSQL", .class = .none },
+    // Notification polling reads a connection's queue, not table data.
+    .{ .operation_id = "pollSQLNotifications", .class = .none },
     .{ .operation_id = "restore", .class = .none },
     .{ .operation_id = "listRestoreJobs", .class = .none },
     .{ .operation_id = "getRestoreJob", .class = .none },
@@ -230,6 +239,10 @@ pub const public_operation_policies = [_]PublicOperationPolicy{
     .{ .operation_id = "createTable", .class = .none },
     .{ .operation_id = "dropTable", .class = .none },
     .{ .operation_id = "listArtifactEnrichments", .class = .none },
+    // Dependency inspection reads artifact state and retained lineage from
+    // the table's shards, so it is admitted as a query.
+    .{ .operation_id = "getArtifactDependencies", .class = .query },
+    .{ .operation_id = "analyzeDependencyImpact", .class = .query },
     .{ .operation_id = "countEnrichmentOutputs", .class = .query },
     .{ .operation_id = "putArtifactEnrichment", .class = .none },
     .{ .operation_id = "deleteArtifactEnrichment", .class = .none },

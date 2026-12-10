@@ -50,14 +50,19 @@ class RetrievalAgentRequest:
                 In pipeline mode (max_internal_iterations=0), these are executed directly.
                 In agentic mode, these declare which table and indexes are available.
 
-                `filter_query` and `exclusion_query` are mandatory table predicates
-                for retrieval-agent execution. Predicates declared by any query for
+                Queries use the same stage shape as `/query` (`text`, `vector`, or one
+                `retrievers` list; the agent refines one ranked list per query, so put
+                fused lists in separate queries). `query` decides membership: its
+                `bool.filter` and `bool.must_not` clauses (and the v0.4 `filter_query`
+                and `exclusion_query` aliases) are mandatory table predicates for
+                retrieval-agent execution. Predicates declared by any query for
                 a table are conjoined (or unioned for exclusions) and applied to
                 every initial query, generated refinement, probe, aggregation,
                 graph/tree traversal, root scan, and follow-up for that table.
                 They cannot be weakened by generated operations.
-                 Example: [{'table': 'docs', 'semantic_search': 'How do I configure OAuth?', 'indexes': ['doc_embeddings'],
-                'limit': 10}].
+                 Example: [{'table': 'docs', 'retrievers': {'docs': {'semantic': {'index': 'doc_embeddings', 'text': 'How do I
+                configure OAuth?'}}}, 'query': {'bool': {'filter': [{'term': {'field': 'kind', 'value': 'guide'}}]}}, 'limit':
+                10}].
             context_management (AgentContextManagement | Unset): Opt-in conversation/evidence preparation before agent model
                 calls. The
                 summarizer uses the same GeneratorConfig, secrets and provider dispatch

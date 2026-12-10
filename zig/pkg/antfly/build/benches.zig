@@ -61,7 +61,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     const antfly_test_mod = options.antfly_test_mod;
     const run_lib_ha_compat_tests = options.run_lib_ha_compat_tests;
     const compiled_recall_tests = options.compiled_recall_tests;
-    const role_default_bench = b.addTest(.{ .root_module = b.createModule(.{
+    const role_default_bench = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
         .root_source_file = b.path("bench/sql_role_defaults.zig"),
         .target = target,
         .optimize = optimize,
@@ -84,7 +84,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         const module = b.createModule(.{ .root_source_file = b.path("bench/lake/" ++ probe[0] ++ ".zig"), .target = target, .optimize = optimize });
         lake_imports.configure(b, module, true);
         module.addImport("local", module.import_table.get("antfly_local_sources").?);
-        const binary = b.addTest(.{ .name = probe[1], .root_module = module, .filters = &.{probe[2]}, .use_llvm = @import("../../../build_support/embedded/source_owner.zig").llvmBackend(target.result) });
+        const binary = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .name = probe[1], .root_module = module, .filters = &.{probe[2]}, .use_llvm = @import("../../../build_support/embedded/source_owner.zig").llvmBackend(target.result) });
         const install = b.addInstallArtifact(binary, .{});
         lake_build.dependOn(&install.step);
         b.step(probe[1] ++ "-build", "Build and install " ++ probe[1]).dependOn(&install.step);
@@ -290,6 +290,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
 
     const benchmark_io_test_step = b.step("benchmark-io-test", "Check benchmark partial-start cleanup under Io capacity exhaustion");
     const wal_bench_io_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = wal_bench_mod,
         .filters = &.{"benchmark partial startup"},
     });
@@ -312,6 +313,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     });
 
     const derived_log_bench_io_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = derived_log_bench_mod,
         .filters = &.{"benchmark partial startup"},
     });
@@ -417,6 +419,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     });
     search_benchmark_common_test_mod.addImport("antfly-zig", antfly_mod);
     const search_benchmark_common_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = search_benchmark_common_test_mod,
     });
     const run_search_benchmark_common_tests = b.addRunArtifact(search_benchmark_common_tests);
@@ -734,6 +737,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     storage_bench_step.dependOn(&b.addInstallArtifact(storage_bench, .{}).step);
 
     const filtered_vector_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = storage_bench_root_mod,
         .filters = &.{
             "built-in exact dense scorer filters metadata",
@@ -971,6 +975,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     // RaBitQ parity lives in lib/vector, whose ordinary test binary is filtered
     // to cancellation checks; run it here against the same datasets.
     const quantizer_recall_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .name = "vector-quantizer-recall-test",
         .root_module = vector_mod,
         .filters = &.{"RaBitQuantizer recall matches Go fixture subset"},
