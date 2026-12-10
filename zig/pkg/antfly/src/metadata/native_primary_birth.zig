@@ -277,6 +277,40 @@ pub const Retirement = struct {
 
     pub const drain_context = "antfly/native-primary-retirement/drain/v1";
 
+    pub const ReclaimRequest = struct {
+        data_group: u64,
+        target: Target,
+
+        pub fn validate(self: ReclaimRequest) !void {
+            if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(self.data_group))
+                return error.InvalidNativePrimaryReadiness;
+            try validateTargets(&.{self.target}, 1);
+        }
+    };
+
+    pub const ReclaimCut = struct {
+        authority: primary_placement.Authority,
+        publication: Publication,
+        request: ReclaimRequest,
+        record: FencedRange,
+        range_id: u64,
+        replica_id: u64,
+        policy_id: [16]u8,
+
+        pub const max_encoded_bytes = 4096;
+
+        pub fn validate(self: ReclaimCut, authority: primary_placement.Authority, request: ReclaimRequest) !void {
+            try request.validate();
+            try self.publication.validate();
+            try self.record.fence.validate();
+            if (!std.meta.eql(self.authority, authority) or !std.meta.eql(self.request, request) or
+                self.range_id == 0 or self.replica_id == 0 or self.record.table_id != self.publication.table_id or
+                self.record.data_group != request.data_group or std.mem.allEqual(u8, &self.record.plan, 0) or
+                !std.crypto.timing_safe.eql([32]u8, self.record.fence.intent, intent(authority, self.publication)))
+                return error.CatalogGenerationChanged;
+        }
+    };
+
     pub const DrainRequest = struct {
         publication: Publication,
         target: Target,

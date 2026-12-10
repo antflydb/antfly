@@ -4944,7 +4944,6 @@ const NativePrimarySweep = struct {
             const mounted = reconcile(ranges, cfg, authority, source, group, max_bytes, context) catch |err| switch (err) {
                 error.Canceled, error.Cancelled, error.OutOfMemory => return err,
                 error.UnsupportedOperation, error.ReadUnavailable, error.MetadataUnavailable, error.NotLeader => return err,
-                error.NativePrimaryRetired => true,
                 else => pending: {
                     std.log.warn("native primary mount deferred group={d} err={s}", .{ group, @errorName(err) });
                     break :pending false;
@@ -4959,7 +4958,10 @@ const NativePrimarySweep = struct {
 
     fn reconcile(ranges: *ManagedRaftRanges, cfg: DataServerConfig, authority: replica.Authority, source: Status, group: u64, max_bytes: usize, context: Context) !bool {
         if (ranges.nativePlanDigest(group) != null) return true;
-        const bytes = try source.systemCatalog(ranges.alloc, context, .{ .native_primary_writer_cut = group });
+        const bytes = source.systemCatalog(ranges.alloc, context, .{ .native_primary_writer_cut = group }) catch |err| switch (err) {
+            error.NativePrimaryRetired => return reclaim(ranges, cfg, authority, source, group, context),
+            else => return err,
+        };
         defer ranges.alloc.free(bytes);
         if (bytes.len > birth.max_cut_bytes) return error.InvalidNativePrimaryReadiness;
         var parsed = try std.json.parseFromSlice(?birth.PreparationCut, ranges.alloc, bytes, .{});
@@ -4970,6 +4972,25 @@ const NativePrimarySweep = struct {
             return error.InvalidNativePrimaryReadiness;
         try context.ensureActive();
         try ranges.mountNative(cfg, authority, cut, max_bytes);
+        return true;
+    }
+
+    fn reclaim(ranges: *ManagedRaftRanges, cfg: DataServerConfig, authority: replica.Authority, source: Status, group: u64, context: Context) !bool {
+        const node = try cfg.controlledReplicaNode();
+        const root = try @import("antfly_local_sources").storage_db_root_identity.load(ranges.alloc, ranges.io, node.replica_root_dir);
+        const query: birth.Retirement.ReclaimRequest = .{
+            .data_group = group,
+            .target = .{ .node_id = node.node_id, .store_id = node.store_id, .root_incarnation = root.incarnation },
+        };
+        const bytes = try source.systemCatalog(ranges.alloc, context, .{ .native_primary_reclaim_cut = query });
+        defer ranges.alloc.free(bytes);
+        if (bytes.len > birth.Retirement.ReclaimCut.max_encoded_bytes) return error.CatalogCommandTooLarge;
+        const parsed = try std.json.parseFromSlice(?birth.Retirement.ReclaimCut, ranges.alloc, bytes, .{});
+        defer parsed.deinit();
+        const cut = parsed.value orelse return false;
+        try cut.validate(authority, query);
+        try context.ensureActive();
+        try replica.Replica.reclaimReleasedNative(ranges.alloc, ranges.io, node, authority, cut);
         return true;
     }
 
@@ -5458,6 +5479,7 @@ test "native primary startup sweep mounts only a locally prepared admitted range
         verify_retirement: bool = false,
         writer_retired: bool = false,
         drain_scope: ?native_birth.Retirement.DrainScope = null,
+        reclaim_cut: ?native_birth.Retirement.ReclaimCut = null,
         fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
             return error.UnexpectedStatusRead;
         }
@@ -5482,6 +5504,12 @@ test "native primary startup sweep mounts only a locally prepared admitted range
                     const scope = self.drain_scope orelse return error.StorageOwnerAdmissionPending;
                     try std.testing.expectEqual(scope.request, drain);
                     return std.json.Stringify.valueAlloc(allocator, scope, .{});
+                },
+                .native_primary_reclaim_cut => |query| {
+                    const scope = self.drain_scope orelse return error.UnexpectedStatusRead;
+                    try std.testing.expectEqual(scope.request.target, query.target);
+                    try std.testing.expectEqual(@as(u64, group), query.data_group);
+                    return std.json.Stringify.valueAlloc(allocator, self.reclaim_cut, .{});
                 },
                 .verify_native_primary_retirement_support => |proof| {
                     const scope = self.retirement_route orelse return error.UnexpectedStatusRead;
@@ -5780,6 +5808,45 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     try sweep.refresh(a, io, node);
     try std.testing.expectEqualSlices(u64, &.{group}, sweep.candidates.items);
     try sweep.run(&ranges, cfg, authority, source, 16 * 1024 * 1024, .{});
+    try std.testing.expectEqualSlices(u64, &.{group}, sweep.candidates.items);
+    var layout = try antfly.raft.storage.ReplicaPathLayout.initForLocalNode(a, node.replica_root_dir, group, node.node_id);
+    defer layout.deinit(a);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.access(io, layout.root_dir, .{});
+    var reclaim_cut: native_birth.Retirement.ReclaimCut = .{
+        .authority = authority,
+        .publication = route.publication,
+        .request = .{ .target = drain_request.target, .data_group = group },
+        .record = local_record,
+        .range_id = cut.range.range_id,
+        .replica_id = 1,
+        .policy_id = cut.table.storage.primary_key_policy_id.?.bytes,
+    };
+    reclaim_cut.record.fence.index += 1;
+    fixture.reclaim_cut = reclaim_cut;
+    try std.testing.expectError(error.CatalogGenerationChanged, NativePrimarySweep.reconcile(&ranges, cfg, authority, source, group, 16 * 1024 * 1024, .{}));
+    try cwd.access(io, layout.root_dir, .{});
+    const parent = std.fs.path.dirname(layout.root_dir).?;
+    const sibling = try std.fs.path.join(a, &.{ parent, "node-99" });
+    defer a.free(sibling);
+    try cwd.createDir(io, sibling, .default_dir);
+    reclaim_cut.record = local_record;
+    fixture.reclaim_cut = reclaim_cut;
+    try sweep.run(&ranges, cfg, authority, source, 16 * 1024 * 1024, .{});
+    try std.testing.expectEqual(@as(usize, 0), sweep.candidates.items.len);
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, layout.root_dir, .{}));
+    try cwd.access(io, sibling, .{});
+
+    // Model a restart after the rename and a partial deletion. Discovery
+    // must find the isolated directory even after its primary leaf is gone.
+    const staged = try std.fmt.allocPrint(a, "{s}/.node-{d}.native-retired-{s}", .{ parent, node.node_id, &std.fmt.bytesToHex(fenced.intent, .lower) });
+    defer a.free(staged);
+    try cwd.createDir(io, staged, .default_dir);
+    try sweep.refresh(a, io, node);
+    try std.testing.expectEqualSlices(u64, &.{group}, sweep.candidates.items);
+    try sweep.run(&ranges, cfg, authority, source, 16 * 1024 * 1024, .{});
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, staged, .{}));
+    try cwd.access(io, sibling, .{});
     try std.testing.expectEqual(@as(usize, 0), sweep.candidates.items.len);
     try std.testing.expect(ranges.nativePlanDigest(group) == null);
 }
@@ -11607,6 +11674,9 @@ pub const DataServer = struct {
         const setup = try self.managedReplicaSetup();
         try self.native_primary_control.lock(setup.io);
         defer self.native_primary_control.unlock(setup.io);
+        // A partial or complete drain can close a previously mounted owner.
+        // Keep its directory in the discovery sweep until release arrives.
+        self.native_primary_discovery_dirty = true;
         const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
         const birth = @import("../metadata/native_primary_birth.zig");
         const readiness = @import("../metadata/native_primary_readiness.zig");

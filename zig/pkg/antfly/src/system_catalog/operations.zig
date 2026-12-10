@@ -3177,6 +3177,12 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.nativePrimaryWriterCutJson(alloc, svc.metadata_group_id, data_group);
         },
+        .native_primary_reclaim_cut => |request| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk std.json.Stringify.valueAlloc(alloc, try store.nativePrimaryReclaimCut(alloc, svc.metadata_group_id, request), .{});
+        },
         .native_primary_preparation_cut => |data_group| blk: {
             try context.ensureActive();
             try svc.ensureLinearizableReadWithContext(context);

@@ -1514,6 +1514,8 @@ pub const Replica = struct {
         defer root.close(io);
         var leaf_buf: [96]u8 = undefined;
         const node_leaf = try std.fmt.bufPrint(&leaf_buf, "node-{d}", .{node.node_id});
+        var retired_buf: [96]u8 = undefined;
+        const retired_prefix = try std.fmt.bufPrint(&retired_buf, ".{s}.native-retired-", .{node_leaf});
         var iter = root.iterateAssumeFirstIteration();
         while (try iter.next(io)) |entry| {
             if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, "group-")) continue;
@@ -1522,23 +1524,100 @@ pub const Replica = struct {
             var group_buf: [32]u8 = undefined;
             if (!local.common_group_ids.isDataGroupId(group) or
                 !std.mem.eql(u8, entry.name, try std.fmt.bufPrint(&group_buf, "group-{d}", .{group}))) continue;
-            var group_dir = root.openDir(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            var group_dir = root.openDir(io, entry.name, .{ .follow_symlinks = false, .iterate = true }) catch |err| switch (err) {
                 error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
                 else => return err,
             };
             defer group_dir.close(io);
-            var local_dir = group_dir.openDir(io, node_leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
+            const local_dir = group_dir.openDir(io, node_leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir, error.SymLinkLoop => null,
                 else => return err,
             };
-            defer local_dir.close(io);
-            const primary = local_dir.statFile(io, NativePrimary.leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                else => return err,
-            };
-            if (primary.kind == .directory) try groups.append(a, group);
+            if (local_dir) |dir| {
+                defer dir.close(io);
+                const primary = dir.statFile(io, NativePrimary.leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound => continue,
+                    else => return err,
+                };
+                if (primary.kind == .directory) try groups.append(a, group);
+                continue;
+            }
+            var siblings = group_dir.iterate();
+            const staged = while (try siblings.next(io)) |sibling| {
+                if (sibling.kind == .directory and std.mem.startsWith(u8, sibling.name, retired_prefix) and
+                    sibling.name.len == retired_prefix.len + 64) break true;
+            } else false;
+            if (staged) try groups.append(a, group);
         }
         return groups;
+    }
+
+    /// Close all owners before moving the exact node directory out of the
+    /// mount path. A partially deleted sibling is discoverable after restart.
+    pub fn reclaimReleasedNative(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, cut: native_birth.Retirement.ReclaimCut) !void {
+        const root = try local.storage_db_root_identity.load(a, io, node.replica_root_dir);
+        const group = cut.request.data_group;
+        try cut.validate(authority, .{
+            .data_group = group,
+            .target = .{ .node_id = node.node_id, .store_id = node.store_id, .root_incarnation = root.incarnation },
+        });
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, node.replica_root_dir, group, node.node_id);
+        defer layout.deinit(a);
+        const parent = std.fs.path.dirname(layout.root_dir).?;
+        const live = std.fs.path.basename(layout.root_dir);
+        var retired_buf: [160]u8 = undefined;
+        const retired = try std.fmt.bufPrint(&retired_buf, ".{s}.native-retired-{s}", .{ live, &std.fmt.bytesToHex(cut.record.fence.intent, .lower) });
+
+        var dir = std.Io.Dir.cwd().openDir(io, parent, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer dir.close(io);
+        const staged = try hasPath(io, parent, retired, .directory);
+        if (try hasPath(io, parent, live, .directory)) {
+            if (staged or !try hasPath(io, layout.root_dir, NativePrimary.leaf, .directory))
+                return error.InvalidReplicaState;
+            try verifyReclaimableNative(a, io, node, layout, cut);
+            try dir.renamePreserve(live, dir, retired, io);
+        }
+        try fs_paths.syncDirPortable(io, parent);
+        try dir.deleteTree(io, retired);
+        try fs_paths.syncDirPortable(io, parent);
+    }
+
+    fn verifyReclaimableNative(a: std.mem.Allocator, io: std.Io, node: Node, layout: storage.ReplicaPathLayout, cut: native_birth.Retirement.ReclaimCut) !void {
+        const group = cut.request.data_group;
+        const version = cut.publication.transition_generation + 1;
+        const placement: StoragePlacement = .{
+            .authority = cut.authority,
+            .metadata_epoch = version,
+            .store_id = node.store_id,
+            .root_incarnation = cut.request.target.root_incarnation,
+            .record = .{ .group_id = group, .replica_id = cut.replica_id, .local_node_id = node.node_id, .metadata_version = version, .bootstrap_mode = .empty },
+            .serving_state = .retiring,
+            .namespace = .{ .table_id = cut.publication.table_id, .shard_id = group, .range_id = cut.range_id },
+            .policy_id = .{ .bytes = cut.policy_id },
+        };
+        var binding: policy.Binding = .{
+            .metadata_incarnation = cut.authority.metadata_incarnation,
+            .replica_root_incarnation = placement.root_incarnation,
+            .group_id = group,
+            .role = .{ .consensus_wal = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } },
+        };
+        var keys = try node.registry.resolve(a, io, placement.policy_id, binding);
+        defer keys.deinit(a);
+        binding.role = .{ .data_apply = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } };
+        const apply_owner = try binding.owner(placement.policy_id);
+        var scope: [16]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&scope, apply_owner[0..32]);
+        const apply_root = try std.fs.path.join(a, &.{ layout.root_dir, "managed-apply" });
+        defer a.free(apply_root);
+        var opened = try openOwners(a, io, node, placement, layout, apply_root, &keys, scope, null, .{ .managed_row_log = false });
+        defer opened.deinit();
+        const receipt = (try opened.recoverNativeRetirement(a, group, cut.record.plan)) orelse return error.StorageOwnerAdmissionPending;
+        if (!std.meta.eql(receipt, NativeRetirement{ .term = cut.record.fence.term, .index = cut.record.fence.index, .intent = cut.record.fence.intent }) or
+            opened.wal.durableCompletedAppliedIndex() < receipt.index)
+            return error.CatalogGenerationChanged;
     }
 
     pub fn encodeNativeRetirementProposal(self: *const Replica, a: std.mem.Allocator, intent: NativeRetirement.Intent) ![]u8 {

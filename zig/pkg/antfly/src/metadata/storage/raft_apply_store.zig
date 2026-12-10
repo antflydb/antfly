@@ -27106,6 +27106,45 @@ pub const RaftApplyStore = struct {
         return record;
     }
 
+    /// Reclaim authority comes from the historical name release, the retained
+    /// range claim, and the exact root acknowledgement in one metadata cut.
+    pub fn nativePrimaryReclaimCut(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: native_birth.Retirement.ReclaimRequest) !?native_birth.Retirement.ReclaimCut {
+        try request.validate();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        const record = (try self.readNativePrimaryFencedRangeTxn(&txn, group, request.data_group)) orelse return null;
+        const released = (try nativePrimaryReleasedTxn(&txn, group, record.table_id)) orelse return null;
+        _ = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.native_primary_name_release_version);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        try verifyNativePrimaryFencedRecord(scratch, &txn, group, record);
+        const header = try nativePrimaryHeader(scratch, &txn, group, record.table_id);
+        const publication = (try nativePrimaryPublicationTxn(&txn, group, header)) orelse return error.InvalidCatalogRecord;
+        if (!std.meta.eql(released.publication, publication)) return error.InvalidCatalogRecord;
+        var key: [256]u8 = undefined;
+        const claim = try txn.get(try native_birth.groupKey(&key, group, request.data_group));
+        const shard = try std.json.parseFromSliceLeaky(native_birth.Shard, scratch, claim, .{});
+        const ordinal = for (shard.targets, 1..) |target, index| {
+            if (std.meta.eql(target, request.target)) break index;
+        } else return error.StoreRootEnrollmentChanged;
+        const raw = try txn.get(try native_birth.Retirement.DrainedStore.key(&key, group, record.table_id, request.target.store_id));
+        const acknowledgement = try native_birth.Retirement.DrainedStore.decode(raw);
+        if (!std.meta.eql(acknowledgement.target, request.target) or acknowledgement.table_id != record.table_id or
+            !std.crypto.timing_safe.eql([32]u8, acknowledgement.intent, record.fence.intent)) return error.InvalidCatalogRecord;
+        const range = try @import("../../api/tables.zig").deriveInitialRangeForShard(scratch, header.table, publication.transition_generation, shard.ordinal);
+        if (range.group_id != request.data_group) return error.InvalidCatalogRecord;
+        return .{
+            .authority = header.authority,
+            .publication = publication,
+            .request = request,
+            .record = record,
+            .range_id = range.range_id,
+            .replica_id = @intCast(ordinal),
+            .policy_id = (header.table.storage.primary_key_policy_id orelse return error.InvalidCatalogRecord).bytes,
+        };
+    }
+
     /// One metadata cut covers the original publication and its full range
     /// set. Previously completed ranges need only their compact records.
     pub fn nativePrimaryRetirementProgressJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, publication: native_birth.Publication) ![]u8 {
@@ -68966,6 +69005,8 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         try Apply.command(&drain_restored, a, group, @intCast(index), .{ .confirm_native_primary_drained_store = try std.json.Stringify.valueAlloc(a, final_receipt, .{}) });
     }
     const release_index = 25 + remaining_drains.len;
+    var reclaim_request: native_birth.Retirement.ReclaimRequest = .{ .data_group = first_private_group, .target = drain_request.target };
+    try std.testing.expectEqual(@as(?native_birth.Retirement.ReclaimCut, null), try drain_restored.nativePrimaryReclaimCut(a, group, reclaim_request));
     try drain_restored.nativePrimaryReleaseControl(group, publication, false);
     try Apply.command(&drain_restored, a, group, @intCast(release_index), .{ .release_native_primary_name = publication });
     try drain_restored.nativePrimaryReleaseControl(group, publication, true);
@@ -69003,6 +69044,14 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     defer release_restored.deinit();
     try std.testing.expect(try release_restored.snapshotBuilder().installSnapshot(a, group, @intCast(release_index + 2), released_image));
     try release_restored.nativePrimaryReleaseControl(group, publication, true);
+    const reclaim_cut = (try release_restored.nativePrimaryReclaimCut(a, group, reclaim_request)) orelse return error.TestUnexpectedResult;
+    try reclaim_cut.validate(reserve.authority, reclaim_request);
+    try std.testing.expectEqual(publication, reclaim_cut.publication);
+    try std.testing.expectEqual(private_table.storage.primary_key_policy_id.?.bytes, reclaim_cut.policy_id);
+    reclaim_request.target.root_incarnation += 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, release_restored.nativePrimaryReclaimCut(a, group, reclaim_request));
+    reclaim_request.data_group = fresh_group;
+    try std.testing.expectEqual(@as(?native_birth.Retirement.ReclaimCut, null), try release_restored.nativePrimaryReclaimCut(a, group, reclaim_request));
     try std.testing.expectEqual(successor_id, try release_restored.resolveTableCreateIdentity(group, publication.table_id));
     try std.testing.expectError(error.TableNotFound, release_restored.listPublishedSystemCatalogTables(a, group, status_request));
     drain_request.target.root_incarnation += 1;

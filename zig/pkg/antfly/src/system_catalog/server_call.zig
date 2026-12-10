@@ -247,6 +247,7 @@ pub const Call = union(enum) {
     managed_cohort_attestation_scope: @import("../metadata/managed_table_file.zig").TicketRequest,
     native_primary_preparation_cut: u64,
     native_primary_writer_cut: u64,
+    native_primary_reclaim_cut: @import("../metadata/native_primary_birth.zig").Retirement.ReclaimRequest,
     prepare_native_primary_mounts: u64,
     publish_native_primary_routes: u64,
     native_primary_point_route: @import("../metadata/native_primary_birth.zig").PointRouteRequest,
@@ -565,7 +566,7 @@ pub const Call = union(enum) {
         // The owner narrows visibility and requires a body-bound read grant;
         // capturing a cohort never mutates the catalog or its topology.
         if (self == .sql_snapshot_cohort or self == .sql_population_lineage) return false;
-        if (self == .native_primary_drop_target) return false;
+        if (self == .native_primary_drop_target or self == .native_primary_reclaim_cut) return false;
         if (self == .store_report_basis or self == .sql_relation_boot_read or self == .sql_relation_lifetime_page or self == .managed_table_readiness or self == .managed_table_enrollment_status or self == .managed_table_point_route or self == .managed_cohort_attestation_scope or self == .managed_file_offer_assignment or self == .native_primary_preparation_cut or self == .native_primary_writer_cut or self == .native_primary_point_route or self == .native_primary_retirement_route or self == .native_primary_drain_scope or self == .verify_native_primary_retirement_support) return false;
         if (self == .query_population_job) return self.query_population_job.isMutation();
         if (self == .query_population_prepare) return false;

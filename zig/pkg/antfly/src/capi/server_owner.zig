@@ -3292,6 +3292,10 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.nativePrimaryWriterCutJson(a, group_id, data_group) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .native_primary_reclaim_cut => |query| {
+                    const value = handle.store.nativePrimaryReclaimCut(a, group_id, query) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .native_primary_preparation_cut => |data_group| {
                     const value = handle.store.nativePrimaryPreparationCutJson(a, group_id, data_group) catch |err| break :blk switch (err) {
                         error.InvalidNativePrimaryReadiness => .invalid_argument,

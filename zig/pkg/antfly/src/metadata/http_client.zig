@@ -1492,7 +1492,7 @@ pub const MetadataHttpClient = struct {
             // Older peers reject an unknown private Call tag before dispatch.
             // Only this exact response permits the authoritative legacy read;
             // permission, identity and ordinary validation failures stay errors.
-            400 => if ((input == .lake_source_owner_read or input == .policy_definition_read or input == .managed_checkpoint_authority or input == .native_primary_point_route or input == .native_primary_drop_target or input == .native_primary_retirement_route or input == .native_primary_drain_scope or input == .verify_native_primary_retirement_support or input == .published_table_listing or (input == .sql_lock_read and input.sql_lock_read.retired_connection != null) or (input == .resolve_many and input.resolve_many.include_source_epoch)) and std.mem.eql(u8, response.body, "invalid catalog request"))
+            400 => if ((input == .lake_source_owner_read or input == .policy_definition_read or input == .managed_checkpoint_authority or input == .native_primary_point_route or input == .native_primary_drop_target or input == .native_primary_retirement_route or input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .verify_native_primary_retirement_support or input == .published_table_listing or (input == .sql_lock_read and input.sql_lock_read.retired_connection != null) or (input == .resolve_many and input.resolve_many.include_source_epoch)) and std.mem.eql(u8, response.body, "invalid catalog request"))
                 error.UnsupportedOperation
             else if ((input == .fk_generation_publication_status or input == .fk_generation_publication_decision or
                 input == .relational_index_owner_decision or
@@ -1506,7 +1506,7 @@ pub const MetadataHttpClient = struct {
             403 => error.Forbidden,
             409 => if ((input == .native_primary_preparation_cut or input == .native_primary_writer_cut) and std.mem.eql(u8, response.body, "NativePrimaryRetired"))
                 error.NativePrimaryRetired
-            else if ((input == .native_primary_drain_scope or input == .store_root_enrollment_status or input == .store_root_pq_pins or input == .managed_checkpoint_authority or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
+            else if ((input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .store_root_enrollment_status or input == .store_root_pq_pins or input == .managed_checkpoint_authority or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
             else if (input == .managed_checkpoint_authority and std.mem.eql(u8, response.body, "CheckpointActivationChanged"))
                 error.CheckpointActivationChanged
@@ -5926,6 +5926,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .assemble_managed_replica_cohort => @import("managed_replica_cohort.zig").max_bytes,
         .managed_cohort_attestation_scope => @import("managed_replica_cohort.zig").max_attestation_bytes,
         .native_primary_preparation_cut, .native_primary_writer_cut => @import("native_primary_birth.zig").max_cut_bytes,
+        .native_primary_reclaim_cut => @import("native_primary_birth.zig").Retirement.ReclaimCut.max_encoded_bytes,
         .prepare_native_primary_create, .prepare_native_primary_mounts => 64 * 1024,
         .publish_native_primary_routes, .begin_native_primary_retirement, .fence_native_primary_range, .release_native_primary_name, .native_primary_drop_target, .drop_native_primary_table, .verify_native_primary_retirement_support => 1024,
         .advance_native_primary_retirement => @import("native_primary_birth.zig").Retirement.Progress.max_encoded_bytes,

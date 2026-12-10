@@ -1555,6 +1555,10 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_writer_cut = data_group });
     }
 
+    pub fn nativePrimaryReclaimCut(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").Retirement.ReclaimRequest) !?@import("../metadata/native_primary_birth.zig").Retirement.ReclaimCut {
+        return self.catalogProjection(?@import("../metadata/native_primary_birth.zig").Retirement.ReclaimCut, a, group, .{ .native_primary_reclaim_cut = request });
+    }
+
     pub fn nativePrimaryPreparationCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_preparation_cut = data_group });
     }
