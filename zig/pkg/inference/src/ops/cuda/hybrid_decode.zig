@@ -124,6 +124,11 @@ pub const Device = struct {
         var buf = d.allocations.fetchRemove(ptr).?.value;
         buf.free(&d.ctx);
     }
+    pub fn freeChecked(d: *Device, ptr: u64) !void {
+        const buf = d.allocations.getPtr(ptr).?;
+        _ = try buf.freeChecked(&d.ctx);
+        _ = d.allocations.remove(ptr);
+    }
     pub fn upload(d: *Device, ptr: u64, data: []const u8) !void {
         const dst: Buffer = .{ .ptr = ptr, .len = data.len };
         try dst.copyFromHost(&d.ctx, data);
@@ -131,6 +136,9 @@ pub const Device = struct {
     }
     pub fn sync(d: *Device) !void {
         try d.ctx.synchronize();
+    }
+    pub fn drainOrRestart(d: *Device) void {
+        d.sync() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
     }
     pub fn beginCapture(d: *Device) !void {
         try d.ctx.beginStreamCapture(1);
@@ -165,11 +173,15 @@ pub const Device = struct {
         const src: Buffer = .{ .ptr = ptr, .len = @sizeOf(i32) };
         try src.copyIndexMetadataToHost(&d.ctx, std.mem.asBytes(result));
     }
-    pub fn token(d: *Device, graph: driver.CUgraphExec, ptr: u64) !i32 {
-        try d.ctx.launchGraph(graph);
+    pub fn awaitToken(d: *Device, ptr: u64) !i32 {
         var result: i32 = undefined;
+        errdefer d.drainOrRestart();
         try d.readToken(ptr, &result);
         try d.sync();
         return result;
+    }
+    pub fn token(d: *Device, graph: driver.CUgraphExec, ptr: u64) !i32 {
+        try d.ctx.launchGraph(graph);
+        return d.awaitToken(ptr);
     }
 };

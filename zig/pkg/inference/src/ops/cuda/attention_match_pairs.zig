@@ -293,9 +293,11 @@ pub const Cache = struct {
         const half = if (fit_pairs) @as(usize, p.pairs) * p.heads * p.dim * 2 else 0;
         const errors = 4 * heldout * p.heads * p.groups;
         const members_bytes = if (fit_pairs) @as(usize, p.pairs) * p.heads * 8 else 0;
+        var metrics: [4 * heldout * 24]f32 = undefined;
+        var offsets: [17]u32 = undefined;
         var temp = try Buffer.allocWithPurpose(self.ctx, 2 * half + 2 * members_bytes + errors * 4, .command_workspace);
         defer temp.free(self.ctx);
-        defer self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        errdefer self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         p.keys = source.key.ptr;
         p.values = source.value.ptr;
         p.fit_k = temp.ptr;
@@ -313,10 +315,8 @@ pub const Cache = struct {
         }
         p.start = training;
         try self.launch(if (g == .grouped_f16_d256) .validate_pairs_d256_f16_f32 else .validate_pairs_d128_bf16, p.heads * p.groups, heldout, 32, p);
-        var metrics: [4 * heldout * 24]f32 = undefined;
         try region(p.errors, errors * 4).copyToHost(self.ctx, std.mem.sliceAsBytes(metrics[0..errors]));
         try self.ctx.synchronize();
-        var offsets: [17]u32 = undefined;
         offsets[0] = 0;
         for (0..p.heads) |h| {
             var pair_ok = self.plan.mode != .fp8;
@@ -343,6 +343,7 @@ pub const Cache = struct {
         p.offsets = dest.offsets.ptr;
         try self.launch(.pack_pair_cache_u16, p.prefix, p.heads, 128, p);
         try self.ctx.synchronize();
+        _ = try temp.freeChecked(self.ctx);
         self.retained_bytes += dest.kv.allocation_bytes + dest.offsets.allocation_bytes;
         self.prepared += 1;
     }
@@ -360,7 +361,7 @@ pub const Cache = struct {
         const prob_bytes = vote_bytes * p.groups * p.observations;
         var temp = try Buffer.allocWithPurpose(self.ctx, prob_bytes + 4 * vote_bytes, .command_workspace);
         defer temp.free(self.ctx);
-        defer self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        errdefer self.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         p.probabilities = temp.ptr;
         p.votes = temp.ptr + prob_bytes;
         p.pooled = p.votes + vote_bytes;
@@ -380,6 +381,7 @@ pub const Cache = struct {
         p.store_v = kv.value.ptr;
         try self.launch(.snap_pack, p.prefix - p.removed, p.heads, 128, p);
         try self.ctx.synchronize();
+        _ = try temp.freeChecked(self.ctx);
         self.retained_bytes += self.slots[slot].kv.allocation_bytes;
         self.prepared += 1;
     }
@@ -400,9 +402,9 @@ pub const Cache = struct {
     /// Publish only after every visit has been fitted and all work is fenced.
     pub fn finish(self: *Cache) !bool {
         if (self.prepared != self.plan.geometry.slots()) return error.IncompleteKvWriteSet;
-        self.queries.free(self.ctx);
+        _ = try self.queries.freeChecked(self.ctx);
         if (self.plan.probe != null) {
-            self.probe_bias.free(self.ctx);
+            _ = try self.probe_bias.freeChecked(self.ctx);
             return false;
         }
         const exact = self.plan.exactBytes();
@@ -413,10 +415,10 @@ pub const Cache = struct {
         }
         if (self.plan.mode == .snapkv) std.log.info("snapkv {s}: evicted {d} of {d} prompt rows per head, exact global KV {d} bytes, retained including decode workspace {d} bytes", .{ @tagName(self.plan.geometry), if (self.active) self.plan.removed() else 0, self.plan.prefix, exact, if (self.active) self.retained_bytes + self.workspace.allocation_bytes else exact }) else std.log.info("attention-match {s}: {d} paired, {d} FP8 of {d} heads, exact global KV {d} bytes, retained including decode workspace {d} bytes", .{ @tagName(self.plan.geometry), self.accepted, self.quantized, self.plan.geometry.slots() * self.plan.geometry.heads(), exact, if (self.active) self.retained_bytes + self.workspace.allocation_bytes else exact });
         if (!self.active) {
-            self.workspace.free(self.ctx);
+            _ = try self.workspace.freeChecked(self.ctx);
             for (&self.slots) |*s| {
-                s.kv.free(self.ctx);
-                s.offsets.free(self.ctx);
+                _ = try s.kv.freeChecked(self.ctx);
+                _ = try s.offsets.freeChecked(self.ctx);
             }
         }
         return self.active;

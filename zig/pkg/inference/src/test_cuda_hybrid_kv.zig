@@ -304,6 +304,18 @@ fn retryCompactedAppend(mode: matching.Mode) !void {
     try cache.commit();
     try verify(&cache, &ctx, &readback, &source, prefix - 16, 48, null);
     try stage(&cache, &ctx, &source, &readback, &program, 1, 0);
+    // The direct append route writes the persistent bank. Consumers must see
+    // the new row through the staged attention binding before commit.
+    const first_full_visit = 5;
+    const binding = try cache.stagedBinding(visits[first_full_visit]);
+    const offset = (prefix + 32 - binding.position_offset) * row_bytes;
+    const staged_planes = readback.planes(0, row_bytes);
+    try staged_planes.key.copyFromDevice(&ctx, try binding.planes.key.borrowRange(offset, row_bytes), row_bytes);
+    try staged_planes.value.copyFromDevice(&ctx, try binding.planes.value.borrowRange(offset, row_bytes), row_bytes);
+    try readback.device.copyToHost(&ctx, readback.host.bytes()[0 .. 2 * row_bytes]);
+    try ctx.synchronize();
+    const expected = source.host.constBytes()[first_full_visit * 2 * row_bytes ..][0 .. 2 * row_bytes];
+    try std.testing.expectEqualSlices(u8, expected, readback.host.constBytes()[0 .. 2 * row_bytes]);
     try cache.commit();
     try verify(&cache, &ctx, &readback, &source, prefix + 32, 1, null);
 }

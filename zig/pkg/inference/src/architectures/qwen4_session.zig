@@ -187,9 +187,11 @@ pub const Runtime = struct {
             owner.batch = try Decode.captureBatch(graphs[0..n]);
             owner.members = ids;
         }
-        errdefer gpu.sync() catch {};
-        try gpu.ctx.launchGraph(owner.batch);
         var results: [max_active_requests]i32 = undefined;
+        // A partial readback can still target this stack or a peer's buffers.
+        // Drain the submitting stream before releasing any participant.
+        errdefer gpu.drainOrRestart();
+        try gpu.ctx.launchGraph(owner.batch);
         for (ordered[0..n], results[0..n]) |step, *result| try gpu.readToken(step.prediction, result);
         try gpu.sync();
         for (ordered[0..n], results[0..n]) |step, result| step.result = result;
@@ -428,7 +430,7 @@ pub const Pipeline = struct {
         graph.external_kv = bank;
         graph.dense_staging = gpu.dense_staging;
         if (cache) |*owner| graph.history_hooks = .{ .context = owner, .after_rotary = afterRotary };
-        defer gpu.sync() catch {};
+        defer gpu.drainOrRestart();
         try gpu.clear(graph.states, layout.state);
         try gpu.clear(graph.pos, 4);
         try gpu.upload(graph.tokens, std.mem.sliceAsBytes(self.ids));
@@ -438,6 +440,7 @@ pub const Pipeline = struct {
             // keep using their own streams throughout.
             if (self.ids.len > core.max_ctx)
                 try PrefillQueue.acquireSelected(&turn, self.control);
+            defer PrefillQueue.releaseGate(&turn);
             var remaining: u32 = @intCast(self.ids.len);
             if (remaining > layout.rows) {
                 graph.prefill_continues = true;
@@ -463,10 +466,7 @@ pub const Pipeline = struct {
             if (self.resident.model == .modelopt and self.ids.len < core.nvfp4_group_min_rows) {
                 // This short, request-specific graph would execute only once.
                 try graph.forward(remaining);
-                var token: i32 = undefined;
-                try gpu.readToken(graph.predictions + self.ids.len * 4, &token);
-                try gpu.sync();
-                break :blk token;
+                break :blk try gpu.awaitToken(graph.predictions + self.ids.len * 4);
             }
             const prefill = try graph.capture(remaining);
             defer gpu.ctx.destroyGraphExec(prefill);
@@ -475,7 +475,7 @@ pub const Pipeline = struct {
         if (separate_scratch) {
             // First-token readback synchronized the stream and prefill graph
             // executables are destroyed. KV, recurrent state and IDs stay put.
-            gpu.free(scratch);
+            try gpu.freeChecked(scratch);
             scratch = 0;
             const small = try Decode.Layout.initCache(Decode.batch_scratch_rows, layout.capacity, true);
             const retained_scratch = if (output_limit > 1) small.scratch else 0;
@@ -502,7 +502,7 @@ pub const Pipeline = struct {
                 try owner.fit(@intCast(slot), .{ .key = matching.region(k, n), .value = matching.region(k + n, n) });
             }
             if (try owner.finish()) {
-                gpu.free(bank);
+                try gpu.freeChecked(bank);
                 bank = 0;
                 graph.external_kv = owner.planes().key.ptr;
                 graph.shared_kv = true;
@@ -523,7 +523,7 @@ pub const Pipeline = struct {
             try self.check();
             const id = if (index == 0) first else blk: {
                 const prediction = graph.predictions + (self.ids.len + index) * 4;
-                if (self.match_plan == null and Decode.canBatch(layout) and self.control.io != null and @popCount(self.resident.available.load(.acquire)) < max_active_requests - 1)
+                if (!graph.shared_kv and Decode.canBatch(layout) and self.control.io != null and @popCount(self.resident.available.load(.acquire)) < max_active_requests - 1)
                     break :blk try self.resident.nextToken(&graphs, prediction, self.control.io.?);
                 break :blk try graphs.singleToken(prediction);
             };
