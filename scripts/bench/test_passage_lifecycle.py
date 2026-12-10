@@ -181,6 +181,58 @@ class ProbeTest(unittest.TestCase):
             )
             self.assertGreaterEqual(result["active_reads_overlapping_write"], 1)
 
+    def test_scheduled_reader_counts_arrivals_while_all_eight_requests_are_blocked(
+        self,
+    ):
+        from threading import Event
+
+        writing, full, release = Event(), Event(), Event()
+
+        class Probes(LifecycleProbes):
+            def record(self, probe, **fields):
+                event = super().record(probe, **fields)
+                if probe == "active_skipped" and fields["reason"] == "client_limit":
+                    full.set()
+                return event
+
+        def active():
+            if writing.is_set():
+                if not release.wait(3):
+                    raise TimeoutError("write never released readers")
+            return response(row)
+
+        def write():
+            writing.set()
+            try:
+                self.assertTrue(full.wait(3))
+            finally:
+                release.set()
+
+        with TemporaryDirectory() as td:
+            result = qualify(
+                Probes(Path(td) / "events", interval=0.005, scheduled=True),
+                active_query=active,
+                active_row=row,
+                replacement_row=row,
+                replacement_targeted=lambda: (
+                    response(row) if release.is_set() else response()
+                ),
+                replacement_broad=lambda: response(row),
+                index_status=lambda: {
+                    "dense_replay_applied_sequence": 9,
+                    "dense_replay_target_sequence": 9,
+                },
+                write=write,
+                timeout=1,
+            )
+        window = result["scheduled_write_window"]
+        self.assertGreaterEqual(window["skipped"], 1)
+        self.assertFalse(window["passed"])
+        self.assertGreaterEqual(window["successful"], 7)
+        self.assertEqual(window["arrivals"], window["successful"] + window["skipped"])
+        self.assertLessEqual(window["p95_s"], window["max_s"])
+        self.assertFalse(result["active_verified"])
+
     def test_invalid_active_control_blocks_writes(self):
         with TemporaryDirectory() as td:
             write = Mock()
