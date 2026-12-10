@@ -27,6 +27,15 @@ static char record_key, pipeline_key, encoder_key, function_key;
 static id<MTLCounterSampleBuffer> buffer;
 static NSMutableArray *pages;
 static atomic_uint next_sample;
+static atomic_uint next_commit;
+static unsigned first_start, first_end, last_start, last_end;
+static bool windowed;
+
+static bool capture_encoder(void) {
+  unsigned ordinal = atomic_load(&next_commit);
+  return !windowed || (ordinal >= first_start && ordinal <= first_end) ||
+         (ordinal >= last_start && ordinal <= last_end);
+}
 static NSMutableArray *completed;
 static NSMutableArray *cpu_pipeline_spans;
 static NSObject *guard;
@@ -44,7 +53,7 @@ static NSMutableDictionary *record(id obj) {
   return r;
 }
 static void attach(id cb, id encoder, NSNumber *sample) {
-  if (!encoder || objc_getAssociatedObject(encoder, &encoder_key))
+  if (!capture_encoder() || !encoder || objc_getAssociatedObject(encoder, &encoder_key))
     return;
   NSMutableDictionary *e = [@{
     @"sample" : sample ?: @(-1),
@@ -65,7 +74,7 @@ static void note_cpu_dispatch(NSMutableDictionary *encoder) {
   encoder[@"last_dispatch_cpu_ns"] = now;
 }
 static NSNumber *samples(MTLComputePassDescriptor *d) {
-  if (!buffer)
+  if (!capture_encoder() || !buffer)
     return nil;
   for (unsigned i = 0; i < 4; ++i)
     if (d.sampleBufferAttachments[i].sampleBuffer)
@@ -215,7 +224,9 @@ static void observe_cb(Class c) {
   SEL s = @selector(commit);
   IMP commit = orig(c, s);
   hook(c, s, ^(id<MTLCommandBuffer> cb) {
+    unsigned ordinal = atomic_fetch_add(&next_commit, 1);
     NSMutableDictionary *r = record(cb);
+    r[@"ordinal"] = @(ordinal);
     r[@"commit_cpu_ns"] = @(ns());
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
       r[@"gpu_start"] = @(done.GPUStartTime);
@@ -262,6 +273,15 @@ static void observe_residency(id<MTLDevice> device) {
 }
 
 __attribute__((constructor)) static void install(void) {
+  const char *windows = getenv("A4B_METAL_TRACE_WINDOWS");
+  if (windows) {
+    char extra;
+    if (sscanf(windows, "%u-%u,%u-%u%c", &first_start, &first_end,
+               &last_start, &last_end, &extra) != 4 ||
+        first_start > first_end || last_start > last_end)
+      abort();
+    windowed = true;
+  }
   @autoreleasepool {
     gpu = MTLCreateSystemDefaultDevice();
     if (!gpu)
