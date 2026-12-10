@@ -63,6 +63,16 @@ This comparison covers the initial same-namespace map reuse in
 | `75c5917ff4` | 94.83 s, 80.75 s | 87.79 s | 462.8 MiB |
 | `80160a7d4f` | 70.38 s, 67.46 s | 68.92 s | 473.7 MiB |
 
+Two later pairs restored the same archive and verified every value after
+each restore. The candidate includes the complete-image validation reuse
+in `b08a904199`. Other builds ran concurrently, and peak process RSS
+varied across the trials.
+
+| CLI build | Restore samples | Median restore | Peak RSS by sample |
+| --- | ---: | ---: | ---: |
+| `80160a7d4f` | 82.66 s, 64.85 s | 73.75 s | 550.9 MiB, 629.1 MiB |
+| Complete-image validation reuse | 64.03 s, 66.53 s | 65.28 s | 955.3 MiB, 521.8 MiB |
+
 A separate Python SDK run exported an encrypted Lite database with records in
 both the root and a named table. Each record held 32 KiB of seeded random
 bytes encoded as hex. Four trials per format alternated order on macOS arm64
