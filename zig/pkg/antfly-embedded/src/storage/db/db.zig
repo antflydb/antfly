@@ -109082,6 +109082,10 @@ test "resident writer resumes derived embeddings at the latest acknowledged vers
         options.start_index_workers = true;
         options.enrichment = .{ .owner_id = "recover", .dense_embedder = .{ .ptr = &gate, .dense_embed_fn = InFlight.embed } };
         var db = try DB.open(a, std.mem.span(path), options);
+        defer {
+            gate.release.set(io);
+            db.close();
+        }
         try db.addIndex(.{ .name = "given", .kind = .dense_vector, .config_json = "{\"field\":\"v\",\"dims\":2,\"external\":true}" });
         try db.addIndex(.{ .name = "generated", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"from_body\"}}" });
         try db.batch(.{ .writes = &.{.{ .key = "first", .value = "{\"body\":\"superseded\"}" }}, .sync_level = .write });
