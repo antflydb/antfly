@@ -110,3 +110,14 @@ The fixture preloads 16,384 generated 768-dimensional vectors, sets the WAL admi
 Each candidate shard still receives a data-file sync and readback verification. All shard names pass the directory barrier before manifest publication. The failure regression injects an error at that barrier, reopens the preceding generation, retries the checkpoint and verifies both vectors after restart. These small trials measure write-side capacity contention. A serving read workload and the historical guest-wide I/O pressure can add substantial latency.
 
 Among 42 profiled during-write dense reads on the same revision, the slowest took 17.667 s. It rescored 709 candidates and spent 17.466 s reading vector artifacts, including 17.358 s on the calling thread. Admission took less than 1 ms. Its 705 mapped projection reads returned 2,165,760 bytes. The 80.109 s serving-only request also spent 34.416 s resolving rerank metadata. The two tails exercise different parts of the read path.
+
+The following four trials alternate back to the original binary after two candidate runs. Each uses the shared directory barrier, 128 shard files and 256 foreground writes. A parent process used Linux `wait4` to collect kernel counters for the entire benchmark process.
+
+| Trial | WAL output cache policy | Block verification | Process major faults | Input blocks (512 B) | Longest foreground write |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Evict after file sync, `9893be86ab` | 453 ms | 12,837 | 102,696 | 4.932 s |
+| 2 | Keep clean pages, `1708b71a65` | 19 ms | 0 | 8 | 6.006 s |
+| 3 | Keep clean pages, `1708b71a65` | 16 ms | 0 | 0 | 2.694 s |
+| 4 | Evict after file sync, `9893be86ab` | 447 ms | 12,837 | 102,704 | 9.315 s |
+
+Retaining clean output removed approximately 50 MiB of input per trial and preserved checksum verification. File completion and sync remained variable enough that a candidate trial had a longer foreground wait than the first control. Durability and the hard WAL bound still apply under sustained device contention.
