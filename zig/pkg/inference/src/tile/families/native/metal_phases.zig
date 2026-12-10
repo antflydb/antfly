@@ -83,7 +83,7 @@ pub const phases = .{
     \\    float best = -INFINITY;
     \\    uint best_idx = 0xffffffffu;
     \\    for (uint i = start + uint(tid); i < end; i += uint(tg_size)) {
-    \\        if (termite_argmax_suppressed_token(i, suppress_ids, p.suppress_count)) continue;
+    \\        if (antfly_argmax_suppressed_token(i, suppress_ids, p.suppress_count)) continue;
     \\        float value = logits[i];
     \\        if (value > best || (value == best && i < best_idx)) { best = value; best_idx = i; }
     \\    }
@@ -104,12 +104,12 @@ pub const phases = .{
     \\    output[0] = best_idx;
     ,
     .bf16_gate_up_scalar_stage =
-    \\        termite_bf16_matrix_stage_input_scalar(x, a, p, row0, k0, tid);
+    \\        antfly_bf16_matrix_stage_input_scalar(x, a, p, row0, k0, tid);
     \\        for(uint i=uint(tid);i<1024u;i+=256u){
     \\            uint c=i/32u,k=i%32u,j=(k/8u*4u+c/8u)*64u+k%8u*8u+c%8u;
     \\            bool valid=col0+c<p.out_dim&&k0+k<p.in_dim;
-    \\            g[j]=valid?termite_bf16_to_f32(wg[(col0+c)*p.in_dim+k0+k]):0.0f;
-    \\            u[j]=valid?termite_bf16_to_f32(wu[(col0+c)*p.in_dim+k0+k]):0.0f;
+    \\            g[j]=valid?antfly_bf16_to_f32(wg[(col0+c)*p.in_dim+k0+k]):0.0f;
+    \\            u[j]=valid?antfly_bf16_to_f32(wu[(col0+c)*p.in_dim+k0+k]):0.0f;
     \\        }
     ,
     .bf16_gate_up_tile =
@@ -117,7 +117,7 @@ pub const phases = .{
     \\    uint row0=tg.y*64u, col0=tg.x*32u;
     \\    uint sr=(uint(sg)/2u)*16u, sc=(uint(sg)%2u)*16u;
     \\    simdgroup_float8x8 ag[4],au[4];
-    \\    TERMITE_FOR_UNROLL(uint i=0;i<4u;i++){ag[i]=make_filled_simdgroup_matrix<float,8>(0.0f);au[i]=make_filled_simdgroup_matrix<float,8>(0.0f);}
+    \\    ANTFLY_FOR_UNROLL(uint i=0;i<4u;i++){ag[i]=make_filled_simdgroup_matrix<float,8>(0.0f);au[i]=make_filled_simdgroup_matrix<float,8>(0.0f);}
     ,
 };
 
@@ -128,6 +128,7 @@ fn encoded(comptime text: []const u8) []const u8 {
 
 const tile = @import("antfly_tile");
 pub const boundary = .{
+    .bounded_q6_argmax = encoded(@embedFile("metal/bounded_q6_argmax.metal")),
     .gqa_shared_dot = encoded(@import("row_statistics.zig").native_stages.gqa_shared_dot),
     .attention_row_maximum_stages = encoded(@import("row_statistics.zig").native_stages.attention_row_maximum_stages),
     .relative_four_row_maximum = encoded(@import("row_statistics.zig").native_stages.relative_four_row_maximum),
@@ -150,45 +151,45 @@ pub const boundary = .{
 
 /// One scalar/reduction export pair for F32, F16 and BF16 weight storage.
 pub const dense_rows =
-    \\kernel void {{scalar_name}}(device const float *input [[buffer(0)]], device const {{weight_type}} *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_linear_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
-    \\    uint total = p.rows * p.out_dim; if (gid >= total) return; termite_dense_scalar(input, weight, bias, output, p.in_dim, p.out_dim, gid / p.out_dim, gid % p.out_dim);
+    \\kernel void {{scalar_name}}(device const float *input [[buffer(0)]], device const {{weight_type}} *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_linear_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    \\    uint total = p.rows * p.out_dim; if (gid >= total) return; antfly_dense_scalar(input, weight, bias, output, p.in_dim, p.out_dim, gid / p.out_dim, gid % p.out_dim);
     \\}
-    \\kernel void {{reduce_name}}(device const float *input [[buffer(0)]], device const {{weight_type}} *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_linear_params &p [[buffer(4)]], threadgroup float *partials [[threadgroup(0)]], ushort lane [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
-    \\    if (tg.x >= p.out_dim || tg.y >= p.rows) return; termite_dense_reduce(input, weight, bias, output, partials, p.in_dim, p.out_dim, tg.y, tg.x, lane);
+    \\kernel void {{reduce_name}}(device const float *input [[buffer(0)]], device const {{weight_type}} *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_linear_params &p [[buffer(4)]], threadgroup float *partials [[threadgroup(0)]], ushort lane [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+    \\    if (tg.x >= p.out_dim || tg.y >= p.rows) return; antfly_dense_reduce(input, weight, bias, output, partials, p.in_dim, p.out_dim, tg.y, tg.x, lane);
     \\}
     \\
 ;
 
 /// Single-row scalar/reduction exports retain their private 32-lane reduction storage.
 pub const dense_row =
-    \\kernel void {{scalar_name}}(device const float *input [[buffer(0)]], device const {{weight_type}} *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_apply_linear_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
-    \\    if (gid >= p.out_dim) return; termite_dense_scalar(input, weight, bias, output, p.in_dim, p.out_dim, 0u, gid);
+    \\kernel void {{scalar_name}}(device const float *input [[buffer(0)]], device const {{weight_type}} *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    \\    if (gid >= p.out_dim) return; antfly_dense_scalar(input, weight, bias, output, p.in_dim, p.out_dim, 0u, gid);
     \\}
-    \\kernel void {{reduce_name}}(device const float *input [[buffer(0)]], device const {{weight_type}} *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_apply_linear_params &p [[buffer(4)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
-    \\    if (group >= p.out_dim) return; threadgroup float partials[32]; termite_dense_reduce(input, weight, bias, output, partials, p.in_dim, p.out_dim, 0u, group, lane);
+    \\kernel void {{reduce_name}}(device const float *input [[buffer(0)]], device const {{weight_type}} *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
+    \\    if (group >= p.out_dim) return; threadgroup float partials[32]; antfly_dense_reduce(input, weight, bias, output, partials, p.in_dim, p.out_dim, 0u, group, lane);
     \\}
     \\
 ;
 
 // Shared standalone/fused adjoint; lazy upstream reads and guards stay native.
 pub const source_0 = program.metal(program.render(
-    \\template<typename Upstream> inline float termite_gelu_backward_scalar(float x, Upstream upstream, uint gid, uint kind) {
+    \\template<typename Upstream> inline float antfly_gelu_backward_scalar(float x, Upstream upstream, uint gid, uint kind) {
     \\    if (!isfinite(x)) return 0.0f;
     \\    float x2 = x * x;
     \\    float derivative = 0.0f;
     \\    if (kind == 1u) {
-    \\        float cdf = 0.5f * (1.0f + termite_erf_approx(x * 0.7071067811865476f));
+    \\        float cdf = 0.5f * (1.0f + antfly_erf_approx(x * 0.7071067811865476f));
     \\        float pdf = exp(-0.5f * x2) * 0.3989422804014327f;
     \\        derivative = cdf + x * pdf;
     \\    } else {
     \\        float inner = 0.7978845608028654f * (x + 0.044715f * x * x2);
-    \\        if (inner > 10.0f) return termite_gelu_upstream(upstream, gid);
+    \\        if (inner > 10.0f) return antfly_gelu_upstream(upstream, gid);
     \\        if (inner < -10.0f) return 0.0f;
     \\        float t = tanh(inner);
     \\        float sech2 = 1.0f - t * t;
     \\        derivative = {{derivative}};
     \\    }
-    \\    return isfinite(derivative) ? termite_gelu_upstream(upstream, gid) * derivative : 0.0f;
+    \\    return isfinite(derivative) ? antfly_gelu_upstream(upstream, gid) * derivative : 0.0f;
     \\}
     \\
 , .{ .derivative = tile.fexpr.binding(tile.native_math.geluDerivative(tile.fexpr.operand("sech2")), tile.native_math.metal, .{ .value = "x", .t = "t", .x2 = "x2", .sech2 = "sech2" }) }));

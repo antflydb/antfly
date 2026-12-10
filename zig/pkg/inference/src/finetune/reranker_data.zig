@@ -205,7 +205,7 @@ fn lessThanString(_: void, lhs: []const u8, rhs: []const u8) bool {
 
 test "load reranker examples and compute grouped stats" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "/tmp/termite_reranker_data_test_{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "/tmp/antfly_reranker_data_test_{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     std.Io.Dir.cwd().deleteTree(compat.testingIo(), root) catch {};
     try std.Io.Dir.cwd().createDirPath(compat.testingIo(), root);

@@ -232,7 +232,7 @@ pub fn isDefaultMatchAll(query: types.Query) bool {
 
 /// Whether execution fuses multiple retrieval lanes after normalization.
 pub fn searchRequestRequiresComposedSearch(req: types.SearchRequest) bool {
-    if (req.full_text_queries.len > 0 or req.dense_queries.len > 0 or req.sparse_queries.len > 0) return true;
+    if (req.full_text_queries.len > 0 or req.dense_queries.len > 0 or req.sparse_queries.len > 0 or req.graph_retrievers.len > 0) return true;
 
     var base_result_sets: u32 = 0;
     if (req.full_text != null) base_result_sets += 1;
@@ -311,6 +311,23 @@ pub fn pagingPlanInput(req: types.SearchRequest) @import("paging_plan.zig").Inpu
         .reranking = if (req.reranker) |config| .{ .candidate_count = config.candidate_count } else null,
         .has_pruner = req.pruner != null,
     };
+}
+
+/// The candidates each shard returns for a distributed search: the window
+/// the coordinator's later stages (hit evaluation, the graph metric blend, a
+/// model reranker) consume, otherwise the caller's page.
+pub fn distributedShardLimit(req: types.SearchRequest) u32 {
+    if (req.hasHitEvaluation()) return req.evaluation_limit;
+    if (req.graph_metric_rerank) |rerank| {
+        return types.graphMetricRerankCandidateCount(rerank, req.offset, req.limit);
+    }
+    if (req.reranker) |reranker| {
+        if (reranker.candidate_count) |candidate_count| return candidate_count;
+        return req.limit +| req.offset;
+    }
+    if (req.search_after.len > 0 or req.search_before.len > 0) return req.limit;
+    const shard_limit = req.limit +| req.offset;
+    return if (shard_limit == 0) req.limit else shard_limit;
 }
 
 pub fn componentPaging(req: types.SearchRequest) ComponentPaging {

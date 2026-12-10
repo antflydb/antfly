@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run a deterministic public-API dense catch-up trial in a fresh directory."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from http.client import HTTPException
+from pathlib import Path
+import random
+import re
+import socket
+import subprocess
+import threading
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+def encoded(value):
+    return json.dumps(value, separators=(",", ":")).encode()
+
+
+def summary(values):
+    ordered = sorted(values)
+    return (
+        {
+            name: ordered[math.ceil(len(ordered) * q) - 1]
+            for name, q in (("p50", 0.50), ("p95", 0.95), ("p99", 0.99), ("max", 1))
+        }
+        if ordered
+        else {}
+    )
+
+
+def prepare(root, name, rows, dims, batch, seed):
+    directory = root / name
+    directory.mkdir()
+    rng = random.Random(f"{seed}/{name}")
+    paths = []
+    for first in range(0, rows, batch):
+        inserts = {}
+        for i in range(first, min(first + batch, rows)):
+            # Exactly representable f32 values, including after JSON round-trip.
+            vector = [v - 128 for v in rng.randbytes(dims)]
+            key = f"{name}-{i:09d}"
+            inserts[key] = {"label": key, "_embeddings": {name: vector}}
+        path = directory / f"{first:09d}.json"
+        path.write_bytes(encoded({"inserts": inserts, "sync_level": "write"}))
+        paths.append(path)
+    return paths
+
+
+class Server:
+    def __init__(self, args):
+        self.args = args
+        self.base = f"http://127.0.0.1:{args.port}/db/v1/tables"
+        self.lock = threading.Lock()
+        self.phases = {}
+        self.admission_blockers = {}
+        self.splits = 0
+        self.seen_counter = False
+        self.leaf_splits = 0
+        self.sequence_floor = None
+        self.process = None
+
+    def request(self, path="", data=None, method=None, *, timeout=None):
+        req = Request(
+            self.base + path,
+            data=data,
+            method=method,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urlopen(
+                req, timeout=self.args.timeout if timeout is None else timeout
+            ) as response:
+                body = response.read()
+        except HTTPError as exc:
+            with exc:
+                raw = exc.read(65536)
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, UnicodeError):
+                parsed = None
+            detail = repr(raw[:512])
+            if isinstance(parsed, dict):
+                for field in ("code", "error"):
+                    code = parsed.get(field)
+                    if isinstance(code, str) and code:
+                        detail = code
+                        break
+            raise RuntimeError(
+                f"{req.get_method()} {path}: HTTP {exc.code}: {detail}"
+            ) from exc
+        return json.loads(body) if body else {}
+
+    def logs(self, pipe, file):
+        with pipe, file.open("a", buffering=1) as log:
+            for line in pipe:
+                log.write(line)
+                if "antfly_stall_phase " in line:
+                    m = re.search(r"batch=(\d+) phase=(\w+)", line)
+                    if m:
+                        with self.lock:
+                            self.phases[int(m[1])] = m[2]
+                elif "antfly_stall_admission " in line:
+                    m = re.search(r"batch=(\d+) group=(\d+) blocker=(\w+)", line)
+                    if m:
+                        with self.lock:
+                            self.admission_blockers[int(m[1])] = {
+                                "group": int(m[2]),
+                                "blocker": m[3],
+                            }
+                elif "antfly_bench_derived_worker_hbc index=build_vec " in line:
+                    fields = dict(re.findall(r"(\w+)=(\d+)", line))
+                    with self.lock:
+                        if (
+                            self.sequence_floor is not None
+                            and int(fields["sequence"]) > self.sequence_floor
+                        ):
+                            self.leaf_splits += int(fields["split_leaf_calls"])
+                            if "nonroot_split_leaf_calls" in fields:
+                                self.seen_counter = True
+                                self.splits += int(fields["nonroot_split_leaf_calls"])
+
+    def start(self, *, wait_for_catalog=True):
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", self.args.port))
+        command = [
+            str(self.args.binary),
+            "standalone",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.args.port),
+            "--auth",
+            "false",
+            "--health",
+            "false",
+            "--data-dir",
+            str(self.args.output / "db"),
+        ]
+        self.started_at = time.monotonic()
+        self.process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            env=dict(
+                os.environ,
+                ANTFLY_BENCH_WRITE_STALL_TRACE="1",
+                ANTFLY_BENCH_BATCH_PROFILE="1",
+            ),
+        )
+        self.thread = threading.Thread(
+            target=self.logs,
+            args=(self.process.stdout, self.args.output / "server.log"),
+        )
+        self.thread.start()
+        if wait_for_catalog:
+            self.wait(lambda: self.request() is not None, "server startup")
+
+    def stop(self):
+        if self.process is None:
+            return
+        if self.process.poll() is None:
+            self.process.terminate()
+        try:
+            self.process.wait(timeout=self.args.timeout)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            raise RuntimeError("graceful shutdown timed out")
+        finally:
+            self.thread.join()
+            self.process = None
+
+    def wait(self, check, label):
+        deadline = time.monotonic() + self.args.timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise RuntimeError(f"server exited during {label}; see server.log")
+            try:
+                if check():
+                    return
+            except (URLError, ConnectionError, RuntimeError):
+                pass
+            time.sleep(0.1)
+        raise TimeoutError(label)
+
+    def ready(self, name, rows):
+        def check():
+            s = self.request(f"/{name}/indexes/{name}").get("status", {})
+            return (
+                s.get("total_indexed") == rows
+                and s.get("query_visible_doc_count") == rows
+                and s.get("publication", {}).get("complete")
+                and s.get("backfill_state") == "ready"
+                and not s.get("dense_vector_projection_pending")
+                and not s.get("backfill_active")
+                and not s.get("dense_publish_pending")
+                and not s.get("repair")
+            )
+
+        self.wait(check, f"{name} searchable at {rows} rows")
+
+
+def serving_query(server, body):
+    result = server.request("/serve_vec/query", body)
+    if not result.get("responses", [result])[0].get("hits", {}).get("hits"):
+        raise RuntimeError("serving query returned zero hits")
+
+
+def probe_restart(server, key, query, receipts):
+    """Probe all capabilities from process launch, including failed attempts."""
+    probes = (
+        (
+            "catalog",
+            "",
+            None,
+            lambda rows: any(row.get("name") == "serve_vec" for row in rows),
+        ),
+        (
+            "document",
+            f"/serve_vec/documents/{key}?fields=label",
+            None,
+            lambda result: result.get("label") == key,
+        ),
+        (
+            "dense",
+            "/serve_vec/query",
+            query,
+            lambda result: bool(
+                result.get("responses", [result])[0].get("hits", {}).get("hits")
+            ),
+        ),
+    )
+    deadline = server.started_at + server.args.timeout
+
+    def probe(name, path, body, valid):
+        record = receipts[name]
+        while server.process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                result = server.request(path, body, timeout=min(remaining, 5))
+                if valid(result):
+                    observed_at = time.monotonic()
+                    if observed_at <= deadline:
+                        record["first_success_ms"] = (
+                            observed_at - server.started_at
+                        ) * 1000
+                        return
+                    error = "response arrived after the restart deadline"
+                else:
+                    error = "response missing expected data"
+            except (OSError, RuntimeError, HTTPException, ValueError) as exc:
+                error = str(exc)
+            record["errors"][error] = record["errors"].get(error, 0) + 1
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, 0.1))
+        raise TimeoutError(f"restart {name} probe failed")
+
+    with ThreadPoolExecutor(len(probes)) as pool:
+        futures = []
+        for name, path, body, valid in probes:
+            receipts[name] = {"errors": {}, "first_success_ms": None}
+            futures.append(pool.submit(probe, name, path, body, valid))
+        for future in futures:
+            future.result()
+
+
+def await_ack(future, outstanding, interval=5):
+    while True:
+        try:
+            return future.result(timeout=interval)
+        except FutureTimeout:
+            if future.done():
+                return future.result()
+            outstanding()
+
+
+def schedule_reads(server, queries, start, stop, records):
+    def read(due, body):
+        sent = time.monotonic()
+        try:
+            serving_query(server, body)
+            error = None
+        except Exception as exc:
+            error = str(exc)
+        return {
+            "arrival_s": due - start,
+            "latency_ms": (time.monotonic() - due) * 1000,
+            "dispatch_delay_ms": (sent - due) * 1000,
+            "error": error,
+        }
+
+    pending = []
+    with ThreadPoolExecutor(8) as pool:
+        i = 0
+        while True:
+            due = start + i / 2
+            if stop.wait(max(0, due - time.monotonic())):
+                break
+            active = []
+            for f in pending:
+                if f.done():
+                    records.append(f.result())
+                else:
+                    active.append(f)
+            pending = active
+            if len(pending) == 8:
+                records.append(
+                    {"arrival_s": due - start, "error": "eight requests outstanding"}
+                )
+            else:
+                pending.append(pool.submit(read, due, queries[i % len(queries)]))
+            i += 1
+        records.extend(f.result() for f in pending)
+
+
+def run(args):
+    root = args.output
+    root.mkdir(parents=True, exist_ok=False)
+    if args.preload % args.batch or args.rows % args.batch:
+        raise ValueError("preload and rows must be divisible by batch size")
+    serve = prepare(root, "serve_vec", args.preload, args.dims, args.batch, args.seed)
+    build = prepare(
+        root, "build_vec", args.preload + args.rows, args.dims, args.batch, args.seed
+    )
+    first = json.loads(serve[0].read_bytes())["inserts"]
+    queries = [
+        encoded(
+            {"embeddings": row["_embeddings"], "indexes": ["serve_vec"], "limit": 10}
+        )
+        for row in list(first.values())[:32]
+    ]
+    server = Server(args)
+    receipt = {
+        "seed": args.seed,
+        "dims": args.dims,
+        "batch": args.batch,
+        "rows": args.rows,
+        "preload_per_table": args.preload,
+        "read_rate_hz": 2,
+        "binary": str(args.binary),
+        "binary_sha256": None,
+        "verified_rows": 0,
+        "complete": False,
+    }
+    with args.binary.open("rb") as stream:
+        receipt["binary_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+    reads, latencies = [], []
+    try:
+        server.start()
+        for name, paths in (("serve_vec", serve), ("build_vec", build[: len(serve)])):
+            server.request("/" + name, encoded({"num_shards": 1}))
+            server.request(
+                f"/{name}/indexes/{name}",
+                encoded(
+                    {
+                        "name": name,
+                        "type": "embeddings",
+                        "external": True,
+                        "dimension": args.dims,
+                    }
+                ),
+            )
+            server.ready(name, 0)
+            for path in paths:
+                server.request(f"/{name}/batch", path.read_bytes())
+            server.ready(name, args.preload)
+        serving_query(server, queries[0])
+        stop = threading.Event()
+        initial = server.request("/build_vec/indexes/build_vec")["status"]
+        with server.lock:
+            server.sequence_floor = initial["dense_replay_applied_sequence"]
+        start = time.monotonic()
+        with ThreadPoolExecutor(1) as scheduler:
+            reader = scheduler.submit(
+                schedule_reads, server, queries, start, stop, reads
+            )
+            try:
+                with (
+                    ThreadPoolExecutor(1) as pool,
+                    (root / "writes.jsonl").open("w", buffering=1) as events,
+                ):
+                    for path in build[len(serve) :]:
+                        body = path.read_bytes()
+                        key = "build_vec-" + path.stem
+                        token = int.from_bytes(
+                            hashlib.sha256(key.encode()).digest()[:8], "big"
+                        )
+                        sent = time.monotonic()
+
+                        def record(event, **extra):
+                            print(
+                                json.dumps(
+                                    dict(
+                                        batch=token,
+                                        first_key=key,
+                                        event=event,
+                                        elapsed_ms=(time.monotonic() - sent) * 1000,
+                                        **extra,
+                                    )
+                                ),
+                                file=events,
+                            )
+
+                        record("dispatch")
+                        future = pool.submit(server.request, "/build_vec/batch", body)
+                        try:
+
+                            def outstanding():
+                                with server.lock:
+                                    phase = server.phases.get(
+                                        token, "no correlated server phase observed"
+                                    )
+                                    admission = server.admission_blockers.get(token)
+                                record(
+                                    "outstanding",
+                                    phase=phase,
+                                    last_admission_blocker=admission,
+                                )
+
+                            await_ack(future, outstanding)
+                        except Exception as exc:
+                            record("error", error=str(exc))
+                            raise
+                        latencies.append((time.monotonic() - sent) * 1000)
+                        record("ack")
+                last_ack = time.monotonic()
+                server.ready("build_vec", args.preload + args.rows)
+                ready = time.monotonic()
+            finally:
+                stop.set()
+                reader.result()
+        with server.lock:
+            receipt.update(
+                nonroot_splits=server.splits if server.seen_counter else None,
+                measured_leaf_splits=server.leaf_splits,
+            )
+        receipt.update(
+            write_ms=summary(latencies),
+            acknowledged_batches=len(latencies),
+            ingest_rows_per_s=args.rows / (last_ack - start),
+            catchup_after_last_ack_s=ready - last_ack,
+            first_write_to_searchable_s=ready - start,
+        )
+        final = server.request("/build_vec/indexes/build_vec")["status"]
+        # Older releases expose total split calls. For an insert-only run with
+        # the same already-internal root, a measured leaf split is non-root.
+        receipt["stable_internal_root"] = (
+            initial["total_nodes"] > 1
+            and final["total_nodes"] > initial["total_nodes"]
+            and initial["root_node"] == final["root_node"]
+        )
+        server.stop()
+        server.start(wait_for_catalog=False)
+        receipt["restart_probes"] = {}
+        probe_restart(server, next(iter(first)), queries[0], receipt["restart_probes"])
+        for name, paths, count in (
+            ("build_vec", build, args.rows + args.preload),
+            ("serve_vec", serve, args.preload),
+        ):
+            server.ready(name, count)
+            for path in paths:
+                for key, row in json.loads(path.read_bytes())["inserts"].items():
+                    actual = server.request(
+                        f"/{name}/documents/{key}?fields=label,_embeddings"
+                    )
+                    if (
+                        actual.get("label") != key
+                        or actual.get("_embeddings", {}).get(name)
+                        != row["_embeddings"][name]
+                    ):
+                        raise RuntimeError(f"restart vector or label mismatch at {key}")
+                    receipt["verified_rows"] += 1
+        if not (
+            receipt["nonroot_splits"]
+            or (
+                receipt["nonroot_splits"] is None
+                and receipt["stable_internal_root"]
+                and receipt["measured_leaf_splits"]
+            )
+        ):
+            raise RuntimeError(
+                "no measured non-root build-index splits; check instrumentation and workload size"
+            )
+        if not reads or any(r["error"] for r in reads):
+            raise RuntimeError("serving read failed or missed its scheduled arrival")
+        server.stop()
+        receipt["complete"] = True
+    except Exception as exc:
+        receipt["error"] = str(exc)
+        raise
+    finally:
+        try:
+            server.stop()
+        finally:
+            receipt["acknowledged_batches"] = len(latencies)
+            receipt["write_ms"] = summary(latencies)
+            (root / "reads.jsonl").write_text(
+                "".join(
+                    json.dumps(r) + "\n"
+                    for r in sorted(reads, key=lambda x: x["arrival_s"])
+                )
+            )
+            receipt["read_ms"] = summary(
+                [r["latency_ms"] for r in reads if not r["error"]]
+            )
+            (root / "summary.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary", required=True, type=lambda p: Path(p).resolve(strict=True)
+    )
+    parser.add_argument("--output", required=True, type=lambda p: Path(p).resolve())
+    parser.add_argument("--port", type=int, default=19836)
+    parser.add_argument("--preload", type=int, default=4096)
+    parser.add_argument("--rows", type=int, default=16384)
+    parser.add_argument("--batch", type=int, default=128)
+    parser.add_argument("--dims", type=int, default=768)
+    parser.add_argument("--seed", type=int, default=721)
+    parser.add_argument("--timeout", type=int, default=180)
+    args = parser.parse_args()
+    if min(args.rows, args.preload, args.batch, args.dims, args.timeout) < 1:
+        parser.error("counts, dimension, and timeout must be positive")
+    run(args)

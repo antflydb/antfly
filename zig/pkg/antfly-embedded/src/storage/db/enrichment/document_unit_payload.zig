@@ -256,7 +256,11 @@ fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.Object
             } else if (comptime std.mem.eql(u8, reflected_name, "reader_model") or std.mem.eql(u8, reflected_name, "reader_revision")) {
                 if (format.get(reflected_name)) |item| {
                     if (!matches(field_type, @field(unit, reflected_name), item)) return error.InvalidDocumentExtractionManifest;
-                } else if (version == .v8 or version == .v9) return error.InvalidDocumentExtractionManifest;
+                } else if (version == .v8 or version == .v9 or version == .v10) return error.InvalidDocumentExtractionManifest;
+            } else if (comptime std.mem.eql(u8, reflected_name, "reader_provenance_json")) {
+                if (format.get(reflected_name)) |item| {
+                    if (!matches(field_type, unit.reader_provenance_json, item)) return error.InvalidDocumentExtractionManifest;
+                } else if (version == .v10) return error.InvalidDocumentExtractionManifest;
             } else if (comptime std.mem.eql(u8, reflected_name, "ocr_render_policy")) {
                 if (version != .v5 and !matches(field_type, unit.ocr_render_policy, format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
             } else if (!matches(field_type, @field(unit, reflected_name), format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
@@ -354,6 +358,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
         .ocr_failure_stage = unit.ocr_failure_stage,
         .reader_model = unit.reader_model,
         .reader_revision = unit.reader_revision,
+        .reader_provenance_json = unit.reader_provenance_json,
         .ocr_failure_retryable = unit.ocr_failure_retryable,
         .ocr_trigger_reasons = unit.ocr_trigger_reasons,
         .ocr_embedded_quality = unit.ocr_embedded_quality,
@@ -385,6 +390,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
             .ocr_failure_stage = unit.ocr_failure_stage,
             .reader_model = unit.reader_model,
             .reader_revision = unit.reader_revision,
+            .reader_provenance_json = unit.reader_provenance_json,
             .ocr_failure_retryable = unit.ocr_failure_retryable,
             .ocr_trigger_reasons = unit.ocr_trigger_reasons,
             .ocr_embedded_quality = unit.ocr_embedded_quality,
@@ -428,6 +434,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
                 .ocr_failure_stage = unit.ocr_failure_stage,
                 .reader_model = unit.reader_model,
                 .reader_revision = unit.reader_revision,
+                .reader_provenance_json = unit.reader_provenance_json,
                 .ocr_failure_retryable = unit.ocr_failure_retryable,
                 .ocr_trigger_reasons = unit.ocr_trigger_reasons,
                 .ocr_embedded_quality = unit.ocr_embedded_quality,

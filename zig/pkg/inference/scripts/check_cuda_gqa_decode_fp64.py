@@ -237,7 +237,7 @@ def run_case(
         return
     cuda.launch(fn(symbol), (heads, 1, 1), (width, 1, 1), consumer_args, shared)
     cuda.launch(
-        fn("termite_gqa_attention_decode_f16_warp_stage1_f32"),
+        fn("antfly_gqa_attention_decode_f16_warp_stage1_f32"),
         (heads, chunks, 1),
         (256, 1, 1),
         [
@@ -268,7 +268,7 @@ def run_case(
         ],
     )
     cuda.launch(
-        fn("termite_gqa_attention_decode_turboquant_split_stage2_f32"),
+        fn("antfly_gqa_attention_decode_turboquant_split_stage2_f32"),
         (heads, 1, 1),
         (width, 1, 1),
         [

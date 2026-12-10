@@ -147,6 +147,9 @@ const snapshot_admission_mod = @import("snapshot_admission.zig");
 const db_core = @import("core.zig");
 const internal_keys = @import("../internal_keys.zig");
 const hierarchy_navigation = @import("../hierarchy_navigation.zig");
+const hierarchy_graph = @import("hierarchy_graph.zig");
+const filter_predicate = @import("query/predicate.zig");
+const HierarchyGraphSource = hierarchy_graph.Source(DB);
 const doc_identity = @import("doc_identity.zig");
 const document_content_hash = @import("document_content_hash.zig");
 const range_cardinality = @import("range_cardinality.zig");
@@ -481,6 +484,7 @@ const paths_mod = @import("../../graph/paths.zig");
 const graph_query_mod = @import("../../graph/query.zig");
 const graph_pattern_mod = @import("../../graph/pattern.zig");
 const graph_node_identity = @import("../../graph/node_identity.zig");
+const graph_work_budget_mod = @import("../../graph/work_budget.zig");
 const mapper = @import("document_mapper.zig");
 const relational_store = @import("relational/rows/store.zig");
 const lookup_key_scratch = @import("lookup_key_scratch.zig");
@@ -1465,6 +1469,8 @@ fn addBatchProfile(total: *BatchProfile, delta: BatchProfile) void {
     total.identity_upsert_keys += delta.identity_upsert_keys;
     total.identity_delete_keys += delta.identity_delete_keys;
     total.store_write_ns += delta.store_write_ns;
+    total.store_prepare_ns += delta.store_prepare_ns;
+    total.primary_submit_ns += delta.primary_submit_ns;
     total.store_write_count += delta.store_write_count;
     total.store_delete_count += delta.store_delete_count;
     total.split_delta_ns += delta.split_delta_ns;
@@ -1516,6 +1522,7 @@ fn addBatchProfile(total: *BatchProfile, delta: BatchProfile) void {
     total.hbc_split_leaf_input_overflow_members_total += delta.hbc_split_leaf_input_overflow_members_total;
     total.hbc_save_node_calls += delta.hbc_save_node_calls;
     total.hbc_split_leaf_calls += delta.hbc_split_leaf_calls;
+    total.hbc_nonroot_split_leaf_calls += delta.hbc_nonroot_split_leaf_calls;
     total.hbc_split_internal_calls += delta.hbc_split_internal_calls;
     total.hbc_range_put_calls += delta.hbc_range_put_calls;
     total.hbc_range_delete_calls += delta.hbc_range_delete_calls;
@@ -1658,7 +1665,7 @@ fn logBatchProfile(req: types.BatchRequest, profile: BatchProfile) void {
         },
     );
     std.log.info(
-        "antfly_bench_batch sequence={d} writes={d} deletes={d} graph_writes={d} graph_deletes={d} transforms={d} sync={s} total_ms={d} resolve_ms={d} merge_ms={d} predicates_ms={d} range_ms={d} extract_ms={d} delete_artifacts_ms={d} precompute_ms={d} identity_capacity_ms={d} identity_metadata_ms={d} identity_metadata_writes={d} store_ms={d} split_delta_ms={d} build_derived_ms={d} shadow_ms={d} collect_sync_ms={d} backlog_admission_ms={d} append_replay_journal_ms={d} backlog_pressure_ms={d} executor_notify_ms={d} sync_wait_ms={d} wait_sync_ms={d} notify_enrichment_ms={d}",
+        "antfly_bench_batch sequence={d} writes={d} deletes={d} graph_writes={d} graph_deletes={d} transforms={d} sync={s} total_ms={d} resolve_ms={d} merge_ms={d} predicates_ms={d} range_ms={d} extract_ms={d} delete_artifacts_ms={d} precompute_ms={d} identity_capacity_ms={d} identity_metadata_ms={d} identity_metadata_writes={d} store_ms={d} store_prepare_ms={d} primary_submit_ms={d} split_delta_ms={d} build_derived_ms={d} shadow_ms={d} collect_sync_ms={d} backlog_admission_ms={d} append_replay_journal_ms={d} backlog_pressure_ms={d} executor_notify_ms={d} sync_wait_ms={d} wait_sync_ms={d} notify_enrichment_ms={d}",
         .{
             profile.source_sequence,
             req.writes.len,
@@ -1679,6 +1686,8 @@ fn logBatchProfile(req: types.BatchRequest, profile: BatchProfile) void {
             nsToMs(profile.identity_metadata_ns),
             profile.identity_metadata_writes,
             nsToMs(profile.store_write_ns),
+            nsToMs(profile.store_prepare_ns),
+            nsToMs(profile.primary_submit_ns),
             nsToMs(profile.split_delta_ns),
             nsToMs(profile.build_derived_ns),
             nsToMs(profile.apply_shadow_ns),
@@ -1734,7 +1743,7 @@ fn logBatchProfile(req: types.BatchRequest, profile: BatchProfile) void {
         },
     );
     std.log.info(
-        "antfly_bench_batch_hbc writes={d} insert_calls={d} batch_route_calls={d} batch_route_internal_nodes={d} batch_route_leaf_groups={d} batch_route_items={d} batch_route_quantized_nodes={d} batch_route_exact_child_scores={d} batch_route_fallback_nodes={d} grouped_items={d} grouped_fallback_items={d} leaf_groups={d} split_candidates={d} recursive_splits={d} split_scan_iterations={d} split_queue_peak_total={d} split_input_members_total={d} split_input_overflow_members_total={d} leaf_range_writes={d} ancestor_range_refreshes={d} ancestor_range_nodes={d} node_body_writes={d} vec_leaf_writes={d} save_node_calls={d} split_leaf_calls={d} split_internal_calls={d} range_put_calls={d} range_delete_calls={d}",
+        "antfly_bench_batch_hbc writes={d} insert_calls={d} batch_route_calls={d} batch_route_internal_nodes={d} batch_route_leaf_groups={d} batch_route_items={d} batch_route_quantized_nodes={d} batch_route_exact_child_scores={d} batch_route_fallback_nodes={d} grouped_items={d} grouped_fallback_items={d} leaf_groups={d} split_candidates={d} recursive_splits={d} split_scan_iterations={d} split_queue_peak_total={d} split_input_members_total={d} split_input_overflow_members_total={d} leaf_range_writes={d} ancestor_range_refreshes={d} ancestor_range_nodes={d} node_body_writes={d} vec_leaf_writes={d} save_node_calls={d} split_leaf_calls={d} nonroot_split_leaf_calls={d} split_internal_calls={d} range_put_calls={d} range_delete_calls={d}",
         .{
             req.writes.len,
             profile.hbc_insert_calls,
@@ -1761,6 +1770,7 @@ fn logBatchProfile(req: types.BatchRequest, profile: BatchProfile) void {
             profile.hbc_grouped_vec_leaf_writes,
             profile.hbc_save_node_calls,
             profile.hbc_split_leaf_calls,
+            profile.hbc_nonroot_split_leaf_calls,
             profile.hbc_split_internal_calls,
             profile.hbc_range_put_calls,
             profile.hbc_range_delete_calls,
@@ -1862,7 +1872,7 @@ fn logDerivedWorkerProfile(index_ref: index_manager_mod.ManagedIndexRef, batch: 
         },
     );
     std.log.info(
-        "antfly_bench_derived_worker_hbc index={s} sequence={d} insert_calls={d} batch_route_calls={d} batch_route_internal_nodes={d} batch_route_leaf_groups={d} batch_route_items={d} batch_route_quantized_nodes={d} batch_route_exact_child_scores={d} batch_route_fallback_nodes={d} grouped_items={d} grouped_fallback_items={d} leaf_groups={d} split_candidates={d} recursive_splits={d} split_scan_iterations={d} split_queue_peak_total={d} split_input_members_total={d} split_input_overflow_members_total={d} leaf_range_writes={d} ancestor_range_refreshes={d} ancestor_range_nodes={d} node_body_writes={d} vec_leaf_writes={d} save_node_calls={d} split_leaf_calls={d} split_internal_calls={d} range_put_calls={d} range_delete_calls={d}",
+        "antfly_bench_derived_worker_hbc index={s} sequence={d} insert_calls={d} batch_route_calls={d} batch_route_internal_nodes={d} batch_route_leaf_groups={d} batch_route_items={d} batch_route_quantized_nodes={d} batch_route_exact_child_scores={d} batch_route_fallback_nodes={d} grouped_items={d} grouped_fallback_items={d} leaf_groups={d} split_candidates={d} recursive_splits={d} split_scan_iterations={d} split_queue_peak_total={d} split_input_members_total={d} split_input_overflow_members_total={d} leaf_range_writes={d} ancestor_range_refreshes={d} ancestor_range_nodes={d} node_body_writes={d} vec_leaf_writes={d} save_node_calls={d} split_leaf_calls={d} nonroot_split_leaf_calls={d} split_internal_calls={d} range_put_calls={d} range_delete_calls={d}",
         .{
             index_ref.name,
             batch.sequence,
@@ -1890,6 +1900,7 @@ fn logDerivedWorkerProfile(index_ref: index_manager_mod.ManagedIndexRef, batch: 
             profile.hbc_grouped_vec_leaf_writes,
             profile.hbc_save_node_calls,
             profile.hbc_split_leaf_calls,
+            profile.hbc_nonroot_split_leaf_calls,
             profile.hbc_split_internal_calls,
             profile.hbc_range_put_calls,
             profile.hbc_range_delete_calls,
@@ -5736,9 +5747,12 @@ pub const DB = struct {
         errdefer self.alloc.destroy(source);
         var source_policy = vector_payload_store_mod.Store.OpenPolicy.fromEnvironment();
         source_policy.inventory_read_only = self.open_mode != .query_readonly;
+        source_policy.managed_checkpoint = !builtin.single_threaded and builtin.os.tag != .freestanding and
+            self.start_index_workers and self.start_independent_maintenance;
         source.* = try vector_payload_store_mod.Store.openManagedWithPolicy(self.alloc, self.core.index_manager.resource_manager, storage, root, openModeRequiresReadOnlyBackends(self.open_mode), source_policy);
         errdefer source.deinit();
         source.capacity_source = self.capacity_source;
+        source.checkpoint_wake = .{ .ptr = self.local_execution, .notify = wakeSourceCheckpoint };
         if (!external_read) source.enableBackgroundCollection();
         source.ann_reference_root = try std.fs.path.join(source.alloc, &.{ self.core.index_manager.base_path, "vector-blocks" });
         self.source_vector_storage = native;
@@ -5924,6 +5938,7 @@ pub const DB = struct {
         if (self.local_execution.replication_async_effect_mirror != null) self.publication_recovery.watch(self.publicationOutboxRecoveryPort());
         self.scheduleDurableReplicationOutboxRecovery();
         self.startArtifactRepairMetadataWorkerIfNeeded();
+        self.local_execution.source_checkpoint_owner.store(&self.independent_maintenance, .release);
         self.startQuarantineRetryWorkerIfNeeded();
         self.startGraphEndpointCleanupWorker();
         if (self.open_mode == .writer and self.async_context.native_projection_owner.enabled and
@@ -15289,6 +15304,15 @@ pub const DB = struct {
         try self.maybeFinalizePendingRowPolicyPublication();
         var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
         defer row_policy_lease.release();
+        var read = try self.core.store.beginReadTxn();
+        defer read.abort();
+        var artifact = (try readArtifactAt(alloc, artifact_id, &read)) orelse return null;
+        errdefer artifact.deinit(alloc);
+        try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+        return artifact;
+    }
+
+    fn readArtifactAt(alloc: Allocator, artifact_id: []const u8, read: *docstore_mod.DocStore.Txn) !?types.ArtifactRecord {
         var artifact_ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, artifact_id)) orelse return error.InvalidArgument;
         errdefer artifact_ref.deinit(alloc);
 
@@ -15296,9 +15320,7 @@ pub const DB = struct {
         defer alloc.free(internal_key);
 
         const value = blk: {
-            var read = try self.core.store.beginReadTxn();
-            defer read.abort();
-            var input = try @import("artifact_extraction_generation.zig").captureInput(alloc, &read, internal_key);
+            var input = try @import("artifact_extraction_generation.zig").captureInput(alloc, read, internal_key);
             defer input.deinit();
             const raw = input.value orelse {
                 artifact_ref.deinit(alloc);
@@ -15310,7 +15332,6 @@ pub const DB = struct {
 
         const id = try alloc.dupe(u8, artifact_id);
         errdefer alloc.free(id);
-        try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         return .{
             .id = id,
             .value = value,
@@ -15323,10 +15344,16 @@ pub const DB = struct {
     /// storage metadata, while public lookup must never expose hierarchy
     /// revision fingerprints or coordinator envelopes.
     pub fn getPublicArtifact(self: *DB, alloc: Allocator, artifact_id: []const u8) !?types.ArtifactRecord {
+        return self.getPublicArtifactAt(alloc, artifact_id, null);
+    }
+
+    fn getPublicArtifactAt(self: *DB, alloc: Allocator, artifact_id: []const u8, pinned: ?*CypherPinnedSnapshot) !?types.ArtifactRecord {
         try self.maybeFinalizePendingRowPolicyPublication();
         var row_policy_lease = try self.local_execution.row_policy_gate.enterRawRead();
         defer row_policy_lease.release();
-        var artifact = (try self.getArtifact(alloc, artifact_id)) orelse return null;
+        var read = if (pinned) |cut| try cut.primary.forkRead() else try self.core.store.beginReadTxn();
+        defer read.abort();
+        var artifact = (try readArtifactAt(alloc, artifact_id, &read)) orelse return null;
         errdefer artifact.deinit(alloc);
         if (@import("../../privacy/document.zig").isManagedArtifactName(artifact.artifact_ref.name)) {
             artifact.deinit(alloc);
@@ -15337,8 +15364,6 @@ pub const DB = struct {
         const privacy = @import("privacy_read.zig");
         const policy = try privacy.capture(self, privacy_arena.allocator());
         const safe = if (policy != null and policy.?.prepared.policy.mode != .monitor) blk: {
-            var read = try self.core.store.beginReadTxn();
-            defer read.abort();
             const physical = try artifact_ids.internalKeyForArtifactRefAlloc(privacy_arena.allocator(), artifact.artifact_ref);
             break :blk try privacy.projectArtifact(privacy_arena.allocator(), policy.?, physical, &read);
         } else artifact.value;
@@ -37782,6 +37807,14 @@ pub const DB = struct {
             if (command.mode == .activate) self.local_execution.producer_catalog_generation.store(0, .release);
             self.core.unlockApply();
             apply_held = false;
+            if (command.mode == .census or command.mode == .complete_streams or command.mode == .reconcile_units) {
+                // Receiver acceptance drives the document's next completion
+                // prefix. Waiting for the producer cadence would hold it up
+                // to a readiness backoff whenever unrelated work is pending,
+                // such as a later unit blocked on its provider.
+                self.artifact_producer_scheduler.wake();
+                self.independent_maintenance.notify();
+            }
             if (replication_payload != null) try self.flushDurableReplicationOutboxes();
             return;
         }
@@ -37979,6 +38012,10 @@ pub const DB = struct {
         // otherwise the last publication waits forever for another base write.
         notifyResolverReplayRuntimesForCatalog(batch_ctx.index_manager, batch_ctx.resolution_runtime, batch_ctx.promotion_runtime, sequence);
         if (command.producer_kind == .resolver) if (self.enrichment_runtime) |runtime| runtime.notifySequence(sequence);
+        // The accepted output is what the document's readiness and
+        // completion verify next; do not leave them to the producer cadence.
+        self.artifact_producer_scheduler.wake();
+        self.independent_maintenance.notify();
         if (self.executor.hasWorkers()) self.executor.forceSequence(sequence) else {
             prepared_value.batch.sequence = sequence;
             try self.lockApplyForPortableRuntime();
@@ -39018,6 +39055,12 @@ pub const DB = struct {
         try self.requireGraphEndpointCleanupReady();
         if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
         _ = try self.currentIdentityReadGenerationForRequest(request.identity_read_generation);
+        if (hierarchy_graph.isIndex(request.index_name)) {
+            var result = try self.hierarchyEdgesForInternalRead(alloc, request);
+            errdefer result.deinit(alloc);
+            try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+            return result;
+        }
         const entry = self.core.graphIndex(request.index_name) orelse return error.IndexNotFound;
         // Preserve batched key prefixes and generation-fenced continuation
         // cursors through the storage owner, just as direct native readers do.
@@ -39030,6 +39073,62 @@ pub const DB = struct {
         errdefer result.deinit(alloc);
         try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         return result;
+    }
+
+    /// Shard side of a distributed `_hierarchy` read: the same edges a local
+    /// traversal sees, with the batched-key prefix contract of
+    /// `readGraphEdgesRequest` (complete keys only; the rest are retried).
+    fn hierarchyEdgesForInternalRead(
+        self: *DB,
+        alloc: Allocator,
+        request: @import("../../api/graph.zig").GraphEdgesRequest,
+    ) !@import("../../api/graph.zig").GraphEdgesResponse {
+        if (request.resume_cursor != null) return error.InvalidQueryRequest;
+        var source = HierarchyGraphSource.init(self, alloc, .{
+            .execution_deadline_ns = request.execution_deadline_ns,
+            .cancellation = request.cancellation,
+            .identity_read_generation = request.identity_read_generation,
+        });
+        defer source.deinit();
+        if (request.keys.len == 0) {
+            const edges = try source.edgesAlloc(alloc, request.key, request.edge_types, request.direction, request.max_edges, request.max_owned_bytes);
+            return .{ .edges = edges, .scanned_rows = @intCast(edges.len) };
+        }
+        if (request.keys.len > 64 or !std.mem.eql(u8, request.key, request.keys[0])) return error.InvalidQueryRequest;
+        var edges = std.ArrayListUnmanaged(graph_mod.Edge).empty;
+        errdefer {
+            for (edges.items) |edge| graph_mod.GraphIndex.freeEdge(alloc, edge);
+            edges.deinit(alloc);
+        }
+        var offsets = std.ArrayListUnmanaged(u32).empty;
+        defer offsets.deinit(alloc);
+        var scans = std.ArrayListUnmanaged(u32).empty;
+        defer scans.deinit(alloc);
+        try offsets.append(alloc, 0);
+        var owned_bytes: usize = 0;
+        for (request.keys) |key| {
+            if (edges.items.len >= request.max_edges or owned_bytes >= request.max_owned_bytes) break;
+            if (request.cancellation) |token| try token.check();
+            const page = source.edgesAlloc(alloc, key, request.edge_types, request.direction, request.max_edges - edges.items.len, request.max_owned_bytes - owned_bytes) catch |err| switch (err) {
+                error.GraphExploredEdgesBudgetExceeded, error.GraphExploredEdgeBytesBudgetExceeded => break,
+                else => return err,
+            };
+            defer alloc.free(page);
+            try edges.ensureUnusedCapacity(alloc, page.len);
+            for (page) |edge| {
+                owned_bytes += @sizeOf(graph_mod.Edge) + edge.source.len + edge.target.len + edge.edge_type.len + edge.metadata.len;
+                edges.appendAssumeCapacity(edge);
+            }
+            try scans.append(alloc, @intCast(page.len));
+            try offsets.append(alloc, @intCast(edges.items.len));
+        }
+        const owned_edges = try edges.toOwnedSlice(alloc);
+        errdefer graph_mod.GraphIndex.freeEdges(alloc, owned_edges);
+        const owned_offsets = try offsets.toOwnedSlice(alloc);
+        errdefer alloc.free(owned_offsets);
+        var scanned: u32 = 0;
+        for (scans.items) |count| scanned += count;
+        return .{ .edges = owned_edges, .key_offsets = owned_offsets, .key_scanned_rows = try scans.toOwnedSlice(alloc), .scanned_rows = scanned };
     }
 
     /// Graph language reads require a retained immutable query cut. Physical
@@ -39088,11 +39187,58 @@ pub const DB = struct {
         defer self.core.unlockApplyShared();
         try self.requireGraphEndpointCleanupReady();
         if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
+        if (hierarchy_graph.isIndex(index_name)) {
+            var page = try self.hierarchyCypherEdgePageLocked(alloc, key, edge_types, direction, cursor, limits, null);
+            errdefer page.deinit(alloc);
+            try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+            return page;
+        }
         const entry = self.core.graphIndex(index_name) orelse return error.IndexNotFound;
         var result = try entry.index.getCypherEdgesByTypesPageAtProjected(alloc, key, edge_types, direction, cursor, limits, ttl_now_ns, try @import("query/cypher_projection.zig").EdgeProjection.init(alloc, limits.metadata_projection_json));
         errdefer result.deinit(alloc);
         try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         return result;
+    }
+
+    /// `_hierarchy` adjacency for Cypher (`hierarchy_graph.zig`). Caller holds
+    /// the apply-shared lock. The edges come from the published hierarchy, so
+    /// a statement that sees a newer publication sees its new children.
+    pub fn hierarchyCypherEdgePageLocked(self: *DB, alloc: Allocator, key: []const u8, edge_types: []const []const u8, direction: graph_mod.EdgeDirection, cursor: ?graph_mod.CypherEdgeScanCursor, limits: graph_mod.EdgePageLimits, cut: ?*CypherPinnedSnapshot) !graph_mod.CypherEdgePage {
+        var source = HierarchyGraphSource.init(self, alloc, .{});
+        source.pinned = cut;
+        defer source.deinit();
+        return try source.cypherPage(alloc, key, edge_types, direction, cursor, limits);
+    }
+
+    /// Cypher names `_hierarchy` children by public artifact id.
+    pub fn cypherArtifactKey(key: []const u8) bool {
+        return artifact_ids.isPublicArtifactId(key);
+    }
+
+    /// An artifact's public payload as a Cypher node, readable exactly when
+    /// its source document is readable under `opts` (row policy, privacy).
+    pub fn getCypherArtifactDocument(self: *DB, alloc: Allocator, key: []const u8, opts: types.LookupOptions) !?types.LookupResult {
+        var ref = (try artifact_ids.graphArtifactRef(alloc, key)) orelse return null;
+        defer ref.deinit(alloc);
+        var source = (try self.getDocument(alloc, ref.document_id, opts)) orelse return null;
+        source.deinit(alloc);
+        return try self.cypherArtifactPayload(alloc, key, null);
+    }
+
+    /// The node body of an artifact the caller has already authorized.
+    pub fn cypherArtifactPayload(self: *DB, alloc: Allocator, key: []const u8, cut: ?*CypherPinnedSnapshot) !?types.LookupResult {
+        if (comptime storage_engine.enabled) return storage_engine.call("cypherArtifactPayload", .{ self, alloc, key, cut });
+        var artifact = (try self.getPublicArtifactAt(alloc, key, cut)) orelse return null;
+        defer artifact.deinit(alloc);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), artifact.value, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => std.json.Value{ .string = artifact.value },
+        };
+        // Scalar artifacts project under the reserved "$" field, as in search.
+        const json = if (value == .object) try alloc.dupe(u8, artifact.value) else try std.json.Stringify.valueAlloc(alloc, .{ .@"$" = value }, .{});
+        return .{ .json = json };
     }
 
     pub const CypherPinnedDatabase = @import("cypher_pinned_read.zig").Database(DB);
@@ -39111,7 +39257,12 @@ pub const DB = struct {
         try self.enforcePortableRuntimeGate();
         if (names.len != 0) if (self.enrichment_runtime) |runtime| try runtime.requireHealthyForQueryCapture(true);
         const target = self.currentMaintenanceTargetSequence();
-        for (names) |name| if (try self.core.loadAppliedSequence(alloc, name) < target) return error.CypherSnapshotNotReady;
+        for (names) |name| {
+            // The built-in graph reads the published hierarchy; it has no
+            // applied sequence of its own.
+            if (hierarchy_graph.isIndex(name)) continue;
+            if (try self.core.loadAppliedSequence(alloc, name) < target) return error.CypherSnapshotNotReady;
+        }
         if (self.loadIndexRepairState(alloc)) |value| {
             var repairs = value;
             defer repairs.deinit(alloc);
@@ -39314,6 +39465,8 @@ pub const DB = struct {
 
     pub fn cypherGraphIndexIdentity(self: *const DB, alloc: Allocator, index_name: []const u8) !?@import("cypher").catalog.IndexIdentity {
         if (comptime storage_engine.enabled) return storage_engine.call("cypherGraphIndexIdentity", .{ self, alloc, index_name });
+        // The built-in graph has no catalog incarnation; its identity is fixed.
+        if (hierarchy_graph.isIndex(index_name)) return .{ .incarnation = 1, .config_hash = 1 };
         self.core.lockApplyShared();
         defer self.core.unlockApplyShared();
         self.core.index_manager.catalog_mutex.lockShared();
@@ -44174,7 +44327,13 @@ pub const DB = struct {
         self.independent_maintenance.start(self.independentMaintenancePort());
     }
 
+    fn wakeSourceCheckpoint(ptr: *anyopaque) void {
+        const execution: *LocalExecutionState = @ptrCast(@alignCast(ptr));
+        if (execution.source_checkpoint_owner.load(.acquire)) |owner| owner.notify();
+    }
+
     fn stopArtifactRepairMetadataWorker(self: *DB) void {
+        self.local_execution.source_checkpoint_owner.store(null, .release);
         self.independent_maintenance.stop(self.backend_runtime);
     }
 
@@ -44203,6 +44362,11 @@ pub const DB = struct {
             },
             .producer => return self.advanceArtifactProducerWorkPage(),
             .footprint => return self.advanceArtifactFootprintPage(),
+            .source_checkpoint => {
+                if (independentSourceRecoveryCancelled(self)) return false;
+                if (self.local_execution.source_vectors.load(.acquire)) |source| try source.checkpointMaintenance();
+                return false;
+            },
             .source_consolidation => {
                 if (!independentSourceRecoveryCancelled(self)) try self.runSourceVectorConsolidation();
                 return false;
@@ -44310,7 +44474,7 @@ pub const DB = struct {
             .columns = self.relational_column_maintenance.pending.load(.acquire) and !self.relational_column_maintenance.backing_off.load(.acquire),
             .row_heap = self.core.store.row_heap_collection_pending.load(.acquire),
             .scan_pause_ns = if (source) |value| value.activeScanPauseNs() else null,
-            .background_checkpoint = if (source) |value| value.background_checkpoint else false,
+            .background_checkpoint = if (source) |value| !independentSourceRecoveryCancelled(self) and value.checkpointPending() else false,
         };
     }
 
@@ -45175,7 +45339,6 @@ pub const DB = struct {
     }
 
     fn runArtifactRepairMaintenanceTurn(self: *DB) !void {
-        if (self.local_execution.source_vectors.load(.acquire)) |source| try source.checkpointMaintenance();
         const independent = if (self.local_execution.source_vectors.load(.acquire)) |source| source.independent_scan else false;
         const now = self.independentMaintenanceNowNs();
         if (!independent or now >= self.artifact_repair_metadata_due_ns)
@@ -54438,7 +54601,11 @@ pub const DB = struct {
         const conditional_source = @import("../../api/field_projection.zig").storageEligible(req) and
             (if (self.core.schema) |current| current.external_base_source == null and current.storage_mode != .relational else true);
         if (conditional_source) request.include_stored = false;
-        var result = try self.searchLockedWithExecutionContextRaw(alloc, request, exec_ctx, externalize_artifact_ids, dense_profile_sink);
+        var result = if (request.graph_metric_rerank != null and request.rerank_order.graphMetricInRetrieval(request) and
+            (request.captured_relations.len != 0 or request.graph_queries.len != 0))
+            try self.searchMetricRelationWindow(alloc, request, exec_ctx, externalize_artifact_ids, dense_profile_sink)
+        else
+            try self.searchLockedWithExecutionContextRaw(alloc, request, exec_ctx, externalize_artifact_ids, dense_profile_sink);
         errdefer result.deinit();
         if (conditional_source) try self.hydrateFieldProjection(alloc, req, &result);
         if (req.profile and req.value_search_work == null) {
@@ -54706,6 +54873,54 @@ pub const DB = struct {
         if (scalar_plan != null and benchQueryProfileEnabled()) std.log.info("antfly_bench_projection metadata_rows={d} fallback_rows={d} certificate_rows={d}", .{ scalar_metadata_rows, scalar_fallback_rows, scalar_certificate_rows });
     }
 
+    /// Keep the retrieval lists and fused order before the metric blend, then
+    /// expose the reordered candidate window and the final page to graph readers.
+    fn searchMetricRelationWindow(
+        self: *DB,
+        alloc: Allocator,
+        req: types.SearchRequest,
+        exec_ctx: types.ExecutionContext,
+        externalize_artifact_ids: bool,
+        dense_profile_sink: ?*db_query_search.DenseSearchProfile,
+    ) !types.SearchResult {
+        const metric = req.graph_metric_rerank.?;
+        try types.validateGraphMetricRerankWindow(metric, req.offset, req.limit);
+        var retrieval = req;
+        retrieval.offset = 0;
+        retrieval.limit = types.graphMetricRerankCandidateCount(metric, req.offset, req.limit);
+        retrieval.graph_queries = &.{};
+        retrieval.graph_metric_rerank = null;
+        var lists = std.ArrayListUnmanaged([]const u8).empty;
+        defer lists.deinit(alloc);
+        for (req.captured_relations) |name| {
+            if (types.isRetrieverListRelation(name)) try lists.append(alloc, name);
+        }
+        retrieval.captured_relations = lists.items;
+        retrieval.relation_aggregation_sources = .{ .retrievers = lists.items.len != 0 };
+        var result = try self.searchLockedWithExecutionContextRaw(alloc, retrieval, exec_ctx, false, dense_profile_sink);
+        errdefer result.deinit();
+        if (req.relation_aggregation_sources.fused) try result.recordRelationMembers("$fused_results", result.hits);
+        var ranking = req;
+        ranking.offset = 0;
+        ranking.limit = retrieval.limit;
+        try self.applyGraphMetricRerank(&result, ranking);
+        if (req.relation_aggregation_sources.candidates) try result.recordRelationMembers("$candidates", result.hits);
+        const start = @min(req.offset, result.hits.len);
+        const end = @min(start +| req.limit, result.hits.len);
+        if (end - start != result.hits.len) try db_query_search.pageCapturedWindow(&result, start, end);
+        if (req.graph_queries.len > 0) {
+            const sets = try alloc.alloc(NamedResultSet, result.relation_members.len + 1);
+            defer alloc.free(sets);
+            sets[0] = .{ .name = "$query_results", .hits = result.hits, .total_hits = @intCast(result.hits.len) };
+            for (sets[1..], result.relation_members) |*set, relation| {
+                set.* = .{ .name = relation.name, .hits = &.{}, .member_ids = relation.ids, .total_hits = @intCast(relation.ids.len) };
+            }
+            result.graph_results = try self.executeGraphQueriesWithSets(alloc, req, req.graph_queries, sets);
+        }
+        if (externalize_artifact_ids) try externalizeSearchResultArtifactIds(alloc, &result);
+        return result;
+    }
+
     fn searchLockedWithExecutionContextRaw(
         self: *DB,
         alloc: Allocator,
@@ -54714,7 +54929,15 @@ pub const DB = struct {
         externalize_artifact_ids: bool,
         dense_profile_sink: ?*db_query_search.DenseSearchProfile,
     ) !types.SearchResult {
-        const execution_req = directSingleVectorRequest(req) orelse req;
+        var membership_rewritten_req = req;
+        var membership_ownership = try self.rewriteMembershipPredicatesLocked(alloc, &membership_rewritten_req);
+        defer membership_ownership.deinit(alloc);
+        // Callers that skip public admission (context sources, embedded SQL
+        // and Cypher search, internal fan-outs) get the same parse-once
+        // filters, so every reader below parses at most once per call.
+        var entry_filters = try EntryParsedFilters.ensure(alloc, &membership_rewritten_req);
+        defer entry_filters.deinit(alloc);
+        const execution_req = directSingleVectorRequest(membership_rewritten_req) orelse membership_rewritten_req;
         if (execution_req.hierarchy_children != null) {
             var children = try self.navigateHierarchyChildren(alloc, execution_req);
             errdefer children.deinit();
@@ -54737,7 +54960,12 @@ pub const DB = struct {
             return composed;
         }
 
-        const has_primary = selection_req.full_text != null or selection_req.dense != null or selection_req.sparse != null or !db_query_search.isDefaultMatchAll(selection_req.query) or (selection_req.graph_queries.len == 0 and selection_req.graph_metric_queries.len == 0);
+        const capture = selection_req.captured_relations.len > 0 and !selection_req.fusion_union;
+        if (capture) {
+            selection_req.limit +|= selection_req.offset;
+            selection_req.offset = 0;
+        }
+        const has_primary = capture or selection_req.full_text != null or selection_req.dense != null or selection_req.sparse != null or !db_query_search.isDefaultMatchAll(selection_req.query) or (selection_req.graph_queries.len == 0 and selection_req.graph_metric_queries.len == 0);
 
         var base = if (!has_primary and (selection_req.graph_queries.len > 0 or selection_req.graph_metric_queries.len > 0))
             try db_query_search.emptySearchResult(alloc)
@@ -54782,6 +55010,26 @@ pub const DB = struct {
         }
         try self.applyGraphMetricRerank(&base, execution_req);
 
+        if (capture) {
+            const window = base.hits[0..@min(base.hits.len, selection_req.limit)];
+            const start = @min(execution_req.offset, window.len);
+            const page = window[start..];
+            var sets = std.ArrayListUnmanaged(NamedResultSet).empty;
+            defer sets.deinit(alloc);
+            for (execution_req.captured_relations) |name| {
+                const members = if (types.isRetrieverListRelation(name)) base.hits else window;
+                try base.recordRelationMembers(name, members);
+                if (execution_req.graph_queries.len > 0) try sets.append(alloc, .{ .name = name, .hits = members, .total_hits = @intCast(members.len) });
+            }
+            if (execution_req.graph_queries.len > 0) {
+                try sets.append(alloc, .{ .name = "$query_results", .hits = page, .total_hits = @intCast(page.len) });
+                base.graph_results = try self.executeGraphQueriesWithSets(alloc, execution_req, execution_req.graph_queries, sets.items);
+            }
+            if (page.len != base.hits.len) try db_query_search.pageCapturedWindow(&base, start, window.len);
+            if (externalize_artifact_ids) try externalizeSearchResultArtifactIds(alloc, &base);
+            return base;
+        }
+
         if (execution_req.graph_queries.len == 0) {
             if (externalize_artifact_ids) try externalizeSearchResultArtifactIds(alloc, &base);
             return base;
@@ -54790,6 +55038,371 @@ pub const DB = struct {
         base.graph_results = try self.executeGraphQueries(alloc, execution_req, execution_req.graph_queries, base.hits, base.total_hits);
         if (externalize_artifact_ids) try externalizeSearchResultArtifactIds(alloc, &base);
         return base;
+    }
+
+    /// Parsed filters created at the search entry for a request that did not
+    /// carry them (or whose strings changed since admission).
+    const EntryParsedFilters = struct {
+        filter: ?*const filter_predicate.Parsed = null,
+        exclusion: ?*const filter_predicate.Parsed = null,
+        others: ?*const filter_predicate.ParsedSet = null,
+
+        fn ensure(alloc: Allocator, req: *types.SearchRequest) !EntryParsedFilters {
+            var out: EntryParsedFilters = .{};
+            errdefer out.deinit(alloc);
+            if (req.filter_query_json.len > 0 and filter_predicate.cachedFor(req.parsed_filter, null, req.filter_query_json) == null) {
+                out.filter = try filter_predicate.parseOwnedOptional(alloc, req.filter_query_json);
+                if (out.filter) |parsed| req.parsed_filter = parsed;
+            }
+            if (req.exclusion_query_json.len > 0 and filter_predicate.cachedFor(req.parsed_exclusion, null, req.exclusion_query_json) == null) {
+                out.exclusion = try filter_predicate.parseOwnedOptional(alloc, req.exclusion_query_json);
+                if (out.exclusion) |parsed| req.parsed_exclusion = parsed;
+            }
+            if (req.parsed_filters == null and (req.list_filters.len > 0 or req.doc_filter_bindings.len > 0)) {
+                var jsons: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer jsons.deinit(alloc);
+                for (req.list_filters) |entry| try jsons.append(alloc, entry.filter_query_json);
+                for (req.doc_filter_bindings) |binding| try jsons.append(alloc, binding.filter_query_json);
+                out.others = try filter_predicate.parseOwnedSet(alloc, jsons.items);
+                if (out.others) |set| req.parsed_filters = set;
+            }
+            return out;
+        }
+
+        fn deinit(self: *EntryParsedFilters, alloc: Allocator) void {
+            if (self.filter) |parsed| filter_predicate.destroyOwned(alloc, parsed);
+            if (self.exclusion) |parsed| filter_predicate.destroyOwned(alloc, parsed);
+            if (self.others) |set| filter_predicate.destroyOwnedSet(alloc, set);
+            self.* = .{};
+        }
+    };
+
+    const MembershipPredicateContext = struct {
+        graph_execution_limits: graph_work_budget_mod.Limits,
+        identity_read_generation: ?u64,
+        execution_deadline_ns: ?u64,
+        cancellation: ?types.CancellationToken,
+    };
+
+    /// Everything `rewriteMembershipPredicatesLocked` allocates. `req` only
+    /// ever borrows `filter_query_json`/`exclusion_query_json`/
+    /// `doc_filter_bindings`/`list_filters` from its caller (DB never frees
+    /// parts of an incoming request), so a rewrite must track its own new
+    /// allocations separately and free exactly those, once, after the
+    /// caller is done reading the rewritten request - never the original
+    /// buffers, which the true owner (the public parser, or a shard's
+    /// deserialized request) frees on its own schedule.
+    const MembershipRewriteOwnership = struct {
+        new_strings: std.ArrayListUnmanaged([]const u8) = .empty,
+        new_doc_filter_bindings: ?[]const types.NamedDocFilterBinding = null,
+        new_list_filters: ?[]const types.ListFilter = null,
+
+        fn deinit(self: *MembershipRewriteOwnership, alloc: Allocator) void {
+            for (self.new_strings.items) |value| alloc.free(value);
+            self.new_strings.deinit(alloc);
+            if (self.new_doc_filter_bindings) |value| alloc.free(value);
+            if (self.new_list_filters) |value| alloc.free(value);
+            self.* = undefined;
+        }
+    };
+
+    /// Rewrites every `reachable`/`similar` leaf inside a request's raw
+    /// filter JSON (`filter_query_json`, `exclusion_query_json`, each
+    /// doc-filter binding, and each per-list filter) into an exact `doc_id`
+    /// leaf, before any filter machinery - text, dense, sparse, algebraic,
+    /// or stored-document pattern matching - resolves the request. Every
+    /// one of those resolvers already accepts `doc_id`
+    /// (`patternFilterValueToSearchQuery`, `compilePatternFilter`, the
+    /// algebraic index, `exactStructuredFilterDocIdsAlloc`), so lowering
+    /// once here keeps `reachable`/`similar` correct under disjuncts,
+    /// `must_not`, and per-retriever filters without teaching every
+    /// resolver a new leaf kind. A predicate with no matches lowers to
+    /// `match_none`, never an empty `doc_id` array.
+    ///
+    /// Must run under the same apply-shared lock search already holds, so
+    /// the traversal and the dense range scan observe the same snapshot as
+    /// retrieval; it must never itself acquire that lock, so it calls
+    /// `self.core.*` entry points directly instead of the public
+    /// `DB.traverseEdges`/`getNeighbors`/`searchDense`, which re-lock.
+    fn rewriteMembershipPredicatesLocked(self: *DB, alloc: Allocator, req: *types.SearchRequest) !MembershipRewriteOwnership {
+        var owned: MembershipRewriteOwnership = .{};
+        errdefer owned.deinit(alloc);
+        if (!membershipPredicateMayBePresent(req.*)) return owned;
+        const ctx = MembershipPredicateContext{
+            .graph_execution_limits = req.graph_execution_limits,
+            .identity_read_generation = req.identity_read_generation,
+            .execution_deadline_ns = req.execution_deadline_ns,
+            .cancellation = req.cancellation,
+        };
+        req.filter_query_json = try self.lowerMembershipFilterJsonTrackedAlloc(alloc, req.filter_query_json, ctx, &owned.new_strings);
+        req.exclusion_query_json = try self.lowerMembershipFilterJsonTrackedAlloc(alloc, req.exclusion_query_json, ctx, &owned.new_strings);
+        if (req.doc_filter_bindings.len > 0) {
+            var any_changed = false;
+            const rewritten = try alloc.alloc(types.NamedDocFilterBinding, req.doc_filter_bindings.len);
+            errdefer alloc.free(rewritten);
+            for (req.doc_filter_bindings, rewritten) |binding, *out| {
+                const rewritten_json = try self.lowerMembershipFilterJsonTrackedAlloc(alloc, binding.filter_query_json, ctx, &owned.new_strings);
+                if (rewritten_json.ptr != binding.filter_query_json.ptr) any_changed = true;
+                out.* = .{ .name = binding.name, .filter_query_json = rewritten_json };
+            }
+            if (any_changed) {
+                owned.new_doc_filter_bindings = rewritten;
+                req.doc_filter_bindings = rewritten;
+            } else {
+                alloc.free(rewritten);
+            }
+        }
+        if (req.list_filters.len > 0) {
+            var any_changed = false;
+            const rewritten = try alloc.alloc(types.ListFilter, req.list_filters.len);
+            errdefer alloc.free(rewritten);
+            for (req.list_filters, rewritten) |entry, *out| {
+                const rewritten_json = try self.lowerMembershipFilterJsonTrackedAlloc(alloc, entry.filter_query_json, ctx, &owned.new_strings);
+                if (rewritten_json.ptr != entry.filter_query_json.ptr) any_changed = true;
+                out.* = .{ .list = entry.list, .filter_query_json = rewritten_json };
+            }
+            if (any_changed) {
+                owned.new_list_filters = rewritten;
+                req.list_filters = rewritten;
+            } else {
+                alloc.free(rewritten);
+            }
+        }
+        return owned;
+    }
+
+    fn membershipPredicateLeafPresent(json: []const u8) bool {
+        // A Unicode escape can encode any letter of a JSON object key.
+        return std.mem.indexOf(u8, json, "\\u") != null or std.mem.indexOf(u8, json, "\"reachable\"") != null or std.mem.indexOf(u8, json, "\"similar\"") != null;
+    }
+
+    fn membershipPredicateMayBePresent(req: types.SearchRequest) bool {
+        if (membershipPredicateLeafPresent(req.filter_query_json)) return true;
+        if (membershipPredicateLeafPresent(req.exclusion_query_json)) return true;
+        for (req.doc_filter_bindings) |binding| if (membershipPredicateLeafPresent(binding.filter_query_json)) return true;
+        for (req.list_filters) |entry| if (membershipPredicateLeafPresent(entry.filter_query_json)) return true;
+        return false;
+    }
+
+    /// Returns `filter_query_json` unchanged (and never allocates) when it
+    /// carries no `reachable`/`similar` leaf, which keeps the common case
+    /// free of an extra JSON parse. A replaced string is never freed here:
+    /// the input is borrowed from the caller, so a rewrite only records the
+    /// new string it allocated in `new_strings` for `rewriteMembershipPredicatesLocked`'s
+    /// caller to free once it is done with the rewritten request.
+    fn lowerMembershipFilterJsonTrackedAlloc(
+        self: *DB,
+        alloc: Allocator,
+        filter_query_json: []const u8,
+        ctx: MembershipPredicateContext,
+        new_strings: *std.ArrayListUnmanaged([]const u8),
+    ) ![]const u8 {
+        if (!membershipPredicateLeafPresent(filter_query_json)) return filter_query_json;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var root = std.json.parseFromSliceLeaky(std.json.Value, scratch, filter_query_json, .{}) catch |err| {
+            return if (err == error.OutOfMemory) err else error.InvalidArgument;
+        };
+        var changed = false;
+        try self.lowerMembershipPredicateNode(scratch, &root, &changed, ctx);
+        if (!changed) return filter_query_json;
+        const encoded = try std.json.Stringify.valueAlloc(alloc, root, .{});
+        errdefer alloc.free(encoded);
+        try new_strings.append(alloc, encoded);
+        return encoded;
+    }
+
+    fn lowerMembershipPredicateNode(
+        self: *DB,
+        alloc: Allocator,
+        value: *std.json.Value,
+        changed: *bool,
+        ctx: MembershipPredicateContext,
+    ) anyerror!void {
+        switch (value.*) {
+            .array => |*array| for (array.items) |*item| {
+                try self.lowerMembershipPredicateNode(alloc, item, changed, ctx);
+            },
+            .object => |*object| {
+                if (object.getPtr("reachable")) |spec| {
+                    const ids = try self.resolveReachableFilterDocIdsAlloc(alloc, spec.*, ctx);
+                    value.* = try membershipDocIdLeafValue(alloc, ids);
+                    changed.* = true;
+                    return;
+                }
+                if (object.getPtr("similar")) |spec| {
+                    const ids = try self.resolveSimilarFilterDocIdsAlloc(alloc, spec.*, ctx);
+                    value.* = try membershipDocIdLeafValue(alloc, ids);
+                    changed.* = true;
+                    return;
+                }
+                inline for ([_][]const u8{ "conjuncts", "disjuncts" }) |key| {
+                    if (object.getPtr(key)) |children| {
+                        try self.lowerMembershipPredicateNode(alloc, children, changed, ctx);
+                    }
+                }
+                if (object.getPtr("bool")) |bool_query| {
+                    if (bool_query.* == .object) {
+                        inline for ([_][]const u8{ "filter", "must", "should", "must_not" }) |branch| {
+                            if (bool_query.object.getPtr(branch)) |children| {
+                                try self.lowerMembershipPredicateNode(alloc, children, changed, ctx);
+                            }
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn membershipDocIdLeafValue(alloc: Allocator, ids: []const []const u8) !std.json.Value {
+        if (ids.len == 0) {
+            var root = std.json.ObjectMap.empty;
+            try root.put(alloc, "match_none", .{ .object = std.json.ObjectMap.empty });
+            return .{ .object = root };
+        }
+        var array = std.json.Array.init(alloc);
+        try array.ensureTotalCapacity(ids.len);
+        for (ids) |id| array.appendAssumeCapacity(.{ .string = try alloc.dupe(u8, id) });
+        var root = std.json.ObjectMap.empty;
+        try root.put(alloc, "doc_id", .{ .array = array });
+        return .{ .object = root };
+    }
+
+    const MembershipReachableSpec = struct {
+        index: []const u8,
+        start: struct { keys: []const []const u8 },
+        edge_types: []const []const u8 = &.{},
+        direction: enum { out, in, both } = .out,
+        max_depth: u8 = 1,
+        include_start: bool = false,
+    };
+
+    /// Exact (not approximate) traversal membership: a document matches iff
+    /// the BFS reaches it within `max_depth` hops, same-table only (nodes
+    /// reached through a cross-table edge are dropped, matching `reachable`'s
+    /// "same table" contract). Exceeding the traversal's work budget - or
+    /// the capped result count that guards against a silently truncated,
+    /// and therefore wrong, membership set - fails the whole request rather
+    /// than returning a partial answer.
+    fn resolveReachableFilterDocIdsAlloc(
+        self: *DB,
+        alloc: Allocator,
+        raw: std.json.Value,
+        ctx: MembershipPredicateContext,
+    ) ![]const []const u8 {
+        const spec = std.json.parseFromValueLeaky(MembershipReachableSpec, alloc, raw, .{}) catch |err| {
+            return if (err == error.OutOfMemory) err else error.InvalidArgument;
+        };
+        if (spec.index.len == 0 or spec.start.keys.len == 0) return error.InvalidArgument;
+        if (spec.max_depth == 0 or spec.max_depth > 8) return error.InvalidArgument;
+        const direction: graph_mod.EdgeDirection = switch (spec.direction) {
+            .out => .out,
+            .in => .in,
+            .both => .both,
+        };
+
+        var ids = std.StringHashMapUnmanaged(void).empty;
+        defer ids.deinit(alloc);
+        var work_budget = graph_work_budget_mod.WorkBudget.initWithLimits(ctx.graph_execution_limits);
+        for (spec.start.keys) |start_key| {
+            if (start_key.len == 0) return error.InvalidArgument;
+            if (spec.include_start and !ids.contains(start_key)) {
+                try ids.put(alloc, try alloc.dupe(u8, start_key), {});
+            }
+            // One more than the candidate cap: exceeding it means the BFS
+            // was truncated rather than exhausted, so the membership set
+            // below would otherwise be silently incomplete.
+            const results = try self.core.graphTraverseEdges(alloc, spec.index, start_key, .{
+                .edge_types = spec.edge_types,
+                .direction = direction,
+                .max_depth = spec.max_depth,
+                .max_results = graph_query_mod.graph_metric_candidate_limit + 1,
+                .work_budget = &work_budget,
+            });
+            defer traversal_mod.freeOwnedResults(alloc, results);
+            if (results.len > graph_query_mod.graph_metric_candidate_limit) return error.GraphWorkBudgetExceeded;
+            for (results) |result| {
+                // Cross-table endpoints are routed to their own table's
+                // index by the distributed executor; `reachable` is a
+                // same-table predicate, so a node only reachable through
+                // one never matches here.
+                if (result.target_table != null) continue;
+                if (!ids.contains(result.key)) try ids.put(alloc, try alloc.dupe(u8, result.key), {});
+            }
+        }
+
+        const out = try alloc.alloc([]const u8, ids.count());
+        var i: usize = 0;
+        var it = ids.keyIterator();
+        while (it.next()) |key_ptr| {
+            out[i] = key_ptr.*;
+            i += 1;
+        }
+        return out;
+    }
+
+    const MembershipSimilarSpec = struct {
+        index: []const u8,
+        vector: ?[]const f32 = null,
+        text: ?[]const u8 = null,
+        max_distance: f64,
+    };
+
+    /// Exact (not top-k) range membership: a document matches iff its
+    /// embedding in `index` is strictly within `max_distance` of the query
+    /// vector. The vector index itself only answers top-k queries, so this
+    /// asks for every active vector (`k` = the index's active count), which
+    /// also bounds the work: a truncated response would again be silently
+    /// wrong membership, so a short result is a budget failure, not a
+    /// smaller match set.
+    fn resolveSimilarFilterDocIdsAlloc(
+        self: *DB,
+        alloc: Allocator,
+        raw: std.json.Value,
+        ctx: MembershipPredicateContext,
+    ) ![]const []const u8 {
+        const spec = std.json.parseFromValueLeaky(MembershipSimilarSpec, alloc, raw, .{}) catch |err| {
+            return if (err == error.OutOfMemory) err else error.InvalidArgument;
+        };
+        if (spec.index.len == 0) return error.InvalidArgument;
+        if (!std.math.isFinite(spec.max_distance) or spec.max_distance < 0) return error.InvalidArgument;
+        if (spec.text != null) {
+            // `similar.text` is only legal at the public admission boundary,
+            // which embeds it into `vector` with the index's own embedder
+            // before the request ever reaches storage. A caller that
+            // reaches storage directly with `text` has no embedder here.
+            return error.UnsupportedQueryRequest;
+        }
+        const vector = spec.vector orelse return error.InvalidArgument;
+        if (vector.len == 0) return error.InvalidArgument;
+
+        const entry = self.core.denseIndex(spec.index) orelse return error.IndexNotFound;
+        const active_count = entry.index.stats().active_count;
+        const requested = std.math.add(u64, active_count, 1) catch std.math.maxInt(u32);
+        const limit = std.math.cast(u32, requested) orelse std.math.maxInt(u32);
+
+        const sub_req: types.SearchRequest = .{
+            .index_name = spec.index,
+            .distance_under = @floatCast(spec.max_distance),
+            .search_effort = 1.0,
+            .limit = limit,
+            .include_stored = false,
+            .identity_read_generation = ctx.identity_read_generation,
+            .execution_deadline_ns = ctx.execution_deadline_ns,
+            .cancellation = ctx.cancellation,
+        };
+        var result = try self.searchDenseInternal(alloc, sub_req, .{ .vector = vector, .k = limit }, false);
+        defer result.deinit();
+        // Strictly more hits than the index's own active-vector count can
+        // only mean the count moved under an inconsistent read, not that the
+        // exact range scan needs a larger window; growth during the same
+        // read is impossible under the lock this runs behind.
+        if (result.hits.len > active_count) return error.GraphWorkBudgetExceeded;
+        const out = try alloc.alloc([]const u8, result.hits.len);
+        for (result.hits, 0..) |hit, i| out[i] = try alloc.dupe(u8, hit.id);
+        return out;
     }
 
     /// Attach `_highlights` to hits that carry stored source when the request
@@ -54893,6 +55506,9 @@ pub const DB = struct {
 
     fn applyGraphMetricRerank(self: *DB, result: *types.SearchResult, req: types.SearchRequest) !void {
         const rerank = req.graph_metric_rerank orelse return;
+        // Placed after another rerank stage, the coordinator blends at that
+        // position; retrieval keeps the blend's candidate window unranked.
+        if (!req.rerank_order.graphMetricInRetrieval(req)) return;
         if (req.count_only) return error.UnsupportedQueryRequest;
         if (rerank.damping != null and rerank.seed_nodes.len == 0) return error.InvalidQueryRequest;
         const entry = self.core.graphIndex(rerank.index_name) orelse return error.IndexNotFound;
@@ -55059,11 +55675,17 @@ pub const DB = struct {
     /// Selected immutable chunk heads shadow legacy rows, including absent
     /// ordinals; staging rows never enter this logical namespace. Publication
     /// admission owns that visibility, independently of producer completeness.
-    fn artifactMemberKeysPage(self: *DB, alloc: Allocator, req: types.SearchRequest, parent: []const u8, artifact: []const u8, kind: types.ArtifactKind, prefix: []const u8, after: ?[]const u8, limit: usize) ![][]u8 {
-        if (kind == .asset) return self.core.store.scanPrefixKeysPage(alloc, prefix, after, limit);
+    pub const HierarchyChunkStream = struct { unit_id: ?[]const u8 };
+    fn artifactMemberKeysPage(self: *DB, alloc: Allocator, req: types.SearchRequest, parent: []const u8, artifact: []const u8, kind: types.ArtifactKind, prefix: []const u8, after: ?[]const u8, limit: usize, stream: ?HierarchyChunkStream) ![][]u8 {
         var txn = try self.core.store.beginReadTxn();
         defer txn.abort();
-        var members = try @import("artifact_chunk_cursor.zig").Cursor(docstore_mod.DocStore.Txn).openNamed(alloc, &txn, parent, artifact);
+        return artifactMemberKeysPageAt(alloc, req, parent, artifact, kind, prefix, after, limit, &txn, stream);
+    }
+
+    fn artifactMemberKeysPageAt(alloc: Allocator, req: types.SearchRequest, parent: []const u8, artifact: []const u8, kind: types.ArtifactKind, prefix: []const u8, after: ?[]const u8, limit: usize, txn: *docstore_mod.DocStore.Txn, stream: ?HierarchyChunkStream) ![][]u8 {
+        if (kind == .asset) return docstore_mod.DocStore.scanPrefixKeysPageTxn(alloc, txn, prefix, after, limit);
+        const Cursor = @import("artifact_chunk_cursor.zig").Cursor(docstore_mod.DocStore.Txn);
+        var members = if (stream) |scope| try Cursor.openStream(alloc, txn, parent, artifact, scope.unit_id) else try Cursor.openNamed(alloc, txn, parent, artifact);
         defer members.close();
         if (after) |key| if (std.mem.startsWith(u8, key, prefix)) {
             members.seekAfter(key) catch |err| return if (err == error.InvalidBatchRequest) error.InvalidQueryRequest else err;
@@ -55278,20 +55900,24 @@ pub const DB = struct {
     }
 
     fn navigateArtifactMemberPage(self: *DB, alloc: Allocator, req: types.SearchRequest, artifact_name: []const u8, candidates: ?[]const []const u8) !types.SearchResult {
+        return self.navigateArtifactMemberPageAt(alloc, req, artifact_name, candidates, null, null);
+    }
+
+    fn navigateArtifactMemberPageAt(self: *DB, alloc: Allocator, req: types.SearchRequest, artifact_name: []const u8, candidates: ?[]const []const u8, cut: ?*CypherPinnedSnapshot, stream: ?HierarchyChunkStream) !types.SearchResult {
         const navigation = req.hierarchy_children.?;
         const single = [_][]const u8{navigation.parent_id};
         const parents = if (navigation.parent_ids.len != 0) navigation.parent_ids else &single;
         // A local owner consumes transport capabilities when it opens the
         // authenticated immutable cut. Validate retention against that DB too,
         // rather than requiring a token that execution intentionally removed.
-        if (req.search_after.len != 0 and req.remote_snapshot == null and req.native_query_cut == null and self.retained_value_scope == null) return error.InvalidQueryRequest;
+        if (req.search_after.len != 0 and !req.hierarchy_lease_continuation and req.remote_snapshot == null and req.native_query_cut == null and self.retained_value_scope == null) return error.InvalidQueryRequest;
         // Enumerating published members does not certify that all sources
         // finished extraction. Coverage belongs to readiness, not read admission.
         // The caller's retained cut and ordinary publication visibility remain
         // authoritative even while a sibling producer is pending or failed.
         var kind: ?types.ArtifactKind = null;
         var extraction = false;
-        for (self.core.index_manager.enrichments.items) |entry| {
+        for (if (cut) |pinned| pinned.hierarchy_enrichments else self.core.index_manager.enrichments.items) |entry| {
             if (!std.mem.eql(u8, entry.name, artifact_name)) continue;
             if (entry.kind != .asset and entry.kind != .chunk) return error.UnsupportedQueryRequest;
             kind = if (entry.kind == .asset) .asset else .chunk;
@@ -55351,8 +55977,10 @@ pub const DB = struct {
                 const remaining = @as(usize, req.limit) - hits.items.len;
                 const keys = if (candidates) |matches|
                     try self.candidateMemberKeysPage(alloc, req, matches, prefix, cursor, remaining)
+                else if (cut) |pinned|
+                    try artifactMemberKeysPageAt(alloc, req, scope.parent, artifact_name, member_kind, prefix, cursor, remaining, &pinned.primary, stream)
                 else
-                    try self.artifactMemberKeysPage(alloc, req, scope.parent, artifact_name, member_kind, prefix, cursor, remaining);
+                    try self.artifactMemberKeysPage(alloc, req, scope.parent, artifact_name, member_kind, prefix, cursor, remaining, stream);
                 defer freeOwnedKeySlice(alloc, keys);
                 if (keys.len == 0) break;
                 for (keys) |key| {
@@ -55378,6 +56006,8 @@ pub const DB = struct {
             }
         }
         const page = try hits.toOwnedSlice(alloc);
+        // Adjacency consumes only identities and positions from the retained primary.
+        if (cut != null) return .{ .alloc = alloc, .hits = page, .total_hits = @intCast(page.len), .total_hits_relation = .gte };
         var full = req;
         full.include_stored = true;
         var result = try reshapeChunkBackedResult(self, alloc, full, .{ .alloc = alloc, .hits = page, .total_hits = @intCast(page.len), .total_hits_relation = .gte });
@@ -55508,6 +56138,49 @@ pub const DB = struct {
             return try hierarchyChildrenInaccessibleParentResult(alloc, req);
         }
 
+        return self.navigateHierarchyUnitPageAt(alloc, req, null);
+    }
+
+    pub fn hierarchyGraphNavigation(self: *DB, alloc: Allocator, req: types.SearchRequest, snapshot_cut: ?*CypherPinnedSnapshot, stream: ?HierarchyChunkStream) !types.SearchResult {
+        const navigation = req.hierarchy_children.?;
+        const parent = navigation.parent_id;
+        const empty: types.SearchResult = .{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+        const cut = snapshot_cut orelse {
+            if (stream == null) return self.navigateHierarchyChildren(alloc, req);
+            if (!try self.artifactMemberParentVisible(alloc, req, parent)) return empty;
+            return self.navigateArtifactMemberPageAt(alloc, req, navigation.artifact_name.?, null, null, stream);
+        };
+        if (!cut.byte_range.contains(parent)) return empty;
+        const key = try encodeStoreLookupKeyAlloc(self, alloc, parent);
+        defer alloc.free(key);
+        if (!try cut.primary.contains(key)) return empty;
+        if (cut.ttl_duration_ns != 0) {
+            const timestamp = try internal_keys.ttlKeyAlloc(alloc, parent);
+            defer alloc.free(timestamp);
+            const raw = cut.primary.get(timestamp) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            if (raw) |bytes| {
+                const metadata = @import("../ttl.zig").decodeTimestamp(bytes) orelse return error.InvalidData;
+                if (@import("../ttl.zig").isExpired(metadata.source, cut.ttl_duration_ns, cut.now)) return empty;
+            }
+        }
+        if (navigation.artifact_name) |artifact| return self.navigateArtifactMemberPageAt(alloc, req, artifact, null, cut, stream);
+        return self.navigateHierarchyUnitPageAt(alloc, req, cut);
+    }
+
+    fn hierarchyStoreValue(self: *DB, alloc: Allocator, key: []const u8, cut: ?*CypherPinnedSnapshot) !?[]u8 {
+        const pinned = cut orelse return self.core.getStoreValue(alloc, key);
+        const value = pinned.primary.get(key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        return try alloc.dupe(u8, value);
+    }
+
+    fn navigateHierarchyUnitPageAt(self: *DB, alloc: Allocator, req: types.SearchRequest, cut: ?*CypherPinnedSnapshot) !types.SearchResult {
+        const navigation = req.hierarchy_children.?;
         var artifacts = std.ArrayListUnmanaged(HierarchyNavigationArtifact).empty;
         defer {
             for (artifacts.items) |*artifact| artifact.deinit(alloc);
@@ -55518,7 +56191,7 @@ pub const DB = struct {
         // every traversal request. The enrichment catalog is the authoritative
         // namespace list, so probe only configured document-extraction
         // manifests and read unit payloads later for the selected page.
-        for (self.core.index_manager.enrichments.items, 0..) |entry, entry_index| {
+        for (if (cut) |pinned| pinned.hierarchy_enrichments else self.core.index_manager.enrichments.items, 0..) |entry, entry_index| {
             if (entry_index % hierarchy_navigation_cancel_stride == 0) try checkHierarchyNavigationCancelled(req);
             if (entry.kind != .asset) continue;
             var producer_cfg = try asset_producer_mod.parseProducerConfig(alloc, entry.producer_json);
@@ -55527,7 +56200,7 @@ pub const DB = struct {
 
             const manifest_key = try internal_keys.artifactNamedPrefixAlloc(alloc, navigation.parent_id, "asset", entry.name);
             defer alloc.free(manifest_key);
-            const manifest = try self.core.getStoreValue(alloc, manifest_key) orelse continue;
+            const manifest = try self.hierarchyStoreValue(alloc, manifest_key, cut) orelse continue;
             defer alloc.free(manifest);
             const manifest_info = try documentUnitHierarchyManifestInfo(alloc, manifest);
             if (manifest_info.failed) return error.DocumentArtifactPublicationFailed;
@@ -55537,9 +56210,10 @@ pub const DB = struct {
             defer alloc.free(state_key);
             const summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, navigation.parent_id, entry.name);
             defer alloc.free(summary_key);
-            const summary_raw = try self.core.getStoreValue(alloc, summary_key);
+            const summary_raw = try self.hierarchyStoreValue(alloc, summary_key, cut);
             defer if (summary_raw) |value| alloc.free(value);
             var legacy_units: ?[]DocumentExtractionUnitDescriptor = null;
+            errdefer if (legacy_units) |units| freeDocumentExtractionUnitDescriptors(alloc, units);
             var digest: []u8 = undefined;
             var unit_count: u32 = 0;
             var block_count: u32 = 0;
@@ -55558,7 +56232,7 @@ pub const DB = struct {
                 block_count = summary.block_count;
                 block_size = summary.block_size;
             } else {
-                const state = try self.core.getStoreValue(alloc, state_key) orelse return error.InvalidDocumentExtractionState;
+                const state = try self.hierarchyStoreValue(alloc, state_key, cut) orelse return error.InvalidDocumentExtractionState;
                 defer alloc.free(state);
                 // Only state records with no navigation-era markers are
                 // provably legacy. A current-format record without its summary
@@ -55572,17 +56246,17 @@ pub const DB = struct {
                 // compact summary and blocks; until then, preserve correctness
                 // with the legacy state representation.
                 const units = try documentExtractionStateUnitDescriptorsAlloc(alloc, state);
-                errdefer freeDocumentExtractionUnitDescriptors(alloc, units);
+                legacy_units = units;
                 for (units) |unit| {
                     try validateHierarchyNavigationUnitDescriptor(alloc, navigation.parent_id, entry.name, unit);
                 }
-                legacy_units = units;
-                digest = try hierarchyNavigationArtifactDigestAlloc(alloc, units);
                 unit_count = std.math.cast(u32, units.len) orelse return error.QueryCandidateBudgetExceeded;
+                digest = try hierarchyNavigationArtifactDigestAlloc(alloc, units);
                 block_count = hierarchyNavigationBlockCount(unit_count);
             }
             errdefer alloc.free(digest);
-            try artifacts.append(alloc, .{
+            try artifacts.ensureUnusedCapacity(alloc, 1);
+            artifacts.appendAssumeCapacity(.{
                 .name = try alloc.dupe(u8, entry.name),
                 .generation = generation,
                 .digest = digest,
@@ -55665,6 +56339,7 @@ pub const DB = struct {
                     navigation.parent_id,
                     artifact,
                     block_index,
+                    cut,
                 );
                 defer freeDocumentExtractionUnitDescriptors(alloc, block_units);
                 var block_offset: usize = @intCast(ordinal - block_start);
@@ -55720,14 +56395,12 @@ pub const DB = struct {
 
         const page = try units.toOwnedSlice(alloc);
         units_owns_hits = false;
-        var page_initialized: usize = 0;
         errdefer {
-            for (page[0..page_initialized]) |*hit| hit.deinit(alloc);
+            for (page) |*hit| hit.deinit(alloc);
             if (page.len > 0) alloc.free(page);
         }
         if (!req.include_stored) {
-            page_initialized = page.len;
-            try self.ensureHierarchyNavigationArtifactsStillPublished(
+            if (cut == null) try self.ensureHierarchyNavigationArtifactsStillPublished(
                 alloc,
                 navigation.parent_id,
                 artifacts.items,
@@ -55742,12 +56415,11 @@ pub const DB = struct {
             };
         }
         for (page) |*hit| {
-            page_initialized += 1;
             const artifact_ref = hit.artifact_ref orelse return error.InvalidDocumentExtractionState;
             const unit_id = artifact_ref.unit_id orelse return error.InvalidDocumentExtractionState;
             const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, artifact_ref.document_id, artifact_ref.name, unit_id);
             defer alloc.free(unit_key);
-            const stored = try self.core.getStoreValue(alloc, unit_key) orelse {
+            const stored = try self.hierarchyStoreValue(alloc, unit_key, cut) orelse {
                 if (req.defer_hierarchy_child_hydration) continue;
                 return error.InvalidDocumentExtractionState;
             };
@@ -55961,6 +56633,7 @@ pub const DB = struct {
             .fuse_named_sets = fuseNamedSetsCallback,
             .resolve_hits_to_doc_set = resolveSearchHitsToDocSetCallback,
             .attach_graph_results = attachGraphResultsCallback,
+            .search_graph = searchGraphRetrieverCallback,
         };
         var attempt = db_query_search.searchComposed(alloc, req, executor);
         if (hybrid.accepted_batch and !hybrid.cutMatches("fusion")) {
@@ -56479,7 +57152,7 @@ pub const DB = struct {
         if (existing_json.len == 0) {
             return try std.json.Stringify.valueAlloc(alloc, addition, .{});
         }
-        const existing = try std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, existing_json, .{});
+        const existing = try std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, existing_json, .{ .parse_numbers = false });
         var items = std.json.Array.init(arena_alloc);
         try items.ensureTotalCapacity(2);
         items.appendAssumeCapacity(existing);
@@ -56622,6 +57295,19 @@ pub const DB = struct {
         };
     }
 
+    // A policy is injected as the last conjunct. Preserve that shape so the
+    // residual verifier can restrict visibility before evaluating user clauses.
+    fn combineLogicalFilterWithPolicy(a: Allocator, req: types.SearchRequest, logical: types.TextQuery) !?[]const u8 {
+        const user = (try db_query_search.stripInjectedPolicyAlloc(a, req.filter_query_json, req.authorization_filter_query_json)) orelse return null;
+        var budget = ChunkBoolFilterLoweringBudget{};
+        const lowered = lowerTextQueryToStoredPatternValueAlloc(a, logical, 0, &budget) catch |err| switch (err) {
+            error.UnsupportedQueryRequest => return null,
+            else => return err,
+        };
+        const filter = try combineStoredPatternJsonAlloc(a, a, user, lowered, .conjuncts);
+        return try std.fmt.allocPrint(a, "{{\"conjuncts\":[{s},{s}]}}", .{ filter, req.authorization_filter_query_json });
+    }
+
     fn searchLogicalValuesWithoutTextIndex(self: *DB, alloc: Allocator, req: types.SearchRequest, query: types.TextQuery) !types.SearchResult {
         const values = @import("../../search/value_query.zig");
         if (!req.value_search_execution.allow_scan) return error.ValueSearchRequiresScan;
@@ -56632,8 +57318,25 @@ pub const DB = struct {
         if (req.filter_text) |filter| must[1] = filter;
         const must_not = try preparation.allocator().alloc(types.TextQuery, if (req.exclusion_text != null) 1 else 0);
         if (req.exclusion_text) |filter| must_not[0] = filter;
-        var tree = try values.Tree.prepare(preparation.allocator(), types.TextQuery{ .bool_query = .{ .must = must, .must_not = must_not } });
-        if (req.profile) if (req.value_search_work) |work| try recordLogicalScanPlans(alloc, work, query);
+        const logical_query: types.TextQuery = .{ .bool_query = .{ .must = must, .must_not = must_not } };
+        var tree = try values.Tree.prepare(preparation.allocator(), logical_query);
+        if (req.profile) if (req.value_search_work) |work| try recordLogicalScanPlans(alloc, work, logical_query, null);
+        if (req.authorization_filter_query_json.len != 0 and
+            (req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0))
+        combine: {
+            // This path has no text index. Resolve the logical query and row
+            // policy in the same stored read before the exact page is selected.
+            const a = preparation.allocator();
+            const filter = (try combineLogicalFilterWithPolicy(a, req, logical_query)) orelse break :combine;
+            var scoped = req;
+            scoped.full_text = null;
+            scoped.filter_text = null;
+            scoped.exclusion_text = null;
+            scoped.query = .{ .match_all = {} };
+            scoped.filter_query_json = filter;
+            scoped.parsed_filter = null;
+            return self.searchMatchAll(alloc, scoped);
+        }
 
         const Scan = struct {
             db: *DB,
@@ -56794,6 +57497,41 @@ pub const DB = struct {
             if (lifted_bool_filter.exclusion_query_json) |json| execution_req.exclusion_query_json = json;
             if (execution_req.filter_text != null) execution_req.filter_text = null;
             if (execution_req.exclusion_text != null) execution_req.exclusion_text = null;
+        }
+        // Keep retrieval and its index domain intact. An independent logical
+        // filter would otherwise read the candidates before the policy verifier
+        // reads the very same rows, exhausting a one-pass document budget.
+        var policy_arena = std.heap.ArenaAllocator.init(alloc);
+        defer policy_arena.deinit();
+        if (!suppress_text_doc_num_filter and !execution_req.require_algebraic_filter_resolution and
+            execution_req.resolved_text_doc_filter == null and execution_req.authorization_filter_query_json.len != 0 and
+            (execution_req.order_by.len != 0 or execution_req.search_after.len != 0 or execution_req.search_before.len != 0) and
+            execution_req.value_search_execution.allow_scan)
+        {
+            if (execution_req.filter_text) |logical| {
+                const scan_index = blk: {
+                    if (!textQueryHasLogicalValues(logical)) break :blk null;
+                    const entry = (try db_query_search.resolveFilterTextIndexEntry(
+                        .{ .ctx = self, .text_index_entry = textIndexEntryCallback },
+                        execution_req.primary_text_index_name,
+                        execution_req.index_name,
+                    )) orelse break :blk null;
+                    entry.lockAnalysisShared();
+                    defer entry.unlockAnalysisShared();
+                    const scratch = @import("../../sql/memory_budget.zig").reclaimingAllocator(alloc);
+                    break :blk if (try logicalFilterRequiresStoredScan(scratch, logical, entry)) entry.config.name else null;
+                };
+                if (scan_index) |index_name| {
+                    if (try combineLogicalFilterWithPolicy(policy_arena.allocator(), execution_req, logical)) |combined| {
+                        execution_req.filter_query_json = combined;
+                        if (execution_req.profile) if (execution_req.value_search_work) |work| {
+                            try recordLogicalScanPlans(alloc, work, logical, index_name);
+                        };
+                        execution_req.filter_text = null;
+                        execution_req.parsed_filter = null;
+                    }
+                }
+            }
         }
         const maybe_resolved_text_filter = if (suppress_text_doc_num_filter)
             null
@@ -57288,6 +58026,17 @@ pub const DB = struct {
         return try self.fuseNamedSets(alloc, req, named_sets);
     }
 
+    fn searchGraphRetrieverCallback(
+        ctx: ?*anyopaque,
+        alloc: Allocator,
+        req: types.SearchRequest,
+        query: graph_query_mod.GraphQuery,
+        base_hits: []const types.SearchHit,
+    ) anyerror!types.SearchResult {
+        const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+        return try self.searchGraph(alloc, req, query, base_hits);
+    }
+
     fn attachGraphResultsCallback(
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -57551,6 +58300,7 @@ pub const DB = struct {
         alloc: Allocator,
         generation: ?u64,
         control: db_query_search.QueryExecutionControl,
+        max_population: ?u64,
     ) anyerror!?db_query_search.PrimaryResidualPopulation {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
         try control.check();
@@ -57562,13 +58312,18 @@ pub const DB = struct {
             if (self.core.identity_visibility.live_generation != at) break :cached null;
             const scope = if (self.core.identity_visibility.live_set) |*value| value else break :cached null;
             if (scope.* == .all) break :cached null;
+            if (duration == 0) if (max_population) |maximum| {
+                if (scope.estimatedCardinality()) |count| {
+                    if (count > maximum) return error.ValueSearchLimitExceeded;
+                }
+            };
             break :cached try doc_set.cloneAlloc(alloc, scope);
         };
         if (cached) |value| {
             var scope = value;
             if (duration == 0) return .{ .rows = scope };
             defer scope.deinit(alloc);
-            return .{ .rows = try self.primaryResidualVisibleBatches(alloc, &scope, generation, duration, control) };
+            return .{ .rows = try self.primaryResidualVisibleBatches(alloc, &scope, generation, duration, control, max_population) };
         }
 
         const Scan = struct {
@@ -57583,6 +58338,7 @@ pub const DB = struct {
             keys: [64][]const u8 = undefined,
             count: usize = 0,
             complete_forward: bool = true,
+            remaining: ?u64,
             rows: @import("../../encoding/roaring.zig").RoaringBitmap,
             legacy: std.ArrayListUnmanaged([]const u8) = .empty,
 
@@ -57601,6 +58357,13 @@ pub const DB = struct {
                 return .@"continue";
             }
 
+            fn admit(state: *@This()) !void {
+                if (state.remaining) |*remaining| {
+                    if (remaining.* == 0) return error.ValueSearchLimitExceeded;
+                    remaining.* -= 1;
+                }
+            }
+
             fn flush(state: *@This()) !void {
                 if (state.count == 0) return;
                 try state.control.check();
@@ -57614,11 +58377,13 @@ pub const DB = struct {
                     const ordinal = forward orelse try doc_identity.lookupLiveOrdinalTxn(a, state.read, key);
                     if (ordinal) |id| if (try doc_identity.lookupStateTxn(state.read, id)) |identity| {
                         if (if (state.generation) |at| identity.isVisibleAt(at) else identity.isLive()) {
+                            if (state.remaining != null and !state.rows.contains(id)) try state.admit();
                             try state.rows.add(id);
                         } else state.complete_forward = false;
                         continue;
                     };
                     state.complete_forward = false;
+                    try state.admit();
                     const copy = try state.alloc.dupe(u8, key);
                     errdefer state.alloc.free(copy);
                     try state.legacy.append(state.alloc, copy);
@@ -57639,6 +58404,7 @@ pub const DB = struct {
             .duration = duration,
             .now = currentTimeNs(),
             .control = control,
+            .remaining = max_population,
             .batch = &batch_arena,
             .rows = .init(alloc),
         };
@@ -57674,6 +58440,7 @@ pub const DB = struct {
         generation: ?u64,
         duration: u64,
         control: db_query_search.QueryExecutionControl,
+        max_population: ?u64,
     ) !doc_set.ResolvedDocSet {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -57683,6 +58450,7 @@ pub const DB = struct {
         var visible = @import("../../encoding/roaring.zig").RoaringBitmap.init(alloc);
         errdefer visible.deinit();
         var iter = scope.ordinal_bitmap.iterator();
+        var remaining = max_population;
         while (true) {
             try control.check();
             _ = scratch.reset(.retain_capacity);
@@ -57696,6 +58464,10 @@ pub const DB = struct {
             const timestamps = try loadDocumentTimestampsMany(self, a, ids);
             for (ordinals[0..count], timestamps) |ordinal, ts| {
                 if (ts != null and ttl_mod.isExpired(ts.?, duration, now)) continue;
+                if (remaining) |*available| {
+                    if (available.* == 0) return error.ValueSearchLimitExceeded;
+                    available.* -= 1;
+                }
                 try visible.add(ordinal);
             }
         }
@@ -58479,7 +59251,7 @@ pub const DB = struct {
             req.filter_query_json.len > 0 and
             req.exclusion_query_json.len == 0)
         {
-            if (try db_query_search.exactStructuredFilterDocIdsAlloc(self.alloc, req.filter_query_json)) |doc_ids| {
+            if (try db_query_search.exactStructuredFilterDocIdsCachedAlloc(self.alloc, req.filter_query_json, req.parsed_filter)) |doc_ids| {
                 defer freeConstDocIds(self.alloc, doc_ids);
                 const resolved_filter = try self.alloc.create(doc_set.ResolvedDocFilter);
                 errdefer self.alloc.destroy(resolved_filter);
@@ -58533,10 +59305,11 @@ pub const DB = struct {
             for (filter_bindings.items) |existing| {
                 if (std.mem.eql(u8, existing.name, binding.name)) return error.InvalidArgument;
             }
-            var set = (try entry.index.docIdSetForFilterJsonWithBindingsAlloc(
+            var set = (try entry.index.docIdSetForFilterJsonWithBindingsCachedAlloc(
                 self.core.store,
                 binding.filter_query_json,
                 filter_bindings.items,
+                filter_predicate.lookup(req.parsed_filters, binding.filter_query_json),
             )) orelse {
                 entry.index.recordVectorFilterUnsupported(req.require_algebraic_filter_resolution);
                 self.recordUnsupportedDocSetFilterShape();
@@ -58552,7 +59325,7 @@ pub const DB = struct {
         }
 
         if (req.filter_query_json.len > 0) {
-            if (try entry.index.docIdSetForFilterJsonWithBindingsAlloc(self.core.store, req.filter_query_json, filter_bindings.items)) |set| {
+            if (try entry.index.docIdSetForFilterJsonWithBindingsCachedAlloc(self.core.store, req.filter_query_json, filter_bindings.items, req.parsed_filter)) |set| {
                 var owned_set = set;
                 defer owned_set.deinit(entry.index);
                 if (owned_set.include) |ids| {
@@ -58576,7 +59349,7 @@ pub const DB = struct {
             }
         }
         if (req.exclusion_query_json.len > 0) {
-            if (try entry.index.docIdSetForFilterJsonWithBindingsAlloc(self.core.store, req.exclusion_query_json, filter_bindings.items)) |set| {
+            if (try entry.index.docIdSetForFilterJsonWithBindingsCachedAlloc(self.core.store, req.exclusion_query_json, filter_bindings.items, req.parsed_exclusion)) |set| {
                 var owned_set = set;
                 defer owned_set.deinit(entry.index);
                 if (owned_set.include) |ids| {
@@ -58732,7 +59505,7 @@ pub const DB = struct {
                     resolved_bindings.items,
                 )
             else
-                try index.resolvedDocFilterForFilterJsonAtGenerationAlloc(self.core.store, req.filter_query_json, req.identity_read_generation)) orelse {
+                try index.resolvedDocFilterForFilterJsonAtGenerationCachedAlloc(self.core.store, req.filter_query_json, req.identity_read_generation, req.parsed_filter)) orelse {
                 filter.deinit(index.alloc);
                 return null;
             };
@@ -58759,7 +59532,7 @@ pub const DB = struct {
                     resolved_bindings.items,
                 )
             else
-                try index.resolvedDocFilterForFilterJsonAtGenerationAlloc(self.core.store, req.exclusion_query_json, req.identity_read_generation)) orelse {
+                try index.resolvedDocFilterForFilterJsonAtGenerationCachedAlloc(self.core.store, req.exclusion_query_json, req.identity_read_generation, req.parsed_exclusion)) orelse {
                 filter.deinit(index.alloc);
                 return null;
             };
@@ -60968,6 +61741,72 @@ pub const DB = struct {
         return out;
     }
 
+    /// Every document visible at `generation`, read from the identity
+    /// directory: the anchor relation of a MATCH over the whole table. It
+    /// stops before exceeding the anchors the request may still scan; the
+    /// matcher charges the anchors it receives.
+    fn enumerateVisibleDocIdsForGraphCallback(
+        ctx: ?*anyopaque,
+        alloc: Allocator,
+        request: *const types.SearchRequest,
+        budget: *graph_pattern_mod.WorkBudget,
+    ) anyerror![][]u8 {
+        const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+        const Scan = struct {
+            alloc: Allocator,
+            request: *const types.SearchRequest,
+            budget: *graph_pattern_mod.WorkBudget,
+            visited: usize = 0,
+            ordinals: std.ArrayListUnmanaged(doc_set.DocOrdinal) = .empty,
+
+            fn visit(raw: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+                const anchor_scan: *@This() = @ptrCast(@alignCast(raw.?));
+                if (anchor_scan.visited % 128 == 0) try db_query_search.checkSearchRequestDeadline(anchor_scan.request.*);
+                anchor_scan.visited += 1;
+                const state = try doc_identity.decodeOrdinalState(value);
+                if (!(if (anchor_scan.request.identity_read_generation) |at| state.isVisibleAt(at) else state.isLive())) return .@"continue";
+                if (anchor_scan.ordinals.items.len >= anchor_scan.budget.remaining_anchors) return anchor_scan.budget.exhaust(.scanned_anchors, anchor_scan.budget.max_anchors);
+                const ordinal = internal_keys.parseIdentityOrdinalKey(key, internal_keys.identity_ordinal_state_kind) orelse return error.InvalidDocIdentity;
+                try anchor_scan.ordinals.append(anchor_scan.alloc, ordinal);
+                return .@"continue";
+            }
+        };
+        var anchor_scan = Scan{ .alloc = alloc, .request = request, .budget = budget };
+        defer anchor_scan.ordinals.deinit(alloc);
+        const lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind };
+        const upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind + 1 };
+        // The search lease holds the generation across the range scan and
+        // point lookups. Release the cursor before opening the point probe.
+        {
+            var scan_txn = try self.core.store.beginCurrentScanTxn();
+            defer scan_txn.abort();
+            try self.core.store.scanReadTxnWithContext(&scan_txn, &lower, &upper, .{}, &anchor_scan, Scan.visit);
+        }
+        var txn = try self.core.store.beginProbeTxn();
+        defer txn.abort();
+        var out = std.ArrayListUnmanaged([]u8).empty;
+        errdefer {
+            for (out.items) |id| alloc.free(id);
+            out.deinit(alloc);
+        }
+        try out.ensureTotalCapacity(alloc, anchor_scan.ordinals.items.len);
+        const duration = ttlDurationNs(self);
+        const now = currentTimeNs();
+        for (anchor_scan.ordinals.items, 0..) |ordinal, i| {
+            if (i % 128 == 0) try db_query_search.checkSearchRequestDeadline(request.*);
+            const id = (try doc_identity.lookupDocIdTxn(alloc, &txn, ordinal)) orelse return error.InvalidDocIdentity;
+            errdefer alloc.free(id);
+            if (duration != 0 and !internal_keys.isInternalUserKey(id)) {
+                if (try lookupSnapshotTtlTimestamp(alloc, id, &txn)) |ts| if (ttl_mod.isExpired(ts, duration, now)) {
+                    alloc.free(id);
+                    continue;
+                };
+            }
+            out.appendAssumeCapacity(id);
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
     fn executeSingleGraphQueryWithSetsCallback(
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -61037,6 +61876,7 @@ pub const DB = struct {
             .load_projected_document = loadPatternProjectedDocumentCallback,
             .load_projected_documents = loadPatternProjectedDocumentsCallback,
             .resolve_doc_set_doc_ids = resolveDocSetDocIdsForGraphCallback,
+            .enumerate_visible_doc_ids = enumerateVisibleDocIdsForGraphCallback,
             .lookup_doc_ordinal = lookupLiveDocOrdinalNoLockCallback,
             .filter_keys = filterGraphKeysCallback,
         }, budgets);
@@ -61541,7 +62381,7 @@ pub const DB = struct {
                     if (source.mapping.node_model == .external) break true;
                 } else false,
                 .node_filter = node_filter,
-                .prepared_filters = db_query_graph.PreparedPatternFilterCache.init(alloc),
+                .prepared_filters = db_query_graph.PreparedPatternFilterCache.initParsed(alloc, req.parsed_filters),
             };
         }
 
@@ -62169,6 +63009,41 @@ pub const DB = struct {
         return try filterExpiredSearchResult(self, alloc, raw);
     }
 
+    /// `_hierarchy` (`hierarchy_graph.zig`): the built-in graph of
+    /// derivations, run by the ordinary graph engine over an edge source read
+    /// from the navigation scans. Artifact nodes are admitted with their
+    /// source document.
+    fn executeHierarchyGraphQuery(
+        self: *DB,
+        alloc: Allocator,
+        graph_query: graph_query_mod.GraphQuery,
+        start_key_refs: []const []const u8,
+        target_keys: [][]u8,
+        admission: ?NodeAdmission,
+        work_budget: ?*graph_pattern_mod.WorkBudget,
+        scope: graph_query_mod.ExecutionScope,
+    ) !graph_query_mod.GraphQueryResult {
+        var resolved_query = graph_query;
+        if (graph_query.target_nodes != null) {
+            resolved_query.target_nodes = .{ .keys = try castOwnedKeysToConst(alloc, target_keys) };
+        }
+        defer if (graph_query.target_nodes != null) switch (resolved_query.target_nodes.?) {
+            .keys => |owned| alloc.free(owned),
+            .identities, .result_ref => unreachable,
+        };
+        var source = HierarchyGraphSource.init(self, alloc, .{});
+        defer source.deinit();
+        var source_admission: ?hierarchy_graph.SourceDocumentAdmission = if (admission) |inner| .{ .inner = inner } else null;
+        var graph_engine = graph_query_mod.GraphQueryEngine{
+            .alloc = alloc,
+            .node_admission = if (source_admission) |*value| value.iface() else null,
+            .work_budget = work_budget,
+            .ttl_now_ns = scope.ttl_now_ns,
+            .scope = scope,
+        };
+        return try graph_engine.executeWithEdgeReaders(source.readers(), resolved_query, start_key_refs);
+    }
+
     fn executeGraphQueryWithTargets(
         self: *DB,
         alloc: Allocator,
@@ -62178,6 +63053,9 @@ pub const DB = struct {
         work_budget: ?*graph_pattern_mod.WorkBudget,
         scope: graph_query_mod.ExecutionScope,
     ) !graph_query_mod.GraphQueryResult {
+        if (hierarchy_graph.isIndex(graph_query.index_name)) {
+            return try self.executeHierarchyGraphQuery(alloc, graph_query, start_key_refs, target_keys, null, work_budget, scope);
+        }
         const entry = self.core.graphIndex(graph_query.index_name) orelse {
             try self.failIfIndexQuarantined(graph_query.index_name);
             return error.IndexNotFound;
@@ -62218,6 +63096,9 @@ pub const DB = struct {
         scope: graph_query_mod.ExecutionScope,
     ) !graph_query_mod.GraphQueryResult {
         try self.requireGraphEndpointCleanupReady();
+        if (hierarchy_graph.isIndex(graph_query.index_name)) {
+            return try self.executeHierarchyGraphQuery(alloc, graph_query, start_key_refs, target_keys, admission, work_budget, scope);
+        }
         const entry = self.core.graphIndex(graph_query.index_name) orelse {
             try self.failIfIndexQuarantined(graph_query.index_name);
             return error.IndexNotFound;
@@ -64928,26 +65809,36 @@ test "db artifact member navigation reads selected logical chunks without whole-
         try std.testing.expectEqualStrings(if (preserve) "{\"n\":1.2500}" else "{\"n\":1.25}", members.hits[0].stored_data.?);
         try std.testing.expectEqualStrings(if (preserve) "{\"$\":9007199254740993.0}" else "{\"$\":9007199254740992}", members.hits[1].stored_data.?);
     }
-    const page1 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, null, 1);
+    const page1 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, null, 1, null);
     defer freeOwnedKeySlice(a, page1);
     try std.testing.expectEqual(@as(usize, 1), page1.len);
     try std.testing.expectEqualStrings(first, page1[0]);
-    const page2 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page1[0], 1);
+    const page2 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page1[0], 1, null);
     defer freeOwnedKeySlice(a, page2);
     try std.testing.expectEqual(@as(usize, 1), page2.len);
     try std.testing.expectEqualStrings(second, page2[0]);
-    const page3 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page2[0], 1);
+    const page3 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page2[0], 1, null);
     defer freeOwnedKeySlice(a, page3);
     try std.testing.expectEqual(@as(usize, 1), page3.len);
     try std.testing.expectEqualStrings(third, page3[0]);
-    const end = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page3[0], 1);
+    const end = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page3[0], 1, null);
     defer freeOwnedKeySlice(a, end);
     try std.testing.expectEqual(@as(usize, 0), end.len);
-    const empty = try db.artifactMemberKeysPage(a, .{}, "pending", "chunks", .chunk, prefix, null, 1);
+    const empty = try db.artifactMemberKeysPage(a, .{}, "pending", "chunks", .chunk, prefix, null, 1, null);
     defer freeOwnedKeySlice(a, empty);
     try std.testing.expectEqual(@as(usize, 0), empty.len);
-    try std.testing.expectError(error.Timeout, db.artifactMemberKeysPage(a, .{ .execution_deadline_ns = 0 }, "parent", "chunks", .chunk, prefix, null, 1));
-    try std.testing.expectError(error.InvalidQueryRequest, db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, prefix, 1));
+    try std.testing.expectError(error.Timeout, db.artifactMemberKeysPage(a, .{ .execution_deadline_ns = 0 }, "parent", "chunks", .chunk, prefix, null, 1, null));
+    try std.testing.expectError(error.InvalidQueryRequest, db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, prefix, 1, null));
+    const unit_key = try internal_keys.documentUnitChunkArtifactKeyAlloc(a, "parent", "chunks", "p2", 0);
+    defer a.free(unit_key);
+    try db.core.store.put(unit_key, "unit");
+    const direct = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, null, 10, .{ .unit_id = null });
+    defer freeOwnedKeySlice(a, direct);
+    try std.testing.expectEqual(@as(usize, 3), direct.len);
+    const scoped = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, null, 10, .{ .unit_id = "p2" });
+    defer freeOwnedKeySlice(a, scoped);
+    try std.testing.expectEqual(@as(usize, 1), scoped.len);
+    try std.testing.expectEqualStrings(unit_key, scoped[0]);
 }
 
 test "db member literal uses a sealed substring generation and declines a stale source frontier" {
@@ -66156,6 +67047,7 @@ fn hierarchyNavigationArtifactBlockUnitsAlloc(
     parent_id: []const u8,
     artifact: HierarchyNavigationArtifact,
     block_index: u32,
+    cut: ?*DB.CypherPinnedSnapshot,
 ) ![]DocumentExtractionUnitDescriptor {
     if (block_index >= artifact.block_count or artifact.block_size != hierarchy_navigation_block_size) {
         return error.InvalidDocumentExtractionState;
@@ -66176,8 +67068,10 @@ fn hierarchyNavigationArtifactBlockUnitsAlloc(
             alloc.free(out);
         }
         for (legacy[block_start .. block_start + expected_len], 0..) |descriptor, i| {
+            const key = try alloc.dupe(u8, descriptor.key);
+            errdefer alloc.free(key);
             out[i] = .{
-                .key = try alloc.dupe(u8, descriptor.key),
+                .key = key,
                 .fingerprint = try alloc.dupe(u8, descriptor.fingerprint),
             };
             initialized += 1;
@@ -66191,7 +67085,7 @@ fn hierarchyNavigationArtifactBlockUnitsAlloc(
             block_index,
         );
         defer alloc.free(block_key);
-        const raw = try self.core.getStoreValue(alloc, block_key) orelse
+        const raw = try self.hierarchyStoreValue(alloc, block_key, cut) orelse
             return error.InvalidDocumentExtractionState;
         defer alloc.free(raw);
         break :blk try hierarchyNavigationBlockUnitsAlloc(alloc, raw, block_index, expected_len);
@@ -72035,7 +72929,8 @@ fn materializeGraphSourceArtifactRestorePage(
         .key_count = prior_key_count,
         .manifest_bytes = prior_manifest_bytes,
     };
-    if (!graphArtifactSourceConsumesRef(index_manager, source, artifact_ref)) return .{
+    if (!graphArtifactSourceConsumesRef(index_manager, source, artifact_ref) or
+        !try local_mutation.graphSourceHasLiveGroupUnit(alloc, store, artifact_ref.document_id)) return .{
         .next_item_offset = null,
         .next_segment_index = segment_index,
         .key_count = prior_key_count,
@@ -72354,14 +73249,12 @@ const GeneratedEnrichmentNameLookup = execution_resources.GeneratedEnrichmentNam
 
 const artifactSourcesContainGeneratedEnrichment = local_mutation.artifactSourcesContainGeneratedEnrichment;
 
-const collectManagedIndexCandidates = local_mutation.collectManagedIndexCandidates;
-
 fn collectManagedSyncTargets(
     alloc: Allocator,
     index_manager: *index_manager_mod.IndexManager,
     batch: derived_types.DerivedBatch,
 ) !ManagedSyncTargets {
-    return collectManagedSyncTargetsWithGeneratedSource(alloc, index_manager, batch, batchContainsSourceUpsert(batch) and index_manager.hasGeneratedEnrichmentTargets());
+    return collectManagedSyncTargetsWithGeneratedSource(alloc, index_manager, batch, null);
 }
 
 const collectManagedSyncTargetsWithGeneratedSource = local_mutation.collectManagedSyncTargetsWithGeneratedSource;
@@ -72379,13 +73272,6 @@ const managedIndexBatchServingSetEffect = local_mutation.managedIndexBatchServin
 const managedIndexRecordServingSetEffect = local_mutation.managedIndexRecordServingSetEffect;
 
 const replayRecordHasTargetHint = local_mutation.replayRecordHasTargetHint;
-
-fn batchContainsSourceUpsert(batch: derived_types.DerivedBatch) bool {
-    for (batch.documents) |doc| {
-        if (doc.action == .upsert) return true;
-    }
-    return false;
-}
 
 const appendOwnedManagedIndexName = local_mutation.appendOwnedManagedIndexName;
 
@@ -72447,6 +73333,19 @@ fn applyDerivedBatchToIndexReplay(ctx_ptr: *anyopaque, batch: derived_types.Deri
                 return error.ArtifactRepairRequired;
             return error.ReplayDocumentNotVisible;
         } else return err,
+        error.VectorBlockPayloadChecksumMismatch, error.VectorBlockResidualChecksumMismatch => {
+            if (index_ref.kind != .dense_vector or builtin.os.tag == .freestanding) return err;
+            // Persist a blocking repair before letting owner open proceed.
+            // The failing journal record retains its original replay boundary.
+            const cfg = self.core.index_manager.get(index_ref.name) orelse return error.NotFound;
+            _ = try self.ensureAutomaticDenseGenerationRepairIntent(
+                self.alloc,
+                cfg.*,
+                .projection_generation_invalid,
+                @errorName(err),
+            );
+            return error.ArtifactRepairRequired;
+        },
         error.ArtifactRepairRequired => if (index_ref.kind == .dense_vector) {
             try self.markDenseReplayArtifactCoverageRepairRequired(self.alloc, index_ref.name);
             return err;
@@ -94903,6 +95802,165 @@ test "db member-mode chunk hits apply query.bool.filter/must_not doc_id against 
     for (excluded.hits) |hit| try std.testing.expectEqualStrings("doc:drop", hit.artifact_ref.?.document_id);
 }
 
+test "db query.bool.filter reachable and similar membership predicates lower to doc_id" {
+    const alloc = std.testing.allocator;
+
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+
+    var db = try DB.open(alloc, std.mem.span(path), .{});
+    defer db.close();
+
+    try db.addIndex(.{ .name = "cites", .kind = .graph, .config_json = "{}" });
+    try db.addIndex(.{
+        .name = "dv_v1",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\"}",
+    });
+    try db.batch(.{
+        .writes = &.{
+            .{ .key = "doc:a", .value = "{\"embedding\":[1,0]}" },
+            .{ .key = "doc:b", .value = "{\"embedding\":[1,0.1]}" },
+            .{ .key = "doc:c", .value = "{\"embedding\":[1,0]}" },
+            .{ .key = "doc:d", .value = "{\"embedding\":[5,5]}" },
+        },
+        .graph_writes = &.{
+            .{ .index_name = "cites", .source = "doc:a", .target = "doc:b", .edge_type = "cites", .edge_id = "ab", .owner_document = "doc:a", .weight = 1, .metadata_json = "{}" },
+            .{ .index_name = "cites", .source = "doc:b", .target = "doc:c", .edge_type = "cites", .edge_id = "bc", .owner_document = "doc:b", .weight = 1, .metadata_json = "{}" },
+        },
+        .sync_level = .full_index,
+    });
+    try db.runUntilIdle();
+
+    // reachable: out, depth 1 from a reaches only b.
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"re\u0061chable":{"index":"cites","start":{"keys":["doc:a"]},"edge_types":["cites"],"max_depth":1}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+        try std.testing.expectEqualStrings("doc:b", result.hits[0].id);
+    }
+
+    // reachable: out, depth 2 reaches b and c, but not a (start excluded by
+    // default) and not d (unconnected).
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"reachable":{"index":"cites","start":{"keys":["doc:a"]},"edge_types":["cites"],"max_depth":2}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 2), result.total_hits);
+        var seen_b = false;
+        var seen_c = false;
+        for (result.hits) |hit| {
+            if (std.mem.eql(u8, hit.id, "doc:b")) seen_b = true;
+            if (std.mem.eql(u8, hit.id, "doc:c")) seen_c = true;
+        }
+        try std.testing.expect(seen_b and seen_c);
+    }
+
+    // include_start folds the start key itself into the match set.
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"reachable":{"index":"cites","start":{"keys":["doc:a"]},"edge_types":["cites"],"max_depth":1,"include_start":true}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 2), result.total_hits);
+    }
+
+    // reachable: in-direction from c reaches b at depth 1, a at depth 2.
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"reachable":{"index":"cites","start":{"keys":["doc:c"]},"direction":"in","max_depth":2}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 2), result.total_hits);
+    }
+
+    // reachable: an unreachable start lowers to match_none, not an error.
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"reachable":{"index":"cites","start":{"keys":["doc:d"]},"edge_types":["cites"],"max_depth":2}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 0), result.total_hits);
+    }
+
+    // similar: strict range around [1,0] in l2_squared space catches a and
+    // c (distance 0) and b (distance 0.01) under max_distance 0.05, but
+    // never d (distance 41).
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"simil\u0061r":{"index":"dv_v1","vector":[1,0],"max_distance":0.05}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 3), result.total_hits);
+        for (result.hits) |hit| try std.testing.expect(!std.mem.eql(u8, hit.id, "doc:d"));
+    }
+
+    // similar: a tighter bound excludes b too, keeping only the exact
+    // matches (strict `<`, so a value exactly equal to max_distance would
+    // also be excluded, but none of these fixtures hit that edge exactly).
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"similar":{"index":"dv_v1","vector":[1,0],"max_distance":0.005}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 2), result.total_hits);
+        for (result.hits) |hit| try std.testing.expect(!std.mem.eql(u8, hit.id, "doc:b") and !std.mem.eql(u8, hit.id, "doc:d"));
+    }
+
+    // similar: a vanishing bound matches nothing, lowering to match_none.
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"similar":{"index":"dv_v1","vector":[100,100],"max_distance":0.0001}}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 0), result.total_hits);
+    }
+
+    // similar: storage never resolves `text`; without an admission-time
+    // embedder it fails closed instead of matching nothing.
+    {
+        try std.testing.expectError(error.UnsupportedQueryRequest, db.search(alloc, .{
+            .filter_query_json =
+            \\{"similar":{"index":"dv_v1","text":"irrelevant","max_distance":0.05}}
+            ,
+        }));
+    }
+
+    // Both predicates compose under query.bool via conjuncts/must_not: must
+    // be similar to [1,0] AND reachable from a within depth 2.
+    {
+        var result = try db.search(alloc, .{
+            .filter_query_json =
+            \\{"conjuncts":[{"similar":{"index":"dv_v1","vector":[1,0],"max_distance":0.05}},{"reachable":{"index":"cites","start":{"keys":["doc:a"]},"edge_types":["cites"],"max_depth":2}}]}
+            ,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(u32, 2), result.total_hits);
+        for (result.hits) |hit| try std.testing.expect(!std.mem.eql(u8, hit.id, "doc:d") and !std.mem.eql(u8, hit.id, "doc:a"));
+    }
+}
+
 test "db member-mode chunk hits apply filter_query/exclusion_query against the parent row on the dense arm (issue #931)" {
     const alloc = std.testing.allocator;
 
@@ -100719,6 +101777,197 @@ test "db hierarchy navigation seeks only the descriptor blocks needed by the pag
         .include_all_fields = false,
         .fields = &.{},
     }));
+}
+
+/// Test fixtures shared by DB and C API tests.
+pub const testing_fixtures = if (@import("builtin").is_test) struct {
+    /// Publishes `count` extracted units (`page:1`..) for `source` under the
+    /// document-extraction artifact `artifact`, as one navigation block.
+    pub fn installDocumentUnits(db: *DB, alloc: Allocator, source: []const u8, artifact: []const u8, count: u32) !void {
+        const descriptors = try alloc.alloc(DocumentExtractionUnitDescriptor, count);
+        var initialized: usize = 0;
+        defer {
+            for (descriptors[0..initialized]) |descriptor| {
+                alloc.free(@constCast(descriptor.key));
+                alloc.free(@constCast(descriptor.fingerprint));
+            }
+            alloc.free(descriptors);
+        }
+        for (descriptors, 0..) |*descriptor, ordinal| {
+            const unit_id = try std.fmt.allocPrint(alloc, "page:{d}", .{ordinal + 1});
+            defer alloc.free(unit_id);
+            descriptor.* = .{
+                .key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, source, artifact, unit_id),
+                .fingerprint = try std.fmt.allocPrint(alloc, "fingerprint-{d}", .{ordinal + 1}),
+            };
+            initialized += 1;
+            const payload = try std.fmt.allocPrint(alloc, "{{\"_artifact_unit_fingerprint\":\"fingerprint-{d}\",\"unit_type\":\"page\",\"page\":{d}}}", .{ ordinal + 1, ordinal + 1 });
+            defer alloc.free(payload);
+            try db.core.store.put(descriptor.key, payload);
+        }
+        const manifest_key = try internal_keys.artifactNamedPrefixAlloc(alloc, source, "asset", artifact);
+        defer alloc.free(manifest_key);
+        try db.core.store.put(
+            manifest_key,
+            "{\"artifact_type\":\"document_units\",\"generation\":1," ++
+                "\"merge_plan\":{\"from_generation\":0,\"to_generation\":1,\"status\":\"converged\"}}",
+        );
+        const digest = try hierarchyNavigationArtifactDigestAlloc(alloc, descriptors);
+        defer alloc.free(digest);
+        const summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, source, artifact);
+        defer alloc.free(summary_key);
+        const block_count = hierarchyNavigationBlockCount(count);
+        const summary = try hierarchyNavigationSummaryValueAlloc(alloc, 1, digest, count, block_count);
+        defer alloc.free(summary);
+        try db.core.store.put(summary_key, summary);
+        var block: u32 = 0;
+        while (block < block_count) : (block += 1) {
+            const first = block * hierarchy_navigation_block_size;
+            const last = @min(count, first + hierarchy_navigation_block_size);
+            const block_key = try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, source, artifact, block);
+            defer alloc.free(block_key);
+            const value = try hierarchyNavigationBlockValueAlloc(alloc, block, descriptors[first..last]);
+            defer alloc.free(value);
+            try db.core.store.put(block_key, value);
+        }
+    }
+} else struct {};
+
+test "db _hierarchy graph traverses _contains edges in position order with edge properties" {
+    const alloc = std.testing.allocator;
+
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+
+    var db = try DB.open(alloc, std.mem.span(path), .{});
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "document_units_v1",
+        .kind = .asset,
+        .field = "url",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+    });
+    try db.batch(.{
+        .writes = &.{
+            .{ .key = "doc:h", .value = "{\"title\":\"report\"}" },
+            .{ .key = "doc:empty", .value = "{\"title\":\"no units\"}" },
+        },
+        .sync_level = .write,
+    });
+
+    try testing_fixtures.installDocumentUnits(&db, alloc, "doc:h", "document_units_v1", 3);
+
+    const children = [_]types.NamedGraphQuery{.{ .name = "units", .query = .{
+        .query_type = .traverse,
+        .index_name = "_hierarchy",
+        .start_nodes = .{ .keys = &.{"doc:h"} },
+        .params = .{ .edge_types = &.{"_contains"}, .max_depth = 1, .max_results = 10 },
+    } }};
+    var out = try db.search(alloc, .{ .graph_queries = &children, .limit = 0 });
+    defer out.deinit();
+    const units = out.graph_results[0].nodes;
+    try std.testing.expectEqual(@as(usize, 3), units.len);
+    for (units, 1..) |node, page| {
+        var ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, node.key)).?;
+        defer ref.deinit(alloc);
+        const expected = try std.fmt.allocPrint(alloc, "page:{d}", .{page});
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, ref.unit_id.?);
+        try std.testing.expectEqualStrings("doc:h", ref.document_id);
+    }
+
+    // The reverse edge leads back to the source.
+    const parents = [_]types.NamedGraphQuery{.{ .name = "parent", .query = .{
+        .query_type = .neighbors,
+        .index_name = "_hierarchy",
+        .start_nodes = .{ .keys = &.{units[1].key} },
+        .params = .{ .direction = .in, .max_results = 10 },
+    } }};
+    var up = try db.search(alloc, .{ .graph_queries = &parents, .limit = 0 });
+    defer up.deinit();
+    try std.testing.expectEqual(@as(usize, 1), up.graph_results[0].nodes.len);
+    try std.testing.expectEqualStrings("doc:h", up.graph_results[0].nodes[0].key);
+
+    try db.batch(.{ .writes = &.{.{ .key = "af1:report", .value = "{}" }}, .sync_level = .write });
+    try testing_fixtures.installDocumentUnits(&db, alloc, "af1:report", "document_units_v1", 1);
+
+    // Republish between capture and traversal. Each reader sees its own revision.
+    var fence = (try db.tryStatementReadFence()) orelse return error.CypherSnapshotNotReady;
+    defer fence.release();
+    var cut = try db.captureCypherSelectedSnapshot(alloc, &fence, &.{"_hierarchy"}, 1, .{});
+    defer cut.deinit();
+    fence.release();
+    try testing_fixtures.installDocumentUnits(&db, alloc, "doc:h", "document_units_v1", 1);
+    var pinned = try db.graphEdgesForCypherPinnedSnapshot(alloc, &cut, "_hierarchy", "doc:h", &.{}, .out, null, .{ .max_edges = 10, .max_owned_bytes = 1 << 20 });
+    defer pinned.deinit(alloc);
+    var prefixed = try db.graphEdgesForCypherPinnedSnapshot(alloc, &cut, "_hierarchy", "af1:report", &.{}, .out, null, .{ .max_edges = 10, .max_owned_bytes = 1 << 20 });
+    defer prefixed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), prefixed.edges.len);
+    try std.testing.expectEqual(@as(usize, 3), pinned.edges.len);
+    var current = try db.search(alloc, .{ .graph_queries = &children, .limit = 0 });
+    defer current.deinit();
+    try std.testing.expectEqual(@as(usize, 1), current.graph_results[0].nodes.len);
+    try testing_fixtures.installDocumentUnits(&db, alloc, "doc:h", "document_units_v1", 3);
+
+    // Edges carry the child's navigation position and source revision, and
+    // the same edge is seen from either end.
+    db.core.lockApplyShared();
+    defer db.core.unlockApplyShared();
+    var source = HierarchyGraphSource.init(&db, alloc, .{});
+    defer source.deinit();
+    const out_edges = try source.edgesAlloc(alloc, "doc:h", &.{}, .out, 100, 1 << 20);
+    defer graph_mod.GraphIndex.freeEdges(alloc, out_edges);
+    try std.testing.expectEqual(@as(usize, 3), out_edges.len);
+    var previous: []const u8 = "";
+    for (out_edges) |edge| {
+        try std.testing.expectEqualStrings("_contains", edge.edge_type);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, edge.metadata, .{});
+        defer parsed.deinit();
+        const position = parsed.value.object.get("position").?.string;
+        try std.testing.expect(std.mem.order(u8, previous, position) == .lt);
+        previous = position;
+        try std.testing.expect(std.mem.startsWith(u8, parsed.value.object.get("revision").?.string, "source@"));
+        try std.testing.expectEqualStrings("document_units_v1", parsed.value.object.get("artifact").?.string);
+    }
+    const in_edges = try source.edgesAlloc(alloc, out_edges[2].target, &.{"_contains"}, .in, 100, 1 << 20);
+    defer graph_mod.GraphIndex.freeEdges(alloc, in_edges);
+    try std.testing.expectEqual(@as(usize, 1), in_edges.len);
+    try std.testing.expectEqualStrings(out_edges[2].metadata, in_edges[0].metadata);
+    const other_type = try source.edgesAlloc(alloc, "doc:h", &.{"cites"}, .out, 100, 1 << 20);
+    defer graph_mod.GraphIndex.freeEdges(alloc, other_type);
+    try std.testing.expectEqual(@as(usize, 0), other_type.len);
+    const none = try source.edgesAlloc(alloc, "doc:empty", &.{}, .both, 100, 1 << 20);
+    defer graph_mod.GraphIndex.freeEdges(alloc, none);
+    try std.testing.expectEqual(@as(usize, 0), none.len);
+    try std.testing.expectError(error.GraphExploredEdgesBudgetExceeded, source.edgesAlloc(alloc, "doc:h", &.{}, .out, 2, 1 << 20));
+
+    var stream = try source.readers().traversal.openEdgeStream(alloc, "doc:h", &.{}, .out);
+    defer stream.deinit();
+    for (out_edges) |expected| {
+        const batch = (try stream.next(1, 1 << 20)).?;
+        defer graph_mod.GraphIndex.freeEdges(alloc, batch);
+        try std.testing.expectEqual(@as(usize, 1), batch.len);
+        try std.testing.expectEqualStrings(expected.target, batch[0].target);
+    }
+    try std.testing.expect((try stream.next(1, 1 << 20)) == null);
+
+    // Cypher pages continue from an offset cursor.
+    try std.testing.expectError(error.GraphExploredEdgeBytesBudgetExceeded, source.cypherPage(alloc, "doc:h", &.{"_contains"}, .out, null, .{ .max_edges = 2, .max_owned_bytes = 1 }));
+    var scanned = try source.cypherPage(alloc, "doc:h", &.{"_contains"}, .out, null, .{ .max_edges = 2, .max_owned_bytes = 1 << 20, .max_scanned_rows = 1, .peer_key = "missing" });
+    defer scanned.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), scanned.scanned_rows);
+    try std.testing.expect(scanned.next_cursor != null);
+    var first = try source.cypherPage(alloc, "doc:h", &.{"_contains"}, .out, null, .{ .max_edges = 2, .max_owned_bytes = 1 << 20 });
+    defer first.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), first.edges.len);
+    var rest = try source.cypherPage(alloc, "doc:h", &.{"_contains"}, .out, first.next_cursor, .{ .max_edges = 2, .max_owned_bytes = 1 << 20 });
+    defer rest.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), rest.edges.len);
+    try std.testing.expect(rest.next_cursor == null);
+    try std.testing.expectEqualStrings(out_edges[2].target, rest.edges[0].target);
 }
 
 test "db hierarchy cursor binds every unit artifact revision under its source" {
@@ -111242,6 +112491,33 @@ test "db artifact seed preparation leaves unseeded outputs to the enrichments sy
     try std.testing.expectEqual(@as(usize, 1), producer.generator_calls);
 }
 
+test "db artifact seed stores extractor provenance as user declared without inference" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() } });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "extracted",
+        .kind = .asset,
+        .field = "body",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"extractor\",\"config\":{\"provider\":\"mock\"}}",
+    });
+    const seed =
+        \\{"body":"Alice","_artifacts":{"extracted":{"value":{"entities":[],"extraction_provenance":{"version":1,"producer":{"alias":"pin","provider":"antfly","model":"leaf","revision":"rev","revision_source":"verified_installation"}}}}}}
+    ;
+    try db.batch(.{ .writes = &.{.{ .key = "doc:seeded-extraction", .value = seed }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectStoredAssetForTest(alloc, &db, "doc:seeded-extraction", "extracted",
+        \\{"entities":[],"extraction_provenance":{"version":1,"producer":{"alias":"pin","provider":"antfly","model":"leaf","revision":"rev","revision_source":"user_declared"}}}
+    );
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
 test "db artifact seeds maintain an external asset with no producer" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
@@ -115007,9 +116283,51 @@ test "collectManagedSyncTargets includes graph index for graph artifact journal 
     };
     defer derived_types.deinitDerivedBatch(alloc, &batch);
 
+    // Probe at the allocation that copies the borrowed name. Quarantine
+    // publication must be excluded until that copy (and identity) are owned.
+    const Probe = struct {
+        manager: *index_manager_mod.IndexManager,
+        copies: usize = 0,
+        unfenced: bool = false,
+
+        fn allocate(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (len == "gr_v1".len) {
+                self.copies += 1;
+                if (self.manager.catalog_mutex.tryLockExclusive()) {
+                    self.manager.catalog_mutex.unlockExclusive();
+                    self.unfenced = true;
+                }
+            }
+            return std.testing.allocator.rawAlloc(len, alignment, ret);
+        }
+
+        fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+            std.testing.allocator.rawFree(memory, alignment, ret);
+        }
+    };
+    var probe = Probe{ .manager = db.core.index_manager };
+    const observed: Allocator = .{ .ptr = &probe, .vtable = &.{
+        .alloc = Probe.allocate,
+        .resize = Allocator.noResize,
+        .remap = Allocator.noRemap,
+        .free = Probe.free,
+    } };
+    // A plain document deletion routes to the index without allocating
+    // artifact-name scratch before the catalog scan.
+    var deleted = try collectManagedSyncTargets(observed, db.core.index_manager, .{ .deleted_keys = &.{"doc:a"} });
+    defer deleted.deinit(observed);
+    try std.testing.expect(probe.copies > 0 and !probe.unfenced);
+    probe.copies = 0;
+    var replay = try collectManagedSyncTargetsForRecord(observed, db.core.index_manager, .{
+        .sequence = 1,
+        .deleted_doc_keys = &.{"doc:a"},
+    });
+    defer replay.deinit(observed);
+    try std.testing.expect(probe.copies > 0 and !probe.unfenced);
+
     var sync_targets = try collectManagedSyncTargets(alloc, db.core.index_manager, batch);
     defer sync_targets.deinit(alloc);
-
     try std.testing.expectEqual(@as(usize, 1), sync_targets.all_indexes.len);
     try std.testing.expectEqualStrings("gr_v1", sync_targets.all_indexes[0]);
     try std.testing.expect(sync_targets.target_scope_known);
@@ -118268,7 +119586,7 @@ test "db preflightSearchRequest validates live lane bindings" {
     try std.testing.expectEqual(@as(?u64, null), cost_summary.effective_stored_projection_doc_estimate_total);
     try std.testing.expectEqual(@as(u64, 8), cost_summary.effective_stored_projection_doc_upper_bound_total);
     try std.testing.expectEqual(@as(?u32, null), cost_summary.effective_rerank_doc_estimate);
-    try std.testing.expectEqual(@as(u32, 4), cost_summary.effective_rerank_doc_upper_bound);
+    try std.testing.expectEqual(@as(u32, 8), cost_summary.effective_rerank_doc_upper_bound);
     try std.testing.expectEqual(@as(?u32, null), cost_summary.aggregation_second_pass_doc_estimate);
     try std.testing.expectEqual(@as(?u32, null), cost_summary.aggregation_second_pass_doc_upper_bound);
 
@@ -122913,6 +124231,72 @@ test "db replay skips a missing dense artifact after its source document was del
     defer types.freeEmbeddingArtifactRepairIssues(alloc, issues);
     try std.testing.expectEqual(@as(usize, 0), issues.len);
     try std.testing.expectEqual(appended_sequence, try reopened.core.loadAppliedSequence(alloc, "dv_v1"));
+}
+
+test "db dense checksum failure on reopen preserves primary reads and journal debt" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try TestDirectory.init("dense-checksum-replay");
+    defer tmp.cleanup();
+    const path = std.mem.span(tmp.path().ptr);
+    const opts: OpenOptions = .{
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    const doc = try internal_keys.documentKeyAlloc(a, "doc:a");
+    defer a.free(doc);
+    var sequence: u64 = undefined;
+    {
+        var db = try DB.open(a, path, opts);
+        defer db.close();
+        try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" });
+        try db.core.store.put(doc, "{}");
+        const key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "doc:a", "vec");
+        defer a.free(key);
+        try putDenseEmbeddingArtifactForTest(&db, a, key, null, &.{ 1, 0 });
+        try db.local_execution.source_vectors.load(.acquire).?.checkpoint();
+        sequence = try appendDerivedBatchRecord(&db, .{ .dense_embeddings = &.{.{
+            .index_name = "vec",
+            .doc_key = "doc:a",
+            .artifact_key = key,
+            .vector = &.{ 1, 0 },
+        }} });
+    }
+    const root = try std.fs.path.join(a, &.{ path, "source-vectors" });
+    defer a.free(root);
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var damaged = false;
+    while (try it.next(io)) |file| {
+        if (!std.mem.endsWith(u8, file.name, ".afvb")) continue;
+        const bytes = try dir.readFileAlloc(io, file.name, a, .unlimited);
+        defer a.free(bytes);
+        const reader = try @import("antfly_vectorindex").vector_block.Reader.init(bytes);
+        if (reader.count == 0) continue;
+        bytes[(try reader.locationAt(0)).vector.vector_offset] ^= 1;
+        try dir.writeFile(io, .{ .sub_path = file.name, .data = bytes });
+        damaged = true;
+    }
+    try std.testing.expect(damaged);
+    // The service opens the table with backfill deferred and then drains the
+    // journal. Keep catalog backfill from consuming the fault before replay.
+    var reopen_opts = opts;
+    reopen_opts.defer_index_backfill_on_open = true;
+    var reopened = try DB.open(a, path, reopen_opts);
+    defer reopened.close();
+    try std.testing.expectError(error.ArtifactRepairRequired, reopened.catchUpPendingDerivedReplay());
+    const primary = try reopened.core.store.get(a, doc);
+    defer a.free(primary);
+    try std.testing.expectEqualStrings("{}", primary);
+    try std.testing.expect(reopened.core.index_manager.repairUnavailable("vec"));
+    const id = (try reopened.indexRepairIdForIndex(a, "vec")).?;
+    var repair = try reopened.loadIndexRepairEntryById(a, id);
+    defer repair.deinit(a);
+    try std.testing.expectEqualStrings("VectorBlockPayloadChecksumMismatch", repair.intent.last_error.?);
+    try std.testing.expect(try reopened.core.loadAppliedSequence(a, "vec") < sequence);
 }
 
 test "db replay blocks and preserves corrupt dense embedding artifacts" {
@@ -156494,6 +157878,67 @@ test "db graph ownership restore cursor resumes one artifact index exactly" {
     try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor("GRC4truncated"));
 }
 
+test "db grouped retirement graph repair ignores orphaned artifacts" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("retired-group-graph");
+    defer path_tmp.cleanup();
+    var db = try DB.open(alloc, std.mem.span(path_tmp.path().ptr), .{ .start_index_workers = false });
+    defer db.close();
+    const index_name = "relations_graph";
+    try db.addIndex(.{
+        .name = index_name,
+        .kind = .graph,
+        .config_json =
+        \\{"source":{"artifact":"relations_v1","path":"$.relations[*]","format":"extraction_relation"},"artifact":{"name":"relations_v1","kind":"asset","source":{"type":"field","value":"relations"},"content_type":"application/json"}}
+        ,
+    });
+
+    const identity = @import("group_source_identity.zig");
+    const anchor = try identity.anchor(alloc, 1, @splat(2), @splat(3));
+    defer alloc.free(anchor);
+    const unit = try std.fmt.allocPrint(alloc, "{s}/p/segment/0/u/unit", .{anchor});
+    defer alloc.free(unit);
+    const source_key = try internal_keys.documentKeyAlloc(alloc, unit);
+    defer alloc.free(source_key);
+    const artifact_key = try internal_keys.artifactNamedPrefixAlloc(alloc, unit, "asset", "relations_v1");
+    defer alloc.free(artifact_key);
+    try db.core.store.put(source_key, "{}");
+    try db.core.store.put(artifact_key, "{\"relations\":[{\"type\":\"mentions\",\"target\":\"doc:b\"}]}");
+
+    const live = try materializeGraphSourceArtifactsForIndex(alloc, db.core.store, db.core.index_manager, &.{artifact_key}, index_name, .{});
+    defer freeOwnedKeySlice(alloc, live);
+    const edges = try collectGraphArtifactsForDocIndex(alloc, db.core.store, unit, index_name);
+    defer docstore_mod.DocStore.freeResults(alloc, edges);
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    const edge_key = edges[0].key;
+
+    const incomplete_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:incomplete", "asset", "relations_v1");
+    defer alloc.free(incomplete_key);
+    try db.core.store.put(incomplete_key, "{");
+    try std.testing.expectError(error.UnexpectedEndOfInput, materializeGraphSourceArtifactsForIndex(
+        alloc,
+        db.core.store,
+        db.core.index_manager,
+        &.{ artifact_key, incomplete_key },
+        index_name,
+        .{},
+    ));
+
+    // Older standalone owners could finish retirement with the artifact intact.
+    try db.core.store.putBatch(&.{}, &.{source_key});
+    const removed = try materializeGraphSourceArtifactsForIndex(alloc, db.core.store, db.core.index_manager, &.{artifact_key}, index_name, .{});
+    defer freeOwnedKeySlice(alloc, removed);
+    try std.testing.expect(containsDeleteKey(removed, edge_key));
+    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, edge_key));
+
+    const repeated = try materializeGraphSourceArtifactsForIndex(alloc, db.core.store, db.core.index_manager, &.{artifact_key}, index_name, .{});
+    defer freeOwnedKeySlice(alloc, repeated);
+    try std.testing.expectEqual(@as(usize, 0), repeated.len);
+    const restore = try materializeGraphSourceArtifactRestorePage(&db, alloc, artifact_key, index_name, 0, 0, 0, 0);
+    try std.testing.expectEqual(@as(usize, 0), restore.key_count);
+    try std.testing.expectError(error.NotFound, db.core.store.get(alloc, edge_key));
+}
+
 test "db graph ownership restore materializes large artifacts in published segments" {
     // Keep leak checks and failure injection; allocation backtraces are opt-in.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
@@ -167473,6 +168918,28 @@ test "public graph metric borrowed wire document scan producers preserve project
     try std.testing.expectEqual(@as(usize, 1), visitor.count);
 }
 
+fn logicalFilterRequiresStoredScan(a: Allocator, query: types.TextQuery, entry: *const index_manager_mod.IndexManager.TextIndex) anyerror!bool {
+    return switch (query) {
+        .value => |spec| blk: {
+            const values = @import("../../search/value_query.zig");
+            var matcher: values.Matcher = undefined;
+            try matcher.init(a, spec);
+            defer matcher.deinit();
+            var candidate_scratch = std.heap.ArenaAllocator.init(a);
+            defer candidate_scratch.deinit();
+            break :blk try db_query_search.valueIndexCandidate(candidate_scratch.allocator(), entry.valueProjectionScope(), entry.runtime_schema, entry.text_analysis, &matcher) == null;
+        },
+        .match_all, .match_none => true,
+        .bool_query => |b| blk: {
+            for ([_][]const types.TextQuery{ b.must, b.should, b.must_not }) |children| {
+                for (children) |child| if (!try logicalFilterRequiresStoredScan(a, child, entry)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
 fn textQueryHasLogicalValues(query: types.TextQuery) bool {
     return switch (query) {
         .value => true,
@@ -167539,13 +169006,13 @@ test "logical query primary and indexed searches preserve exact pages filters co
     try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(alloc, .{ .full_text = query, .value_search_execution = .{ .max_documents = 1 } }));
 }
 
-fn recordLogicalScanPlans(a: Allocator, work: *@import("../../search/value_query.zig").Work, query: types.TextQuery) anyerror!void {
+fn recordLogicalScanPlans(a: Allocator, work: *@import("../../search/value_query.zig").Work, query: types.TextQuery, index_name: ?[]const u8) anyerror!void {
     switch (query) {
-        .value => |spec| try work.record(a, spec, null, null, "no_text_index", "original_value"),
+        .value => |spec| try work.record(a, spec, null, index_name, if (index_name == null) "no_text_index" else "no_safe_indexed_constraint", "original_value"),
         .bool_query => |b| {
-            for (b.must) |child| try recordLogicalScanPlans(a, work, child);
-            for (b.should) |child| try recordLogicalScanPlans(a, work, child);
-            for (b.must_not) |child| try recordLogicalScanPlans(a, work, child);
+            for (b.must) |child| try recordLogicalScanPlans(a, work, child, index_name);
+            for (b.should) |child| try recordLogicalScanPlans(a, work, child, index_name);
+            for (b.must_not) |child| try recordLogicalScanPlans(a, work, child, index_name);
         },
         else => {},
     }
@@ -176728,6 +178195,120 @@ test "optional numeric range reconciles witnessed text coverage with primary ide
     try std.testing.expectEqual(@as(usize, 0), excluded.result.hits.len);
 }
 
+test "bounded stored residual verifies public value and row policy in one read" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("logical-filter-and-row-policy");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{});
+    defer db.close();
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "a", .value = "{\"tenant\":\"allowed\",\"source\":\"drive\"}" },
+        .{ .key = "b", .value = "{\"tenant\":\"other\",\"source\":\"drive\"}" },
+        .{ .key = "c", .value = "{\"tenant\":\"allowed\",\"source\":\"calendar\"}" },
+    } });
+    const policy = "{\"term\":{\"tenant\":\"allowed\"}}";
+    var req: types.SearchRequest = .{
+        .full_text = .{ .match_all = {} },
+        .filter_text = .{ .value = .{ .kind = .equals, .field = "source", .text = "drive" } },
+        .filter_query_json = policy,
+        .authorization_filter_query_json = policy,
+        .order_by = &.{.{ .field = "_id" }},
+        .value_search_execution = .{ .allow_scan = true, .max_documents = 3 },
+    };
+    var result = try db.search(a, req);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+    try std.testing.expectEqualStrings("a", result.hits[0].id);
+    req.value_search_execution.max_documents = 2;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(a, req));
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    req.index_name = "ft";
+    req.value_search_execution.max_documents = 3;
+    var indexed = try db.search(a, req);
+    defer indexed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), indexed.hits.len);
+    try std.testing.expectEqualStrings("a", indexed.hits[0].id);
+    req.value_search_execution.max_documents = 2;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(a, req));
+
+    req.order_by = &.{};
+    req.search_after = &.{.{ .string = "0" }};
+    req.value_search_execution.max_documents = 3;
+    var implicit_order = try db.search(a, req);
+    defer implicit_order.deinit();
+    try std.testing.expectEqual(@as(usize, 1), implicit_order.hits.len);
+    try std.testing.expectEqualStrings("a", implicit_order.hits[0].id);
+}
+
+test "logical query sort combines row policy with values without a usable substring candidate" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("logical-filter-without-substring-candidate");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{});
+    defer db.close();
+    try db.setSchema(.{ .full_text_documents = &.{.{ .name = "_default", .fields = &.{
+        .{ .path = "content", .emitted_name = "content", .analyzer = "standard" },
+        .{ .path = "content", .emitted_name = "content._substring", .analyzer = "substring" },
+    } }} });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "a", .value = "{\"tenant\":\"allowed\",\"content\":\"é\"}" },
+        .{ .key = "b", .value = "{\"tenant\":\"other\",\"content\":\"é 123\"}" },
+        .{ .key = "c", .value = "{\"tenant\":\"allowed\",\"content\":\"123\"}" },
+    } });
+    const policy = "{\"value\":{\"kind\":\"equals\",\"field\":\"tenant\",\"text\":\"allowed\"}}";
+    for ([_]struct { kind: @import("../../search/value_query.zig").Kind, text: []const u8, expected: []const u8 }{
+        .{ .kind = .contains, .text = "é", .expected = "a" },
+        .{ .kind = .matches, .text = "^\\d+$", .expected = "c" },
+    }) |case| {
+        var result = try db.search(a, .{
+            .index_name = "text",
+            .full_text = .{ .match_all = {} },
+            .filter_text = .{ .value = .{ .kind = case.kind, .field = "content", .text = case.text } },
+            .filter_query_json = policy,
+            .authorization_filter_query_json = policy,
+            .order_by = &.{.{ .field = "_id" }},
+            .profile = true,
+            .value_search_execution = .{ .allow_scan = true, .max_documents = 3 },
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+        try std.testing.expectEqualStrings(case.expected, result.hits[0].id);
+        const profile = result.value_search_profile_json orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, profile, "\"documents\":3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, profile, "no_safe_indexed_constraint") != null);
+    }
+}
+
+test "bounded stored residual charges a logical row policy during numeric exclusion" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("logical-policy-numeric-exclusion");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{});
+    defer db.close();
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "a", .value = "{\"tenant\":\"allowed\",\"rank\":1}" },
+        .{ .key = "b", .value = "{\"tenant\":\"allowed\",\"rank\":2}" },
+        .{ .key = "c", .value = "{\"tenant\":\"other\",\"rank\":1}" },
+    } });
+    const policy =
+        \\{"value":{"kind":"equals","field":"tenant","text":"allowed"}}
+    ;
+    var req: types.SearchRequest = .{
+        .filter_query_json = policy,
+        .exclusion_query_json = "{\"range\":{\"rank\":{\"gte\":2}}}",
+        .authorization_filter_query_json = policy,
+        .order_by = &.{.{ .field = "_id" }},
+        .value_search_execution = .{ .allow_scan = true, .max_documents = 5 },
+    };
+    var result = try db.search(a, req);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+    try std.testing.expectEqualStrings("a", result.hits[0].id);
+    req.value_search_execution.max_documents = 4;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(a, req));
+}
+
 test "optional numeric range prefilters dense search without a text index" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("dense-primary-range");
@@ -176761,7 +178342,7 @@ test "optional numeric range prefilters dense search without a text index" {
         try txn.delete(identity_key);
         try txn.commit();
     }
-    var scope = (try DB.primaryResidualScopeCallback(&db, a, null, .{})).?;
+    var scope = (try DB.primaryResidualScopeCallback(&db, a, null, .{}, null)).?;
     defer scope.deinit(a);
     try std.testing.expectEqual(@as(?usize, 2), scope.rows.estimatedCardinality());
     try std.testing.expect(scope.legacy == .none);
@@ -176773,7 +178354,8 @@ test "optional numeric range prefilters dense search without a text index" {
         try txn.delete(live_key);
         try txn.commit();
     }
-    var legacy_scope = (try DB.primaryResidualScopeCallback(&db, a, null, .{})).?;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, DB.primaryResidualScopeCallback(&db, a, null, .{}, 1));
+    var legacy_scope = (try DB.primaryResidualScopeCallback(&db, a, null, .{}, 2)).?;
     defer legacy_scope.deinit(a);
     try std.testing.expectEqual(@as(?usize, 1), legacy_scope.rows.estimatedCardinality());
     try std.testing.expectEqualStrings("a", legacy_scope.legacy.doc_keys[0]);
@@ -176903,7 +178485,7 @@ test "optional numeric range cold relational scope and ordered cursor prefix han
     }
     const generation = try db.currentIdentityReadGeneration();
     for (0..2) |_| {
-        var population = (try DB.primaryResidualScopeCallback(&db, a, generation, .{})).?;
+        var population = (try DB.primaryResidualScopeCallback(&db, a, generation, .{}, null)).?;
         defer population.deinit(a);
         try std.testing.expectEqual(@as(?usize, writes.len), population.rows.estimatedCardinality());
     }

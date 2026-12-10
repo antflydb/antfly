@@ -63,7 +63,7 @@ GOOD_TIMING = (
 SELECTED_PAGE_MOE = (
     "metal_a4b_selected_page_moe: enabled=1 logical_bytes=26763264 "
     "mapped_page_bytes=26935296 allocations=16 persistent_cache=0 "
-    "weight_copies=0 rollback=TERMITE_METAL_DISABLE_A4B_SELECTED_EXPERT_PAGE_MOE"
+    "weight_copies=0 rollback=ANTFLY_METAL_DISABLE_A4B_SELECTED_EXPERT_PAGE_MOE"
 )
 
 
@@ -253,28 +253,28 @@ class ContractTests(unittest.TestCase):
         selected_pages = acceptance.effective_server_environment(
             selected_expert_page_moe=True
         )
-        self.assertEqual("1", plain["TERMITE_SERVER_A4B_TELEMETRY"])
-        self.assertEqual("1", plain["TERMITE_SERVER_GENERATE_TIMING"])
-        self.assertNotIn("TERMITE_DEBUG_METAL_TIMING", plain)
-        self.assertEqual("1", debug["TERMITE_DEBUG_METAL_TIMING"])
+        self.assertEqual("1", plain["ANTFLY_SERVER_A4B_TELEMETRY"])
+        self.assertEqual("1", plain["ANTFLY_SERVER_GENERATE_TIMING"])
+        self.assertNotIn("ANTFLY_DEBUG_METAL_TIMING", plain)
+        self.assertEqual("1", debug["ANTFLY_DEBUG_METAL_TIMING"])
         self.assertNotIn(
-            "TERMITE_METAL_ENABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED", plain
+            "ANTFLY_METAL_ENABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED", plain
         )
         self.assertEqual(
             "1",
-            deferred["TERMITE_METAL_ENABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"],
+            deferred["ANTFLY_METAL_ENABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"],
         )
         self.assertEqual(
             "1",
-            disabled["TERMITE_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"],
+            disabled["ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"],
         )
         self.assertEqual(
-            "1", host_routes["TERMITE_METAL_DISABLE_DEVICE_MOE_ROUTE_SELECT"]
+            "1", host_routes["ANTFLY_METAL_DISABLE_DEVICE_MOE_ROUTE_SELECT"]
         )
-        self.assertNotIn("TERMITE_METAL_ENABLE_A4B_SELECTED_EXPERT_PAGE_MOE", plain)
+        self.assertNotIn("ANTFLY_METAL_ENABLE_A4B_SELECTED_EXPERT_PAGE_MOE", plain)
         self.assertEqual(
             "1",
-            selected_pages["TERMITE_METAL_ENABLE_A4B_SELECTED_EXPERT_PAGE_MOE"],
+            selected_pages["ANTFLY_METAL_ENABLE_A4B_SELECTED_EXPERT_PAGE_MOE"],
         )
 
     def test_server_environment_rejects_conflicting_attention_overrides(self) -> None:

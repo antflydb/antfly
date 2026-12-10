@@ -794,7 +794,7 @@ pub fn main(init: std.process.Init) !void {
     if (cfg.json) {
         try writeResultsJson(stdout, output, cfg, ctx.info.nameSlice());
     } else {
-        try stdout.print("CUDA raw attention differential: device={s} cc={d}.{d} baseline=termite_gqa_attention_decode_scalars_fast_f32\n", .{
+        try stdout.print("CUDA raw attention differential: device={s} cc={d}.{d} baseline=antfly_gqa_attention_decode_scalars_fast_f32\n", .{
             ctx.info.nameSlice(),
             ctx.info.compute_major,
             ctx.info.compute_minor,

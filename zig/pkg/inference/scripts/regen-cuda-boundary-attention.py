@@ -105,6 +105,18 @@ def main():
     }
     if prior:
         validate_retained_sources(prior, sources, args.architectures)
+    if args.check:
+        # Shipped images are reproducible only with the compiler that built
+        # them. Another toolkit proves nothing either way.
+        release = version.strip().splitlines()[-2:]
+        for arch in args.architectures:
+            recorded = compiler_by_arch.get(arch, prior.get("compiler", ""))
+            if recorded and recorded.strip().splitlines()[-2:] != release:
+                raise RuntimeError(
+                    f"{arch} boundary-attention images were built with "
+                    f"{recorded.strip().splitlines()[-2]}; check them with that "
+                    "toolkit or select other --architectures"
+                )
     with tempfile.TemporaryDirectory(prefix="gliner25-boundary-") as temp:
         for name in sources:
             (Path(temp) / name).write_bytes((ARTIFACTS / name).read_bytes())
@@ -126,8 +138,11 @@ def main():
                     check=True,
                 )
                 outputs[name] = out.read_bytes()
-    for arch in args.architectures:
-        compiler_by_arch[arch] = version.strip()
+    if not args.check:
+        # A check already required the recorded release and build above;
+        # packaging can differ only in the banner's build timestamp.
+        for arch in args.architectures:
+            compiler_by_arch[arch] = version.strip()
     metadata = {
         "compiler_by_arch": compiler_by_arch,
         "source_files_by_arch": {arch: source_files(arch) for arch in ARCHITECTURES},
@@ -139,7 +154,7 @@ def main():
         },
         "profile": "gliner25_boundary_attention_native_d32_v1",
         "compiler": version.strip()
-        if set(args.architectures) == set(ARCHITECTURES)
+        if not args.check and set(args.architectures) == set(ARCHITECTURES)
         else prior.get("compiler", version.strip()),
         "options": list(OPTIONS),
         "source_sha256": sources,

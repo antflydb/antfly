@@ -161,7 +161,7 @@ func DecodeGraphResult(result GraphResult) (any, error) {
 func validateQueryGraphResponses(requests []QueryRequest, result *QueryResponses) error {
 	hasGraphRequest := false
 	for _, request := range requests {
-		if request.GraphQueries != nil {
+		if request.Graph != nil || request.GraphQueries != nil {
 			hasGraphRequest = true
 			break
 		}
@@ -178,13 +178,17 @@ func validateQueryGraphResponses(requests []QueryRequest, result *QueryResponses
 			continue
 		}
 		request := requests[responseIndex]
+		operations := request.Graph
+		if operations == nil {
+			operations = request.GraphQueries
+		}
 		switch {
-		case request.GraphQueries != nil:
-			if err := validateGraphResultNames(request.GraphQueries, response.GraphResults); err != nil {
+		case operations != nil:
+			if err := validateGraphResultNames(operations, response.GraphResults); err != nil {
 				return fmt.Errorf("antfly: response %d: %w", responseIndex, err)
 			}
 			for name, raw := range response.GraphResults {
-				if err := validateCanonicalGraphResultForQueryInTable(request.GraphQueries[name], request.Table, raw); err != nil {
+				if err := validateCanonicalGraphResultForQueryInTable(operations[name], request.Table, raw); err != nil {
 					return fmt.Errorf("antfly: response %d graph result %q: %w", responseIndex, name, err)
 				}
 			}
@@ -3043,7 +3047,7 @@ func validateGraphSelector(selector GraphNodeSelector) error {
 		if value.Limit < 0 || value.Limit > 10_000 {
 			return fmt.Errorf("antfly: graph result reference limit must be 0 or between 1 and 10000")
 		}
-		if value.Binding != "" && !strings.HasPrefix(value.ResultRef, "$graph_results.") {
+		if value.Binding != "" && !strings.HasPrefix(value.ResultRef, "$graph_results.") && !strings.HasPrefix(value.ResultRef, "$graph.") {
 			return fmt.Errorf("antfly: graph result binding requires a prior graph result reference")
 		}
 		if value.Binding != "" && !validGraphIdentifier(value.Binding) {
@@ -3091,11 +3095,18 @@ func validGraphTableQualifier(value string) bool {
 }
 
 func validGraphResultRef(resultRef string) bool {
-	if resultRef == "$query_results" {
+	switch resultRef {
+	case "$hits", "$fused", "$query_results":
 		return true
 	}
-	const prefix = "$graph_results."
-	return strings.HasPrefix(resultRef, prefix) && validGraphQueryName(resultRef[len(prefix):])
+	for _, prefix := range []string{"$graph.", "$graph_results."} {
+		if strings.HasPrefix(resultRef, prefix) {
+			return validGraphQueryName(resultRef[len(prefix):])
+		}
+	}
+	// The server checks retriever names against the request's retrievers.
+	const retrievers = "$retrievers."
+	return strings.HasPrefix(resultRef, retrievers) && len(resultRef) > len(retrievers)
 }
 
 func validGraphQueryName(value string) bool {

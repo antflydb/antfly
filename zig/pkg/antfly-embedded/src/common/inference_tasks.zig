@@ -17,6 +17,7 @@
 //! secret sources and inference boundary as SQL and enrichment.
 const std = @import("std");
 const httpx = @import("httpx");
+const data_uri = @import("antfly_scraping").data_uri;
 const gateway = @import("inference_gateway.zig");
 const generating = @import("../generating/mod.zig");
 const decisions = @import("../functions/decisions.zig");
@@ -377,7 +378,7 @@ pub const Executor = struct {
 
     /// Borrow pre-acquired audio for providers that support it. No base64 or
     /// downloader copy is needed for a framed dictation recording.
-    pub fn transcribeWithAudio(self: Executor, a: std.mem.Allocator, name: []const u8, request: transcribing.Request, audio: ?[]const u8) !transcribing.Response {
+    pub fn transcribeWithAudio(self: Executor, a: std.mem.Allocator, name: []const u8, request: transcribing.Request, audio: ?httpx.attachment_envelope.Attachment) !transcribing.Response {
         try self.context.check();
         var cfg = try (self.view.transcribers orelse return error.ModelNotFound).getConfig(name);
         if (audio != null and !cfg.provider.supportsResolvedAudio()) return error.UnsupportedInferenceFeature;
@@ -385,7 +386,7 @@ pub const Executor = struct {
         if (uses_default) if (self.antfly_provider) |provider| {
             const callback = provider.transcribe_audio_with_context orelse return error.UnsupportedInferenceFeature;
             var effective = transcribing.withRequestDefaults(cfg, request);
-            const source = if (audio) |bytes| try transcribing.inlineAudioSourceAlloc(a, bytes, null, cfg.max_download_bytes) else null;
+            const source = if (audio) |clip| try transcribing.inlineAudioSourceAlloc(a, clip.data, clip.mime_type, cfg.max_download_bytes) else null;
             defer if (source) |uri| a.free(uri);
             if (source) |uri| effective.url = uri;
             return callback(provider.ptr, a, cfg.model orelse return error.ModelRequired, effective, self.context);
@@ -406,7 +407,8 @@ pub const Executor = struct {
         if (key) |value| cfg.bearer_token = try secrets.resolveReferenceOwned(a, self.secret_store, value);
         cfg.api_key = null;
         return transcribing.transcribeWithConfig(a, try self.providerHttp(), cfg, request, .{
-            .resolved_audio = audio,
+            .resolved_audio = if (audio) |clip| clip.data else null,
+            .resolved_audio_content_type = if (audio) |clip| clip.mime_type else null,
             .credential_manager = if (self.provider_runtime) |runtime| &runtime.google_credentials else null,
             .timeout_ms = try self.context.remainingTimeoutMs(),
             .cancellation = if (self.context.cancellation) |v| httpx.CancellationToken.fromCallback(v.ptr, v.is_cancelled_fn) else null,
@@ -724,6 +726,28 @@ fn chatCompletionsModel(a: std.mem.Allocator, provider: generating.Provider, mod
     return std.fmt.allocPrint(a, "google/{s}", .{model});
 }
 
+pub fn chatImageDataUri(a: std.mem.Allocator, mime: []const u8, data: []const u8) ![]const u8 {
+    if (data_uri.hasScheme(data)) {
+        const parsed = data_uri.parseRequired(data) catch return error.InvalidInferenceMedia;
+        if (!data_uri.mediaTypesCompatible(mime, parsed.media_type)) return error.InvalidInferenceMedia;
+        return data;
+    }
+    return data_uri.withEncodedPayload(a, mime, .base64, data) catch |err| switch (err) {
+        error.InvalidDataUri => error.InvalidInferenceMedia,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+const Base64Media = struct { mime: []const u8, data: []const u8 };
+
+fn mediaBase64(mime: []const u8, data: []const u8) !Base64Media {
+    if (!data_uri.hasScheme(data)) return .{ .mime = mime, .data = data };
+    const parsed = data_uri.parseRequired(data) catch return error.InvalidInferenceMedia;
+    if (parsed.encoding != .base64 or !data_uri.mediaTypesCompatible(mime, parsed.media_type))
+        return error.InvalidInferenceMedia;
+    return .{ .mime = parsed.media_type, .data = parsed.payload };
+}
+
 fn openAiMessages(a: std.mem.Allocator, messages: Json) !Json {
     if (messages != .array) return error.InvalidInferenceRequest;
     var result: Json = .{ .array = .init(a) };
@@ -753,15 +777,16 @@ fn openAiMessages(a: std.mem.Allocator, messages: Json) !Json {
                     const data = original.object.get("data") orelse return error.InvalidInferenceRequest;
                     if (mime != .string or data != .string) return error.InvalidInferenceRequest;
                     part = .{ .object = .empty };
-                    if (std.mem.startsWith(u8, mime.string, "image/")) {
+                    const essence = data_uri.mediaTypeEssence(mime.string) catch return error.InvalidInferenceMedia;
+                    if (std.ascii.startsWithIgnoreCase(essence, "image/")) {
                         var image: Json = .{ .object = .empty };
-                        try image.object.put(a, "url", .{ .string = try std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ mime.string, data.string }) });
+                        try image.object.put(a, "url", .{ .string = try chatImageDataUri(a, mime.string, data.string) });
                         try part.object.put(a, "type", .{ .string = "image_url" });
                         try part.object.put(a, "image_url", image);
                     } else {
-                        const format: []const u8 = if (std.mem.eql(u8, mime.string, "audio/wav")) "wav" else if (std.mem.eql(u8, mime.string, "audio/mpeg") or std.mem.eql(u8, mime.string, "audio/mp3")) "mp3" else return error.UnsupportedInferenceFeature;
+                        const format: []const u8 = if (std.ascii.eqlIgnoreCase(essence, "audio/wav")) "wav" else if (std.ascii.eqlIgnoreCase(essence, "audio/mpeg") or std.ascii.eqlIgnoreCase(essence, "audio/mp3")) "mp3" else return error.UnsupportedInferenceFeature;
                         var audio: Json = .{ .object = .empty };
-                        try audio.object.put(a, "data", data);
+                        try audio.object.put(a, "data", .{ .string = (try mediaBase64(mime.string, data.string)).data });
                         try audio.object.put(a, "format", .{ .string = format });
                         try part.object.put(a, "type", .{ .string = "input_audio" });
                         try part.object.put(a, "input_audio", audio);
@@ -816,7 +841,7 @@ pub fn chatRequirements(request: Json) !gateway.Requirements {
                 if (std.mem.eql(u8, kind.string, "media")) {
                     const mime = part.object.get("mime_type") orelse return error.InvalidInferenceRequest;
                     if (mime != .string) return error.InvalidInferenceRequest;
-                    if (std.mem.startsWith(u8, mime.string, "image/")) requirements.images = true else if (std.mem.startsWith(u8, mime.string, "audio/")) requirements.audio = true else if (std.mem.startsWith(u8, mime.string, "video/")) requirements.video = true else return error.UnsupportedInferenceFeature;
+                    if (std.ascii.startsWithIgnoreCase(mime.string, "image/")) requirements.images = true else if (std.ascii.startsWithIgnoreCase(mime.string, "audio/")) requirements.audio = true else if (std.ascii.startsWithIgnoreCase(mime.string, "video/")) requirements.video = true else return error.UnsupportedInferenceFeature;
                 } else if (std.mem.eql(u8, kind.string, "image_url")) requirements.images = true else if (std.mem.eql(u8, kind.string, "input_audio")) requirements.audio = true else if (!std.mem.eql(u8, kind.string, "text")) return error.UnsupportedInferenceFeature;
             }
         };
@@ -856,7 +881,16 @@ pub fn chatMessages(a: std.mem.Allocator, request: Json) ![]generating.ChatMessa
                         const mime = part.object.get("mime_type") orelse return error.InvalidInferenceRequest;
                         const data = part.object.get("data") orelse return error.InvalidInferenceRequest;
                         if (mime != .string or data != .string) return error.InvalidInferenceRequest;
-                        out.* = .{ .media = .{ .mime_type = mime.string, .data = data.string } };
+                        if (data_uri.hasScheme(data.string)) {
+                            const parsed = data_uri.parseRequired(data.string) catch return error.InvalidInferenceMedia;
+                            if (!data_uri.mediaTypesCompatible(mime.string, parsed.media_type)) return error.InvalidInferenceMedia;
+                            out.* = .{ .media = .{
+                                .mime_type = parsed.media_type,
+                                .data = if (parsed.encoding == .base64) parsed.payload else data.string,
+                            } };
+                        } else {
+                            out.* = .{ .media = .{ .mime_type = mime.string, .data = data.string } };
+                        }
                     } else return error.UnsupportedInferenceFeature;
                 }
                 message.content = .{ .parts = typed };
@@ -928,10 +962,11 @@ pub fn embeddingParts(a: std.mem.Allocator, input: Json) ![]@import("antfly_temp
             const mime = value.object.get("mime_type") orelse return error.InvalidInferenceRequest;
             const encoded = value.object.get("data") orelse return error.InvalidInferenceRequest;
             if (mime != .string or encoded != .string) return error.InvalidInferenceRequest;
-            const size = std.base64.standard.Decoder.calcSizeForSlice(encoded.string) catch return error.InvalidInferenceRequest;
+            const media = try mediaBase64(mime.string, encoded.string);
+            const size = std.base64.standard.Decoder.calcSizeForSlice(media.data) catch return error.InvalidInferenceRequest;
             const bytes = try a.alloc(u8, size);
-            std.base64.standard.Decoder.decode(bytes, encoded.string) catch return error.InvalidInferenceRequest;
-            part.* = .{ .binary = .{ .mime_type = mime.string, .data = bytes } };
+            std.base64.standard.Decoder.decode(bytes, media.data) catch return error.InvalidInferenceRequest;
+            part.* = .{ .binary = .{ .mime_type = media.mime, .data = bytes } };
         } else return error.UnsupportedInferenceFeature;
     }
     return parts;

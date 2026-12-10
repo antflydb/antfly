@@ -24,7 +24,7 @@ const phases = .{ .maximum = tree("local_max", .maximum, null), .sum = tree("loc
 
 pub const source_0 =
     program.metal(program.render(
-        \\kernel void termite_apply_softmax_rows(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant termite_metal_apply_softmax_params &p [[buffer(2)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
+        \\kernel void antfly_apply_softmax_rows(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant antfly_metal_apply_softmax_params &p [[buffer(2)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
         \\    if (row >= p.rows || p.dim == 0u) return;
         \\    const uint threads = 256u;
         \\    const uint base = row * p.dim;
@@ -47,7 +47,7 @@ pub const source_0 =
 
 pub const source_1 =
     program.metal(program.render(
-        \\kernel void termite_reduce_last_dim_rows(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant termite_metal_reduce_last_dim_params &p [[buffer(2)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
+        \\kernel void antfly_reduce_last_dim_rows(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant antfly_metal_reduce_last_dim_params &p [[buffer(2)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
         \\    if (row >= p.rows || p.dim == 0u) return;
         \\    const uint threads = 256u;
         \\    const uint base = row * p.dim;
@@ -65,7 +65,7 @@ pub const source_1 =
 
 pub const source_2 =
     program.metal(program.render(
-        \\kernel void termite_multiply_reduce_last_dim_rows(device const float *lhs [[buffer(0)]], device const float *rhs [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_reduce_last_dim_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
+        \\kernel void antfly_multiply_reduce_last_dim_rows(device const float *lhs [[buffer(0)]], device const float *rhs [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_reduce_last_dim_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
         \\    if (row >= p.rows || p.dim == 0u) return;
         \\    const uint threads = 256u;
         \\    const uint base = row * p.dim;

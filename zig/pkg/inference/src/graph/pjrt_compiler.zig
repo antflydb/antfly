@@ -353,7 +353,7 @@ pub fn compilePartitionWithOptions(
     var needs_reducer = false;
     var needs_max_reducer = false;
 
-    const log_lowering_errors = @import("antfly_platform").env.getenvBool("TERMITE_PJRT_EXEC_DEBUG");
+    const log_lowering_errors = @import("antfly_platform").env.getenvBool("ANTFLY_PJRT_EXEC_DEBUG");
     for (part.node_ids) |node_id| {
         const nid: usize = @intCast(node_id);
         if (needed) |reachable| if (!reachable[nid]) continue;

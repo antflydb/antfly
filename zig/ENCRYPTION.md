@@ -1,0 +1,52 @@
+# Encryption at rest in Antfly
+
+**Design proposal.** Use encrypted volumes and backup destinations as the production baseline today. Add portable encrypted backups first, then transparent encryption for document and relational tables, followed by opt-in protection for individual columns and document fields. A table owner should be able to select a table once and have the policy cover every durable copy Antfly creates.
+
+The choice depends on who may read the data. Volume encryption protects an offline disk. Portable backup encryption protects an archive after someone copies it out of the backup account. Table encryption lets an authorized engine query the data normally. Field encryption can give a role permission to read the rest of a row while withholding a sensitive value. An administrator who controls a running process can observe plaintext that process decrypts. Applications that must exclude the database operator need to encrypt those values before sending them to Antfly.
+
+## Volumes and backups today
+
+- **Local and distributed storage.** Provision encrypted volumes on every metadata and data node. Include the primary data directory, secondary indexes and vector stores, write-ahead logs (WAL), Raft logs and snapshots, and any separate volumes used for spills, compaction or backup staging. Apply the same policy to replacement nodes and persistent volumes allocated during failover. The local JSON secret store also relies on filesystem permissions and deployment encryption. [Storage architecture](../docs/architecture.mdx) · [Secrets](../docs/reference/secrets.md)
+- **Lite.** An encrypted host volume protects a closed `.aflite` file on that volume. An ordinary file copy reads the unlocked contents. Treat the destination as another copy of the database. Lite already encrypts scoped secret records in its private catalog. Whole-file protection that travels with a copied database would require a native encrypted format. [Lite storage](LITE.md) · [Scoped secret storage](pkg/antfly-embedded/src/storage/lite/secret_store.zig)
+- **Object storage.** Apply provider-side encryption and access policies to every configured bucket or prefix containing artifacts, manifests, WAL, progress or catalog state. Include replicas and backup destinations. Verify which key protects a newly written object and which identities can download it. An authorized download can produce a plaintext copy. [Object storage configuration](../docs/reference/s3-storage.md)
+- **Backups.** Protect staging, transfer and destination independently. Give the backup writer and recovery operator the permissions each needs, and keep recovery keys available through the full retention period. Exercise a restore into an isolated deployment with its own identity. For existing archives that must remain confidential after download, encrypt the archive with a managed backup tool before it leaves trusted storage.
+
+## Proposed native protection
+
+| Selection | What Antfly would persist | Query and recovery behavior |
+| --- | --- | --- |
+| Backup or portable Lite database | An authenticated, versioned encrypted archive or file with a wrapped data key | A copied file requires an authorized key to inspect its contents or restore it. A backup can use a recovery key independent of the live cluster. |
+| Document or relational table | Encrypted documents or rows and all owned indexes, enrichment artifacts, history and temporary copies | An authorized engine decrypts internally. Existing filters, joins, constraints, full-text search and vector search retain their semantics. |
+| Relational column or document field | A typed value protected with randomized authenticated encryption | Managed decryption requires a separate grant. The rest of the row or document remains usable. Apply the same rules to SQL, document APIs, changefeeds, exports and background jobs. |
+| Index or enrichment artifact | Encryption inherited from its inputs, with an optional separate key for a different owner or retention period | The owner can select an index or artifact independently. Changing its storage key must preserve the access restrictions of every source. |
+
+A table may share a WAL, Raft log, or storage file with other tables. A per-table guarantee therefore requires encrypting sensitive payloads before they enter a shared plaintext log or placing those records in storage protected by the appropriate key. Cover primary keys that contain user data, secondary keys, old versions and replay records. Document any identifiers, sizes or access patterns that remain visible. Inventory each engine separately before advertising coverage. [Local storage](STORAGE.md) · [Lite](LITE.md) · [Serverless storage](SERVERLESS.md)
+
+### Protected fields and derived data
+
+Suppose `patients.notes` requires a decrypt grant. A user who can search for “diabetes” and see matching patient IDs learns something about those notes. Encrypting the index files on disk still permits that disclosure through the search API. A snippet can reveal the original text directly.
+
+Exclude protected fields from indexing, enrichment and external model calls by default. An owner who authorizes a use must specify which producer can read the plaintext and which principals may query or retrieve the output. Carry the policy through chunks, embeddings, graph edges, snippets, caches and indexes built from multiple artifact streams. Enforce it before returning matches, counts or highlights. A rebuild or alias swap must enforce the same policy as the original index. [Artifact-backed indexes](../docs/guides/artifact-indexes.mdx)
+
+Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
+
+### PostgreSQL compatibility
+
+PostgreSQL exposes value-level encryption through functions such as `pgp_sym_encrypt(text, password)`, which returns `bytea`, and `pgp_sym_decrypt(bytea, password)`, which returns text. The caller supplies the passphrase and chooses when to decrypt. Both the passphrase and plaintext reach the server. PostgreSQL also documents filesystem and block-device encryption for data partitions. [PostgreSQL pgcrypto](https://www.postgresql.org/docs/current/pgcrypto.html) · [PostgreSQL encryption options](https://www.postgresql.org/docs/current/encryption-options.html)
+
+Keep two explicit interfaces. Offer PostgreSQL function names only for a documented subset with compatible argument types, return types, options and OpenPGP ciphertext. Test PostgreSQL-to-Antfly and Antfly-to-PostgreSQL decryption, including binary values, wrong passphrases and damaged input. Expose Antfly-managed keys and decrypt grants through a separate policy interface shared by SQL and document clients. Keep passphrases, keys and decrypted values out of query logs, traces and error messages.
+
+## Keys, rotation and recovery
+
+Use a reviewed authenticated-encryption implementation with a data-encryption key for each independently protected scope. Wrap data keys with a key-encryption key held by a key management service (KMS) or an explicit offline recovery provider. Persist the wrapped key, algorithm and format versions, and key reference with the ciphertext. Keep unwrapped keys out of database files and backups. Database signing keys authenticate statements and TLS keys protect connections. Provision independent keys for stored data.
+
+Authenticate the identity and position of encrypted records or archive chunks so that moving ciphertext between scopes, reordering chunks or truncating an archive is detected. Design nonce allocation to survive crashes, replica promotion and restoration of older snapshots. Rotating a wrapping key can rewrap existing data keys. Replacing a compromised data key requires rewriting the affected ciphertext. Retain historical key versions needed by surviving backups and test their recovery before retiring a key.
+
+For upgrades, gate new formats on reader support across replicas, backup tools and restore targets. Record migration progress durably, support interrupted rewrites, and report coverage until preexisting runs, indexes and snapshots have been accounted for. Track retained plaintext backups separately. A missing key or unreadable format must fail closed before publishing a restored table or falling back to plaintext writes. Offline inspection should distinguish an encrypted input needing a key from a corrupt archive and report only metadata safe to disclose. [Backup inspection contract](../docs/reference/backup-preflight.md)
+
+## Delivery and acceptance
+
+1. **Deployment baseline.** Verify volume and bucket policies on a fresh installation and a replacement node. Restore a retained backup using the recovery identity after key rotation.
+2. **Portable backups.** Copy an encrypted backup outside its original storage account. Restore it with the authorized recovery key. Repeat with a missing key, a wrong key, modified chunks and a truncated archive. Each failure must leave the target unpublished.
+3. **Transparent tables.** Start with one storage engine and publish its coverage. Write a known value, force WAL replay, compaction, index rebuild, snapshot and restore, and check each durable representation for exposed content. Exercise queries and constraints after restart, then measure write throughput, search latency and restore time against an unencrypted baseline.
+4. **Selective fields and compatibility.** Test the same protected value through SQL and document reads, patches, bulk writes and exports. Exercise queries and derived artifacts under roles with different grants. Qualify any PostgreSQL-compatible functions against PostgreSQL itself before exposing them under those names.

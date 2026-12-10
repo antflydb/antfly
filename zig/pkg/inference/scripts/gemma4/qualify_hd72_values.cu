@@ -25,6 +25,16 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include <string>
+
+// Images built before the rename export termite_ entry points. Resolve the
+// spelling separately for each module.
+static CUresult getFunction(CUfunction* function, CUmodule module, const char* name) {
+    const CUresult current = cuModuleGetFunction(function, module, name);
+    if (current != CUDA_ERROR_NOT_FOUND || std::strncmp(name, "antfly_", 7) != 0) return current;
+    const std::string legacy = std::string("termite_") + (name + 7);
+    return cuModuleGetFunction(function, module, legacy.c_str());
+}
 
 static void check(cudaError_t status) {
     if (status != cudaSuccess) {
@@ -46,7 +56,7 @@ static CUfunction load(const char *path, const char *name) {
     CUmodule module;
     CUfunction kernel;
     check(cuModuleLoad(&module, path));
-    check(cuModuleGetFunction(&kernel, module, name));
+    check(getFunction(&kernel, module, name));
     return kernel;
 }
 

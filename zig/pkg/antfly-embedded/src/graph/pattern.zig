@@ -772,7 +772,7 @@ const ReachableCollector = struct {
 /// same index, so a bare-key read is then exact. `owning_table`
 /// canonicalizes self-table tags away, mirroring the distributed reader's
 /// canonicalizeTable hook.
-const LocalGraphIndexEdgeReader = struct {
+pub const LocalGraphIndexEdgeReader = struct {
     pub fn supportsTupleProbes(self: @This()) bool {
         return !self.graph_index.has_relationship_ids;
     }
@@ -781,7 +781,7 @@ const LocalGraphIndexEdgeReader = struct {
     owning_table: []const u8 = "",
     expand_cross_table_local: bool = false,
 
-    fn init(graph_index: *graph_mod.GraphIndex, opts: MatchOptions) @This() {
+    pub fn init(graph_index: *graph_mod.GraphIndex, opts: MatchOptions) @This() {
         return .{
             .graph_index = graph_index,
             .now_ns = opts.ttl_now_ns orelse graph_index.clock.nowRealtimeNs(),

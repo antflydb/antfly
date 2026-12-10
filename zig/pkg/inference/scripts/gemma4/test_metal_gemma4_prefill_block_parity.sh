@@ -67,8 +67,8 @@ token_ids() {
 }
 
 safe_out="$(run_generate safe env \
-  TERMITE_DEBUG_METAL_TIMING=1 \
-  TERMITE_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK=1)"
+  ANTFLY_DEBUG_METAL_TIMING=1 \
+  ANTFLY_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK=1)"
 safe_rc="$(cat "$OUT_DIR/safe.rc")"
 if [[ "$safe_rc" != "0" ]]; then
   echo "safe staged prefill run failed; output: $safe_out" >&2
@@ -91,8 +91,8 @@ if ! grep -q 'gemma_fused_attn_residual_hits=[1-9]' "$safe_out"; then
 fi
 
 block_out="$(run_generate block env \
-  TERMITE_DEBUG_METAL_TIMING=1 \
-  TERMITE_METAL_ENABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK=1)"
+  ANTFLY_DEBUG_METAL_TIMING=1 \
+  ANTFLY_METAL_ENABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK=1)"
 block_rc="$(cat "$OUT_DIR/block.rc")"
 block_tokens="$(token_ids "$block_out")"
 
@@ -106,11 +106,11 @@ fi
 
 if [[ "$block_tokens" != "$safe_tokens" ]]; then
   diag_out="$(run_generate diag env \
-    TERMITE_DEBUG_METAL_TIMING=1 \
-    TERMITE_METAL_ENABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK=1 \
-    TERMITE_METAL_COMPARE_GATED_FAMILY=1 \
-    TERMITE_METAL_COMPARE_GATED_FAMILY_ALLOW_FRAME=1 \
-    TERMITE_METAL_COMPARE_GATED_LAYER="$COMPARE_LAYER")"
+    ANTFLY_DEBUG_METAL_TIMING=1 \
+    ANTFLY_METAL_ENABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK=1 \
+    ANTFLY_METAL_COMPARE_GATED_FAMILY=1 \
+    ANTFLY_METAL_COMPARE_GATED_FAMILY_ALLOW_FRAME=1 \
+    ANTFLY_METAL_COMPARE_GATED_LAYER="$COMPARE_LAYER")"
   echo "full runtime prefill block token mismatch" >&2
   echo "safe tokens:  ${safe_tokens:-<missing>}" >&2
   echo "block tokens: ${block_tokens:-<missing>}" >&2

@@ -37,7 +37,7 @@ pub const Schedule = struct {
         return (columns + self.columns - 1) / self.columns;
     }
     pub fn entry(comptime self: Schedule) []const u8 {
-        return "termite_" ++ self.kernel_field;
+        return "antfly_" ++ self.kernel_field;
     }
     pub fn abi(comptime self: Schedule) []const u8 {
         return if (self.planes == 3) "Q8_INPUT_QKV" else "Q8_INPUT_LINEAR";

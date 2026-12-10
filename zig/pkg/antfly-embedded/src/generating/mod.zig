@@ -789,7 +789,7 @@ const BackendState = struct {
                 );
                 if (self.require_completion and local.generate_json == null) return error.UnsupportedInferenceFeature;
                 if (local.generate_json != null and (self.require_completion or self.cfg.tools_json != null or self.cfg.tool_choice_json != null or self.cfg.response_format_json != null or has_tool_history)) {
-                    const body = try inference.types.chatRequestJsonWithOptionsAlloc(alloc, model, messages, .termite_native, .{
+                    const body = try inference.types.chatRequestJsonWithOptionsAlloc(alloc, model, messages, .antfly_native, .{
                         .response_format_json = self.cfg.response_format_json,
                         .logprobs = self.cfg.logprobs,
                         .top_logprobs = 64,

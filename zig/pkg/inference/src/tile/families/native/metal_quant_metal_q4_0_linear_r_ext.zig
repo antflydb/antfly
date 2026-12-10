@@ -16,8 +16,8 @@
 //! Qualified native program instances and specialization exports.
 
 pub const source_0 =
-    \\           TERMITE_MSL_ABI_QUANT_LINEAR_SIMD(termite_q4_0_linear_r2_ext) " termite_q4_0_linear_rows_impl<2u, 2u>(input, weight, output, p, lane, sgitg, tg); }\n"
-    \\           TERMITE_MSL_ABI_QUANT_LINEAR_SIMD(termite_q4_0_linear_r4_ext) " termite_q4_0_linear_rows_impl<4u, 2u>(input, weight, output, p, lane, sgitg, tg); }\n"
-    \\           TERMITE_MSL_ABI_QUANT_LINEAR_SIMD(termite_q4_0_linear_r8_ext) " termite_q4_0_linear_rows_impl<5u, 2u>(input, weight, output, p, lane, sgitg, tg); }\n"
+    \\           ANTFLY_MSL_ABI_QUANT_LINEAR_SIMD(antfly_q4_0_linear_r2_ext) " antfly_q4_0_linear_rows_impl<2u, 2u>(input, weight, output, p, lane, sgitg, tg); }\n"
+    \\           ANTFLY_MSL_ABI_QUANT_LINEAR_SIMD(antfly_q4_0_linear_r4_ext) " antfly_q4_0_linear_rows_impl<4u, 2u>(input, weight, output, p, lane, sgitg, tg); }\n"
+    \\           ANTFLY_MSL_ABI_QUANT_LINEAR_SIMD(antfly_q4_0_linear_r8_ext) " antfly_q4_0_linear_rows_impl<5u, 2u>(input, weight, output, p, lane, sgitg, tg); }\n"
     \\
 ;

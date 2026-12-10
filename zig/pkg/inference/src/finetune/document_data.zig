@@ -301,7 +301,7 @@ fn fileSizeOrZero(path: []const u8) u64 {
 
 test "load document examples and build vocabs" {
     const allocator = std.testing.allocator;
-    const root = try std.fmt.allocPrint(allocator, "termite-finetune-tests-{d}", .{std.posix.system.getpid()});
+    const root = try std.fmt.allocPrint(allocator, "antfly-inference-finetune-tests-{d}", .{std.posix.system.getpid()});
     defer allocator.free(root);
     const root_dir = try std.fs.path.join(allocator, &.{ "/tmp", root, "document-data" });
     defer allocator.free(root_dir);

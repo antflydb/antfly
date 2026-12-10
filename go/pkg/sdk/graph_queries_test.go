@@ -749,6 +749,10 @@ func TestQueryGraphResponsesHonorRequestedOperations(t *testing.T) {
 		t.Fatalf("valid canonical response: %v", err)
 	}
 
+	if err := validateQueryGraphResponses([]QueryRequest{{Graph: canonicalRequest[0].GraphQueries}}, &canonicalResponse); err != nil {
+		t.Fatalf("valid stage-shaped graph response: %v", err)
+	}
+
 	tests := []struct {
 		name      string
 		requests  []QueryRequest

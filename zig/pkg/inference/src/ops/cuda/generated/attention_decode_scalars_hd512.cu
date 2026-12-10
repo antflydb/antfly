@@ -18,7 +18,7 @@
 // kernel_id=antfly_gqa_attention_decode_split_kv_hd512_f32_stage1_v1
 // serial_kernel_id=antfly_gqa_attention_decode_scalars_hd512_f32_v1
 // reduction_kernel_id=antfly_gqa_attention_decode_split_kv_hd512_f32_stage2_v1
-// production_baseline=termite_gqa_attention_decode_scalars_fast_f32
+// production_baseline=antfly_gqa_attention_decode_scalars_fast_f32
 // production_enabled=false
 // Runtime opt-in: ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1.
 
@@ -29,7 +29,7 @@
 #include "../../../graph/templates/cuda_attention_scalar_phases.cuh"
 
 
-__device__ __forceinline__ float termite_warp_reduce_sum_f32(float value) {
+__device__ __forceinline__ float antfly_device_warp_reduce_sum_f32(float value) {
     value += __shfl_down_sync(0xffffffffu, value, 16);
     value += __shfl_down_sync(0xffffffffu, value, 8);
     value += __shfl_down_sync(0xffffffffu, value, 4);
@@ -38,15 +38,15 @@ __device__ __forceinline__ float termite_warp_reduce_sum_f32(float value) {
     return value;
 }
 
-__device__ __forceinline__ float termite_block_reduce_sum_f32(float value, float* warp_sums) {
+__device__ __forceinline__ float antfly_block_reduce_sum_f32(float value, float* warp_sums) {
     unsigned int lane = threadIdx.x & 31u;
     unsigned int warp = threadIdx.x >> 5;
     unsigned int warp_count = (blockDim.x + 31u) >> 5;
-    value = termite_warp_reduce_sum_f32(value);
+    value = antfly_device_warp_reduce_sum_f32(value);
     if (lane == 0u) warp_sums[warp] = value;
     __syncthreads();
     value = (warp == 0u && lane < warp_count) ? warp_sums[lane] : 0.0f;
-    if (warp == 0u) value = termite_warp_reduce_sum_f32(value);
+    if (warp == 0u) value = antfly_device_warp_reduce_sum_f32(value);
     return value;
 }
 

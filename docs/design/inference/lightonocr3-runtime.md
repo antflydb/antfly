@@ -13,7 +13,7 @@ size 1024 and a 12-layer vision encoder with hidden size 768. Both retain
 
 Both Metal models defer paged-attention completion within the active
 decoder frame, avoiding a GPU wait at every full-attention layer. The rollback
-is `TERMITE_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED=1`.
+is `ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED=1`.
 
 On M4 Max and M5 Pro, both projection paths use SIMD reductions for single-token
 projections, including the small recurrent gates, and fuse FFN gate/up
@@ -22,12 +22,12 @@ also use parallel F32 reductions instead of scanning each row in one lane.
 Eligible multi-token projections use Metal 4 TensorOps
 on macOS 26.1 or newer. Unsupported shapes, alignment, or shader availability
 retain the existing implementation. The master rollback is
-`TERMITE_METAL_DISABLE_LIGHTONOCR3_PROJECTIONS=1`.
+`ANTFLY_METAL_DISABLE_LIGHTONOCR3_PROJECTIONS=1`.
 Normalization alone can be rolled back with
-`TERMITE_METAL_DISABLE_LIGHTONOCR3_PARALLEL_NORM=1`.
+`ANTFLY_METAL_DISABLE_LIGHTONOCR3_PARALLEL_NORM=1`.
 
 F32 activations, accumulation, and recurrent state remain the default.
-`TERMITE_METAL_LIGHTONOCR3_BF16_ACTIVATIONS=1` experiments with BF16 inputs
+`ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS=1` experiments with BF16 inputs
 only for eligible multi-token TensorOps projections. It preserves F32 outputs
 and recurrent state; it does not convert the whole runtime to BF16.
 
@@ -73,8 +73,8 @@ memory limits. LightOn's M5 Pro qualification is model-scoped; hardware defaults
 for other models retain their existing device gates.
 
 Qualified LightOn decode also enables prepared frames and bounded frame overlap.
-`TERMITE_METAL_DISABLE_FAST_PREPARED_FRAME=1` restores normal frame preparation;
-`TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME=1` disables overlap and selects
+`ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME=1` restores normal frame preparation;
+`ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME=1` disables overlap and selects
 the conservative reader profile.
 
 Run the focused tests from `zig/` with the repository's Zig 0.17 toolchain:
@@ -117,7 +117,7 @@ are device-owned and reserved by the same per-page admission used for execution.
 Serial generation charges persistent state alongside its working set; cohorts
 retain that state per page while sharing only transient workspace.
 
-`TERMITE_CUDA_ENABLE_QWEN35_RECURRENT_CORE=0` explicitly selects host recurrent
+`ANTFLY_CUDA_ENABLE_QWEN35_RECURRENT_CORE=0` explicitly selects host recurrent
 execution for a newly loaded model. Existing device histories never migrate or
 restart on the CPU after an execution failure. Startup logs report resolved
 placement, reason and compute capability. `/ml/v1/metrics` exposes

@@ -515,21 +515,20 @@ function validateTraverse(query: JSONObject, path: string): void {
 
   const resultRef = start.result_ref;
   const selectorPath = `${path}.traverse.start`;
-  if (resultRef !== "$query_results") {
-    const prefix = "$graph_results.";
-    if (typeof resultRef !== "string" || !resultRef.startsWith(prefix)) {
-      throw new TypeError(
-        `${selectorPath}.result_ref must be $query_results or $graph_results.<query-name>`
-      );
-    }
-    requireIdentifier(resultRef.slice(prefix.length), `${selectorPath}.result_ref query name`);
+  if (typeof resultRef !== "string")
+    throw new TypeError(`${selectorPath}.result_ref must be a string`);
+  const graphPrefix = ["$graph.", "$graph_results."].find((prefix) => resultRef.startsWith(prefix));
+  if (graphPrefix) {
+    requireIdentifier(resultRef.slice(graphPrefix.length), `${selectorPath}.result_ref query name`);
+  } else if (
+    !["$hits", "$fused", "$query_results"].includes(resultRef) &&
+    !/^\$retrievers\.[^.]+$/.test(resultRef)
+  ) {
+    throw new TypeError(`${selectorPath}.result_ref is invalid`);
   }
   if (start.binding !== undefined && start.binding !== null) {
-    if (resultRef === "$query_results") {
-      throw new TypeError(
-        `${selectorPath}.binding requires a $graph_results.<query-name> reference`
-      );
-    }
+    if (!graphPrefix)
+      throw new TypeError(`${selectorPath}.binding requires a $graph_results or $graph reference`);
     requireIdentifier(start.binding, `${selectorPath}.binding`);
   }
 }

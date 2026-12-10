@@ -37,8 +37,9 @@ from test_artifacts import (
 from test_grep_indexed import grep_binary
 
 
+@pytest.mark.parametrize("composed", [False, True], ids=["reader", "composed"])
 def test_reviewed_fragments_preserve_failed_page_and_source_revision(
-    stateful_api, pdf_ocr_e2e_server, tmp_path
+    stateful_api, pdf_ocr_e2e_server, tmp_path, composed
 ):
     review_tool = runpy.run_path(
         str(
@@ -48,6 +49,7 @@ def test_reviewed_fragments_preserve_failed_page_and_source_revision(
     )
     table = f"ocr_review_{time.time_ns()}"
     api, server = stateful_api, pdf_ocr_e2e_server
+    server.composed_reader_envelope = composed
     api.create_table(table, num_shards=1)
     server.recovery_crop_text = "unexpected crop"
     server.truncating_widths = {201}

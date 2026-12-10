@@ -47,7 +47,7 @@ typedef struct AntflyMetalBufferInterval {
 } AntflyMetalBufferInterval;
 _Static_assert(sizeof(AntflyMetalBufferInterval) <= 128, "Zig final-address interval ABI capacity");
 _Static_assert(_Alignof(AntflyMetalBufferInterval) <= 16, "Zig interval ABI alignment");
-size_t termite_metal_buffer_purpose_count(void) { return ANTFLY_PURPOSE_COUNT; }
+size_t antfly_metal_buffer_purpose_count(void) { return ANTFLY_PURPOSE_COUNT; }
 static AntflyMetalBufferInterval *antfly_buffer_intervals;
 static uint64_t antfly_buffer_root_events[4]; // owned alloc/free, alias create/free
 static void antfly_buffer_interval_update(void) {
@@ -63,7 +63,7 @@ static void antfly_buffer_interval_update(void) {
 // Caller-provided final-address storage; no heap allocation or context borrow.
 // The fixed ABI intentionally hides C pointer layout from Zig. A failed size
 // check creates no subscription and changes no counters.
-uintptr_t termite_metal_buffer_interval_begin(void *storage, size_t capacity) {
+uintptr_t antfly_metal_buffer_interval_begin(void *storage, size_t capacity) {
     if (storage == NULL || capacity < sizeof(AntflyMetalBufferInterval) ||
         (uintptr_t)storage % _Alignof(AntflyMetalBufferInterval) != 0) return 0;
     AntflyMetalBufferInterval *node = storage;
@@ -89,12 +89,12 @@ static void antfly_buffer_interval_copy(AntflyMetalBufferInterval *node, uint64_
         values[12+ANTFLY_PURPOSE_COUNT+i] = node->purpose_peaks[i];
     }
 }
-void termite_metal_buffer_interval_snapshot(void *storage, uint64_t *values) {
+void antfly_metal_buffer_interval_snapshot(void *storage, uint64_t *values) {
     pthread_mutex_lock(&antfly_buffer_root_mutex);
     antfly_buffer_interval_copy(storage, values);
     pthread_mutex_unlock(&antfly_buffer_root_mutex);
 }
-void termite_metal_buffer_interval_finish(void *storage, uint64_t *values) {
+void antfly_metal_buffer_interval_finish(void *storage, uint64_t *values) {
     AntflyMetalBufferInterval *node = storage;
     pthread_mutex_lock(&antfly_buffer_root_mutex);
     AntflyMetalBufferInterval **link = &antfly_buffer_intervals;
@@ -132,15 +132,15 @@ _Static_assert(sizeof(AntflyObservationLayoutBefore) == sizeof(AntflyObservation
     atomic_fetch_sub_explicit(&antfly_buffer_memory[category], bytes, memory_order_relaxed);
     if (alias) {
         atomic_fetch_sub_explicit(&antfly_buffer_memory[ANTFLY_BUFFER_ALIAS_COUNT], 1, memory_order_relaxed);
-        termite_metal_telemetry_add(TERMITE_METAL_ALIAS_RELEASES, 1);
-        termite_metal_telemetry_add(TERMITE_METAL_ALIAS_BYTES_RELEASED, bytes);
+        antfly_metal_telemetry_add(ANTFLY_METAL_ALIAS_RELEASES, 1);
+        antfly_metal_telemetry_add(ANTFLY_METAL_ALIAS_BYTES_RELEASED, bytes);
     } else {
         if (antfly_buffer_purpose_live[purpose] < bytes) abort();
         antfly_buffer_purpose_live[purpose] -= bytes;
         atomic_fetch_sub_explicit(&antfly_buffer_memory[ANTFLY_BUFFER_OWNED_LIVE], bytes, memory_order_relaxed);
         atomic_fetch_sub_explicit(&antfly_buffer_memory[ANTFLY_BUFFER_OWNED_COUNT], 1, memory_order_relaxed);
-        termite_metal_telemetry_add(TERMITE_METAL_BUFFER_RELEASES, 1);
-        termite_metal_telemetry_add(TERMITE_METAL_BUFFER_BYTES_RELEASED, bytes);
+        antfly_metal_telemetry_add(ANTFLY_METAL_BUFFER_RELEASES, 1);
+        antfly_metal_telemetry_add(ANTFLY_METAL_BUFFER_BYTES_RELEASED, bytes);
     }
     antfly_buffer_interval_update();
     pthread_mutex_unlock(&antfly_buffer_root_mutex);
@@ -169,17 +169,17 @@ static id<MTLBuffer> antfly_observe_metal_buffer_purpose(id<MTLBuffer> __attribu
     antfly_buffer_memory_add(owner->category, owner->category + 1, owner->bytes);
     if (owner->alias) {
         antfly_buffer_memory_add(ANTFLY_BUFFER_ALIAS_COUNT, ANTFLY_BUFFER_ALIAS_COUNT_PEAK, 1);
-        termite_metal_telemetry_add(TERMITE_METAL_ALIAS_CREATES, 1);
-        termite_metal_telemetry_add(TERMITE_METAL_ALIAS_BYTES_REGISTERED, owner->bytes);
+        antfly_metal_telemetry_add(ANTFLY_METAL_ALIAS_CREATES, 1);
+        antfly_metal_telemetry_add(ANTFLY_METAL_ALIAS_BYTES_REGISTERED, owner->bytes);
     } else {
         antfly_buffer_purpose_live[owner->purpose] += owner->bytes;
         antfly_buffer_memory_add(ANTFLY_BUFFER_OWNED_LIVE, ANTFLY_BUFFER_OWNED_PEAK, owner->bytes);
         antfly_buffer_memory_add(ANTFLY_BUFFER_OWNED_COUNT, ANTFLY_BUFFER_OWNED_COUNT_PEAK, 1);
-        termite_metal_telemetry_add(TERMITE_METAL_BUFFER_ALLOCATIONS, 1);
-        termite_metal_telemetry_add(TERMITE_METAL_BUFFER_BYTES_ALLOCATED, owner->bytes);
+        antfly_metal_telemetry_add(ANTFLY_METAL_BUFFER_ALLOCATIONS, 1);
+        antfly_metal_telemetry_add(ANTFLY_METAL_BUFFER_BYTES_ALLOCATED, owner->bytes);
         if (kind == ANTFLY_BUFFER_INITIALIZED) {
-            termite_metal_telemetry_add(TERMITE_METAL_BUFFER_INITIALIZATION_BYTES, initialization_bytes);
-            termite_metal_telemetry_add(TERMITE_METAL_BUFFER_INITIALIZATION_CALLS, 1);
+            antfly_metal_telemetry_add(ANTFLY_METAL_BUFFER_INITIALIZATION_BYTES, initialization_bytes);
+            antfly_metal_telemetry_add(ANTFLY_METAL_BUFFER_INITIALIZATION_CALLS, 1);
         }
     }
     antfly_buffer_interval_update();
@@ -190,7 +190,7 @@ static id<MTLBuffer> antfly_observe_metal_buffer_purpose(id<MTLBuffer> __attribu
     return buffer;
 }
 
-void termite_metal_buffer_memory_snapshot(uint64_t *values) {
+void antfly_metal_buffer_memory_snapshot(uint64_t *values) {
     if (values == NULL) return;
     pthread_mutex_lock(&antfly_buffer_root_mutex);
     for (size_t i = 0; i < ANTFLY_BUFFER_MEMORY_COUNT; ++i)
@@ -200,7 +200,7 @@ void termite_metal_buffer_memory_snapshot(uint64_t *values) {
 
 // Device oracle: actual rounded resources, independently retained views,
 // no-copy mappings and concurrent destruction. Never called by production.
-int termite_metal_buffer_observation_check(void) {
+int antfly_metal_buffer_observation_check(void) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (device == nil) return 1;
@@ -209,17 +209,17 @@ int termite_metal_buffer_observation_check(void) {
         if (posix_memalign(&mapped, page, page) != 0) return -1;
         memset(mapped, 7, page);
         uint64_t before[ANTFLY_BUFFER_MEMORY_COUNT], during[ANTFLY_BUFFER_MEMORY_COUNT], after[ANTFLY_BUFFER_MEMORY_COUNT];
-        uint64_t counters_before[TERMITE_METAL_TELEMETRY_COUNT], counters_after[TERMITE_METAL_TELEMETRY_COUNT];
-        termite_metal_buffer_memory_snapshot(before);
-        termite_metal_telemetry_snapshot(counters_before);
+        uint64_t counters_before[ANTFLY_METAL_TELEMETRY_COUNT], counters_after[ANTFLY_METAL_TELEMETRY_COUNT];
+        antfly_metal_buffer_memory_snapshot(before);
+        antfly_metal_telemetry_snapshot(counters_before);
         AntflyMetalBufferInterval outer_interval, inner_interval;
         uint64_t outer_values[12+2*ANTFLY_PURPOSE_COUNT], inner_values[12+2*ANTFLY_PURPOSE_COUNT];
-        if (termite_metal_buffer_interval_begin(&outer_interval, sizeof(outer_interval)) == 0) return -9;
+        if (antfly_metal_buffer_interval_begin(&outer_interval, sizeof(outer_interval)) == 0) return -9;
         // Size failure must not allocate/link a node, including with an active root.
-        if (termite_metal_buffer_interval_begin(&inner_interval, 0) != 0) abort();
-        if (termite_metal_buffer_interval_begin(&inner_interval, sizeof(inner_interval)) == 0) abort();
+        if (antfly_metal_buffer_interval_begin(&inner_interval, 0) != 0) abort();
+        if (antfly_metal_buffer_interval_begin(&inner_interval, sizeof(inner_interval)) == 0) abort();
         uint64_t purpose_before[ANTFLY_PURPOSE_COUNT];
-        termite_metal_buffer_interval_snapshot(&outer_interval, outer_values);
+        antfly_metal_buffer_interval_snapshot(&outer_interval, outer_values);
         for (size_t i = 0; i < ANTFLY_PURPOSE_COUNT; ++i) purpose_before[i] = outer_values[12+i];
         int status = 0;
         uint64_t owned = 0, visible = 0, private_bytes = 0;
@@ -238,7 +238,7 @@ int termite_metal_buffer_observation_check(void) {
             survivor = shared;
             // Duplicate observation must not count another allocation/owner.
             (void)antfly_observe_metal_buffer_purpose(shared, ANTFLY_BUFFER_OWNED, ANTFLY_PURPOSE_COMMAND_WORKSPACE);
-            termite_metal_buffer_memory_snapshot(during);
+            antfly_metal_buffer_memory_snapshot(during);
             if (during[ANTFLY_BUFFER_OWNED_LIVE] != before[ANTFLY_BUFFER_OWNED_LIVE] + owned ||
                 during[ANTFLY_BUFFER_PRIVATE_LIVE] != before[ANTFLY_BUFFER_PRIVATE_LIVE] + private_bytes ||
                 during[ANTFLY_BUFFER_VISIBLE_LIVE] != before[ANTFLY_BUFFER_VISIBLE_LIVE] + visible ||
@@ -247,11 +247,11 @@ int termite_metal_buffer_observation_check(void) {
                 during[ANTFLY_BUFFER_ALIAS_COUNT] != before[ANTFLY_BUFFER_ALIAS_COUNT] + 1 ||
                 during[ANTFLY_BUFFER_OWNED_PEAK] < during[ANTFLY_BUFFER_OWNED_LIVE]) status = -3;
         }
-        termite_metal_buffer_memory_snapshot(after);
+        antfly_metal_buffer_memory_snapshot(after);
         if (after[ANTFLY_BUFFER_OWNED_LIVE] != before[ANTFLY_BUFFER_OWNED_LIVE] + visible ||
             after[ANTFLY_BUFFER_ALIAS_LIVE] != before[ANTFLY_BUFFER_ALIAS_LIVE] ||
             after[ANTFLY_BUFFER_PRIVATE_LIVE] != before[ANTFLY_BUFFER_PRIVATE_LIVE]) status = -4;
-        termite_metal_buffer_interval_finish(&inner_interval, inner_values);
+        antfly_metal_buffer_interval_finish(&inner_interval, inner_values);
         if (inner_values[0] != before[ANTFLY_BUFFER_OWNED_LIVE] + visible ||
             inner_values[4] != before[ANTFLY_BUFFER_OWNED_LIVE] + owned ||
             inner_values[8] != 2 || inner_values[9] != 1) status = -10;
@@ -264,21 +264,21 @@ int termite_metal_buffer_observation_check(void) {
         if (partition != inner_values[0]) status = -13;
         survivor = nil;
         free(mapped);
-        termite_metal_buffer_memory_snapshot(after);
+        antfly_metal_buffer_memory_snapshot(after);
         for (size_t i = 0; i < ANTFLY_BUFFER_MEMORY_COUNT; i += 2)
             if (after[i] != before[i]) status = -5;
-        termite_metal_telemetry_snapshot(counters_after);
-        if (counters_after[TERMITE_METAL_BUFFER_ALLOCATIONS] - counters_before[TERMITE_METAL_BUFFER_ALLOCATIONS] != 2 ||
-            counters_after[TERMITE_METAL_BUFFER_RELEASES] - counters_before[TERMITE_METAL_BUFFER_RELEASES] != 2 ||
-            counters_after[TERMITE_METAL_BUFFER_BYTES_ALLOCATED] - counters_before[TERMITE_METAL_BUFFER_BYTES_ALLOCATED] != owned ||
-            counters_after[TERMITE_METAL_BUFFER_BYTES_RELEASED] - counters_before[TERMITE_METAL_BUFFER_BYTES_RELEASED] != owned ||
-            counters_after[TERMITE_METAL_ALIAS_CREATES] - counters_before[TERMITE_METAL_ALIAS_CREATES] != 1 ||
-            counters_after[TERMITE_METAL_ALIAS_RELEASES] - counters_before[TERMITE_METAL_ALIAS_RELEASES] != 1 ||
-            counters_after[TERMITE_METAL_ALIAS_BYTES_REGISTERED] - counters_before[TERMITE_METAL_ALIAS_BYTES_REGISTERED] != page ||
-            counters_after[TERMITE_METAL_ALIAS_BYTES_RELEASED] - counters_before[TERMITE_METAL_ALIAS_BYTES_RELEASED] != page ||
-            counters_after[TERMITE_METAL_BUFFER_INITIALIZATION_BYTES] - counters_before[TERMITE_METAL_BUFFER_INITIALIZATION_BYTES] != page ||
-            counters_after[TERMITE_METAL_BUFFER_INITIALIZATION_CALLS] - counters_before[TERMITE_METAL_BUFFER_INITIALIZATION_CALLS] != 1) status = -6;
-        if (status != 0) { termite_metal_buffer_interval_finish(&outer_interval, outer_values); return status; }
+        antfly_metal_telemetry_snapshot(counters_after);
+        if (counters_after[ANTFLY_METAL_BUFFER_ALLOCATIONS] - counters_before[ANTFLY_METAL_BUFFER_ALLOCATIONS] != 2 ||
+            counters_after[ANTFLY_METAL_BUFFER_RELEASES] - counters_before[ANTFLY_METAL_BUFFER_RELEASES] != 2 ||
+            counters_after[ANTFLY_METAL_BUFFER_BYTES_ALLOCATED] - counters_before[ANTFLY_METAL_BUFFER_BYTES_ALLOCATED] != owned ||
+            counters_after[ANTFLY_METAL_BUFFER_BYTES_RELEASED] - counters_before[ANTFLY_METAL_BUFFER_BYTES_RELEASED] != owned ||
+            counters_after[ANTFLY_METAL_ALIAS_CREATES] - counters_before[ANTFLY_METAL_ALIAS_CREATES] != 1 ||
+            counters_after[ANTFLY_METAL_ALIAS_RELEASES] - counters_before[ANTFLY_METAL_ALIAS_RELEASES] != 1 ||
+            counters_after[ANTFLY_METAL_ALIAS_BYTES_REGISTERED] - counters_before[ANTFLY_METAL_ALIAS_BYTES_REGISTERED] != page ||
+            counters_after[ANTFLY_METAL_ALIAS_BYTES_RELEASED] - counters_before[ANTFLY_METAL_ALIAS_BYTES_RELEASED] != page ||
+            counters_after[ANTFLY_METAL_BUFFER_INITIALIZATION_BYTES] - counters_before[ANTFLY_METAL_BUFFER_INITIALIZATION_BYTES] != page ||
+            counters_after[ANTFLY_METAL_BUFFER_INITIALIZATION_CALLS] - counters_before[ANTFLY_METAL_BUFFER_INITIALIZATION_CALLS] != 1) status = -6;
+        if (status != 0) { antfly_metal_buffer_interval_finish(&outer_interval, outer_values); return status; }
         dispatch_apply(32, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t index) {
             @autoreleasepool {
                 __attribute__((objc_precise_lifetime)) id<MTLBuffer> buffer = antfly_observe_metal_buffer(
@@ -286,19 +286,19 @@ int termite_metal_buffer_observation_check(void) {
                 if (buffer == nil) abort();
             }
         });
-        termite_metal_buffer_interval_finish(&outer_interval, outer_values);
+        antfly_metal_buffer_interval_finish(&outer_interval, outer_values);
         for (size_t i = 0; i < ANTFLY_PURPOSE_COUNT; ++i)
             if (outer_values[12+i] != purpose_before[i]) return -14;
         if (outer_values[0] != before[ANTFLY_BUFFER_OWNED_LIVE] ||
             outer_values[4] < before[ANTFLY_BUFFER_OWNED_LIVE] + owned ||
             outer_values[8] != 34 || outer_values[9] != 34 ||
             outer_values[10] != 1 || outer_values[11] != 1) return -11;
-        termite_metal_buffer_memory_snapshot(after);
+        antfly_metal_buffer_memory_snapshot(after);
         for (size_t i = 0; i < ANTFLY_BUFFER_MEMORY_COUNT; i += 2)
             if (after[i] != before[i]) return -7;
-        termite_metal_telemetry_snapshot(counters_after);
-        if (counters_after[TERMITE_METAL_BUFFER_ALLOCATIONS] - counters_before[TERMITE_METAL_BUFFER_ALLOCATIONS] != 34 ||
-            counters_after[TERMITE_METAL_BUFFER_RELEASES] - counters_before[TERMITE_METAL_BUFFER_RELEASES] != 34) return -8;
+        antfly_metal_telemetry_snapshot(counters_after);
+        if (counters_after[ANTFLY_METAL_BUFFER_ALLOCATIONS] - counters_before[ANTFLY_METAL_BUFFER_ALLOCATIONS] != 34 ||
+            counters_after[ANTFLY_METAL_BUFFER_RELEASES] - counters_before[ANTFLY_METAL_BUFFER_RELEASES] != 34) return -8;
         return 0;
     }
 }

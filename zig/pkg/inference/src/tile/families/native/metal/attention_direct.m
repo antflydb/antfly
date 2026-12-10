@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_sdpa_f32_vision_hd64_flash_packed_mpp
-        "kernel void termite_sdpa_f32_vision_hd64_flash_packed_mpp(device half*q[[buffer(0)]],device half*k[[buffer(1)]],device half*v[[buffer(2)]],device const float*bias[[buffer(3)]],device const float*mask[[buffer(4)]],device float*output[[buffer(5)]],constant VisionParams&p[[buffer(6)]],uint tid[[thread_index_in_threadgroup]],uint lane[[thread_index_in_simdgroup]],uint sg[[simdgroup_index_in_threadgroup]],uint group[[threadgroup_position_in_grid]]){\n"
+// native-program:entry antfly_sdpa_f32_vision_hd64_flash_packed_mpp
+        "kernel void antfly_sdpa_f32_vision_hd64_flash_packed_mpp(device half*q[[buffer(0)]],device half*k[[buffer(1)]],device half*v[[buffer(2)]],device const float*bias[[buffer(3)]],device const float*mask[[buffer(4)]],device float*output[[buffer(5)]],constant VisionParams&p[[buffer(6)]],uint tid[[thread_index_in_threadgroup]],uint lane[[thread_index_in_simdgroup]],uint sg[[simdgroup_index_in_threadgroup]],uint group[[threadgroup_position_in_grid]]){\n"
         " const uint tiles=(p.seq_len+15)/16,qtile=group%tiles,h=(group/tiles)%p.num_heads,b=group/(tiles*p.num_heads),q0=qtile*16,qrow=(sg/4)*16,kcol=(sg%4)*32,dcol=(sg%4)*16,base=(b*p.num_heads+h)*p.reserved1*64;\n"
         " threadgroup float scores[16*128],rowmax[16],rowsum[16],correction[16];threadgroup half probs[16*128];\n"
         " if(tid<16){rowmax[tid]=-INFINITY;rowsum[tid]=0;}threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -44,8 +44,8 @@
         " }\n"
         " for(ushort i=0;i<out.get_capacity();i++){auto c=out.get_multidimensional_index(i);uint row=qrow+c[1],d=dcol+c[0];if(q0+row<p.seq_len)output[((b*p.seq_len+q0+row)*p.num_heads+h)*64+d]=rowsum[row]>0?out[i]/rowsum[row]:0;}\n"
         "}\n"
-// native-program:entry termite_lightonocr3_prefill_attention_mpp
-        "kernel void termite_lightonocr3_prefill_attention_mpp(\n"
+// native-program:entry antfly_lightonocr3_prefill_attention_mpp
+        "kernel void antfly_lightonocr3_prefill_attention_mpp(\n"
         "    device float *q [[buffer(0)]], device const half *k [[buffer(1)]], device const half *v [[buffer(2)]],\n"
         "    device const uint *blocks [[buffer(3)]], device const float *sinks [[buffer(4)]],\n"
         "    device float *y [[buffer(5)]], constant LightOnPrefillParams &p [[buffer(6)]],\n"
@@ -56,8 +56,8 @@
         "    threadgroup float scores[16 * 32], prob[16 * 32], maxima[16], denom[16], correction[16];\n"
         "    antfly_mpp_prefill<16>(q,k,v,blocks,sinks,y,p,group,tid,lane,sg,nonfinite_v,kv,scores,prob,maxima,denom,correction);\n"
         "}\n"
-// native-program:entry termite_lightonocr3_prefill_attention_mpp32
-        "kernel void termite_lightonocr3_prefill_attention_mpp32(\n"
+// native-program:entry antfly_lightonocr3_prefill_attention_mpp32
+        "kernel void antfly_lightonocr3_prefill_attention_mpp32(\n"
         "    device float *q [[buffer(0)]], device const half *k [[buffer(1)]], device const half *v [[buffer(2)]],\n"
         "    device const uint *blocks [[buffer(3)]], device const float *sinks [[buffer(4)]],\n"
         "    device float *y [[buffer(5)]], constant LightOnPrefillParams &p [[buffer(6)]],\n"
@@ -68,8 +68,8 @@
         "    threadgroup float scores[32 * 32], prob[32 * 32], maxima[32], denom[32], correction[32];\n"
         "    antfly_mpp_prefill<32>(q,k,v,blocks,sinks,y,p,group,tid,lane,sg,nonfinite_v,kv,scores,prob,maxima,denom,correction);\n"
         "}\n"
-// native-program:entry termite_lightonocr3_prefill_attention_direct16_64
-        "kernel void termite_lightonocr3_prefill_attention_direct16_64(\n"
+// native-program:entry antfly_lightonocr3_prefill_attention_direct16_64
+        "kernel void antfly_lightonocr3_prefill_attention_direct16_64(\n"
         "    device float *q [[buffer(0)]], device half *k [[buffer(1)]], device half *v [[buffer(2)]],\n"
         "    device const uint *blocks [[buffer(3)]], device const float *sinks [[buffer(4)]],\n"
         "    device float *y [[buffer(5)]], constant LightOnPrefillParams &p [[buffer(6)]],\n"
@@ -198,8 +198,8 @@
         "        y[((q0 + row) * p.num_heads + h) * 256 + d] = value;\n"
         "    }\n"
         "}\n"
-// native-program:entry termite_gemma4_audio_local_attention
-           "kernel void termite_gemma4_audio_local_attention(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const float *rel [[buffer(3)]], device const float *q_scales [[buffer(4)]], device const float *valid [[buffer(5)]], device float *output [[buffer(6)]], constant termite_metal_gemma4_audio_attention_params &p [[buffer(7)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_gemma4_audio_local_attention
+           "kernel void antfly_gemma4_audio_local_attention(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const float *rel [[buffer(3)]], device const float *q_scales [[buffer(4)]], device const float *valid [[buffer(5)]], device float *output [[buffer(6)]], constant antfly_metal_gemma4_audio_attention_params &p [[buffer(7)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.rows * p.heads; if (gid >= total) return;\n"
            "    uint q_idx = gid / p.heads; uint head = gid - q_idx * p.heads;\n"
            "    uint head_base = head * p.head_dim;\n"
@@ -238,8 +238,8 @@
            "        output[out_base + d]=antfly_audio_gather<true>(scores,sum_exp,v,valid,q_idx,head_base+d,window,p);\n"
            "    }\n"
            "}\n"
-// native-program:entry termite_gemma4_audio_local_attention_tg
-           "kernel void termite_gemma4_audio_local_attention_tg(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const float *rel [[buffer(3)]], device const float *q_scales [[buffer(4)]], device const float *valid [[buffer(5)]], device float *output [[buffer(6)]], constant termite_metal_gemma4_audio_attention_params &p [[buffer(7)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint sg_count [[simdgroups_per_threadgroup]]) {\n"
+// native-program:entry antfly_gemma4_audio_local_attention_tg
+           "kernel void antfly_gemma4_audio_local_attention_tg(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const float *rel [[buffer(3)]], device const float *q_scales [[buffer(4)]], device const float *valid [[buffer(5)]], device float *output [[buffer(6)]], constant antfly_metal_gemma4_audio_attention_params &p [[buffer(7)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint sg_count [[simdgroups_per_threadgroup]]) {\n"
            "    threadgroup float scores[64];\n"
            "    threadgroup float partial[32];\n"
            "    uint head = tgid.x; uint q_idx = tgid.y;\n"
@@ -280,7 +280,7 @@
            "        output[out_base + tid]=antfly_audio_gather<false>(scores,1.0f,v,valid,q_idx,head_base+tid,window,p);\n"
            "}\n"
 // native-program:entry antfly_audio_attention_parallel
-"kernel void antfly_audio_attention_parallel(device const float *q [[buffer(0)]],device const float *k [[buffer(1)]],device const float *v [[buffer(2)]],device const float *rel [[buffer(3)]],device const float *q_scales [[buffer(4)]],device const float *valid [[buffer(5)]],device float *output [[buffer(6)]],constant termite_metal_gemma4_audio_attention_params &p [[buffer(7)]],uint2 tgid [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]]) {\n"
+"kernel void antfly_audio_attention_parallel(device const float *q [[buffer(0)]],device const float *k [[buffer(1)]],device const float *v [[buffer(2)]],device const float *rel [[buffer(3)]],device const float *q_scales [[buffer(4)]],device const float *valid [[buffer(5)]],device float *output [[buffer(6)]],constant antfly_metal_gemma4_audio_attention_params &p [[buffer(7)]],uint2 tgid [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]]) {\n"
 "threadgroup float scores[64],query[1024];uint head=tgid.x,q_idx=tgid.y,head_base=head*p.head_dim,out_base=q_idx*p.hidden+head_base;\n"
 "bool row_valid=((p.reserved&2u) ? valid[q_idx]>0.f : valid[q_idx]!=0.f);\n"
 "if(!row_valid) {for(uint d=tid;d<p.head_dim;d+=256) output[out_base+d]=0.f;return;}\n"
@@ -295,8 +295,8 @@
 "for(uint base=0;base<p.head_dim;base+=32) {uint d=base+lane;float prod=0.f;if(ok) prod=query[d]*(antfly_audio_qkv_load(k, uint(k_idx), head_base + d, 1u, p)*p.k_scale)+query[d]*rel[uint(rel_idx)*p.hidden+head_base+d];float part=simd_sum(prod);if(lane==0) total+=part;}\n"
 "if(lane==0)scores[c]=ok?antfly_audio_logit_cap(total,p.logit_cap):p.invalid_value;\n"
 "}\n"
-// native-program:entry termite_sdpa_f32
-           "kernel void termite_sdpa_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const float *bias [[buffer(3)]], device const float *mask [[buffer(4)]], device float *output [[buffer(5)]], constant termite_metal_sdpa_f32_params &p [[buffer(6)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_sdpa_f32
+           "kernel void antfly_sdpa_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const float *bias [[buffer(3)]], device const float *mask [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_sdpa_f32_params &p [[buffer(6)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.batch * p.num_heads * p.seq_len * p.head_dim; if (gid >= total || p.seq_len == 0u || p.head_dim == 0u) return;\n"
            "    uint d = gid % p.head_dim; uint tmp = gid / p.head_dim; uint h; uint qi; uint b;\n"
            "    if (p.layout == 1u) { h = tmp % p.num_heads; tmp /= p.num_heads; qi = tmp % p.seq_len; b = tmp / p.seq_len; }\n"
@@ -314,8 +314,8 @@
            "    }\n"
            "    output[gid] = sum > 0.0f ? accum / sum : 0.0f;\n"
            "}\n"
-// native-program:entry termite_sdpa_f32_segments
-           "kernel void termite_sdpa_f32_segments(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const uint *ranges [[buffer(3)]], device const int *qpos [[buffer(4)]], device const int *kpos [[buffer(5)]], device float *output [[buffer(6)]], constant termite_metal_sdpa_segments_f32_params &p [[buffer(7)]], threadgroup float *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint3 tpg [[threads_per_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+// native-program:entry antfly_sdpa_f32_segments
+           "kernel void antfly_sdpa_f32_segments(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const uint *ranges [[buffer(3)]], device const int *qpos [[buffer(4)]], device const int *kpos [[buffer(5)]], device float *output [[buffer(6)]], constant antfly_metal_sdpa_segments_f32_params &p [[buffer(7)]], threadgroup float *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint3 tpg [[threads_per_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint chunk = 256u; uint row = tg.x; uint qi = row / p.num_heads; uint h = row - qi * p.num_heads; if (qi >= p.queries) return;\n"
            "    uint lid = uint(tid); uint width = uint(tpg.x); uint hidden = p.num_heads * p.head_dim; uint q_base = qi * hidden + h * p.head_dim;\n"
            "    threadgroup float *scores = scratch; threadgroup float *partials = scratch + chunk; const float neg = -3.402823466e+38f; float scale = rsqrt(float(p.head_dim));\n"
@@ -337,30 +337,30 @@
 {{attention_row_maximum_stages}}
            "            float chunk_best = partials[0]; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "            if (chunk_best <= neg) continue;\n"
-           TERMITE_MSL_SEGMENT_SCALAR_WEIGHTS
+           ANTFLY_MSL_SEGMENT_SCALAR_WEIGHTS
            "            partials[lid] = local_sum; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 {{attention_row_sum_stages}}
            "            run_sum = run_sum * rescale + partials[0];\n"
-           TERMITE_MSL_SEGMENT_SCALAR_PV
+           ANTFLY_MSL_SEGMENT_SCALAR_PV
            "        }\n"
            "    }\n"
            "    if (lid < p.head_dim) output[q_base + lid] = run_sum > 0.0f ? acc / run_sum : 0.0f;\n"
            "}\n"
-// native-program:entry termite_sdpa_grouped_pack
-           "kernel void termite_sdpa_grouped_pack(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *pq [[buffer(3)]], device float *pk [[buffer(4)]], device float *pv [[buffer(5)]], constant termite_metal_sdpa_segments_f32_params &p [[buffer(6)]], constant uint2 &tile [[buffer(7)]], uint i [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_sdpa_grouped_pack
+           "kernel void antfly_sdpa_grouped_pack(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *pq [[buffer(3)]], device float *pk [[buffer(4)]], device float *pv [[buffer(5)]], constant antfly_metal_sdpa_segments_f32_params &p [[buffer(6)]], constant uint2 &tile [[buffer(7)]], uint i [[thread_position_in_grid]]) {\n"
            "    uint D = p.head_dim;\n"
            "    if (tile.x > 0u && i < tile.x * p.num_heads * D) { uint d = i % D, r = (i / D) % tile.x, h = i / (D * tile.x); pq[i] = q[((tile.y + r) * p.num_heads + h) * D + d]; }\n"
            "    if (tile.x == 0u && i < p.keys * p.reserved0 * D) { uint d = i % D, r = (i / D) % p.keys, h = i / (D * p.keys); uint at = (r * p.reserved0 + h) * D + d; pk[i] = k[at]; pv[i] = v[at]; }\n"
            "}\n"
-// native-program:entry termite_sdpa_grouped_unpack
-           "kernel void termite_sdpa_grouped_unpack(device const float *packed [[buffer(0)]], device float *output [[buffer(1)]], constant termite_metal_sdpa_segments_f32_params &p [[buffer(2)]], constant uint2 &tile [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_sdpa_grouped_unpack
+           "kernel void antfly_sdpa_grouped_unpack(device const float *packed [[buffer(0)]], device float *output [[buffer(1)]], constant antfly_metal_sdpa_segments_f32_params &p [[buffer(2)]], constant uint2 &tile [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
            "    uint hidden = p.num_heads * p.head_dim;\n"
            "    if (i >= tile.x * hidden) return;\n"
            "    uint r = i / hidden, h = (i % hidden) / p.head_dim, d = i % p.head_dim;\n"
            "    output[(p.reserved2 + r) * hidden + h * p.head_dim + d] = packed[(h * tile.y + r) * p.head_dim + d];\n"
            "}\n"
-// native-program:entry termite_sdpa_grouped_softmax
-           "kernel void termite_sdpa_grouped_softmax(device float *scores [[buffer(0)]], device const uint *ranges [[buffer(1)]], device const int *qpos [[buffer(2)]], device const int *kpos [[buffer(3)]], constant termite_metal_sdpa_segments_f32_params &p [[buffer(4)]], constant uint *tile [[buffer(5)]], uint tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+// native-program:entry antfly_sdpa_grouped_softmax
+           "kernel void antfly_sdpa_grouped_softmax(device float *scores [[buffer(0)]], device const uint *ranges [[buffer(1)]], device const int *qpos [[buffer(2)]], device const int *kpos [[buffer(3)]], constant antfly_metal_sdpa_segments_f32_params &p [[buffer(4)]], constant uint *tile [[buffer(5)]], uint tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    threadgroup float partial[256];\n"
            "    const uint q = p.reserved2 + tg.x;\n"
            "    device float *row = scores + (tg.y * tile[1] + tg.x) * tile[4];\n"
@@ -386,8 +386,8 @@
            "    sum = partial[0];\n"
            "    for (uint at = tid; at < tile[3]; at += 256u) row[at] = sum > 0.0f ? row[at] / sum : 0.0f;\n"
            "}\n"
-// native-program:entry termite_sdpa_f32_tg
-           "kernel void termite_sdpa_f32_tg(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const float *bias [[buffer(3)]], device const float *mask [[buffer(4)]], device float *output [[buffer(5)]], constant termite_metal_sdpa_f32_params &p [[buffer(6)]], threadgroup float *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint3 tpg [[threads_per_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+// native-program:entry antfly_sdpa_f32_tg
+           "kernel void antfly_sdpa_f32_tg(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const float *bias [[buffer(3)]], device const float *mask [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_sdpa_f32_params &p [[buffer(6)]], threadgroup float *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint3 tpg [[threads_per_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    if (p.seq_len == 0u || p.num_heads == 0u || p.head_dim == 0u) return;\n"
            "    uint row = tg.x; uint qi = row % p.seq_len; uint tmp = row / p.seq_len; uint h = tmp % p.num_heads; uint b = tmp / p.num_heads; if (b >= p.batch) return;\n"
            "    uint lid = uint(tid); uint width = uint(tpg.x); uint hidden = p.num_heads * p.head_dim; uint bh = b * p.num_heads + h;\n"
@@ -414,15 +414,15 @@
            "    float denom = partials[0];\n"
            "    for (uint d = lid; d < p.head_dim; d += width) { float accum = 0.0f; for (uint ki = 0u; ki < p.seq_len; ++ki) { uint v_base = p.layout == 1u ? (b * p.seq_len + ki) * hidden + h * p.head_dim : (bh * p.seq_len + ki) * p.head_dim; accum += scores[ki] * v[v_base + d]; } output[q_base + d] = denom > 0.0f ? accum / denom : 0.0f; }\n"
            "}\n"
-// native-program:entry termite_florence_channel_scores_f32
-           "kernel void termite_florence_channel_scores_f32(device const float *qkv [[buffer(0)]], device float *scores [[buffer(1)]], constant termite_metal_florence_channel_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_florence_channel_scores_f32
+           "kernel void antfly_florence_channel_scores_f32(device const float *qkv [[buffer(0)]], device float *scores [[buffer(1)]], constant antfly_metal_florence_channel_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint cpg = p.channels_per_group; uint total = p.batch * p.groups * cpg * cpg; if (gid >= total || cpg == 0u || p.seq_len == 0u) return;\n"
            "    uint kc = gid % cpg; uint tmp = gid / cpg; uint qc = tmp % cpg; tmp /= cpg; uint g = tmp % p.groups; uint b = tmp / p.groups; uint group_off = g * cpg;\n"
            "    float acc = 0.0f; for (uint n = 0u; n < p.seq_len; ++n) { uint base = ((b * p.seq_len + n) * p.dim * 3u) + group_off; acc += qkv[base + qc] * qkv[base + p.dim + kc]; }\n"
            "    scores[gid] = acc * rsqrt(float(p.seq_len));\n"
            "}\n"
-// native-program:entry termite_florence_channel_scores_parallel
-           "kernel void termite_florence_channel_scores_parallel(device const float *qkv [[buffer(0)]], device float *scores [[buffer(1)]], constant termite_metal_florence_channel_params &p [[buffer(2)]], uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {\n"
+// native-program:entry antfly_florence_channel_scores_parallel
+           "kernel void antfly_florence_channel_scores_parallel(device const float *qkv [[buffer(0)]], device float *scores [[buffer(1)]], constant antfly_metal_florence_channel_params &p [[buffer(2)]], uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {\n"
            " threadgroup float partials[256];\n"
            " uint qc=row%32,group=row/32,g=group%p.groups,b=group/p.groups;\n"
            " float sum=0;\n"
@@ -434,26 +434,26 @@
            " threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            " if(simd==0){float value=0;for(uint i=0;i<8;i++)value+=partials[i*32+uint(lane)];scores[row*32+uint(lane)]=value*rsqrt(float(p.seq_len));}\n"
            "}\n"
-// native-program:entry termite_florence_channel_apply_f32
-           "kernel void termite_florence_channel_apply_f32(device const float *qkv [[buffer(0)]], device const float *scores [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_florence_channel_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_florence_channel_apply_f32
+           "kernel void antfly_florence_channel_apply_f32(device const float *qkv [[buffer(0)]], device const float *scores [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_florence_channel_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.batch * p.seq_len * p.dim; uint cpg = p.channels_per_group; if (gid >= total || cpg == 0u) return;\n"
            "    uint c = gid % p.dim; uint token = gid / p.dim; uint n = token % p.seq_len; uint b = token / p.seq_len; uint g = c / cpg; uint qc = c - g * cpg; uint score_base = ((b * p.groups + g) * cpg + qc) * cpg;\n"
            "    float sum = scores[p.batch * p.groups * cpg * cpg + (b * p.groups + g) * cpg + qc]; float acc = 0.0f; uint v_base = ((b * p.seq_len + n) * p.dim * 3u) + 2u * p.dim + g * cpg;\n"
            "    for (uint vc = 0u; vc < cpg; ++vc) acc += scores[score_base + vc] * qkv[v_base + vc];\n"
            "    output[gid] = sum > 0.0f ? acc / sum : 0.0f;\n"
            "}\n"
-// native-program:entry termite_deberta_attention_pack_f32
-           "kernel void termite_deberta_attention_pack_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *relative [[buffer(2)]], device float *packed_q [[buffer(3)]], device float *packed_k [[buffer(4)]], device float *packed_relative [[buffer(5)]], constant termite_metal_disentangled_relative_attention_f32_params &p [[buffer(6)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_deberta_attention_pack_f32
+           "kernel void antfly_deberta_attention_pack_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *relative [[buffer(2)]], device float *packed_q [[buffer(3)]], device float *packed_k [[buffer(4)]], device float *packed_relative [[buffer(5)]], constant antfly_metal_disentangled_relative_attention_f32_params &p [[buffer(6)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint hidden = p.num_heads * p.head_dim; uint token_total = p.batch * p.seq_len * hidden; uint relative_total = p.batch * p.reserved0 * hidden;\n"
            "    if (p.reserved2 == 0u && gid < token_total) { uint d = gid % p.head_dim; uint tmp = gid / p.head_dim; uint s = tmp % p.seq_len; tmp /= p.seq_len; uint h = tmp % p.num_heads; uint b = tmp / p.num_heads; uint src = (b * p.seq_len + s) * hidden + h * p.head_dim + d; packed_q[gid] = q[src]; packed_k[gid] = k[src]; }\n"
            "    if (gid < relative_total) { uint d = gid % p.head_dim; uint tmp = gid / p.head_dim; uint r = tmp % p.reserved0; tmp /= p.reserved0; uint h = tmp % p.num_heads; packed_relative[gid] = relative[r * hidden + h * p.head_dim + d]; }\n"
            "}\n"
-// native-program:entry termite_deberta_relative_score_accumulate_f32
-           "kernel void termite_deberta_relative_score_accumulate_f32(device float *cc [[buffer(0)]], device const float *relative_scores [[buffer(1)]], device const float *relative_index [[buffer(2)]], constant termite_metal_disentangled_relative_attention_f32_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_deberta_relative_score_accumulate_f32
+           "kernel void antfly_deberta_relative_score_accumulate_f32(device float *cc [[buffer(0)]], device const float *relative_scores [[buffer(1)]], device const float *relative_index [[buffer(2)]], constant antfly_metal_disentangled_relative_attention_f32_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint score_count = p.batch * p.num_heads * p.seq_len * p.seq_len; if (gid >= score_count || p.reserved0 == 0u) return; uint ki = gid % p.seq_len; uint tmp = gid / p.seq_len; uint qi = tmp % p.seq_len; uint bh = tmp / p.seq_len; uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; cc[gid] += relative_scores[(bh * p.seq_len + qi) * p.reserved0 + rel_row];\n"
            "}\n"
-// native-program:entry termite_disentangled_relative_attention_f32
-           "kernel void termite_disentangled_relative_attention_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const float *q_r [[buffer(3)]], device const float *k_r [[buffer(4)]], device const float *mask [[buffer(5)]], device float *output [[buffer(6)]], constant termite_metal_disentangled_relative_attention_f32_params &p [[buffer(7)]], device const float *relative_index [[buffer(8)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_disentangled_relative_attention_f32
+           "kernel void antfly_disentangled_relative_attention_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device const float *q_r [[buffer(3)]], device const float *k_r [[buffer(4)]], device const float *mask [[buffer(5)]], device float *output [[buffer(6)]], constant antfly_metal_disentangled_relative_attention_f32_params &p [[buffer(7)]], device const float *relative_index [[buffer(8)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint hidden = p.num_heads * p.head_dim; uint total = p.batch * p.seq_len * hidden; if (gid >= total || p.seq_len == 0u || p.head_dim == 0u || hidden == 0u) return;\n"
            "    uint d = gid % p.head_dim; uint tmp = gid / p.head_dim; uint h = tmp % p.num_heads; uint token = tmp / p.num_heads; uint qi = token % p.seq_len; uint b = token / p.seq_len; uint head_off = h * p.head_dim;\n"
            "    uint q_base = (b * p.seq_len + qi) * hidden + head_off; float scale = rsqrt(float(p.head_dim) * 3.0f); float best = -3.402823466e+38f;\n"
@@ -466,8 +466,8 @@
            "    }\n"
            "    output[gid] = sum > 0.0f ? accum / sum : 0.0f;\n"
            "}\n"
-// native-program:entry termite_deberta_relative_score_softmax_pv_f32
-           "kernel void termite_deberta_relative_score_softmax_pv_f32(device const float *cc [[buffer(0)]], device const float *c2p [[buffer(1)]], device const float *p2c [[buffer(2)]], device const float *v [[buffer(3)]], device const float *mask [[buffer(4)]], device float *output [[buffer(5)]], constant termite_metal_disentangled_relative_attention_f32_params &p [[buffer(6)]], device const float *relative_index [[buffer(7)]], threadgroup float *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint3 tpg [[threads_per_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+// native-program:entry antfly_deberta_relative_score_softmax_pv_f32
+           "kernel void antfly_deberta_relative_score_softmax_pv_f32(device const float *cc [[buffer(0)]], device const float *c2p [[buffer(1)]], device const float *p2c [[buffer(2)]], device const float *v [[buffer(3)]], device const float *mask [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_disentangled_relative_attention_f32_params &p [[buffer(6)]], device const float *relative_index [[buffer(7)]], threadgroup float *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint3 tpg [[threads_per_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    uint qi = tg.x; uint h = tg.y; uint b = tg.z; if (p.seq_len == 0u || p.head_dim == 0u || p.num_heads == 0u || qi >= p.seq_len || h >= p.num_heads || b >= p.batch) return;\n"
            "    uint lid = uint(tid); uint width = uint(tpg.x); uint hidden = p.num_heads * p.head_dim; uint relative_count = p.reserved0; uint bh = b * p.num_heads + h; uint cc_base = (bh * p.seq_len + qi) * p.seq_len; uint c2p_base = (bh * p.seq_len + qi) * relative_count; float scale = rsqrt(float(p.head_dim) * 3.0f); threadgroup float *scores = scratch; threadgroup float *partials = scratch + p.seq_len;\n"
            "    float local_best = -3.402823466e+38f; for (uint ki = lid; ki < p.seq_len; ki += width) { bool allowed = antfly_relative_key_allowed(mask, p, b, ki); uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; uint p2c_idx = (bh * p.seq_len + ki) * relative_count + rel_row; float c2p_score = p.reserved2 != 0u ? 0.0f : c2p[c2p_base + rel_row]; float score = allowed ? (cc[cc_base + ki] + c2p_score + p2c[p2c_idx]) * scale : -3.402823466e+38f; scores[ki] = score; local_best = max(local_best, score); } partials[lid] = local_best; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -477,8 +477,8 @@
            " float denom = partials[0]; float inv_sum = denom > 0.0f ? 1.0f / denom : 0.0f; for (uint ki = lid; ki < p.seq_len; ki += width) { float s = scores[ki]; scores[ki] = s > -3.0e38f ? exp(s - best) * inv_sum : 0.0f; } threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    uint head_off = h * p.head_dim; for (uint d = lid; d < p.head_dim; d += width) { float accum = 0.0f; for (uint ki = 0u; ki < p.seq_len; ++ki) { uint v_base = (b * p.seq_len + ki) * hidden + head_off; accum += scores[ki] * v[v_base + d]; } output[(b * p.seq_len + qi) * hidden + head_off + d] = accum; }\n"
            "}\n"
-// native-program:entry termite_attention_f32
-           "kernel void termite_attention_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *output [[buffer(3)]], device const float *bias [[buffer(4)]], device const uchar *mask [[buffer(5)]], constant termite_metal_attention_f32_params &p [[buffer(6)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_attention_f32
+           "kernel void antfly_attention_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *output [[buffer(3)]], device const float *bias [[buffer(4)]], device const uchar *mask [[buffer(5)]], constant antfly_metal_attention_f32_params &p [[buffer(6)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.batch * p.q_len * p.num_heads;\n"
            "    if (gid >= total) return;\n"
            "    uint per_batch = p.q_len * p.num_heads;\n"
@@ -528,8 +528,8 @@
            "    float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;\n"
            "    for (uint d = 0u; d < p.head_dim; ++d) output[out_base + d] *= inv_sum;\n"
            "}\n"
-// native-program:entry termite_attention_f32_decode_1x_hd64
-           "kernel void termite_attention_f32_decode_1x_hd64(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *output [[buffer(3)]], device const float *bias [[buffer(4)]], device const uchar *mask [[buffer(5)]], constant termite_metal_attention_f32_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+// native-program:entry antfly_attention_f32_decode_1x_hd64
+           "kernel void antfly_attention_f32_decode_1x_hd64(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *output [[buffer(3)]], device const float *bias [[buffer(4)]], device const uchar *mask [[buffer(5)]], constant antfly_metal_attention_f32_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint NSG = 2u;\n"
            "    const uint h = tg.x; const uint b = tg.y;\n"
            "    if (h >= p.num_heads || b >= p.batch || p.q_len != 1u || p.head_dim != 64u) return;\n"
@@ -558,8 +558,8 @@
            "    for (uint ki = 0u; ki < p.kv_len; ++ki) { if (p.reserved0 != 0u && scores[ki] == 0.0f) continue; const uint v_base = kv_batch_base + ki * kv_stride + kv_head_off; value += scores[ki] * v[v_base + d]; }\n"
            "    output[out_base + d] = value;\n"
            "}\n"
-// native-program:entry termite_attention_f32_decode_1x_hd64_split_stage
-           "kernel void termite_attention_f32_decode_1x_hd64_split_stage(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *partials [[buffer(3)]], constant termite_metal_attention_f32_params &p [[buffer(4)]], constant uint &chunk [[buffer(5)]], device const uchar *mask [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+// native-program:entry antfly_attention_f32_decode_1x_hd64_split_stage
+           "kernel void antfly_attention_f32_decode_1x_hd64_split_stage(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *partials [[buffer(3)]], constant antfly_metal_attention_f32_params &p [[buffer(4)]], constant uint &chunk [[buffer(5)]], device const uchar *mask [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint NSG = 4u;\n"
            "    const uint h = tg.x; const uint s = tg.y; const uint b = tg.z;\n"
            "    if (h >= p.num_heads || b >= p.batch || p.q_len != 1u || p.head_dim != 64u || chunk == 0u) return;\n"
@@ -599,8 +599,8 @@
            "    if (parity == 0u) partials[part_base + 2u + d] = value + acc[d];\n"
            "    if (sgitg == 0u && lane == 0u) { partials[part_base] = shared_best; partials[part_base + 1u] = denom; }\n"
            "}\n"
-// native-program:entry termite_attention_f32_decode_1x_hd64_split_reduce
-           "kernel void termite_attention_f32_decode_1x_hd64_split_reduce(device const float *partials [[buffer(0)]], device float *output [[buffer(1)]], constant termite_metal_attention_f32_params &p [[buffer(2)]], constant uint &splits [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
+// native-program:entry antfly_attention_f32_decode_1x_hd64_split_reduce
+           "kernel void antfly_attention_f32_decode_1x_hd64_split_reduce(device const float *partials [[buffer(0)]], device float *output [[buffer(1)]], constant antfly_metal_attention_f32_params &p [[buffer(2)]], constant uint &splits [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
            "    const uint h = tg.x; const uint b = tg.y;\n"
            "    if (h >= p.num_heads || b >= p.batch || tid >= 64u || p.head_dim != 64u) return;\n"
            "    const uint base = (b * p.num_heads + h) * splits * 72u;\n"
@@ -613,23 +613,23 @@
            "    const uint out_base = b * p.num_heads * p.head_dim + h * p.head_dim;\n"
            "    output[out_base + tid] = denom > 0.0f ? acc / denom : 0.0f;\n"
            "}\n"
-// native-program:entry termite_compressed_attention_store_local
-           "kernel void termite_compressed_attention_store_local(device const float *input [[buffer(0)]], device float *local [[buffer(1)]], constant termite_metal_compressed_attention_store_local_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_compressed_attention_store_local
+           "kernel void antfly_compressed_attention_store_local(device const float *input [[buffer(0)]], device float *local [[buffer(1)]], constant antfly_metal_compressed_attention_store_local_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.query_rows * p.head_dim;\n"
            "    if (gid >= total) return;\n"
            "    uint row = gid / p.head_dim;\n"
            "    uint d = gid - row * p.head_dim;\n"
            "    local[(p.query_abs_start + row) * p.head_dim + d] = input[gid];\n"
            "}\n"
-// native-program:entry termite_compressed_attention_store_component
-           "kernel void termite_compressed_attention_store_component(device const float *projected_in [[buffer(0)]], device const float *gate_in [[buffer(1)]], device float *projected_cache [[buffer(2)]], device float *gate_cache [[buffer(3)]], constant termite_metal_compressed_attention_component_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_compressed_attention_store_component
+           "kernel void antfly_compressed_attention_store_component(device const float *projected_in [[buffer(0)]], device const float *gate_in [[buffer(1)]], device float *projected_cache [[buffer(2)]], device float *gate_cache [[buffer(3)]], constant antfly_metal_compressed_attention_component_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint projected_total = p.query_rows * p.row_dim;\n"
            "    uint gate_total = p.query_rows * p.gate_width;\n"
            "    if (gid < projected_total) { uint r = gid / p.row_dim; uint d = gid - r * p.row_dim; projected_cache[(p.query_abs_start + r) * p.row_dim + d] = projected_in[gid]; }\n"
            "    if (gid < gate_total) { uint r = gid / p.gate_width; uint g = gid - r * p.gate_width; gate_cache[(p.query_abs_start + r) * p.gate_width + g] = gate_in[gid]; }\n"
            "}\n"
-// native-program:entry termite_compressed_attention_update_component
-           "kernel void termite_compressed_attention_update_component(device const float *bias [[buffer(0)]], device const float *norm [[buffer(1)]], device float *projected_cache [[buffer(2)]], device float *gate_cache [[buffer(3)]], device float *compressed [[buffer(4)]], device uint *positions [[buffer(5)]], constant termite_metal_compressed_attention_component_params &p [[buffer(6)]], uint block [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_compressed_attention_update_component
+           "kernel void antfly_compressed_attention_update_component(device const float *bias [[buffer(0)]], device const float *norm [[buffer(1)]], device float *projected_cache [[buffer(2)]], device float *gate_cache [[buffer(3)]], device float *compressed [[buffer(4)]], device uint *positions [[buffer(5)]], constant antfly_metal_compressed_attention_component_params &p [[buffer(6)]], uint block [[thread_position_in_grid]]) {\n"
            "    if (block >= p.row_count) return;\n"
            "    uint first_block = p.query_abs_start / p.compress_rate;\n"
            "    uint last_block = (p.total_tokens - 1u) / p.compress_rate;\n"
@@ -676,8 +676,8 @@
            "        }\n"
            "    }\n"
            "}\n"
-// native-program:entry termite_compressed_attention_select_compressed
-           "kernel void termite_compressed_attention_select_compressed(device const float *index_kv [[buffer(0)]], device const uint *index_positions [[buffer(1)]], device const float *index_query [[buffer(2)]], device const float *index_head_weights [[buffer(3)]], device uint *selected_idx [[buffer(4)]], device float *selected_score [[buffer(5)]], constant termite_metal_compressed_attention_params &p [[buffer(6)]], uint qr [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_compressed_attention_select_compressed
+           "kernel void antfly_compressed_attention_select_compressed(device const float *index_kv [[buffer(0)]], device const uint *index_positions [[buffer(1)]], device const float *index_query [[buffer(2)]], device const float *index_head_weights [[buffer(3)]], device uint *selected_idx [[buffer(4)]], device float *selected_score [[buffer(5)]], constant antfly_metal_compressed_attention_params &p [[buffer(6)]], uint qr [[thread_position_in_grid]]) {\n"
            "    if (qr >= p.query_rows) return;\n"
            "    uint limit = min(p.top_k, 512u);\n"
            "    uint query_abs = p.query_abs_start + qr;\n"
@@ -700,8 +700,8 @@
            "        selected_score[qr * p.top_k + dst] = score;\n"
            "    }\n"
            "}\n"
-// native-program:entry termite_compressed_attention_hybrid_attention
-           "kernel void termite_compressed_attention_hybrid_attention(device const float *q [[buffer(0)]], device const float *local_kv [[buffer(1)]], device const float *compressed [[buffer(2)]], device const uint *positions [[buffer(3)]], device const uint *selected_idx [[buffer(4)]], device const float *sinks [[buffer(5)]], device float *output [[buffer(6)]], constant termite_metal_compressed_attention_params &p [[buffer(7)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_compressed_attention_hybrid_attention
+           "kernel void antfly_compressed_attention_hybrid_attention(device const float *q [[buffer(0)]], device const float *local_kv [[buffer(1)]], device const float *compressed [[buffer(2)]], device const uint *positions [[buffer(3)]], device const uint *selected_idx [[buffer(4)]], device const float *sinks [[buffer(5)]], device float *output [[buffer(6)]], constant antfly_metal_compressed_attention_params &p [[buffer(7)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.query_rows * p.num_heads;\n"
            "    if (gid >= total) return;\n"
            "    uint qr = gid / p.num_heads;\n"
@@ -723,8 +723,8 @@
            "    float inv = denom > 0.0f ? 1.0f / denom : 0.0f;\n"
            "    for (uint d = 0u; d < p.head_dim; ++d) { float sum = 0.0f; for (uint kr = local_start; kr < local_end; ++kr) { float acc = 0.0f; for (uint kd = 0u; kd < p.head_dim; ++kd) acc += q[q_base + kd] * local_kv[kr * p.head_dim + kd]; sum += exp(acc * p.scale - best) * inv * local_kv[kr * p.head_dim + d]; } if (p.has_indexer != 0u) { for (uint si = 0u; si < limit; ++si) { uint cr = selected_idx[qr * p.top_k + si]; if (cr == 0xffffffffu) continue; float acc = 0.0f; for (uint kd = 0u; kd < p.head_dim; ++kd) acc += q[q_base + kd] * compressed[cr * p.head_dim + kd]; sum += exp(acc * p.scale - best) * inv * compressed[cr * p.head_dim + d]; } } else { for (uint cr = 0u; cr < p.compressed_rows; ++cr) { if (positions[cr] > query_abs) continue; float acc = 0.0f; for (uint kd = 0u; kd < p.head_dim; ++kd) acc += q[q_base + kd] * compressed[cr * p.head_dim + kd]; sum += exp(acc * p.scale - best) * inv * compressed[cr * p.head_dim + d]; } } output[qr * q_width + h * p.head_dim + d] = sum; }\n"
            "}\n"
-// native-program:entry termite_attention_f32_prefill_tiled
-           "kernel void termite_attention_f32_prefill_tiled(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *output [[buffer(3)]], device const float *bias [[buffer(4)]], device const uchar *mask [[buffer(5)]], constant termite_metal_attention_f32_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+// native-program:entry antfly_attention_f32_prefill_tiled
+           "kernel void antfly_attention_f32_prefill_tiled(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *output [[buffer(3)]], device const float *bias [[buffer(4)]], device const uchar *mask [[buffer(5)]], constant antfly_metal_attention_f32_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint qi = tg.x; const uint h = tg.y; if (qi >= p.q_len || h >= p.num_heads) return;\n"
            "    const uint NT = 256u; const uint heads_per_group = p.num_heads / p.num_kv_heads; const uint kv_h = h / heads_per_group; const uint q_stride = p.num_heads * p.head_dim; const uint kv_stride = p.num_kv_heads * p.head_dim; const uint q_base = qi * q_stride + h * p.head_dim; const uint kv_head_off = kv_h * p.head_dim; const uint out_base = qi * q_stride + h * p.head_dim; const float scale = rsqrt(float(p.head_dim)); const uint query_pos = p.query_position_offset + qi; threadgroup float *scores = shmem; threadgroup float *partials = shmem + p.kv_len;\n"
            "    float local_best = -3.402823466e+38f;\n"
@@ -734,17 +734,17 @@
            "    if (tid == 0u) { float sum = 0.0f; for (uint ki = 0u; ki < p.kv_len; ++ki) sum += exp(scores[ki] - local_best); partials[0] = sum > 0.0f ? 1.0f / sum : 0.0f; } threadgroup_barrier(mem_flags::mem_threadgroup); const float inv_sum = partials[0];\n"
            "    for (uint d = tid; d < p.head_dim; d += NT) { float value = 0.0f; for (uint ki = 0u; ki < p.kv_len; ++ki) { float e = exp(scores[ki] - local_best) * inv_sum; uint v_base = ki * kv_stride + kv_head_off; value += e * v[v_base + d]; } output[out_base + d] = value; }\n"
            "}\n"
-// native-program:entry termite_paged_attention_kv
-           "kernel void termite_paged_attention_kv(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant termite_metal_paged_attention_params &p [[buffer(6)]], device const uint *key_positions [[buffer(7)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_paged_attention_kv
+           "kernel void antfly_paged_attention_kv(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], device const uint *key_positions [[buffer(7)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.q_len * p.num_heads; if (gid >= total || p.page_size == 0u || p.num_kv_heads == 0u) return;\n"
            "    uint qi = gid / p.num_heads; uint h = gid - qi * p.num_heads; uint heads_per_group = p.num_heads / p.num_kv_heads; uint kv_h = h / heads_per_group; uint q_stride = p.num_heads * p.head_dim; uint q_base = qi * q_stride + h * p.head_dim; uint out_base = qi * q_stride + h * p.head_dim; uint query_pos = p.query_position_offset + qi;\n"
            "    thread float residual_projection[32];\n"
            "    if (p.format == 1u) { for (uint projection = 0u; projection < 32u; ++projection) { float projected_query = 0.0f; for (uint d = 0u; d < p.head_dim; ++d) { ulong x = (ulong(kv_h + 1u) * 0x9e3779b97f4a7c15UL); x ^= (ulong(projection + 1u) * 0xbf58476d1ce4e5b9UL); x ^= (ulong(d + 1u) * 0x94d049bb133111ebUL); x ^= x >> 30; x *= 0xbf58476d1ce4e5b9UL; x ^= x >> 27; x *= 0x94d049bb133111ebUL; x ^= x >> 31; float sign = ((x & 1UL) == 0UL) ? 1.0f : -1.0f; projected_query += sign * q[q_base + d]; } residual_projection[projection] = projected_query; } } else { for (uint projection = 0u; projection < 32u; ++projection) residual_projection[projection] = 0.0f; }\n"
            "    float best = -3.402823466e+38f;\n"
-           "    for (uint ki = 0u; ki < p.kv_tokens; ++ki) { uint key_pos = p.has_explicit_positions != 0u ? key_positions[ki] : p.kv_position_offset + ki; bool allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; if (!allowed) continue; uint physical_token = termite_attention_page_token(block_table, p, ki); if (physical_token == 0xffffffffu) continue; float score = termite_paged_attention_score(q, encoded_key, p, q_base, physical_token, kv_h, residual_projection); if (p.has_sinks != 0u) score += sinks[h]; if (p.softcap > 0.0f) score = tanh(score / p.softcap) * p.softcap; if (!isfinite(score)) score = -3.402823466e+38f; if (score > best) best = score; }\n"
+           "    for (uint ki = 0u; ki < p.kv_tokens; ++ki) { uint key_pos = p.has_explicit_positions != 0u ? key_positions[ki] : p.kv_position_offset + ki; bool allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; if (!allowed) continue; uint physical_token = antfly_attention_page_token(block_table, p, ki); if (physical_token == 0xffffffffu) continue; float score = antfly_paged_attention_score(q, encoded_key, p, q_base, physical_token, kv_h, residual_projection); if (p.has_sinks != 0u) score += sinks[h]; if (p.softcap > 0.0f) score = tanh(score / p.softcap) * p.softcap; if (!isfinite(score)) score = -3.402823466e+38f; if (score > best) best = score; }\n"
            "    for (uint d = 0u; d < p.head_dim; ++d) output[out_base + d] = 0.0f;\n"
            "    float sum = 0.0f;\n"
-           "    for (uint ki = 0u; ki < p.kv_tokens; ++ki) { uint key_pos = p.has_explicit_positions != 0u ? key_positions[ki] : p.kv_position_offset + ki; bool allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; if (!allowed) continue; uint physical_token = termite_attention_page_token(block_table, p, ki); if (physical_token == 0xffffffffu) continue; float score = termite_paged_attention_score(q, encoded_key, p, q_base, physical_token, kv_h, residual_projection); if (p.has_sinks != 0u) score += sinks[h]; if (p.softcap > 0.0f) score = tanh(score / p.softcap) * p.softcap; if (!isfinite(score)) continue; float e = exp(score - best); if (!isfinite(e)) continue; sum += e; for (uint d = 0u; d < p.head_dim; ++d) output[out_base + d] += e * termite_paged_attention_value_scalar(v_bytes, p, physical_token, kv_h, d); }\n"
+           "    for (uint ki = 0u; ki < p.kv_tokens; ++ki) { uint key_pos = p.has_explicit_positions != 0u ? key_positions[ki] : p.kv_position_offset + ki; bool allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; if (!allowed) continue; uint physical_token = antfly_attention_page_token(block_table, p, ki); if (physical_token == 0xffffffffu) continue; float score = antfly_paged_attention_score(q, encoded_key, p, q_base, physical_token, kv_h, residual_projection); if (p.has_sinks != 0u) score += sinks[h]; if (p.softcap > 0.0f) score = tanh(score / p.softcap) * p.softcap; if (!isfinite(score)) continue; float e = exp(score - best); if (!isfinite(e)) continue; sum += e; for (uint d = 0u; d < p.head_dim; ++d) output[out_base + d] += e * antfly_paged_attention_value_scalar(v_bytes, p, physical_token, kv_h, d); }\n"
            "    float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;\n"
            "    for (uint d = 0u; d < p.head_dim; ++d) output[out_base + d] *= inv_sum;\n"
            "}\n"

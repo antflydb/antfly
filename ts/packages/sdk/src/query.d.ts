@@ -331,7 +331,54 @@ export interface components {
             field?: string;
             boost?: components["schemas"]["Boost"];
         };
-        Query: components["schemas"]["EqualsQuery"] | components["schemas"]["ContainsQuery"] | components["schemas"]["MatchesQuery"] | components["schemas"]["AutocompleteQuery"] | components["schemas"]["TermQuery"] | components["schemas"]["MatchQuery"] | components["schemas"]["MultiMatchQuery"] | components["schemas"]["MatchPhraseQuery"] | components["schemas"]["PhraseQuery"] | components["schemas"]["MultiPhraseQuery"] | components["schemas"]["FuzzyQuery"] | components["schemas"]["PrefixQuery"] | components["schemas"]["RegexpQuery"] | components["schemas"]["WildcardQuery"] | components["schemas"]["QueryStringQuery"] | components["schemas"]["NumericRangeQuery"] | components["schemas"]["TermRangeQuery"] | components["schemas"]["DateRangeStringQuery"] | components["schemas"]["BoolQuery"] | components["schemas"]["BooleanQuery"] | components["schemas"]["ConjunctionQuery"] | components["schemas"]["DisjunctionQuery"] | components["schemas"]["MatchAllQuery"] | components["schemas"]["MatchNoneQuery"] | components["schemas"]["DocIdQuery"] | components["schemas"]["BoolFieldQuery"] | components["schemas"]["IPRangeQuery"] | components["schemas"]["GeoBoundingBoxQuery"] | components["schemas"]["GeoDistanceQuery"] | components["schemas"]["GeoBoundingPolygonQuery"] | components["schemas"]["GeoShapeQuery"];
+        ReachableStart: {
+            /** @description Document keys the traversal starts from, in the same table. */
+            keys: string[];
+        };
+        /** @description Membership predicate: a document matches iff a breadth-first traversal of a graph index reaches it within `max_depth` hops from `start.keys`, same table only. This is an exact test, not a ranked list; a ranked traversal belongs in `retrievers.traverse` instead. */
+        ReachableQuery: {
+            reachable: {
+                /** @description Graph index to traverse. */
+                index: string;
+                start: components["schemas"]["ReachableStart"];
+                /** @description Edge types to follow. Omit to follow every type. */
+                edge_types?: string[];
+                /**
+                 * @default out
+                 * @enum {string}
+                 */
+                direction?: "out" | "in" | "both";
+                /**
+                 * Format: uint8
+                 * @default 1
+                 */
+                max_depth?: number;
+                /**
+                 * @description Whether `start.keys` themselves count as matches.
+                 * @default false
+                 */
+                include_start?: boolean;
+            };
+            boost?: components["schemas"]["Boost"];
+        };
+        /** @description Membership predicate: a document matches iff its embedding in `index` is strictly closer than `max_distance` to the query vector (exact range semantics, not top-k). `text` is embedded with the index's own embedder at admission; storage only ever sees `vector`. */
+        SimilarQuery: {
+            similar: {
+                /** @description Dense vector index to compare against. */
+                index: string;
+                /** @description Query vector. Exactly one of `vector`/`text` is required. */
+                vector?: number[];
+                /** @description Query text, embedded with the index's embedder. Exactly one of `vector`/`text` is required. */
+                text?: string;
+                /**
+                 * Format: double
+                 * @description Exclusive distance bound in the index's own metric space.
+                 */
+                max_distance: number;
+            };
+            boost?: components["schemas"]["Boost"];
+        };
+        Query: components["schemas"]["EqualsQuery"] | components["schemas"]["ContainsQuery"] | components["schemas"]["MatchesQuery"] | components["schemas"]["AutocompleteQuery"] | components["schemas"]["TermQuery"] | components["schemas"]["MatchQuery"] | components["schemas"]["MultiMatchQuery"] | components["schemas"]["MatchPhraseQuery"] | components["schemas"]["PhraseQuery"] | components["schemas"]["MultiPhraseQuery"] | components["schemas"]["FuzzyQuery"] | components["schemas"]["PrefixQuery"] | components["schemas"]["RegexpQuery"] | components["schemas"]["WildcardQuery"] | components["schemas"]["QueryStringQuery"] | components["schemas"]["NumericRangeQuery"] | components["schemas"]["TermRangeQuery"] | components["schemas"]["DateRangeStringQuery"] | components["schemas"]["BoolQuery"] | components["schemas"]["BooleanQuery"] | components["schemas"]["ConjunctionQuery"] | components["schemas"]["DisjunctionQuery"] | components["schemas"]["MatchAllQuery"] | components["schemas"]["MatchNoneQuery"] | components["schemas"]["DocIdQuery"] | components["schemas"]["BoolFieldQuery"] | components["schemas"]["IPRangeQuery"] | components["schemas"]["GeoBoundingBoxQuery"] | components["schemas"]["GeoDistanceQuery"] | components["schemas"]["GeoBoundingPolygonQuery"] | components["schemas"]["GeoShapeQuery"] | components["schemas"]["ReachableQuery"] | components["schemas"]["SimilarQuery"];
     };
     responses: never;
     parameters: never;

@@ -1260,6 +1260,8 @@ pub const RunGatedDecoderBlockRequest = struct {
     attention_input: ?CT = null,
     residual: CT,
     attention: AttentionContext,
+    /// Leading output rows unobserved by the prefill frame. K/V appends retain every input row.
+    prefill_output_skip_rows: usize = 0,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -1529,6 +1531,9 @@ pub const DecoderRuntimeGraphCommandPlanFrameRequest = struct {
     ple_vectors: ?CT = null,
     layers: []const DecoderRuntimeLayerSpec,
     include_tail: bool = true,
+    /// Keep the trailing hidden rows after the last K/V owner. A boundary at
+    /// layer_count denotes a cache-only frame with no read-only layers.
+    shared_suffix: ?struct { first_layer: usize, skip_rows: usize } = null,
     output_hidden: *?CT,
     /// Borrowed synchronous request control; check between encoded layers.
     execution_control: ?@import("../execution_control.zig").InferenceExecutionControl = null,

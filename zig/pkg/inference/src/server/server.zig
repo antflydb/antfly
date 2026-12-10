@@ -113,7 +113,7 @@ const runtime = @import("../runtime/root.zig");
 const tabular_mod = @import("../tabular/root.zig");
 const c_file = @import("../util/c_file.zig");
 const ascii_compat = @import("../util/ascii_compat.zig");
-const a4b_prepared_pack = @import("../ops/cuda/a4b_prepared_pack.zig");
+const a4b_prepared_pack = @import("../ops/cuda/families/gemma4/a4b_prepared_pack.zig");
 const native_backend_choice = @import("../native_backend_choice.zig");
 const pjrt_lib = if (build_options.enable_pjrt) @import("pjrt") else struct {
     pub const pjrt = struct {
@@ -294,7 +294,7 @@ test "channel streaming defers content only when reasoning can precede it" {
 }
 
 fn serverA4bTelemetryEnabled() bool {
-    return platform.env.getenvBool("TERMITE_SERVER_A4B_TELEMETRY");
+    return platform.env.getenvBool("ANTFLY_SERVER_A4B_TELEMETRY");
 }
 
 const ServerA4bTelemetry = struct {
@@ -1363,6 +1363,20 @@ pub fn isHostedInferenceEndpoint(url: []const u8) bool {
         parsed.host != null and parsed.user == null and parsed.password == null and parsed.query == null and parsed.fragment == null;
 }
 
+fn validateRemoteDocumentImageReader(cfg: readers_api.Config) !void {
+    try cfg.validateForRegistry();
+    if (!isHostedInferenceEndpoint(cfg.resolvedUrl() orelse return error.InvalidReaderConfig) or cfg.base_url != null)
+        return error.InvalidReaderConfig;
+    const model = @import("../registry/install_layout.zig").ModelRef.parse(cfg.model orelse return error.InvalidReaderConfig) catch return error.InvalidReaderConfig;
+    const variant = @import("../registry/download.zig").parseVariantRevision(model.variant) catch return error.InvalidReaderConfig;
+    if (variant.revision) |revision| {
+        if (!registry_mod.immutableHubRevision(revision) or variant.variant.len == 0 or std.mem.eql(u8, variant.variant, "auto"))
+            return error.InvalidReaderConfig;
+    }
+    if (variant.variant.len == 0)
+        return error.InvalidReaderConfig;
+}
+
 const hosted_inference_timeout_ms: u64 = 120_000;
 const hosted_ocr_response_bytes: usize = 2 * 1024 * 1024;
 const hosted_ocr_result_bytes: usize = 16 * 1024 * 1024;
@@ -1439,6 +1453,12 @@ pub const NamedImageReader = struct {
         var readers: std.ArrayList(NamedImageReader) = .empty;
         errdefer readers.deinit(allocator);
         for (configs.keys(), configs.values()) |name, config| {
+            if (config.provider == .antfly) {
+                if (!std.mem.startsWith(u8, name, "document/")) continue;
+                try validateRemoteDocumentImageReader(config);
+                try readers.append(allocator, .{ .name = name, .config = config });
+                continue;
+            }
             if (config.provider != .openai) continue;
             try config.validateForRegistry();
             const endpoint = config.base_url orelse config.resolvedUrl() orelse continue;
@@ -2101,7 +2121,7 @@ fn singleBackendPreference(backend: backends_mod.BackendType) []const backends_m
 
 /// Global node pointer for operational handlers.
 fn embedTimingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_EMBED_TIMING", false);
+    return platform.env.getenvBoolDefault("ANTFLY_EMBED_TIMING", false);
 }
 
 fn embedTimingNowNs() u128 {
@@ -2582,7 +2602,7 @@ fn logEmbedTiming(phase: []const u8, count: usize, start_ns: u128) void {
 }
 
 fn serverGenerateTimingEnabled() bool {
-    return platform.env.getenvBool("TERMITE_SERVER_GENERATE_TIMING");
+    return platform.env.getenvBool("ANTFLY_SERVER_GENERATE_TIMING");
 }
 
 fn logWhisperTiming(comptime task: []const u8, model: []const u8, transcript: *const long_transcription.Result) void {
@@ -4904,6 +4924,7 @@ pub const Node = struct {
         config.chunking_limits = try config.chunking_limits.environment(allocator);
         try config.request_limits.validate();
         for (config.image_readers) |reader| {
+            if (reader.config.provider == .antfly) try validateRemoteDocumentImageReader(reader.config);
             _ = validateReadMaxTokens(reader.config.max_tokens) catch return error.InvalidHostedReaderTokenBudget;
         }
         for (config.generated_extractors) |extractor| {
@@ -7291,7 +7312,7 @@ pub const Node = struct {
             .compiled_attachment_target = if (use_metal_whole_model) .whole_model else .partitioned,
             .execution_control = execution_control,
         };
-        const debug_metal_timing = timing != null and use_metal_whole_model and platform.env.getenvBool("TERMITE_DEBUG_METAL_TIMING");
+        const debug_metal_timing = timing != null and use_metal_whole_model and platform.env.getenvBool("ANTFLY_DEBUG_METAL_TIMING");
         if (debug_metal_timing) graph_mod.metal_executor.resetTimingStats();
         // SSE returns through streamGenerate before the ordinary response
         // path. Keep diagnostics at this common exit so streaming benchmarks
@@ -9248,7 +9269,7 @@ pub const Node = struct {
         return attempt.vectors.?;
     }
 
-    const Qwen3VlReadResult = struct {
+    const GenerativeImageReadResult = struct {
         grid: ?*ruled_form.Result = null,
         truncated: bool = false,
         text: []const u8,
@@ -9257,14 +9278,14 @@ pub const Node = struct {
         native_execution_id: u64 = 0,
         max_native_step_items: usize = 0,
 
-        pub fn deinit(self: *Qwen3VlReadResult, allocator: std.mem.Allocator) void {
+        pub fn deinit(self: *GenerativeImageReadResult, allocator: std.mem.Allocator) void {
             if (self.grid) |grid| allocator.destroy(grid);
             allocator.free(self.text);
             self.* = undefined;
         }
     };
 
-    fn qwenReadExecution(allocator: std.mem.Allocator, results: []const Qwen3VlReadResult) !readers_api.BatchExecution {
+    fn qwenReadExecution(allocator: std.mem.Allocator, results: []const GenerativeImageReadResult) !readers_api.BatchExecution {
         var execution = readers_api.BatchExecution{ .requested_items = results.len };
         var native_ids = std.AutoHashMapUnmanaged(u64, void).empty;
         defer native_ids.deinit(allocator);
@@ -9279,7 +9300,7 @@ pub const Node = struct {
         return execution;
     }
 
-    fn qwenReadExecutionReport(allocator: std.mem.Allocator, results: []const Qwen3VlReadResult) !api.BatchExecutionReport {
+    fn qwenReadExecutionReport(allocator: std.mem.Allocator, results: []const GenerativeImageReadResult) !api.BatchExecutionReport {
         const observed = try qwenReadExecution(allocator, results);
         return .{
             .requested_items = @intCast(observed.requested_items),
@@ -9292,7 +9313,7 @@ pub const Node = struct {
         };
     }
 
-    fn structuredGridRead(a: std.mem.Allocator, result: Qwen3VlReadResult, index: usize) !api.ReadObject {
+    fn structuredGridRead(a: std.mem.Allocator, result: GenerativeImageReadResult, index: usize) !api.ReadObject {
         var item = try borrowApiReadObject(a, .{ .allocator = a, .text = result.text, .completion = if (result.truncated) .length else .complete }, index);
         if (result.truncated) return item;
         const grid = result.grid orelse return item;
@@ -9306,7 +9327,7 @@ pub const Node = struct {
         return item;
     }
 
-    fn gridDocument(a: std.mem.Allocator, result: Qwen3VlReadResult, index: usize) ![]u8 {
+    fn gridDocument(a: std.mem.Allocator, result: GenerativeImageReadResult, index: usize) ![]u8 {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         return std.json.Stringify.valueAlloc(a, try structuredGridRead(arena.allocator(), result, index), .{ .emit_null_optional_fields = false });
@@ -9314,7 +9335,7 @@ pub const Node = struct {
 
     fn qwen3VlEncodedReadBatchResult(
         allocator: std.mem.Allocator,
-        results: []Qwen3VlReadResult,
+        results: []GenerativeImageReadResult,
         images: []const readers_api.EncodedImage,
     ) !readers_api.BatchResult {
         if (results.len != images.len) return error.InvalidReadResultCount;
@@ -9501,13 +9522,13 @@ pub const Node = struct {
         // One resident checkpoint and one serial reference remove model-load
         // and reference-generation drift from old/new throughput comparisons.
         const policy_flags = [_][:0]const u8{
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING",
             "ANTFLY_TEST_OCR_STATIC_WORK_ASSIGNMENT",
             "ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT",
             "ANTFLY_LIGHTONOCR3_VISION_BATCH",
@@ -9516,15 +9537,15 @@ pub const Node = struct {
             "ANTFLY_LIGHTONOCR3_PREFILL_WAIT_US",
             "ANTFLY_LIGHTONOCR3_BATCH_WINDOW",
             "ANTFLY_LIGHTONOCR3_CONTENTION_WAIT_US",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_DIRECT_CORE_OUTPUT",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_COMPUTE_COPIES",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_PACKED_CORE",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_DIRECT_CORE_OUTPUT",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_COMPUTE_COPIES",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PACKED_CORE",
             "ANTFLY_LIGHTONOCR3_WAIT_FOR_PREFILL_PEERS",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_VISION_SLOT_REUSE",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_SLOT_REUSE",
             "ANTFLY_LIGHTONOCR3_READY_COHORTS",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_WEIGHT_HANDLES",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_WEIGHT_HANDLES",
             "ANTFLY_LIGHTONOCR3_DISABLE_GATE_PARK",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY",
             "ANTFLY_LIGHTONOCR3_PREPARED_DECODE",
             "ANTFLY_LIGHTONOCR3_EXECUTOR",
             "ANTFLY_LIGHTONOCR3_STEP_EVENTS",
@@ -9534,8 +9555,8 @@ pub const Node = struct {
             "ANTFLY_LIGHTONOCR3_EXECUTOR_TAIL",
             "ANTFLY_LIGHTONOCR3_PHASE_FAIR",
             "ANTFLY_LIGHTONOCR3_EPOCH_AUX",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN",
-            "TERMITE_METAL_LIGHTONOCR3_BF16_ACTIVATIONS",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN",
+            "ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS",
         };
         var old_flags: [policy_flags.len]?[:0]u8 = @splat(null);
         var saved_flags: usize = 0;
@@ -9602,7 +9623,7 @@ pub const Node = struct {
                 if (Env.setenv(policy_flags[23], if (std.mem.eql(u8, policy, "flags")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
             }
             if (std.mem.startsWith(u8, policy, "engine")) {
-                const flags = [_][:0]const u8{ "TERMITE_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING", "TERMITE_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY", "ANTFLY_LIGHTONOCR3_READY_COHORTS", "ANTFLY_LIGHTONOCR3_STEP_EVENTS", "ANTFLY_LIGHTONOCR3_DECODE_WORKSPACE" };
+                const flags = [_][:0]const u8{ "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING", "ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY", "ANTFLY_LIGHTONOCR3_READY_COHORTS", "ANTFLY_LIGHTONOCR3_STEP_EVENTS", "ANTFLY_LIGHTONOCR3_DECODE_WORKSPACE" };
                 for (flags) |flag| if (Env.setenv(flag, "1", 1) != 0) return error.EnvironmentMutationFailed;
                 if (Env.setenv("ANTFLY_LIGHTONOCR3_PREPARED_DECODE", if (std.mem.eql(u8, policy, "engineplan") or std.mem.eql(u8, policy, "engineall") or std.mem.eql(u8, policy, "enginecached") or std.mem.eql(u8, policy, "enginefull") or std.mem.eql(u8, policy, "enginetail") or std.mem.eql(u8, policy, "enginetailfair") or std.mem.eql(u8, policy, "enginefullfair") or std.mem.eql(u8, policy, "engineepoch") or std.mem.eql(u8, policy, "enginetailepoch")) "1" else "0", 1) != 0 or
                     Env.setenv("ANTFLY_LIGHTONOCR3_EXECUTOR", if (std.mem.eql(u8, policy, "engineworker") or std.mem.eql(u8, policy, "engineall") or std.mem.eql(u8, policy, "enginecached") or std.mem.eql(u8, policy, "enginefull") or std.mem.eql(u8, policy, "enginetail") or std.mem.eql(u8, policy, "enginetailfair") or std.mem.eql(u8, policy, "enginefullfair") or std.mem.eql(u8, policy, "engineepoch") or std.mem.eql(u8, policy, "enginetailepoch")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
@@ -9623,12 +9644,12 @@ pub const Node = struct {
             std.debug.print("OCR_POLICY round={d} name={s}\n", .{ round, policy });
             if (parsed_prefill_ffn_rounds) |rounds| {
                 const enabled = rounds.value[round];
-                if (Env.setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN", if (enabled) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
+                if (Env.setenv("ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN", if (enabled) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
                 std.debug.print("OCR_PREFILL_FFN_POLICY round={d} enabled={d}\n", .{ round, @intFromBool(enabled) });
             }
             if (parsed_bf16_rounds) |rounds| {
                 const enabled = rounds.value[round];
-                if (Env.setenv("TERMITE_METAL_LIGHTONOCR3_BF16_ACTIVATIONS", if (enabled) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
+                if (Env.setenv("ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS", if (enabled) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
                 std.debug.print("OCR_BF16_POLICY round={d} enabled={d}\n", .{ round, @intFromBool(enabled) });
             }
             const latencies = try allocator.alloc(u64, requests);
@@ -10477,7 +10498,7 @@ pub const Node = struct {
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 vision_batch_items={d}\n", .{items.len});
     }
 
-    fn readLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, allow_incomplete: bool) !Qwen3VlReadResult {
+    fn readLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, allow_incomplete: bool) !GenerativeImageReadResult {
         const Scope = struct {
             node: *Node,
             model: *model_manager_mod.LoadedModel,
@@ -10486,7 +10507,7 @@ pub const Node = struct {
             prompt: []const u8,
             max_tokens: i32,
             control: InferenceExecutionControl,
-            result: ?Qwen3VlReadResult = null,
+            result: ?GenerativeImageReadResult = null,
             failure: ?anyerror = null,
             fn run(raw: *anyopaque) callconv(.c) void {
                 const scope: *@This() = @ptrCast(@alignCast(raw));
@@ -10502,7 +10523,7 @@ pub const Node = struct {
             }
         };
         var scope = Scope{ .node = self, .model = model, .model_path = model_path, .image = image, .prompt = prompt, .max_tokens = max_tokens, .control = control };
-        if (comptime build_options.enable_metal) metal_runtime.termite_metal_with_autorelease_pool(&scope, Scope.run) else Scope.run(&scope);
+        if (comptime build_options.enable_metal) metal_runtime.antfly_metal_with_autorelease_pool(&scope, Scope.run) else Scope.run(&scope);
         if (scope.failure) |err| return err;
         var result = scope.result.?;
         errdefer result.deinit(std.heap.smp_allocator);
@@ -10518,11 +10539,11 @@ pub const Node = struct {
         denial: ?runtime.tier.memory.AdmissionAmounts.LimitExceeded,
     };
 
-    fn runLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !Qwen3VlReadResult {
+    fn runLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !GenerativeImageReadResult {
         return self.lightOnPageFor(false, model, model_path, image, prompt, max_tokens, control, excluded_epoch);
     }
 
-    fn lightOnPageFor(self: *Node, comptime preflight: bool, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !(if (preflight) ReadAdmissionFloor else Qwen3VlReadResult) {
+    fn lightOnPageFor(self: *Node, comptime preflight: bool, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !(if (preflight) ReadAdmissionFloor else GenerativeImageReadResult) {
         try control.check();
         const a = std.heap.smp_allocator;
         var cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedGeneratorProvider;
@@ -10535,8 +10556,8 @@ pub const Node = struct {
         // ordinary Metal page need not enable batched decoder or frame tuning.
         cfg.qwen35_metal_resident_vision = backend == .metal and metal_runtime.appleSimdgroupDeviceDefault() and
             qwen3vl_projector.defaultResidentVisionBudget(cfg) and
-            !platform.env.getenvBool("TERMITE_METAL_DISABLE_VISION_SDPA_HD64_FLASH_Q32") and
-            !platform.env.getenvBool("TERMITE_QWEN3VL_PROFILE") and
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_VISION_SDPA_HD64_FLASH_Q32") and
+            !platform.env.getenvBool("ANTFLY_QWEN3VL_PROFILE") and
             platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null and
             platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_RESIDENT_VISION_BUDGET", true);
         const kv_dtype = control.reader_cache_dtype orelse session_factory.recommendedKvDTypeForSession(model.session, backend);
@@ -10914,9 +10935,9 @@ pub const Node = struct {
         }
     };
 
-    fn readLightOnContinuousImages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, images: []const []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, allow_incomplete: bool) ![]Qwen3VlReadResult {
+    fn readLightOnContinuousImages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, images: []const []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, allow_incomplete: bool) ![]GenerativeImageReadResult {
         const a = std.heap.smp_allocator;
-        const values = try a.alloc(?Qwen3VlReadResult, images.len);
+        const values = try a.alloc(?GenerativeImageReadResult, images.len);
         defer a.free(values);
         @memset(values, null);
         defer for (values) |*value| if (value.*) |*item| item.deinit(a);
@@ -10930,7 +10951,7 @@ pub const Node = struct {
             max_tokens: i32,
             control: InferenceExecutionControl,
             allow_incomplete: bool,
-            values: []?Qwen3VlReadResult,
+            values: []?GenerativeImageReadResult,
             failures: *ReaderPageFailures,
             offset: usize,
             stride: usize,
@@ -10979,7 +11000,7 @@ pub const Node = struct {
         for (threads[0..spawned]) |thread| thread.join();
         spawned = 0;
         try failures.finish();
-        const output = try allocator.alloc(Qwen3VlReadResult, images.len);
+        const output = try allocator.alloc(GenerativeImageReadResult, images.len);
         var copied: usize = 0;
         errdefer {
             for (output[0..copied]) |*value| value.deinit(allocator);
@@ -11003,7 +11024,7 @@ pub const Node = struct {
         max_tokens: i32,
         control: InferenceExecutionControl,
         allow_incomplete: bool,
-    ) ![]Qwen3VlReadResult {
+    ) ![]GenerativeImageReadResult {
         if (self.lightOnContinuousEnabled(model.session.backend()))
             return self.readLightOnContinuousImages(allocator, model, model_path, images, prompt, max_tokens, control, allow_incomplete);
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
@@ -11034,7 +11055,7 @@ pub const Node = struct {
         const window = @min(self.lightOnReaderWindow(), contract.batch.max_items);
         const results = try self.executorMicrobatchBroker().submitBatchControlled(
             LightOnReadPayload,
-            Qwen3VlReadResult,
+            GenerativeImageReadResult,
             io,
             owner,
             .{ .model = model_path, .generation = @intFromPtr(model), .task = .read, .prompt = prompt, .option_key = readerCacheOptionKey(max_tokens, control.reader_cache_dtype), .resource_class = .gpu },
@@ -11059,7 +11080,7 @@ pub const Node = struct {
             .item_error => |failure| return failure.cause,
             .value => {},
         };
-        const output = try allocator.alloc(Qwen3VlReadResult, results.len);
+        const output = try allocator.alloc(GenerativeImageReadResult, results.len);
         var initialized: usize = 0;
         errdefer {
             for (output[0..initialized]) |*value| value.deinit(allocator);
@@ -11119,7 +11140,7 @@ pub const Node = struct {
                 }
             };
             if (comptime build_options.enable_metal)
-                @import("../backends/metal_runtime.zig").termite_metal_with_autorelease_pool(self, Pooled.execute)
+                @import("../backends/metal_runtime.zig").antfly_metal_with_autorelease_pool(self, Pooled.execute)
             else
                 Pooled.execute(self);
         }
@@ -11135,7 +11156,7 @@ pub const Node = struct {
             const truncated = std.mem.eql(u8, result.finish_reason, "length");
             if (truncated and !self.payload.allow_incomplete) return readTruncation(result.tokens_used);
             try self.checkPage();
-            self.item.slot.setValue(Qwen3VlReadResult, .{ .truncated = truncated, .text = try self.item.allocator.dupe(u8, result.text), .prompt_tokens = result.prompt_tokens, .completion_tokens = result.tokens_used, .max_native_step_items = self.pipeline.decode_state.?.max_native_step_items }, if (self.pipeline.decode_state.?.batched_decode_steps > 0) .native_batch else .serial);
+            self.item.slot.setValue(GenerativeImageReadResult, .{ .truncated = truncated, .text = try self.item.allocator.dupe(u8, result.text), .prompt_tokens = result.prompt_tokens, .completion_tokens = result.tokens_used, .max_native_step_items = self.pipeline.decode_state.?.max_native_step_items }, if (self.pipeline.decode_state.?.batched_decode_steps > 0) .native_batch else .serial);
         }
     };
 
@@ -11184,7 +11205,7 @@ pub const Node = struct {
         };
         var scope = Scope{ .node = self, .items = items };
         if (comptime build_options.enable_metal)
-            @import("../backends/metal_runtime.zig").termite_metal_with_autorelease_pool(&scope, Scope.execute)
+            @import("../backends/metal_runtime.zig").antfly_metal_with_autorelease_pool(&scope, Scope.execute)
         else
             Scope.execute(&scope);
         if (scope.failure) |err| return err;
@@ -11376,7 +11397,7 @@ pub const Node = struct {
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 cohort_items={d} decode_steps={d} batched_steps={d} singleton_steps={d} decode_items={d}\n", .{ items.len, stats.step_batches_total, batched, stats.step_singleton_batches_total, stats.step_decode_items_total });
     }
 
-    fn readQwen3VlImagesWithAdmission(
+    fn readGenerativeImagesWithAdmission(
         self: *Node,
         allocator: std.mem.Allocator,
         model_path: []const u8,
@@ -11386,9 +11407,9 @@ pub const Node = struct {
         reserved_units: *usize,
         supplied_control: InferenceExecutionControl,
         allow_incomplete: bool,
-    ) ![]Qwen3VlReadResult {
+    ) ![]GenerativeImageReadResult {
         var cancellation = ReadCancellationBridge{ .control = &supplied_control };
-        const results = self.readQwen3VlImagesRetained(allocator, model_path, image_datas, requested_prompt, requested_max_tokens, reserved_units, cancellation.retainedControl(), allow_incomplete) catch |err|
+        const results = self.readGenerativeImagesRetained(allocator, model_path, image_datas, requested_prompt, requested_max_tokens, reserved_units, cancellation.retainedControl(), allow_incomplete) catch |err|
             return cancellation.failure() orelse err;
         errdefer {
             for (results) |*result| result.deinit(allocator);
@@ -11411,7 +11432,7 @@ pub const Node = struct {
         }
     }
 
-    fn readQwen3VlImagesRetained(
+    fn readGenerativeImagesRetained(
         self: *Node,
         allocator: std.mem.Allocator,
         model_path: []const u8,
@@ -11421,7 +11442,7 @@ pub const Node = struct {
         reserved_units: *usize,
         control: InferenceExecutionControl,
         allow_incomplete: bool,
-    ) ![]Qwen3VlReadResult {
+    ) ![]GenerativeImageReadResult {
         try control.update(.loading_model, 0, 1);
         // Keep one handle alive across the serial batch so another request
         // cannot evict the resident decoder/projector between page images.
@@ -11454,18 +11475,18 @@ pub const Node = struct {
         allow_incomplete: bool,
         native_batch: bool,
 
-        fn pages(read: GenerativeRead, images: []const []const u8, cap: i32, allow_incomplete: bool) ![]Qwen3VlReadResult {
+        fn pages(read: GenerativeRead, images: []const []const u8, cap: i32, allow_incomplete: bool) ![]GenerativeImageReadResult {
             return read.node.readPreparedGenerativePages(read.allocator, read.model, read.path, images, read.prompt, cap, read.reserved_units, read.control, allow_incomplete, read.native_batch);
         }
 
-        fn copyRun(read: GenerativeRead, images: []const []const u8, out: []Qwen3VlReadResult) !void {
+        fn copyRun(read: GenerativeRead, images: []const []const u8, out: []GenerativeImageReadResult) !void {
             if (images.len == 0) return;
             const results = try read.pages(images, read.max_tokens, read.allow_incomplete);
             defer read.allocator.free(results);
             @memcpy(out, results);
         }
 
-        fn form(read: anytype, prepared: *const ruled_form.Prepared) !Qwen3VlReadResult {
+        fn form(read: anytype, prepared: *const ruled_form.Prepared) !GenerativeImageReadResult {
             const a = read.allocator;
             const grid = try a.create(ruled_form.Result);
             errdefer a.destroy(grid);
@@ -11522,10 +11543,10 @@ pub const Node = struct {
         return error.ReadOutputTruncated;
     }
 
-    fn readGenerativePagesWithLayout(self: *Node, a: std.mem.Allocator, model: *model_manager_mod.LoadedModel, path: []const u8, images: []const []const u8, prompt: []const u8, cap: i32, units: *usize, control: InferenceExecutionControl, allow_incomplete: bool, contract: ResolvedInferenceExecutorContract) ![]Qwen3VlReadResult {
+    fn readGenerativePagesWithLayout(self: *Node, a: std.mem.Allocator, model: *model_manager_mod.LoadedModel, path: []const u8, images: []const []const u8, prompt: []const u8, cap: i32, units: *usize, control: InferenceExecutionControl, allow_incomplete: bool, contract: ResolvedInferenceExecutorContract) ![]GenerativeImageReadResult {
         const read = GenerativeRead{ .node = self, .allocator = a, .model = model, .path = path, .prompt = prompt, .max_tokens = cap, .reserved_units = units, .control = control, .allow_incomplete = allow_incomplete, .native_batch = contract.batch.mode == .native };
         if (!model.manifest.isLightOnOcr3() or prompt.len != 0 or !manifestAcceptsExecutorMime(&model.manifest, "image/png")) return read.pages(images, cap, allow_incomplete);
-        var out: ?[]Qwen3VlReadResult = null;
+        var out: ?[]GenerativeImageReadResult = null;
         var filled: usize = 0;
         errdefer if (out) |items| {
             for (items[0..filled]) |*r| r.deinit(a);
@@ -11545,7 +11566,7 @@ pub const Node = struct {
             }) orelse continue;
             defer prepared.deinit(scratch);
             try memory.trim();
-            if (out == null) out = try a.alloc(Qwen3VlReadResult, images.len);
+            if (out == null) out = try a.alloc(GenerativeImageReadResult, images.len);
             try read.copyRun(images[filled..i], out.?[filled..i]);
             filled = i;
             out.?[i] = try GenerativeRead.form(read, &prepared);
@@ -11558,7 +11579,7 @@ pub const Node = struct {
         return read.pages(images, cap, allow_incomplete);
     }
 
-    fn readPreparedGenerativePages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, image_datas: []const []const u8, prompt: []const u8, max_tokens: i32, reserved_units: *usize, control: InferenceExecutionControl, allow_incomplete: bool, native_batch: bool) ![]Qwen3VlReadResult {
+    fn readPreparedGenerativePages(self: *Node, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, model_path: []const u8, image_datas: []const []const u8, prompt: []const u8, max_tokens: i32, reserved_units: *usize, control: InferenceExecutionControl, allow_incomplete: bool, native_batch: bool) ![]GenerativeImageReadResult {
         const manifest = &model.manifest;
         if (model.manifest.isLightOnOcr3() and (model.session.backend() == .metal or
             (model.session.backend() == .cuda and self.lightOnCudaBatchEnabled())) and
@@ -11567,7 +11588,7 @@ pub const Node = struct {
             return self.readLightOnImagesViaBroker(allocator, model, model_path, image_datas, prompt, max_tokens, control, allow_incomplete);
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 reader_route=direct backend={s} executor_mode={s} pages={d}\n", .{ @tagName(model.session.backend()), if (native_batch) "native" else "serial", image_datas.len });
-        const out = try allocator.alloc(Qwen3VlReadResult, image_datas.len);
+        const out = try allocator.alloc(GenerativeImageReadResult, image_datas.len);
         var filled: usize = 0;
         errdefer {
             for (out[0..filled]) |*item| item.deinit(allocator);
@@ -11624,7 +11645,7 @@ pub const Node = struct {
                 control,
             );
             if (read_timing_enabled) std.log.info(
-                "qwen3vl_read_timing_ms: page={d} resolve={d} load={d} setup={d} generate={d} total={d}",
+                "generative_read_timing_ms: page={d} resolve={d} load={d} setup={d} generate={d} total={d}",
                 .{ i, read_timing.resolve_ms, read_timing.load_ms, read_timing.setup_ms, read_timing.generate_ms, read_timing.total_ms },
             );
             if (generated.truncated and !allow_incomplete) {
@@ -11775,7 +11796,7 @@ pub const Node = struct {
         reserved_units = required_units;
 
         if (is_qwen3vl) {
-            const qwen_results = try self.readQwen3VlImagesWithAdmission(
+            const qwen_results = try self.readGenerativeImagesWithAdmission(
                 allocator,
                 model_path,
                 image_datas,
@@ -12085,7 +12106,7 @@ pub const Node = struct {
                 )));
                 try self.reserveAdmissionUnits(reserved_units);
                 defer self.releaseSlotUnits(reserved_units);
-                const results = try self.readQwen3VlImagesWithAdmission(
+                const results = try self.readGenerativeImagesWithAdmission(
                     allocator,
                     model_path,
                     image_datas,
@@ -12100,7 +12121,7 @@ pub const Node = struct {
                     allocator.free(results);
                 }
                 try execution_control.check();
-                return qwen3VlEncodedReadBatchResult(allocator, results, request.images);
+                return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, try qwen3VlEncodedReadBatchResult(allocator, results, request.images));
             }
         }
 
@@ -12117,7 +12138,7 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return broker_batch;
+        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, broker_batch);
 
         // Direct batches acquire their full execution lease here. Singleton
         // native-batch candidates above are admitted once by the broker leader
@@ -12128,7 +12149,7 @@ pub const Node = struct {
         const image_datas = try allocator.alloc([]const u8, request.images.len);
         defer allocator.free(image_datas);
         for (request.images, 0..) |image, i| image_datas[i] = image.bytes;
-        return try self.runReadImageBatchReportedDirect(
+        const batch = try self.runReadImageBatchReportedDirect(
             allocator,
             model_path,
             image_datas,
@@ -12140,6 +12161,7 @@ pub const Node = struct {
             null,
             execution_control,
         );
+        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, batch);
     }
 
     fn tryReadEncodedImagesViaBroker(
@@ -12400,7 +12422,7 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return broker_batch;
+        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, broker_batch);
 
         try self.reserveAdmissionUnits(required_units);
         defer self.releaseSlotUnits(required_units);
@@ -12415,10 +12437,12 @@ pub const Node = struct {
             null,
             execution_control,
         );
-        errdefer batch.deinit(allocator);
-        if (cancellation.isCancelled()) return error.Canceled;
-        try ensureDirectEmbeddingDeadline(deadline_ns);
-        return batch;
+        {
+            errdefer batch.deinit(allocator);
+            if (cancellation.isCancelled()) return error.Canceled;
+            try ensureDirectEmbeddingDeadline(deadline_ns);
+        }
+        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, batch);
     }
 
     const BorrowedReadControl = struct {
@@ -13970,6 +13994,7 @@ pub const Node = struct {
         // Preserve model-selection validity in direct and brokered execution.
         execution_options.control = model_path_selection_control;
         defer scratch.free(model_path);
+        if (!decision_execution) try model_path_selection.requireConstraint(if (control) |active| active.model_selection else null);
         // Only architecture/configuration and capability are needed here.
         // Full tokenizer JSON materialization belongs to the admitted managed
         // loader; repeating it per request can exceed the request heap before
@@ -13980,8 +14005,11 @@ pub const Node = struct {
         // Declared SpanExtractor wrappers use the schema-v2 classifier route
         // on every qualified backend. The legacy decision executor below is
         // reserved for non-span label-marker bundles.
-        if (usesDeclaredSpanV2Route(manifest))
-            return self.extractV2Span(scratch, model_path, &request, resolved_span_selection != null, classification_compatibility, model_path_selection_control, failure, response_limit, budget, working_bytes, allocation_failure, observer, null, manifest.gliner_specialty_profile);
+        if (usesDeclaredSpanV2Route(manifest)) {
+            const json = try self.extractV2Span(scratch, model_path, &request, resolved_span_selection != null, classification_compatibility, model_path_selection_control, failure, response_limit, budget, working_bytes, allocation_failure, observer, null, manifest.gliner_specialty_profile);
+            if (decision_execution) return json;
+            return self.annotateNativeExtraction(scratch, json, request.model, model_path_selection, execution_options.max_response_bytes);
+        }
         if (manifest.gliner_classification_head == .label_marker_mlp) {
             try decision_executor.preflight(&request);
             failure.* = .{ .stage = "model" };
@@ -13998,7 +14026,9 @@ pub const Node = struct {
             if (backend == .pjrt and session_factory.getPjrtPrecision(loaded.session) != .f32) return error.UnsupportedDecisionBackend;
             var pipeline = createGlinerPipeline(self, scratch, loaded);
             if (backend == .pjrt) pipeline.batch_dispatch = null;
-            return decision_executor.execute(scratch, &pipeline, &request, execution_options.max_response_bytes, model_path_selection_control);
+            const json = try decision_executor.execute(scratch, &pipeline, &request, execution_options.max_response_bytes, model_path_selection_control);
+            if (decision_execution) return json;
+            return self.annotateNativeExtraction(scratch, json, request.model, model_path_selection, execution_options.max_response_bytes);
         }
         // Only a declared gliner2 2.x span checkpoint has the upstream
         // classifier head and processor contract this route executes; other
@@ -14031,10 +14061,10 @@ pub const Node = struct {
             // device state. Geometry is mandatory in executeQualified below.
             _ = try @import("../extractors/gliner_boundary_qualification.zig").Admission.initResolved(execution_options.identity.?, try @import("../extractors/gliner_boundary_qualification.zig").backendForSession(loaded.session), &request, execution_options.pipeline, model_path_selection_control);
         }
-        if (!test_qualification) {
-            if (try self.tryBoundaryRequestMicrobatch(scratch, io, loaded, &request, request_json, execution_options, working_bytes, budget)) |json| return json;
-        }
-        return self.executeBoundaryLoaded(scratch, loaded, &request, execution_options, budget, working_bytes, test_qualification);
+        const microbatch = if (test_qualification) null else try self.tryBoundaryRequestMicrobatch(scratch, io, loaded, &request, request_json, execution_options, working_bytes, budget);
+        const json = microbatch orelse try self.executeBoundaryLoaded(scratch, loaded, &request, execution_options, budget, working_bytes, test_qualification);
+        if (decision_execution) return json;
+        return self.annotateNativeExtraction(scratch, json, request.model, model_path_selection, execution_options.max_response_bytes);
     }
 
     const BoundaryRequestTicket = struct {
@@ -14704,6 +14734,7 @@ pub const Node = struct {
                     request.inputs,
                     parsed_inputs.texts.items,
                     execution_control,
+                    request.max_response_bytes orelse 64 * 1024 * 1024,
                 ),
                 .classifications => try self.extractClassificationsDirectJsonAlloc(
                     allocator,
@@ -14713,6 +14744,7 @@ pub const Node = struct {
                     request.inputs,
                     parsed_inputs.texts.items,
                     execution_control,
+                    request.max_response_bytes orelse 64 * 1024 * 1024,
                 ),
                 .structures => unreachable,
             };
@@ -14763,6 +14795,7 @@ pub const Node = struct {
         // extractText/extractImages below.
         var extractor = try extractors_mod.resolve(extractor_ctx, model_name, media_shape.image_count > 0);
         defer extractor.deinit(allocator);
+        try extractor.modelSelection().requireConstraint(if (execution_control) |active| active.model_selection else null);
         var admission_manifest = try self.manifestForSelection(allocator, extractor.modelSelection());
         defer admission_manifest.deinit();
         const extraction_contract = try resolvedInferenceExecutorContract(self, "extract", &admission_manifest);
@@ -14857,7 +14890,7 @@ pub const Node = struct {
 
         return .{
             .allocator = allocator,
-            .json = try extractionResponseJsonAlloc(allocator, model_name, request.inputs, results),
+            .json = try self.annotateNativeExtraction(allocator, try extractionResponseJsonAlloc(allocator, model_name, request.inputs, results), model_name, extractor.modelSelection(), request.max_response_bytes orelse 64 * 1024 * 1024),
         };
     }
 
@@ -14870,6 +14903,7 @@ pub const Node = struct {
         inputs: []const extracting_api.Input,
         texts: []const []const u8,
         execution_control: ?InferenceExecutionControl,
+        response_limit: usize,
     ) ![]u8 {
         if (execution_control) |control| try control.check();
         if (schema.entities) |labels| {
@@ -14901,6 +14935,7 @@ pub const Node = struct {
         const model_path = model_path_selection.path;
         const model_path_selection_control: ?InferenceExecutionControl = model_path_selection.bind(self.bindExecutionControl(null, execution_control orelse .{}));
         defer allocator.free(model_path);
+        try model_path_selection.requireConstraint(if (execution_control) |active| active.model_selection else null);
         const executor_contract = try resolvedSelectedExecutorContract(self, allocator, model_path_selection, "extract", model_path_selection_control);
         const schema_json = try std.json.Stringify.valueAlloc(allocator, schema, .{});
         defer allocator.free(schema_json);
@@ -14916,7 +14951,7 @@ pub const Node = struct {
         if (rebel_mod.isRebelModel(allocator, model_path)) {
             try rebel_mod.validateSchemaSupport(request.labels, request.relation_labels);
             var failure_stage: RebelExtractionFailureStage = .model_layout;
-            return self.extractRebelJsonAlloc(
+            const json = try self.extractRebelJsonAlloc(
                 allocator,
                 model_path,
                 executor_contract,
@@ -14926,6 +14961,7 @@ pub const Node = struct {
                 &failure_stage,
                 model_path_selection_control,
             );
+            return self.annotateNativeExtraction(allocator, json, model_name, model_path_selection, response_limit);
         }
 
         var model_handle = if (model_path_selection_control) |control|
@@ -14982,9 +15018,9 @@ pub const Node = struct {
                 if (options.resolver) |resolver_cfg| {
                     var resolved = try resolveExtractedOutput(allocator, extracted.entities, extracted.relations, resolver_cfg);
                     defer resolved.deinit(allocator);
-                    return try entityExtractionResponseJsonAlloc(allocator, request, resolved.entities, resolved.relations, texts);
+                    return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, resolved.entities, resolved.relations, texts), model_name, model_path_selection, response_limit);
                 }
-                return try entityExtractionResponseJsonAlloc(allocator, request, extracted.entities, extracted.relations, texts);
+                return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, extracted.entities, extracted.relations, texts), model_name, model_path_selection, response_limit);
             }
 
             const input_tokens = try pipeline.maxExtractionInputTokens(texts, labels, null);
@@ -15005,9 +15041,9 @@ pub const Node = struct {
             if (options.resolver) |resolver_cfg| {
                 var resolved = try resolveExtractedOutput(allocator, entities_for_response, null, resolver_cfg);
                 defer resolved.deinit(allocator);
-                return try entityExtractionResponseJsonAlloc(allocator, request, resolved.entities, resolved.relations, texts);
+                return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, resolved.entities, resolved.relations, texts), model_name, model_path_selection, response_limit);
             }
-            return try entityExtractionResponseJsonAlloc(allocator, request, entities_for_response, null, texts);
+            return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, entities_for_response, null, texts), model_name, model_path_selection, response_limit);
         }
 
         if (want_relations) return error.UnsupportedRelationExtraction;
@@ -15033,9 +15069,9 @@ pub const Node = struct {
         if (options.resolver) |resolver_cfg| {
             var resolved = try resolveExtractedOutput(allocator, entities_for_response, null, resolver_cfg);
             defer resolved.deinit(allocator);
-            return try entityExtractionResponseJsonAlloc(allocator, request, resolved.entities, resolved.relations, texts);
+            return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, resolved.entities, resolved.relations, texts), model_name, model_path_selection, response_limit);
         }
-        return try entityExtractionResponseJsonAlloc(allocator, request, entities_for_response, null, texts);
+        return self.annotateNativeExtraction(allocator, try entityExtractionResponseJsonAlloc(allocator, request, entities_for_response, null, texts), model_name, model_path_selection, response_limit);
     }
 
     fn extractClassificationsDirectJsonAlloc(
@@ -15047,6 +15083,7 @@ pub const Node = struct {
         inputs: []const extracting_api.Input,
         texts: []const []const u8,
         execution_control: ?InferenceExecutionControl,
+        response_limit: usize,
     ) ![]u8 {
         var owned_io: ?std.Io.Threaded = null;
         defer if (owned_io) |*io_impl| io_impl.deinit();
@@ -15055,6 +15092,7 @@ pub const Node = struct {
         const model_path = model_path_selection.path;
         const model_path_selection_control: ?InferenceExecutionControl = model_path_selection.bind(self.bindExecutionControl(null, execution_control orelse .{}));
         defer allocator.free(model_path);
+        try model_path_selection.requireConstraint(if (execution_control) |active| active.model_selection else null);
         const executor_contract = try resolvedSelectedExecutorContract(self, allocator, model_path_selection, "extract", model_path_selection_control);
         const schema_json = try std.json.Stringify.valueAlloc(allocator, schema, .{});
         defer allocator.free(schema_json);
@@ -15154,12 +15192,13 @@ pub const Node = struct {
         usage.putAssumeCapacity("prompt_tokens", .{ .integer = @intCast(prompt_tokens) });
         usage.putAssumeCapacity("completion_tokens", .{ .integer = 0 });
         usage.putAssumeCapacity("total_tokens", .{ .integer = @intCast(prompt_tokens) });
-        return try std.json.Stringify.valueAlloc(allocator, extraction_api.ExtractionResponse{
+        const json = try std.json.Stringify.valueAlloc(allocator, extraction_api.ExtractionResponse{
             .object = "extraction",
             .model = model_name,
             .data = data,
             .usage = .{ .map = usage },
         }, .{});
+        return self.annotateNativeExtraction(allocator, json, model_name, model_path_selection, response_limit);
     }
 
     /// Returns a newly allocated canonical path. The caller must free it with
@@ -15320,6 +15359,15 @@ pub const Node = struct {
     }
 
     fn resolveModelSelectionWithOrigin(self: *Node, io: std.Io, name: ?[]const u8, task_type: ?[]const u8, common_directory: ?*bool) !ResolvedModel {
+        if (name) |path| if (std.fs.path.isAbsolute(path)) {
+            // Nested execution passes the resolved installation path. Managed
+            // paths can contain a literal '@' and must retain their receipt.
+            const owned = try self.allocator.dupe(u8, path);
+            errdefer self.allocator.free(owned);
+            const selected = try @import("../registry/model_selection.zig").fromDirectory(self.allocator, io, owned);
+            if (common_directory) |found| found.* = true;
+            return selected;
+        };
         if (task_type) |task| if (selection_mod.firstScopeWins(task)) {
             for (selection_mod.scopes(task)) |physical| {
                 if (self.resolveModelSelectionWithOrigin(io, name, physical, common_directory)) |selected| return selected else |err| switch (requestModelResolutionErrorKind(err)) {
@@ -15371,12 +15419,6 @@ pub const Node = struct {
             // Constrained Hub references have already returned above. The
             // remaining legacy identifier must retain its exact spelling.
             const name_without_variant = n;
-
-            // Absolute path
-            if (std.mem.startsWith(u8, name_without_variant, "/")) {
-                if (common_directory) |found| found.* = true;
-                return self.allocator.dupe(u8, name_without_variant);
-            }
 
             // Try exact match: models_dir/name
             const path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.config.models_dir, name_without_variant });
@@ -15921,16 +15963,31 @@ pub const Node = struct {
             prompt = expanded;
         }
         const audio_projector = if (generation.needsAudioProjectorMetadata(messages)) try model.ensureProjectorStoreWithControl(control) else null;
-        const media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
-            allocator,
-            model_dir,
-            messages,
-            gpt_config,
-            qwen3vl_projector.AdmissionBackend.forBackend(model.session.backend()),
-            if (audio_projector) |store| &store.gguf.parsed else null,
-            control,
-            inspection,
-        );
+        var media_admission = media: {
+            const AdmittedAllocator = @import("../backends/admitted_allocator.zig").AdmittedAllocator;
+            // Packet tables are temporary and may grow before the generation
+            // reservation. Charge growth to the process and free it before
+            // acquiring that reservation.
+            var probe = AdmittedAllocator{
+                .backing = std.heap.smp_allocator,
+                .session = model.session.withAdmissionControl(control),
+            };
+            defer probe.deinit();
+            const probe_allocator = if (audio_projector != null and AdmittedAllocator.fromAllocator(allocator) == null)
+                probe.allocator()
+            else
+                allocator;
+            break :media generation.nativeGenerationMediaAdmissionWithInspection(
+                probe_allocator,
+                model_dir,
+                messages,
+                gpt_config,
+                qwen3vl_projector.AdmissionBackend.forBackend(model.session.backend()),
+                if (audio_projector) |store| &store.gguf.parsed else null,
+                control,
+                inspection,
+            ) catch |err| return if (err == error.OutOfMemory) probe.admission_error orelse err else err;
+        };
         const preliminary_media_allowance = generation.nativeGenerationPreliminaryMediaTokenAllowance(messages, gpt_config);
         const prompt_token_limit = try generation.nativeGenerationPromptTokenLimit(
             gpt_config,
@@ -15956,6 +16013,7 @@ pub const Node = struct {
         var count: usize = 0;
         while (count < encoded.attention_mask.len and encoded.attention_mask[count] != 0) : (count += 1) {}
         const total = try generation.estimateNativeGenerationPromptTokenCount(count, media_admission.token_allowance, gpt_config, null, @intCast(@max(max_tokens, 1)), speculative_bonus_tokens);
+        try media_admission.accountVisibility(total);
         return .{
             .allocator = allocator,
             .token_count = total,
@@ -16066,7 +16124,7 @@ pub const Node = struct {
         // Copy the warm publication's small metadata while briefly pinning it.
         // Request validation never scans its GGUF tokenizer arrays, and the
         // failed runtime can be reclaimed before a recovery replacement loads.
-        const cached_manifest = if (metal_runtime.appleSimdgroupFeatureEnabled("TERMITE_METAL_ENABLE_QWEN3_EMBED_BATCHING", true))
+        const cached_manifest = if (metal_runtime.appleSimdgroupFeatureEnabled("ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING", true))
             self.model_manager.copyCachedQwenEmbeddingManifestWithControl(ctx.allocator, model_path, self.bindModelSelection(model_path_selection, execution_control)) catch |err|
                 return modelLoadFailureResponse(ctx, err)
         else
@@ -18848,6 +18906,7 @@ pub const Node = struct {
                     .message = "prompt exceeds the model context window after reserving output tokens",
                 });
             }
+            if (generationRequestFailure(err) != null) return generationErrorResponse(ctx, err);
             return ctx.status(500).json(.{ .@"error" = "TOKENIZE_FAILED", .message = internalErrorMessage("TOKENIZE_FAILED", err) });
         };
         defer prompt_estimate.deinit();
@@ -19783,7 +19842,7 @@ pub const Node = struct {
         const request_generate_timing = serverGenerateTimingEnabled();
         const debug_metal_timing = request_generate_timing and
             use_model_graph_cache and
-            platform.env.getenvBool("TERMITE_DEBUG_METAL_TIMING");
+            platform.env.getenvBool("ANTFLY_DEBUG_METAL_TIMING");
         if (debug_metal_timing) graph_mod.metal_executor.resetTimingStats();
         // Streaming returns through streamGenerate below, before the ordinary
         // response path. Emit diagnostics from this common scope so both
@@ -20222,6 +20281,7 @@ pub const Node = struct {
             var msg_images = std.ArrayListUnmanaged([]const u8).empty;
             defer msg_images.deinit(allocator);
             var msg_video: ?[]const u8 = null;
+            var video_text_offset: ?usize = null;
             var msg_audio = std.ArrayListUnmanaged([]const u8).empty;
             defer msg_audio.deinit(allocator);
             var msg_parts = std.ArrayListUnmanaged(generation.Message.ContentPart).empty;
@@ -20313,6 +20373,7 @@ pub const Node = struct {
                                         decoded_video.appendAssumeCapacity(attachment.data);
                                         decoded_video_owned.appendAssumeCapacity(false);
                                         msg_video = attachment.data;
+                                        video_text_offset = text_buf.items.len;
                                     } else {
                                         return error.UnsupportedGenerateMediaMimeType;
                                     }
@@ -20353,6 +20414,7 @@ pub const Node = struct {
                                     decoded_video_owned.appendAssumeCapacity(true);
                                     owns_decoded_data = false;
                                     msg_video = decoded_payload.data;
+                                    video_text_offset = text_buf.items.len;
                                 } else {
                                     return error.UnsupportedGenerateMediaMimeType;
                                 }
@@ -20421,6 +20483,7 @@ pub const Node = struct {
                 .image_bytes = msg_img_slice,
                 .audio_bytes = msg_audio_slice,
                 .video_bytes = msg_video,
+                .video_text_offset = video_text_offset,
                 .content_parts = msg_part_slice,
             });
             owns_content = false;
@@ -21646,6 +21709,8 @@ pub const Node = struct {
                                 .message = "prompt exceeds the model context window after reserving output tokens",
                                 .retryable = false,
                             }
+                        else if (generationRequestFailure(err) != null)
+                            batchGenerationError(err)
                         else
                             .{ .code = "TOKENIZE_FAILED", .message = internalErrorMessage("TOKENIZE_FAILED", err), .retryable = false };
                         pending[idx] = false;
@@ -23406,7 +23471,7 @@ pub const Node = struct {
         if (rebel_mod.isRebelModel(ctx.allocator, model_path)) {
             rebel_mod.validateSchemaSupport(body.labels, body.relation_labels) catch |err|
                 return rebelSchemaFailureResponse(ctx, err);
-            return self.extractRebel(ctx, model_path, executor_contract, body, texts, want_relations);
+            return self.extractRebel(ctx, model_path_selection, executor_contract, body, texts, want_relations);
         }
 
         var model_handle = self.model_manager.acquireFromDirWithControl(model_path, self.bindModelSelection(model_path_selection, execution_control)) catch |err|
@@ -23427,7 +23492,7 @@ pub const Node = struct {
 
         // Use GLiNER pipeline for GLiNER models, standard NER for BIO models
         if (model.isGlinerModel()) {
-            return self.extractGliner(ctx, model, executor_contract, body, texts, want_relations);
+            return self.extractGliner(ctx, model_path_selection, model, executor_contract, body, texts, want_relations);
         }
 
         if (want_relations) {
@@ -23460,26 +23525,26 @@ pub const Node = struct {
         if (body.resolver) |resolver_cfg| {
             var resolved = try resolveExtractedOutput(ctx.allocator, entities_for_response, null, resolver_cfg);
             defer resolved.deinit(ctx.allocator);
-            return self.buildEntityExtractionResponse(ctx, body, resolved.entities, resolved.relations, texts);
+            return self.buildEntityExtractionResponse(ctx, model_path_selection, body, resolved.entities, resolved.relations, texts);
         }
 
-        return self.buildEntityExtractionResponse(ctx, body, entities_for_response, null, texts);
+        return self.buildEntityExtractionResponse(ctx, model_path_selection, body, entities_for_response, null, texts);
     }
 
     fn extractRebel(
         self: *Node,
         ctx: *httpx.Context,
-        model_path: []const u8,
+        model_path_selection: ResolvedModel,
         executor_contract: ResolvedInferenceExecutorContract,
         body: EntityExtractionRequest,
         texts: []const []const u8,
         want_relations: bool,
     ) !httpx.Response {
-        const execution_control = httpInferenceExecutionControl(self, ctx);
+        const execution_control = model_path_selection.bind(httpInferenceExecutionControl(self, ctx));
         var failure_stage: RebelExtractionFailureStage = .model_layout;
-        const json = self.extractRebelJsonAlloc(
+        const raw = self.extractRebelJsonAlloc(
             ctx.allocator,
-            model_path,
+            model_path_selection.path,
             executor_contract,
             body,
             texts,
@@ -23510,6 +23575,7 @@ pub const Node = struct {
                 },
             };
         };
+        const json = self.annotateNativeExtraction(ctx.allocator, raw, body.model, model_path_selection, 64 * 1024 * 1024) catch |err| return extractionDirectFailureResponse(ctx, err);
         defer ctx.allocator.free(json);
         try ctx.setHeader("content-type", "application/json");
         _ = ctx.response.body(json);
@@ -23631,6 +23697,7 @@ pub const Node = struct {
     fn extractGliner(
         self: *Node,
         ctx: *httpx.Context,
+        model_path_selection: ResolvedModel,
         model: *model_manager_mod.LoadedModel,
         executor_contract: ResolvedInferenceExecutorContract,
         body: EntityExtractionRequest,
@@ -23693,10 +23760,10 @@ pub const Node = struct {
             if (body.resolver) |resolver_cfg| {
                 var resolved = try resolveExtractedOutput(ctx.allocator, extracted.entities, extracted.relations, resolver_cfg);
                 defer resolved.deinit(ctx.allocator);
-                return self.buildEntityExtractionResponse(ctx, body, resolved.entities, resolved.relations, texts);
+                return self.buildEntityExtractionResponse(ctx, model_path_selection, body, resolved.entities, resolved.relations, texts);
             }
 
-            return self.buildEntityExtractionResponse(ctx, body, extracted.entities, extracted.relations, texts);
+            return self.buildEntityExtractionResponse(ctx, model_path_selection, body, extracted.entities, extracted.relations, texts);
         }
 
         const input_tokens = pipeline.maxExtractionInputTokens(texts, labels, null) catch |err|
@@ -23721,21 +23788,22 @@ pub const Node = struct {
         if (body.resolver) |resolver_cfg| {
             var resolved = try resolveExtractedOutput(ctx.allocator, entities_for_response, null, resolver_cfg);
             defer resolved.deinit(ctx.allocator);
-            return self.buildEntityExtractionResponse(ctx, body, resolved.entities, resolved.relations, texts);
+            return self.buildEntityExtractionResponse(ctx, model_path_selection, body, resolved.entities, resolved.relations, texts);
         }
 
-        return self.buildEntityExtractionResponse(ctx, body, entities_for_response, null, texts);
+        return self.buildEntityExtractionResponse(ctx, model_path_selection, body, entities_for_response, null, texts);
     }
 
     fn buildEntityExtractionResponse(
-        _: *Node,
+        self: *Node,
         ctx: *httpx.Context,
+        model_path_selection: ResolvedModel,
         request: EntityExtractionRequest,
         all_entities: []const []const @import("../pipelines/ner.zig").Entity,
         all_relations: ?[]const []const gliner_mod.Relation,
         input_texts: []const []const u8,
     ) !httpx.Response {
-        const json = entityExtractionResponseJsonAlloc(
+        const raw = entityExtractionResponseJsonAlloc(
             ctx.allocator,
             request,
             all_entities,
@@ -23748,6 +23816,7 @@ pub const Node = struct {
             }),
             else => return err,
         };
+        const json = self.annotateNativeExtraction(ctx.allocator, raw, request.model, model_path_selection, 64 * 1024 * 1024) catch |err| return extractionDirectFailureResponse(ctx, err);
         defer ctx.allocator.free(json);
         try ctx.setHeader("content-type", "application/json");
         _ = ctx.response.body(json);
@@ -24278,7 +24347,7 @@ pub const Node = struct {
         const result = (switch (operation) {
             .read => if (encoded) |request| switch (request) {
                 .images => |images| document_service.Service(Node).readEncodedJson(self, a, json, images, control),
-                .audio => document_service.Service(Node).readAttachedJson(self, a, json, control, request),
+                .audio, .framed_images => document_service.Service(Node).readAttachedJson(self, a, json, control, request),
             } else document_service.Service(Node).readJson(self, a, json, control),
             .extract => document_service.Service(Node).extractJson(self, a, json, control),
         }) catch |err| {
@@ -24289,7 +24358,7 @@ pub const Node = struct {
             return err;
         };
         defer a.free(result);
-        if (operation == .read and (encoded == null or encoded.? == .audio)) {
+        if (operation == .read and (encoded == null or encoded.? != .images)) {
             const request = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
             const retain = cloudflare_provider.field(request, "retain_artifact");
             if (retain != null and retain.? == .bool and retain.?.bool) {
@@ -24377,7 +24446,7 @@ pub const Node = struct {
     }
 
     fn documentDefinitionForRoute(self: *Node, a: std.mem.Allocator, name: []const u8, operation: document_contract.Operation, reader_selection: ?*?ReadModelProbe) !?[]const u8 {
-        if (self.hostedAudioReader(name) != null or self.hostedImageReader(name) != null) return null;
+        if (self.hostedAudioReader(name) != null or self.configuredImageReader(name) != null) return null;
         if (std.mem.eql(u8, name, "antfly/native-document") or std.fs.path.isAbsolute(name)) return null;
         var owned_io: ?std.Io.Threaded = null;
         defer if (owned_io) |*owned| owned.deinit();
@@ -24450,6 +24519,42 @@ pub const Node = struct {
     }
 
     pub fn documentResolveBinding(self: *Node, a: std.mem.Allocator, binding: document_contract.Binding) !document_contract.Snapshot {
+        if (self.remoteDocumentImageReader(binding.model)) |cfg| {
+            if (binding.operation != .read or binding.input != .image) return error.DocumentCapabilityMismatch;
+            const durable = @import("../documents/durable.zig");
+            const configured_model = cfg.model.?;
+            const model = if (std.mem.startsWith(u8, configured_model, "hf:")) configured_model[3..] else configured_model;
+            // A rolling binding has a stable configuration identity. Only an
+            // explicit pin can supply attribution without an execution receipt.
+            const revision = std.mem.lastIndexOfScalar(u8, model, '@');
+            const selector = model[0 .. revision orelse model.len];
+            const family = selector[0 .. std.mem.indexOfScalar(u8, selector, ':') orelse selector.len];
+            const model_identity = durable.hash(model);
+            var policy = std.crypto.hash.sha2.Sha256.init(.{});
+            policy.update("antfly document image reader v1");
+            policy.update(&model_identity);
+            var encoded_tokens: [8]u8 = undefined;
+            std.mem.writeInt(i64, &encoded_tokens, cfg.max_tokens orelse 0, .little);
+            policy.update(&encoded_tokens);
+            policy.update(&.{@intFromBool(cfg.prompt != null)});
+            if (cfg.prompt) |prompt| policy.update(prompt);
+            const identity = policy.finalResult();
+            if (binding.model_identity) |expected| {
+                if (!std.mem.eql(u8, expected, &std.fmt.bytesToHex(identity, .lower))) return error.DocumentModelRevisionMismatch;
+            }
+            const ceiling = binding.max_total_tokens orelse return error.UnsupportedMediaTokenBudget;
+            if (ceiling == 0) return error.UnsupportedMediaTokenBudget;
+            return .{
+                .remote = true,
+                .binding = binding,
+                .path = binding.model,
+                .identity = identity,
+                .independence_identity = durable.hash(family),
+                .reader_attribution = if (revision) |separator| .{ .model = selector, .revision = model[separator + 1 ..], .revision_source = .configured } else null,
+                .max_total_tokens = ceiling,
+                .token_usage = .unavailable,
+            };
+        }
         if (self.hostedAudioReader(binding.model)) |cfg| {
             if (binding.operation != .read or binding.input != .audio) return error.DocumentCapabilityMismatch;
             // Physical model identity excludes credentials and request defaults:
@@ -24474,11 +24579,13 @@ pub const Node = struct {
         switch (binding.operation) {
             .read => {
                 if (binding.input == .audio) {
-                    if (manifest.model_type != .transcriber and (manifest.model_type != .generator or !(try resolvedGenerateExecutorContract(self, &manifest)).accepts_audio)) return error.DocumentCapabilityMismatch;
+                    if (!try self.supportsDocumentAudio(&manifest)) return error.DocumentCapabilityMismatch;
                 } else if (!isGenerativeReadModel(&manifest) and !(try readers_mod.probeManifest(a, path, manifest)).isSupported()) return error.DocumentCapabilityMismatch;
             },
             .decide => if (decideExecutionContract(manifest) == null) return error.DocumentCapabilityMismatch,
-            .extract => if (!manifest.hasCapability("extraction") and manifest.model_type != .extractor) return error.DocumentCapabilityMismatch,
+            .extract => {
+                if (!try self.supportsDocumentExtraction(&manifest)) return error.DocumentCapabilityMismatch;
+            },
         }
         const identity = try self.model_manager.modelIdentityForManifest(path, manifest);
         if (binding.model_identity) |expected| {
@@ -24491,7 +24598,146 @@ pub const Node = struct {
             .decide => @max(context_tokens *| 8, 8192),
             .extract => @max(context_tokens *| 8 +| 1024, (@import("../extractors/gliner_boundary_long_executor.zig").Limits{}).max_total_encoded_tokens),
         };
-        return .{ .binding = binding, .path = path, .identity = identity, .max_total_tokens = token_ceiling, .adjustable_output_budget = binding.operation == .read and binding.input == .audio and manifest.model_type == .transcriber };
+        return .{ .binding = binding, .path = path, .identity = identity, .managed_publication = selected.publication, .max_total_tokens = token_ceiling, .adjustable_output_budget = binding.operation == .read and binding.input == .audio and manifest.model_type == .transcriber };
+    }
+
+    pub fn documentExtractionAttribution(self: *Node, a: std.mem.Allocator, binding: document_contract.Binding, snapshot: ?document_contract.Snapshot) !document_contract.ExtractionAttribution {
+        var result: document_contract.ExtractionAttribution = .{
+            .alias = binding.model,
+            .provider = @tagName(binding.provider),
+            .model = binding.model,
+        };
+        const pinned = snapshot orelse return result;
+        result.identity = try a.dupe(u8, &std.fmt.bytesToHex(pinned.identity, .lower));
+        return self.completeExtractionAttribution(a, result, .{ .path = pinned.path, .publication = pinned.managed_publication });
+    }
+
+    const InstalledModelAttribution = struct {
+        model: []const u8,
+        revision: ?[]const u8,
+    };
+
+    fn installedModelAttribution(self: *Node, a: std.mem.Allocator, selection: ResolvedModel, supplied_io: ?std.Io) !?InstalledModelAttribution {
+        const publication = selection.publication orelse return null;
+        var owned_io: ?std.Io.Threaded = null;
+        defer if (owned_io) |*owned| owned.deinit();
+        const io = self.inferenceIo(a, supplied_io, &owned_io);
+        const receipts = @import("../registry/managed_receipt.zig");
+        const receipt = try receipts.sourceForGeneration(a, io, selection.path, publication);
+        defer receipt.deinit();
+        const source = receipt.value.source orelse return null;
+        const variant = source.variant[0 .. std.mem.indexOfScalar(u8, source.variant, '@') orelse source.variant.len];
+        return .{
+            .model = try std.fmt.allocPrint(a, "{s}/{s}:{s}", .{ source.owner, source.name, variant }),
+            .revision = if (source.resolved_revision) |revision| try a.dupe(u8, revision) else null,
+        };
+    }
+
+    fn completeExtractionAttribution(self: *Node, a: std.mem.Allocator, attribution: document_contract.ExtractionAttribution, selection: ResolvedModel) !document_contract.ExtractionAttribution {
+        const installed = (self.installedModelAttribution(a, selection, null) catch |err| switch (err) {
+            error.ModelArtifactsChanging => return error.DocumentModelRevisionMismatch,
+            else => return err,
+        }) orelse return attribution;
+        var result = attribution;
+        result.model = installed.model;
+        if (installed.revision) |revision| {
+            result.revision = revision;
+            result.revision_source = .verified_installation;
+        }
+        return result;
+    }
+
+    fn installedReaderAttribution(self: *Node, a: std.mem.Allocator, io: ?std.Io, selection: ResolvedModel) !@FieldType(api.ReadObject, "reader_attribution") {
+        const installed = (try self.installedModelAttribution(a, selection, io)) orelse return .absent;
+        const revision = installed.revision orelse return .absent;
+        return .{ .value = .{ .model = installed.model, .revision = revision, .revision_source = "verified_installation" } };
+    }
+
+    fn attributeLinkedReadBatch(self: *Node, allocator: std.mem.Allocator, selection: ResolvedModel, control: InferenceExecutionControl, supplied: readers_api.BatchResult) !readers_api.BatchResult {
+        var batch = supplied;
+        errdefer batch.deinit(allocator);
+        try control.check();
+        if (selection.publication == null) return batch;
+        for (batch.items) |item| {
+            if (item.completion == .complete) break;
+        } else return batch;
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const attribution = try self.installedReaderAttribution(a, control.io, selection);
+        if (attribution == .value) try attachLinkedReadAttribution(allocator, a, batch.items, attribution.value);
+        try control.check();
+        return batch;
+    }
+
+    fn attachLinkedReadAttribution(allocator: std.mem.Allocator, scratch: std.mem.Allocator, items: []readers_api.Result, attribution: api.ReaderAttribution) !void {
+        // The linked producers generate object JSON. Append the same receipt to
+        // each complete result without parsing or rebuilding its OCR structure.
+        if (items.len == 0) return;
+        const encoded = try std.json.Stringify.valueAlloc(scratch, attribution, .{});
+        const field = ",\"reader_attribution\":";
+        for (items) |*item| {
+            if (item.completion != .complete) continue;
+            if (item.document_json) |document| {
+                if (document.len < 3 or document[0] != '{' or document[document.len - 1] != '}')
+                    return error.InvalidDocumentModelResult;
+                const start = document.len - 1;
+                const size = try std.math.add(usize, document.len, field.len + encoded.len);
+                const owned = try allocator.realloc(@constCast(document), size);
+                @memcpy(owned[start..][0..field.len], field);
+                @memcpy(owned[start + field.len ..][0..encoded.len], encoded);
+                owned[size - 1] = '}';
+                item.document_json = owned;
+            } else {
+                item.document_json = try std.json.Stringify.valueAlloc(allocator, .{
+                    .text = item.text,
+                    .status = "complete",
+                    .reader_attribution = attribution,
+                }, .{});
+            }
+        }
+    }
+
+    fn annotateNativeExtraction(self: *Node, alloc: std.mem.Allocator, json: []u8, model: []const u8, selection: ResolvedModel, limit: usize) ![]u8 {
+        errdefer alloc.free(json);
+        if (json.len == 0 or json[json.len - 1] != '}') return error.InvalidExtractionResponse;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const attribution = self.completeExtractionAttribution(a, .{
+            .alias = model,
+            .provider = "antfly",
+            .model = model,
+            .identity = if (selection.publication) |publication_id| try a.dupe(u8, &std.fmt.bytesToHex(publication_id, .lower)) else null,
+        }, selection) catch |err| switch (err) {
+            error.DocumentModelRevisionMismatch => return error.ModelArtifactsChanging,
+            else => return err,
+        };
+        const encoded = try std.json.Stringify.valueAlloc(a, attribution, .{ .emit_null_optional_fields = false });
+        const field = ",\"model_attribution\":";
+        if (json.len > limit or field.len +| encoded.len > limit - json.len) return error.ExtractionOutputLimitExceeded;
+        const result = try alloc.realloc(json, json.len + field.len + encoded.len);
+        @memcpy(result[json.len - 1 ..][0..field.len], field);
+        @memcpy(result[json.len - 1 + field.len ..][0..encoded.len], encoded);
+        result[result.len - 1] = '}';
+        return result;
+    }
+
+    fn supportsDocumentAudio(self: *Node, manifest: *const manifest_mod.ModelManifest) !bool {
+        return switch (manifest.model_type) {
+            .transcriber => (try resolvedInferenceExecutorContract(self, "transcribe", manifest)).accepts_audio,
+            .generator => (try resolvedGenerateExecutorContract(self, manifest)).accepts_audio,
+            else => false,
+        };
+    }
+
+    fn supportsDocumentExtraction(self: *Node, manifest: *const manifest_mod.ModelManifest) !bool {
+        return manifestMatchesModelListingTask("extractors", @tagName(manifest.model_type), manifest) and
+            (try resolvedInferenceExecutorContract(self, "extract", manifest)).accepts_text;
+    }
+
+    pub fn documentImageRequestMaxItems(self: *const Node) usize {
+        return @min(max_read_batch_images, self.config.request_limits.max_items_per_request orelse max_read_batch_images);
     }
 
     pub fn documentTaskLimits(self: *Node, a: std.mem.Allocator, name: []const u8, is_read: bool) !?document_contract.Limits {
@@ -24507,7 +24753,9 @@ pub const Node = struct {
     pub fn documentLimits(self: *Node, requested: document_contract.Limits) document_contract.Limits {
         var limits = requested;
         limits.max_source_bytes = @min(limits.max_source_bytes, requestMediaMaxBytes(self));
-        limits.max_pixels = @min(limits.max_pixels, requestMediaMaxDecodedPixels(self, 1));
+        if (self.config.request_limits.max_decoded_pixels_per_batch) |ceiling|
+            limits.max_total_pixels = @min(limits.max_total_pixels, ceiling);
+        limits.max_pixels = @min(limits.max_pixels, limits.max_total_pixels, requestMediaMaxDecodedPixels(self, 1));
         if (effectiveRequestContentSecurity(self).max_image_dimension) |dimension| limits.max_dimension = @min(limits.max_dimension, dimension);
         return limits;
     }
@@ -24861,6 +25109,7 @@ pub const Node = struct {
         }
         var manifest = try manifest_mod.loadListingFromDir(a, path);
         defer manifest.deinit();
+        if (!try self.supportsDocumentAudio(&manifest)) return error.DocumentCapabilityMismatch;
         try @import("../documents/audio.zig").capabilities(manifest.model_type == .transcriber).validate(options);
         if (manifest.model_type == .transcriber and (prompt != null or max_tokens != null)) return error.UnsupportedAudioReadCapability;
         if (options.diarization orelse false) {
@@ -24981,12 +25230,55 @@ pub const Node = struct {
     }
 
     fn hostedImageReader(self: *const Node, model: []const u8) ?readers_api.Config {
+        const cfg = self.configuredImageReader(model) orelse return null;
+        return if (cfg.provider == .openai) cfg else null;
+    }
+
+    fn remoteDocumentImageReader(self: *const Node, model: []const u8) ?readers_api.Config {
+        const cfg = self.configuredImageReader(model) orelse return null;
+        return if (cfg.provider == .antfly) cfg else null;
+    }
+
+    fn configuredImageReader(self: *const Node, model: []const u8) ?readers_api.Config {
         const prefix = "readers/";
         if (!std.mem.startsWith(u8, model, prefix)) return null;
         for (self.config.image_readers) |reader| {
             if (std.mem.eql(u8, reader.name, model[prefix.len..])) return reader.config;
         }
         return null;
+    }
+
+    pub fn documentReadRemoteImage(
+        self: *Node,
+        a: std.mem.Allocator,
+        path: []const u8,
+        request: readers_api.EncodedRequest,
+        control: InferenceExecutionControl,
+        run: *document_contract.Run,
+    ) !?readers_api.BatchResult {
+        const cfg = self.remoteDocumentImageReader(path) orelse return null;
+        try control.check();
+        const client = try self.documentProviderClient(a, control, run);
+        const Cancel = struct {
+            fn cancelled(raw: *const anyopaque) bool {
+                const ctl: *const InferenceExecutionControl = @ptrCast(@alignCast(raw));
+                ctl.check() catch return true;
+                return false;
+            }
+        };
+        var bounded = request;
+        bounded.max_response_bytes = @min(request.max_response_bytes orelse hosted_ocr_response_bytes, hosted_ocr_response_bytes);
+        if (cfg.max_tokens) |limit| bounded.max_tokens = @min(request.max_tokens orelse limit, limit);
+        run.physicalCall();
+        const batch = readers_api.readEncodedWithConfigReported(a, client, cfg, bounded, .{
+            .timeout_ms = if (control.deadline_ns) |deadline| @max(1, (deadline -| platform.time.monotonicNs()) / std.time.ns_per_ms) else null,
+            .cancellation = httpx.CancellationToken.fromCallback(&control, Cancel.cancelled),
+        }) catch |err| {
+            try control.check();
+            if (err != error.Timeout and httpx.isRetryableTransportError(err)) return error.ReadTransientFailure;
+            return err;
+        };
+        return batch;
     }
 
     const HostedImagePage = struct {
@@ -25395,11 +25687,28 @@ pub const Node = struct {
         var parsed_image: ?std.json.Parsed(api.ReadRequest) = null;
         const uses_attachment_envelope = requestUsesAttachmentEnvelope(ctx);
         var attachment_envelope: ?httpx.attachment_envelope.Envelope = null;
+        var framed_document_route = false;
         defer if (attachment_envelope) |*envelope| envelope.deinit();
         if (uses_attachment_envelope) {
             // The transport body is single-pass. Retain the admitted payload
             // until either audio or image dispatch has finished using it.
-            attachment_envelope = parseRequestAttachmentEnvelope(ctx, .{ .max_metadata_bytes = ctx.max_request_body_size, .max_attachment_bytes = requestMediaMaxBytes(self), .max_total_attachment_bytes = requestMediaMaxBytes(self) }) catch |err| return ctx.status(attachmentEnvelopeErrorStatus(err)).json(.{ .@"error" = attachmentEnvelopeErrorCode(err), .message = attachmentEnvelopeErrorMessage(err) });
+            attachment_envelope = parseRequestAttachmentEnvelope(ctx, .{
+                .max_metadata_bytes = @min(ctx.max_request_body_size, (httpx.attachment_envelope.Limits{}).max_metadata_bytes),
+                .max_attachment_bytes = requestMediaMaxBytes(self),
+                .max_total_attachment_bytes = requestMediaMaxBytes(self),
+            }) catch |err| switch (err) {
+                error.AttachmentEnvelopeTooLarge, error.BodyTooLarge => return ctx.status(413).json(.{
+                    .@"error" = "ATTACHMENT_ENVELOPE_TOO_LARGE",
+                    .message = attachmentEnvelopeErrorMessage(error.AttachmentEnvelopeTooLarge),
+                }),
+                error.AttachmentEnvelopeCapacityExceeded => return transientCapacityFailureResponse(
+                    ctx,
+                    "SERVICE_UNAVAILABLE",
+                    attachmentEnvelopeErrorMessage(err),
+                    "inference_admission",
+                ),
+                else => return ctx.status(attachmentEnvelopeErrorStatus(err)).json(.{ .@"error" = attachmentEnvelopeErrorCode(err), .message = attachmentEnvelopeErrorMessage(err) }),
+            };
             const envelope = attachment_envelope.?;
             var metadata = std.json.parseFromSlice(std.json.Value, ctx.allocator, envelope.metadata, .{ .duplicate_field_behavior = .@"error" }) catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
             defer metadata.deinit();
@@ -25417,6 +25726,8 @@ pub const Node = struct {
                 try ctx.setHeader("content-type", "application/json");
                 return ctx.response.build();
             };
+            framed_document_route = httpInferenceExecutionControl(self, ctx).document_store.configured() or
+                (self.isDocumentOperation(ctx.allocator, metadata.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err));
         } else if (try ctx.body()) |raw| {
             // Preserve numeric lexemes for the typed integer parser. The
             // routing predicates inspect only keys, strings and booleans.
@@ -25512,6 +25823,27 @@ pub const Node = struct {
                 .@"error" = "INVALID_REQUEST",
                 .message = "every framed attachment must be referenced exactly once",
             });
+        if (framed_document_route) {
+            const envelope = attachment_envelope.?;
+            var encoded: [max_read_batch_images]readers_api.EncodedImage = undefined;
+            for (attachment_indexes, encoded[0..attachment_indexes.len]) |index, *image| {
+                const attachment = attachments[
+                    index orelse return ctx.status(400).json(.{
+                        .@"error" = "INVALID_REQUEST",
+                        .message = "framed document reads require an attachment for each image",
+                    })
+                ];
+                validateEncodedImageMime(attachment.mime_type, attachment.data) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
+                image.* = .{ .bytes = attachment.data, .mime_type = attachment.mime_type };
+            }
+            const result = self.documentOperationJson(ctx.allocator, envelope.metadata, execution_control, .read, .{
+                .framed_images = .{ .images = encoded[0..attachment_indexes.len] },
+            }) catch |err| return documentFailureResponse(ctx, err);
+            defer ctx.allocator.free(result);
+            try ctx.setHeader("content-type", "application/json");
+            _ = ctx.response.body(result);
+            return ctx.response.build();
+        }
         var max_tokens = validateReadMaxTokens(body.max_tokens) catch
             return ctx.status(400).json(.{
                 .@"error" = "INVALID_REQUEST",
@@ -25621,6 +25953,11 @@ pub const Node = struct {
         defer arena.deinit();
         const alloc = arena.allocator();
 
+        const reader_attribution = self.installedReaderAttribution(alloc, ctx.io, model_path_selection) catch |err| switch (err) {
+            error.ModelArtifactsChanging => return modelLoadFailureResponse(ctx, err),
+            else => return err,
+        };
+
         const results_out = try alloc.alloc(api.ReadObject, (body.images orelse @as([]const api.ImageURL, &.{})).len);
         var filled: usize = 0;
         defer {
@@ -25722,7 +26059,7 @@ pub const Node = struct {
 
         if (is_qwen3vl) {
             if (try rejectDisallowedModel(self, ctx, model_path)) |response| return response;
-            const qwen_results = self.readQwen3VlImagesWithAdmission(
+            const qwen_results = self.readGenerativeImagesWithAdmission(
                 ctx.allocator,
                 model_path,
                 image_datas,
@@ -25737,7 +26074,7 @@ pub const Node = struct {
                     .finish_reason = "length",
                     .max_tokens = max_tokens.?,
                     .message = try std.fmt.allocPrint(ctx.allocator, "{s} reached max_tokens={d} before completing OCR; increase max_tokens within model and deployment limits, or inspect output for repetition if already at the limit", .{
-                        if (admission_manifest.isLightOnOcr3()) @as([]const u8, "LightOnOCR-3") else "Qwen3-VL", max_tokens.?,
+                        if (admission_manifest.isLightOnOcr3()) @as([]const u8, "LightOnOCR-3") else "The image reader", max_tokens.?,
                     }),
                 }),
                 error.DocumentUnresolved => return documentFailureResponse(ctx, err),
@@ -25750,7 +26087,7 @@ pub const Node = struct {
                 ),
                 error.InvalidModelForReading => return ctx.status(400).json(.{
                     .@"error" = "INVALID_MODEL",
-                    .message = "model does not support Qwen3-VL document reading",
+                    .message = "model does not support generative image reading",
                 }),
                 error.ModelArtifactsChanging,
                 error.IncompleteManagedDownload,
@@ -25768,6 +26105,7 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch std.math.maxInt(usize);
                 completion_tokens = std.math.add(usize, completion_tokens, result.completion_tokens) catch std.math.maxInt(usize);
                 results_out[i] = try structuredGridRead(alloc, result, i);
+                if (!result.truncated) results_out[i].reader_attribution = reader_attribution;
                 filled = i + 1;
             }
             return ctx.json(api.ReadResponse{
@@ -25850,6 +26188,7 @@ pub const Node = struct {
         for (results, 0..) |result, i| {
             completion_tokens += estimateTextTokens(result.text);
             results_out[i] = try borrowApiReadObject(alloc, result, i);
+            if (result.completion == .complete) results_out[i].reader_attribution = reader_attribution;
             filled = i + 1;
         }
 
@@ -27986,12 +28325,17 @@ pub const Node = struct {
         usage.putAssumeCapacity("prompt_tokens", .{ .integer = @intCast(prompt_tokens) });
         usage.putAssumeCapacity("completion_tokens", .{ .integer = 0 });
         usage.putAssumeCapacity("total_tokens", .{ .integer = @intCast(prompt_tokens) });
-        return ctx.json(extraction_api.ExtractionResponse{
+        const raw = try std.json.Stringify.valueAlloc(ctx.allocator, extraction_api.ExtractionResponse{
             .object = "extraction",
             .model = body.model,
             .data = data,
             .usage = .{ .map = usage },
-        });
+        }, .{});
+        const json = self.annotateNativeExtraction(ctx.allocator, raw, body.model, model_path_selection, 64 * 1024 * 1024) catch |err| return extractionDirectFailureResponse(ctx, err);
+        defer ctx.allocator.free(json);
+        try ctx.setHeader("content-type", "application/json");
+        _ = ctx.response.body(json);
+        return ctx.response.build();
     }
 
     pub fn extract(self: *Node, ctx: *httpx.Context) !httpx.Response {
@@ -28230,7 +28574,7 @@ pub const Node = struct {
             try c.put(a, &body, "response_format", format);
             const system = try std.fmt.allocPrint(a, "Return one structured result per input. Preserve item IDs. JSON schema: {s}", .{try std.json.Stringify.valueAlloc(a, invocation.schema, .{})});
             const messages = try c.evidenceMessages(a, invocation, system, false);
-            const wire = try c.chatRequestJsonWithOptionsAlloc(a, self.model, messages, .termite_native, .{});
+            const wire = try c.chatRequestJsonWithOptionsAlloc(a, self.model, messages, .antfly_native, .{});
             const message_envelope = try std.json.parseFromSliceLeaky(std.json.Value, a, wire, .{});
             try c.put(a, &body, "messages", message_envelope.object.get("messages").?);
             var request = try httpx.Request.init(a, .POST, "/generate");
@@ -28422,7 +28766,13 @@ pub const Node = struct {
         const instructions = try std.fmt.allocPrint(a, "Extract only entities and relations grounded in each input. Use literal source surface forms. Relations reference entity positions. Set present=false for absent candidates. Never invent offsets or confidence. {s}", .{config.instructions});
         const generated = try c.execute(a, .{ .require_all = registered != null, .ptr = &combined, .invoke = Combined.invoke, .checkpoint = Combined.check, .validate_item = Combined.validate }, mode, try extractor.outputSchema(a, config), instructions, config.batch, planned.inputs);
         const values = try extractor.materializeWithControl(a, config, texts, planned, generated, text_control);
-        const response = try extractor.responseValueWithUsage(a, if (registered != null) envelope.object.get("model").?.string else config.generator.model, inputs.array.items, values, if (backend.hosted_usage_complete) generated else null);
+        const alias = if (registered != null) envelope.object.get("model").?.string else config.generator.model;
+        var response = try extractor.responseValueWithUsage(a, alias, inputs.array.items, values, if (backend.hosted_usage_complete) generated else null);
+        var attribution: std.json.ObjectMap = .empty;
+        try attribution.put(a, "alias", .{ .string = alias });
+        try attribution.put(a, "provider", .{ .string = @tagName(config.generator.provider) });
+        try attribution.put(a, "model", .{ .string = config.generator.model });
+        try response.object.put(a, "model_attribution", .{ .object = attribution });
         if (registered == null) return .{ .bytes = try std.json.Stringify.valueAlloc(allocator, response, .{}), .owner = allocator };
         try backend.control.check();
         // QuotaAllocator charges the buffer to the live working set. It adds
@@ -29869,6 +30219,7 @@ pub const Node = struct {
 
             if (listing_scope == null and std.mem.eql(u8, task, "readers")) {
                 for (self.config.image_readers) |entry| {
+                    if (entry.config.provider != .openai) continue;
                     const alias = try std.fmt.allocPrint(alias_arena.allocator(), "readers/{s}", .{entry.name});
                     try appendConfiguredTaskModel(&body, a, &model_count, alias, &.{"image"}, &.{"ocr"});
                     try listed_model_names.put(a, alias, {});
@@ -29911,6 +30262,7 @@ pub const Node = struct {
                         "compatible",
                         false,
                         self.config.request_limits,
+                        self.config.http_max_body_bytes,
                         false,
                     );
                     try listed_model_names.put(a, name, {});
@@ -29963,6 +30315,7 @@ pub const Node = struct {
                     listing.compatibility_level,
                     std.mem.eql(u8, task, "extractors") and rebel_mod.isRebelModel(a, entry.path),
                     self.config.request_limits,
+                    self.config.http_max_body_bytes,
                     model_caps.generatorAcceptsVideo(&listing.manifest),
                 );
                 try appendModelMetadata(&body, a, &listing.manifest, task);
@@ -30045,6 +30398,7 @@ pub const Node = struct {
                     @tagName(loaded_compatibility.level),
                     std.mem.eql(u8, task, "extractors") and rebel_mod.isRebelModel(a, listing.canonical_model_dir),
                     self.config.request_limits,
+                    self.config.http_max_body_bytes,
                     model_caps.generatorAcceptsVideo(&model.manifest),
                 );
                 try appendModelMetadata(&body, a, &model.manifest, task);
@@ -30192,11 +30546,12 @@ pub const Node = struct {
                 .result_cardinality = "one_per_item",
                 .prompt_policy = if (is_read) "model_default" else "structured_schema",
                 .borrowed_attachments = false,
-                .framed_attachments = false,
+                .framed_attachments = is_read,
+                .transport_limits = if (is_read) readTransportLimits(self.config.http_max_body_bytes, true) else null,
                 .batch = .{
                     .mode = "serial_compatibility",
                     .preferred_items = @as(u32, 1),
-                    .max_items = limits.max_sources,
+                    .max_items = if (audio_read) @as(usize, 1) else @min(limits.max_sources, self.documentImageRequestMaxItems()),
                     .max_encoded_media_bytes = limits.max_source_bytes,
                     .max_decoded_pixels = @min(limits.max_total_pixels, requestMediaMaxDecodedPixels(self, limits.max_sources)),
                     .max_media_parts_per_item = @as(u32, 1),
@@ -31534,6 +31889,7 @@ fn extractionDirectFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Re
         error.InferenceMediaPartLimitExceeded,
         error.StreamTooLong,
         => ctx.status(413).json(.{ .@"error" = "BATCH_TOO_LARGE", .message = @errorName(err) }),
+        error.ExtractionOutputLimitExceeded => ctx.status(413).json(.{ .@"error" = "EXTRACTION_OUTPUT_LIMIT_EXCEEDED", .message = "extraction output exceeds the response limit" }),
         error.ModelNotFound => ctx.status(404).json(.{ .@"error" = "MODEL_NOT_FOUND", .message = "model not found" }),
         else => inferenceFailureResponse(ctx, err),
     };
@@ -33037,7 +33393,7 @@ fn taskMatchesModelListing(
         model_caps.modelSupportsCapability(model_kind, gliner_model_type, capabilities, "extraction");
 }
 
-/// A Qwen3-VL generation bundle remains a generator for ownership and loading,
+/// A multimodal generation bundle remains a generator for ownership and loading,
 /// but the public read endpoint can also use it as a document reader. Keep that
 /// API capability local to listing/readiness instead of weakening the bundle's
 /// exact generator manifest identity.
@@ -33046,7 +33402,10 @@ fn manifestMatchesModelListingTask(
     model_kind: []const u8,
     manifest: *const manifest_mod.ModelManifest,
 ) bool {
-    if (std.mem.eql(u8, task, "readers") and isGenerativeReadModel(manifest)) return true;
+    if (std.mem.eql(u8, task, "readers")) {
+        if (isGenerativeReadModel(manifest)) return true;
+        if (manifest.model_type == .generator) return false;
+    }
     if (std.mem.eql(u8, task, "extractors") and (manifest.laya_declared or manifest.embedding_style == .embedding_gemma2)) return false;
     if (std.mem.eql(u8, task, "deciders") and manifest.embedding_style != .embedding_gemma2 and
         !manifest.laya_declared and !manifest.glide_declared and
@@ -33120,6 +33479,7 @@ fn appendModelInfo(
     /// REBEL emits generic ENTITY nodes and accepts untyped relation names.
     untyped_entities: bool,
     request_limits: RequestLimits,
+    http_request_body_limit: ?usize,
     /// Gemma 4 generators, whose manifests predate a declared video input.
     generator_accepts_video: bool,
 ) !void {
@@ -33261,6 +33621,7 @@ fn appendModelInfo(
         accepts_document,
         accepts_video,
         request_limits,
+        http_request_body_limit,
     );
     if (manifest_accepts_audio and (std.mem.eql(u8, model_kind, "transcriber") or std.mem.eql(u8, model_kind, "generator"))) {
         try buf.appendSlice(allocator, ",\"audio_read\":");
@@ -33409,7 +33770,7 @@ test "specialty catalog advertises entity-only PII and classification-only GLiGu
         try std.testing.expect(!manifestMatchesModelListingTask("deciders", "extractor", &manifest));
         var body = std.ArrayListUnmanaged(u8).empty;
         defer body.deinit(a);
-        try appendModelInfo(&body, a, "extractor", manifest.gliner_model_type, capabilities, manifest.inputs, zero_shot, false, false, .native_gliner_span_extraction, null, "extractors", 16 * 1024 * 1024, 32 * 1024 * 1024, false, "compatible", false, .{}, false);
+        try appendModelInfo(&body, a, "extractor", manifest.gliner_model_type, capabilities, manifest.inputs, zero_shot, false, false, .native_gliner_span_extraction, null, "extractors", 16 * 1024 * 1024, 32 * 1024 * 1024, false, "compatible", false, .{}, null, false);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, body.items, .{});
         defer parsed.deinit();
         const published = parsed.value.object.get("capabilities").?.array.items;
@@ -33453,6 +33814,7 @@ test "REBEL catalog advertises generic entity schema independently of model name
         "compatible",
         true,
         .{},
+        null,
         false,
     );
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body.items, .{});
@@ -33488,6 +33850,7 @@ test "reranker catalog advertises rerank documents" {
         "compatible",
         false,
         .{},
+        null,
         false,
     );
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body.items, .{});
@@ -33520,6 +33883,7 @@ test "fixed chunk catalog advertises its multimodal transport truth" {
         "compatible",
         false,
         .{},
+        null,
         false,
     );
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body.items, .{});
@@ -33538,6 +33902,29 @@ test "fixed chunk catalog advertises its multimodal transport truth" {
     try std.testing.expect(found_gif);
 }
 
+const ReadTransportLimits = struct {
+    json: struct { max_request_bytes: usize },
+    framed_attachments: ?struct {
+        max_request_bytes: usize,
+        max_attachments: usize,
+        max_metadata_bytes: usize,
+        max_mime_bytes: usize,
+    },
+};
+
+fn readTransportLimits(body_limit: usize, framed: bool) ReadTransportLimits {
+    const limits: httpx.attachment_envelope.Limits = .{};
+    return .{
+        .json = .{ .max_request_bytes = body_limit },
+        .framed_attachments = if (framed) .{
+            .max_request_bytes = body_limit,
+            .max_attachments = @min(limits.max_attachments, max_read_batch_images),
+            .max_metadata_bytes = @min(limits.max_metadata_bytes, body_limit),
+            .max_mime_bytes = limits.max_mime_bytes,
+        } else null,
+    };
+}
+
 fn appendResolvedInferenceCapabilities(
     buf: *std.ArrayListUnmanaged(u8),
     allocator: std.mem.Allocator,
@@ -33553,6 +33940,7 @@ fn appendResolvedInferenceCapabilities(
     accepts_document: bool,
     accepts_video: bool,
     request_limits: RequestLimits,
+    http_request_body_limit: ?usize,
 ) !void {
     // Kept in lockstep with antfly inference.work.MimeTypes' bounded native
     // capability representation. The wire catalog may contain any validated
@@ -33691,6 +34079,14 @@ fn appendResolvedInferenceCapabilities(
         std.mem.eql(u8, resolved_task, "chunk") or
         std.mem.eql(u8, resolved_task, "transcribe") or
         std.mem.eql(u8, resolved_task, "rerank")) "true" else "false");
+    if (std.mem.eql(u8, resolved_task, "read")) {
+        if (http_request_body_limit) |body_limit| {
+            try buf.appendSlice(allocator, ",\"transport_limits\":");
+            const encoded = try std.json.Stringify.valueAlloc(allocator, readTransportLimits(body_limit, true), .{});
+            defer allocator.free(encoded);
+            try buf.appendSlice(allocator, encoded);
+        }
+    }
     try buf.appendSlice(allocator, ",\"generation_grammar_v1\":");
     try buf.appendSlice(allocator, if (executor_kind == .native_generation) "true" else "false");
     try buf.appendSlice(allocator, ",\"generation_token_logprobs_v1\":");
@@ -35258,6 +35654,7 @@ test "standalone inference model catalog publishes resolved native reader batchi
         "compatible",
         false,
         .{},
+        null,
         false,
     );
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body.items, .{});
@@ -35318,6 +35715,7 @@ test "standalone inference catalog validates extensible MIME against executor co
         false,
         false,
         .{},
+        null,
     );
     try body.append(alloc, '}');
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body.items, .{});
@@ -35356,6 +35754,7 @@ test "standalone inference catalog validates extensible MIME against executor co
             false,
             false,
             .{},
+            null,
         ),
     );
 
@@ -35515,6 +35914,7 @@ test "normalized inference capabilities cover every model family" {
             "compatible",
             false,
             .{},
+            null,
             false,
         );
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body.items, .{});
@@ -36979,6 +37379,7 @@ test "generate parser gives video its own field without counting it as audio" {
     try std.testing.expectEqual(@as(usize, 0), messages.decoded_audio.len);
     try std.testing.expectEqual(@as(usize, 0), messages.decoded_images.len);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, messages.messages[0].video_bytes.?);
+    try std.testing.expectEqual(@as(?usize, "describe".len), messages.messages[0].video_text_offset);
     try std.testing.expectEqualStrings("describe", messages.messages[0].content);
     try std.testing.expect(messages.messages[0].content_parts == null);
     try std.testing.expect(generateMessagesHaveMedia(messages.messages));
@@ -37038,6 +37439,7 @@ test "generate parser releases video media on every allocation failure" {
             var messages = try target.parseGenerateMessagesWithBudgetAndAttachments(allocator, body, &budget, media);
             defer messages.deinit();
             try std.testing.expectEqual(@as(usize, 1), messages.decoded_video.len);
+            try std.testing.expectEqual(@as(?usize, 1), messages.messages[messages.messages.len - 1].video_text_offset);
         }
     };
     try std.testing.checkAllAllocationFailures(backing_allocator, Runner.run, .{ &node, parsed.value, &attachments });
@@ -38874,7 +39276,7 @@ test "Qwen3-VL read and prepared generation stop cancelled work before model loa
     };
     var reserved_units: usize = 1;
     const images = [_][]const u8{"invalid image must never be decoded"};
-    try std.testing.expectError(error.Cancelled, node.readQwen3VlImagesWithAdmission(
+    try std.testing.expectError(error.Cancelled, node.readGenerativeImagesWithAdmission(
         allocator,
         "missing-qwen3vl-model",
         &images,
@@ -38903,7 +39305,7 @@ test "Qwen3-VL read and prepared generation stop cancelled work before model loa
         null,
         cancelled,
     ));
-    try std.testing.expectError(error.Timeout, node.readQwen3VlImagesWithAdmission(
+    try std.testing.expectError(error.Timeout, node.readGenerativeImagesWithAdmission(
         allocator,
         "missing-qwen3vl-model",
         &images,
@@ -39223,7 +39625,7 @@ test "Qwen3-VL encoded read results own page identities and report serial execut
             var text = [_]u8{ 'p', 'a', 'g', 'e' };
             var item_id = [_]u8{ 'p', '2' };
             var fingerprint = [_]u8{ 'd', 'o', 'c' };
-            var results = [_]Node.Qwen3VlReadResult{
+            var results = [_]Node.GenerativeImageReadResult{
                 .{ .text = "", .prompt_tokens = 10, .completion_tokens = 2 },
                 .{ .text = "", .prompt_tokens = 11, .completion_tokens = 2, .truncated = true },
             };
@@ -47329,6 +47731,9 @@ fn generationRequestFailure(err: anyerror) ?GenerationRequestFailure {
         error.UnsupportedInkling2Speculation => .{ .status = 400, .code = "UNSUPPORTED_FEATURE", .message = "Inkling 2 speculation requires mtp.safetensors, greedy decoding and speculative_k between 1 and 7", .retryable = false },
         error.InvalidInkling2Context, error.InferenceInputTokensExceeded => .{ .status = 400, .code = "INPUT_TOKENS_EXCEEDED", .message = "the generation request exceeds the input or model context limit", .retryable = false },
         error.InvalidInkling2Image => .{ .status = 400, .code = "INVALID_MEDIA_LAYOUT", .message = "Inkling 2 accepts valid user and tool images up to 4096 pixels per side", .retryable = false },
+        error.AudioTooLarge => .{ .status = 400, .code = "AUDIO_TOO_LARGE", .message = "audio decoding exceeds the configured memory limit", .retryable = false },
+        error.AudioInputTooLong => .{ .status = 413, .code = "AUDIO_TOO_LONG", .message = "audio exceeds the model duration limit", .retryable = false },
+        error.UnsupportedAudioFormat, error.EmptyAudioInput, error.InvalidAudioInput => .{ .status = 400, .code = "INVALID_AUDIO", .message = "unsupported, empty, or corrupt audio input", .retryable = false },
         error.UnsupportedVideoBackend => .{ .status = 400, .code = "UNSUPPORTED_VIDEO_BACKEND", .message = "video input requires a Gemma 4 generator with its projector", .retryable = false },
         error.UnsupportedMixedVideoInput => .{ .status = 400, .code = "INVALID_MEDIA_LAYOUT", .message = "a request with video cannot also contain image or audio parts", .retryable = false },
         error.VideoLimitExceeded => .{ .status = 400, .code = "INVALID_MEDIA_LAYOUT", .message = "generation request may contain one video", .retryable = false },
@@ -47471,6 +47876,19 @@ fn nativeCheckpointErrorResponse(ctx: *httpx.Context, err: anyerror) !httpx.Resp
         error.NativeKvFrameBusy => modelResourceBusyResponse(ctx),
         else => inferenceFailureResponse(ctx, err),
     };
+}
+
+test "generation rejects missing or invalid soundtracks as a permanent client error" {
+    for ([_]anyerror{ error.UnsupportedAudioFormat, error.EmptyAudioInput, error.InvalidAudioInput }) |err| {
+        const failure = generationRequestFailure(err).?;
+        try std.testing.expectEqual(@as(u16, 400), failure.status);
+        try std.testing.expectEqualStrings("INVALID_AUDIO", failure.code);
+        try std.testing.expect(!failure.retryable);
+    }
+    const duration_failure = generationRequestFailure(error.AudioInputTooLong).?;
+    try std.testing.expectEqual(@as(u16, 413), duration_failure.status);
+    try std.testing.expectEqualStrings("AUDIO_TOO_LONG", duration_failure.code);
+    try std.testing.expect(!duration_failure.retryable);
 }
 
 test "generation deadline errors retain canonical timeout and cancellation responses" {
@@ -48502,7 +48920,7 @@ fn appendBase64Json(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocat
 
 fn graphModeEnabled() bool {
     if (comptime @import("builtin").os.tag == .freestanding) return false;
-    return platform.env.getenvBool("TERMITE_GRAPH_MODE");
+    return platform.env.getenvBool("ANTFLY_GRAPH_MODE");
 }
 
 test "boundary qualification model listings withhold every unqualified gliner2.5 artifact" {
@@ -48603,7 +49021,7 @@ test "laya decisions public API serves typed answers over HTTP and embedded call
     ;
     const direct = try node.decideDirectJsonWithControl(a, body, null);
     defer a.free(direct);
-    if (backend == .metal and @import("../ops/laya_metal.zig").enabled()) {
+    if (backend == .metal and @import("../ops/metal/families/laya.zig").enabled()) {
         const model_path = try std.fs.path.join(a, &.{ root, "model" });
         defer a.free(model_path);
         var handle = try node.model_manager.acquireFromDirWithControl(model_path, .{});
@@ -48618,7 +49036,7 @@ test "laya decisions public API serves typed answers over HTTP and embedded call
         try std.testing.expectEqual(@as(u64, 0), stats.activation_host_accesses);
         std.debug.print("Laya managed resident requests={d} model_bytes={d}\n", .{ stats.requests, stats.model_bytes });
     }
-    if (backend == .metal and @import("../ops/laya_metal.zig").enabled()) {
+    if (backend == .metal and @import("../ops/metal/families/laya.zig").enabled()) {
         var denied = try Node.init(a, .{ .models_dir = root, .allow_unknown_models = true, .max_concurrent_requests = 1, .process_termination_available = true, .generation_budget_overrides = .{ .backend_limit_bytes = 1 } });
         defer denied.deinit();
         try denied.attachIo(std.testing.io);
@@ -51602,13 +52020,38 @@ test "audio read digital silence preserves quiet speech and rejects invalid samp
 fn documentFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
     if (err == error.InvalidReadCacheDType or err == error.UnsupportedReadCacheDType) return inferenceFailureResponse(ctx, err);
     if (err == error.QueueFull) return transientCapacityFailureResponse(ctx, "SERVICE_UNAVAILABLE", "server at capacity for expanded request workload, try again later", "inference_admission");
+    if (err == error.InferenceCapacityUnavailable) return transientCapacityFailureResponse(ctx, "SERVICE_UNAVAILABLE", "upstream inference is temporarily at capacity", "inference_admission");
+    if (err == error.InferenceUpstreamRateLimited) return ctx.status(429).json(.{ .@"error" = @errorName(err) });
+    if (err == error.ReadTransientFailure) return ctx.status(502).json(.{ .@"error" = @errorName(err) });
     if (err == error.AudioTooLong) return audioDurationLimitResponse(ctx);
     if (err == error.SpeakerModelUnavailable) return ctx.status(422).json(.{ .@"error" = "SpeakerModelUnavailable", .message = "The selected audio reader requires the local speaker embedding model for diarization" });
     if (remoteContentRequestFailure(err)) |_| return remoteContentErrorResponse(ctx, err);
     if (isTransientInferenceCapacityError(err) or err == error.ResourceLimitExceeded or err == error.MemoryBudgetExceeded or err == error.Cancelled or err == error.Canceled or err == error.OutOfMemory) return inferenceFailureResponse(ctx, err);
     const name = @errorName(err);
-    const status: u16 = if (err == error.DocumentArtifactNotFound or err == error.ModelNotFound) 404 else if (err == error.DocumentArtifactExpired) 410 else if (err == error.DocumentModelRevisionMismatch) 409 else if (err == error.DocumentUnresolved) 422 else if (err == error.DocumentBudgetExhausted or err == error.Timeout) 504 else if (err == error.RemoteDocumentModelDenied) 403 else if (err == error.CloudflareRateLimited) 429 else if (std.mem.indexOf(u8, name, "Limit") != null or err == error.DocumentOutputTooLarge) 413 else if (std.mem.startsWith(u8, name, "Cloudflare") or err == error.InvalidCloudflareResponse) 502 else 400;
+    const status: u16 = if (err == error.DocumentArtifactNotFound or err == error.ModelNotFound) 404 else if (err == error.DocumentArtifactExpired) 410 else if (err == error.DocumentModelRevisionMismatch) 409 else if (err == error.DocumentUnresolved) 422 else if (err == error.DocumentBudgetExhausted or err == error.Timeout) 504 else if (err == error.RemoteDocumentModelDenied) 403 else if (err == error.CloudflareRateLimited) 429 else if (std.mem.indexOf(u8, name, "Limit") != null or err == error.DocumentOutputTooLarge or err == error.ReadBatchTooLarge) 413 else if (std.mem.startsWith(u8, name, "Cloudflare") or err == error.InvalidCloudflareResponse) 502 else 400;
     return ctx.status(status).json(.{ .@"error" = name, .message = "Document operation could not satisfy its input, capability, evidence, or execution contract" });
+}
+
+test "composed OCR preserves transient upstream status and request size failures" {
+    const a = std.testing.allocator;
+    for ([_]struct { cause: anyerror, status: u16 }{
+        .{ .cause = error.InferenceCapacityUnavailable, .status = 503 },
+        .{ .cause = error.InferenceUpstreamRateLimited, .status = 429 },
+        .{ .cause = error.ReadTransientFailure, .status = 502 },
+        .{ .cause = error.DocumentSourceLimitExceeded, .status = 413 },
+    }) |case| {
+        var request = try httpx.Request.init(a, .POST, "/ai/v1/read");
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try documentFailureResponse(&ctx, case.cause);
+        defer response.deinit();
+        try std.testing.expectEqual(case.status, response.status.code);
+        if (case.cause == error.InferenceCapacityUnavailable) {
+            try std.testing.expect(response.headers.get("Retry-After") != null);
+            try std.testing.expect(readers_api.document_failure.capacityRefusal(a, response.status.code, response.body.?));
+        }
+    }
 }
 
 test "hosted extraction aggregate and rendered limits are independent" {
@@ -51752,6 +52195,10 @@ test "named hosted extractor validates upstream output and advertises its capabi
             var parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
             defer parsed.deinit();
             try std.testing.expectEqualStrings("extractors/invoice", parsed.value.object.get("model").?.string);
+            const attribution = parsed.value.object.get("model_attribution").?.object;
+            try std.testing.expectEqualStrings("local-extractor", attribution.get("model").?.string);
+            try std.testing.expectEqualStrings("openai", attribution.get("provider").?.string);
+            try std.testing.expect(attribution.get("revision") == null);
             try std.testing.expectEqual(index == 1, parsed.value.object.contains("usage"));
             const result = parsed.value.object.get("data").?.array.items[0].object;
             try std.testing.expectEqualStrings("receipt", result.get("id").?.string);
@@ -52296,6 +52743,235 @@ test "document native static annotation coverage requires visual reading through
     try std.testing.expect(std.mem.indexOf(u8, batch.items[0].document_json.?, "pdf_annotation_rendering_unavailable") == null);
 }
 
+test "composed OCR framed images and catalog share the listener contract" {
+    const a = std.testing.allocator;
+    const fixture = @import("antfly_documents").fixtures.get("one-pixel.png");
+    var node = try Node.init(a, .{ .http_max_body_bytes = 12 * 1024 * 1024 });
+    defer node.deinit();
+    const metadata =
+        \\{"model":"antfly/native-document","images":[{"url":"attachment:1"},{"url":"attachment:0"}]}
+    ;
+    const framed = try httpx.attachment_envelope.encodeAlloc(a, metadata, &.{
+        .{ .mime_type = "image/png", .data = fixture },
+        .{ .mime_type = "image/png", .data = fixture },
+    });
+    defer a.free(framed);
+    var request = try httpx.Request.init(a, .POST, "/ai/v1/read");
+    defer request.deinit();
+    try request.setHeader("Content-Type", httpx.attachment_envelope.content_type);
+    request.body = framed;
+    var ctx = httpx.Context.init(a, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try node.readImages(&ctx);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 200), response.status.code);
+    var batch = try readers_api.documentBatchResult(a, response.body.?);
+    defer batch.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), batch.items.len);
+    try std.testing.expectEqualStrings("image-0", batch.items[0].item_id);
+    try std.testing.expectEqualStrings("image-1", batch.items[1].item_id);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const info = try node.documentCatalogInfo(arena.allocator(), null, "read");
+    const caps = info.object.get("inference_capabilities").?.object;
+    try std.testing.expect(caps.get("framed_attachments").?.bool);
+    const limits = caps.get("transport_limits").?.object;
+    const framed_cap = limits.get("framed_attachments").?.object;
+    try std.testing.expectEqual(@as(i64, 12 * 1024 * 1024), framed_cap.get("max_request_bytes").?.integer);
+    try std.testing.expectEqual(@as(i64, 12 * 1024 * 1024), limits.get("json").?.object.get("max_request_bytes").?.integer);
+
+    node.config.request_limits.max_decoded_pixels_per_batch = 128;
+    const narrowed = node.documentLimits(.{});
+    try std.testing.expectEqual(@as(u64, 128), narrowed.max_pixels);
+    try std.testing.expectEqual(@as(u64, 128), narrowed.max_total_pixels);
+    const narrowed_info = try node.documentCatalogInfo(arena.allocator(), null, "read");
+    const narrowed_batch = narrowed_info.object.get("inference_capabilities").?.object.get("batch").?.object;
+    try std.testing.expectEqual(@as(i64, 128), narrowed_batch.get("max_decoded_pixels").?.integer);
+}
+
+test "composed OCR uses the generation image capability across model families" {
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{});
+    defer node.deinit();
+    var declared_inputs = [_][]const u8{ "text", "image", "audio" };
+    var manifest: manifest_mod.ModelManifest = .{
+        .allocator = a,
+        .model_type = .generator,
+        .inputs = declared_inputs[0..2],
+    };
+    for ([_][]const u8{ "gemma4", "qwen3_vl", "other_vision_generator" }) |arch| {
+        manifest.config_model_arch = arch;
+        try std.testing.expect(isGenerativeReadModel(&manifest));
+        try std.testing.expect(manifestMatchesModelListingTask("readers", "generator", &manifest));
+        const generation_contract = try resolvedGenerateExecutorContract(&node, &manifest);
+        const read_contract = try resolvedInferenceExecutorContract(&node, "read", &manifest);
+        try std.testing.expect(generation_contract.accepts_image and read_contract.accepts_image);
+        try std.testing.expect(!generation_contract.accepts_audio);
+        try validateInferenceExecutorInvocation(read_contract, .{ .item_count = 1, .has_image = true });
+    }
+    try std.testing.expectEqualStrings(qwen3vl_reader_mod.DefaultPrompt, try resolveGenerativeReadPrompt(&manifest, null));
+
+    manifest.inputs = declared_inputs[0..1];
+    var reader_tasks = [_][]const u8{"read"};
+    manifest.tasks = &reader_tasks;
+    try std.testing.expect(!isGenerativeReadModel(&manifest));
+    try std.testing.expect(!manifestMatchesModelListingTask("readers", "generator", &manifest));
+    manifest.inputs = declared_inputs[2..];
+    try std.testing.expect(!isGenerativeReadModel(&manifest));
+    try std.testing.expect(try node.supportsDocumentAudio(&manifest));
+    try std.testing.expect(!try node.supportsDocumentExtraction(&manifest));
+    manifest.model_type = .transcriber;
+    var transcribe_tasks = [_][]const u8{"transcribe"};
+    manifest.tasks = &transcribe_tasks;
+    try std.testing.expect(try node.supportsDocumentAudio(&manifest));
+    manifest.model_type = .extractor;
+    var extract_tasks = [_][]const u8{"extract"};
+    manifest.tasks = &extract_tasks;
+    manifest.inputs = declared_inputs[0..2];
+    try std.testing.expect(!isGenerativeReadModel(&manifest));
+    try std.testing.expect(!try node.supportsDocumentAudio(&manifest));
+    try std.testing.expect(try node.supportsDocumentExtraction(&manifest));
+    manifest.inputs = declared_inputs[1..2];
+    try std.testing.expect(!try node.supportsDocumentExtraction(&manifest));
+    manifest.inputs = declared_inputs[0..2];
+
+    manifest.model_type = .generator;
+    manifest.config_model_arch = "gemma4";
+    manifest.gguf_path = "model.gguf";
+    try std.testing.expect(!isGenerativeReadModel(&manifest));
+    manifest.gguf_projector_path = "mmproj-model.gguf";
+    try std.testing.expect(isGenerativeReadModel(&manifest));
+}
+
+test "composed OCR hosted reader allows rolling models and still requires a token ceiling" {
+    const a = std.testing.allocator;
+    const model = "google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0@4b4a2c1d584be7264f87aac328a1bc739ce81b6c";
+    const config: readers_api.Config = .{ .provider = .antfly, .model = model, .url = "http://127.0.0.1:8090/ai/v1" };
+    try validateRemoteDocumentImageReader(config);
+    var unpinned = config;
+    unpinned.model = "google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0";
+    try validateRemoteDocumentImageReader(unpinned);
+    var unsupported_revision = config;
+    unsupported_revision.model = "google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0@0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try std.testing.expectError(error.InvalidReaderConfig, validateRemoteDocumentImageReader(unsupported_revision));
+    var node = try Node.init(a, .{ .image_readers = &.{.{ .name = "document/ocr-slow", .config = config }} });
+    defer node.deinit();
+    var binding: document_contract.Binding = .{ .name = "fallback", .model = "readers/document/ocr-slow", .operation = .read };
+    try std.testing.expectError(error.UnsupportedMediaTokenBudget, node.documentResolveBinding(a, binding));
+    binding.max_total_tokens = 16384;
+    const snapshot = try node.documentResolveBinding(a, binding);
+    try std.testing.expect(snapshot.remote);
+    try std.testing.expectEqual(@as(u64, 16384), snapshot.max_total_tokens);
+    try std.testing.expectEqualStrings(binding.model, snapshot.path);
+    try std.testing.expectEqual(@import("../documents/durable.zig").hash("google/gemma-4-E4B-it-qat-q4_0-gguf"), snapshot.independence_identity.?);
+    try std.testing.expectEqualStrings("google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0", snapshot.reader_attribution.?.model);
+    try std.testing.expectEqualStrings("4b4a2c1d584be7264f87aac328a1bc739ce81b6c", snapshot.reader_attribution.?.revision);
+    var changed = config;
+    changed.prompt = "Preserve table cells";
+    var alias = [_]NamedImageReader{.{ .name = "document/ocr-slow", .config = changed }};
+    node.config.image_readers = &alias;
+    const revised = try node.documentResolveBinding(a, binding);
+    try std.testing.expect(!std.mem.eql(u8, &snapshot.identity, &revised.identity));
+    try std.testing.expectEqual(snapshot.independence_identity, revised.independence_identity);
+    alias[0].config.prompt = "";
+    const empty_prompt = try node.documentResolveBinding(a, binding);
+    try std.testing.expect(!std.mem.eql(u8, &snapshot.identity, &empty_prompt.identity));
+    try std.testing.expectEqual(snapshot.independence_identity, empty_prompt.independence_identity);
+    alias[0].config = unpinned;
+    const rolling = try node.documentResolveBinding(a, binding);
+    try std.testing.expect(rolling.reader_attribution == null);
+    try std.testing.expectEqual(snapshot.independence_identity, rolling.independence_identity);
+}
+
+test "composed OCR dispatches an unpinned remote leaf with framed bytes and preserves reported revision" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        const selector = "google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0";
+
+        fn inspect(request: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("Bearer fixture", request.header("Authorization").?);
+            var envelope = try httpx.attachment_envelope.parseAlloc(a, request.body, .{});
+            defer envelope.deinit();
+            var metadata = try std.json.parseFromSlice(api.ReadRequest, a, envelope.metadata, .{});
+            defer metadata.deinit();
+            try std.testing.expectEqualStrings(selector, metadata.value.model);
+            try std.testing.expectEqualStrings("Transcribe the invoice totals and preserve the currency.", metadata.value.prompt.?);
+            try std.testing.expectEqual(@as(?i64, 512), metadata.value.max_tokens);
+            try std.testing.expectEqualStrings("attachment:0", metadata.value.images.?[0].url);
+            try std.testing.expectEqualSlices(u8, @import("antfly_documents").fixtures.get("one-pixel.png"), envelope.attachments[0].data);
+        }
+
+        fn serve(server: *httpx.TestServer) void {
+            server.handleOne() catch return;
+            server.handleOne() catch {};
+        }
+    };
+
+    var upstream = try httpx.TestServer.start(a, std.testing.io, &.{
+        .{
+            .method = .POST,
+            .path = "/ai/v1/read",
+            .assert_request = Fixture.inspect,
+            .max_uses = 1,
+            .respond = .{ .body =
+            \\{"object":"list","model":"fixture","data":[{"object":"read_result","index":0,"text":"Searchable invoice text","status":"complete","reader_attribution":{"model":"google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0","revision":"4b4a2c1d584be7264f87aac328a1bc739ce81b6c","revision_source":"verified_installation"}}],"usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}}
+            },
+        },
+        .{
+            .method = .POST,
+            .path = "/ai/v1/read",
+            .assert_request = Fixture.inspect,
+            .respond = .{ .body =
+            \\{"object":"list","model":"fixture","data":[{"object":"read_result","index":0,"text":"Searchable invoice text"}],"usage":{"prompt_tokens":16384,"completion_tokens":1,"total_tokens":16385}}
+            },
+        },
+    });
+    defer upstream.deinit();
+    var group = std.Io.Group.init;
+    defer group.cancel(std.testing.io);
+    try group.concurrent(std.testing.io, Fixture.serve, .{&upstream});
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "readers/test/coordinator");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "readers/test/coordinator/config.json", .data = "{}" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "readers/test/coordinator/document_agent.json", .data =
+        \\{"allow_remote":true,"models":[{"name":"remote","model":"readers/document/leaf","operation":"read","max_total_tokens":16384}],"read":{"reader":"remote","native_text":"always_ocr"}}
+    });
+    const models = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(models);
+    const endpoint = try std.fmt.allocPrint(a, "{s}/ai/v1", .{upstream.baseUrl()});
+    defer a.free(endpoint);
+    var node = try Node.init(a, .{ .models_dir = models, .image_readers = &.{.{
+        .name = "document/leaf",
+        .config = .{ .provider = .antfly, .model = Fixture.selector, .url = endpoint, .api_key = "fixture", .prompt = "Default prompt", .max_tokens = 512 },
+    }} });
+    defer node.deinit();
+    const encoded: readers_api.EncodedRequest = .{
+        .prompt = "Transcribe the invoice totals and preserve the currency.",
+        .max_tokens = 8192,
+        .images = &.{.{
+            .bytes = @import("antfly_documents").fixtures.get("one-pixel.png"),
+            .mime_type = "image/png",
+            .item_id = "document",
+            .page_number = 19,
+        }},
+    };
+    const control: InferenceExecutionControl = .{ .io = std.testing.io };
+    var batch = try node.readEncodedImagesReportedDirectWithControl(a, "test/coordinator", encoded, control);
+    defer batch.deinit(a);
+    try std.testing.expectEqualStrings("Searchable invoice text", batch.items[0].text);
+    const reply = try std.json.parseFromSlice(api.ReadObject, a, batch.items[0].document_json.?, .{ .ignore_unknown_fields = true });
+    defer reply.deinit();
+    try std.testing.expectEqualStrings("verified_installation", reply.value.reader_attribution.value.revision_source);
+    try std.testing.expectEqualStrings("4b4a2c1d584be7264f87aac328a1bc739ce81b6c", reply.value.reader_attribution.value.revision);
+    try std.testing.expectEqualStrings("document", batch.items[0].item_id);
+    try std.testing.expectEqual(@as(?u32, 19), batch.items[0].page_number);
+    try std.testing.expectError(error.DocumentTokenLimitExceeded, node.readEncodedImagesReportedDirectWithControl(a, "test/coordinator", encoded, control));
+    try group.await(std.testing.io);
+}
+
 test "document task namespaces stay distinct in dispatch limits and discovery" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -52378,7 +53054,7 @@ test "document native slide read preserves hard breaks in text tables and notes"
 
 test "LightOnOCR3 execution counters distinguish fused pages and singleton tails" {
     const text = @constCast("page");
-    const results = [_]Node.Qwen3VlReadResult{
+    const results = [_]Node.GenerativeImageReadResult{
         .{ .text = text, .prompt_tokens = 1, .completion_tokens = 1, .native_execution_id = 7 },
         .{ .text = text, .prompt_tokens = 2, .completion_tokens = 2, .native_execution_id = 7 },
         .{ .text = text, .prompt_tokens = 3, .completion_tokens = 3, .native_execution_id = 9 },
@@ -56980,7 +57656,7 @@ test "audio read HTTP leaf shares request admission and releases work on decode 
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model_manifest.json", .data = "{\"type\":\"generator\"}" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model_manifest.json", .data = "{\"type\":\"generator\",\"inputs\":[\"text\",\"audio\"]}" });
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(path);
     var node = try Node.init(a, .{ .max_concurrent_requests = 1, .max_work_units = 256 });
@@ -57247,7 +57923,7 @@ test "OCR generative profiles resolve page budgets without changing admission un
 }
 
 test "reader batching reports observed cross-request step width rather than request count" {
-    const results = [_]Node.Qwen3VlReadResult{.{ .text = @constCast(""), .prompt_tokens = 1, .completion_tokens = 1, .native_execution_id = 42, .max_native_step_items = 4 }};
+    const results = [_]Node.GenerativeImageReadResult{.{ .text = @constCast(""), .prompt_tokens = 1, .completion_tokens = 1, .native_execution_id = 42, .max_native_step_items = 4 }};
     const observed = try Node.qwenReadExecution(std.testing.allocator, &results);
     try std.testing.expectEqual(@as(usize, 1), observed.requested_items);
     try std.testing.expectEqual(@as(usize, 1), observed.native_items);
@@ -58080,7 +58756,7 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
                 const compute = request.preparation.expectedCudaCompute();
                 const source = try @import("../architectures/gpt.zig").getModelWeight(&backend, self.config, "model.layers.0.post_attention_layernorm.weight");
                 defer backend.free(source);
-                const roots_before = compute.embedding_gemma2_constant_count.load(.acquire);
+                const roots_before = compute.embedding_gemma2.constant_count.load(.acquire);
                 const supplier_calls = self.calls;
                 request.preparation.unbind(&backend);
                 defer {
@@ -58095,7 +58771,7 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
                 const host = try backend.toFloat32(ordinary, std.testing.allocator);
                 defer std.testing.allocator.free(host);
                 for (host) |value| try std.testing.expectEqual(@as(f32, 1.25), value);
-                try std.testing.expectEqual(roots_before, compute.embedding_gemma2_constant_count.load(.acquire));
+                try std.testing.expectEqual(roots_before, compute.embedding_gemma2.constant_count.load(.acquire));
                 try std.testing.expectEqual(supplier_calls, self.calls);
                 self.legacy_peer_proved = true;
             }
@@ -58211,7 +58887,7 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
         }
     }
     try std.testing.expectEqual(expected_retention, compute.ocr_retained_cache_bytes);
-    if (compute.lighton_norm_weight_cache_enabled and compute.lazy_host_store == null) try std.testing.expectEqual(@as(usize, 3), norm_count);
+    if (compute.lighton.norm_weight_cache_enabled and compute.lazy_host_store == null) try std.testing.expectEqual(@as(usize, 3), norm_count);
     std.debug.print("LIGHTON_COLD_PAGE_TEST page_bytes={d} norm_count={d} configured_retention={d} actual_retention={d}\n", .{ 700 * 1024 * 1024, norm_count, initial_retention, compute.ocr_retained_cache_bytes });
     if (initial_retention == 512 * 1024 * 1024) try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024), expected_retention);
     const cb = &ctx.cb.?;
@@ -58274,10 +58950,10 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
     const values = try cb.toFloat32(adjusted, a);
     defer a.free(values);
     for (values) |value| try std.testing.expectEqual(@as(f32, 1.25), value);
-    const managed_hits_before = compute.lighton_norm_weight_cache_hits;
+    const managed_hits_before = compute.lighton.norm_weight_cache_hits;
     const warm_adjusted = try @import("../architectures/gpt.zig").maybeAdjustNormWeight(cb, a, cfg, weight, 1024);
     cb.free(warm_adjusted);
-    if (norm_count != 0) try std.testing.expect(compute.lighton_norm_weight_cache_hits > managed_hits_before);
+    if (norm_count != 0) try std.testing.expect(compute.lighton.norm_weight_cache_hits > managed_hits_before);
     cb.free(adjusted);
     adjusted_live = false;
     // Release the borrowed model weight before its real provider/model close.
@@ -59155,7 +59831,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
                 try std.testing.expect(C.lightOnGraphWeightPointer(cb, embedding) != null);
                 try std.testing.expect(C.lightOnGraphWeightPointer(cb, head) != null);
             }
-            compute.lighton_decode_graph_enabled = graph_enabled;
+            compute.lighton.decode_graph_enabled = graph_enabled;
             if (graph_enabled and !C.lightOnDecodeGraphEnabled(cb)) return error.ActualReaderGraphPolicyUnavailable;
             if (scalar and graph_enabled) {
                 try actual.lockStep(factory.control, .foreground_step);
@@ -59197,7 +59873,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             const replays_before = compute.bounded_decode_graph.replays;
             // BEGIN OPTIONAL_DSO138_COUNTER_BEFORE
             const optional_dso_before = if (resident_text_prefix)
-                (if (compute.lighton_recurrent.bf16_prefill) |*value| value.calls else if (require_dso) return error.ActualOptionalPrefillLibraryMissing else 0)
+                (if (compute.lighton.recurrent.bf16_prefill) |*value| value.calls else if (require_dso) return error.ActualOptionalPrefillLibraryMissing else 0)
             else
                 0;
             const packed_host_before = executor.packed_host_preparations;
@@ -59377,7 +60053,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             result.worker_reentries = probe.worker_reentries;
             // BEGIN OPTIONAL_DSO138_COUNTER_AFTER
             if (resident_text_prefix) {
-                result.optional_dso_calls = (if (compute.lighton_recurrent.bf16_prefill) |*value| value.calls else @as(usize, 0)) - optional_dso_before;
+                result.optional_dso_calls = (if (compute.lighton.recurrent.bf16_prefill) |*value| value.calls else @as(usize, 0)) - optional_dso_before;
                 result.packed_host_preparations = executor.packed_host_preparations - packed_host_before;
                 try std.testing.expect(result.packed_host_preparations > 0);
                 // Module.calls increments ONLY after external execute succeeds;
@@ -59830,7 +60506,7 @@ test "CUDA actual standalone generation original admission and optional attentio
             defer if (locked) |request| request.closeBackend(&cb) else cb.deinitWithCleanup(.{ .boundary = raw_cleanup.epoch() });
             const current = Cleanup{ .boundary = if (locked) |request| request.cleanupOwner().epoch() else raw_cleanup.epoch(), .operation = cb.operationToken() };
             const compute: *Cuda = @ptrCast(@alignCast(cb.ptr)); // actual canonical factory-produced CUDA backend
-            const before_calls = if (compute.lighton_recurrent.bf16_prefill) |*library| (if (library.attention) |*attention| attention.calls else return error.ActualOptionalAttentionLibraryMissing) else return error.ActualOptionalPrefillLibraryMissing;
+            const before_calls = if (compute.lighton.recurrent.bf16_prefill) |*library| (if (library.attention) |*attention| attention.calls else return error.ActualOptionalAttentionLibraryMissing) else return error.ActualOptionalPrefillLibraryMissing;
             var manager = runtime.kv.manager.KvManager.init(allocator);
             defer manager.deinit();
             const pool_config = decoder_storage.poolPlan(.cuda, dtype, &cfg, .{});
@@ -59865,7 +60541,7 @@ test "CUDA actual standalone generation original admission and optional attentio
             try std.testing.expectEqual(@as(usize, 1), rows.len);
             try std.testing.expectEqual(@as(usize, cfg.vocab_size), rows[0].len);
             for (rows[0]) |value| try std.testing.expect(std.math.isFinite(value));
-            const calls = compute.lighton_recurrent.bf16_prefill.?.attention.?.calls - before_calls;
+            const calls = compute.lighton.recurrent.bf16_prefill.?.attention.?.calls - before_calls;
             try std.testing.expect(calls > 0);
             if (managed) for (state.qwen35_linear_cache.?.layers, 0..) |layer, index| if (cfg.layerUsesQwen35LinearAttention(index)) {
                 try std.testing.expect(layer.device_only and layer.cuda_device.ctx != null and layer.cuda_device.admission == null and layer.cuda_device.temporary_budget == null);
@@ -60126,6 +60802,33 @@ test "model selection verifies immutable revisions and rejects variant fallback"
     // A legacy exact path must not bypass revision verification either.
     try installModelSelectionFixture(tmp.dir, "models/acme/demo", "auto", revision);
     try std.testing.expectError(error.ModelNotFound, node.resolveRequestModelPath(a, io, "acme/demo:gguf:Q8_0@" ++ revision, "generators"));
+}
+
+test "model selection nested dispatch preserves a pinned installation path" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const revision = "0123456789abcdef0123456789abcdef01234567";
+    const relative_path = "models/acme/demo/gguf%3AQ4_0@" ++ revision;
+    try installModelSelectionFixture(tmp.dir, relative_path, "gguf:Q4_0@" ++ revision, revision);
+    const root = try tmp.dir.realPathFileAlloc(io, "models", a);
+    defer a.free(root);
+    var node: Node = undefined;
+    node.selector_cache = null;
+    node.allocator = a;
+    node.config = .{ .models_dir = root };
+
+    const pin = "acme/demo:gguf:Q4_0@" ++ revision;
+    const selected = try node.resolveRequestModelSelection(a, io, pin, "generators");
+    defer a.free(selected.path);
+    try std.testing.expect(std.mem.endsWith(u8, selected.path, relative_path));
+    try std.testing.expect(selected.publication != null);
+    const nested = try node.resolveModelSelection(io, selected.path, "generators");
+    defer a.free(nested.path);
+    try std.testing.expectEqualStrings(selected.path, nested.path);
+    try std.testing.expectEqual(selected.publication, nested.publication);
+    try std.testing.expectError(error.InvalidModelIdentifier, node.resolveRequestModelSelection(a, io, selected.path, "generators"));
 }
 
 test "model selection discovery advertises only executable unambiguous selectors" {
@@ -60433,6 +61136,91 @@ test "model selection cache reuses inventory and detects managed publications" {
     // In-place artifact corruption does not change publication metadata.
     try tmp.dir.writeFile(io, .{ .sub_path = "models/generators/acme/first/model.gguf", .data = "bad" });
     try std.testing.expect((try cache.resolve(a, io, root, "acme/demo:gguf:Q4_0@ffffffffffffffffffffffffffffffffffffffff", "generators")) == null);
+}
+
+test "linked reader attribution preserves structured results and excludes incomplete pages" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var items: [3]readers_api.Result = undefined;
+            var count: usize = 0;
+            defer for (items[0..count]) |*item| readers_api.deinitResult(a, item);
+            for (&items) |*item| {
+                item.* = .{ .text = try a.dupe(u8, "42.50") };
+                count += 1;
+            }
+            items[1].document_json = try a.dupe(u8,
+                \\{"text":"42.50","status":"complete","fields":{"total":"42.50"}}
+            );
+            items[2].completion = .length;
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const revision = "0123456789abcdef0123456789abcdef01234567";
+            try Node.attachLinkedReadAttribution(a, scratch.allocator(), &items, .{
+                .model = "acme/reader:safetensors",
+                .revision = revision,
+                .revision_source = "verified_installation",
+            });
+            for (items[0..2], 0..) |item, index| {
+                var json = try std.json.parseFromSlice(std.json.Value, a, item.document_json.?, .{});
+                defer json.deinit();
+                try std.testing.expectEqualStrings(item.text, json.value.object.get("text").?.string);
+                try std.testing.expectEqualStrings(revision, json.value.object.get("reader_attribution").?.object.get("revision").?.string);
+                if (index == 1) try std.testing.expectEqualStrings("42.50", json.value.object.get("fields").?.object.get("total").?.string);
+            }
+            try std.testing.expect(items[2].document_json == null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+test "extractor attribution keeps a verified installation distinct from the request alias" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const revision = "0123456789abcdef0123456789abcdef01234567";
+    try installModelSelectionFixture(tmp.dir, "models/extractors/acme/selected", "gguf:Q4_0", revision);
+    const path = try tmp.dir.realPathFileAlloc(io, "models/extractors/acme/selected", allocator);
+    defer allocator.free(path);
+    const receipts = @import("../registry/managed_receipt.zig");
+    var installation = (try receipts.loadValidated(allocator, io, path)).?;
+    defer installation.deinit();
+    var node = try Node.init(allocator, .{});
+    defer node.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const binding: document_contract.Binding = .{ .name = "leaf", .model = "an-extractor-alias", .operation = .extract };
+    var snapshot: document_contract.Snapshot = .{ .binding = binding, .path = path, .identity = @splat(1), .managed_publication = installation.publication_generation };
+    const unmanaged = try node.annotateNativeExtraction(a, try a.dupe(u8, "{\"data\":[]}"), binding.model, .{ .path = "/absent-extractor", .publication = null }, 1024);
+    const unmanaged_json = try std.json.parseFromSliceLeaky(std.json.Value, a, unmanaged, .{});
+    try std.testing.expect(unmanaged_json.object.get("model_attribution").?.object.get("identity") == null);
+
+    const selected: ResolvedModel = .{ .path = path, .publication = installation.publication_generation };
+    const reader = (try node.installedReaderAttribution(a, io, selected)).value;
+    try std.testing.expectEqualStrings("acme/demo:gguf:Q4_0", reader.model);
+    try std.testing.expectEqualStrings(revision, reader.revision);
+    try std.testing.expectEqualStrings("verified_installation", reader.revision_source);
+    try std.testing.expectError(error.ModelArtifactsChanging, node.installedReaderAttribution(a, io, .{ .path = path, .publication = @splat(0) }));
+    try std.testing.expect((try node.installedReaderAttribution(a, io, .{ .path = path, .publication = null })) == .absent);
+    try selected.requireConstraint(selected.binding());
+    try std.testing.expectError(error.ModelArtifactsChanging, selected.requireConstraint(selected.withPath("/another-extractor").binding()));
+    try std.testing.expectError(error.ModelArtifactsChanging, selected.requireConstraint((ResolvedModel{ .path = path, .publication = null }).binding()));
+
+    const body = try node.annotateNativeExtraction(a, try a.dupe(u8, "{\"data\":[]}"), binding.model, .{ .path = path, .publication = installation.publication_generation }, 1024);
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(installation.publication_generation, .lower), json.object.get("model_attribution").?.object.get("identity").?.string);
+
+    const verified = try node.documentExtractionAttribution(a, binding, snapshot);
+    try std.testing.expectEqualStrings("an-extractor-alias", verified.alias);
+    try std.testing.expectEqualStrings("acme/demo:gguf:Q4_0", verified.model);
+    try std.testing.expectEqualStrings(revision, verified.revision.?);
+    try std.testing.expect(verified.revision_source == .verified_installation);
+    snapshot.managed_publication = @splat(0);
+    try std.testing.expectError(error.DocumentModelRevisionMismatch, node.documentExtractionAttribution(a, binding, snapshot));
+    snapshot.managed_publication = null;
+    const unknown = try node.documentExtractionAttribution(a, binding, snapshot);
+    try std.testing.expect(unknown.revision == null);
 }
 
 test "model selection unmanaged constrained directories cannot suppress receipt selectors" {
@@ -61980,7 +62768,7 @@ test "dense ruled form reports native shape and cell text through the read API" 
     var grid = Node.ruled_form.Result{ .rows = 47, .columns = 6, .count = 1 };
     grid.cells[0] = .{ .cell = .{ .row = 7, .column = 0 }, .start = 0, .end = 5 };
     const transcript = "27.50\nFORM01234567".*;
-    const result = Node.Qwen3VlReadResult{ .grid = &grid, .text = &transcript, .prompt_tokens = 0, .completion_tokens = 0 };
+    const result = Node.GenerativeImageReadResult{ .grid = &grid, .text = &transcript, .prompt_tokens = 0, .completion_tokens = 0 };
     const json = try Node.gridDocument(std.testing.allocator, result, 0);
     defer std.testing.allocator.free(json);
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
@@ -62003,11 +62791,11 @@ test "dense ruled form shares one output budget across cell and footer and requi
         calls: usize = 0,
         empty: bool = false,
         truncate_footer: bool = false,
-        fn pages(self: *@This(), images: []const []const u8, cap: i32, allow_incomplete: bool) ![]Node.Qwen3VlReadResult {
+        fn pages(self: *@This(), images: []const []const u8, cap: i32, allow_incomplete: bool) ![]Node.GenerativeImageReadResult {
             try std.testing.expect(allow_incomplete);
             try std.testing.expectEqual(@as(usize, 1), images.len);
             try std.testing.expectEqual(self.max_tokens - @as(i32, @intCast(self.calls * 2)), cap);
-            const result = try self.allocator.alloc(Node.Qwen3VlReadResult, 1);
+            const result = try self.allocator.alloc(Node.GenerativeImageReadResult, 1);
             errdefer self.allocator.free(result);
             const literal: []const u8 = if (self.empty) "" else if (self.calls == 0) "27.50" else "footer";
             self.calls += 1;

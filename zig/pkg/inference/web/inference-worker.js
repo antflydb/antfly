@@ -62,8 +62,18 @@ const TEXT_DECODER = new TextDecoder();
 function gpuSync(msg) {
   Atomics.store(ctrl, 0, 0);   // response not ready
   self.postMessage({ type: 'gpu-sync', ...msg });
-  if (Atomics.wait(ctrl, 0, 0, 30000) === 'timed-out') throw Object.assign(new Error('WebGPU bridge timed out'), { fatal: true });
-  return ctrl[1];               // result value
+  const deadline = performance.now() + 30000;
+  let remaining = 30000;
+  for (;;) {
+    const wake = Atomics.wait(ctrl, 0, 0, remaining);
+    // A previous reply can notify after we reset the flag for this request.
+    // Only a published ready flag makes the result (and any payload) ours.
+    if (Atomics.load(ctrl, 0) !== 0) return Atomics.load(ctrl, 1);
+    remaining = deadline - performance.now();
+    if (wake === 'timed-out' || remaining <= 0) {
+      throw Object.assign(new Error('WebGPU bridge timed out'), { fatal: true });
+    }
+  }
 }
 
 function gpuAsync(msg, transfer) {

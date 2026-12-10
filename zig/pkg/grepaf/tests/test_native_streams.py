@@ -395,21 +395,24 @@ class NativeStreams(unittest.TestCase):
         self.parent_ids = ["earlier", "recording"]
         self.hint_parent = "recording"
         self.complete = False
-        result = self.quiet("Tuesday")
-        self.assertEqual(result.returncode, 2, result.stderr)
-        posts = [b for method, b in self.requests if method == "POST"]
-        self.assertEqual(
-            posts[0]["full_text_search"], {"match": "Tuesday", "field": "text"}
-        )
-        self.assertEqual(posts[0]["limit"], 1)
-        self.assertEqual(posts[0]["hierarchy"], {})
-        self.assertEqual(posts[0]["fields"], [])
-        self.assertEqual(posts[1]["filter_query"]["ids"], ["recording"])
-        self.assertEqual(
-            posts[2]["hierarchy"]["children"]["parent"]["ids"], ["recording"]
-        )
-        self.assertEqual(posts[2]["remote_snapshot"], "retained-1")
-        self.assertEqual(len(posts), 3)
+        for flags in ((), ("--json",)):
+            with self.subTest(flags=flags):
+                self.requests.clear()
+                result = self.quiet("Tuesday", *flags)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                posts = [b for method, b in self.requests if method == "POST"]
+                self.assertEqual(
+                    posts[0]["full_text_search"], {"match": "Tuesday", "field": "text"}
+                )
+                self.assertEqual(posts[0]["limit"], 1)
+                self.assertEqual(posts[0]["hierarchy"], {})
+                self.assertEqual(posts[0]["fields"], [])
+                self.assertEqual(posts[1]["filter_query"]["ids"], ["recording"])
+                self.assertEqual(
+                    posts[2]["hierarchy"]["children"]["parent"]["ids"], ["recording"]
+                )
+                self.assertEqual(posts[2]["remote_snapshot"], "retained-1")
+                self.assertEqual(len(posts), 3)
 
     def test_quiet_phrase_candidate_still_checks_the_entire_pattern(self):
         self.hint_parent = "recording"

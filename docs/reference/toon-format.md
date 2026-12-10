@@ -39,7 +39,7 @@ curl -X POST http://127.0.0.1:8080/db/v1/agents/retrieval \
     "query": "What is vector search?",
     "queries": [{
       "table": "documents",
-      "semantic_search": "What is vector search?"
+      "retrievers": {"meaning": {"semantic": {"index": "embeddings", "text": "What is vector search?"}}}
     }],
     "generator": {"provider": "openai", "model": "gpt-4o"},
     "steps": {"generation": {}}
@@ -57,7 +57,7 @@ Set `document_renderer` on the retrieval agent request to render each document w
 ```json
 {
   "query": "What is vector search?",
-  "queries": [{"table": "documents", "semantic_search": "What is vector search?"}],
+  "queries": [{"table": "documents", "retrievers": {"meaning": {"semantic": {"index": "embeddings", "text": "What is vector search?"}}}}],
   "generator": {"provider": "openai", "model": "gpt-4o"},
   "steps": {"generation": {}},
   "document_renderer": "Title: {{{this.fields.title}}}\n{{encodeToon this.fields}}"

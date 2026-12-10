@@ -52,13 +52,13 @@ DEFAULT_CASES = [
 
 def flags_for(case):
     flags = {
-        "TERMITE_SERVER_GENERATE_TIMING": "1",
+        "ANTFLY_SERVER_GENERATE_TIMING": "1",
         "ANTFLY_GEMMA4_OCR_PROFILE": "1",
         "ANTFLY_GEMMA4_MTP_PROFILE": "1",
         "ANTFLY_GEMMA4_METAL_BATCHED_Q4_FFN": "1",
         "ANTFLY_GEMMA4_METAL_OCR_MULTIROW": "1",
-        "TERMITE_METAL_ENABLE_DONATED_SLOT_ATTENTION_ON_FRAME": "1",
-        "TERMITE_METAL_ENABLE_Q4_0_SHORT_ROWS_SPECIALIZED": "0",
+        "ANTFLY_METAL_ENABLE_DONATED_SLOT_ATTENTION_ON_FRAME": "1",
+        "ANTFLY_METAL_ENABLE_Q4_0_SHORT_ROWS_SPECIALIZED": "0",
         "ANTFLY_GEMMA4_MTP_SEED_CACHED_TARGET": "0",
         "ANTFLY_GEMMA4_MTP_ADAPTIVE_K": "0",
     }
@@ -88,7 +88,7 @@ def flags_for(case):
             ANTFLY_GEMMA4_METAL_OCR_WINDOW=str(batch),
         )
         if case == "normoff":
-            flags["TERMITE_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE"] = "1"
+            flags["ANTFLY_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE"] = "1"
         variant = cohort[3] if cohort else None
         flags["ANTFLY_GEMMA4_METAL_OCR_MATRIX_ARITHMETIC"] = (
             "0" if variant == "stable" else "1"
@@ -105,16 +105,16 @@ def flags_for(case):
             "optimized",
             "optimizedprofile",
         }:
-            flags["TERMITE_METAL_Q4_0_BATCH_INVARIANT"] = "1"
+            flags["ANTFLY_METAL_Q4_0_BATCH_INVARIANT"] = "1"
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_QKV"] = "1"
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_PLE"] = "1"
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_TAIL"] = "1"
         if variant in {"invariantprofile", "headprofile", "optimizedprofile"}:
-            flags["TERMITE_METAL_STAGE_TIMING"] = "1"
-            flags["TERMITE_METAL_STAGE_TIMING_ROOFLINE"] = "0"
+            flags["ANTFLY_METAL_STAGE_TIMING"] = "1"
+            flags["ANTFLY_METAL_STAGE_TIMING_ROOFLINE"] = "0"
             # An odd cadence samples both backbone and optional head frames.
-            flags["TERMITE_METAL_STAGE_TIMING_DECODE_STRIDE"] = "65"
-            flags["TERMITE_METAL_STAGE_TIMING_DECODE_MAX"] = "16"
+            flags["ANTFLY_METAL_STAGE_TIMING_DECODE_STRIDE"] = "65"
+            flags["ANTFLY_METAL_STAGE_TIMING_DECODE_MAX"] = "16"
         if variant in {
             "tails",
             "pool",
@@ -125,7 +125,7 @@ def flags_for(case):
             "optimized",
             "optimizedprofile",
         }:
-            flags["TERMITE_METAL_Q4_0_BATCH_FUSED_TAILS"] = "1"
+            flags["ANTFLY_METAL_Q4_0_BATCH_FUSED_TAILS"] = "1"
             flags["ANTFLY_GEMMA4_METAL_OCR_BATCH_QKV"] = "1"
         if variant in {
             "pool",
@@ -145,10 +145,10 @@ def flags_for(case):
         if variant in {"tail", "canonical", "reduceall", "strict"}:
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_TAIL"] = "1"
         if variant in {"canonical", "reduce", "reduceall"}:
-            flags["TERMITE_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
+            flags["ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
         if variant in {"reduce", "reduceall"}:
-            flags["TERMITE_METAL_DISABLE_Q4_0_SMALL_BATCH"] = "1"
-            flags["TERMITE_METAL_DISABLE_ANTFLY_Q4_0_SMALL_BATCH"] = "1"
+            flags["ANTFLY_METAL_DISABLE_Q4_0_SMALL_BATCH"] = "1"
+            flags["ANTFLY_METAL_DISABLE_ANTFLY_Q4_0_SMALL_BATCH"] = "1"
         if variant == "attn":
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_ATTN_OUTPUT"] = "1"
         if variant in {"block", "strict"}:
@@ -156,9 +156,9 @@ def flags_for(case):
         if variant in {"trace", "qkvtrace"}:
             flags["ANTFLY_GEMMA4_METAL_OCR_TRACE_CHOICES"] = "1"
         if case in {"reduce", "reduceall"}:
-            flags["TERMITE_METAL_DISABLE_Q4_0_SMALL_BATCH"] = "1"
-            flags["TERMITE_METAL_DISABLE_ANTFLY_Q4_0_SMALL_BATCH"] = "1"
-            flags["TERMITE_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
+            flags["ANTFLY_METAL_DISABLE_Q4_0_SMALL_BATCH"] = "1"
+            flags["ANTFLY_METAL_DISABLE_ANTFLY_Q4_0_SMALL_BATCH"] = "1"
+            flags["ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
         if case in {"qkvoff", "canonical"}:
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_QKV"] = "1"
         if case in {"pleoff", "canonical", "reduceall"}:
@@ -166,7 +166,7 @@ def flags_for(case):
         if case in {"tailoff", "canonical", "reduceall"}:
             flags["ANTFLY_GEMMA4_METAL_OCR_CANONICAL_TAIL"] = "1"
         if case in {"ffnoff", "canonical"}:
-            flags["TERMITE_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
+            flags["ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
         if case == "differential":
             flags["ANTFLY_GEMMA4_METAL_OCR_DIFFERENTIAL"] = "1"
         if case == "stepdiff":
@@ -179,23 +179,23 @@ def flags_for(case):
             ANTFLY_GEMMA4_MTP_ACCEPT_BONUS="1",
             ANTFLY_GEMMA4_MTP_LONG_CONTEXT_FRAME="1",
             ANTFLY_GEMMA4_MTP_ENABLE_MASKED_EMBEDDING="1",
-            TERMITE_METAL_ENABLE_GEMMA4_MTP_CLUSTER_HEAD="1",
-            TERMITE_METAL_ENABLE_GEMMA4_MTP_HEAD_REPLAY="1",
+            ANTFLY_METAL_ENABLE_GEMMA4_MTP_CLUSTER_HEAD="1",
+            ANTFLY_METAL_ENABLE_GEMMA4_MTP_HEAD_REPLAY="1",
             ANTFLY_GEMMA4_MTP_RECOVERY_CHOICE_ONLY="1",
         )
         if case.endswith("seedreduce"):
             # Recheck the rejected seed schedule only with target Q4 matrix
             # reductions/FFN rolled back. Complete-output gates still apply.
             flags["ANTFLY_GEMMA4_MTP_SEED_CACHED_TARGET"] = "1"
-            flags["TERMITE_METAL_DISABLE_Q4_0_SMALL_BATCH"] = "1"
-            flags["TERMITE_METAL_DISABLE_ANTFLY_Q4_0_SMALL_BATCH"] = "1"
-            flags["TERMITE_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
-            flags["TERMITE_METAL_ENABLE_GEMMA4_MTP_HEAD_FRAME"] = "1"
+            flags["ANTFLY_METAL_DISABLE_Q4_0_SMALL_BATCH"] = "1"
+            flags["ANTFLY_METAL_DISABLE_ANTFLY_Q4_0_SMALL_BATCH"] = "1"
+            flags["ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN"] = "1"
+            flags["ANTFLY_METAL_ENABLE_GEMMA4_MTP_HEAD_FRAME"] = "1"
         if case.endswith(("frame", "all")):
-            flags["TERMITE_METAL_ENABLE_GEMMA4_MTP_HEAD_FRAME"] = "1"
+            flags["ANTFLY_METAL_ENABLE_GEMMA4_MTP_HEAD_FRAME"] = "1"
         if case.endswith(("verify", "all")):
-            flags["TERMITE_METAL_ENABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME"] = "1"
-            flags["TERMITE_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME"] = "1"
+            flags["ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME"] = "1"
+            flags["ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME"] = "1"
         extra = ["--draft-model", "assistant", "--speculative-k", case[3]]
     elif case != "ordinary":
         raise ValueError("Unknown case: " + case)
@@ -389,7 +389,7 @@ def run(args):
             k: v
             for k, v in os.environ.items()
             if not k.startswith(
-                ("ANTFLY_GEMMA4_", "TERMITE_METAL_", "TERMITE_SERVER_GENERATE_TIMING")
+                ("ANTFLY_GEMMA4_", "ANTFLY_METAL_", "ANTFLY_SERVER_GENERATE_TIMING")
             )
         }
         env.update(flags)

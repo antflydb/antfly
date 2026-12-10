@@ -282,6 +282,45 @@ def test_foreign_table_filtered_query(table_api, pg_customers_table):
 
 
 @pytest.mark.parametrize("table_api", ["stateful", "serverless"], indirect=True)
+def test_foreign_table_combines_canonical_and_legacy_membership(
+    table_api, pg_customers_table
+):
+    body = {
+        "query": {
+            "bool": {
+                "should": [
+                    {"term": {"field": "tier", "value": "gold"}},
+                    {"match_all": {}},
+                    {"range": {"lifetime_value": {"gte": 1000}}},
+                ],
+                "minimum_should_match": 2,
+            },
+        },
+        "filter_query": {"field": "lifetime_value", "min": 300, "max": 1000},
+        "foreign_sources": {"pg_customers": _foreign_source(pg_customers_table)},
+        "aggregations": {
+            "tiers": {"type": "terms", "field": "tier", "from": "$matches"}
+        },
+    }
+    result = table_api.query_table("pg_customers", body)
+    assert _result_status(result) == 200
+    assert [hit["_id"] for hit in _result_hits(result)] == ["cust-3"]
+    assert _first_response(result)["aggregations"]["tiers"]["buckets"] == [
+        {"key": "gold", "doc_count": 1}
+    ]
+
+    body["aggregations"]["tiers"]["from"] = "$hits"
+    try:
+        unsupported = table_api.query_table("pg_customers", body)
+    except requests.HTTPError as exc:
+        assert exc.response.status_code == 422
+        assert exc.response.json()["error"] == "unsupported_query_request"
+    else:
+        assert _result_status(unsupported) == 422
+        assert _first_response(unsupported)["error"] == "unsupported_query_request"
+
+
+@pytest.mark.parametrize("table_api", ["stateful", "serverless"], indirect=True)
 def test_foreign_table_range_conjunct_query(table_api, pg_customers_table):
     result = table_api.query_table(
         "pg_customers",

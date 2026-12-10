@@ -9,7 +9,7 @@
     if (tid < 256u) {
         for (unsigned int block = 0; block < row_blocks; ++block) {
             const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
-            acc += input[row * in_dim + block * 256u + tid] * termite_q4k_value(bp, tid);
+            acc += input[row * in_dim + block * 256u + tid] * antfly_q4k_value(bp, tid);
         }
         partial[tid] = acc;
     }

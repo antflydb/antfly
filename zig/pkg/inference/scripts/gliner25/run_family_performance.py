@@ -384,7 +384,7 @@ def main() -> int:
         for name in list(env)
         if name.startswith(
             (
-                "TERMITE_",
+                "ANTFLY_",
                 "ANTFLY_TEST_",
                 "ANTFLY_METAL_",
                 "ANTFLY_GLINER_",

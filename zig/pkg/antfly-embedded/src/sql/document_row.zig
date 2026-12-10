@@ -523,8 +523,28 @@ pub const Projection = struct {
         return result;
     }
 
+    /// Names a `projectSearchEncoded` metadata column: never read from the
+    /// stored document even when a document happens to have a same-named
+    /// property.
+    pub fn isSearchMetadataName(name: []const u8) bool {
+        inline for (.{ "score", "_score", "_highlights", "_hierarchy_level", "_hierarchy_parent", "_hierarchy_artifact", "_hierarchy_position" }) |known| {
+            if (std.mem.eql(u8, name, known)) return true;
+        }
+        return false;
+    }
+
     pub const SearchSource = union(enum) { value: Json, bytes: []const u8, fields: []const @import("../storage/document_projection.zig").FieldValue };
-    pub const SearchMetadata = struct { score: ?f64 = null, highlights: ?Json = null };
+    /// Hierarchy fields mirror `score`/`highlights`: derived from the hit,
+    /// never from the stored document, and absent (null) rather than SQL
+    /// NULL-by-omission when a hit carries no containment information.
+    pub const SearchMetadata = struct {
+        score: ?f64 = null,
+        highlights: ?Json = null,
+        hierarchy_level: ?[]const u8 = null,
+        hierarchy_parent: ?[]const u8 = null,
+        hierarchy_artifact: ?[]const u8 = null,
+        hierarchy_position: ?[]const u8 = null,
+    };
 
     /// Copy only selected payloads into their final native cells. Raw stored
     /// hits validate every subtree/duplicate key while materializing selected
@@ -570,7 +590,7 @@ pub const Projection = struct {
             }
             fn member(raw: *anyopaque, name: []const u8, bytes: []const u8) !void {
                 const target: *@This() = @ptrCast(@alignCast(raw));
-                if (std.mem.eql(u8, name, "score") or std.mem.eql(u8, name, "_highlights") or !target.projection.source_slots.contains(name)) return;
+                if (isSearchMetadataName(name) or !target.projection.source_slots.contains(name)) return;
                 const first = target.projection.source_slots.get(name).?;
                 const column = target.projection.columns[first];
                 const homogeneous = blk: {
@@ -648,7 +668,7 @@ pub const Projection = struct {
                 var fields = self.source_slots.iterator();
                 while (fields.next()) |entry| {
                     const name = entry.key_ptr.*;
-                    if (std.mem.eql(u8, name, "score") or std.mem.eql(u8, name, "_highlights")) continue;
+                    if (isSearchMetadataName(name)) continue;
                     if (root.object.get(name)) |value| try sink.put(name, value);
                 }
             },
@@ -661,7 +681,12 @@ pub const Projection = struct {
             },
         }
         try sink.put("score", if (metadata.score) |score| .{ .float = score } else .null);
+        try sink.put("_score", if (metadata.score) |score| .{ .float = score } else .null);
         if (metadata.highlights) |value| try sink.put("_highlights", value);
+        if (metadata.hierarchy_level) |value| try sink.put("_hierarchy_level", .{ .string = value });
+        if (metadata.hierarchy_parent) |value| try sink.put("_hierarchy_parent", .{ .string = value });
+        if (metadata.hierarchy_artifact) |value| try sink.put("_hierarchy_artifact", .{ .string = value });
+        if (metadata.hierarchy_position) |value| try sink.put("_hierarchy_position", .{ .string = value });
         for (self.columns, layout.names, cells, presence) |column, name, cell, present| {
             if (!std.mem.eql(u8, column.name, name) or (!present and !column.nullable) or (cell.sql_null and !column.nullable)) return error.InvalidSqlBackendResponse;
         }

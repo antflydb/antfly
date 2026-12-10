@@ -28,7 +28,7 @@ import (
 	"github.com/antflydb/antfly/go/pkg/sources/management"
 )
 
-const defaultTranscriberModel = "openai/whisper-small:safetensors@973afd24965f72e36ca33b3055d56a652f456b4d"
+const defaultTranscriberModel = "openai/whisper-small:safetensors"
 
 // Profiles select native recipes and coverage policies. Acquisition remains
 // independent. Each profile gets a separate corpus state/table so installing a

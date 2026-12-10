@@ -258,7 +258,7 @@ type StandaloneStatus struct {
     Ready              bool         `json:"ready,omitempty"`
     MetadataReady      bool         `json:"metadataReady,omitempty"`
     StoreReady         bool         `json:"storeReady,omitempty"`
-    TermiteReady       bool         `json:"termiteReady,omitempty"`
+    AntflyReady       bool         `json:"antflyReady,omitempty"`
     NodeID             uint64       `json:"nodeID,omitempty"`
     PodName            string       `json:"podName,omitempty"`
     PodIP              string       `json:"podIP,omitempty"`

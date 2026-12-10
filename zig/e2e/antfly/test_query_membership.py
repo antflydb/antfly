@@ -20,6 +20,7 @@ import time
 import pytest
 
 from conftest import finish_create_table
+from helpers import wait_until
 
 pytestmark = pytest.mark.reuse_antfly_process
 
@@ -148,3 +149,168 @@ def test_nested_indexed_bound_limits_original_value_reads(stateful_api, num_shar
             assert result["status"] == 200, result
             assert [hit["_id"] for hit in result["hits"]["hits"]] == ["29"], result
             assert result["profile"]["value_verification"]["documents"] == 1, result
+
+
+@pytest.mark.parametrize("num_shards", [1, 3])
+def test_reachable_membership_predicate(stateful_api, num_shards):
+    # One shard resolves `reachable` locally; on three shards the edges live
+    # with their source documents on different shards, so the coordinator
+    # resolves the traversal before fanout.
+    name = f"reachable_membership_{num_shards}_{time.time_ns()}"
+    stateful_api.create_table(name, num_shards=num_shards)
+    stateful_api.post(
+        f"/tables/{name}/indexes/cites", {"name": "cites", "type": "graph"}
+    )
+    stateful_api.batch_write(
+        name,
+        inserts={
+            "a": {"name": "a", "_edges": {"cites": {"cites": [{"target": "b"}]}}},
+            "b": {"name": "b", "_edges": {"cites": {"cites": [{"target": "c"}]}}},
+            "c": {"name": "c"},
+            "d": {"name": "d"},
+        },
+        sync_level="full_index",
+    )
+
+    def reachable_ids(spec):
+        request = {
+            "fields": [],
+            "limit": 10,
+            "order_by": [{"field": "_id"}],
+            "query": {"bool": {"filter": [{"reachable": spec}]}},
+        }
+        result = stateful_api.query_table(name, request)["responses"][0]
+        assert result["status"] == 200, result
+        return {hit["_id"] for hit in result["hits"]["hits"]}
+
+    assert reachable_ids(
+        {
+            "index": "cites",
+            "start": {"keys": ["a"]},
+            "edge_types": ["cites"],
+            "max_depth": 1,
+        }
+    ) == {"b"}
+    assert reachable_ids(
+        {
+            "index": "cites",
+            "start": {"keys": ["a"]},
+            "edge_types": ["cites"],
+            "max_depth": 2,
+        }
+    ) == {"b", "c"}
+    assert reachable_ids(
+        {
+            "index": "cites",
+            "start": {"keys": ["a"]},
+            "edge_types": ["cites"],
+            "max_depth": 1,
+            "include_start": True,
+        }
+    ) == {"a", "b"}
+    assert reachable_ids(
+        {
+            "index": "cites",
+            "start": {"keys": ["c"]},
+            "direction": "in",
+            "max_depth": 2,
+        }
+    ) == {"a", "b"}
+    assert (
+        reachable_ids(
+            {
+                "index": "cites",
+                "start": {"keys": ["d"]},
+                "edge_types": ["cites"],
+                "max_depth": 2,
+            }
+        )
+        == set()
+    )
+
+
+@pytest.mark.parametrize("num_shards", [1, 3])
+def test_similar_membership_predicate(stateful_api, num_shards):
+    name = f"similar_membership_{num_shards}_{time.time_ns()}"
+    stateful_api.create_table(name, num_shards=num_shards)
+    stateful_api.post(
+        f"/tables/{name}/indexes/emb",
+        {
+            "name": "emb",
+            "type": "embeddings",
+            "external": True,
+            "dimension": 2,
+            "distance_metric": "l2_squared",
+        },
+    )
+    stateful_api.batch_write(
+        name,
+        inserts={
+            "a": {"name": "a", "_embeddings": {"emb": [1.0, 0.0]}},
+            "b": {"name": "b", "_embeddings": {"emb": [1.0, 0.1]}},
+            "c": {"name": "c", "_embeddings": {"emb": [1.0, 0.0]}},
+            "d": {"name": "d", "_embeddings": {"emb": [5.0, 5.0]}},
+        },
+        sync_level="full_index",
+    )
+
+    def similar_ids(spec):
+        request = {
+            "fields": [],
+            "limit": 10,
+            "order_by": [{"field": "_id"}],
+            "query": {"bool": {"filter": [{"similar": spec}]}},
+        }
+
+        # A new multi-shard dense index answers 503 index_rebuilding until
+        # every shard has built it; that response is retryable.
+        def attempt():
+            response = stateful_api._request("POST", f"/tables/{name}/query", request)
+            if response.status_code == 503 and response.json().get("retryable"):
+                return None
+            response.raise_for_status()
+            return response.json()["responses"][0]
+
+        result = wait_until(attempt, timeout_s=60, interval_s=0.25)
+        assert result is not None and result["status"] == 200, result
+        return {hit["_id"] for hit in result["hits"]["hits"]}
+
+    assert similar_ids(
+        {"index": "emb", "vector": [1.0, 0.0], "max_distance": 0.05}
+    ) == {"a", "b", "c"}
+    assert similar_ids(
+        {"index": "emb", "vector": [1.0, 0.0], "max_distance": 0.005}
+    ) == {"a", "c"}
+    assert (
+        similar_ids({"index": "emb", "vector": [100.0, 100.0], "max_distance": 0.0001})
+        == set()
+    )
+
+    # `similar.text` against an index with no configured embedder fails
+    # closed instead of matching nothing.
+    response = stateful_api._request(
+        "POST",
+        f"/tables/{name}/query",
+        {
+            "fields": [],
+            "limit": 10,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {
+                            "similar": {
+                                "index": "emb",
+                                "text": "irrelevant",
+                                "max_distance": 0.5,
+                            }
+                        }
+                    ]
+                }
+            },
+        },
+    )
+    if response.status_code >= 400:
+        assert response.status_code == 400, response.text
+    else:
+        result = response.json()["responses"][0]
+        assert result["status"] >= 400, result

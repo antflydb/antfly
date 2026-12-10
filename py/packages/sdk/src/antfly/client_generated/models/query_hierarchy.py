@@ -36,7 +36,7 @@ class QueryHierarchy:
     cardinality. Omitting `hierarchy` also returns direct index matches.
 
         Attributes:
-            group_by (HierarchyGroupBy | Unset):
+            group_by (HierarchyGroupBy | Unset): Specify exactly one of `field` or `level`.
             ancestors (HierarchyAncestors | Unset):
             children (HierarchyChildren | Unset):
     """

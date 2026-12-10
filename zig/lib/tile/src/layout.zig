@@ -311,9 +311,9 @@ pub const PageTable = struct {
             \\{{#wide}}    unsigned long long physical = (unsigned long long)logical_token;
             \\    if (block_table != 0 && {{count}} != 0u && {{size}} != 0u) {
             \\{{/wide}}{{^wide}}    if ({{contiguous}} != 0u) return {{base}} + logical_token;
-            \\{{/wide}}    {{u}} block_index = logical_token / {{size}};
-            \\    if (block_index >= {{count}}) return 0xffffffffu;
-            \\    {{u}} token_offset = logical_token - block_index * {{size}};
+            \\{{/wide}}{{#wide}}    {{/wide}}    {{u}} block_index = logical_token / {{size}};
+            \\{{#wide}}    {{/wide}}    if (block_index >= {{count}}) return 0xffffffffu;
+            \\{{#wide}}    {{/wide}}    {{u}} token_offset = logical_token - block_index * {{size}};
             \\{{#wide}}        const unsigned long long physical_block = (unsigned long long)block_table[block_index];
             \\        physical = physical_block{{#blocks}} * (unsigned long long){{size}}{{/blocks}} +
             \\            (unsigned long long)token_offset;

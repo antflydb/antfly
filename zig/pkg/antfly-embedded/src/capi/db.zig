@@ -7016,7 +7016,7 @@ pub fn searchPublicQueryJson(
     out_buf: *capi.Buffer,
 ) capi.ErrorCode {
     capi.clearLastError();
-    query_api.validateStoragePublicQueryRequest(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err);
+    query_api.validateStoragePublicQueryRequestWithOptions(handle.alloc, request_json.bytes(), .{ .relation_aggregations = true }) catch |err| return capi.mapError(err);
     // `linked_storage` says this compiled library links the full storage
     // internals -- true unconditionally for the default `libantfly` since
     // it is shared with the `antfly` executable -- not that `handle` is a
@@ -7062,25 +7062,123 @@ pub fn searchPublicQueryJson(
     owned.req.graph_index_complete_snapshot = true;
 
     const DbSearchQuery = struct {
-        const Result = db_mod.types.SearchResult;
+        const Result = struct {
+            search: db_mod.types.SearchResult,
+            meta: query_api.QueryResponseMeta,
+        };
         pub fn run(_: @This(), h: *Handle, req: db_mod.types.SearchRequest) !Result {
-            return h.database().*.search(h.alloc, req);
+            var search = try h.database().*.search(h.alloc, req);
+            errdefer search.deinit();
+            const aggregations = try liteQueryAggregationsAlloc(h, req, &search);
+            return .{ .search = search, .meta = .{ .aggregation_results = aggregations } };
         }
     };
     var result = runAtStampedGeneration(handle, &owned.req, DbSearchQuery{}) catch |err| return capi.mapError(err);
-    defer result.deinit();
+    defer result.search.deinit();
+    defer result.meta.deinit(handle.alloc);
 
     var response = query_api.encodeQueryResponses(
         handle.alloc,
         table_name,
         owned.req,
-        .{},
-        result,
+        result.meta,
+        result.search,
     ) catch |err| return capi.mapError(err);
     defer response.deinit(handle.alloc);
 
     out_buf.* = dupBytes(response.json) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     return .ok;
+}
+
+/// A Lite search's aggregations: ordinary ones over every match, and each
+/// `aggregations.<name>.from` relation over its members, read with the same
+/// engine. The page and graph results come from `result`; retriever lists and
+/// the fused window were captured by the search itself.
+fn liteQueryAggregationsAlloc(handle: *Handle, req: db_mod.types.SearchRequest, result: *const db_mod.types.SearchResult) ![]aggregations_mod.SearchAggregationResult {
+    if (req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0) return &.{};
+    const alloc = handle.alloc;
+    var out = std.ArrayListUnmanaged(aggregations_mod.SearchAggregationResult).empty;
+    errdefer {
+        for (out.items) |*item| item.deinit(alloc);
+        out.deinit(alloc);
+    }
+    const Aggregate = struct {
+        fn run(h: *Handle, out_list: *std.ArrayListUnmanaged(aggregations_mod.SearchAggregationResult), source_req: db_mod.types.SearchRequest, aggregations_json: []const u8) !void {
+            const a = h.alloc;
+            const plan = @import("../api/aggregation_plan.zig");
+            var full = plan.aggregationCollectionRequest(source_req, plan.aggregationFullResultBudget(), source_req.identity_read_generation);
+            full.aggregations_json = "";
+            full.relation_aggregations_json = "";
+            full.captured_relations = &.{};
+            full.relation_aggregation_sources = .{};
+            full.graph_queries = &.{};
+            var source = try plan.collectFullResult(a, source_req, full, plan.SearchCapability.borrow(h.database()), "lite");
+            defer source.deinit();
+            const requests = try query_api.parseAggregationRequestsJson(a, aggregations_json);
+            defer query_api.freeAggregationRequests(a, requests);
+            const computed = try aggregations_mod.computeSearchAggregations(a, requests, source, .{
+                .index_manager = h.database().*.core.index_manager,
+                .full_text_index_name = source_req.index_name,
+                .identity_read_generation = source_req.identity_read_generation orelse 0,
+            });
+            var moved: usize = 0;
+            defer {
+                for (computed[moved..]) |*item| item.deinit(a);
+                a.free(computed);
+            }
+            try out_list.ensureUnusedCapacity(a, computed.len);
+            for (computed) |*item| {
+                // Labels may borrow from `source`, which is released here.
+                try aggregations_mod.cloneSearchAggregationResultLabelsDeep(a, item);
+                out_list.appendAssumeCapacity(item.*);
+                moved += 1;
+            }
+        }
+    };
+    if (req.aggregations_json.len > 0) try Aggregate.run(handle, &out, req, req.aggregations_json);
+    if (req.relation_aggregations_json.len == 0) return try out.toOwnedSlice(alloc);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, req.relation_aggregations_json, .{});
+    var groups = std.StringArrayHashMapUnmanaged(std.json.ObjectMap).empty;
+    var it = parsed.object.iterator();
+    while (it.next()) |entry| {
+        const from = entry.value_ptr.object.get("from").?.string;
+        const group = try groups.getOrPut(arena, from);
+        if (!group.found_existing) group.value_ptr.* = .empty;
+        try group.value_ptr.put(arena, entry.key_ptr.*, entry.value_ptr.object.get("aggregation").?);
+    }
+    for (groups.keys(), groups.values()) |from, aggregations| {
+        var ids = std.ArrayListUnmanaged([]const u8).empty;
+        if (std.mem.eql(u8, from, "$query_results")) {
+            for (result.hits) |hit| try ids.append(arena, hit.id);
+        } else if (std.mem.startsWith(u8, from, "$graph_results.")) {
+            const name = from["$graph_results.".len..];
+            const graph = for (result.graph_results) |graph| {
+                if (std.mem.eql(u8, graph.name, name)) break graph;
+            } else return error.InvalidQueryRequest;
+            for (graph.nodes) |node| {
+                if (node.table) |table| if (!std.mem.eql(u8, table, req.graph_owning_table)) continue;
+                try ids.append(arena, node.key);
+            }
+        } else if (result.relationMembers(from)) |members| {
+            for (members) |id| try ids.append(arena, id);
+        } else return error.UnsupportedQueryRequest;
+        var member_req: db_mod.types.SearchRequest = .{
+            .query = if (ids.items.len == 0) .{ .match_none = {} } else .match_all,
+            .filter_doc_ids = ids.items,
+            .filter_doc_ids_positive = true,
+            .identity_read_generation = req.identity_read_generation,
+            .execution_deadline_ns = req.execution_deadline_ns,
+            .cancellation = req.cancellation,
+        };
+        member_req.authorization_filter_query_json = req.authorization_filter_query_json;
+        const aggregations_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = aggregations }, .{});
+        try Aggregate.run(handle, &out, member_req, aggregations_json);
+    }
+    return try out.toOwnedSlice(alloc);
 }
 
 /// SQL over the embedded database catalog. Output is always freed by
