@@ -538,6 +538,16 @@ and checkpoint boundary, where Antfly controls the writer and recovery
 reader and can sign once per manifest.
 [IETF hybrid TLS groups](https://www.rfc-editor.org/rfc/rfc10024.html) · [NIST ML-KEM](https://csrc.nist.gov/pubs/fips/203/final) · [NIST ML-DSA](https://csrc.nist.gov/pubs/fips/204/final) · [Soghoian's analysis](https://soghoian.net/blog/internet-needs-new-locks/)
 
+The UK NCSC assessed the recent lattice research as theoretical work
+that poses no practical threat to deployed ML-KEM and ML-DSA. Continue
+the current migration and qualify algorithm diversity for long-lived
+archives. During qualification, rehearse withdrawing a suite from new
+writes and switching to its successor. Verify that an older binary,
+restored configuration or unavailable successor key cannot resume
+writes with the withdrawn suite. Exercise reads of retained archives
+under an explicit historical recovery policy.
+[NCSC research assessment](https://www.ncsc.gov.uk/news/ncsc-statement-on-recent-post-quantum-cryptography-research) · [NCSC cryptographic agility guidance](https://www.ncsc.gov.uk/blogs/cryptographic-agility-part-of-your-pqc-migration)
+
 Prioritize repositories by how long their contents need to remain private
 and which recovery paths rely on public-key cryptography. Keep symmetric
 key wrapping for repositories whose recovery operators can securely share
