@@ -527,6 +527,36 @@ clients in the inventory. Test these controls independently.
 | Durable proofs and enrollment | Enroll ML-DSA verifiers before enforcing the new minimum for fresh proofs. Test that activation survives restart, voter replacement and restore. Retain historical verification keys for pre-migration backups and prevent restored historical metadata from authorizing fresh classical proofs. |
 | Customer-encrypted SQL values | Inventory passphrase strength and any external key distribution independently of table encryption and TLS. The supported `pgp_sym_*` functions produce passphrase-based OpenPGP for PostgreSQL compatibility. They neither enroll a recipient KEM key nor select the database's encryption policy. |
 
+#### Independent post-quantum algorithms
+
+The deployed hybrid TLS profile uses ECDHE and ML-KEM. ML-KEM and
+ML-DSA both use module lattices. A deployment that needs coverage
+against a future weakness in that construction needs an additional
+algorithm with different assumptions. Keep the existing IETF TLS
+profiles for interoperability and qualify alternatives at boundaries
+where both endpoints can upgrade together.
+[IETF hybrid TLS groups](https://www.rfc-editor.org/rfc/rfc10024.html) · [NIST ML-KEM](https://csrc.nist.gov/pubs/fips/203/final) · [NIST ML-DSA](https://csrc.nist.gov/pubs/fips/204/final) · [Soghoian's analysis](https://soghoian.net/blog/internet-needs-new-locks/)
+
+| Boundary | Candidate and rollout |
+| --- | --- |
+| Offline backup or checkpoint manifest signatures | Evaluate stateless hash-based SLH-DSA under FIPS 205, starting with manifests signed once per archive or checkpoint. Benchmark signature creation, verification and the full recovery reader on supported platforms. Enable an independently enrolled SLH-DSA verifier only once the recovery format and reader can enforce it. On OpenSSL 3.5.9 the SHA2-256s and SHA2-256f signatures were 29,792 and 49,856 bytes, respectively. Both verified the original test manifest and rejected an altered one. [NIST SLH-DSA](https://csrc.nist.gov/pubs/fips/205/final) |
+| Public-key delivery of archive keys | Local keyrings and direct symmetric KMS wrapping already cover many recovery deployments. If Antfly adds public-key recipients, evaluate standard FrodoKEM for long-lived recipients because it uses unstructured learning with errors. Track HQC as the code-based KEM NIST selected for standardization. Settle the external format, library and recovery tooling before enabling either in an archive. [ISO FrodoKEM amendment](https://www.iso.org/standard/86890.html) · [NIST HQC selection](https://csrc.nist.gov/news/2025/hqc-announced-as-a-4th-round-selection) |
+
+Antfly currently implements the ML-KEM and ML-DSA profiles described here.
+SLH-DSA, FrodoKEM and HQC are candidates. For any new format, authenticate
+the suite and key generation along with the canonical manifest. Bound
+signature and encapsulation sizes before allocation, and reject an
+unsupported or missing required component. An archive that stores two
+independently usable recipient wraps exposes its data key if either
+wrap is compromised. For a policy designed to retain confidentiality
+when one component fails, use a reviewed standardized combiner and
+require both encapsulated secrets. For a signature policy with that
+goal, require both signatures over the same bound content. Exercise
+decoder upgrades, minimum-algorithm persistence across restore, and
+recovery with historical keys after signer or recipient rotation.
+
+#### Deployment qualification
+
 Use the native S3 and KMS policies to require ML-KEM on backup traffic.
 For Amazon S3, record CloudTrail data events for a backup and recovery
 drill using a fresh object key and a small single-request upload. Verify
