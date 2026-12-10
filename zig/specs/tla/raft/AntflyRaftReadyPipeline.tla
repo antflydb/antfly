@@ -585,7 +585,7 @@ Partial(l, g, p) ==
     /\ applyQ' = Append(applyQ, Task(g, p.clo, p.chi, raftConf[g]))
     /\ LET q == DeferQ(g) IN fairQ' = q.f /\ contQ' = q.c
     /\ Bookkeep(l, g, FALSE)
-    /\ UNCHANGED <<scratch, accTerm, accIdx, stable, applying, front, 
+    /\ UNCHANGED <<scratch, accTerm, accIdx, stable, applying, front,
                    pend, outQ, raftConf, confApplies, over, permits, denials,
                    lastCross>>
     /\ ProcUnchanged
@@ -603,7 +603,7 @@ ProcessPending(l, g) ==
 NoReady(l, g) ==
     /\ LET q == CompleteQ(g, FALSE) IN fairQ' = q.f /\ contQ' = q.c
     /\ Bookkeep(l, g, FALSE)
-    /\ UNCHANGED <<scratch, accTerm, accIdx, stable, applying, front, 
+    /\ UNCHANGED <<scratch, accTerm, accIdx, stable, applying, front,
                    pend, outQ, applyQ, raftConf, confApplies, over, permits,
                    denials, lastCross>>
     /\ ProcUnchanged

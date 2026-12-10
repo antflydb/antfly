@@ -756,8 +756,10 @@ INVARIANT NoAckedWriteLost
 
 ==== BadLeadRollbackRacesFinalize
 \* LEAD, not a mutant: today's code as read. Rollback intent set while finalize is in
-\* flight; donor finalize applies, receiver finalize does not; rollback_merge then fails
-\* forever with ConflictingMergeTransition and the donor stays fenced.
+\* flight; donor finalize applies, receiver finalize does not. rollback_merge then
+\* applies on the donor as a no-op (same transition id, already finalized), rolls the
+\* receiver back, and the record reaches rolled_back with routing on a donor that
+\* stays write-fenced (MergeSourceFenced) and rejects a fresh prepare.
 CONSTANTS
     Mode = "ordinary"
     NWrites = 1
@@ -781,9 +783,9 @@ CONSTANTS
     BuggyLateAdmitAfterCancel = FALSE
     BuggyCancelSkipsReceiver = FALSE
     BuggyCancelKeepsFence = FALSE
-SPECIFICATION FairSpec
+SPECIFICATION Spec
 CONSTRAINT StateBound
-PROPERTY EventuallyTerminal
+INVARIANT RolledBackLeavesDonorAuthoritative
 
 ==== BadLeadRollbackBeforeReceiverAccept
 \* LEAD, not a mutant: today's code as read. Rollback intent before the receiver has

@@ -20,12 +20,14 @@ SPECIFICATION Spec
 CONSTANTS
     BuggyUnknownReportLatchesAmbiguity = FALSE
     BuggyLeaderAloneAdmitsTransition = FALSE
+    BuggyLeaderReportCountsAllVoters = FALSE
 
 INVARIANTS
     TypeOK
     UnknownReportsDoNotCreateAuthoritativeConflict
     TransitionRequiresStablePlacement
     KnownAndAmbiguousAreExclusive
+    HealthyCountNeverExceedsReporters
 
 ==== heavy-liveness tier=heavy
 SPECIFICATION FairSpec
@@ -33,12 +35,14 @@ SPECIFICATION FairSpec
 CONSTANTS
     BuggyUnknownReportLatchesAmbiguity = FALSE
     BuggyLeaderAloneAdmitsTransition = FALSE
+    BuggyLeaderReportCountsAllVoters = FALSE
 
 INVARIANTS
     TypeOK
     UnknownReportsDoNotCreateAuthoritativeConflict
     TransitionRequiresStablePlacement
     KnownAndAmbiguousAreExclusive
+    HealthyCountNeverExceedsReporters
 
 PROPERTIES
     EvidenceEventuallyRecoversReadiness
@@ -52,6 +56,7 @@ SPECIFICATION Spec
 CONSTANTS
     BuggyUnknownReportLatchesAmbiguity = TRUE
     BuggyLeaderAloneAdmitsTransition = FALSE
+    BuggyLeaderReportCountsAllVoters = FALSE
 
 INVARIANT UnknownReportsDoNotCreateAuthoritativeConflict
 
@@ -63,5 +68,20 @@ SPECIFICATION Spec
 CONSTANTS
     BuggyUnknownReportLatchesAmbiguity = FALSE
     BuggyLeaderAloneAdmitsTransition = TRUE
+    BuggyLeaderReportCountsAllVoters = FALSE
 
 INVARIANT TransitionRequiresStablePlacement
+
+==== BadLeaderReportCountsAllVoters
+\* Expected-failure mutant: the leader's report alone sets the healthy-voter
+\* count to the expected voter count, so a two-voter transition can be admitted
+\* before the peer reports. Production counts distinct reporting voter stores
+\* (state.zig mergeHealthyGroupStatuses healthy_voter_reports).
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggyUnknownReportLatchesAmbiguity = FALSE
+    BuggyLeaderAloneAdmitsTransition = FALSE
+    BuggyLeaderReportCountsAllVoters = TRUE
+
+INVARIANT HealthyCountNeverExceedsReporters

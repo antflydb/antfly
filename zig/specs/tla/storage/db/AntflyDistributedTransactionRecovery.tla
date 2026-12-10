@@ -118,7 +118,9 @@
   server recovery: presume_abort_distributed = false), -vopr (decision record
   without intents, as in the VOPR scenario), -heavy, and one Bad* section per
   Buggy* constant. BadUnfencedMissingAbortAck is today's code, not a
-  hypothetical mutant: see MissingAbort below.
+  hypothetical mutant: see MissingAbort below. BadDecideOverDecided pins
+  DecisionNeverReverses in the meta lane (BadCleanupDuringRetryWindow pins
+  it in the coord lane).
 
   Correspondence tier: hand-modeled from code; TraceAntflyDistributedTransactionRecovery
   consumes the VOPR "distributed-transaction-lifecycle" export
@@ -168,8 +170,9 @@ CONSTANTS
     BuggyNoAbortTombstone,        \* ABORT before BEGIN leaves no fence
     BuggyCoordNeverPresumesAbort, \* stale coordinator record is never aborted
     BuggyHandoffSkipsLocks,       \* .handoff retires before lock release
-    BuggyUnfencedMissingAbortAck  \* TODAY'S coord-lane behavior (lead): ABORT
+    BuggyUnfencedMissingAbortAck, \* TODAY'S coord-lane behavior (lead): ABORT
                                   \* to a missing record ACKs without a fence
+    BuggyDecideOverDecided        \* client decider's CAS ignores DECIDED
 
 ASSUME Coord \in Participants
 ASSUME Lanes \subseteq {"coord", "meta"} /\ Lanes # {}
@@ -239,6 +242,10 @@ SetRec(p, s, fence) ==
                    THEN <<fence, epoch>> ELSE commitAt
 
 KeepRec == UNCHANGED <<rec, res, everPrepared, decided, commitAt>>
+
+\* Meta lane: `decided` keeps the first durable decision; mdec is the live
+\* record, so DecisionNeverReverses compares the two.
+FirstDecision(d) == IF decided = "none" THEN d ELSE decided
 
 \* BEGIN applied on p. Coord lane: creates a record if none (also after GC),
 \* idempotent on pending, DecisionConflict on terminal. Meta lane: a terminal
@@ -500,7 +507,7 @@ MVote(p) ==
        \/ \* definite no vote: advance(.abort) before reporting failure
           /\ meta = "preparing"
           /\ meta' = "decided" /\ mdec' = "aborted"
-          /\ decided' = "aborted"
+          /\ decided' = FirstDecision("aborted")
           /\ UNCHANGED <<res, everPrepared, rec, commitAt>>
           /\ pc' = "done" /\ outcome' = "failed" /\ UNCHANGED todo
           /\ UNCHANGED <<mact, mres, pAck>>
@@ -537,10 +544,10 @@ MCommit ==
     /\ lane = "meta" /\ pc = "mcommit" /\ meta \notin {"preparing", "locking"}
     /\ \/ /\ meta = "prepared"
           /\ \/ /\ meta' = "decided" /\ mdec' = "committed"
-                /\ decided' = "committed"
+                /\ decided' = FirstDecision("committed")
                 /\ outcome' = "committed"
              \/ /\ meta' = "decided" /\ mdec' = "committed"
-                /\ decided' = "committed"
+                /\ decided' = FirstDecision("committed")
                 /\ outcome' = "unknown"                 \* reply lost
              \/ /\ UNCHANGED <<meta, mdec, decided>>
                 /\ outcome' = "unknown"                 \* not applied
@@ -628,7 +635,8 @@ AdvanceTopology ==
 \* recoveryDecision: only an expired PREPARING admission aborts by time.
 MExpireAbort ==
     /\ lane = "meta" /\ meta = "preparing"
-    /\ meta' = "decided" /\ mdec' = "aborted" /\ decided' = "aborted"
+    /\ meta' = "decided" /\ mdec' = "aborted"
+    /\ decided' = FirstDecision("aborted")
     /\ UNCHANGED <<cfgVars, partVars, coordAcked, mact, mres, pAck, envVars,
                   drvVars, res, everPrepared, commitAt>>
 
@@ -640,12 +648,14 @@ MLockHandoff ==
                   envVars, drvVars, ghostVars>>
 
 \* COMMIT PREPARED / ROLLBACK PREPARED from any session (or autoCommit
-\* recovery). ROLLBACK is also legal while LOCKING.
+\* recovery). ROLLBACK is also legal while LOCKING. BuggyDecideOverDecided:
+\* the advance CAS also accepts a record that is already DECIDED.
 ClientDecide(d) ==
     /\ lane = "meta"
     /\ \/ meta = "prepared"
        \/ meta = "locking" /\ d = "aborted"
-    /\ meta' = "decided" /\ mdec' = d /\ decided' = d
+       \/ BuggyDecideOverDecided /\ meta = "decided"
+    /\ meta' = "decided" /\ mdec' = d /\ decided' = FirstDecision(d)
     /\ UNCHANGED <<cfgVars, partVars, coordAcked, mact, mres, pAck, envVars,
                   drvVars, res, everPrepared, commitAt>>
 

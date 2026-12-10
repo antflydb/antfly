@@ -69,8 +69,11 @@
     promoted standby.
   - NoStaleGenerationCommit: a writer that pinned a gate generation commits
     only if that generation is still current at the decision point.
-  - FailoverCompletes (liveness): once the Lease moves to the candidate, with a
-    live standby and a stable Lease service, the candidate becomes writable.
+  - FailoverCompletes (liveness): once the Lease moves to the candidate and the
+    old primary has at least one record, with a live standby and a stable Lease
+    service, the candidate becomes writable. Promotion needs a nonzero
+    boundary (fencing.zig InvalidFenceLsn), so an empty-log primary is out of
+    scope.
 
   TIME AND THE LOAD-BEARING TIMING ASSUMPTION
   Time is a discrete Tick that ages the Lease and counts down every deadline;
@@ -109,9 +112,12 @@
   - Write admission/append share one gate check; the HA append itself has no
     second gate check in code either (mutation_commit admission only).
 
-  BOUNDS: Grace=2, LeaseDuration=3, ResponseLatency=1, OperatorWait=3,
-  SyncRequired=2 (both standbys), Skew=1 and MaxWrites=1 in the fast safety
-  check, Skew=0 in the fast liveness check, Skew=1 and MaxWrites=2 in heavy.
+  BOUNDS: ResponseLatency=1, SyncRequired=2 (both standbys). Fast safety:
+  Grace=1, LeaseDuration=2, OperatorWait=2, Skew=1, MaxWrites=2. Fast
+  liveness: the same timing with Skew=0, MaxWrites=1. Heavy: Grace=2,
+  LeaseDuration=3, OperatorWait=3, Skew=1, MaxWrites=2 (heavy-liveness-w1:
+  Skew=0, MaxWrites=1). Promotion needs a nonzero boundary, so safety needs
+  two writes for a promoted candidate to be able to miss one.
 
   CHECK IDS (bash ../scripts/tla-check.sh run <id>, from zig/)
   AntflyHAFailoverHandoff (fast, safety),
@@ -343,11 +349,14 @@ OpTransfer ==
                    cConfigured, cGranted, adopt, awVars>>
 
 \* Standby.promote with required_lsn = max(observed primary LSN, candidate
-\* progress) after the isolation barrier, then beginPromotion.
+\* progress) after the isolation barrier, then beginPromotion. fencing.zig
+\* validateFenceRequest rejects required_lsn = 0 (InvalidFenceLsn), so the
+\* candidate needs at least one record (the VOPR driver enables
+\* operator_promote only when received_lsn >= max(1, op_seen_lsn)).
 OpPromote ==
     /\ PromotionAllowed
     /\ ~promoted
-    /\ received[Cand] >= opSeenLsn
+    /\ received[Cand] >= Max(1, opSeenLsn)
     /\ promoted' = TRUE
     /\ cRole' = "transitioning"
     /\ UNCHANGED <<holder, leaseAge, opWait, opSeenLsn>>
@@ -627,7 +636,10 @@ PromotedHasAllSyncAckedWrites ==
 \* A write decision taken through a pinned generation is never stale.
 NoStaleGenerationCommit == \A c \in aCommits : c[1] = c[2]
 
-\* Liveness: once the Lease is with the candidate, it becomes writable.
-FailoverCompletes == (holder = Cand) ~> CandGateOpen
+\* Liveness: once the Lease is with the candidate and the old primary has
+\* written at least one record, the candidate becomes writable. With an empty
+\* log no promotion boundary is valid (InvalidFenceLsn), so the failover of a
+\* primary that never wrote cannot complete; that case is excluded here.
+FailoverCompletes == (holder = Cand /\ oLog >= 1) ~> CandGateOpen
 
 =============================================================================

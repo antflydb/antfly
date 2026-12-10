@@ -75,6 +75,18 @@
   resumes from its own durable boundary (predData), not from the per-name
   applied key that CommitCheckpoint advanced for the candidate.
 
+  Environment constant ShadowWritesNameApplied (not a mutant): TRUE is
+  today's code as read. db.zig saveShadowReplacementAppliedSequence saves the
+  shadow's build floor and every catch-up window to the per-name applied key
+  of the live index name in self.core.store (exact `.set`), the same key the
+  serving predecessor's non-WAL-authoritative consumers read
+  (mutation_commit.zig loadManagedAppliedSequenceContext) and that
+  catchUpShadowReplacement resumes from. For operator_generation_rebuild,
+  storage_format_migration and artifact_baseline_adoption the predecessor
+  keeps serving during construction (indexRepairIntentBlocksService). The
+  positive sections set it FALSE (the shadow's progress stays private until
+  CommitCheckpoint); BadLeadShadowWritesNameApplied sets it TRUE.
+
   Deliberate omissions: preflight/catching_up/waiting_for_convergence are
   folded into building/ready; activation admission (gap/pause budgets) is an
   always-admissible abstraction; pause/cancel, operator jobs, owner epochs
@@ -89,7 +101,9 @@
   fails to load after restart), MaxFallbackTicks.
 
   Checks (cfgs): AntflyIndexLifecycle (positive, FairSpec), heavy variant,
-  and Bad* mutants, each pinned to one named invariant or property.
+  and Bad* mutants, each pinned to one named invariant or property;
+  BadLeadShadowWritesNameApplied flips ShadowWritesNameApplied (today's code
+  as read) and fails ServedWatermarkNeverAheadOfData.
 
   Correspondence: hand-modeled from the anchors above. VOPR scenarios
   generation-lifecycle, managed-index-readiness and
@@ -115,6 +129,7 @@ EXTENDS Naturals, TLC
 CONSTANTS
     MaxSeq, MaxCrashes, MaxLoadFailures, MaxFallbackTicks,
     RetryableTrigger,
+    ShadowWritesNameApplied,
     BuggySwapIncompleteShadow,
     BuggyIgnoreCoverage,
     BuggyRollbackKeepsCandidateWatermark,
@@ -254,7 +269,8 @@ Build ==
     /\ phase' = "building"
     /\ candExists' = TRUE /\ rolledBackCand' = FALSE
     /\ candData' = accepted           \* snapshot at the build floor
-    /\ UNCHANGED <<accepted, predData, nameApplied, ptr, predExists, candSeq,
+    /\ nameApplied' = IF ShadowWritesNameApplied THEN accepted ELSE nameApplied
+    /\ UNCHANGED <<accepted, predData, ptr, predExists, candSeq,
                   finalTarget, activatedCoverage, coverageOK, act, loaded,
                   failedLoad, workerOn, crashes, loadFailures>>
     /\ UNCHANGED schedVars
@@ -263,7 +279,8 @@ ShadowCatchUp ==
     /\ ownerActive /\ act = "no" /\ phase \in {"building", "ready"}
     /\ candData < accepted
     /\ candData' = candData + 1
-    /\ UNCHANGED <<accepted, predData, nameApplied, ptr, predExists,
+    /\ nameApplied' = IF ShadowWritesNameApplied THEN candData + 1 ELSE nameApplied
+    /\ UNCHANGED <<accepted, predData, ptr, predExists,
                   candExists, rolledBackCand, phase, candSeq, finalTarget,
                   activatedCoverage, coverageOK, act, loaded, failedLoad,
                   workerOn, crashes, loadFailures>>
@@ -294,7 +311,8 @@ FinalCatchUp ==
     /\ act = "fenced" /\ phase = "ready"
     /\ candData < finalTarget
     /\ candData' = candData + 1
-    /\ UNCHANGED <<accepted, predData, nameApplied, ptr, predExists,
+    /\ nameApplied' = IF ShadowWritesNameApplied THEN candData + 1 ELSE nameApplied
+    /\ UNCHANGED <<accepted, predData, ptr, predExists,
                   candExists, rolledBackCand, phase, candSeq, finalTarget,
                   activatedCoverage, coverageOK, act, loaded, failedLoad,
                   workerOn, crashes, loadFailures>>

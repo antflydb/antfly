@@ -3,7 +3,9 @@
 
 ==== positive tier=fast
 \* Two accepted writes, two crashes, one candidate load failure, a retryable
-\* trigger (coverage lag resumes from detected).
+\* trigger (coverage lag resumes from detected). ShadowWritesNameApplied = FALSE
+\* assumes the shadow's progress stays off the live per-name applied key until
+\* CommitCheckpoint; today's code writes it (BadLeadShadowWritesNameApplied).
 
 SPECIFICATION FairSpec
 
@@ -13,6 +15,7 @@ CONSTANTS
     MaxLoadFailures = 1
     MaxFallbackTicks = 1
     RetryableTrigger = TRUE
+    ShadowWritesNameApplied = FALSE
     BuggySwapIncompleteShadow = FALSE
     BuggyIgnoreCoverage = FALSE
     BuggyRollbackKeepsCandidateWatermark = FALSE
@@ -42,6 +45,7 @@ CONSTANTS
     MaxLoadFailures = 2
     MaxFallbackTicks = 2
     RetryableTrigger = TRUE
+    ShadowWritesNameApplied = FALSE
     BuggySwapIncompleteShadow = FALSE
     BuggyIgnoreCoverage = FALSE
     BuggyRollbackKeepsCandidateWatermark = FALSE
@@ -72,6 +76,7 @@ CONSTANTS
     MaxLoadFailures = 1
     MaxFallbackTicks = 1
     RetryableTrigger = TRUE
+    ShadowWritesNameApplied = FALSE
     BuggySwapIncompleteShadow = TRUE
     BuggyIgnoreCoverage = FALSE
     BuggyRollbackKeepsCandidateWatermark = FALSE
@@ -93,6 +98,7 @@ CONSTANTS
     MaxLoadFailures = 1
     MaxFallbackTicks = 1
     RetryableTrigger = TRUE
+    ShadowWritesNameApplied = FALSE
     BuggySwapIncompleteShadow = TRUE
     BuggyIgnoreCoverage = FALSE
     BuggyRollbackKeepsCandidateWatermark = FALSE
@@ -113,6 +119,7 @@ CONSTANTS
     MaxLoadFailures = 1
     MaxFallbackTicks = 1
     RetryableTrigger = TRUE
+    ShadowWritesNameApplied = FALSE
     BuggySwapIncompleteShadow = FALSE
     BuggyIgnoreCoverage = TRUE
     BuggyRollbackKeepsCandidateWatermark = FALSE
@@ -135,6 +142,7 @@ CONSTANTS
     MaxLoadFailures = 1
     MaxFallbackTicks = 1
     RetryableTrigger = TRUE
+    ShadowWritesNameApplied = FALSE
     BuggySwapIncompleteShadow = FALSE
     BuggyIgnoreCoverage = FALSE
     BuggyRollbackKeepsCandidateWatermark = TRUE
@@ -157,6 +165,7 @@ CONSTANTS
     MaxLoadFailures = 1
     MaxFallbackTicks = 1
     RetryableTrigger = TRUE
+    ShadowWritesNameApplied = FALSE
     BuggySwapIncompleteShadow = FALSE
     BuggyIgnoreCoverage = FALSE
     BuggyRollbackKeepsCandidateWatermark = FALSE
@@ -179,6 +188,7 @@ CONSTANTS
     MaxLoadFailures = 1
     MaxFallbackTicks = 1
     RetryableTrigger = TRUE
+    ShadowWritesNameApplied = FALSE
     BuggySwapIncompleteShadow = FALSE
     BuggyIgnoreCoverage = FALSE
     BuggyRollbackKeepsCandidateWatermark = FALSE
@@ -199,6 +209,7 @@ CONSTANTS
     MaxLoadFailures = 1
     MaxFallbackTicks = 1
     RetryableTrigger = TRUE
+    ShadowWritesNameApplied = FALSE
     BuggySwapIncompleteShadow = FALSE
     BuggyIgnoreCoverage = FALSE
     BuggyRollbackKeepsCandidateWatermark = FALSE
@@ -208,3 +219,26 @@ CONSTANTS
 PROPERTIES
     BuildEventuallyConverges
 
+==== BadLeadShadowWritesNameApplied
+\* LEAD, not a mutant: today's code as read. saveShadowReplacementAppliedSequence
+\* writes the shadow's build floor and catch-up progress to the live index
+\* name's applied key while the predecessor still serves, so the serving
+\* predecessor's watermark runs ahead of its data before any activation.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxCrashes = 1
+    MaxLoadFailures = 1
+    MaxFallbackTicks = 1
+    RetryableTrigger = TRUE
+    ShadowWritesNameApplied = TRUE
+    BuggySwapIncompleteShadow = FALSE
+    BuggyIgnoreCoverage = FALSE
+    BuggyRollbackKeepsCandidateWatermark = FALSE
+    BuggyRollbackResumesCandidate = FALSE
+    BuggyNoFirstDiscovery = FALSE
+
+INVARIANTS
+    ServedWatermarkNeverAheadOfData

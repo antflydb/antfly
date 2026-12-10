@@ -40,6 +40,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANTS
     TypeOK
@@ -77,6 +78,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 PROPERTIES
     PreparedEventuallyResolves
@@ -108,6 +110,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 PROPERTIES
     PreparedEventuallyResolves
@@ -137,6 +140,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANTS
     TypeOK
@@ -174,6 +178,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANTS
     TypeOK
@@ -211,6 +216,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANTS
     TypeOK
@@ -246,6 +252,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANT Agreement
 
@@ -273,6 +280,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANT PreparedAbortJustified
 
@@ -300,6 +308,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANT DecisionNeverReverses
 
@@ -327,6 +336,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANT CommitUnderAdmittedTopology
 
@@ -354,6 +364,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANT NoFalseFailure
 
@@ -381,6 +392,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANT NoFalseFailure
 
@@ -408,6 +420,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANT LocksReleasedAfterResolution
 
@@ -435,6 +448,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANT DecisionOutlivesPrepared
 
@@ -462,6 +476,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANT DecisionOutlivesPrepared
 
@@ -489,6 +504,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = TRUE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 PROPERTY PreparedEventuallyResolves
 
@@ -516,6 +532,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = TRUE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 PROPERTY LocksEventuallyRetired
 
@@ -546,5 +563,36 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = TRUE
+    BuggyDecideOverDecided = FALSE
 
 INVARIANT DecisionOutlivesPrepared
+
+==== BadDecideOverDecided
+\* Meta lane: a client decider overwrites a DECIDED record with the other
+\* decision; the first durable decision (decided) no longer matches mdec.
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"meta"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = TRUE
+
+INVARIANT DecisionNeverReverses

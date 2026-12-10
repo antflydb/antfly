@@ -4,17 +4,21 @@
 
 ==== positive tier=fast
 \* Safety with the timing assumption OperatorWait >= Grace + ResponseLatency
-\* and a lagging old-primary realtime clock (oOff = -Skew).
+\* and a lagging old-primary realtime clock (oOff = -Skew). MaxWrites = 2: the
+\* promotion boundary is nonzero (InvalidFenceLsn), so with one write a promoted
+\* candidate always holds every write and PromotedHasAllSyncAckedWrites is moot.
+\* Grace = 1, LeaseDuration = 2, OperatorWait = 2 (= Grace + ResponseLatency)
+\* keep two writes in the fast tier; heavy runs Grace = 2 with two writes.
 
 SPECIFICATION Spec
 
 CONSTANTS
-    Grace = 2
-    LeaseDuration = 3
+    Grace = 1
+    LeaseDuration = 2
     ResponseLatency = 1
-    OperatorWait = 3
+    OperatorWait = 2
     Skew = 1
-    MaxWrites = 1
+    MaxWrites = 2
     SyncRequired = 2
     BuggyOperatorWaitGraceOnly = FALSE
     BuggyDeadlineIgnoresGrace = FALSE
@@ -31,7 +35,12 @@ INVARIANTS
     NoStaleGenerationCommit
 
 ==== liveness tier=fast
-\* MaxWrites = 0 keeps this in the fast tier; heavy-liveness-w1 is the same check with one write.
+\* MaxWrites = 1: promotion needs a nonzero boundary (InvalidFenceLsn), so the
+\* old primary must write at least one record before the failover can complete.
+\* Grace = 1, LeaseDuration = 2, OperatorWait = 2 keep it in the fast tier (about
+\* 25 s); heavy-liveness-w1 is the same check at the Grace = 2 bounds.
+\* ResponseLatency stays 1: with 0, back-to-back fetch failures disable Tick and
+\* TLC reports a Zeno cycle as a liveness violation.
 \* FailoverCompletes under FairSpec (live standby, stable Lease service).
 \* Skew = 0 keeps the liveness graph small; skew is exercised by the safety
 \* sections and by heavy.
@@ -39,12 +48,12 @@ INVARIANTS
 SPECIFICATION FairSpec
 
 CONSTANTS
-    Grace = 2
-    LeaseDuration = 3
+    Grace = 1
+    LeaseDuration = 2
     ResponseLatency = 1
-    OperatorWait = 3
+    OperatorWait = 2
     Skew = 0
-    MaxWrites = 0
+    MaxWrites = 1
     SyncRequired = 2
     BuggyOperatorWaitGraceOnly = FALSE
     BuggyDeadlineIgnoresGrace = FALSE
@@ -64,7 +73,7 @@ PROPERTIES
     FailoverCompletes
 
 ==== heavy-liveness-w1 tier=heavy
-\* The fast liveness section with MaxWrites = 1 (the fast section uses 0 to stay under 10 s).
+\* The fast liveness section at Grace = 2, LeaseDuration = 3, OperatorWait = 3.
 \* FailoverCompletes under FairSpec (live standby, stable Lease service).
 \* Skew = 0 keeps the liveness graph small; skew is exercised by the safety
 \* sections and by heavy.
@@ -201,6 +210,8 @@ INVARIANT NoOldPrimaryAckAfterPromotionAllowed
 
 ==== BadAckWithoutStandbyReceipt
 \* Commit gate acknowledges without the required standby receipt.
+\* MaxWrites = 2: the promotion boundary must be nonzero (InvalidFenceLsn), so a
+\* promoted candidate holds write 1 and the lost write is write 2.
 
 SPECIFICATION Spec
 
@@ -210,7 +221,7 @@ CONSTANTS
     ResponseLatency = 1
     OperatorWait = 3
     Skew = 1
-    MaxWrites = 1
+    MaxWrites = 2
     SyncRequired = 2
     BuggyOperatorWaitGraceOnly = FALSE
     BuggyDeadlineIgnoresGrace = FALSE
@@ -226,6 +237,9 @@ INVARIANT PromotedHasAllSyncAckedWrites
 \* operator's required_lsn = max(last observed primary LSN, candidate progress).
 \* A write acknowledged through the other standby after the last primary scrape
 \* is missing on the promoted candidate. Reported as an operator-side lead.
+\* MaxWrites = 2: the promotion boundary must be nonzero (InvalidFenceLsn), so
+\* the candidate holds write 1 (required_lsn = 1) and misses write 2, which was
+\* acknowledged through the other standby after the last scrape.
 
 SPECIFICATION Spec
 
@@ -235,7 +249,7 @@ CONSTANTS
     ResponseLatency = 1
     OperatorWait = 3
     Skew = 1
-    MaxWrites = 1
+    MaxWrites = 2
     SyncRequired = 1
     BuggyOperatorWaitGraceOnly = FALSE
     BuggyDeadlineIgnoresGrace = FALSE
@@ -273,16 +287,18 @@ INVARIANT NoStaleGenerationCommit
 ==== BadNoLateAuthorityUpgrade
 \* Stall: publishExternalAuthorityUntil does not move transitioning to primary,
 \* so a promotion adopted before the first strictly newer renewal never opens.
+\* MaxWrites = 1 because promotion needs a nonzero boundary (InvalidFenceLsn);
+\* the fast liveness section's timing bounds.
 
 SPECIFICATION FairSpec
 
 CONSTANTS
-    Grace = 2
-    LeaseDuration = 3
+    Grace = 1
+    LeaseDuration = 2
     ResponseLatency = 1
-    OperatorWait = 3
+    OperatorWait = 2
     Skew = 0
-    MaxWrites = 0
+    MaxWrites = 1
     SyncRequired = 2
     BuggyOperatorWaitGraceOnly = FALSE
     BuggyDeadlineIgnoresGrace = FALSE

@@ -31,9 +31,14 @@ What this checks:
     cannot create an authoritative conflict (UnknownReportsDoNotCreateAuthoritativeConflict).
   - Transition admission requires a known, exact, healthy, non-joint voter set
     and a correctly placed known leader (TransitionRequiresStablePlacement).
+    The healthy-voter count is recomputed from distinct reporting voter
+    stores, so a leader report alone never satisfies a two-voter group.
   - Known and ambiguous evidence are exclusive (KnownAndAmbiguousAreExclusive).
-  - Liveness (heavy-liveness): once authoritative evidence converges,
-    recomputation recovers readiness and the transition starts.
+  - The healthy-voter count never exceeds the number of stores that have
+    reported (HealthyCountNeverExceedsReporters).
+  - Liveness (heavy-liveness): once authoritative evidence converges (the
+    peer's known report stays, PeerEvidenceConverges), recomputation recovers
+    readiness and the transition starts.
   The seed-versus-conflict rule is implemented today: VoterSetEvidence.observe
   returns before touching known evidence when voter_set_known is false. The
   BadUnknownReportLatchesAmbiguity mutant encodes the July-25 smokeout behavior
@@ -49,7 +54,8 @@ State bounds: 2 stores (leader, peer), voter counts 1..2, expected voters 2.
 
 Checks: AntflyPlacementReadiness (fast), AntflyPlacementReadiness-heavy-liveness
 (heavy), AntflyPlacementReadinessBadUnknownReportLatchesAmbiguity,
-AntflyPlacementReadinessBadLeaderAloneAdmitsTransition.
+AntflyPlacementReadinessBadLeaderAloneAdmitsTransition,
+AntflyPlacementReadinessBadLeaderReportCountsAllVoters.
 
 Correspondence: test-backed ("metadata reconciler requires exact leader voter
 evidence for placement readiness"). TraceAntflyPlacementReadiness.tla defines
@@ -59,10 +65,12 @@ the trace event vocabulary but has no live source yet.
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS BuggyUnknownReportLatchesAmbiguity,
-          BuggyLeaderAloneAdmitsTransition
+          BuggyLeaderAloneAdmitsTransition,
+          BuggyLeaderReportCountsAllVoters
 
 ASSUME /\ BuggyUnknownReportLatchesAmbiguity \in BOOLEAN
        /\ BuggyLeaderAloneAdmitsTransition \in BOOLEAN
+       /\ BuggyLeaderReportCountsAllVoters \in BOOLEAN
 
 Stores == {"leader", "peer"}
 Counts == 1..2
@@ -114,6 +122,19 @@ AllReportedCounts ==
     {c \in Counts:
         \E s \in PresentStores: reportCount[s] = c}
 
+\* state.zig mergeHealthyGroupStatuses counts distinct (group, store) reports
+\* with local_voter from live, healthy stores. The membership sources
+\* (data/runtime.zig GroupMembershipSource) set local_voter only from a known
+\* raft conf_state and return voter_set_known = FALSE (and local_voter =
+\* FALSE) without one, so here a store is a healthy voter reporter exactly
+\* when its report knows the voter set (both modeled stores are voters).
+\* BuggyLeaderReportCountsAllVoters: the leader's report stands for every
+\* expected voter (this model's behavior before review finding 16).
+HealthyVoterReporters ==
+    IF BuggyLeaderReportCountsAllVoters /\ "leader" \in AuthoritativeStores
+    THEN ExpectedVoters
+    ELSE Cardinality(AuthoritativeStores)
+
 SeedCount ==
     IF reportPresent["leader"]
     THEN reportCount["leader"]
@@ -127,15 +148,13 @@ PublishLeaderReport ==
        \/ reportCount["leader"] # ExpectedVoters
        \/ ~leaderKnown
        \/ ~leaderPlaced
-       \/ healthyReports < ExpectedVoters
     /\ reportPresent' = [reportPresent EXCEPT !["leader"] = TRUE]
     /\ reportKnowsVoterSet' =
         [reportKnowsVoterSet EXCEPT !["leader"] = TRUE]
     /\ reportCount' = [reportCount EXCEPT !["leader"] = ExpectedVoters]
     /\ leaderKnown' = TRUE
     /\ leaderPlaced' = TRUE
-    /\ healthyReports' = ExpectedVoters
-    /\ UNCHANGED <<jointConsensus, observedVoterCount, voterCountKnown,
+    /\ UNCHANGED <<healthyReports, jointConsensus, observedVoterCount, voterCountKnown,
                   ambiguousVoterCount, unknownReportLatchedConflict,
                   transitionStarted, transitionStartedWithoutStablePlacement>>
 
@@ -206,21 +225,25 @@ RecomputePlacementEvidence ==
     IN
     /\ \/ observedVoterCount # NewObserved
        \/ voterCountKnown # NewKnown
+       \/ healthyReports # HealthyVoterReporters
        \/ ambiguousVoterCount # NewAmbiguous
        \/ (BuggyUnknownReportLatchesAmbiguity
            /\ B1Shape
            /\ ~unknownReportLatchedConflict)
     /\ observedVoterCount' = NewObserved
     /\ voterCountKnown' = NewKnown
+    /\ healthyReports' = HealthyVoterReporters
     /\ ambiguousVoterCount' = NewAmbiguous
     /\ unknownReportLatchedConflict' =
         (unknownReportLatchedConflict
          \/ (BuggyUnknownReportLatchesAmbiguity /\ B1Shape /\ NewAmbiguous))
     /\ UNCHANGED <<reportPresent, reportKnowsVoterSet, reportCount,
-                  leaderKnown, leaderPlaced, healthyReports,
+                  leaderKnown, leaderPlaced,
                   jointConsensus, transitionStarted,
                   transitionStartedWithoutStablePlacement>>
 
+\* service.zig transitionStatusStablePlacementReadiness:
+\* healthy_voter_reports < voter_count -> insufficient_healthy_voters.
 StablePlacementReady ==
     /\ leaderKnown
     /\ leaderPlaced
@@ -283,13 +306,24 @@ UnknownReportsDoNotCreateAuthoritativeConflict ==
 TransitionRequiresStablePlacement ==
     ~transitionStartedWithoutStablePlacement
 
+\* The healthy-voter count is a count of distinct stores that reported.
+HealthyCountNeverExceedsReporters ==
+    healthyReports <= Cardinality(PresentStores)
+
 KnownAndAmbiguousAreExclusive ==
     ~(voterCountKnown /\ ambiguousVoterCount)
 
+\* Environment assumption for liveness: authoritative evidence converges, i.e.
+\* the peer eventually reports a known voter set for good. Without it the peer
+\* may alternate between converged and unknown reports forever, and the
+\* healthy-voter count (distinct reporting voters) never reaches two.
+PeerEvidenceConverges ==
+    <>[](reportPresent["peer"] /\ reportKnowsVoterSet["peer"])
+
 EvidenceEventuallyRecoversReadiness ==
-    <>StablePlacementReady
+    PeerEvidenceConverges => <>StablePlacementReady
 
 TransitionEventuallyStarts ==
-    <>transitionStarted
+    PeerEvidenceConverges => <>transitionStarted
 
 =============================================================================

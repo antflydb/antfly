@@ -123,8 +123,10 @@ AntflyShardMerge-liveness-online (fast); AntflyShardMerge-heavy-liveness and
 constant; and three AntflyShardMergeBadLead* sections that flip an
 environment constant (not a Buggy* mutant) and fail on today's protocol as
 read: BadLeadPriorTermWriteAfterCopy (NoAckedWriteLost),
-BadLeadRollbackRacesFinalize and BadLeadRollbackBeforeReceiverAccept
-(EventuallyTerminal). The positive ordinary sections exclude those
+BadLeadRollbackRacesFinalize (RolledBackLeavesDonorAuthoritative: the
+rollback no-ops on the finalized donor, cleans up the receiver, and leaves
+the donor fenced under a rolled-back record), and
+BadLeadRollbackBeforeReceiverAccept (EventuallyTerminal). The positive ordinary sections exclude those
 environments; see the report that accompanies this model.
 
 Correspondence tier: hand-modeled from the Zig sources above. Unit tests that
@@ -373,7 +375,9 @@ AccSrc(t) ==
     LET c == co[t] IN
     /\ c.pc = "acc_src"
     /\ IF \/ OrdinaryBusy
-          \/ srcTid = c.tid /\ srcPh \in {"finalized", "rolled_back"}
+          \* prepare against any finalized donor: ConflictingMergeTransition
+          \/ srcPh = "finalized"
+          \/ srcTid = c.tid /\ srcPh = "rolled_back"
           \/ srcPh = "accepting" /\ srcTid # c.tid
           \/ rcv.tid > c.tid
           \/ rcv.tid = c.tid /\ rcv.ph \in {"finalized", "rolled_back"}
@@ -441,14 +445,21 @@ Qualify(t) == co[t].pc = "qualify" /\
 \* localRollbackMerge: donor rollback (term-checked via nextMergeCopyAttempt),
 \* then receiver begin_copy(new attempt), deletes, rollback checkpoint. With no
 \* receiver state for this transition the action errors (MergeReceiverProjectionNotReady).
+\* shard_state_store merge_source_transition apply: a rollback whose
+\* transition id matches a finalized or rolled-back donor validates identity
+\* and applies as a no-op (the donor stays finalized), and the action goes on
+\* to receiver cleanup; a rollback against another transition's finalized
+\* donor fails with ConflictingMergeTransition.
 RbSrc(t) ==
     LET c == co[t] IN
     /\ c.pc = "rb_src"
     /\ IF \/ term # t
           \/ OrdinaryBusy
-          \/ srcTid = c.tid /\ srcPh = "finalized"
+          \/ srcTid # c.tid /\ srcPh = "finalized"
        THEN Abort(t) /\ UNCHANGED <<srcPh, srcTid, nextAtt>>
-       ELSE /\ srcPh' = "rolled_back" /\ srcTid' = c.tid
+       ELSE /\ IF srcTid = c.tid /\ srcPh \in {"finalized", "rolled_back"}
+               THEN UNCHANGED <<srcPh, srcTid>>
+               ELSE srcPh' = "rolled_back" /\ srcTid' = c.tid
             /\ IF rcv.tid = c.tid /\ rcv.ph = "accepting" /\ nextAtt < MaxAttempt
                THEN /\ nextAtt' = nextAtt + 1
                     /\ co' = [co EXCEPT ![t].pc = "rb_begin", ![t].att = nextAtt + 1]
