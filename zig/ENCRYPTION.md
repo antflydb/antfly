@@ -538,6 +538,15 @@ and checkpoint boundary, where Antfly controls the writer and recovery
 reader and can sign once per manifest.
 [IETF hybrid TLS groups](https://www.rfc-editor.org/rfc/rfc10024.html) · [NIST ML-KEM](https://csrc.nist.gov/pubs/fips/203/final) · [NIST ML-DSA](https://csrc.nist.gov/pubs/fips/204/final) · [Soghoian's analysis](https://soghoian.net/blog/internet-needs-new-locks/)
 
+Prioritize repositories by how long their contents need to remain private
+and which recovery paths rely on public-key cryptography. Keep symmetric
+key wrapping for repositories whose recovery operators can securely share
+a keyring or use the destination KMS. Start independent signature
+qualification there with stateless SLH-DSA on the manifest. Evaluate
+FrodoKEM first for deployments that need to hand an archive to a recipient
+without a shared keyring or KMS. Record the policy and suite required by
+each repository separately from its TLS policy.
+
 | Boundary | Candidate and rollout |
 | --- | --- |
 | Offline backup or checkpoint manifest signatures | Evaluate stateless hash-based SLH-DSA under FIPS 205, starting with manifests signed once per archive or checkpoint. Benchmark signature creation, verification and the full recovery reader on supported platforms. Enable an independently enrolled SLH-DSA verifier only once the recovery format and reader can enforce it. On OpenSSL 3.5.9 the SHA2-256s and SHA2-256f signatures were 29,792 and 49,856 bytes, respectively. Both verified the original test manifest and rejected an altered one. [NIST SLH-DSA](https://csrc.nist.gov/pubs/fips/205/final) |
