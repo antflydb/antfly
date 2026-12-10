@@ -121,3 +121,14 @@ The following four trials alternate back to the original binary after two candid
 | 4 | Evict after file sync, `9893be86ab` | 447 ms | 12,837 | 102,704 | 9.315 s |
 
 Retaining clean output removed approximately 50 MiB of input per trial and preserved checksum verification. File completion and sync remained variable enough that a candidate trial had a longer foreground wait than the first control. Durability and the hard WAL bound still apply under sustained device contention.
+
+### Cold dense reads
+
+Run the production exact-read dispatcher on 709 frozen candidates from 16,384 generated float32 vectors of dimension 768. The benchmark drops the synthetic block's mappings and file-cache pages before each cold pass, follows it with a warm pass, and checks each returned vector against its selected row. The same four-lane runtime performs both arms. After the adaptive prefix detects slow reads, the candidate hints at most two pages for each of the next 16 vectors. Hot batches can finish inline.
+
+```sh
+ANTFLY_BENCH_DENSE_COLD_READS=1 zig-out/bin/source-vector-checkpoint-bench \
+  --suite-filter 'cold mapped exact candidate latency benchmark'
+```
+
+On the matched Linux VM, the two cold passes without advice took 15.24 and 15.92 ms with 1,201 major faults each. The two cold passes with advice took 5.15 and 5.34 ms with 148 and 161 major faults. Warm passes across both settings took 0.24–0.31 ms. The measurement covers the vector read and checksum path in six batches. The full query also performs routing, filter evaluation, metadata lookup and result projection.
