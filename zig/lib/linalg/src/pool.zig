@@ -258,8 +258,8 @@ fn spinPool() ?*SpinPool {
 /// the spinning pool when it is free, otherwise the caller's Io or the Sync
 /// pool. An Io caller still observes cancellation once the jobs complete.
 pub fn dispatchKernelJobs(io: ?std.Io, jobs: []const Job) std.Io.Cancelable!void {
-    if (jobs.len > 1) {
-        if (spinPool()) |spin| if (spin.dispatch(jobs)) {
+    if (comptime supports_sync_parallelism) {
+        if (jobs.len > 1) if (spinPool()) |spin| if (spin.dispatch(jobs)) {
             if (io) |active| try active.checkCancel();
             return;
         };
