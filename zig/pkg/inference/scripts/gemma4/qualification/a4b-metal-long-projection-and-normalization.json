@@ -1334,6 +1334,122 @@
       "queue_ms": 0.72
     }
   },
+  "frame_guard": {
+    "wolf": {
+      "original.frame-interleave-dec10": {
+        "case": "original.frame-interleave-dec10",
+        "package_sha256": "4cbd784d3ae15a99681558b0afde3df4fade4d47105cb60fbc4b91e22075e1af",
+        "input_tokens": 3750,
+        "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "frozen_ids_verified": 128,
+        "output_ids_sha256": "7b3e5ed48c60ff032790f3d55a8419fae60229782abf695dc0a3c2305e141569",
+        "elapsed_s": 5.138676834059879,
+        "timing_ms": {
+          "load_model": 180,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4839,
+          "total": 5024,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 3253,
+          "decode_inner": 1586,
+          "text_decode_inner": 0,
+          "total_inner": 5024
+        },
+        "log_sha256": "ac4e51d8f8cec417e4d3a0bd9d623ec9db5a5782c534d6c779603143e471696a"
+      },
+      "original.frame-default-dec10": {
+        "case": "original.frame-default-dec10",
+        "package_sha256": "4cbd784d3ae15a99681558b0afde3df4fade4d47105cb60fbc4b91e22075e1af",
+        "input_tokens": 3750,
+        "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "frozen_ids_verified": 128,
+        "output_ids_sha256": "7b3e5ed48c60ff032790f3d55a8419fae60229782abf695dc0a3c2305e141569",
+        "elapsed_s": 6.009132917039096,
+        "timing_ms": {
+          "load_model": 259,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4815,
+          "total": 5079,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 3251,
+          "decode_inner": 1563,
+          "text_decode_inner": 0,
+          "total_inner": 5079
+        },
+        "log_sha256": "fdcf8ff40feb2cea292df3d5623764643475f5a5f3356ce9ad1fefdc5990d72d"
+      }
+    },
+    "stink": {
+      "medium.route-fixed-interleave": {
+        "case": "medium.route-fixed-interleave",
+        "stage_calls": 3175,
+        "package_sha256": "4cbd784d3ae15a99681558b0afde3df4fade4d47105cb60fbc4b91e22075e1af",
+        "input_tokens": 870,
+        "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "first_diff": null,
+        "output_ids_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66",
+        "elapsed_s": 4.271123833023012,
+        "timing_ms": {
+          "load_model": 203,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 2513,
+          "total": 2718,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 921,
+          "decode_inner": 1592,
+          "text_decode_inner": 0,
+          "total_inner": 2718
+        }
+      },
+      "medium.route-fixed-default": {
+        "case": "medium.route-fixed-default",
+        "stage_calls": 3175,
+        "package_sha256": "4cbd784d3ae15a99681558b0afde3df4fade4d47105cb60fbc4b91e22075e1af",
+        "input_tokens": 870,
+        "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "first_diff": null,
+        "output_ids_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66",
+        "elapsed_s": 2.7712735830573365,
+        "timing_ms": {
+          "load_model": 168,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 2507,
+          "total": 2677,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 918,
+          "decode_inner": 1588,
+          "text_decode_inner": 0,
+          "total_inner": 2677
+        }
+      }
+    }
+  },
   "prefill_command_spans": {
     "alternate": {
       "native-trace": {
