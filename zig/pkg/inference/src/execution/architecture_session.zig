@@ -11117,6 +11117,15 @@ test "LightOnOCR3 published Q4_K_M decoder and F16 projector match the CPU contr
     var narrower = config;
     narrower.vision_intermediate_size /= 2;
     try std.testing.expectError(error.InvalidProjectorContract, format.inspectQwen35ClipContract(&projector.parsed, &narrower));
+    for (projector.parsed.metadata) |entry| {
+        if (!std.mem.eql(u8, entry.key, "clip.vision.image_std")) continue;
+        const channels = entry.value.array.values;
+        const original = channels[0];
+        channels[0] = .{ .f32 = 0 };
+        defer channels[0] = original;
+        try std.testing.expectError(error.InvalidProjectorContract, format.inspectQwen35ClipContract(&projector.parsed, &config));
+        break;
+    } else return error.MissingProjectorNormalization;
     try std.testing.expectEqual(@as(u32, 0), contract.deepstack_layer_count);
     try std.testing.expectError(error.InvalidProjectorContract, format.inspectFileContract(&projector.parsed));
 }

@@ -157,6 +157,21 @@ fn isInklingChannelNormalization(view: gguf_metadata.View, key: []const u8) bool
 
 pub fn inspectQwen35ClipContract(file: *const gguf_format.File, sidecar: ?*const GptConfig) !Contract {
     if (detectFile(file) != .clip_qwen3vl_image) return error.InvalidProjectorContract;
+    // The model sidecar and the CPU preprocessor both require mean and
+    // standard deviation of 0.5. The projector must declare the same policy.
+    const view = gguf_metadata.View.init(file);
+    for ([_][]const u8{ "clip.vision.image_mean", "clip.vision.image_std" }) |key| {
+        const entry = view.find(key) orelse return error.InvalidProjectorContract;
+        if (entry.value != .array or entry.value.array.values.len != 3) return error.InvalidProjectorContract;
+        for (entry.value.array.values) |channel| {
+            if (!(switch (channel) {
+                .f32 => |value| value == 0.5,
+                .f64 => |value| value == 0.5,
+                else => false,
+            })) return error.InvalidProjectorContract;
+        }
+    }
+    if (sidecar) |cfg| if (!cfg.vision_use_gelu_tanh) return error.InvalidProjectorContract;
     return inspectQwen3VlClipContract(file, false, sidecar);
 }
 
