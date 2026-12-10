@@ -5624,6 +5624,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         input: ReadControls,
     ) !Lease {
         var controls = input;
+        return self.acquireWithQueryTrace(group_id, table_name, controls, null);
+    }
+
+    fn acquireWithQueryTrace(
+        self: *ProvisionedKernelOwnerSource,
+        group_id: u64,
+        table_name: []const u8,
+        input: ReadControls,
+    ) !Lease {
+        var controls = input;
         try controls.check();
         const budget = controls.catalogBudget(self.catalog);
         const has_point_projection = self.catalog.vtable.table_routing_snapshot != null;
@@ -5632,6 +5642,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var refreshed = false;
         while (true) {
             controls = input;
+            if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=load_descriptor at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
             var descriptor = try self.loadDescriptorForAdmission(self.alloc, group_id, table_name, budget, has_point_projection);
             defer descriptor.deinit(self.alloc);
             try controls.check();
@@ -5663,6 +5674,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 view.table_storage = null;
                 view.initial_range = null;
             }
+            if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=acquire_descriptor at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
             return self.acquireDescriptorWithMode(group_id, table_name, descriptor.path, view, false, .resident, descriptor.readControls(controls)) catch |err| {
                 if (err != error.StorageKernelOwnerStaleDescriptor or refreshed or !has_point_projection) return err;
                 refreshed = true;
@@ -10121,19 +10133,22 @@ pub const ProvisionedKernelOwnerSource = struct {
         const request_json = try @import("antfly_local_sources").api_local_query_contract.encodeStorageKernelQueryRequestForExecution(alloc, scoped, raw_search_result);
         defer alloc.free(request_json);
         if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=owner_admission at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
-        var lease = try self.acquireWithControls(group_id, table_name, controlsForReadRoute(.forQuery(scoped), route));
+        var lease = try self.acquireWithQueryTrace(group_id, table_name, controlsForReadRoute(.forQuery(scoped), route), query_id);
         defer lease.deinit();
         try table_reads.checkQueryDeadline(req);
         var cancellation = req.cancellation;
         var execution = @import("antfly_local_sources").storage_local_query_controls.executionOptions(scoped);
         execution.raw_search_result = @intFromBool(raw_search_result);
         if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=kernel_query at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
-        var response = try lease.owner().queryJsonWithOptions(table_name, request_json, .{
+        var response = lease.owner().queryJsonWithOptions(table_name, request_json, .{
             .execution_deadline_ns = req.execution_deadline_ns,
             .cancellation_ctx = if (cancellation != null) @ptrCast(&cancellation.?) else null,
             .cancellation_fn = if (cancellation != null) cancellationTokenRequested else null,
             .execution = execution,
-        });
+        }) catch |err| {
+            if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=kernel_error at_ns={d} err={s}", .{ id, group_id, platform_time.monotonicNs(), @errorName(err) });
+            return err;
+        };
         errdefer response.deinit();
         try table_reads.checkQueryDeadline(req);
         if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=returned at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
