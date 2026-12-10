@@ -440,8 +440,9 @@ generation garbage-collection lookup also created its two-second budget
 directly from the host clock. Host time spent on routing or owner admission
 could alter the remaining milliseconds sent on the metadata HTTP request
 during exact replay. The maintenance lookup now takes its budget from the
-shared API executor. Group-source and LEANN maintenance likewise carry
-the Raft executor clock through their reads and proposal budgets.
+shared API executor. Group-source, graph cleanup, context maintenance,
+and LEANN reads carry the Raft executor clock through admission. Context
+route lookups start their deadlines on the catalog clock.
 
 The policy callback now receives the original routing budget and converts
 once at the catalog boundary. When request and catalog share a clock, the

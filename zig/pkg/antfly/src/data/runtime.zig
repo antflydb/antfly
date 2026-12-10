@@ -7178,8 +7178,7 @@ pub const DataServer = struct {
         const server = job.server;
         _ = server.group_source_attempts.fetchAdd(1, .monotonic);
         if (server.background_jobs_shutdown.load(.acquire)) return;
-        job.budget = .initIo(null, server.dataRaftIo());
-        job.budget.deadline_ns = job.budget.nowNs() +| 5 * std.time.ns_per_s;
+        job.budget = server.dataRaftBudget(5 * std.time.ns_per_s);
         try checkGroupSourceJob(job);
         var budget = resource_manager_mod.BudgetedAllocator.init(&server.provisioned_storage.resource_manager, .shard_transition_working_set, server.alloc, 1);
         defer budget.deinit();
@@ -7338,7 +7337,8 @@ pub const DataServer = struct {
                     std.log.debug("DAG activation deferred group={d} err={s}", .{ job.group_id, @errorName(err) });
             } else _ = server.dag_activation_cursors.remove(job.group_id);
         };
-        const observed = server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"graph_endpoint_cleanup\"}", .execution_deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease) catch |err| {
+        const budget = server.dataRaftBudget(5 * std.time.ns_per_s);
+        const observed = server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"graph_endpoint_cleanup\"}", .execution_deadline_ns = budget.deadline_ns, .execution_io = budget.io, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease) catch |err| {
             if (server.background_jobs_shutdown.load(.acquire)) return;
             if (@import("graph_cleanup_sweep.zig").isDeferredRead(err)) {
                 // No command was proposed. Preserve the sweep cursor and let
@@ -8664,7 +8664,9 @@ pub const DataServer = struct {
     fn contextGroups(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8) anyerror![]const u64 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const catalog = antfly.public_api.table_catalog;
-        var routes = try catalog.routedSpanSnapshotUntil(a, self.write_source.catalog, table_name, "", "", self.write_source.catalog.deadlineFrom(.{ .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s }));
+        const source = self.write_source.catalog;
+        const deadline = source.budget(null).nowNs() +| 5 * std.time.ns_per_s;
+        var routes = try catalog.routedSpanSnapshotUntil(a, source, table_name, "", "", deadline);
         defer routes.deinit(a);
         return a.dupe(u64, routes.group_ids);
     }
@@ -8672,7 +8674,9 @@ pub const DataServer = struct {
     fn contextGroupForKey(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, key: []const u8) anyerror!u64 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const catalog = antfly.public_api.table_catalog;
-        const route = try catalog.routedGroupSnapshotUntil(a, self.write_source.catalog, table_name, key, self.write_source.catalog.deadlineFrom(.{ .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s }));
+        const source = self.write_source.catalog;
+        const deadline = source.budget(null).nowNs() +| 5 * std.time.ns_per_s;
+        const route = try catalog.routedGroupSnapshotUntil(a, source, table_name, key, deadline);
         const selected = route.route orelse return error.TopologyChanged;
         return selected.group_id;
     }
@@ -8772,7 +8776,7 @@ pub const DataServer = struct {
     fn runContextMaintenanceJob(ptr: *anyopaque) !void {
         const job: *ContextMaintenanceJob = @ptrCast(@alignCast(ptr));
         const server = job.server;
-        const budget_end = platform_time.monotonicNs() +| 2 * std.time.ns_per_s;
+        const budget_end = server.dataRaftMonotonicNs() +| 2 * std.time.ns_per_s;
         const command_mod = @import("antfly_local_sources").storage_db_enrichment_context_dependency_command;
         for (0..64) |_| {
             if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
@@ -8784,7 +8788,8 @@ pub const DataServer = struct {
             // The owner only plans; every proposal and delivery happens here,
             // outside the owner call, so no proposal ever waits on an owner
             // the caller holds.
-            var response = (try server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"context_maintenance\"}", .execution_deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease)) orelse return;
+            const budget = server.dataRaftBudget(5 * std.time.ns_per_s);
+            var response = (try server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"context_maintenance\"}", .execution_deadline_ns = budget.deadline_ns, .execution_io = budget.io, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease)) orelse return;
             defer response.deinit(server.alloc);
             const status = try std.json.parseFromSliceLeaky(struct {
                 more: bool = false,
@@ -8820,7 +8825,7 @@ pub const DataServer = struct {
                 if (acks.items.len != 0) try contextPropose(server, a, job.group_id, job.table, .{ .acks = acks.items }, false);
             }
             if (!status.more) return;
-            if (platform_time.monotonicNs() >= budget_end) return;
+            if (server.dataRaftMonotonicNs() >= budget_end) return;
         }
     }
 
@@ -8876,8 +8881,8 @@ pub const DataServer = struct {
     /// Plans and proposes one round of records. Returns false when nothing
     /// was pending.
     fn runLeannReplicationPlan(server: *DataServer, job: *LeannReplicationJob) !bool {
-        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, server.dataRaftIo());
-        var response = (try server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"leann_plan\"}", .execution_deadline_ns = clock.nowNs() +| 5 * std.time.ns_per_s, .execution_io = clock.io, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease)) orelse return false;
+        const budget = server.dataRaftBudget(5 * std.time.ns_per_s);
+        var response = (try server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"leann_plan\"}", .execution_deadline_ns = budget.deadline_ns, .execution_io = budget.io, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease)) orelse return false;
         defer response.deinit(server.alloc);
         var plan = try std.json.parseFromSlice(antfly.db.types.LeannPlanStatus, server.alloc, response.json, .{});
         defer plan.deinit();
@@ -18364,6 +18369,12 @@ pub const DataServer = struct {
     fn distributedReadRealtimeNs(ptr: *anyopaque) i128 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         return self.distributed_read_http_executor.?.executor().realtimeNs().?;
+    }
+
+    fn dataRaftBudget(self: *DataServer, timeout_ns: u64) antfly.public_api.table_catalog.RoutingBudget {
+        var budget = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
+        budget.deadline_ns = budget.nowNs() +| timeout_ns;
+        return budget;
     }
 
     fn dataRaftMonotonicNs(self: *DataServer) u64 {
