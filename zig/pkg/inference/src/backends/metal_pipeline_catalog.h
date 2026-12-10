@@ -544,7 +544,8 @@
     X(sdpa_f32_hd72_q8_pipeline, @"antfly_sdpa_f32_hd72_q8", precise_library, 465, 465, ALWAYS) \
     X(sdpa_f32_hd72_q16_pipeline, @"antfly_sdpa_f32_hd72_q16", precise_library, 466, 466, ALWAYS) \
     X(sdpa_f32_hd72_q24_pipeline, @"antfly_sdpa_f32_hd72_q24", precise_library, 467, 467, ALWAYS) \
-    X(relative_score_softmax_pipeline, @"antfly_attention_relative_score_softmax_f32_simd32", precise_library, 468, 468, ALWAYS)
+    X(relative_score_softmax_pipeline, @"antfly_attention_relative_score_softmax_f32_simd32", precise_library, 468, 468, ALWAYS) \
+    X(merge_relative_attention_pipeline, @"antfly_attention_merge_normalized_f32_simd32", precise_library, 469, 469, ALWAYS)
 
 #define ANTFLY_METAL_PIPELINES(X) \
     ANTFLY_METAL_PIPELINE_GROUP_0(X) \

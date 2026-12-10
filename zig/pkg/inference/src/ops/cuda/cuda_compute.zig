@@ -22494,6 +22494,33 @@ fn relativeScoreSoftmaxF32Op(ctx: *anyopaque, content_ct: CT, relative_ct: CT, g
     return .{ .probabilities = output.intoTensor(), .log_mass = if (mass) |*value| value.intoTensor() else null };
 }
 
+fn mergeRelativeAttentionF32Op(ctx: *anyopaque, previous: ops.RelativeAttentionState, next: ops.RelativeAttentionState, heads: u32, queries: u32, dim: u32) anyerror!?ops.RelativeAttentionState {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    // The score stage loaded the shared module before publishing its states.
+    if (self.relative_score_softmax.module == null) return null;
+    const context_shape = [_]i64{ heads, queries, dim };
+    const mass_shape = [_]i64{ heads, queries };
+    const inputs = .{ previous.context, next.context, previous.log_mass, next.log_mass };
+    var pointers: [4]driver_mod.CUdeviceptr = undefined;
+    inline for (inputs, 0..) |value, index| {
+        const tensor = tensorFromCt(value);
+        try ensureF32(tensor);
+        if (!std.mem.eql(i64, tensor.shape, if (index < 2) &context_shape else &mass_shape)) return error.InvalidShape;
+        pointers[index] = tensor.buffer.ptr;
+    }
+    var rows = heads * queries;
+    var width = dim;
+    var output = try OwnedF32Output.alloc(self, &context_shape, @as(usize, rows) * width);
+    defer output.deinit();
+    var mass = try OwnedF32Output.alloc(self, &mass_shape, rows);
+    defer mass.deinit();
+    var dst = output.buffer.ptr;
+    var dst_mass = mass.buffer.ptr;
+    var args = [_]?*anyopaque{ &dst, &dst_mass, &pointers[0], &pointers[1], &pointers[2], &pointers[3], &rows, &width };
+    try self.relative_score_softmax.launch(&self.ctx, .merge, (rows + 3) / 4, 1, 128, &args);
+    return .{ .context = output.intoTensor(), .log_mass = mass.intoTensor() };
+}
+
 fn primitiveSoftmaxOp(ctx: *anyopaque, input_ct: CT, last_dim: u32, mode: enum { softmax, log_softmax, persistent }) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const input = tensorFromCt(input_ct);
@@ -35925,6 +35952,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .sliceOp = &primSliceOp,
     .concatPrimOp = &primConcatPrimOp,
     .relativeScoreSoftmaxF32 = &relativeScoreSoftmaxF32Op,
+    .mergeRelativeAttentionF32 = &mergeRelativeAttentionF32Op,
     .softmaxOp = &primSoftmaxOp,
     .logSoftmaxOp = &primLogSoftmaxOp,
     .selectedTokenLogprobs = &selectedTokenLogprobsOp,

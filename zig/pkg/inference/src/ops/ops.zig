@@ -1102,6 +1102,11 @@ pub const RelativeScoreSoftmax = struct {
     }
 };
 
+pub const RelativeAttentionState = struct {
+    context: CT,
+    log_mass: CT,
+};
+
 pub const RelativeScoreRows = struct {
     heads: u32,
     queries: u32,
@@ -3040,6 +3045,7 @@ pub const ComputeBackend = struct {
     };
 
     pub const VTable = struct {
+        mergeRelativeAttentionF32: ?*const fn (ctx: *anyopaque, previous: RelativeAttentionState, next: RelativeAttentionState, heads: u32, queries: u32, dim: u32) anyerror!?RelativeAttentionState = null,
         relativeScoreSoftmaxF32: ?*const fn (ctx: *anyopaque, content: CT, relative: CT, rows: RelativeScoreRows, scale: f32, publish_mass: bool) anyerror!?RelativeScoreSoftmax = null,
         /// Semantic residual publication; omitted by native providers to retain
         /// their existing tuned add/scale operations.
@@ -5654,6 +5660,15 @@ pub const ComputeBackend = struct {
         const launch = self.vtable.relativeScoreSoftmaxF32 orelse return null;
         const rows = RelativeScoreRows.init(queries, keys, heads) orelse return null;
         return launch(self.ptr, content, relative, rows, scale, publish_mass);
+    }
+
+    pub fn mergeRelativeAttention(self: *const ComputeBackend, previous: RelativeAttentionState, next: RelativeAttentionState, heads: usize, queries: usize, dim: usize) !?RelativeAttentionState {
+        const launch = self.vtable.mergeRelativeAttentionF32 orelse return null;
+        const geometry = RelativeScoreRows.init(queries, 1, heads) orelse return null;
+        const width = std.math.cast(u32, dim) orelse return null;
+        if (width == 0 or width > std.math.maxInt(u32) - 31) return null;
+        _ = std.math.mul(u32, geometry.rows, width) catch return null;
+        return launch(self.ptr, previous, next, geometry.heads, geometry.queries, width);
     }
 
     /// Unmasked token-major attention allowing the provider's qualified

@@ -19621,6 +19621,30 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return .{ .probabilities = probabilities, .log_mass = if (output.log_mass) |value| try self.takeTensor(value) else null };
     }
 
+    fn mergeRelativeAttentionF32Op(ctx: *anyopaque, previous: ops.RelativeAttentionState, next: ops.RelativeAttentionState, heads: u32, queries: u32, dim: u32) anyerror!?ops.RelativeAttentionState {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const values = [4]CT{ previous.context, next.context, previous.log_mass, next.log_mass };
+        const context_shape = [_]i64{ heads, queries, dim };
+        const mass_shape = [_]i64{ heads, queries };
+        var tensors: [4]MetalTensor = undefined;
+        for (values, &tensors, 0..) |value, *tensor, index| {
+            tensor.* = denseDeviceF32(value) orelse return null;
+            const shape = toBuf(value).logical_shape orelse return error.InvalidShape;
+            if (!std.mem.eql(i64, shape, if (index < 2) &context_shape else &mass_shape)) return error.InvalidShape;
+        }
+        const scope = self.beginActivePlannedComputeScopeIfPossible(.tail, .tail);
+        defer self.endActivePlannedComputeScope(scope);
+        const result = (try metal_runtime.decoderRuntimeMergeRelativeAttentionF32(
+            self.provider_impl,
+            .{ .context = tensors[0], .log_mass = tensors[2] },
+            .{ .context = tensors[1], .log_mass = tensors[3] },
+            heads,
+            queries,
+            dim,
+        )) orelse return null;
+        return try self.takeTensorResults(ops.RelativeAttentionState, result);
+    }
+
     fn scaledDotProductAttentionFullOp(
         ctx: *anyopaque,
         q_ct: CT,
@@ -41006,6 +41030,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.maskedMeanNormalizedRows = maskedMeanNormalizedRowsOp;
         vt.regions.vision.splitRotaryQkv = splitRotaryQkvOp;
         vt.relativeScoreSoftmaxF32 = relativeScoreSoftmaxF32Op;
+        vt.mergeRelativeAttentionF32 = mergeRelativeAttentionF32Op;
         vt.regions.vision.unmaskedTensorCore = scaledDotProductAttentionQwen3VlVisionOp;
         vt.regions.vision.setWorkspace = setVisionWorkspaceOp;
         vt.regions.vision.requireWorkspace = requireVisionWorkspaceOp;

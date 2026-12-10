@@ -873,7 +873,8 @@
     "entry": "antfly_attention_relative_score_softmax_f32_warp32",
     "producer": "relative_score_softmax_f32.cu",
     "exports": [
-      "antfly_attention_relative_score_softmax_f32_warp32"
+      "antfly_attention_relative_score_softmax_f32_warp32",
+      "antfly_attention_merge_normalized_f32_warp32"
     ],
     "nvcc_flags": [
       "--fmad=false",

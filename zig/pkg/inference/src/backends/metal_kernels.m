@@ -14552,7 +14552,7 @@ static NSString *antfly_metal_shader_source(void) {
            "// loads in the standalone kernel's nonfinite and saturated-negative paths.\n"
            "inline float antfly_gelu_upstream(float upstream, uint) { return upstream; }\n"
            "inline float antfly_gelu_upstream(device const float *upstream, uint gid) { return upstream[gid]; }\n"
-           // tile-codegen:begin attention.relative_score_softmax family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin attention.relative_score_softmax.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void antfly_attention_relative_score_softmax_f32_simd32(\n"
            "    device float *out [[buffer(0)]], device const float *content [[buffer(1)]],\n"
            "    device const float *relative [[buffer(2)]], constant uint4 &geometry [[buffer(3)]],\n"
@@ -14582,7 +14582,34 @@ static NSString *antfly_metal_shader_source(void) {
            "        out[base + col] = exp(value - maximum) / sum;\n"
            "    }\n"
            "}\n"
-           // tile-codegen:end attention.relative_score_softmax family
+           // tile-codegen:end attention.relative_score_softmax.0 family
+           // tile-codegen:begin attention.relative_score_softmax.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_attention_merge_normalized_f32_simd32(\n"
+           "    device float *out [[buffer(0)]], device float *output_mass [[buffer(1)]],\n"
+           "    device const float *previous [[buffer(2)]], device const float *next [[buffer(3)]],\n"
+           "    device const float *previous_mass [[buffer(4)]], device const float *next_mass [[buffer(5)]],\n"
+           "    constant uint2 &geometry [[buffer(6)]], uint gid [[thread_position_in_grid]]) {\n"
+           "    const uint row = gid / 32u, lane = gid % 32u;\n"
+           "    const uint rows = geometry.x, width = geometry.y;\n"
+           "    if (row >= rows) return;\n"
+           "    float weight_a = 0.0f, weight_b = 0.0f;\n"
+           "    if (lane == 0u) {\n"
+           "        const float a = previous_mass[row], b = next_mass[row];\n"
+           "        const float maximum = fmax(a, b);\n"
+           "        weight_a = exp(a - maximum);\n"
+           "        weight_b = exp(b - maximum);\n"
+           "        const float sum = weight_a + weight_b;\n"
+           "        output_mass[row] = maximum + log(sum);\n"
+           "        weight_a /= sum;\n"
+           "        weight_b /= sum;\n"
+           "    }\n"
+           "    weight_a = simd_broadcast(weight_a, 0); weight_b = simd_broadcast(weight_b, 0);\n"
+           "    const unsigned int base = row * width;\n"
+           "    for (unsigned int col = lane; col < width; col += 32u) {\n"
+           "        out[base + col] = weight_a * previous[base + col] + weight_b * next[base + col];\n"
+           "    }\n"
+           "}\n"
+           // tile-codegen:end attention.relative_score_softmax.1 family
            // tile-codegen:begin training.math family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "template<typename Upstream> inline float antfly_gelu_backward_scalar(float x, Upstream upstream, uint gid, uint kind) {\n"
            "    if (!isfinite(x)) return 0.0f;\n"
@@ -58964,6 +58991,45 @@ int antfly_metal_decode_runtime_relative_score_softmax_f32(
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((rows + 3u) / 4u, 1, 1), MTLSizeMake(128, 1, 1));
         antfly_metal_end_scoped_compute_encoder(encoder, encoder_owned);
         return antfly_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -11);
+    }
+}
+
+int antfly_metal_decode_runtime_merge_relative_attention_f32(
+    antfly_metal_decode_runtime *runtime,
+    void *const handles[6],
+    const size_t offsets[6],
+    uint32_t rows,
+    uint32_t width
+) {
+    if (runtime == NULL || handles == NULL || offsets == NULL) return -1;
+    id<MTLComputePipelineState> pipeline = runtime->merge_relative_attention_pipeline;
+    if (pipeline == nil || pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < 128) return -2;
+    if (rows == 0 || rows > UINT32_MAX / 32u || width == 0 || width > UINT32_MAX - 31u || width > UINT32_MAX / rows) return -3;
+    @autoreleasepool {
+        id<MTLBuffer> buffers[6];
+        antfly_metal_planned_encoder_range accesses[6];
+        for (size_t i = 0; i < 6; ++i) {
+            size_t bytes = (size_t)rows * (i == 1 || i >= 4 ? 1u : width) * sizeof(float);
+            if (handles[i] == NULL) return -4;
+            buffers[i] = (__bridge id<MTLBuffer>)handles[i];
+            if (antfly_metal_planned_range_make(buffers[i], offsets[i], bytes,
+                    i < 2 ? ANTFLY_METAL_PLANNED_RANGE_WRITE : ANTFLY_METAL_PLANNED_RANGE_READ,
+                    &accesses[i], -4) != 0) return -4;
+        }
+        bool frame_owned = true;
+        id<MTLCommandBuffer> command = antfly_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
+        if (command == nil) return -7;
+        if (antfly_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 6, -8) != 0) return -8;
+        BOOL encoder_owned = YES;
+        id<MTLComputeCommandEncoder> encoder = antfly_metal_scoped_compute_encoder_for(runtime, command, ANTFLY_METAL_COMPUTE_SOURCE_TAIL, &encoder_owned);
+        if (encoder == nil) return -9;
+        const uint32_t geometry[2] = { rows, width };
+        antfly_metal_set_compute_pipeline(encoder, pipeline);
+        for (size_t i = 0; i < 6; ++i) [encoder setBuffer:buffers[i] offset:offsets[i] atIndex:i];
+        [encoder setBytes:geometry length:sizeof(geometry) atIndex:6];
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((rows + 3u) / 4u, 1, 1), MTLSizeMake(128, 1, 1));
+        antfly_metal_end_scoped_compute_encoder(encoder, encoder_owned);
+        return antfly_metal_decode_runtime_finish_command_buffer(command, frame_owned, -10);
     }
 }
 

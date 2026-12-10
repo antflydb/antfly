@@ -40,3 +40,25 @@ extern "C" __global__ void antfly_attention_relative_score_softmax_f32_warp32(fl
         out[base + col] = expf(value - maximum) / sum;
     }
 }
+
+extern "C" __global__ void antfly_attention_merge_normalized_f32_warp32(float *out, float *output_mass, const float *previous, const float *next, const float *previous_mass, const float *next_mass, unsigned int rows, unsigned int width) {
+    const unsigned int row = blockIdx.x * 4u + threadIdx.x / 32u;
+    const unsigned int lane = threadIdx.x % 32u;
+    if (row >= rows) return;
+    float weight_a = 0.0f, weight_b = 0.0f;
+    if (lane == 0u) {
+        const float a = previous_mass[row], b = next_mass[row];
+        const float maximum = fmaxf(a, b);
+        weight_a = expf(a - maximum);
+        weight_b = expf(b - maximum);
+        const float sum = weight_a + weight_b;
+        output_mass[row] = maximum + logf(sum);
+        weight_a /= sum;
+        weight_b /= sum;
+    }
+    weight_a = __shfl_sync(0xffffffffu, weight_a, 0); weight_b = __shfl_sync(0xffffffffu, weight_b, 0);
+    const unsigned int base = row * width;
+    for (unsigned int col = lane; col < width; col += 32u) {
+        out[base + col] = weight_a * previous[base + col] + weight_b * next[base + col];
+    }
+}

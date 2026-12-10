@@ -40,7 +40,29 @@ const body =
     \\
 ;
 
+const merge_body =
+    \\    if (row >= rows) return;
+    \\    float weight_a = 0.0f, weight_b = 0.0f;
+    \\    if (lane == 0u) {
+    \\        const float a = previous_mass[row], b = next_mass[row];
+    \\        const float maximum = {{max_value}}(a, b);
+    \\        weight_a = {{exp}}(a - maximum);
+    \\        weight_b = {{exp}}(b - maximum);
+    \\        const float sum = weight_a + weight_b;
+    \\        output_mass[row] = maximum + {{log}}(sum);
+    \\        weight_a /= sum;
+    \\        weight_b /= sum;
+    \\    }
+    \\    {{broadcast}}
+    \\    const unsigned int base = row * width;
+    \\    for (unsigned int col = lane; col < width; col += 32u) {
+    \\        out[base + col] = weight_a * previous[base + col] + weight_b * next[base + col];
+    \\    }
+    \\
+;
+
 pub const cuda_export = "antfly_attention_relative_score_softmax_f32_warp32";
+pub const cuda_merge_export = "antfly_attention_merge_normalized_f32_warp32";
 pub const cuda_source = "#include <cuda_runtime.h>\n\n" ++
     "extern \"C\" __global__ void " ++ cuda_export ++
     "(float *out, const float *content, const float *relative, unsigned int rows, unsigned int queries, unsigned int keys, float scale, float *log_mass) {\n" ++
@@ -53,6 +75,16 @@ pub const cuda_source = "#include <cuda_runtime.h>\n\n" ++
         .exp = "expf",
         .log = "logf",
         .reduce_sum = "for (int step = 16; step > 0; step /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, step);",
+    }) ++ "}\n" ++
+    "\nextern \"C\" __global__ void " ++ cuda_merge_export ++
+    "(float *out, float *output_mass, const float *previous, const float *next, const float *previous_mass, const float *next_mass, unsigned int rows, unsigned int width) {\n" ++
+    "    const unsigned int row = blockIdx.x * 4u + threadIdx.x / 32u;\n" ++
+    "    const unsigned int lane = threadIdx.x % 32u;\n" ++
+    program.render(merge_body, .{
+        .max_value = "fmaxf",
+        .exp = "expf",
+        .log = "logf",
+        .broadcast = "weight_a = __shfl_sync(0xffffffffu, weight_a, 0); weight_b = __shfl_sync(0xffffffffu, weight_b, 0);",
     }) ++ "}\n";
 
 pub const source_0 = program.metal(
@@ -71,4 +103,20 @@ pub const source_0 = program.metal(
     .exp = "exp",
     .log = "log",
     .reduce_sum = "sum = simd_sum(sum);",
+}) ++ "}\n");
+
+pub const source_1 = program.metal(
+    \\kernel void antfly_attention_merge_normalized_f32_simd32(
+    \\    device float *out [[buffer(0)]], device float *output_mass [[buffer(1)]],
+    \\    device const float *previous [[buffer(2)]], device const float *next [[buffer(3)]],
+    \\    device const float *previous_mass [[buffer(4)]], device const float *next_mass [[buffer(5)]],
+    \\    constant uint2 &geometry [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
+    \\    const uint row = gid / 32u, lane = gid % 32u;
+    \\    const uint rows = geometry.x, width = geometry.y;
+    \\
+++ program.render(merge_body, .{
+    .max_value = "fmax",
+    .exp = "exp",
+    .log = "log",
+    .broadcast = "weight_a = simd_broadcast(weight_a, 0); weight_b = simd_broadcast(weight_b, 0);",
 }) ++ "}\n");

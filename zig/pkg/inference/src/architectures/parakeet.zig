@@ -537,7 +537,7 @@ const relative_attention_key_tile = 512;
 /// Small inputs use one vendor batch. With longer sequences, bound both
 /// score dimensions and combine key tiles with an online softmax.
 fn relativeAttentionBatched(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, span: ?*Clock.Span, command_frame: ?*bool) !CT {
-    const queries = if (t <= 384) t else 128;
+    const queries = if (t <= relative_attention_key_tile) t else 256;
     const keys = @min(t, relative_attention_key_tile);
     return relativeAttentionTiled(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, queries, keys, span, command_frame);
 }
@@ -692,6 +692,13 @@ fn scoreLogMass(cb: *const ComputeBackend, scores: CT, heads: usize, queries: us
 fn mergeRelativeTiles(cb: *const ComputeBackend, previous: RelativeTile, tile: RelativeTile, heads: usize, queries: usize, dim: usize) !RelativeTile {
     const a = previous.log_mass orelse return error.InvalidShape;
     const b = tile.log_mass orelse return error.InvalidShape;
+    if (try cb.mergeRelativeAttention(
+        .{ .context = previous.context, .log_mass = a },
+        .{ .context = tile.context, .log_mass = b },
+        heads,
+        queries,
+        dim,
+    )) |merged| return .{ .context = merged.context, .log_mass = merged.log_mass };
     const choose_b = try cb.primLessThan(a, b);
     defer cb.free(choose_b);
     const maximum = try cb.primWhereSelect(choose_b, b, a);

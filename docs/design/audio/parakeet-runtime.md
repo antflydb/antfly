@@ -38,9 +38,9 @@ positions resident across requests. The Metal TDT encoder transfers its output
 once to the native token-by-token decoder.
 
 Short sequences use one batched attention pass. Larger sequences use
-128-query tiles and up to 512 keys per tile. Key tiles publish per-row log
-normalizers so the running context can be combined with a stable online
-softmax. The largest score allocation is proportional to
+256-query tiles and up to 512 keys per tile. Key tiles publish per-row log
+normalizers. A shared device kernel merges their contexts with a stable
+online softmax. The largest score allocation is proportional to
 `heads × queries_per_tile × (queries_per_tile + keys_per_tile - 1)`.
 Metal completes each key tile before encoding the next when key tiling is
 active, so a command buffer cannot retain the entire sequence's scores.

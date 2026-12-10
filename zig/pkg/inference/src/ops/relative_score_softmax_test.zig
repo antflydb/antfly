@@ -62,4 +62,45 @@ pub fn check(cb: *const ops.ComputeBackend) !void {
             }
         }
     }
+    try checkMerge(cb);
+}
+
+fn checkMerge(cb: *const ops.ComputeBackend) !void {
+    const a = std.testing.allocator;
+    const heads = 2;
+    const queries = 3;
+    const width = 65;
+    const previous_mass = [_]f32{ 1000, -1000, -4, 7, 1000, 0 };
+    const next_mass = [_]f32{ -1000, 1000, -2, 7, 998, -12 };
+    var prev_values: [heads * queries * width]f32 = undefined;
+    var next_values: [heads * queries * width]f32 = undefined;
+    for (&prev_values, &next_values, 0..) |*prev, *next, i| {
+        prev.* = @as(f32, @floatFromInt(i % 17)) * 0.25;
+        next.* = @as(f32, @floatFromInt(i % 13)) * -0.25;
+    }
+    const prev = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&prev_values, &.{ heads, queries, width }));
+    defer cb.free(prev);
+    const next = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&next_values, &.{ heads, queries, width }));
+    defer cb.free(next);
+    const prev_mass = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&previous_mass, &.{ heads, queries }));
+    defer cb.free(prev_mass);
+    const curr_mass = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&next_mass, &.{ heads, queries }));
+    defer cb.free(curr_mass);
+    const merged = (try cb.mergeRelativeAttention(.{ .context = prev, .log_mass = prev_mass }, .{ .context = next, .log_mass = curr_mass }, heads, queries, width)) orelse return error.TestUnexpectedResult;
+    defer cb.free(merged.context);
+    defer cb.free(merged.log_mass);
+    const values = try cb.toFloat32(merged.context, a);
+    defer a.free(values);
+    const masses = try cb.toFloat32(merged.log_mass, a);
+    defer a.free(masses);
+    for (previous_mass, next_mass, masses, 0..) |p, n, m, row| {
+        const maximum = @as(f64, @max(p, n));
+        const x = @exp(@as(f64, p) - maximum);
+        const y = @exp(@as(f64, n) - maximum);
+        try std.testing.expectApproxEqAbs(maximum + @log(x + y), @as(f64, m), 6e-5);
+        for (row * width..(row + 1) * width) |i| {
+            const expected = (x * prev_values[i] + y * next_values[i]) / (x + y);
+            try std.testing.expectApproxEqAbs(expected, @as(f64, values[i]), 2e-6);
+        }
+    }
 }
