@@ -6328,6 +6328,12 @@ pub const DataServerConfig = struct {
         return @import("managed_replica.zig").Replica.open(a, io, try self.controlledReplicaNode(), authority, catalog, group);
     }
 
+    /// Prepare all three encrypted stores for a native replica while its
+    /// authenticated placement is still pre-serving.
+    pub fn openControlledNativeReplica(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, authority: @import("managed_replica.zig").Authority, catalog: *const antfly.metadata_api.AdminSnapshot, group: u64) !@import("managed_replica.zig").Replica {
+        return @import("managed_replica.zig").Replica.openNativePlacement(a, io, try self.controlledReplicaNode(), authority, catalog, group);
+    }
+
     fn controlledReplicaNode(self: DataServerConfig) !@import("managed_replica.zig").Node {
         if (!self.enable_data_raft or self.data_raft_state_backend != .wal) return error.InvalidPrimaryKeyPolicyBinding;
         const registration = self.store_registration orelse return error.StoreRegistrationRequired;

@@ -3860,9 +3860,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = managed_raft_recovery_mod,
         // The macOS Debug pgwire and storage fixtures peaked at 16.89 GB.
         .max_rss = if (b.graph.host.result.os.tag == .macos and target.result.os.tag == .macos and optimize == .debug) 18 * 1024 * 1024 * 1024 else 0,
-        .filters = &.{
+        .filters = selectTestFilters(b, &.{
             "http host negotiates managed snapshots with enrolled peer roots",
             "managed bootstrap placement checks the local storage owner",
+            "controlled native replica publishes the encrypted primary",
             "three voter encrypted Raft quorum",
             "managed replica WAL authenticates consensus entries",
             "wal replica state commit-only Ready avoids sync",
@@ -3894,7 +3895,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed row recovery reconciles the primary receipt with the encrypted WAL projection",
             "managed multi-column row command",
             "httpx antfly lookup route preserves projection and headers",
-        },
+        }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_managed_raft_recovery_tests = @import("../../../build_support/antfly/test_support.zig").addRequiredTestRunArtifact(b, managed_raft_recovery_tests, 15 * 60 * 1000);

@@ -442,6 +442,25 @@ pub const ManagedDataApplyOpenRequest = extern struct {
     keyring_path: BorrowedBytes,
 };
 
+/// Node-local creation or cold verification of a bound native primary.
+pub const NativePrimaryPrepareRequest = extern struct {
+    version: u32 = abi_version,
+    create: u8,
+    context: ?*anyopaque,
+    metadata_incarnation: [32]u8,
+    root_incarnation: [16]u8,
+    group_id: u64,
+    table_id: u64,
+    shard_id: u64,
+    range_id: u64,
+    policy_id: [16]u8,
+    path: BorrowedBytes,
+    keyring_path: BorrowedBytes,
+    range_start: BorrowedBytes,
+    range_end: BorrowedBytes,
+    schema_json: BorrowedBytes,
+};
+
 /// Separate symbol and request keep previously compiled owners from accepting
 /// a projected store while silently discarding its transfer authority.
 pub const ScopedDataApplyOpenRequest = extern struct {
@@ -2472,6 +2491,10 @@ pub extern fn antfly_data_apply_store_open(
 pub extern fn antfly_data_apply_store_open_managed(
     request: *const ManagedDataApplyOpenRequest,
     out_store: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_native_primary_prepare(
+    request: *const NativePrimaryPrepareRequest,
 ) callconv(.c) Status;
 
 pub extern fn antfly_data_apply_store_open_scoped(

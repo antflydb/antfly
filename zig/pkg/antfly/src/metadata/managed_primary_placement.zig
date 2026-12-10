@@ -58,6 +58,16 @@ pub const StoragePlacement = struct {
     policy_id: policy.PolicyId,
 
     pub fn fromCatalog(authority: Authority, catalog: *const metadata.AdminSnapshot, group: u64, node_id: u64, store_id: u64) !StoragePlacement {
+        return fromCatalogMode(authority, catalog, group, node_id, store_id, .storage_only);
+    }
+
+    pub fn fromNativeCatalog(authority: Authority, catalog: *const metadata.AdminSnapshot, group: u64, node_id: u64, store_id: u64) !StoragePlacement {
+        return fromCatalogMode(authority, catalog, group, node_id, store_id, .native_prepare);
+    }
+
+    const Mode = enum { storage_only, native_prepare };
+
+    fn fromCatalogMode(authority: Authority, catalog: *const metadata.AdminSnapshot, group: u64, node_id: u64, store_id: u64, mode: Mode) !StoragePlacement {
         if (!local.common_group_ids.isDataGroupId(group) or group == authority.metadata_group_id or authority.metadata_group_id == 0 or
             node_id == 0 or store_id == 0 or catalog.peer_view or catalog.planning_view or
             catalog.status.metadata_group_id != authority.metadata_group_id or catalog.status.metadata_epoch == 0 or
@@ -72,27 +82,15 @@ pub const StoragePlacement = struct {
         var desired: ?reconciler.PlacementIntent = null;
         for (catalog.placement_intents) |intent| {
             const r = intent.record;
-            if (r.group_id != group) continue;
-            if (desired != null or r.replica_id == 0 or r.local_node_id != node_id or intent.store_id != store_id or
-                r.snapshot_bootstrap != null or r.backup_restore_bootstrap != null or r.bootstrap_mode == .fetch_snapshot or
-                r.initial_fk_root_generation != 0 or intent.learner_node_ids.len != 0 or intent.peer_node_ids.len != 1 or
-                intent.peer_node_ids[0] != node_id or intent.relocation_generation != 0 or
-                intent.relocation_source_node_id != 0 or intent.relocation_source_store_id != 0 or
-                intent.relocation_target_sequence != 0 or intent.relocation_applied_sequence != 0 or
-                intent.relocation_doc_count_watermark != 0 or intent.relocation_disk_bytes_watermark != 0 or
-                intent.serving_state == .retiring or intent.serving_state == .draining)
+            if (r.group_id != group or (mode == .native_prepare and r.local_node_id != node_id)) continue;
+            if (desired != null or r.local_node_id != node_id or intent.store_id != store_id or !unmovedStorageIntent(intent))
+                return error.InvalidPrimaryKeyPolicyBinding;
+            if (mode == .storage_only and (intent.peer_node_ids.len != 1 or intent.peer_node_ids[0] != node_id))
                 return error.InvalidPrimaryKeyPolicyBinding;
             desired = intent;
         }
         const granted = desired orelse return error.InvalidPrimaryKeyPolicyBinding;
-        var registered: ?u128 = null;
-        for (catalog.stores) |store| {
-            if (store.store_id != store_id and store.node_id != node_id) continue;
-            if (registered != null or store.store_id != store_id or store.node_id != node_id or
-                store.replica_root_incarnation == 0 or !store.live or store.drain_requested or !std.mem.eql(u8, store.role, "data"))
-                return error.InvalidPrimaryKeyPolicyBinding;
-            registered = store.replica_root_incarnation;
-        }
+        const registered = try dataRoot(catalog.stores, node_id, store_id);
         var physical_namespace: ?policy.Namespace = null;
         for (catalog.ranges) |r| {
             if (r.group_id != group) continue;
@@ -103,25 +101,79 @@ pub const StoragePlacement = struct {
         }
         const ns = physical_namespace orelse return error.InvalidPrimaryKeyPolicyBinding;
         var selected: ?policy.PolicyId = null;
+        var replica_count: u16 = 0;
         for (catalog.tables) |t| {
             if (t.table_id != ns.table_id) continue;
-            if (selected != null or t.desired_replica_count != 1 or t.storage.engine != .local or
+            if (selected != null or (mode == .storage_only and t.desired_replica_count != 1) or t.storage.engine != .local or
                 t.storage.dense_embeddings != .primary_lsm or t.storage_migration != null or
                 t.routing_storage_binding != null or t.sql_persistence != null or t.restore_backup_id.len != 0 or t.restore_location.len != 0) return error.InvalidPrimaryKeyPolicyBinding;
             selected = t.storage.primary_key_policy_id orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+            replica_count = t.desired_replica_count;
         }
         const policy_id = selected orelse return error.ManagedPrimaryKeyPolicyUnavailable;
-        const expected_root = registered orelse return error.InvalidPrimaryKeyPolicyBinding;
+        const local_root = registered orelse return error.InvalidPrimaryKeyPolicyBinding;
+        if (mode == .native_prepare) try requireNativeVoters(catalog, granted, replica_count);
         return .{
             .authority = authority,
             .metadata_epoch = catalog.status.metadata_epoch,
             .store_id = store_id,
-            .root_incarnation = expected_root,
+            .root_incarnation = local_root,
             .record = granted.record,
             .serving_state = granted.serving_state,
             .namespace = ns,
             .policy_id = policy_id,
         };
+    }
+
+    fn unmovedStorageIntent(intent: reconciler.PlacementIntent) bool {
+        const r = intent.record;
+        return r.replica_id != 0 and r.snapshot_bootstrap == null and r.backup_restore_bootstrap == null and
+            r.bootstrap_mode != .fetch_snapshot and r.initial_fk_root_generation == 0 and
+            intent.learner_node_ids.len == 0 and intent.relocation_generation == 0 and
+            intent.relocation_source_node_id == 0 and intent.relocation_source_store_id == 0 and
+            intent.relocation_target_sequence == 0 and intent.relocation_applied_sequence == 0 and
+            intent.relocation_doc_count_watermark == 0 and intent.relocation_disk_bytes_watermark == 0 and
+            intent.serving_state != .retiring and intent.serving_state != .draining;
+    }
+
+    fn dataRoot(stores: []const @import("table_manager.zig").StoreRecord, node_id: u64, store_id: u64) !?u128 {
+        var root: ?u128 = null;
+        for (stores) |store| {
+            if (store.store_id != store_id and store.node_id != node_id) continue;
+            if (root != null or store_id == 0 or store.store_id != store_id or store.node_id != node_id or
+                store.replica_root_incarnation == 0 or !store.live or store.drain_requested or !std.mem.eql(u8, store.role, "data"))
+                return error.InvalidPrimaryKeyPolicyBinding;
+            root = store.replica_root_incarnation;
+        }
+        return root;
+    }
+
+    fn requireNativeVoters(catalog: *const metadata.AdminSnapshot, local_intent: reconciler.PlacementIntent, replica_count: u16) !void {
+        const voters = local_intent.peer_node_ids;
+        try local_intent.desiredMembership().validate();
+        if (voters.len == 0 or voters.len != replica_count or
+            std.mem.indexOfScalar(u64, voters, local_intent.record.local_node_id) == null)
+            return error.InvalidPrimaryKeyPolicyBinding;
+        var count: usize = 0;
+        for (catalog.placement_intents, 0..) |intent, index| {
+            const r = intent.record;
+            if (r.group_id != local_intent.record.group_id) continue;
+            if (!unmovedStorageIntent(intent) or (intent.serving_state != .planned and intent.serving_state != .bootstrapping) or
+                intent.peer_node_ids.len != voters.len or std.mem.indexOfScalar(u64, voters, r.local_node_id) == null)
+                return error.InvalidPrimaryKeyPolicyBinding;
+            for (voters) |expected| {
+                if (std.mem.indexOfScalar(u64, intent.peer_node_ids, expected) == null)
+                    return error.InvalidPrimaryKeyPolicyBinding;
+            }
+            for (catalog.placement_intents[0..index]) |prior| {
+                if (prior.record.group_id == r.group_id and
+                    (prior.record.local_node_id == r.local_node_id or prior.record.replica_id == r.replica_id))
+                    return error.InvalidPrimaryKeyPolicyBinding;
+            }
+            _ = (try dataRoot(catalog.stores, r.local_node_id, intent.store_id)) orelse return error.InvalidPrimaryKeyPolicyBinding;
+            count += 1;
+        }
+        if (count != voters.len) return error.InvalidPrimaryKeyPolicyBinding;
     }
 
     pub fn requireStorageOnly(self: StoragePlacement) !void {

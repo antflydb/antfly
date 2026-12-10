@@ -3268,9 +3268,17 @@ Raft group, table, shard and range. The opener checks the owner identity
 and the directory envelope's index format before using that store. It
 installs the policy marker on a new empty primary and requires the same
 policy on reopen. Existing populated roots need an explicit migration.
-Ordinary distributed table creation still needs to resolve this binding
-on each assigned node and admit matching consensus and data-apply storage
-before it enables writes.
+
+A controlled pre-serving replica preparation validates the complete
+assigned voter roster against a current catalog cut. Each assigned
+store resolves its own mounted key and prepares the encrypted native
+primary, consensus WAL and apply store in one staging directory. It
+cold-opens the staged primary to verify the scope, range and schema.
+It publishes the directory only after the three stores are durable.
+Reopen requires the same policy, primary range and schema. A missing
+key envelope leaves the replica unavailable. Ordinary distributed table
+creation still needs to collect readiness from every assigned store
+and commit that admission before enabling writes.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

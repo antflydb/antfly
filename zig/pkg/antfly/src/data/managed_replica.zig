@@ -1164,14 +1164,37 @@ pub const Replica = struct {
         return openPlacement(a, io, node, placement);
     }
 
+    const NativePrimary = struct {
+        const leaf = "native-primary";
+        range: ByteRange,
+        schema_json: []const u8,
+    };
+
+    /// Prepare a native primary together with the encrypted consensus and
+    /// apply stores under one unpublished replica directory. The placement
+    /// must remain pre-serving throughout this storage-only admission.
+    pub fn openNativePlacement(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, catalog: *const metadata.AdminSnapshot, group: u64) !Replica {
+        const placement = try StoragePlacement.fromNativeCatalog(authority, catalog, group, node.node_id, node.store_id);
+        const table = for (catalog.tables) |table| {
+            if (table.table_id == placement.namespace.table_id) break table;
+        } else unreachable;
+        const range = for (catalog.ranges) |range| {
+            if (range.group_id == group) break range;
+        } else unreachable;
+        return openBoundPlacement(a, io, node, placement, null, .{
+            .range = .{ .start = range.start_key, .end = range.end_key orelse "" },
+            .schema_json = @import("../api/tables.zig").effectiveSchemaJson(table.schema_json),
+        });
+    }
+
     pub fn openPlacement(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement) !Replica {
-        return openBoundPlacement(a, io, node, placement, null);
+        return openBoundPlacement(a, io, node, placement, null, null);
     }
 
     pub fn openBootstrapTicket(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest) !Replica {
         const admission = try admitBootstrapTicket(a, io, node, ticket, request);
         errdefer admission.deinit();
-        var replica = try openBoundPlacement(a, io, node, admission.placement, admission.cohort.voters);
+        var replica = try openBoundPlacement(a, io, node, admission.placement, admission.cohort.voters, null);
         errdefer replica.deinit();
         if (replica.wal.store.compactedIndex() != 0 or replica.wal.durable_snapshot.index != 0) {
             var transfer = try node.snapshot_registry.resolve(a, io, admission.placement.policy_id, ticket.file.entry.plan.group);
@@ -1235,7 +1258,7 @@ pub const Replica = struct {
         };
     }
 
-    fn openBoundPlacement(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, voters: ?[]const u64) !Replica {
+    fn openBoundPlacement(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, voters: ?[]const u64, native: ?NativePrimary) !Replica {
         const policy_id = placement.policy_id;
         const record = placement.record;
         const group = record.group_id;
@@ -1262,8 +1285,14 @@ pub const Replica = struct {
         defer a.free(scoped_root);
         const legacy = try hasPath(io, node.replica_root_dir, group_dir, .directory);
         const scoped = try hasPath(io, layout.root_dir, "managed-apply", .directory);
-        if (legacy and (scoped or voters != null)) return error.InvalidReplicaState;
+        if (legacy and (scoped or voters != null or native != null)) return error.InvalidReplicaState;
         const apply_root = if (legacy) node.replica_root_dir else scoped_root;
+        if (native != null) {
+            const ordinary_path = try @import("../raft/storage/backup_restore.zig").groupDbPathFromReplicaRoot(a, node.replica_root_dir, group);
+            defer a.free(ordinary_path);
+            if (try hasPath(io, std.fs.path.dirname(ordinary_path).?, std.fs.path.basename(ordinary_path), .directory))
+                return error.InvalidReplicaState;
+        }
 
         // A previous installation must retain all three envelopes. New
         // groups are isolated from the node-wide store and its spool even on
@@ -1276,6 +1305,11 @@ pub const Replica = struct {
                 try hasPath(io, std.fs.path.dirname(layout.root_dir).?, std.fs.path.basename(layout.root_dir), .directory))))
             return error.InvalidReplicaState;
 
+        const native_dir = try hasPath(io, layout.root_dir, NativePrimary.leaf, .directory);
+        if (native_dir != (native != null and sentinel) or
+            (native_dir and !try hasEnvelope(a, io, layout.root_dir, NativePrimary.leaf)))
+            return error.InvalidReplicaState;
+
         var transfer = if (node.snapshot_registry.directory != null)
             try node.snapshot_registry.resolve(a, io, policy_id, .{ .metadata_incarnation = placement.authority.metadata_incarnation, .metadata_group_id = placement.authority.metadata_group_id, .group_id = group, .namespace = placement.namespace })
         else
@@ -1286,7 +1320,11 @@ pub const Replica = struct {
         else
             null;
 
-        if (!sentinel) try publishFreshReplica(a, io, node, placement, layout, &keys, scope, snapshot_keys, voters);
+        if (!sentinel) {
+            try publishFreshReplica(a, io, node, placement, layout, &keys, scope, snapshot_keys, voters, native);
+        } else if (native) |primary| {
+            try prepareNativePrimary(a, io, node, layout.root_dir, placement, keys.keyring_path, primary, false);
+        }
         // Retry the directory barrier on reopen if the previous initializer
         // published the name but could not confirm its durability.
         if (!legacy) try fs_paths.syncDirPortable(io, std.fs.path.dirname(layout.root_dir).?);
@@ -1319,7 +1357,37 @@ pub const Replica = struct {
         return .{ .placement = placement, .wal = wal, .projection = projection };
     }
 
-    fn publishFreshReplica(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring, voters: ?[]const u64) !void {
+    fn prepareNativePrimary(a: std.mem.Allocator, io: std.Io, node: Node, root: []const u8, placement: StoragePlacement, keyring_path: []const u8, primary: NativePrimary, create: bool) !void {
+        const abi = @import("kernel_owner_abi");
+        const path = try std.fs.path.join(a, &.{ root, NativePrimary.leaf });
+        defer a.free(path);
+        var request: abi.NativePrimaryPrepareRequest = .{
+            .create = @intFromBool(create),
+            .context = node.storage_context,
+            .metadata_incarnation = placement.authority.metadata_incarnation,
+            .root_incarnation = undefined,
+            .group_id = placement.record.group_id,
+            .table_id = placement.namespace.table_id,
+            .shard_id = placement.namespace.shard_id,
+            .range_id = placement.namespace.range_id,
+            .policy_id = placement.policy_id.bytes,
+            .path = .fromSlice(path),
+            .keyring_path = .fromSlice(keyring_path),
+            .range_start = .fromSlice(primary.range.start),
+            .range_end = .fromSlice(primary.range.end),
+            .schema_json = .fromSlice(primary.schema_json),
+        };
+        std.mem.writeInt(u128, &request.root_incarnation, placement.root_incarnation, .big);
+        if (comptime linked) {
+            return @import("kernel_error_identity").statusToError(abi.antfly_native_primary_prepare(&request));
+        } else {
+            var runtime = try local.storage_db_selected_root.db.background_runtime.BackendRuntime.init(a, .{ .backend = .manual, .filesystem_io = io });
+            defer runtime.deinit();
+            return @import("../storage/native_primary_prepare.zig").prepare(a, &runtime, &request);
+        }
+    }
+
+    fn publishFreshReplica(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, layout: storage.ReplicaPathLayout, keys: *const policy.Resolved, scope: [16]u8, snapshot_keys: ?policy.SnapshotKeyring, voters: ?[]const u64, native: ?NativePrimary) !void {
         const parent = std.fs.path.dirname(layout.root_dir).?;
         const final_name = std.fs.path.basename(layout.root_dir);
         try fs_paths.createDirPathPortable(io, parent);
@@ -1364,6 +1432,10 @@ pub const Replica = struct {
             // No owner may retain a handle whose paths point into staging.
             defer prepared.deinit();
             if (voters) |expected| try prepared.wal.seedConfStateIfEmpty(expected);
+        }
+        if (native) |primary| {
+            try prepareNativePrimary(a, io, node, staging, placement, keys.keyring_path, primary, true);
+            try prepareNativePrimary(a, io, node, staging, placement, keys.keyring_path, primary, false);
         }
         try local.storage_db_generation_lifecycle.syncTreePortable(a, io, staging, .files_and_directories);
         try cwd.renamePreserve(staging, cwd, layout.root_dir, io);
@@ -2358,6 +2430,137 @@ pub const Replica = struct {
     }
 };
 
+test "controlled native replica publishes the encrypted primary with WAL and apply state" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const physical = try local.storage_db_root_identity.loadOrCreate(a, io, root);
+    const cfg: @import("runtime.zig").DataServerConfig = .{
+        .replica_root_dir = root,
+        .store_registration = .{ .store_id = 19, .node_id = 4 },
+        .primary_key_registry = .{ .directory = root },
+    };
+    const authority: Authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') };
+    const id = try policy.PolicyId.parse("00112233445566778899aabbccddeeff");
+    const tm = @import("../metadata/table_manager.zig");
+    var tables = [_]tm.TableRecord{.{ .name = "accounts", .table_id = 7, .storage = .{ .primary_key_policy_id = id }, .desired_replica_count = 3 }};
+    var ranges = [_]tm.RangeRecord{.{ .group_id = 31, .range_id = 9, .table_id = 7, .start_key = "a", .end_key = "z", .doc_identity_shard_id = 31, .doc_identity_range_id = 9 }};
+    var peers: [2][:0]u8 = undefined;
+    var initialized: usize = 0;
+    defer for (peers[0..initialized]) |path| a.free(path);
+    const peer_names = [_][]const u8{ "node-8", "node-12" };
+    for (&peers, peer_names) |*path, name| {
+        try tmp.dir.createDir(io, name, .default_dir);
+        path.* = try tmp.dir.realPathFileAlloc(io, name, a);
+        initialized += 1;
+    }
+    const physical8 = try local.storage_db_root_identity.loadOrCreate(a, io, peers[0]);
+    const physical12 = try local.storage_db_root_identity.loadOrCreate(a, io, peers[1]);
+    var stores = [_]tm.StoreRecord{
+        .{ .store_id = 19, .node_id = 4, .replica_root_incarnation = physical.incarnation },
+        .{ .store_id = 20, .node_id = 8, .replica_root_incarnation = physical8.incarnation },
+        .{ .store_id = 21, .node_id = 12, .replica_root_incarnation = physical12.incarnation },
+    };
+    const Intent = @import("../raft/reconciler.zig").PlacementIntent;
+    var intents = [_]Intent{
+        .{ .record = .{ .group_id = 31, .replica_id = 2, .local_node_id = 4, .bootstrap_mode = .empty }, .store_id = 19, .peer_node_ids = &.{ 4, 8, 12 }, .serving_state = .planned },
+        .{ .record = .{ .group_id = 31, .replica_id = 3, .local_node_id = 8, .bootstrap_mode = .empty }, .store_id = 20, .peer_node_ids = &.{ 8, 12, 4 }, .serving_state = .planned },
+        .{ .record = .{ .group_id = 31, .replica_id = 4, .local_node_id = 12, .bootstrap_mode = .empty }, .store_id = 21, .peer_node_ids = &.{ 4, 8, 12 }, .serving_state = .planned },
+    };
+    var cut: metadata.AdminSnapshot = .{
+        .status = .{ .metadata_group_id = 1, .metadata_incarnation = authority.metadata_incarnation, .metadata_epoch = 3, .metrics = .{} },
+        .tables = &tables,
+        .ranges = &ranges,
+        .stores = &stores,
+        .placement_intents = &intents,
+        .split_transitions = &.{},
+        .merge_transitions = &.{},
+    };
+    const replica_path = "group-31/node-4";
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, replica_path, .{}));
+
+    const filename = "00112233445566778899aabbccddeeff.json";
+    const keyring =
+        \\{"active":"k","keys":[{"id":"k","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = keyring });
+    cut.placement_intents = intents[0..2];
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
+    cut.placement_intents = &intents;
+    stores[1].drain_requested = true;
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
+    stores[1].drain_requested = false;
+    intents[2].serving_state = .serving;
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
+    intents[2].serving_state = .planned;
+    ranges[0].end_key = "a";
+    try std.testing.expectError(error.InvalidRangeState, cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, replica_path, .{}));
+    ranges[0].end_key = "z";
+    try tmp.dir.createDir(io, "group-31/table-db", .default_dir);
+    try std.testing.expectError(error.InvalidReplicaState, cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, replica_path, .{}));
+    try tmp.dir.deleteDir(io, "group-31/table-db");
+
+    {
+        var replica = try cfg.openControlledNativeReplica(a, io, authority, &cut, 31);
+        defer replica.deinit();
+        try std.testing.expect(replica.wal.managed_wal);
+    }
+    for ([_][]const u8{
+        replica_path ++ "/native-primary/directory.key",
+        replica_path ++ "/raft-log/state-wal/directory.key",
+        replica_path ++ "/managed-apply/data-apply-groups/group-31/directory.key",
+    }) |file| {
+        try std.testing.expectEqual(std.Io.File.Kind.file, (try tmp.dir.statFile(io, file, .{})).kind);
+    }
+    for (peers, stores[1..]) |path, store| {
+        var peer_cfg = cfg;
+        peer_cfg.replica_root_dir = path;
+        peer_cfg.primary_key_registry.directory = path;
+        peer_cfg.store_registration = .{ .node_id = store.node_id, .store_id = store.store_id };
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, peer_cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
+        const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = filename, .data = keyring });
+        var replica = try peer_cfg.openControlledNativeReplica(a, io, authority, &cut, 31);
+        defer replica.deinit();
+        try std.testing.expect(replica.wal.managed_wal);
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, path, 31, store.node_id);
+        defer layout.deinit(a);
+        try std.testing.expect(try Replica.hasEnvelope(a, io, layout.root_dir, "native-primary"));
+        try std.testing.expect(try Replica.hasEnvelope(a, io, layout.log_dir, "state-wal"));
+        try std.testing.expect(try Replica.hasEnvelope(a, io, layout.root_dir, "managed-apply/data-apply-groups/group-31"));
+    }
+    intents[0].record.bootstrap_mode = .persisted;
+    intents[0].serving_state = .bootstrapping;
+    {
+        var reopened = try cfg.openControlledNativeReplica(a, io, authority, &cut, 31);
+        reopened.deinit();
+    }
+    cut.placement_intents = intents[0..1];
+    tables[0].desired_replica_count = 1;
+    intents[0].peer_node_ids = &.{4};
+    try std.testing.expectError(error.InvalidReplicaState, cfg.openControlledReplica(a, io, authority, &cut, 31));
+    cut.placement_intents = &intents;
+    tables[0].desired_replica_count = 3;
+    intents[0].peer_node_ids = &.{ 4, 8, 12 };
+    ranges[0].end_key = "x";
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
+    ranges[0].end_key = "z";
+    tables[0].schema_json = "{}";
+    try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
+    tables[0].schema_json = "";
+
+    try tmp.dir.deleteFile(io, replica_path ++ "/native-primary/directory.key");
+    try std.testing.expectError(error.InvalidReplicaState, cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, replica_path ++ "/native-primary/directory.key", .{}));
+}
+
 test "controlled data replica requires catalog and physical authority for both durable stores" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -2632,7 +2835,7 @@ fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
     const activation_index = 1;
     const projected_index: u64 = if (protocol == .legacy) activation_index + 1 else activation_index;
     {
-        var legacy = try Replica.openBoundPlacement(a, io, node, placement, &voters);
+        var legacy = try Replica.openBoundPlacement(a, io, node, placement, &voters, null);
         defer legacy.deinit();
         try std.testing.expectEqual(@as(u64, 0), legacy.wal.completedAppliedIndex());
         try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, requireProjectionEntry(.{ .data = @constCast(Replica.activation_put_prefix ++ "injected") }));
@@ -2664,7 +2867,7 @@ fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
         try std.testing.expectEqual(@as(u64, 0), legacy.wal.completedAppliedIndex());
     }
     {
-        var reopened = try Replica.openBoundPlacement(a, io, node, placement, &voters);
+        var reopened = try Replica.openBoundPlacement(a, io, node, placement, &voters, null);
         defer reopened.deinit();
         try std.testing.expectEqual(.conditional, reopened.wal.row_decoder_floor);
         reopened.cohort = .{ .alloc = a, .members = &members, .voters = &voters };
@@ -2701,7 +2904,7 @@ fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
         try std.testing.expectEqual(@as(?u64, projected_index), reopened.conditionalActivationIndex());
     }
     {
-        var reopened = try Replica.openBoundPlacement(a, io, node, placement, &voters);
+        var reopened = try Replica.openBoundPlacement(a, io, node, placement, &voters, null);
         defer reopened.deinit();
         reopened.cohort = .{ .alloc = a, .members = &members, .voters = &voters };
         defer reopened.cohort = null;
@@ -2730,7 +2933,7 @@ fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
         try reopened.wal.flushForShutdown();
     }
     {
-        var mismatched = try Replica.openBoundPlacement(a, io, node, placement, &voters);
+        var mismatched = try Replica.openBoundPlacement(a, io, node, placement, &voters, null);
         defer mismatched.deinit();
         try std.testing.expect(mismatched.wal.row_decoder_floor != .ordinary);
         mismatched.cohort = .{ .alloc = a, .members = &members, .voters = &voters };

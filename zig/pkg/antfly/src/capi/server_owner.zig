@@ -3902,6 +3902,25 @@ pub fn dataApplyStoreOpenManaged(
     return openDataApplyStore(&request.base, request, null, out_store);
 }
 
+pub fn nativePrimaryPrepare(
+    request: *const kernel_owner_abi.NativePrimaryPrepareRequest,
+) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.create > 1) return .invalid_argument;
+    for ([_]kernel_owner_abi.BorrowedBytes{ request.path, request.keyring_path }) |path| {
+        if (path.ptr == null or path.len == 0 or path.len >= std.fs.max_path_bytes or
+            std.mem.indexOfScalar(u8, path.slice(), 0) != null) return .invalid_argument;
+    }
+    if (!borrowedBytesValid(request.range_start) or !borrowedBytesValid(request.range_end) or
+        !borrowedBytesValid(request.schema_json)) return .invalid_argument;
+    const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
+    context.acquire();
+    defer context.release();
+    @import("../storage/native_primary_prepare.zig").prepare(std.heap.c_allocator, context.backend_runtime.ptr(), request) catch |err|
+        return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
 pub fn dataApplyStoreOpenScoped(
     request: *const kernel_owner_abi.ScopedDataApplyOpenRequest,
     out_store: *?*anyopaque,

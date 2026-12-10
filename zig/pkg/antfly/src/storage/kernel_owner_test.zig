@@ -1875,6 +1875,63 @@ test "opaque schema owner acknowledgement owns bounded diagnostics without chang
     try std.testing.expectEqual(@as(u64, 4), result.position.sequence);
 }
 
+test "compiled native primary preparation verifies its encrypted binding on reopen" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const primary_path = try std.fs.path.join(a, &.{ root, "primary" });
+    defer a.free(primary_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "wrap.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "wrap.json", a);
+    defer a.free(key_path);
+
+    var context: client.Context = .{};
+    try context.ensure();
+    defer context.deinit();
+    var request: abi.NativePrimaryPrepareRequest = .{
+        .create = 1,
+        .context = context.handle,
+        .metadata_incarnation = @splat('a'),
+        .root_incarnation = @splat(1),
+        .group_id = 19,
+        .table_id = 3,
+        .shard_id = 19,
+        .range_id = 5,
+        .policy_id = @splat(7),
+        .path = .fromSlice(primary_path),
+        .keyring_path = .fromSlice(key_path),
+        .range_start = .fromSlice("a"),
+        .range_end = .fromSlice("z"),
+        .schema_json = .fromSlice("{}"),
+    };
+    var bad = request;
+    bad.range_start = .{ .len = 1 };
+    try std.testing.expectEqual(abi.Status.invalid_argument, abi.antfly_native_primary_prepare(&bad));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "primary", .{}));
+
+    try client.statusToError(abi.antfly_native_primary_prepare(&request));
+    try std.testing.expectEqual(.file, (try tmp.dir.statFile(io, "primary/directory.key", .{})).kind);
+    try std.testing.expect(abi.antfly_native_primary_prepare(&request) != .ok);
+    request.create = 0;
+    try client.statusToError(abi.antfly_native_primary_prepare(&request));
+
+    bad = request;
+    bad.range_id += 1;
+    try std.testing.expect(abi.antfly_native_primary_prepare(&bad) != .ok);
+    bad = request;
+    bad.range_end = .fromSlice("y");
+    try std.testing.expect(abi.antfly_native_primary_prepare(&bad) != .ok);
+    bad = request;
+    bad.schema_json = .fromSlice("{ }");
+    try std.testing.expect(abi.antfly_native_primary_prepare(&bad) != .ok);
+    try client.statusToError(abi.antfly_native_primary_prepare(&request));
+}
+
 test "opaque WAL copies managed credentials and refuses plaintext fallback" {
     const a = std.testing.allocator;
     const io = std.testing.io;
