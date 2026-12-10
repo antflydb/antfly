@@ -242,3 +242,15 @@ All 21,200 hits passed the scope oracle. The 22 arrivals with successful respons
 In the slowest serving-only query, metadata resolution for 521 reranking mappings took 31.507 s, child expansion took 17.917 s and one projection batch for 100 hits took 5.627 s. During writes, profiled arrival 104 spent 15.502 of its 15.624 s reading reranking artifacts, with 563 mapped requests for 1,729,536 bytes. Another profiled arrival (200) spent 7.881 of 10.633 s waiting for DB access. Profiles cover sampled requests and include nested intervals.
 
 Guest block-device counters over the sampled serving-only window averaged 59.4 ms per completed read versus 15.2 ms on the earlier successful run. During writes the corresponding averages were 85.5 ms and 8.4 ms. These are device-wide counters and include background repair. A compiler was also active on the host during this trial. The measured tails worsened, but the runs do not isolate the contribution of the code changes. Under concurrent load, a durable write, visibility after restart and progress of the replacement index require separate checks.
+
+### Isolated shard-file durability cost
+
+Run `zig test scripts/bench/checkpoint_shard_sync.zig -lc -O ReleaseFast` from the repo root. The standalone test creates 128 files of 384 KiB, syncs and renames each, syncs their parent, reopens every file and verifies its content hash. Six runs on a disposable volume on the idle matched Linux VM produced the following elapsed times. Readback is outside the timed interval.
+
+| Shard files staged together | File sync schedule | Elapsed in the two runs |
+|---:|---|---|
+| 1 | Serial | 4.523 s, 2.857 s |
+| 8 | Serial | 3.198 s, 3.557 s |
+| 8 | Concurrent | 2.158 s, 1.975 s |
+
+Each file retained its own durability barrier in every arm. The reversed arm order exposes timing variation in the serial control. This fixture measures the file operation in isolation. It does not exercise the source store's WAL suffix fence, failure cleanup or concurrent serving.
