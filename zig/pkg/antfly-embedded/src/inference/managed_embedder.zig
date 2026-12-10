@@ -1801,7 +1801,7 @@ pub const ManagedEmbedder = struct {
             if (parts.len != 1 or parts[0] != .text) return error.UnsupportedQueryRequest;
             break :input parts[0].text;
         } else text;
-        return withQueryEmbeddingRetry(db_embedder.SparseEmbedding, alloc, entry, embedSparseWithEntryForTask, .{ input, EmbeddingTaskType.retrieval_query }, .retrieval_query, try textEmbeddingInvocationShape(&.{input}));
+        return withQueryEmbeddingRetry(db_embedder.SparseEmbedding, alloc, entry, embedSparseWithEntryForTask, .{ input, EmbeddingTaskType.retrieval_query }, .retrieval_query, textWindowPlacement(1));
     }
 
     fn findQueryEntry(self: *const ManagedEmbedder, index_name: []const u8) ?*const ManagedEmbeddingEntry {
