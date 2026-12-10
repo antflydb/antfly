@@ -592,6 +592,7 @@ pub const CatalogProjectionRequest = union(enum) {
     native_primary_readiness_control: struct { bytes: []const u8, observe: bool },
     native_primary_birth_control: struct { bytes: []const u8, observe: bool },
     native_primary_preparation_cut: u64,
+    native_primary_writer_cut: u64,
     native_primary_create_plan: @import("../table_manager.zig").TableRecord,
     native_primary_table_readiness: u64,
     fk_initial_parent_decision: @import("../fk_generation_publication.zig").DecisionRequest,

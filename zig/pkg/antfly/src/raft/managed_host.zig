@@ -160,7 +160,8 @@ pub const ManagedHost = struct {
 
     pub fn initControlledWithTransport(alloc: std.mem.Allocator, io: std.Io, runtime: raft_engine.runtime.RuntimeConfig, root: []const u8, factory: host_mod.ReplicaDescriptorFactory, replica: *@import("../data/managed_replica.zig").Replica, transport: ?raft_engine.runtime.transport_iface.Transport, snapshot_transport: ?raft_engine.runtime.SnapshotTransport, observer: ?state_machine.ReadStateObserver) !ManagedHost {
         try replica.placement.requireStorageOnly();
-        if ((replica.voterIds() != null) != (transport != null)) return error.InvalidPrimaryKeyPolicyBinding;
+        const needs_transport = if (replica.voterIds()) |voters| replica.native_writer == null or voters.len > 1 else false;
+        if (needs_transport != (transport != null)) return error.InvalidPrimaryKeyPolicyBinding;
         return initStorage(true, alloc, .{ .host = .{
             .metadata_group_id = replica.placement.authority.metadata_group_id,
             .local_node_id = replica.placement.record.local_node_id,

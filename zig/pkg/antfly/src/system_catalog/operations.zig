@@ -3084,6 +3084,12 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
                 break :blk services.prepareNativePrimaryCreate(svc, alloc, context, request);
             return error.UnsupportedOperation;
         },
+        .native_primary_writer_cut => |data_group| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.nativePrimaryWriterCutJson(alloc, svc.metadata_group_id, data_group);
+        },
         .native_primary_preparation_cut => |data_group| blk: {
             try context.ensureActive();
             try svc.ensureLinearizableReadWithContext(context);

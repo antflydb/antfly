@@ -154,6 +154,24 @@ pub const PreparationCut = struct {
     range: records.RangeRecord,
     stores: []records.StoreRecord,
     placements: []reconciler.PlacementIntent,
+    /// Set by the metadata reader only if this cut reproduces a committed
+    /// range admission. This is independent of serving publication.
+    admitted_plan: ?readiness.Digest = null,
+
+    pub fn jsonStringify(self: PreparationCut, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(PreparationCut).@"struct".field_names) |field| {
+            if (comptime !std.mem.eql(u8, field, "admitted_plan")) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        if (self.admitted_plan) |plan| {
+            try writer.objectField("admitted_plan");
+            try writer.write(plan);
+        }
+        try writer.endObject();
+    }
 
     pub fn snapshot(self: *PreparationCut) metadata.AdminSnapshot {
         return .{

@@ -3340,8 +3340,14 @@ durable Raft authority and existing encrypted envelopes for both
 the primary and its change journal. The journal has its own directory
 key and wrapping scope. A prepared directory from an earlier draft
 without a journal envelope needs an explicit rebuild or migration before
-writer admission. Public CREATE still needs to consume the resulting
-proof and atomically admit the prepared writer to the serving route.
+writer admission. A separate authenticated writer cut includes the verified
+range plan when the current assignment still matches it. The preparation
+response keeps its existing wire shape during upgrades. A controlled
+Raft host consumes the writer cut, reopens the prepared writer, and uses the
+committed voter roster. Ordered apply makes primary writes durable before
+advancing the apply projection. The projection records entry digests
+and the encrypted Raft WAL retains the payloads. Public CREATE still
+needs to publish the table and activate its serving routes atomically.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

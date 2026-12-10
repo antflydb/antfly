@@ -26671,12 +26671,31 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn nativePrimaryPreparationCutJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.nativePrimaryCutJson(alloc, group, data_group, false);
+    }
+
+    pub fn nativePrimaryWriterCutJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.nativePrimaryCutJson(alloc, group, data_group, true);
+    }
+
+    fn nativePrimaryCutJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, data_group: u64, writer_admission: bool) ![]u8 {
         if (!group_ids.isDataGroupId(data_group)) return error.InvalidNativePrimaryReadiness;
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
-        const cut = try self.nativePrimaryBirthCutTxn(arena.allocator(), &txn, group, data_group);
+        const a = arena.allocator();
+        var cut = try self.nativePrimaryBirthCutTxn(a, &txn, group, data_group);
+        if (writer_admission) if (cut) |*scope| {
+            var key: [256]u8 = undefined;
+            if (try stagingGet(&txn, try native_readiness.key(&key, group, data_group))) |raw| {
+                const committed = try native_readiness.decodeDigest(raw);
+                const snapshot = scope.snapshot();
+                const current = try native_readiness.Plan.fromCatalog(a, scope.authority, &snapshot, data_group);
+                if (std.crypto.timing_safe.eql(native_readiness.Digest, committed, current.digest))
+                    scope.admitted_plan = committed;
+            }
+        };
         const bytes = try std.json.Stringify.valueAlloc(alloc, cut, .{});
         errdefer alloc.free(bytes);
         if (bytes.len > native_birth.max_cut_bytes) return error.InvalidNativePrimaryReadiness;
@@ -67284,6 +67303,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     var scoped = try std.json.parseFromSlice(?native_birth.PreparationCut, a, scoped_bytes, .{});
     defer scoped.deinit();
     const cut = if (scoped.value) |*value| value else return error.TestUnexpectedResult;
+    try std.testing.expect(cut.admitted_plan == null);
     const scoped_snapshot = cut.snapshot();
     const scoped_plan = try native_readiness.Plan.fromCatalog(a, cut.authority, &scoped_snapshot, first_private_group);
     try std.testing.expectEqual(private_plan.digest, scoped_plan.digest);
@@ -67298,6 +67318,12 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         .receipts = &private_receipts,
     }, .{});
     try Apply.command(&source, a, group, 6, .{ .admit_native_primary = private_proof });
+    const admitted_bytes = try source.nativePrimaryWriterCutJson(a, group, first_private_group);
+    const preparation_only = try source.nativePrimaryPreparationCutJson(a, group, first_private_group);
+    try std.testing.expect(std.mem.indexOf(u8, preparation_only, "admitted_plan") == null);
+    const admitted = (try std.json.parseFromSliceLeaky(?native_birth.PreparationCut, a, admitted_bytes, .{})) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(private_plan.digest, admitted.admitted_plan orelse return error.TestUnexpectedResult);
+
     const private_partial = try source.nativePrimaryTableReadiness(a, group, private_table.table_id);
     try std.testing.expectEqualSlices(u64, private_pending.pending_groups[1..], private_partial.pending_groups);
     try std.testing.expect(private_partial.plan == null);

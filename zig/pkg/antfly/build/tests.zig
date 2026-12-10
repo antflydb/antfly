@@ -3868,6 +3868,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "native primary preparation rejects invalid selectors",
             "native primary readiness commits exact enrolled voters",
             "controlled native replica publishes the encrypted primary",
+            "admitted encrypted native replica applies and replays ordered Raft batches",
             "three voter encrypted Raft quorum",
             "managed replica WAL authenticates consensus entries",
             "wal replica state commit-only Ready avoids sync",

@@ -23,6 +23,9 @@ const storage = @import("../raft/storage/mod.zig");
 const linked = @import("storage_source_options").control_only;
 const apply = if (linked) @import("../storage/data_raft_apply_client.zig") else @import("storage/raft_apply_store.zig");
 const native_readiness = @import("../metadata/native_primary_readiness.zig");
+const kernel_abi = @import("kernel_owner_abi");
+const kernel_errors = @import("kernel_error_identity");
+const native_birth = @import("../metadata/native_primary_birth.zig");
 const policy = local.common_config.primary_key_policy;
 const raft = @import("raft_engine").core;
 const state_machine = @import("../raft/state_machine/mod.zig");
@@ -1085,6 +1088,53 @@ pub const Replica = struct {
             }
         }
     };
+    const NativeWriter = struct {
+        alloc: std.mem.Allocator,
+        handle: *anyopaque,
+        table: []u8,
+        plan: native_readiness.Plan,
+        voters: []u64,
+
+        const frame = "AFNW1";
+        const frame_bytes = frame.len + @sizeOf(native_readiness.Digest);
+        const max_payload = 8 * 1024 * 1024;
+        const digest_frame = "AFNR1";
+
+        fn payload(self: *const NativeWriter, data: []const u8) ![]const u8 {
+            if (data.len <= frame_bytes or data.len - frame_bytes > max_payload or
+                !std.mem.startsWith(u8, data, frame) or
+                !std.crypto.timing_safe.eql(native_readiness.Digest, data[frame.len..][0..@sizeOf(native_readiness.Digest)].*, self.plan.digest))
+                return error.InvalidNativePrimaryReadiness;
+            return data[frame_bytes..];
+        }
+
+        fn apply(self: *NativeWriter, body: []const u8, term: u64, index: u64) !void {
+            var response: kernel_abi.OwnedBytes = .{};
+            defer destroyBuffer(&response);
+            try kernel_errors.statusToError(kernel_abi.antfly_storage_owner_replicated_batch_at_raft_entry_json(self.handle, &.{
+                .table_name = .fromSlice(self.table),
+                .request_json = .fromSlice(body),
+                .raft_term = term,
+                .raft_index = index,
+            }, &response));
+        }
+
+        fn sync(self: *NativeWriter) !void {
+            try kernel_errors.statusToError(kernel_abi.antfly_storage_owner_wait_for_sync(self.handle, &.{ .table_name = .fromSlice(self.table) }));
+        }
+
+        fn destroyBuffer(buffer: *kernel_abi.OwnedBytes) void {
+            kernel_abi.antfly_storage_owner_buffer_destroy(buffer);
+        }
+
+        fn deinit(self: *NativeWriter) void {
+            kernel_abi.antfly_storage_owner_close(self.handle);
+            self.plan.deinit(self.alloc);
+            self.alloc.free(self.table);
+            self.alloc.free(self.voters);
+        }
+    };
+
     const activation_key = "\x00managed/conditional-decoder";
     const activation_put_prefix = "put:" ++ activation_key ++ "=";
     const reaffirmation_key = "\x00managed/conditional-reaffirm";
@@ -1101,6 +1151,8 @@ pub const Replica = struct {
     cohort: ?CohortRoster = null,
     row_scope: ?RowScope = null,
     row_owner: ?ManagedFileOwnerRef = null,
+    native_writer: ?NativeWriter = null,
+    admitted_native_digest: ?[32]u8 = null,
     admitted_row_digest: ?[32]u8 = null,
     admitted_activation_term: ?u64 = null,
     row_activation: ?ProjectedActivation = null,
@@ -1128,6 +1180,7 @@ pub const Replica = struct {
     }
 
     pub fn voterIds(self: *const Replica) ?[]const u64 {
+        if (self.native_writer) |writer| return writer.voters;
         return if (self.cohort) |cohort| cohort.voters else null;
     }
 
@@ -1143,16 +1196,26 @@ pub const Replica = struct {
     }
 
     pub fn requireCohortMessage(self: *const Replica, group: u64, peer: PeerIdentity, msg: raft.Message) !void {
-        const cohort = self.cohort orelse return error.ManagedPrimaryKeyPolicyUnavailable;
         const record = self.placement.record;
         if (group != record.group_id or msg.from != peer.node_id or msg.to != record.local_node_id or
             msg.from == msg.to or msg.snapshot != null or msg.responses.len != 0) return error.Forbidden;
-        const index = std.sort.binarySearch(u64, cohort.voters, msg.from, struct {
-            fn compare(target: u64, voter: u64) std.math.Order {
-                return std.math.order(target, voter);
-            }
-        }.compare) orelse return error.Forbidden;
-        if (!std.meta.eql(peer, cohort.members[index].identity)) return error.Forbidden;
+        if (self.native_writer) |writer| {
+            const member = for (writer.plan.members) |member| {
+                if (member.node_id == peer.node_id) break member;
+            } else return error.Forbidden;
+            if (!std.mem.eql(u8, &peer.metadata_incarnation, &writer.plan.authority.metadata_incarnation) or
+                peer.store_id != member.store_id or peer.root_incarnation != member.root_incarnation or
+                !std.crypto.timing_safe.eql([32]u8, peer.public_key, member.public_key))
+                return error.Forbidden;
+        } else {
+            const cohort = self.cohort orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+            const index = std.sort.binarySearch(u64, cohort.voters, msg.from, struct {
+                fn compare(target: u64, voter: u64) std.math.Order {
+                    return std.math.order(target, voter);
+                }
+            }.compare) orelse return error.Forbidden;
+            if (!std.meta.eql(peer, cohort.members[index].identity)) return error.Forbidden;
+        }
         switch (msg.msg_type) {
             .append_entries => for (msg.entries) |entry| try self.requireEntry(entry),
             .pre_vote, .pre_vote_response, .request_vote, .request_vote_response, .append_entries_response, .heartbeat, .heartbeat_response => if (msg.entries.len != 0) return error.Forbidden,
@@ -1169,6 +1232,7 @@ pub const Replica = struct {
         const leaf = "native-primary";
         range: ByteRange,
         schema_json: []const u8,
+        require_existing: bool = false,
     };
 
     /// Prepare a native primary together with the encrypted consensus and
@@ -1180,6 +1244,71 @@ pub const Replica = struct {
             .range = placement.range,
             .schema_json = placement.schema_json,
         });
+    }
+
+    /// A committed metadata cut can mount only an already prepared directory.
+    /// Keep its exact roster and entry scope for the lifetime of the host.
+    pub fn openAdmittedNativePlacement(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, cut: *native_birth.PreparationCut) !Replica {
+        const committed = cut.admitted_plan orelse return error.StorageOwnerAdmissionPending;
+        if (!std.meta.eql(cut.authority, authority)) return error.InvalidNativePrimaryReadiness;
+        const group = cut.range.group_id;
+        const snapshot = cut.snapshot();
+        var plan = try native_readiness.Plan.fromCatalog(a, authority, &snapshot, group);
+        errdefer plan.deinit(a);
+        if (!std.crypto.timing_safe.eql(native_readiness.Digest, plan.digest, committed))
+            return error.InvalidNativePrimaryReadiness;
+        const mapped = try placement_mod.NativePlacement.fromCatalog(authority, &snapshot, group, node.node_id, node.store_id);
+        const native: NativePrimary = .{ .range = mapped.range, .schema_json = mapped.schema_json, .require_existing = true };
+        var replica = try openBoundPlacement(a, io, node, mapped.storage, null, native);
+        errdefer replica.deinit();
+        if (replica.wal.store.compactedIndex() != 0 or replica.wal.durable_snapshot.index != 0)
+            return error.InvalidReplicaState;
+
+        const table = try a.dupe(u8, cut.table.name);
+        errdefer a.free(table);
+        const voters = try a.alloc(u64, plan.members.len);
+        errdefer a.free(voters);
+        for (voters, plan.members) |*voter, member| voter.* = member.node_id;
+        const binding: policy.Binding = .{
+            .metadata_incarnation = authority.metadata_incarnation,
+            .replica_root_incarnation = mapped.storage.root_incarnation,
+            .group_id = group,
+            .role = .{ .table_primary = mapped.storage.namespace },
+        };
+        var keys = try node.registry.resolve(a, io, mapped.storage.policy_id, binding);
+        defer keys.deinit(a);
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, node.replica_root_dir, group, node.node_id);
+        defer layout.deinit(a);
+        const path = try std.fs.path.join(a, &.{ layout.root_dir, NativePrimary.leaf });
+        defer a.free(path);
+        var handle: ?*anyopaque = null;
+        try kernel_errors.statusToError(kernel_abi.antfly_native_primary_open(&.{
+            .primary = nativePrimaryRequest(node, mapped.storage, path, keys.keyring_path, native, false),
+            .table_name = .fromSlice(table),
+            .lsm_root_generation = mapped.storage.record.metadata_version,
+        }, &handle));
+        const owner = handle orelse return error.StorageKernelFailure;
+        errdefer kernel_abi.antfly_storage_owner_close(owner);
+        if (replica.wal.store.conf_state.voters.len == 0 and
+            (try replica.wal.store.storage().lastIndex() != 0 or replica.wal.store.hard_state.current_term != 0 or
+                try replica.projection.latestBatch(group) != null)) return error.InvalidReplicaState;
+        try replica.wal.seedConfStateIfEmpty(voters);
+        const conf = replica.wal.store.conf_state;
+        if (!std.mem.eql(u64, conf.voters, voters) or conf.learners.len != 0 or conf.learners_next.len != 0 or
+            conf.voters_outgoing.len != 0 or conf.auto_leave) return error.InvalidNativePrimaryReadiness;
+        replica.native_writer = .{ .alloc = a, .handle = owner, .table = table, .plan = plan, .voters = voters };
+        return replica;
+    }
+
+    pub fn encodeNativeProposal(self: *const Replica, a: std.mem.Allocator, request: local.storage_db_types.BatchRequest) ![]u8 {
+        const writer = self.native_writer orelse return error.StorageOwnerAdmissionPending;
+        const body = try local.api_internal_batch.encodeBatchRequest(a, request);
+        defer {
+            std.crypto.secureZero(u8, body);
+            a.free(body);
+        }
+        if (body.len == 0 or body.len > NativeWriter.max_payload) return error.InvalidBatchRequest;
+        return std.mem.concat(a, u8, &.{ NativeWriter.frame, &writer.plan.digest, body });
     }
 
     pub fn prepareNativeReadiness(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, catalog: *const metadata.AdminSnapshot, group: u64, expected_plan: ?native_readiness.Digest) !native_readiness.Receipt {
@@ -1334,6 +1463,7 @@ pub const Replica = struct {
             null;
 
         if (!sentinel) {
+            if (native != null and native.?.require_existing) return error.InvalidReplicaState;
             try publishFreshReplica(a, io, node, placement, layout, &keys, scope, snapshot_keys, voters, native);
         } else if (native) |primary| {
             try prepareNativePrimary(a, io, node, layout.root_dir, placement, keys.keyring_path, primary, false);
@@ -1370,11 +1500,8 @@ pub const Replica = struct {
         return .{ .placement = placement, .wal = wal, .projection = projection };
     }
 
-    fn prepareNativePrimary(a: std.mem.Allocator, io: std.Io, node: Node, root: []const u8, placement: StoragePlacement, keyring_path: []const u8, primary: NativePrimary, create: bool) !void {
-        const abi = @import("kernel_owner_abi");
-        const path = try std.fs.path.join(a, &.{ root, NativePrimary.leaf });
-        defer a.free(path);
-        var request: abi.NativePrimaryPrepareRequest = .{
+    fn nativePrimaryRequest(node: Node, placement: StoragePlacement, path: []const u8, keyring_path: []const u8, primary: NativePrimary, create: bool) kernel_abi.NativePrimaryPrepareRequest {
+        var request: kernel_abi.NativePrimaryPrepareRequest = .{
             .create = @intFromBool(create),
             .context = node.storage_context,
             .metadata_incarnation = placement.authority.metadata_incarnation,
@@ -1391,8 +1518,15 @@ pub const Replica = struct {
             .schema_json = .fromSlice(primary.schema_json),
         };
         std.mem.writeInt(u128, &request.root_incarnation, placement.root_incarnation, .big);
+        return request;
+    }
+
+    fn prepareNativePrimary(a: std.mem.Allocator, io: std.Io, node: Node, root: []const u8, placement: StoragePlacement, keyring_path: []const u8, primary: NativePrimary, create: bool) !void {
+        const path = try std.fs.path.join(a, &.{ root, NativePrimary.leaf });
+        defer a.free(path);
+        const request = nativePrimaryRequest(node, placement, path, keyring_path, primary, create);
         if (comptime linked) {
-            return @import("kernel_error_identity").statusToError(abi.antfly_native_primary_prepare(&request));
+            return kernel_errors.statusToError(kernel_abi.antfly_native_primary_prepare(&request));
         } else {
             var runtime = try local.storage_db_selected_root.db.background_runtime.BackendRuntime.init(a, .{ .backend = .manual, .filesystem_io = io });
             defer runtime.deinit();
@@ -1461,6 +1595,11 @@ pub const Replica = struct {
     }
 
     pub fn requireEntry(self: *const Replica, entry: raft.Entry) !void {
+        if (self.native_writer) |*writer| {
+            if (entry.entry_type != .normal) return error.InvalidNativePrimaryReadiness;
+            if (entry.data.len != 0) _ = try writer.payload(entry.data);
+            return;
+        }
         if (row_log.Activation.hasPrefix(entry.data)) {
             if (entry.entry_type != .normal or entry.index == 0) return error.InvalidManagedApplyIdentity;
             try self.verifyActivation(try row_log.Activation.decode(entry.data), entry.term);
@@ -2227,6 +2366,18 @@ pub const Replica = struct {
     fn checkProposals(ptr: *anyopaque, ctx: raft.ProposalAdmission.Context) !void {
         const self: *Replica = @ptrCast(@alignCast(ptr));
         if (ctx.group_id != self.placement.record.group_id) return error.InvalidManagedApplyIdentity;
+        if (self.native_writer != null) {
+            if (ctx.proposed_entries.len != 1) return error.Forbidden;
+            const entry = ctx.proposed_entries[0];
+            try self.requireEntry(entry);
+            // Raft appends an empty normal entry when it becomes leader.
+            if (entry.data.len == 0) return;
+            const admitted = self.admitted_native_digest orelse return error.Forbidden;
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(entry.data, &digest, .{});
+            if (!std.crypto.timing_safe.eql([32]u8, admitted, digest)) return error.Forbidden;
+            return;
+        }
         for (ctx.proposed_entries) |entry| {
             if (row_log.Activation.hasPrefix(entry.data)) {
                 if (entry.entry_type != .normal or ctx.proposed_entries.len != 1) return error.Forbidden;
@@ -2287,6 +2438,7 @@ pub const Replica = struct {
     fn applyBatch(ptr: *anyopaque, batch: state_machine.ApplyBatch) !void {
         const self: *Replica = @ptrCast(@alignCast(ptr));
         if (batch.group_id != self.placement.record.group_id) return error.InvalidManagedApplyIdentity;
+        if (self.native_writer != null) return self.applyNativeBatch(batch);
         if (self.row_scope == null) return self.applyProjection(batch);
         const a = self.cohort.?.alloc;
         const entries = try state_machine.decodeCommittedEntries(a, batch.entries_bytes);
@@ -2400,6 +2552,59 @@ pub const Replica = struct {
         self.row_no_match_activation = no_match_activation;
     }
 
+    fn applyNativeBatch(self: *Replica, batch: state_machine.ApplyBatch) !void {
+        const writer = &self.native_writer.?;
+        const a = writer.alloc;
+        const entries = try state_machine.decodeCommittedEntries(a, batch.entries_bytes);
+        defer a.free(entries);
+        if (entries.len == 0 or entries[entries.len - 1].index != batch.commit_index)
+            return error.InvalidCommittedEntriesEncoding;
+        const projected = try a.alloc(raft.Entry, entries.len);
+        defer a.free(projected);
+        const digests = try a.alloc([NativeWriter.digest_frame.len + 32]u8, entries.len);
+        defer a.free(digests);
+        const latest = try self.projection.latestBatch(batch.group_id);
+        const applied = if (latest) |prior| prior.commit_index else 0;
+        if (entries[0].index > applied +| 1) return error.InvalidCommittedEntriesEncoding;
+        for (entries, projected, digests, 0..) |entry, *projection, *digest, i| {
+            if (entry.term == 0 or entry.index == 0 or (i != 0 and entries[i - 1].index != entry.index - 1))
+                return error.InvalidCommittedEntriesEncoding;
+            projection.* = .{ .term = entry.term, .index = entry.index, .entry_type = entry.entry_type, .data = @constCast(entry.data) };
+            try self.requireEntry(projection.*);
+            if (entry.data.len != 0) {
+                @memcpy(digest[0..NativeWriter.digest_frame.len], NativeWriter.digest_frame);
+                std.crypto.hash.Blake3.hash(entry.data, digest[NativeWriter.digest_frame.len..], .{});
+                projection.data = digest;
+            }
+            if (entry.index <= applied) try self.verifyNativeProjection(a, batch.group_id, projection.*);
+        }
+        const projection_bytes = try state_machine.encodeCommittedEntries(a, projected);
+        defer a.free(projection_bytes);
+
+        var wrote = false;
+        for (entries) |entry| {
+            if (entry.data.len == 0 or entry.index <= applied) continue;
+            try writer.apply(try writer.payload(entry.data), entry.term, entry.index);
+            wrote = true;
+        }
+        // The primary persists each row and its ordered receipt atomically.
+        // Publish the apply watermark only after the primary is durable.
+        if (wrote) try writer.sync();
+        try self.applyProjection(.{ .group_id = batch.group_id, .commit_index = batch.commit_index, .entries_bytes = projection_bytes });
+    }
+
+    fn verifyNativeProjection(self: *Replica, a: std.mem.Allocator, group: u64, entry: raft.Entry) !void {
+        if (linked) {
+            var prior = try self.projection.committedNormalEntry(group, entry.term, entry.index, NativeWriter.digest_frame.len + 32);
+            defer prior.deinit();
+            if (!std.mem.eql(u8, prior.bytes(), entry.data)) return error.ConflictingDataApplyBatch;
+        } else {
+            const prior = try self.projection.committedNormalEntry(a, group, entry.term, entry.index, NativeWriter.digest_frame.len + 32);
+            defer a.free(prior);
+            if (!std.mem.eql(u8, prior, entry.data)) return error.ConflictingDataApplyBatch;
+        }
+    }
+
     fn applyProjection(self: *Replica, batch: state_machine.ApplyBatch) !void {
         if (linked)
             try self.projection.applyBatch(batch.group_id, batch.commit_index, batch.entries_bytes)
@@ -2425,6 +2630,7 @@ pub const Replica = struct {
     }
 
     pub fn deinit(self: *Replica) void {
+        if (self.native_writer) |*writer| writer.deinit();
         self.wal.deinit();
         self.projection.deinit();
         if (self.recovered_owner) |*owner| {
@@ -2698,6 +2904,154 @@ test "controlled native replica publishes the encrypted primary with WAL and app
     try tmp.dir.deleteFile(io, replica_path ++ "/native-primary/directory.key");
     try std.testing.expectError(error.InvalidReplicaState, cfg.prepareControlledNativeReplica(a, io, authority, &cut, 31));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, replica_path ++ "/native-primary/directory.key", .{}));
+}
+
+test "admitted encrypted native replica applies and replays ordered Raft batches" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const signing = local.storage_db_root_signing_identity;
+    var identity = try signing.loadOrCreate(a, io, root);
+    defer std.crypto.secureZero(u8, &identity.seed);
+    const id = try policy.PolicyId.parse("00112233445566778899aabbccddeeff");
+    const authority: Authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') };
+    const peer = @import("../metadata/table_manager.zig");
+    const Intent = @import("../raft/reconciler.zig").PlacementIntent;
+    var stores = [_]peer.StoreRecord{.{
+        .store_id = 19,
+        .node_id = 4,
+        .replica_root_incarnation = identity.root_incarnation,
+        .replica_root_public_key = identity.public_key,
+    }};
+    var intents = [_]Intent{.{
+        .record = .{ .group_id = 31, .replica_id = 1, .local_node_id = 4, .bootstrap_mode = .empty, .metadata_version = 1 },
+        .store_id = 19,
+        .peer_node_ids = &.{4},
+        .serving_state = .planned,
+    }};
+    var cut: native_birth.PreparationCut = .{
+        .authority = authority,
+        .epoch = 1,
+        .table = .{ .name = "accounts", .table_id = 7, .storage = .{ .primary_key_policy_id = id }, .desired_replica_count = 1 },
+        .range = .{ .group_id = 31, .range_id = 9, .table_id = 7, .start_key = "", .end_key = null, .doc_identity_shard_id = 31, .doc_identity_range_id = 9 },
+        .stores = &stores,
+        .placements = &intents,
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "00112233445566778899aabbccddeeff.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+
+    var context: ?*anyopaque = null;
+    try kernel_errors.statusToError(kernel_abi.antfly_storage_context_create(&.{}, &context));
+    defer std.testing.expectEqual(kernel_abi.Status.ok, kernel_abi.antfly_storage_context_destroy(context)) catch unreachable;
+    const cfg: @import("runtime.zig").DataServerConfig = .{
+        .replica_root_dir = root,
+        .store_registration = .{ .store_id = 19, .node_id = 4 },
+        .primary_key_registry = .{ .directory = root },
+        .storage_kernel_context_handle = context,
+    };
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, cfg.openControlledAdmittedNativeHost(a, io, authority, &cut, null, null));
+    cut.admitted_plan = @splat(21);
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, cfg.openControlledAdmittedNativeHost(a, io, authority, &cut, null, null));
+
+    const snapshot = cut.snapshot();
+    var plan = try native_readiness.Plan.fromCatalog(a, authority, &snapshot, 31);
+    defer plan.deinit(a);
+    cut.admitted_plan = plan.digest;
+    try std.testing.expectError(error.InvalidReplicaState, cfg.openControlledAdmittedNativeHost(a, io, authority, &cut, null, null));
+    {
+        var staged = try cfg.openControlledNativeReplica(a, io, authority, &snapshot, 31);
+        defer staged.deinit();
+        try std.testing.expectEqual(@as(usize, 0), staged.wal.store.conf_state.voters.len);
+    }
+
+    const doc_key = "private-native-account";
+    const req: local.storage_db_types.BatchRequest = .{ .writes = &.{.{ .key = doc_key, .value = "{\"value\":\"encrypted-ordered-account\",\"counter\":0}" }} };
+    var index: u64 = 0;
+    var term: u64 = 0;
+    {
+        const host = try cfg.openControlledAdmittedNativeHost(a, io, authority, &cut, null, null);
+        defer host.deinit();
+        try std.testing.expectEqualSlices(u64, &.{4}, host.replica.voterIds().?);
+        try host.raft.host.campaignGroup(31);
+        for (0..16) |_| _ = try host.raft.runRound(1, 8);
+        const untrusted = try host.replica.encodeNativeProposal(a, req);
+        defer a.free(untrusted);
+        try std.testing.expectError(error.Forbidden, host.raft.host.propose(31, untrusted));
+        var accepted: ?u64 = null;
+        try host.proposeNativeBatch(req, &accepted);
+        index = accepted orelse return error.TestUnexpectedResult;
+        for (0..32) |_| {
+            _ = try host.raft.runRound(1, 8);
+            if (try host.replica.projection.latestBatch(31)) |applied| {
+                if (applied.commit_index == index) {
+                    term = applied.last_entry_term;
+                    break;
+                }
+            }
+        }
+        try std.testing.expect(term != 0);
+    }
+    // Recover a crash after the primary commit but before the projection
+    // watermark. The increment must be visible exactly once after replay.
+    const next_index = index + 1;
+    {
+        var interrupted = try Replica.openAdmittedNativePlacement(a, io, .{
+            .node_id = 4,
+            .store_id = 19,
+            .replica_root_dir = root,
+            .registry = cfg.primary_key_registry,
+            .storage_context = context,
+        }, authority, &cut);
+        defer interrupted.deinit();
+        const body = try interrupted.encodeNativeProposal(a, .{ .transforms = &.{.{
+            .key = doc_key,
+            .operations = &.{.{ .op = .inc, .path = "counter", .value_json = "1" }},
+        }} });
+        defer a.free(body);
+        var hard = interrupted.wal.store.hard_state;
+        hard.commit_index = next_index;
+        try interrupted.wal.groupStorage().persistReady(31, .{
+            .hard_state = hard,
+            .entries = &.{.{ .term = term, .index = next_index, .data = body }},
+        });
+        const writer = &interrupted.native_writer.?;
+        try writer.apply(try writer.payload(body), term, next_index);
+        try writer.sync();
+        try std.testing.expectEqual(index, (try interrupted.projection.latestBatch(31)).?.commit_index);
+    }
+    {
+        const host = try cfg.openControlledAdmittedNativeHost(a, io, authority, &cut, null, null);
+        defer host.deinit();
+        for (0..32) |_| {
+            _ = try host.raft.runRound(1, 8);
+            if ((try host.replica.projection.latestBatch(31)).?.commit_index == next_index) break;
+        }
+        try std.testing.expectEqual(next_index, (try host.replica.projection.latestBatch(31)).?.commit_index);
+        const body = try host.replica.encodeNativeProposal(a, req);
+        defer a.free(body);
+        const entries = try state_machine.encodeCommittedEntries(a, &.{.{ .index = index, .term = term, .entry_type = .normal, .data = body }});
+        defer a.free(entries);
+        try host.replica.projectionBuilder().applyBatch(.{ .group_id = 31, .commit_index = index, .entries_bytes = entries });
+        body[body.len - 1] ^= 1;
+        const changed = try state_machine.encodeCommittedEntries(a, &.{.{ .index = index, .term = term, .entry_type = .normal, .data = body }});
+        defer a.free(changed);
+        try std.testing.expectError(error.ConflictingDataApplyBatch, host.replica.projectionBuilder().applyBatch(.{ .group_id = 31, .commit_index = index, .entries_bytes = changed }));
+
+        var output: kernel_abi.VersionedOwnedBytes = .{};
+        defer Replica.NativeWriter.destroyBuffer(&output.buffer);
+        try kernel_errors.statusToError(kernel_abi.antfly_storage_owner_lookup_json(host.replica.native_writer.?.handle, &.{
+            .table_name = .fromSlice("accounts"),
+            .request_json = .fromSlice("{\"key\":\"private-native-account\"}"),
+        }, &output));
+        const row = try std.json.parseFromSlice(struct { value: []const u8, counter: u64 }, a, output.buffer.slice(), .{ .ignore_unknown_fields = true });
+        defer row.deinit();
+        try std.testing.expectEqualStrings("encrypted-ordered-account", row.value.value);
+        try std.testing.expectEqual(@as(u64, 1), row.value.counter);
+    }
 }
 
 test "controlled data replica requires catalog and physical authority for both durable stores" {

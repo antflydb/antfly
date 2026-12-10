@@ -3201,6 +3201,10 @@ pub fn metadataApplyStoreProjection(
                     };
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .native_primary_writer_cut => |data_group| {
+                    const value = handle.store.nativePrimaryWriterCutJson(a, group_id, data_group) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .native_primary_preparation_cut => |data_group| {
                     const value = handle.store.nativePrimaryPreparationCutJson(a, group_id, data_group) catch |err| break :blk switch (err) {
                         error.InvalidNativePrimaryReadiness => .invalid_argument,

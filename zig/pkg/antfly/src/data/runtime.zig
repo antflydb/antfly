@@ -4810,6 +4810,22 @@ pub const ControlledRaftHost = struct {
         });
     }
 
+    /// The serialized host caller has already authorized this batch against
+    /// the current route and schema. Raft owns acknowledgment after apply.
+    pub fn proposeNativeBatch(self: *ControlledRaftHost, request: antfly.db.types.BatchRequest, accepted_index: *?u64) !void {
+        const data = try self.replica.encodeNativeProposal(self.alloc, request);
+        defer {
+            std.crypto.secureZero(u8, data);
+            self.alloc.free(data);
+        }
+        if (self.replica.admitted_native_digest != null) return error.StorageBusy;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(data, &digest, .{});
+        self.replica.admitted_native_digest = digest;
+        defer self.replica.admitted_native_digest = null;
+        try self.raft.host.proposeWithReceipt(self.replica.placement.record.group_id, data, accepted_index);
+    }
+
     pub fn deinit(self: *ControlledRaftHost) void {
         self.raft.deinit();
         self.factory.deinit();
@@ -6283,6 +6299,14 @@ pub const DataServerConfig = struct {
         try placement.requireStorageOnly();
         const replica = try @import("managed_replica.zig").Replica.openPlacement(a, io, node, placement);
         return self.mountControlledRaftHost(a, io, replica, null, null, null);
+    }
+
+    /// Mount a private, metadata-admitted native range. The caller provides
+    /// the authenticated transport for multi-voter ranges.
+    pub fn openControlledAdmittedNativeHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, authority: @import("managed_replica.zig").Authority, cut: *@import("../metadata/native_primary_birth.zig").PreparationCut, transport: ?raft_engine.runtime.transport_iface.Transport, observer: ?antfly.raft.state_machine.ReadStateObserver) !*ControlledRaftHost {
+        const node = try self.controlledReplicaNode();
+        const replica = try @import("managed_replica.zig").Replica.openAdmittedNativePlacement(a, io, node, authority, cut);
+        return self.mountControlledRaftHost(a, io, replica, transport, null, observer);
     }
 
     /// The caller owns authentication of its private peer transport and

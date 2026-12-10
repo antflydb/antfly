@@ -1474,6 +1474,10 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_create_plan = table });
     }
 
+    pub fn nativePrimaryWriterCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_writer_cut = data_group });
+    }
+
     pub fn nativePrimaryPreparationCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_preparation_cut = data_group });
     }
