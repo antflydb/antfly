@@ -28,6 +28,17 @@ row, which is how numpy routes a single-row product.
   separately, so these sums differ from the panel tile in rounding only.
 - Panel calls whose B is at least 1 MiB of f32 are threaded even below the
   flop threshold, as the transposed few-row route already was.
+- GEMM workers spin between kernels (`pool.dispatchKernelJobs`). Waking a
+  parked thread on this host costs 30–160 µs, as much as a whole single-row
+  product, and decode issues those back to back. The workers spin for
+  `ANTFLY_INFERENCE_SPIN_US` (default 100) after each job, then park. One
+  caller owns them at a time; a concurrent or nested caller uses its Io or
+  the Sync pool. Jobs now start within about 1 µs of dispatch; through
+  `Io.Group` they started 50–90 µs late.
+- The runtime OpenBLAS loader defaults to off (`ANTFLY_INFERENCE_BLAS=off`).
+  `auto` and `openblas` still load it on request.
+- `PanelTile` takes the target's register count. AVX2, AVX-512, wasm and
+  baseline x86 keep their tiles; Neon moves from 4 × 2 to 6 × 4 sums.
 - The panel export is now `antfly_x86_sgemm_panels` /
   `antfly_x86_avx512_sgemm_panels`, taking a `Layout` instead of a
   prepacked flag.
@@ -73,28 +84,39 @@ OpenBLAS `A·Bᵀ`.
 | 1024 × 1024 × 1024 | 127 / 122 (1.05×) | 117 / 118 (0.99×) | 127 / 124 (1.03×) |
 | 2048 × 2048 × 2048 | 120 / 125 (0.96×) | 116 / 125 (0.92×) | 121 / 127 (0.96×) |
 
-4 cores:
+4 cores, with spinning GEMM workers:
 
 | m × n × k | A·B | A·Bᵀ | A·Bᵀ prepacked |
 | --- | --- | --- | --- |
-| 1 × 1024 × 1024 | 11 / 23 (0.46×) | 17 / 37 (0.45×) | 15 / 38 (0.38×) |
-| 1 × 4096 × 1024 | 20 / 24 (0.86×) | 22 / 24 (0.92×) | 20 / 25 (0.82×) |
-| 4 × 1024 × 1024 | 36 / 25 (1.46×) | 50 / 30 (1.69×) | 44 / 30 (1.49×) |
-| 8 × 1024 × 1024 | 44 / 51 (0.86×) | 66 / 54 (1.23×) | 66 / 58 (1.13×) |
-| 16 × 1024 × 1024 | 109 / 79 (1.38×) | 96 / 92 (1.04×) | 106 / 87 (1.22×) |
-| 16 × 4096 × 1024 | 114 / 92 (1.24×) | 97 / 108 (0.90×) | 100 / 105 (0.95×) |
-| 64 × 1024 × 1024 | 225 / 222 (1.01×) | 180 / 216 (0.83×) | 208 / 215 (0.96×) |
-| 100 × 4096 × 1024 | 266 / 263 (1.01×) | 289 / 284 (1.02×) | 269 / 230 (1.17×) |
-| 100 × 1024 × 4096 | 259 / 238 (1.09×) | 235 / 259 (0.91×) | 254 / 262 (0.97×) |
-| 100 × 1024 × 1024 | 253 / 254 (1.00×) | 232 / 257 (0.90×) | 302 / 259 (1.16×) |
-| 230 × 4096 × 1024 | 310 / 284 (1.09×) | 285 / 310 (0.92×) | 383 / 295 (1.30×) |
-| 230 × 1024 × 4096 | 413 / 304 (1.36×) | 371 / 313 (1.18×) | 410 / 323 (1.27×) |
-| 230 × 1024 × 1024 | 326 / 287 (1.13×) | 269 / 265 (1.02×) | 298 / 293 (1.02×) |
-| 750 × 4096 × 1024 | 342 / 364 (0.94×) | 341 / 432 (0.79×) | 430 / 438 (0.98×) |
-| 750 × 1024 × 4096 | 409 / 355 (1.15×) | 445 / 387 (1.15×) | 366 / 419 (0.87×) |
-| 512 × 512 × 512 | 296 / 348 (0.85×) | 314 / 321 (0.98×) | 287 / 304 (0.95×) |
-| 1024 × 1024 × 1024 | 381 / 423 (0.90×) | 369 / 388 (0.95×) | 420 / 418 (1.00×) |
-| 2048 × 2048 × 2048 | 454 / 381 (1.19×) | 424 / 454 (0.93×) | 467 / 481 (0.97×) |
+| 1 × 1024 × 1024 | 16 / 18 (0.92×) | 28 / 26 (1.08×) | 22 / 26 (0.85×) |
+| 1 × 4096 × 1024 | 22 / 21 (1.05×) | 23 / 22 (1.04×) | 22 / 22 (1.04×) |
+| 4 × 1024 × 1024 | 25 / 25 (1.02×) | 67 / 28 (2.44×) | 53 / 28 (1.87×) |
+| 8 × 1024 × 1024 | 34 / 45 (0.75×) | 84 / 48 (1.74×) | 77 / 48 (1.61×) |
+| 16 × 1024 × 1024 | 117 / 85 (1.37×) | 104 / 97 (1.08×) | 103 / 99 (1.04×) |
+| 16 × 4096 × 1024 | 131 / 83 (1.58×) | 108 / 75 (1.44×) | 127 / 92 (1.38×) |
+| 64 × 1024 × 1024 | 239 / 171 (1.40×) | 203 / 169 (1.20×) | 218 / 166 (1.32×) |
+| 100 × 4096 × 1024 | 290 / 206 (1.40×) | 256 / 268 (0.95×) | 253 / 230 (1.10×) |
+| 100 × 1024 × 4096 | 244 / 208 (1.18×) | 240 / 225 (1.07×) | 276 / 233 (1.19×) |
+| 100 × 1024 × 1024 | 276 / 237 (1.16×) | 248 / 242 (1.02×) | 281 / 237 (1.18×) |
+| 230 × 4096 × 1024 | 325 / 267 (1.22×) | 297 / 273 (1.09×) | 295 / 278 (1.06×) |
+| 230 × 1024 × 4096 | 294 / 272 (1.08×) | 302 / 304 (0.99×) | 365 / 266 (1.37×) |
+| 230 × 1024 × 1024 | 280 / 271 (1.03×) | 272 / 276 (0.99×) | 290 / 261 (1.11×) |
+| 750 × 4096 × 1024 | 404 / 335 (1.21×) | 330 / 318 (1.04×) | 306 / 327 (0.94×) |
+| 750 × 1024 × 4096 | 422 / 382 (1.10×) | 350 / 371 (0.94×) | 370 / 319 (1.16×) |
+| 512 × 512 × 512 | 256 / 309 (0.83×) | 247 / 275 (0.90×) | 245 / 277 (0.89×) |
+| 1024 × 1024 × 1024 | 352 / 352 (1.00×) | 329 / 393 (0.84×) | 356 / 355 (1.00×) |
+| 2048 × 2048 × 2048 | 377 / 373 (1.01×) | 441 / 457 (0.96×) | 427 / 379 (1.13×) |
+
+Spinning against dispatch through `Io.Group` (`ANTFLY_INFERENCE_SPIN_US=0`),
+Zig GF/s at 1–8 rows, 4 cores. Plain `A·B` at 4–8 rows is within this
+host's noise; repeat runs moved it by up to 70%.
+
+| m × n × k | A·B | A·Bᵀ | A·Bᵀ prepacked |
+| --- | --- | --- | --- |
+| 1 × 1024 × 1024 | 10 → 16 | 16 → 28 | 16 → 22 |
+| 1 × 4096 × 1024 | 20 → 22 | 20 → 23 | 19 → 22 |
+| 4 × 1024 × 1024 | 30 → 25 | 48 → 67 | 39 → 53 |
+| 8 × 1024 × 1024 | 39 → 34 | 56 → 84 | 54 → 77 |
 
 Before these changes, `sgemm` on one core measured 11–13 GF/s from 100 rows
 up (0.10–0.17× OpenBLAS). Prepacked weights measured 3.1–3.8 GF/s at one row
@@ -103,20 +125,16 @@ measured 0.60–0.74×.
 
 ## Open gaps
 
-- **One row on 4 cores (0.4–0.9×).** This is dispatch cost. Four empty
-  jobs take 26 µs through `pool.dispatchJobsIo` and 130 µs through the
-  Sync pool (`dispatchJobs`). A 1024 × 1024 single-row product takes about
-  80 µs on 4 cores, and OpenBLAS's threads spin between calls. Closing
-  this needs a cheaper hand-off, such as spin-then-park GEMM workers. That
-  trades idle CPU for latency and is a runtime policy decision.
-- **750+ rows and large square shapes on 4 cores (0.8–1.0×).** Workers split
-  output columns only, so each one reads all of A per block of B. Splitting
-  rows as well, or blocking A for L2, is the likely fix.
-- **`sgemm` at 8 rows on 4 cores (0.86×).** Two four-row groups stream B
-  twice.
-- The runtime OpenBLAS loader (`backends/openblas.zig`, policy `auto`) still
-  takes every `backends/native.sgemm*` call when `libopenblas.so.0` is
-  present. Whether to route by shape instead is a separate policy change.
+- **512³ and 1024³ `A·Bᵀ` on 4 cores (0.83–0.90×).** Workers split output
+  columns only, so each one reads all of A per block of B, and 512 columns
+  leave each of four workers a single 128-column block. Splitting rows as
+  well, or blocking A for L2, is the likely fix.
+- **`sgemm` at 8 rows on 4 cores (0.75×).** Two four-row groups stream B
+  twice. One eight-row group was rejected (below).
+- **One prepacked row at 1024 × 1024 on 4 cores (0.85×).**
+- The Neon tile and every Arm block size are unmeasured. Qualify them with
+  `zig build build-linalg-blas` and `install-linalg-tests
+  -Dtarget=aarch64-linux-gnu` on an Arm host.
 
 ## Plan: generated SVE, SME and AMX kernels
 
@@ -187,13 +205,26 @@ SVE-256, then AMX bf16 as an opt-in.
 - Exact panel-tile summation order in the prepacked few-row kernel (one
   accumulator chain per vector): 0.85–0.95× at one row, against 0.97–1.03×
   with separate even and odd chains in paired runs.
+- Running calls below the threading threshold on one thread instead of
+  spinning workers: one row runs 2–4× faster on 4 threads than on one,
+  because bandwidth scales with cores.
+- Depth 512 with 128-column B blocks (also 512 × 256 and 384 × 256):
+  geometric mean 1.00× of the current 256 × 256 on 1 and 4 cores over 16–2048
+  rows, with single shapes moving ±20% either way.
+- One eight-row group in `sgemmFewRowsColumns` on AVX-512, two k steps per
+  pass: 1.31× at 8 rows on one core but 0.64× on four (median of 8
+  alternating runs), so it was not kept.
 - Comparing the two libraries in one process on 4 cores: OpenBLAS spinning
   halved the Zig results that followed it (see Method).
 
 ## Validation
 
-- **linalg tests:** all 88 pass with `ANTFLY_INFERENCE_X86_KERNEL=avx512`,
-  `avx2` and `portable`. New tests:
+- **linalg tests:** all 90 pass with `ANTFLY_INFERENCE_X86_KERNEL=avx512`,
+  `avx2` and `portable`. They and `build-linalg-blas` cross-compile for
+  `aarch64-linux-gnu`, which found a 4-lane compile error (also on wasm)
+  now fixed; they have not run on Arm. The wasm32 module builds. New tests:
+  - The spinning pool runs every job once across bursts, parks and busy
+    fallbacks.
   - `sgemm` panel and few-row routes against a direct product, at tail rows
     and columns and unaligned column splits.
   - Few-row transposed tiles against f64.
