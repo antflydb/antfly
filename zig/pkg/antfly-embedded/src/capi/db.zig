@@ -7577,18 +7577,13 @@ pub fn antfly_db_search_json(
 
     var aggregation_results: []JsonSearchAggregationResult = &.{};
     if (parsed.value.aggregations.len > 0) {
-        var agg_source_is_full = result.hits.len == result.total_hits;
+        const plan = @import("../api/aggregation_plan.zig");
         var full_result: ?db_mod.types.SearchResult = null;
         defer {
             if (full_result) |*value| value.deinit();
         }
-        if (!agg_source_is_full) {
-            if (result.total_hits > aggregations_mod.max_aggregation_source_hits)
-                return capi.mapError(error.QueryCandidateBudgetExceeded);
-            var agg_req = req;
-            agg_req.offset = 0;
-            agg_req.limit = if (result.total_hits == 0) 1 else result.total_hits;
-            agg_req.include_stored = true;
+        if (!req.include_stored or !plan.aggregationCanUseCurrentResult(req, result)) {
+            var agg_req = plan.aggregationFullResultRequest(req, result, "legacy Lite search") catch |err| return capi.mapError(err);
             // The rerun feeds only these aggregations; typed doc-value columns
             // can answer it without loading every stored document.
             var aggregations_scratch = std.heap.ArenaAllocator.init(handle.alloc);
@@ -7597,8 +7592,14 @@ pub fn antfly_db_search_json(
             if (aggregationProjectionHint(scratch, parsed.value.aggregations) catch |err| return capi.mapError(err)) |hint| {
                 agg_req.doc_value_aggregations_json = std.json.Stringify.valueAlloc(scratch, hint, .{}) catch |err| return capi.mapError(err);
             }
-            full_result = executeLocalSearch(handle, agg_req) catch |err| return capi.mapError(err);
-            agg_source_is_full = true;
+            const Searcher = struct {
+                handle: *Handle,
+
+                pub fn search(self: @This(), _: Allocator, request: db_mod.types.SearchRequest) !db_mod.types.SearchResult {
+                    return executeLocalSearch(self.handle, request);
+                }
+            };
+            full_result = plan.collectAggregationFullResult(handle.alloc, req, agg_req, Searcher{ .handle = handle }, "legacy Lite search") catch |err| return capi.mapError(err);
         }
         const source = if (full_result) |*value| value else &result;
         const requests = toAggregationRequest(handle.alloc, parsed.value.aggregations) catch |err| return capi.mapErrorContext(err, @src().fn_name);
