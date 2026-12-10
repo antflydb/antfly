@@ -26999,15 +26999,63 @@ pub const RaftApplyStore = struct {
         if (!std.crypto.timing_safe.eql(native_readiness.Digest, admitted, record.plan)) return error.InvalidCatalogRecord;
     }
 
-    fn nativePrimaryFencedRangeTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, data_group: u64) !?native_birth.Retirement.FencedRange {
+    fn readNativePrimaryFencedRangeTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, data_group: u64) !?native_birth.Retirement.FencedRange {
         if (!group_ids.isDataGroupId(data_group)) return error.InvalidNativePrimaryReadiness;
         var key: [256]u8 = undefined;
         const bytes = (try stagingGet(txn, try native_birth.Retirement.FencedRange.key(&key, group, data_group))) orelse return null;
         const record = try native_birth.Retirement.FencedRange.decode(bytes);
         if (record.data_group != data_group) return error.InvalidCatalogRecord;
         _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_primary_fenced_range_version);
+        return record;
+    }
+
+    fn nativePrimaryFencedRangeTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, data_group: u64) !?native_birth.Retirement.FencedRange {
+        const record = (try self.readNativePrimaryFencedRangeTxn(txn, group, data_group)) orelse return null;
         try verifyNativePrimaryFencedRecord(a, txn, group, record);
         return record;
+    }
+
+    /// One metadata cut covers the original publication and its full range
+    /// set. Previously completed ranges need only their compact records.
+    pub fn nativePrimaryRetirementProgressJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, publication: native_birth.Publication) ![]u8 {
+        try publication.validate();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const header = try nativePrimaryHeader(scratch, &txn, group, publication.table_id);
+        const original = (try nativePrimaryPublicationTxn(&txn, group, header)) orelse return error.CatalogGenerationChanged;
+        if (!std.meta.eql(publication, original)) return error.CatalogGenerationChanged;
+        const retiring = try nativePrimaryRetirementTxn(&txn, group, original);
+        const intent = native_birth.Retirement.intent(header.authority, original);
+        const count = header.table.min_ranges;
+        if (count == 0 or count > topology_protocol.max_initial_ranges) return error.InvalidCatalogRecord;
+        const pending = try scratch.alloc(u64, count);
+        var used: usize = 0;
+        var key: [256]u8 = undefined;
+        for (0..count) |ordinal| {
+            const data_group = try @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(header.table.name, @intCast(ordinal), count, original.transition_generation);
+            const claim = (try stagingGet(&txn, try native_birth.groupKey(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
+            const shard = try std.json.parseFromSliceLeaky(native_birth.Shard, scratch, claim, .{});
+            if (shard.table_id != original.table_id or shard.ordinal != ordinal) return error.InvalidCatalogRecord;
+            if (try self.readNativePrimaryFencedRangeTxn(&txn, group, data_group)) |record| {
+                if (!retiring or record.table_id != original.table_id or
+                    !std.crypto.timing_safe.eql([32]u8, record.fence.intent, intent)) return error.InvalidCatalogRecord;
+                const admitted = (try stagingGet(&txn, try native_readiness.key(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
+                if (!std.crypto.timing_safe.eql(native_readiness.Digest, try native_readiness.decodeDigest(admitted), record.plan))
+                    return error.InvalidCatalogRecord;
+            } else {
+                pending[used] = data_group;
+                used += 1;
+            }
+        }
+        return std.json.Stringify.valueAlloc(a, native_birth.Retirement.Progress{
+            .publication = original,
+            .intent = intent,
+            .retiring = retiring,
+            .pending_groups = pending[0..used],
+        }, .{});
     }
 
     pub fn nativePrimaryFencedRange(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) !?native_readiness.RetirementFenceReceipt {
@@ -68232,6 +68280,15 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     }
     try restored.nativePrimaryBirthControl(group, reserve_wire, true);
 
+    const RetirementProgress = native_birth.Retirement.Progress;
+    const pre_retirement = try std.json.parseFromSliceLeaky(RetirementProgress, a, try source.nativePrimaryRetirementProgressJson(a, group, publication), .{});
+    try std.testing.expectEqual(publication, pre_retirement.publication);
+    try std.testing.expect(!pre_retirement.retiring);
+    try std.testing.expectEqual(@as(usize, 2), pre_retirement.pending_groups.len);
+    try std.testing.expect(std.mem.indexOfScalar(u64, pre_retirement.pending_groups, first_private_group) != null);
+    try std.testing.expect(std.mem.indexOfScalar(u64, pre_retirement.pending_groups, second_group) != null);
+    try std.testing.expectError(error.CatalogGenerationChanged, source.nativePrimaryRetirementProgressJson(a, group, wrong));
+
     // The metadata intent is gated before it can withdraw any live routes.
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.nativePrimaryRetirementControl(group, publication, false));
     try std.testing.expectEqualStrings("null", try source.nativePrimaryRetirementRouteJson(a, group, first_private_group));
@@ -68346,6 +68403,10 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     const recorded_fence = (try source.nativePrimaryFencedRange(a, group, first_private_group)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(applied_binding.fence, recorded_fence);
     try std.testing.expect((try source.nativePrimaryFencedRange(a, group, second_group)) == null);
+    const partial_retirement = try std.json.parseFromSliceLeaky(RetirementProgress, a, try source.nativePrimaryRetirementProgressJson(a, group, publication), .{});
+    try std.testing.expect(partial_retirement.retiring);
+    try std.testing.expectEqual(retirement_scope.intent, partial_retirement.intent);
+    try std.testing.expectEqualSlices(u64, &.{second_group}, partial_retirement.pending_groups);
 
     const retirement_image = try source.snapshotBuilder().buildSnapshot(a, group);
     {
@@ -68397,6 +68458,30 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     const writer_cut = try retiring_store.nativePrimaryWriterCutJson(a, group, first_private_group);
     const reopened_writer = (try std.json.parseFromSliceLeaky(?native_birth.PreparationCut, a, writer_cut, .{})) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(private_plan.digest, reopened_writer.admitted_plan.?);
+    const resumed_retirement = try std.json.parseFromSliceLeaky(RetirementProgress, a, try retiring_store.nativePrimaryRetirementProgressJson(a, group, publication), .{});
+    try std.testing.expectEqualDeep(partial_retirement, resumed_retirement);
+
+    var second_applied = applied;
+    second_applied.data_group = second_group;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, retiring_store.nativePrimaryFencedRangeControl(
+        group,
+        try std.json.Stringify.valueAlloc(a, second_applied, .{}),
+        false,
+    ));
+    second_applied.plan = second_plan.digest;
+    var second_applied_receipts: [nodes.len]native_readiness.Receipt = undefined;
+    for (second_plan.members, &second_applied_receipts) |member, *signed| {
+        const ordinal = std.mem.indexOfScalar(u64, &nodes, member.node_id).?;
+        signed.* = try second_plan.signRetirementApplied(member.node_id, member.store_id, roots[ordinal], &pq_roots[ordinal], applied_binding);
+    }
+    second_applied.receipts = &second_applied_receipts;
+    const second_applied_bytes = try std.json.Stringify.valueAlloc(a, second_applied, .{});
+    try Apply.command(&retiring_store, a, group, 20, .{ .confirm_native_primary_fenced_range = second_applied_bytes });
+    const completed_retirement = try std.json.parseFromSliceLeaky(RetirementProgress, a, try retiring_store.nativePrimaryRetirementProgressJson(a, group, publication), .{});
+    try std.testing.expect(completed_retirement.retiring);
+    try std.testing.expectEqual(publication, completed_retirement.publication);
+    try std.testing.expectEqual(retirement_scope.intent, completed_retirement.intent);
+    try std.testing.expectEqual(@as(usize, 0), completed_retirement.pending_groups.len);
 }
 
 test "metadata raft apply store snapshot key registry covers every durable projection class" {

@@ -275,6 +275,15 @@ pub const Retirement = struct {
         }
     };
 
+    pub const Progress = struct {
+        publication: Publication,
+        intent: [32]u8,
+        retiring: bool,
+        pending_groups: []const u64,
+
+        pub const max_encoded_bytes = 1024 + 21 * protocol.max_initial_ranges;
+    };
+
     pub const Route = struct {
         point: PointRoute,
         intent: [32]u8,

@@ -5529,6 +5529,11 @@ pub fn publishNativePrimaryRoutes(service: anytype, a: std.mem.Allocator, input:
 pub fn beginNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) ![]u8 {
     if (!input.setting_admin) return error.Forbidden;
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
+    try commitNativePrimaryRetirementIntent(service, context, publication);
+    return std.json.Stringify.valueAlloc(a, publication, .{});
+}
+
+fn commitNativePrimaryRetirementIntent(service: anytype, context: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) !void {
     try publication.validate();
     try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_retirement_version);
     try service.ensureLinearizableReadWithContext(context);
@@ -5538,7 +5543,7 @@ pub fn beginNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, inpu
         service.lockCatalogMutation();
         defer service.unlockCatalogMutation();
         if (store.nativePrimaryRetirementControl(group, publication, true)) |_| {
-            return std.json.Stringify.valueAlloc(a, publication, .{});
+            return;
         } else |err| switch (err) {
             error.MetadataMutationOutcomeUnknown => {},
             else => return err,
@@ -5549,27 +5554,39 @@ pub fn beginNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, inpu
     service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
     service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
     store.nativePrimaryRetirementControl(group, publication, true) catch return error.MetadataMutationOutcomeUnknown;
-    return std.json.Stringify.valueAlloc(a, publication, .{});
 }
 
 /// Qualify the current roster, then send the proof only to its observed
 /// leader. A retry can observe the same fence after a leadership change.
 pub fn fenceNativePrimaryRange(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, data_group: u64) ![]u8 {
     if (!input.setting_admin) return error.Forbidden;
+    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
+    return std.json.Stringify.valueAlloc(a, try fenceNativePrimaryRangeForIntent(service, a, context, data_group, null), .{});
+}
+
+fn fenceNativePrimaryRangeForIntent(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, data_group: u64, expected_intent: ?[32]u8) !@import("native_primary_readiness.zig").RetirementFenceReceipt {
     const coordinator = @import("managed_cohort_coordinator.zig");
-    const context = try coordinator.setupDeadline(input);
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     const group = service.metadata_group_id;
-    if (try store.nativePrimaryFencedRange(a, group, data_group)) |durable|
-        return std.json.Stringify.valueAlloc(a, durable, .{});
+    if (try store.nativePrimaryFencedRange(a, group, data_group)) |durable| {
+        if (expected_intent) |expected| {
+            if (!std.crypto.timing_safe.eql([32]u8, expected, durable.intent)) return error.CatalogGenerationChanged;
+        }
+        return durable;
+    }
     const bytes = try store.nativePrimaryRetirementRouteJson(a, group, data_group);
     defer a.free(bytes);
     const route = try std.json.parseFromSlice(?@import("native_primary_birth.zig").Retirement.Route, a, bytes, .{});
     defer route.deinit();
     const scope = route.value orelse return error.CatalogGenerationChanged;
     if (scope.point.group_id != data_group) return error.CatalogGenerationChanged;
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_fenced_range_version);
+    if (expected_intent) |expected| {
+        if (!std.crypto.timing_safe.eql([32]u8, expected, scope.intent)) return error.CatalogGenerationChanged;
+    } else {
+        // The table-scoped caller already activated the decoder for its cut.
+        try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_fenced_range_version);
+    }
 
     var local: ?CohortHttp = null;
     defer if (local) |*executor| executor.deinit();
@@ -5610,7 +5627,7 @@ pub fn fenceNativePrimaryRange(service: anytype, a: std.mem.Allocator, input: ap
             service.lockCatalogMutation();
             defer service.unlockCatalogMutation();
             if (store.nativePrimaryFencedRangeControl(group, encoded, true)) |_| {
-                return std.json.Stringify.valueAlloc(a, receipt, .{});
+                return receipt;
             } else |err| switch (err) {
                 error.MetadataMutationOutcomeUnknown => {},
                 else => return error.MetadataMutationOutcomeUnknown,
@@ -5621,9 +5638,46 @@ pub fn fenceNativePrimaryRange(service: anytype, a: std.mem.Allocator, input: ap
         service.waitForTransitionAppliedWithContext(proposal, context) catch return error.MetadataMutationOutcomeUnknown;
         service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
         store.nativePrimaryFencedRangeControl(group, encoded, true) catch return error.MetadataMutationOutcomeUnknown;
-        return std.json.Stringify.valueAlloc(a, receipt, .{});
+        return receipt;
     }
     return error.StoreRootEnrollmentChanged;
+}
+
+/// Advance the exact table publication once under a single request budget.
+/// Independent ranges can make progress when another voter is still catching
+/// up. Only a fresh metadata cut can report the whole table fenced.
+pub fn advanceNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) ![]u8 {
+    if (!input.setting_admin) return error.Forbidden;
+    const wire = @import("native_primary_birth.zig").Retirement;
+    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
+    try publication.validate();
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const group = service.metadata_group_id;
+    const initial_json = try store.nativePrimaryRetirementProgressJson(a, group, publication);
+    defer a.free(initial_json);
+    if (initial_json.len > wire.Progress.max_encoded_bytes) return error.CatalogCommandTooLarge;
+    const initial = try std.json.parseFromSlice(wire.Progress, a, initial_json, .{});
+    defer initial.deinit();
+    if (!std.meta.eql(initial.value.publication, publication)) return error.CatalogGenerationChanged;
+    if (initial.value.retiring and initial.value.pending_groups.len == 0)
+        return a.dupe(u8, initial_json);
+
+    // Check the higher floor before withdrawing a serving publication, and
+    // resume intents started at the older floor only after the same check.
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_fenced_range_version);
+    if (!initial.value.retiring) try commitNativePrimaryRetirementIntent(service, context, publication);
+    // From here the intent is known durable even if this request was a retry.
+    context.markSQLSubmission();
+    for (initial.value.pending_groups) |data_group| {
+        context.ensureActive() catch break;
+        _ = fenceNativePrimaryRangeForIntent(service, a, context, data_group, initial.value.intent) catch |err| switch (err) {
+            error.MetadataMutationOutcomeUnknown, error.MetadataUnavailable, error.ReadUnavailable, error.NotLeader, error.StorageOwnerAdmissionPending, error.StoreRootEnrollmentChanged => continue,
+            else => return error.MetadataMutationOutcomeUnknown,
+        };
+    }
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    return store.nativePrimaryRetirementProgressJson(a, group, publication) catch return error.MetadataMutationOutcomeUnknown;
 }
 
 test "native primary preparation coordinator requires setting authority" {
@@ -5636,6 +5690,7 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expectError(error.Forbidden, publishNativePrimaryRoutes(&service, std.testing.allocator, .{}, 7));
     try std.testing.expectError(error.Forbidden, beginNativePrimaryRetirement(&service, std.testing.allocator, .{}, undefined));
     try std.testing.expectError(error.Forbidden, fenceNativePrimaryRange(&service, std.testing.allocator, .{}, 31));
+    try std.testing.expectError(error.Forbidden, advanceNativePrimaryRetirement(&service, std.testing.allocator, .{}, undefined));
     const request: @import("native_primary_birth.zig").CreateRequest = .{
         .name = "encrypted-docs",
         .definition = .{ .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(41) } }, .num_shards = 2 },
@@ -5653,8 +5708,10 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expect(!retirement_route.requiresAdministrativeGrant() and !retirement_route.isMutation());
     const verify_support: @TypeOf(call) = .{ .verify_native_primary_retirement_support = undefined };
     const fence: @TypeOf(call) = .{ .fence_native_primary_range = 31 };
+    const advance: @TypeOf(call) = .{ .advance_native_primary_retirement = undefined };
     try std.testing.expect(!verify_support.requiresAdministrativeGrant() and !verify_support.isMutation());
     try std.testing.expect(fence.requiresAdministrativeGrant() and fence.isMutation() and fence.tracksSQLSubmission());
+    try std.testing.expect(advance.requiresAdministrativeGrant() and advance.isMutation() and advance.tracksSQLSubmission());
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_retirement_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .begin_native_primary_retirement = undefined }));
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_fenced_range_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .confirm_native_primary_fenced_range = "{}" }));
 

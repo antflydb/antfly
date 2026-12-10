@@ -1478,6 +1478,10 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
+    pub fn nativePrimaryRetirementProgressJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_retirement_progress = serving });
+    }
+
     pub fn nativePrimaryFencedRange(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) !?@import("../metadata/native_primary_readiness.zig").RetirementFenceReceipt {
         const Receipt = @import("../metadata/native_primary_readiness.zig").RetirementFenceReceipt;
         return self.catalogProjection(?Receipt, a, group, .{ .native_primary_fenced_range = data_group });

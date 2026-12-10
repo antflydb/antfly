@@ -3448,9 +3448,11 @@ encrypted apply projection. Metadata protocol floor 296 verifies both
 signatures on every receipt against the current enrollment in metadata
 Raft apply. It records the resulting fence against the exact retirement
 intent and admitted range plan. Snapshots preserve that record, so retries
-can recover it without contacting data voters. Public DROP still needs to
-coordinate every range, drain owners and release the name before
-reclaiming storage.
+can recover it without contacting data voters. The private table
+coordinator withdraws the exact publication and advances its remaining
+ranges. A fresh metadata read reports the ranges still pending, or an
+empty list once every range has a durable fence. Public DROP still needs
+to drain owners and release the name before reclaiming storage.
 Public backup and restore integration, cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 
