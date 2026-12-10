@@ -1681,6 +1681,8 @@ pub const ApiHttpServerConfig = struct {
     /// Optional query-role distributed SQL service; scoped by authenticated capabilities.
     distributed_sql: ?@import("../serverless/sql/runtime.zig").Factory = null,
     sql_deployment: ?@import("../serverless/sql/deployment.zig").Config = null,
+    /// Process-owned directory for native SQL spill files.
+    sql_spill_root: ?[]const u8 = null,
     distributed_sql_scope_seed: ?[64]u8 = null,
     distributed_sql_join: ?@import("antfly_local_sources").sql_catalog.DistributedJoin = null,
     /// Node-local personal connection owner; never populated by distributed configuration.
@@ -1940,6 +1942,18 @@ pub const ApiHttpServerConfig = struct {
 
     pub const SettingAuthority = struct { secret: []const u8, issuer: []const u8 };
 
+    pub fn sqlSpillRootFromEnv(env: *const std.process.Environ.Map) !?[]const u8 {
+        const path = env.get("ANTFLY_SQL_SPILL_DIR") orelse return null;
+        if (!std.fs.path.isAbsolute(path)) return error.InvalidSqlSpillDirectory;
+        return path;
+    }
+
+    pub fn sqlLimits(self: *const ApiHttpServerConfig, limits: @import("antfly_local_sources").sql_runtime.Limits) @import("antfly_local_sources").sql_runtime.Limits {
+        var configured = limits;
+        if (self.sql_spill_root) |path| configured.spill_root = path;
+        return configured;
+    }
+
     pub fn effectiveSettingAuthority(self: *const ApiHttpServerConfig) ?SettingAuthority {
         if (self.setting_authority_secret != null or self.setting_authority_issuer != null) {
             const secret = self.setting_authority_secret orelse return null;
@@ -1966,6 +1980,23 @@ pub const ApiHttpServerConfig = struct {
         self.catalog_publication_authority_available = self.effectiveSettingAuthority() != null;
     }
 };
+
+test "native SQL spill directory overrides only the spill path" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    const limits: @import("antfly_local_sources").sql_runtime.Limits = .{ .spill_bytes = 0 };
+    var cfg: ApiHttpServerConfig = .{ .sql_spill_root = try ApiHttpServerConfig.sqlSpillRootFromEnv(&env) };
+    try std.testing.expectEqualStrings(limits.spill_root, cfg.sqlLimits(limits).spill_root);
+
+    try env.put("ANTFLY_SQL_SPILL_DIR", "relative/path");
+    try std.testing.expectError(error.InvalidSqlSpillDirectory, ApiHttpServerConfig.sqlSpillRootFromEnv(&env));
+    const absolute = if (@import("builtin").os.tag == .windows) "C:\\encrypted\\sql" else "/encrypted/sql";
+    try env.put("ANTFLY_SQL_SPILL_DIR", absolute);
+    cfg.sql_spill_root = try ApiHttpServerConfig.sqlSpillRootFromEnv(&env);
+    const configured = cfg.sqlLimits(limits);
+    try std.testing.expectEqualStrings(absolute, configured.spill_root);
+    try std.testing.expectEqual(@as(u64, 0), configured.spill_bytes);
+}
 
 test "unconfigured remote catalog authority skips background work without borrowing internal credentials" {
     var cfg: ApiHttpServerConfig = .{};

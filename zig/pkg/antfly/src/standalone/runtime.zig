@@ -8576,6 +8576,7 @@ pub fn runFromIterator(
     var sql_configuration = std.heap.ArenaAllocator.init(alloc);
     defer sql_configuration.deinit();
     data_server.api_server_cfg.sql_deployment = try @import("../serverless/sql/deployment.zig").Config.fromEnv(sql_configuration.allocator(), init.environ_map, &secret_store);
+    data_server.api_server_cfg.sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map);
     try data_server.initApiServer();
     local_metadata.data_server = &data_server;
     defer local_metadata.shutdownCdc();

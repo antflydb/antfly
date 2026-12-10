@@ -2653,7 +2653,14 @@ const OwnedRead = struct {
         // prepared epoch on that same snapshot before binding or reading rows.
         var opening: CursorAdmission = .{ .out = arena, .adapter = adapter, .native = &self.native_adapter, .credential = credential, .admitted = admitted_revision, .lease_epoch = tenure, .expected_columns = request.expected_stream_columns, .expected_tables = if (self.guarded.allow_revision_advance) self.guarded.expected_guard else null };
         opening.install(&stream_backend);
-        const opened = try Pull.Stream.openOwned(try @import("../execution/memory_owner.zig").create(adapter.server.alloc, alloc, adapter.server.shared_resource_manager orelse &adapter.server.local_resource_manager), stream_backend, plan.compiled(), parameters, .{ .result_rows = if (plan.compiled().statement == .copy_to) std.math.maxInt(usize) else request.limit, .page_rows = 256, .spill_bytes = if (self.native_adapter.managed_plaintext_projections.len != 0) 0 else (@import("antfly_local_sources").sql_runtime.Limits{}).spill_bytes, .parameter_cells = request.parameter_cells, .parameter_owner = request.parameter_owner });
+        const limits = server.cfg.sqlLimits(.{
+            .result_rows = if (plan.compiled().statement == .copy_to) std.math.maxInt(usize) else request.limit,
+            .page_rows = 256,
+            .spill_bytes = if (self.native_adapter.managed_plaintext_projections.len != 0) 0 else (@import("antfly_local_sources").sql_runtime.Limits{}).spill_bytes,
+            .parameter_cells = request.parameter_cells,
+            .parameter_owner = request.parameter_owner,
+        });
+        const opened = try Pull.Stream.openOwned(try @import("../execution/memory_owner.zig").create(adapter.server.alloc, alloc, adapter.server.shared_resource_manager orelse &adapter.server.local_resource_manager), stream_backend, plan.compiled(), parameters, limits);
         if (opened == null) {
             if (self.native_cut) |cut| cut.release();
             if (self.decision_runtime) |*active| active.deinit();

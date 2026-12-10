@@ -1290,6 +1290,7 @@ pub fn runFromIterator(
         .secret_store = if (secret_store_initialized) &secret_store else null,
         .api_server_cfg = .{
             .sql_deployment = sql_config,
+            .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
             .auth_enabled = effective_auth_enabled,
             .experimental = cli.experimental,
             .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,

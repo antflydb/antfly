@@ -834,7 +834,8 @@ pub const Adapter = struct {
         return null;
     }
 
-    pub fn execute(self: *Adapter, alloc: std.mem.Allocator, compiled: *const @import("antfly_local_sources").sql_compiler.Compiled, parameters: []const std.json.Value, limits: @import("antfly_local_sources").sql_runtime.Limits, guarded_backend: ?catalog.Backend) !@import("antfly_local_sources").sql_runtime.Result {
+    pub fn execute(self: *Adapter, alloc: std.mem.Allocator, compiled: *const @import("antfly_local_sources").sql_compiler.Compiled, parameters: []const std.json.Value, request_limits: @import("antfly_local_sources").sql_runtime.Limits, guarded_backend: ?catalog.Backend) !@import("antfly_local_sources").sql_runtime.Result {
+        const limits = self.server.cfg.sqlLimits(request_limits);
         self.admitted_mutation = null;
         self.managed_operation_affected = null;
         if (@import("../session/ephemeral_command.zig").needed(self, compiled.statement))
