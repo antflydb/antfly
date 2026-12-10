@@ -380,6 +380,9 @@ pub const Reader = struct {
         if (ids.len != values.len) return error.InvalidArgument;
         for (ids, 0..) |id, i| if (i != 0 and ids[i - 1] > id) return error.InvalidArgument;
         @memset(values, null);
+        var hint: @import("mapped_checksum_read.zig").Hint = .{};
+        defer hint.release();
+        var covered_until: usize = 0;
         var position: usize = 0;
         while (position < ids.len) {
             const block = self.findBlock(ids[position]) orelse {
@@ -387,12 +390,50 @@ pub const Reader = struct {
                 continue;
             };
             const descriptor_value = try self.descriptor(block);
-            try self.validateBlock(block, descriptor_value, kind);
+            if (@import("builtin").os.tag == .linux and self.mapped_checksum_reads and kind == .metadata and position >= covered_until and
+                ids.len - position > 1 and !isVerified(self.verified_metadata_data, block))
+            {
+                hint.release();
+                if (try self.metadataReadWindow(ids[position..], block, descriptor_value)) |window| {
+                    hint = @import("mapped_checksum_read.zig").advise(window.bytes);
+                    if (hint.bytes != 0) covered_until = position + window.ids;
+                }
+            }
+            try self.validateBlockWithAdvice(block, descriptor_value, kind, position < covered_until);
             while (position < ids.len and ids[position] <= descriptor_value.last_id) : (position += 1) {
                 const row = (try self.findRow(descriptor_value, ids[position])) orelse continue;
                 values[position] = try self.valueAt(descriptor_value, kind, row);
             }
         }
+    }
+
+    const ReadWindow = struct { bytes: []const u8, ids: usize };
+
+    // Bundle checksum reads only for cold blocks in this sorted request. Limit
+    // gaps to one quarter of requested block bytes and use the shared advice
+    // budget. Readers can always fall back to per-block demand and validation.
+    fn metadataReadWindow(self: Reader, ids: []const u64, first: usize, desc: Descriptor) !?ReadWindow {
+        var block = first;
+        var current = desc;
+        var used: usize = 0;
+        var consumed: usize = 0;
+        var result: ?ReadWindow = null;
+        while (current.metadata_count != 0 and !isVerified(self.verified_metadata_data, block)) {
+            const end = current.index_offset + current.index_len;
+            const extent = end - desc.data_offset;
+            if (extent > @import("mapped_checksum_read.zig").max_advice_bytes) break;
+            const block_bytes = current.data_len + current.index_len;
+            // Leaf-only bytes can account for up to eight bytes per row.
+            if (current.count * @sizeOf(u64) > block_bytes / 4) break;
+            used += block_bytes;
+            if (extent - used > used / 4) break;
+            while (consumed < ids.len and ids[consumed] <= current.last_id) consumed += 1;
+            if (block != first) result = .{ .bytes = self.data[desc.data_offset..end], .ids = consumed };
+            if (consumed == ids.len) break;
+            block = self.findBlock(ids[consumed]) orelse break;
+            current = try self.descriptor(block);
+        }
+        return result;
     }
 
     pub fn contains(self: Reader, kind: Kind, id: u64) !bool {
@@ -523,12 +564,15 @@ pub const Reader = struct {
         if (previous_end != self.root_offset) return error.CorruptedVectorDirectory;
     }
     fn validateBlock(self: Reader, block_index: usize, descriptor_value: Descriptor, verify_data: ?Kind) !void {
+        return self.validateBlockWithAdvice(block_index, descriptor_value, verify_data, false);
+    }
+    fn validateBlockWithAdvice(self: Reader, block_index: usize, descriptor_value: Descriptor, verify_data: ?Kind, covered: bool) !void {
         var block_hint: @import("mapped_checksum_read.zig").Hint = .{};
         defer block_hint.release();
-        var advised_metadata = false;
+        var advised_metadata = covered;
         if (!isVerified(self.verified_indexes, block_index)) {
             const index = self.indexBytes(descriptor_value);
-            if (self.mapped_checksum_reads) {
+            if (self.mapped_checksum_reads and !covered) {
                 // The metadata plane immediately precedes the row index. One
                 // bounded read covers both checksums on a first metadata hit.
                 const extent = descriptor_value.data_len + index.len;
@@ -1136,4 +1180,26 @@ test "HBC vector directory sorted batch preserves missing rows boundaries and ch
     var corrupt = try Reader.init(alloc, bytes);
     defer corrupt.deinit();
     try std.testing.expectError(error.VectorDirectoryChecksumMismatch, corrupt.getManySorted(.metadata, &.{3}, results[0..1]));
+}
+
+test "metadata read windows coalesce requested neighbors and retain independent checksums" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc);
+    defer writer.deinit();
+    const metadata: [64]u8 = @splat('a');
+    for (1..1025) |id| try writer.appendRow(id, "leaf-001", &metadata);
+    const bytes = try writer.build();
+    defer alloc.free(bytes);
+    var reader = try Reader.init(alloc, bytes);
+    defer reader.deinit();
+    const first = try reader.descriptor(0);
+    const next = try reader.descriptor(1);
+    const window = (try reader.metadataReadWindow(&.{ 1, 1, 257, 769 }, 0, first)).?;
+    try std.testing.expectEqual(@as(usize, 3), window.ids);
+    try std.testing.expectEqual(next.index_offset + next.index_len - first.data_offset, window.bytes.len);
+    try std.testing.expect(try reader.metadataReadWindow(&.{ 1, 769 }, 0, first) == null);
+    try std.testing.expect(try reader.metadataReadWindow(&.{ 1, 1 }, 0, first) == null);
+    bytes[next.index_offset - 1] ^= 1;
+    try std.testing.expectError(error.VectorDirectoryChecksumMismatch, reader.validateBlockWithAdvice(1, next, .metadata, true));
+    try std.testing.expect(!isVerified(reader.verified_metadata_data, 1));
 }

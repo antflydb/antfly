@@ -20,11 +20,15 @@ pub const Device = struct {
     bytes: u64,
 
     pub fn sample() !?@This() {
+        return sampleWithIo(std.testing.io);
+    }
+
+    pub fn sampleWithIo(io: std.Io) !?@This() {
         const dev = std.c.getenv("ANTFLY_BENCH_DENSE_IO_DEVICE") orelse return null;
-        const counters = try std.Io.Dir.cwd().openFile(std.testing.io, "/sys/fs/cgroup/io.stat", .{});
-        defer counters.close(std.testing.io);
+        const counters = try std.Io.Dir.cwd().openFile(io, "/sys/fs/cgroup/io.stat", .{});
+        defer counters.close(io);
         var buffer: [4096]u8 = undefined;
-        var reader = counters.readerStreaming(std.testing.io, &buffer);
+        var reader = counters.readerStreaming(io, &buffer);
         const raw = try reader.interface.allocRemaining(std.heap.page_allocator, .limited(65536));
         defer std.heap.page_allocator.free(raw);
         var lines = std.mem.tokenizeScalar(u8, raw, '\n');
