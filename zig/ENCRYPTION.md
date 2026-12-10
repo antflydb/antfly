@@ -3591,6 +3591,12 @@ row version per range. It also reads the archived version watermark,
 which can exceed every surviving row version after deletes. The
 destination import must preserve that floor when it resumes allocation.
 
+The packaged cluster test replayed an archived document into a hidden
+encrypted range, checked the destination files for the plaintext marker,
+and cold-restarted all three data voters. Each voter then proved a
+durable mount position at or beyond the committed replay receipt.
+[Packaged cluster test](e2e/antfly/test_managed_enrollment.py)
+
 Resumable replay must commit the batch cursor and its row writes
 together in the destination range. Bind the cursor to the restore
 reservation, source shard digest, last archived key and batch digest.

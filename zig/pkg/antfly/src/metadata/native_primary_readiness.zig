@@ -365,7 +365,15 @@ pub const MountReceipt = struct {
 
 pub const MountPort = struct {
     ptr: *anyopaque,
-    attest: *const fn (*anyopaque, std.mem.Allocator, MountRequest, local.api_operation.RequestContext) anyerror!MountReceipt,
+    attest_fn: *const fn (*anyopaque, std.mem.Allocator, MountRequest, local.api_operation.RequestContext) anyerror!MountReceipt,
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const VTable = struct { attest: @FieldType(MountPort, "attest_fn") };
+    const Boundary = local.runtime_callback_abi.Boundary(VTable);
+
+    pub fn attest(self: MountPort, alloc: std.mem.Allocator, request: MountRequest, context: local.api_operation.RequestContext) !MountReceipt {
+        return Boundary.call("attest", self.boundary_dispatch, self.attest_fn, .{ self.ptr, alloc, request, context });
+    }
 };
 
 pub const MountedRange = struct {

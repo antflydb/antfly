@@ -11846,11 +11846,17 @@ pub const DataServer = struct {
 
     fn nativePrimaryMountOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../metadata/native_primary_readiness.zig").MountRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").MountReceipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        try request.validate();
+        request.validate() catch return error.CatalogGenerationChanged;
         try context.ensureActive();
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
-        const setup = try self.managedReplicaSetup();
-        const receipt = try ranges.attestNativeMount(setup.node, setup.authority, a, request);
+        const setup = self.managedReplicaSetup() catch |err| switch (err) {
+            error.MetadataUnavailable => return error.ReadUnavailable,
+            else => return err,
+        };
+        const receipt = ranges.attestNativeMount(setup.node, setup.authority, a, request) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness => return error.CatalogGenerationChanged,
+            else => return err,
+        };
         try context.ensureActive();
         return receipt;
     }
@@ -12996,7 +13002,7 @@ pub const DataServer = struct {
         else
             null;
         api_server_cfg.native_primary_mount = if (self.data_raft != null and self.primary_key_registry.directory != null)
-            .{ .ptr = self, .attest = nativePrimaryMountOperation }
+            .{ .ptr = self, .attest_fn = nativePrimaryMountOperation }
         else
             null;
         api_server_cfg.native_primary_retirement_fence = if (self.data_raft != null and self.primary_key_registry.directory != null)
