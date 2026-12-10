@@ -3703,8 +3703,13 @@ longer must retain those generations separately. Remote repository restores
 use the same immutable generation binding and rely on the operator's object
 retention policy. Their recovery credentials continue to use `restore.read`.
 
-Cleanup of canceled encrypted owners still needs integration. Cross-range batches, policy-aware
-mutations, search and typed relational serving also remain open.
+With metadata decoder 302 activated, cancellation records the exact
+unpublished reservation and destination key policy in metadata Raft.
+The record survives job expiry and metadata snapshot recovery. It
+closes preparation and mounting for that reservation. The follow-on
+owner fence, voter drain and file reclamation still need integration.
+Cross-range batches, policy-aware mutations, search and typed
+relational serving also remain open.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

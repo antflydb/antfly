@@ -513,6 +513,40 @@ pub const Publication = struct {
     }
 };
 
+/// Retains the exact hidden owner identity after the public job history
+/// expires. Cleanup must still fence and drain the reserved voters.
+pub const CanceledRestore = struct {
+    authority: primary_placement.Authority,
+    table_id: u64,
+    transition_generation: u64,
+    reservation: readiness.Digest,
+    source: RestoreSource,
+    destination_policy_id: [16]u8,
+
+    pub fn fromHeader(header: Header) !CanceledRestore {
+        const source = header.restore_source orelse return error.InvalidCatalogRecord;
+        if (source.job_id == null) return error.InvalidCatalogRecord;
+        try source.validate();
+        const policy = header.table.storage.primary_key_policy_id orelse return error.InvalidCatalogRecord;
+        return .{
+            .authority = header.authority,
+            .table_id = header.table.table_id,
+            .transition_generation = header.transition_generation,
+            .reservation = header.reservation,
+            .source = source,
+            .destination_policy_id = policy.bytes,
+        };
+    }
+
+    pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_canceled_restore:{d}:", .{group});
+    }
+
+    pub fn key(buf: []u8, group: u64, table_id: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_canceled_restore:{d}:{d}", .{ group, table_id });
+    }
+};
+
 /// Metadata retains the original publication while its ranges retire. The
 /// fence intent is derived from that publication and its catalog authority.
 pub const Retirement = struct {

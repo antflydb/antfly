@@ -4961,6 +4961,7 @@ const NativePrimarySweep = struct {
         if (ranges.nativePlanDigest(group) != null) return true;
         const bytes = source.systemCatalog(ranges.alloc, context, .{ .native_primary_writer_cut = group }) catch |err| switch (err) {
             error.NativePrimaryRetired => return reclaim(ranges, cfg, authority, source, group, context),
+            error.RestoreJobFenced => return true,
             else => return err,
         };
         defer ranges.alloc.free(bytes);

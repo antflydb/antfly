@@ -26672,6 +26672,8 @@ pub const RaftApplyStore = struct {
         const header = try std.json.parseFromSliceLeaky(native_birth.Header, a, raw_header, .{ .allocate = .alloc_always });
         if (header.authority.metadata_group_id != group or header.table.table_id != shard.table_id or
             !try metadataIncarnationMatchesTxn(txn, group, header.authority.metadata_incarnation)) return error.InvalidCatalogRecord;
+        if (header.restore_source != null and try canceledNativeRestoreTxn(a, txn, group, header) != null)
+            return error.RestoreJobFenced;
         const fence = try self.loadTableTransitionFenceTxn(txn, group, shard.table_id);
         if (fence.active() or fence.generation != header.transition_generation or
             try stagingGet(txn, try reallocationRequestKeyForGroup(&buf, group)) != null)
@@ -26992,6 +26994,43 @@ pub const RaftApplyStore = struct {
         const publication = try native_birth.Publication.decode(raw);
         if (!publication.matches(header)) return error.InvalidCatalogRecord;
         return publication;
+    }
+
+    fn canceledNativeRestoreTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, header: native_birth.Header) !?native_birth.CanceledRestore {
+        var key: [256]u8 = undefined;
+        const raw = (try stagingGet(txn, try native_birth.CanceledRestore.key(&key, group, header.table.table_id))) orelse return null;
+        const canceled = try std.json.parseFromSliceLeaky(native_birth.CanceledRestore, a, raw, .{});
+        if (!std.meta.eql(canceled, try native_birth.CanceledRestore.fromHeader(header))) return error.InvalidCatalogRecord;
+        return canceled;
+    }
+
+    fn recordCanceledNativeRestoreTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, job_id: u64, encoded_job: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const Job = struct {
+            table_name: []const u8,
+            job_id: u64,
+            phase: @import("../../api/restore_jobs.zig").Phase,
+            cancel_requested: bool = false,
+            native_backup: restore_inputs.NativeBackupBinding,
+        };
+        const job = std.json.parseFromSliceLeaky(Job, a, encoded_job, .{ .ignore_unknown_fields = true }) catch |err|
+            return if (err == error.OutOfMemory) err else error.InvalidRestoreJobRecord;
+        if (job.job_id != job_id) return error.InvalidRestoreJobRecord;
+        if (!job.cancel_requested and job.phase != .failed and job.phase != .cancelled) return;
+        const header = (try nativePrimaryHeaderByNameTxn(a, txn, group, job.table_name)) orelse return;
+        var source = job.native_backup.source;
+        source.job_id = job_id;
+        if (!std.meta.eql(header.restore_source, @as(?native_birth.RestoreSource, source))) return;
+        if (try nativePrimaryPublicationTxn(txn, group, header) != null) return;
+        if (try canceledNativeRestoreTxn(a, txn, group, header) != null) return;
+        const canceled = try native_birth.CanceledRestore.fromHeader(header);
+        if (!std.mem.eql(u8, &canceled.destination_policy_id, &job.native_backup.destination_policy_id))
+            return error.InvalidCatalogRecord;
+        var key: [256]u8 = undefined;
+        const encoded = try std.json.Stringify.valueAlloc(a, canceled, .{});
+        try txn.put(try native_birth.CanceledRestore.key(&key, group, canceled.table_id), encoded);
     }
 
     /// Resolve published and retiring owners through the same exact name row.
@@ -27532,7 +27571,10 @@ pub const RaftApplyStore = struct {
         // cannot expose their state without durable restore completion.
         if (header.restore_source != null and !restoring) return error.StorageOwnerAdmissionPending;
         if (mode == .observe) return error.MetadataMutationOutcomeUnknown;
-        if (restoring) try requireActiveNativeRestoreJobTxn(a, txn, group, header.table, header.restore_source);
+        if (restoring) {
+            if (try canceledNativeRestoreTxn(a, txn, group, header) != null) return error.RestoreJobFenced;
+            try requireActiveNativeRestoreJobTxn(a, txn, group, header.table, header.restore_source);
+        }
         var readiness = try self.nativePrimaryBirthStatusTxn(a, txn, group, header, if (restoring) .restored else .mounted);
         defer readiness.deinit(a);
         const mounted = readiness.plan orelse return error.StorageOwnerAdmissionPending;
@@ -41690,6 +41732,7 @@ pub const RaftApplyStore = struct {
         managed_checkpoint_policy,
         managed_checkpoint_rollout,
         managed_table_publication,
+        native_primary_canceled_restore,
     };
     const MetadataSnapshotKey = union(enum) {
         prefix: MetadataSnapshotKeyFn,
@@ -41810,6 +41853,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .reallocation_request, .key = .{ .point = reallocationRequestKeyForGroup } },
         .{ .projection = .reallocation_request_pending, .key = .{ .point = pendingReallocationRequestKeyForGroup } },
         .{ .projection = .catalog_revision, .key = .{ .point = catalogRevisionKeyForGroup } },
+        .{ .projection = .native_primary_canceled_restore, .key = .{ .prefix = native_birth.CanceledRestore.prefix } },
     };
 
     const MetadataSnapshotProjectionMask = @Int(.unsigned, @typeInfo(MetadataSnapshotProjection).@"enum".field_names.len);
@@ -41944,7 +41988,9 @@ pub const RaftApplyStore = struct {
                 metadataSnapshotProjectionBit(.table_transition_fence),
             .upsert_reconcile_lease, .remove_reconcile_lease => metadataSnapshotProjectionBit(.reconcile_lease),
             .upsert_shuffle_join_lease, .remove_shuffle_join_lease => metadataSnapshotProjectionBit(.shuffle_join_lease),
-            .upsert_restore_job, .create_restore_job, .remove_restore_job, .remove_restore_jobs, .remove_restore_job_if_matches => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference),
+            .upsert_restore_job => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference) |
+                metadataSnapshotProjectionBit(.native_primary_canceled_restore),
+            .create_restore_job, .remove_restore_job, .remove_restore_jobs, .remove_restore_job_if_matches => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.sql_completion_reference),
             .create_restore_job_with_staging => metadataSnapshotProjectionBit(.restore_job) | metadataSnapshotProjectionBit(.restore_staging),
             .compare_and_set_job_state, .remove_job_state_if_matches => metadataSnapshotProjectionBit(.job_state) | metadataSnapshotProjectionBit(.job_owner) | metadataSnapshotProjectionBit(.job_schedule),
             .compare_and_set_backup_cohort => metadataSnapshotProjectionBit(.backup_cohort) | metadataSnapshotProjectionBit(.backup_cohort_progress) | metadataSnapshotProjectionBit(.backup_cohort_lock),
@@ -45211,11 +45257,11 @@ pub const RaftApplyStore = struct {
                 };
             },
             .confirm_native_primary_mount => |bytes| self.confirmNativePrimaryMountTxn(txn, group_id, bytes, .apply) catch |err| switch (err) {
-                error.InvalidNativePrimaryReadiness, error.InvalidPrimaryKeyPolicyBinding, error.ManagedPrimaryKeyPolicyUnavailable, error.DuplicateTopologyNodeId, error.InvalidTopologyNodeId, error.StoreRootEnrollmentChanged, error.StorageOwnerAdmissionPending, error.TableTopologyProtocolUpgradeRequired => {},
+                error.InvalidNativePrimaryReadiness, error.InvalidPrimaryKeyPolicyBinding, error.ManagedPrimaryKeyPolicyUnavailable, error.DuplicateTopologyNodeId, error.InvalidTopologyNodeId, error.StoreRootEnrollmentChanged, error.StorageOwnerAdmissionPending, error.TableTopologyProtocolUpgradeRequired, error.RestoreJobFenced => {},
                 else => return err,
             },
             .admit_native_primary => |bytes| self.admitNativePrimaryTxn(txn, group_id, bytes, .apply) catch |err| switch (err) {
-                error.InvalidNativePrimaryReadiness, error.InvalidPrimaryKeyPolicyBinding, error.ManagedPrimaryKeyPolicyUnavailable, error.DuplicateTopologyNodeId, error.InvalidTopologyNodeId, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => {},
+                error.InvalidNativePrimaryReadiness, error.InvalidPrimaryKeyPolicyBinding, error.ManagedPrimaryKeyPolicyUnavailable, error.DuplicateTopologyNodeId, error.InvalidTopologyNodeId, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired, error.RestoreJobFenced => {},
                 else => return err,
             },
             .apply_managed_table_file => |bytes| self.applyManagedTableFileTxn(txn, group_id, bytes) catch |err| switch (err) {
@@ -45920,11 +45966,13 @@ pub const RaftApplyStore = struct {
             .upsert_restore_job, .create_restore_job => |record| {
                 var key_buf: [256]u8 = undefined;
                 const key = try restoreJobKeyForGroup(&key_buf, group_id, record.key);
+                var records_native_cleanup = false;
                 if (try restore_inputs.requiresNativeBackupVersion(self.alloc, record.value)) {
-                    _ = self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_primary_restore_verification_version) catch |err| switch (err) {
+                    const activation = self.requireTopologyActivationTxn(txn, group_id, topology_protocol.native_primary_restore_verification_version) catch |err| switch (err) {
                         error.TableTopologyProtocolUpgradeRequired => return,
                         else => return err,
                     };
+                    records_native_cleanup = command == .upsert_restore_job and activation.version >= topology_protocol.native_primary_restore_cleanup_version;
                 }
                 if (try stagingGet(txn, key)) |existing| {
                     if (command == .create_restore_job or try restore_inputs.isCompletedNativeBackup(self.alloc, existing)) return;
@@ -45936,6 +45984,7 @@ pub const RaftApplyStore = struct {
                 const suffix = record.key[restore_job_logical_prefix.len..];
                 const parsed_id: ?u64 = if (suffix.len == 16) std.fmt.parseInt(u64, suffix, 16) catch null else null;
                 if (parsed_id) |job_id| {
+                    if (records_native_cleanup) try self.recordCanceledNativeRestoreTxn(txn, group_id, job_id, record.value);
                     const refs = @import("../sql/completion_references.zig");
                     var consumer_buf: [200]u8 = undefined;
                     const consumers = try stagingGet(txn, try refs.countKey(&consumer_buf, group_id, job_id));
@@ -69808,14 +69857,40 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     var canceled_restore = try RaftApplyStore.init(alloc, .{ .root_dir = canceled_path });
     defer canceled_restore.deinit();
     try std.testing.expect(try canceled_restore.snapshotBuilder().installSnapshot(a, group, @intCast(release_index + 15), before_restore_publication_image));
+    var cleanup_activation = upgraded;
+    cleanup_activation.version = topology_protocol.native_primary_restore_cleanup_version;
+    try Apply.command(&canceled_restore, a, group, @intCast(release_index + 16), .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, cleanup_activation, .{}) });
     running_restore_job.cancel_requested = true;
     const canceled_job_bytes = try std.json.Stringify.valueAlloc(a, running_restore_job, .{});
-    try Apply.command(&canceled_restore, a, group, @intCast(release_index + 16), .{ .upsert_restore_job = .{ .key = native_job_key, .value = canceled_job_bytes } });
+    try Apply.command(&canceled_restore, a, group, @intCast(release_index + 17), .{ .upsert_restore_job = .{ .key = native_job_key, .value = canceled_job_bytes } });
     try std.testing.expectError(error.RestoreJobFenced, canceled_restore.nativePrimaryRestoreRouteJson(a, group, replay_request));
     try std.testing.expectError(error.RestoreJobFenced, canceled_restore.nativeRestorePublicationControl(group, restored_publication, false));
-    try Apply.command(&canceled_restore, a, group, @intCast(release_index + 17), publish_command);
+    try std.testing.expectError(error.RestoreJobFenced, canceled_restore.nativePrimaryWriterCutJson(a, group, fresh_group));
+    try Apply.command(&canceled_restore, a, group, @intCast(release_index + 18), publish_command);
     try std.testing.expectEqual(@as(?native_birth.Publication, null), try canceled_restore.observeNativeRestorePublication(group, observe_restore));
     try std.testing.expectEqualStrings("null", try canceled_restore.nativePrimaryPointRouteJson(a, group, .{ .table = private_table.name, .key_hex = "61" }));
+
+    var terminal_cancel = running_restore_job;
+    terminal_cancel.phase = .cancelled;
+    terminal_cancel.expires_at_ms = 4;
+    try Apply.command(&canceled_restore, a, group, @intCast(release_index + 19), .{ .upsert_restore_job = .{ .key = native_job_key, .value = try std.json.Stringify.valueAlloc(a, terminal_cancel, .{}) } });
+    try Apply.command(&canceled_restore, a, group, @intCast(release_index + 20), .{ .remove_restore_job = .{ .key = native_job_key } });
+    try std.testing.expect((try canceled_restore.getRestoreJobRecord(a, group, native_job_key)) == null);
+    const cleanup_image = try canceled_restore.snapshotBuilder().buildSnapshot(a, group);
+    const cleanup_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/restore-cleanup", .{tmp.sub_path});
+    var cleanup_restored = try RaftApplyStore.init(alloc, .{ .root_dir = cleanup_path });
+    defer cleanup_restored.deinit();
+    try std.testing.expect(try cleanup_restored.snapshotBuilder().installSnapshot(a, group, @intCast(release_index + 20), cleanup_image));
+    {
+        var txn = try cleanup_restored.store.beginReadTxn();
+        defer txn.abort();
+        const hidden = try RaftApplyStore.nativePrimaryHeader(a, &txn, group, successor_id);
+        const canceled = (try RaftApplyStore.canceledNativeRestoreTxn(a, &txn, group, hidden)).?;
+        try std.testing.expectEqual(restore_request.source, canceled.source);
+        try std.testing.expectEqual(restored_publication.reservation, canceled.reservation);
+        try std.testing.expectEqual(restore_reservation.table.storage.primary_key_policy_id.?.bytes, canceled.destination_policy_id);
+    }
+    try std.testing.expectError(error.RestoreJobFenced, cleanup_restored.nativePrimaryPreparationCutJson(a, group, fresh_group));
 
     try Apply.command(&proof_restored, a, group, @intCast(release_index + 16), publish_command);
     try proof_restored.nativeRestorePublicationControl(group, restored_publication, true);
