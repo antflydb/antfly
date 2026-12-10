@@ -13344,6 +13344,17 @@ static NSString *antfly_metal_shader_source(void) {
            "        if (lane == 0u) output[group] = total;\n"
            "        return;\n"
            "    }\n"
+           "#elif defined(ANTFLY_F32_ORDERED_DOT_2816_128)\n"
+           "    if (p.in_dim == 2816u && p.out_dim == 128u) {\n"
+           "        if (group >= 128u) return;\n"
+           "        device const float *w = weight + group * 2816u;\n"
+           "        float acc = lane == 0u ? bias[group] : 0.0f;\n"
+           "#pragma clang loop unroll_count(4)\n"
+           "        for (uint i = lane; i < 2816u; i += 32u) acc += input[i] * w[i];\n"
+           "        for (ushort delta = 16u; delta > 0u; delta >>= 1u) acc += simd_shuffle_down(acc, delta);\n"
+           "        if (lane == 0u) output[group] = acc;\n"
+           "        return;\n"
+           "    }\n"
            "#endif\n"
            "    if (group >= p.out_dim) return; threadgroup float partials[32]; antfly_dense_reduce(input, weight, bias, output, partials, p.in_dim, p.out_dim, 0u, group, lane);\n"
            "}\n"
@@ -27743,6 +27754,9 @@ static id<MTLLibrary> antfly_metal_make_library(id<MTLDevice> device, BOOL preci
     if (!precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_F32_VECTOR_DOT_2816_128",
         false)) {
         macros[@"ANTFLY_F32_VECTOR_DOT_2816_128"] = @1;
+    } else if (!precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_ORDERED_F32_DOT_2816_128",
+        [device.name isEqualToString:@"Apple M4 Max"])) {
+        macros[@"ANTFLY_F32_ORDERED_DOT_2816_128"] = @1;
     }
     if (!precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_F32_PROJECTION_16X32_SIMDGROUP",
         [device.name isEqualToString:@"Apple M4 Max"])) {

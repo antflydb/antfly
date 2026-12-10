@@ -319,5 +319,252 @@
       "routed_multiply_30": 8.5
     },
     "gate_product": "All 30 separate activation and 30 multiply dispatches disappeared. Fused activation/multiply count increased from 30 to 60."
+  },
+  "followup": {
+    "method": "Stinkbug, same package. Router and tile-order experiments substituted the Metal source in the process; ignore fresh time when switching source due to shader compilation. Full runs used natural greedy decoding against all 512 frozen IDs.",
+    "stinkbug_runs": {
+      "ordered-full": [
+        {
+          "prompt": "medium",
+          "arm": "ord-default-a",
+          "exact": true,
+          "prefill_ms": 915,
+          "decode_ms": 6243,
+          "fresh_s": 7.493297875043936,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "ordered-dot",
+          "exact": true,
+          "prefill_ms": 918,
+          "decode_ms": 5953,
+          "fresh_s": 11.529632832971402,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "ord-default-b",
+          "exact": true,
+          "prefill_ms": 916,
+          "decode_ms": 6250,
+          "fresh_s": 11.824361374950968,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "ord-default-a",
+          "exact": true,
+          "prefill_ms": 3358,
+          "decode_ms": 6408,
+          "fresh_s": 10.166491416050121,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "ordered-dot",
+          "exact": true,
+          "prefill_ms": 3352,
+          "decode_ms": 6117,
+          "fresh_s": 14.143758666934446,
+          "first_difference": null
+        },
+        {
+          "prompt": "original",
+          "arm": "ord-default-b",
+          "exact": true,
+          "prefill_ms": 3354,
+          "decode_ms": 6415,
+          "fresh_s": 14.567807957995683,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "ord-candidate-a",
+          "exact": true,
+          "prefill_ms": 3345,
+          "decode_ms": 6113,
+          "fresh_s": 14.254327791044489,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "ord-default-a",
+          "exact": true,
+          "prefill_ms": 3353,
+          "decode_ms": 6413,
+          "fresh_s": 14.452554375049658,
+          "first_difference": null
+        },
+        {
+          "prompt": "alternate",
+          "arm": "ord-candidate-b",
+          "exact": true,
+          "prefill_ms": 3347,
+          "decode_ms": 6118,
+          "fresh_s": 14.287596959038638,
+          "first_difference": null
+        }
+      ],
+      "decode-new": [
+        {
+          "prompt": "medium",
+          "arm": "d-control-a",
+          "exact": true,
+          "prefill_ms": 918,
+          "decode_ms": 419,
+          "fresh_s": 1.6558042090618983,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "ordered-dot",
+          "exact": true,
+          "prefill_ms": 917,
+          "decode_ms": 402,
+          "fresh_s": 6.343340582912788,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "two-dot",
+          "exact": true,
+          "prefill_ms": 918,
+          "decode_ms": 399,
+          "fresh_s": 6.029395207995549,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "select",
+          "exact": true,
+          "prefill_ms": 919,
+          "decode_ms": 413,
+          "fresh_s": 6.113778583006933,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "d-control-b",
+          "exact": true,
+          "prefill_ms": 921,
+          "decode_ms": 420,
+          "fresh_s": 6.0515744999283925,
+          "first_difference": null
+        }
+      ],
+      "slots": [
+        {
+          "prompt": "medium",
+          "arm": "slots-base-a",
+          "exact": true,
+          "prefill_ms": 915,
+          "decode_ms": 421,
+          "fresh_s": 5.971230208990164,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "slots",
+          "exact": true,
+          "prefill_ms": 900,
+          "decode_ms": 420,
+          "fresh_s": 1.6067453339928761,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "slots-gate",
+          "exact": true,
+          "prefill_ms": 890,
+          "decode_ms": 420,
+          "fresh_s": 1.675602334085852,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "slots-base-b",
+          "exact": true,
+          "prefill_ms": 915,
+          "decode_ms": 421,
+          "fresh_s": 1.7593947920249775,
+          "first_difference": null
+        }
+      ],
+      "swizzle": [
+        {
+          "prompt": "medium",
+          "arm": "swizzle-control-a",
+          "exact": true,
+          "prefill_ms": 915,
+          "decode_ms": 419,
+          "fresh_s": 1.7749480420025066,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "band2",
+          "exact": true,
+          "prefill_ms": 916,
+          "decode_ms": 419,
+          "fresh_s": 6.116639250074513,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "band4",
+          "exact": true,
+          "prefill_ms": 920,
+          "decode_ms": 419,
+          "fresh_s": 6.006928667076863,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "band8",
+          "exact": true,
+          "prefill_ms": 913,
+          "decode_ms": 420,
+          "fresh_s": 5.966736332979053,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "band32",
+          "exact": true,
+          "prefill_ms": 917,
+          "decode_ms": 420,
+          "fresh_s": 6.003089666948654,
+          "first_difference": null
+        },
+        {
+          "prompt": "medium",
+          "arm": "swizzle-control-b",
+          "exact": true,
+          "prefill_ms": 915,
+          "decode_ms": 420,
+          "fresh_s": 6.105835750000551,
+          "first_difference": null
+        }
+      ]
+    },
+    "ordered_router_oracle": {
+      "host": "Wolfspider",
+      "shape": [
+        2816,
+        128
+      ],
+      "random_inputs": 32,
+      "compared_fp32_words": 4096,
+      "different_words": 0,
+      "max_absolute_error_against_sampled_fp64": 0.0017014568402373698
+    },
+    "prefill_trace_intervals_ms": {
+      "span": 915.19,
+      "command_buffer_gpu_time_sum": 799.76,
+      "longest_gap": 75.2,
+      "buffers_through_first_vocabulary_projection": 132
+    },
+    "earlier_pinned_trace": "a4b-metal-exact-projection-followup.json"
   }
 }
