@@ -880,6 +880,11 @@ qualifying an empty-target restore with that verifier.
 Upgrade standalone standby receivers before the first hybrid restore
 receipt. The metadata effect that pins the verifier and any later seed
 containing that pin require a receiver that understands the new policy.
+The metadata integration test replayed the pin through standby WAL,
+imported it from a standby seed, and rejected a Raft snapshot that omitted
+it. After physical-root replacement, the same store needed to enroll the
+new verifier before metadata offered it for restore signing.
+[Metadata recovery test](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Once all voters are enrolled, a cluster administrator can request
 activation for a managed data group. Use the target metadata incarnation,
