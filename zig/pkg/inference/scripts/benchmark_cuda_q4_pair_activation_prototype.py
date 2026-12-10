@@ -38,6 +38,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
+CUDA_ERROR_NOT_FOUND = 500
+
 
 IN_DIM = 1536
 Q4_VALUES = 32
@@ -224,12 +226,17 @@ class Cuda:
 
     def function(self, module: ctypes.c_void_p, name: str) -> ctypes.c_void_p:
         function = ctypes.c_void_p()
-        self.check(
-            self.cuModuleGetFunction(
-                ctypes.byref(function), module, name.encode("ascii")
-            ),
-            f"cuModuleGetFunction({name})",
+        code = self.cuModuleGetFunction(
+            ctypes.byref(function), module, name.encode("ascii")
         )
+        # Images built before the rename export termite_ entry points.
+        # Resolve the spelling separately for each module.
+        if code == CUDA_ERROR_NOT_FOUND and name.startswith("antfly_"):
+            name = "termite_" + name[len("antfly_") :]
+            code = self.cuModuleGetFunction(
+                ctypes.byref(function), module, name.encode("ascii")
+            )
+        self.check(code, f"cuModuleGetFunction({name})")
         return function
 
     def alloc(self, size: int) -> int:

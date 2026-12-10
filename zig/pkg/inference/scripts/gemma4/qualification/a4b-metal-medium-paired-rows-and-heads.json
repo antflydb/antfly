@@ -1,0 +1,125 @@
+{
+  "host": "Stinkbug M4 Max",
+  "package_sha256": "751eef05a7c8f6729b11ce783ec4060a6d0c1e814d97eb91fa1db7b1a08083a9",
+  "arms": [
+    {
+      "arm": "control",
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids": 32,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "first_prefill_ms": 1008,
+      "warm_prefill_ms": null,
+      "pair_shader_selected": false,
+      "source_substituted": false,
+      "grid_replacements": 0
+    },
+    {
+      "arm": "paired",
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids": 32,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "first_prefill_ms": 951,
+      "warm_prefill_ms": null,
+      "pair_shader_selected": true,
+      "source_substituted": false,
+      "grid_replacements": 0
+    },
+    {
+      "arm": "paired-four",
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids": 32,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "first_prefill_ms": 929,
+      "warm_prefill_ms": null,
+      "pair_shader_selected": true,
+      "source_substituted": true,
+      "grid_replacements": 0
+    },
+    {
+      "arm": "paired-four-grid",
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids": 32,
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "first_prefill_ms": 932,
+      "warm_prefill_ms": null,
+      "pair_shader_selected": true,
+      "source_substituted": true,
+      "grid_replacements": 25
+    },
+    {
+      "arm": "control-warm",
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids": 1,
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "first_prefill_ms": 1006,
+      "warm_prefill_ms": 909,
+      "pair_shader_selected": false,
+      "source_substituted": false,
+      "grid_replacements": 0
+    },
+    {
+      "arm": "paired-warm",
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids": 1,
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "first_prefill_ms": 951,
+      "warm_prefill_ms": 850,
+      "pair_shader_selected": true,
+      "source_substituted": false,
+      "grid_replacements": 0
+    },
+    {
+      "arm": "paired-four-warm",
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids": 1,
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "first_prefill_ms": 931,
+      "warm_prefill_ms": 832,
+      "pair_shader_selected": true,
+      "source_substituted": true,
+      "grid_replacements": 0
+    },
+    {
+      "arm": "paired-four-grid-warm",
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids": 1,
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "first_prefill_ms": 928,
+      "warm_prefill_ms": 830,
+      "pair_shader_selected": true,
+      "source_substituted": true,
+      "grid_replacements": 50
+    },
+    {
+      "arm": "control-end-warm",
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "verified_output_ids": 1,
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "first_prefill_ms": 1005,
+      "warm_prefill_ms": 909,
+      "pair_shader_selected": false,
+      "source_substituted": false,
+      "grid_replacements": 0
+    }
+  ],
+  "method": "870 resident, F16 KV, exact previously qualified medium flags. One 32-token generation compares all frozen IDs. Independent cap-one two-request runs supply warm times on fresh KV. GGUF is read through before each process. Timings are untraced; identical inputs on every request.",
+  "control_dispatch": "The same-package 870 trace recorded antfly_paged_attention_kv_1x, 132.87 ms across 25 width-256 layers. The medium profile enables ordered HD256 and four values, but sets neither the exact query-pair switch nor the paired-Heads Flash profile used at 3750.",
+  "candidate_dispatch": "Explicit ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_QUERY_PAIR first selects the existing two-adjacent-query pipeline; the second candidate shares each K/V load across both GQA heads for both query rows, with separate FP32 dot/max/softmax/accumulation lanes. 435 query-row pairs by 8 KV heads, 256 threads per group. Matched all 25 target dispatches on a normal request and all 50 across the fresh-KV repeat.",
+  "source_sha256": {
+    "before.msl": "c561fa4352b9817e55183874433009e247cca6847a92ab2982e8a7a6d2cb189d",
+    "after.msl": "af742acea10a5b9786d0bf887aed0436529c5e7c3754041924d582b27075f7d1",
+    "sub.m": "ef98a02844b511d7386eab855576a168811ea2508a69fd73422b6bd5a4275e93"
+  },
+  "decision": "The 2×2 tile saved 76 ms on first prefill with 32 verified output IDs, and 79 ms on fresh-KV repeat (830 ms vs 909 ms on both bracket controls). Below the 85 ms gate; stopped before 512-token qualification. Default unchanged.",
+  "frozen_512_screen": {
+    "host": "Stinkbug M4 Max",
+    "package_kind": "runtime source substitution, same production control binary",
+    "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "verified_output_ids_per_request": 512,
+    "uncached_requests_in_process": 2,
+    "first_prefill_ms": 928,
+    "second_prefill_ms": 832,
+    "first_decode_ms": 6869,
+    "second_decode_ms": 6795
+  }
+}

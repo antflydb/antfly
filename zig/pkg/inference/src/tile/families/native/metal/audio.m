@@ -28,8 +28,8 @@
 {{fft_plain}}
 "for(uint i=tid;i<{{fft_bins}};i+={{fft_threads}}) { float2 x=values[i];out[frame*{{fft_bins}}+i]=sqrt({{complex_power}}); }\n"
 "}\n"
-// native-program:entry termite_gemma4_audio_channel_norm_relu
-           "kernel void termite_gemma4_audio_channel_norm_relu(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_gemma4_audio_channel_norm_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+// native-program:entry antfly_gemma4_audio_channel_norm_relu
+           "kernel void antfly_gemma4_audio_channel_norm_relu(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_gemma4_audio_channel_norm_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p.positions) return;\n"
 "    antfly_channel_norm_relu(input,weight,output,gid,p.positions,p.channels,p.eps);\n"
            "}\n"
@@ -45,11 +45,11 @@
 {{mel_projection}}
 " }\n"
 // native-program:entry antfly_audio_conv_tiled
-"kernel void antfly_audio_conv_tiled(device const float *input [[buffer(0)]],device const float *weight [[buffer(1)]],device const float *bias [[buffer(2)]],device float *out [[buffer(3)]],constant termite_metal_conv2d_f32_params &p [[buffer(4)]],uint3 tid [[thread_position_in_threadgroup]],uint3 group [[threadgroup_position_in_grid]]) {\n"
+"kernel void antfly_audio_conv_tiled(device const float *input [[buffer(0)]],device const float *weight [[buffer(1)]],device const float *bias [[buffer(2)]],device float *out [[buffer(3)]],constant antfly_metal_conv2d_f32_params &p [[buffer(4)]],uint3 tid [[thread_position_in_threadgroup]],uint3 group [[threadgroup_position_in_grid]]) {\n"
 {{tiled_convolution}}
 "}\n"
 // native-program:entry antfly_audio_conv_matrix
-"kernel void antfly_audio_conv_matrix(device const float *input [[buffer(0)]],device const float *weight [[buffer(1)]],device const float *bias [[buffer(2)]],device float *out [[buffer(3)]],constant termite_metal_conv2d_f32_params &p [[buffer(4)]],uint tid [[thread_index_in_threadgroup]],ushort sg [[simdgroup_index_in_threadgroup]],uint3 group [[threadgroup_position_in_grid]]) {\n"
+"kernel void antfly_audio_conv_matrix(device const float *input [[buffer(0)]],device const float *weight [[buffer(1)]],device const float *bias [[buffer(2)]],device float *out [[buffer(3)]],constant antfly_metal_conv2d_f32_params &p [[buffer(4)]],uint tid [[thread_index_in_threadgroup]],ushort sg [[simdgroup_index_in_threadgroup]],uint3 group [[threadgroup_position_in_grid]]) {\n"
 "threadgroup float a[512],b[512],c[256];uint ch0=group.y*16,pos0=group.x*16,batch=group.z;\n"
 "simdgroup_float8x8 ma,mb,acc=make_filled_simdgroup_matrix<float,8>(0.0f);\n"
 "for(uint base=0;base<p.in_channels*9;base+=32) {\n"

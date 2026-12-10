@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_rms_norm_add_weighted_embedding_i32_q6_k_f32
-extern "C" __global__ void termite_rms_norm_add_weighted_embedding_i32_q6_k_f32(ANTFLY_CUDA_RMS_NORM_ADD_WEIGHTED_EMBEDDING_I32_Q6_K_F32_PARAMS) {
+// native-program:entry antfly_rms_norm_add_weighted_embedding_i32_q6_k_f32
+extern "C" __global__ void antfly_rms_norm_add_weighted_embedding_i32_q6_k_f32(ANTFLY_CUDA_RMS_NORM_ADD_WEIGHTED_EMBEDDING_I32_Q6_K_F32_PARAMS) {
     unsigned int group_row = blockIdx.x;
     unsigned int rows = total * num_groups;
     if (group_row >= rows) return;
@@ -33,13 +33,13 @@ extern "C" __global__ void termite_rms_norm_add_weighted_embedding_i32_q6_k_f32(
         unsigned int value_index = col - block * 256u;
         const unsigned char* bp = embedding_weight + (src_row * row_blocks + block) * 210ull;
         unsigned int idx = base + i;
-        float token_value = termite_q6k_value(bp, value_index);
+        float token_value = antfly_q6k_value(bp, value_index);
         float normed_value = input[idx] * norm_scale * norm_weight[i];
         dst[idx] = token_value * lhs_scale + normed_value * rhs_scale;
     }
 }
-// native-program:entry termite_gliner_qkv_rope_f32
-extern "C" __global__ void termite_gliner_qkv_rope_f32(
+// native-program:entry antfly_gliner_qkv_rope_f32
+extern "C" __global__ void antfly_gliner_qkv_rope_f32(
     float* q, float* k, float* v, const float* packed,
     unsigned int batch, unsigned int sequence, unsigned int heads,
     unsigned int dimension, float theta

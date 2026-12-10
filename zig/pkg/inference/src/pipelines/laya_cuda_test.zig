@@ -269,9 +269,9 @@ test "GLiNER CUDA fused QKV RoPE preserves split-half rotations and batch positi
         for (values, 0..) |*value, i| value.* = @sin(@as(f32, @floatFromInt(i)) * 0.13);
         const input = try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(3 * hidden) });
         defer cb.free(input);
-        gpu.gliner_encoder_attention = false;
+        gpu.gliner.encoder_attention = false;
         try std.testing.expect(try cb.splitQkvRope(input, shape.batch, shape.seq, heads, shape.dim, 160000) == null);
-        gpu.gliner_encoder_attention = true;
+        gpu.gliner.encoder_attention = true;
         try std.testing.expectError(error.InvalidShape, cb.splitQkvRope(input, shape.batch, shape.seq, heads, shape.dim, 0));
         try std.testing.expectError(error.InvalidShape, cb.splitQkvRope(input, shape.batch, shape.seq, heads, shape.dim - 1, 160000));
         for ([_]f32{ 10000, 160000 }) |theta| {
@@ -299,7 +299,7 @@ test "GLiNER CUDA long attention respects global local and fully masked rows" {
     const a = std.testing.allocator;
     var gpu = try cuda.CudaCompute.init(a);
     defer gpu.deinit();
-    gpu.gliner_encoder_attention = true;
+    gpu.gliner.encoder_attention = true;
     const cb = gpu.computeBackend();
     for ([_]usize{ 513, 2048, 7999 }) |seq| {
         const dim = 64;
@@ -342,8 +342,8 @@ test "GLiNER CUDA mixed attention matches masked FP32 reference across tile tail
     const a = std.testing.allocator;
     var gpu = try cuda.CudaCompute.init(a);
     defer gpu.deinit();
-    gpu.gliner_encoder_attention = true;
-    gpu.gliner_mixed_attention = true;
+    gpu.gliner.encoder_attention = true;
+    gpu.gliner.mixed_attention = true;
     const cb = gpu.computeBackend();
     var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
     defer store.deinitOwned();
@@ -391,10 +391,10 @@ test "GLiNER CUDA mixed attention matches masked FP32 reference across tile tail
             defer cb.free(local);
             // Compare with the separate FP32 CUDA kernel, including padded
             // queries whose local key window is completely masked.
-            gpu.gliner_mixed_attention = false;
+            gpu.gliner.mixed_attention = false;
             const full_precision = (try cb.encoderLocalAttention(q, k, v, mask, 3, seq, 2, 64, radius)).?;
             defer cb.free(full_precision);
-            gpu.gliner_mixed_attention = true;
+            gpu.gliner.mixed_attention = true;
             const got = try cb.toFloat32(local, a);
             defer a.free(got);
             const want = try cb.toFloat32(full_precision, a);
@@ -412,8 +412,8 @@ test "GLiNER CUDA boundary matrix mirrors preserve source identity and task head
     var gpu = try cuda.CudaCompute.init(a);
     defer gpu.deinit();
     gpu.strict_f32_weights = true;
-    gpu.gliner_boundary_inference = true;
-    gpu.gliner_mixed_attention = true;
+    gpu.gliner.boundary_inference = true;
+    gpu.gliner.mixed_attention = true;
     const cb = gpu.computeBackend();
     var data: [16 * 16]f32 = @splat(0);
     for (0..16) |i| data[i * 16 + i] = 1.0001;
@@ -426,7 +426,7 @@ test "GLiNER CUDA boundary matrix mirrors preserve source identity and task head
         try gpu.insertWeightFromTensor(try a.dupe(u8, name), &source);
         try gpu.prepareGlinerBoundaryF16Mirror(name, &source);
     }
-    try std.testing.expectEqual(@as(u32, 1), gpu.gliner_boundary_f16_mirrors.count());
+    try std.testing.expectEqual(@as(u32, 1), gpu.gliner.boundary_f16_mirrors.count());
     try std.testing.expectError(error.DuplicateWeight, gpu.prepareGlinerBoundaryF16Mirror(encoder, &source));
     const input = try cb.fromFloat32Shape(&@as([32]f32, @splat(2)), &.{ 2, 16 });
     defer cb.free(input);
@@ -456,18 +456,18 @@ test "GLiNER CUDA boundary matrix mirrors preserve source identity and task head
     defer a.free(refreshed_values);
     for (refreshed_values) |value| try std.testing.expectApproxEqAbs(@as(f32, 1.96875), value, 2e-6);
     try std.testing.expectEqualSlices(f32, &data, source.asFloat32());
-    gpu.gliner_mixed_attention = false;
+    gpu.gliner.mixed_attention = false;
     const original = try cb.linearNoBias(input, @ptrCast(gpu.resident_weights.getPtr(encoder).?), 2, 16, 16);
     defer cb.free(original);
     const original_values = try cb.toFloat32(original, a);
     defer a.free(original_values);
     for (original_values) |value| try std.testing.expectApproxEqAbs(@as(f32, 2.0002), value, 2e-6);
     try std.testing.expectError(error.InvalidCudaState, gpu.prepareGlinerBoundaryF16Mirror(encoder, &source));
-    gpu.gliner_mixed_attention = true;
+    gpu.gliner.mixed_attention = true;
     var overflow = try Tensor.initFloat32(a, "", &.{ 1, 1 }, &.{70000});
     defer overflow.deinit();
     const bad_name = "encoder.layer.1.output.dense.weight";
     try gpu.insertWeightFromTensor(try a.dupe(u8, bad_name), &overflow);
     try std.testing.expectError(error.UnsupportedGlinerCudaPrecision, gpu.prepareGlinerBoundaryF16Mirror(bad_name, &overflow));
-    try std.testing.expectEqual(@as(u32, 1), gpu.gliner_boundary_f16_mirrors.count());
+    try std.testing.expectEqual(@as(u32, 1), gpu.gliner.boundary_f16_mirrors.count());
 }

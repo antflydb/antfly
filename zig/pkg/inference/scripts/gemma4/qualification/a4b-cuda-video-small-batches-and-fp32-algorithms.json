@@ -1054,5 +1054,94 @@
         ]
       }
     ]
+  },
+  "packaged_512_output_tf32_screen": {
+    "package_sha256": "c042e87279c1d429d23f87e7509b9acccf3099b7613273ad5e63b7c19e18177e",
+    "pilot": [
+      {
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 63555443,
+          "prepare_pixels_ns": 17426980,
+          "vision_and_row_copy_ns": 1814034322,
+          "total_ns": 1895016745,
+          "patch_assembly_ns": 794171,
+          "projection_ns": 1813102233,
+          "row_assembly_ns": 137918,
+          "direct_patch_frames": 0
+        },
+        "timing_ms": {
+          "load_model": 2130,
+          "prompt_prep": 2,
+          "scheduler": 0,
+          "backend_setup": 2,
+          "decode_setup": 1,
+          "generate": 9549,
+          "total": 11687,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 1976,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 649,
+          "decode_inner": 6913,
+          "text_decode_inner": 0,
+          "total_inner": 9538
+        },
+        "exact_ids": 87,
+        "matching_prefix": 81,
+        "engine": "native",
+        "arm": "tf32",
+        "cap": 512,
+        "rep": 0,
+        "fresh": 12.402641027932987,
+        "stage": "pilot",
+        "package_sha256": "c042e87279c1d429d23f87e7509b9acccf3099b7613273ad5e63b7c19e18177e"
+      },
+      {
+        "phases": {
+          "frames": 24,
+          "decoded": 96,
+          "batches": 6,
+          "demux_decode_delivery_ns": 52225693,
+          "prepare_pixels_ns": 13036490,
+          "vision_and_row_copy_ns": 2068305175,
+          "total_ns": 2133567358,
+          "patch_assembly_ns": 722123,
+          "projection_ns": 2067439085,
+          "row_assembly_ns": 143967,
+          "direct_patch_frames": 0
+        },
+        "timing_ms": {
+          "load_model": 2286,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 0,
+          "decode_setup": 0,
+          "generate": 9651,
+          "total": 11938,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 2200,
+          "runtime_prepare_inner": 0,
+          "prefill_inner": 626,
+          "decode_inner": 6824,
+          "text_decode_inner": 0,
+          "total_inner": 9650
+        },
+        "exact_ids": 512,
+        "matching_prefix": 512,
+        "engine": "native",
+        "arm": "control",
+        "cap": 512,
+        "rep": 0,
+        "fresh": 12.523008430143818,
+        "stage": "pilot",
+        "package_sha256": "c042e87279c1d429d23f87e7509b9acccf3099b7613273ad5e63b7c19e18177e"
+      }
+    ],
+    "advanced": false,
+    "paired": []
   }
 }

@@ -13,24 +13,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_gemma4_audio_clamp
-           TERMITE_MSL_ABI_CLAMP_ACTIVATION(termite_gemma4_audio_clamp) "\n"
+// native-program:entry antfly_gemma4_audio_clamp
+           ANTFLY_MSL_ABI_CLAMP_ACTIVATION(antfly_gemma4_audio_clamp) "\n"
            "    if (gid >= p.total) return;\n"
            "    float v = input[gid];\n"
            "    if ((p.flags & 1u) != 0u) v = max(v, p.min_value);\n"
            "    if ((p.flags & 2u) != 0u) v = min(v, p.max_value);\n"
            "    output[gid] = v;\n"
            "}\n"
-// native-program:entry termite_gemma4_audio_glu_rows
-           TERMITE_MSL_ABI_AUDIO_ROWS(termite_gemma4_audio_glu_rows) "\n"
+// native-program:entry antfly_gemma4_audio_glu_rows
+           ANTFLY_MSL_ABI_AUDIO_ROWS(antfly_gemma4_audio_glu_rows) "\n"
            "    uint total = p.rows * p.dim; if (gid >= total) return;\n"
            "    uint row = gid / p.dim; uint col = gid - row * p.dim;\n"
            "    float a = input[row * 2u * p.dim + col]; float g = input[row * 2u * p.dim + p.dim + col];\n"
            "    float s = g >= 0.0f ? 1.0f / (1.0f + exp(-g)) : exp(g) / (1.0f + exp(g));\n"
            "    output[gid] = a * s;\n"
            "}\n"
-// native-program:entry termite_gemma4_audio_flatten_ctf
-           TERMITE_MSL_ABI_AUDIO_ROWS(termite_gemma4_audio_flatten_ctf) "\n"
+// native-program:entry antfly_gemma4_audio_flatten_ctf
+           ANTFLY_MSL_ABI_AUDIO_ROWS(antfly_gemma4_audio_flatten_ctf) "\n"
            "    uint time_steps = p.rows; uint freq_bins = p.dim; uint channels = p.extra;\n"
            "    uint total = time_steps * freq_bins * channels; if (gid >= total) return;\n"
            "    uint per_step = freq_bins * channels;\n"

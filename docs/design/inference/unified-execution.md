@@ -2176,7 +2176,7 @@ matched one another exactly on this fixture.
 
 Whisper Small's owned encoder frames now prefer the existing Metal MPS
 dense matrix-multiply path. The preference is scoped to encoder execution
-and respects `TERMITE_METAL_ENABLE_DENSE_MPS_LINEAR`. With packed decoder
+and respects `ANTFLY_METAL_ENABLE_DENSE_MPS_LINEAR`. With packed decoder
 prefill enabled on both arms and the same five-phase schedule, the
 disabled/default warm p50 was 1378.75/1132.22 ms. All 30 publications
 matched the previous route exactly, including phrase boundaries.

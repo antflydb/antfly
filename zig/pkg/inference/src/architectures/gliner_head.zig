@@ -128,7 +128,7 @@ fn profileElapsed(start_ns: u64) u64 {
 fn syncProfileEnabled(profile: ?*ForwardProfile) bool {
     if (profile == null) return false;
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return platform.env.getenvBool("TERMITE_GLINER_SYNC_PROFILE");
+    return platform.env.getenvBool("ANTFLY_GLINER_SYNC_PROFILE");
 }
 
 fn profileSyncTensor(cb: *const ComputeBackend, profile: ?*ForwardProfile, tensor: CT) !void {

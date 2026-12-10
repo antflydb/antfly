@@ -113,14 +113,14 @@ not a generic rank/shape heuristic.
 FP16 linears stage the F32 graph activation to FP16, use cuBLASLt tensor-core
 GEMM, accumulate and write F32, and then apply the graph epilogue. QKV and pair
 routes share staged activations. `linearRelu` and `linearPairRelu` use
-`termite_add_bias_relu_rows_f32`, which applies bias and ReLU in place.
+`antfly_add_bias_relu_rows_f32`, which applies bias and ReLU in place.
 
 cuBLASLt algorithm entries and their immutable operation/matrix descriptors
 are cached by layout kind, dtype, complete shape, batch count, and workspace
 limit. Cache access is synchronized, dense and strided-batched layouts cannot
 collide, and each session's cache is capped at 256 entries. If cuBLASLt
 cannot plan or execute an otherwise supported FP16 shape, the request stays
-device resident and falls back to `termite_linear_f16_weight_f32_tiled` instead
+device resident and falls back to `antfly_linear_f16_weight_f32_tiled` instead
 of failing. The fallback is correctness-oriented and has its own route counter;
 qualified performance runs require it to remain zero.
 

@@ -20,7 +20,7 @@ const Context = @import("ops/cuda/context.zig").CudaContext;
 const Buffer = @import("ops/cuda/buffer.zig").DeviceBuffer;
 const Encoder = @import("ops/cuda/encoder_multimodal.zig");
 const Blas = @import("ops/cuda/cublaslt.zig").CublasLt;
-const Global = @import("ops/cuda/embedding_gemma2_global.zig");
+const Global = @import("ops/cuda/families/embedding_gemma2/global.zig");
 const A = std.heap.c_allocator;
 fn bf16(x: f32) u16 {
     const bits: u32 = @bitCast(x);

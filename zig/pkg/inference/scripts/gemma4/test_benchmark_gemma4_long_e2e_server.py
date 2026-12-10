@@ -741,7 +741,6 @@ class SchedulingAndParsingTests(unittest.TestCase):
 
         for environment, override in (
             ({"ANTFLY_UNREVIEWED_CUDA_TUNING": "1"}, []),
-            ({"TERMITE_UNREVIEWED_CUDA_TUNING": "1"}, []),
             ({}, ["ANTFLY_UNREVIEWED_CUDA_TUNING=1"]),
         ):
             with self.subTest(
@@ -905,7 +904,7 @@ class SchedulingAndParsingTests(unittest.TestCase):
         material = {
             "ANTFLY_CUDA_DISABLE_FAST_GQA_DECODE": "1",
             "ANTFLY_CUDA_QMATMUL_VARIANT": "tile-128",
-            "TERMITE_CUDA_CUBLASLT_WORKSPACE_MB": "256",
+            "ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB": "256",
             "CUDA_VISIBLE_DEVICES": "0",
             "NVIDIA_VISIBLE_DEVICES": "all",
             "GGML_CUDA_FORCE_MMQ": "1",
@@ -927,7 +926,7 @@ class SchedulingAndParsingTests(unittest.TestCase):
         changed = benchmark.resolve_antfly_execution_profile(
             namespace,
             fixture,
-            {**material, "TERMITE_CUDA_CUBLASLT_WORKSPACE_MB": "512"},
+            {**material, "ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB": "512"},
         )
         self.assertNotEqual(
             profile["material_environment_sha256"],

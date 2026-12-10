@@ -227,6 +227,11 @@ expected = '16000' if lo == 1 and '--a4b-text-device-kv' in args and 'streamed' 
 assert args.count('--backend-budget-mb') == 1 and args[args.index('--backend-budget-mb') + 1] == expected
 raw = '--raw-prompt' in args
 assert args[1] == 'generate' and '--disable-thinking' in args
+import os
+if os.environ.get("ANTFLY_METAL_ENABLE_A4B_STAGE_DECODE_FRAME") == "1":
+    assert (lo, hi) == (1, 15)
+    print("stage-decode-frame enabled", file=sys.stderr)
+
 if '--image' in args or '--video' in args:
     from pathlib import Path
     media = '--image' if '--image' in args else '--video'
@@ -253,7 +258,8 @@ for step in range(limit):
         token = r.read(4)
         if token == b'\\xff'*4: break
         assert int.from_bytes(token, 'little') == step - 1
-    print(f"a4b_boundary seq={step + 1} rows=1 prefill={int(step == 0)} input_wait_ns=2 compute_readback_ns=3 write_ns=5", file=sys.stderr)
+    detail = " input_setup_ns=0 forward_call_ns=1 output_prepare_ns=2" if lo else ""
+    print(f"a4b_boundary seq={step + 1} rows=1 prefill={int(step == 0)} input_wait_ns=2 compute_readback_ns=3 write_ns=5{detail}", file=sys.stderr)
     w.write(h)
     if hi < 30:
         w.write(bytes(11264))
@@ -311,7 +317,7 @@ w.flush()
                 (
                     "stage-kv",
                     9,
-                    ["--a4b-device-kv-stage", "1"],
+                    ["--a4b-device-kv-stage", "1", "--a4b-decode-frame-stage", "1"],
                     [0, 1, 2],
                     "stop",
                     "猫",
@@ -320,6 +326,9 @@ w.flush()
                     "streamed-stage-kv",
                     9,
                     [
+                        "--resident-stage",
+                        "0",
+                        "7168",
                         "--streamed-stage",
                         "1",
                         "6144",
@@ -380,6 +389,7 @@ w.flush()
             ]:
                 with self.subTest(name=name):
                     receipt = root / f"{name}.json"
+                    out_dir = root / f"{name}-workers"
                     proc = subprocess.run(
                         [
                             *command,
@@ -387,6 +397,8 @@ w.flush()
                             str(limit),
                             "--json-timing",
                             str(receipt),
+                            "--a4b-out-dir",
+                            str(out_dir),
                             *extra,
                         ],
                         capture_output=True,
@@ -397,6 +409,14 @@ w.flush()
                     self.assertEqual(proc.stdout, response + "\n")
                     result = json.loads(receipt.read_text())
                     self.assertEqual(result["token_ids"], ids)
+                    if name == "streamed-stage-kv":
+                        self.assertEqual(
+                            result["stage_residency"][:2],
+                            [
+                                {"mode": "resident", "budget_mb": 7168},
+                                {"mode": "streamed", "budget_mb": 6144},
+                            ],
+                        )
                     self.assertEqual(
                         result["share_media_prompt"], "--share-media-prompt" in extra
                     )
@@ -418,13 +438,52 @@ w.flush()
                         "--reuse-decode-readback" in extra,
                     )
                     if name == "compressed-fixed":
-                        for worker in result["shard_decode_frames"]:
+                        wall = result["shard_decode_wall_breakdown"]
+                        self.assertEqual(wall["worker_compute_readback_ns"], 27)
+                        self.assertEqual(
+                            wall["outside_worker_compute_readback_ns"],
+                            wall["wall_ns"] - 27,
+                        )
+                        self.assertEqual(
+                            len(result["shard_decode_round_trip_summary"]), 3
+                        )
+                        for worker, summary in zip(
+                            result["shard_decode_frames"],
+                            result["shard_decode_round_trip_summary"],
+                        ):
                             self.assertEqual(
                                 [frame["position"] for frame in worker], [2, 3, 4]
                             )
                             for frame in worker:
                                 self.assertGreater(frame["round_trip_ns"], 0)
                                 self.assertEqual(frame["compute_readback_ns"], 3)
+                                if worker is result["shard_decode_frames"][0]:
+                                    self.assertNotIn("forward_call_ns", frame)
+                                else:
+                                    self.assertEqual(frame["input_setup_ns"], 0)
+                                    self.assertEqual(frame["forward_call_ns"], 1)
+                                    self.assertEqual(frame["output_prepare_ns"], 2)
+                                self.assertEqual(
+                                    frame["outside_compute_readback_ns"],
+                                    frame["round_trip_ns"] - 3,
+                                )
+                            self.assertEqual(summary["frames"], 3)
+                            self.assertEqual(summary["compute_readback_ns"], 9)
+                            self.assertEqual(
+                                summary["outside_compute_readback_ns"],
+                                sum(f["round_trip_ns"] for f in worker) - 9,
+                            )
+                            for name, percentiles in summary["percentiles"].items():
+                                samples = sorted(frame[name] for frame in worker)
+                                self.assertEqual(
+                                    percentiles,
+                                    {
+                                        "p50": samples[1],
+                                        "p95": samples[2],
+                                        "max": samples[2],
+                                    },
+                                )
+                            self.assertEqual(len(summary["percentiles"]), 3)
                     self.assertEqual(
                         result["overlap_verified_startup"],
                         "--overlap-verified-startup" in extra,
@@ -433,6 +492,14 @@ w.flush()
                     for elapsed in result["shard_verify_seconds"]:
                         self.assertGreater(elapsed, 0)
                         self.assertLessEqual(elapsed, result["verify_seconds"])
+                    self.assertEqual(
+                        result["decode_frame_stages"], [1] if name == "stage-kv" else []
+                    )
+                    if name == "stage-kv":
+                        self.assertIn(
+                            "stage-decode-frame enabled",
+                            (out_dir / "stage-1.log").read_text(),
+                        )
                     traffic = result["shard_boundary_traffic"]
                     self.assertEqual(len(traffic), 3)
                     for stage in result["shard_worker_timings"]:
@@ -547,13 +614,13 @@ else:
 assert sys.argv[sys.argv.index('--kv-budget-mb') + 1] == '5120'
 assert sys.argv[sys.argv.index('--prefill-chunk-size') + 1] == '7'
 begin, end = map(int, sys.argv[sys.argv.index('--a4b-pipeline-stage') + 1].split(':'))
-assert (os.environ.get('TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV') == '1') == ('--video' in sys.argv and begin == 1)
+assert (os.environ.get('ANTFLY_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV') == '1') == ('--video' in sys.argv and begin == 1)
 if '--video' in sys.argv and not begin:
     assert sys.argv[sys.argv.index('--a4b-residency-mode') + 1] == 'streamed'
     assert sys.argv[sys.argv.index('--a4b-memory-budget-mb') + 1] == '6144'
 else:
     assert sys.argv[sys.argv.index('--a4b-residency-mode') + 1] == 'resident'
-for flag in ('TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH', 'TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE'):
+for flag in ('ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH', 'ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE'):
     expected = None if '--video' in sys.argv and not begin else '1'
     assert os.environ.get(flag) == expected
 if '--a4b-stage-forwarded-prompt' in sys.argv:
@@ -637,19 +704,27 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
             self.assertAlmostEqual(sum(stages), result["decode_seconds"])
 
             # Exercise the public SSH delegation entry point without a network
-            # dependency. Both workers live on the host selected for the relay.
+            # dependency. The relay starts one local worker and one SSH peer.
             ssh = root / "ssh"
             ssh.write_text("""#!/usr/bin/env python3
 import os, shlex, sys
-assert sys.argv[sys.argv.index('--')+1] == 'relay.test'
+from pathlib import Path
+host = sys.argv[sys.argv.index('--') + 1]
 assert 'StrictHostKeyChecking=yes' in sys.argv
-assert 'UserKnownHostsFile=' + os.environ['TEST_KNOWN_HOSTS'] in sys.argv
+known_hosts = next(arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('UserKnownHostsFile='))
+if host == 'relay.test':
+    assert known_hosts == os.environ['TEST_KNOWN_HOSTS']
+else:
+    assert host == 'peer.test'
+    assert known_hosts != os.environ['TEST_KNOWN_HOSTS']
+    assert Path(known_hosts).read_bytes() == b'peer.test fixture-key\\n'
 argv = shlex.split(sys.argv[-1])
 os.execvp(argv[0], argv)
 """)
             ssh.chmod(0o755)
             delegated = root / "delegated"
             known_hosts = str(root / "worker host keys")
+            Path(known_hosts).write_bytes(b"peer.test fixture-key\n")
             cli = [
                 sys.executable,
                 str(Path(__file__).with_name("benchmark_a4b_pipeline.py")),
@@ -663,7 +738,7 @@ os.execvp(argv[0], argv)
                 str(model),
                 "15",
                 "--worker",
-                "relay.test",
+                "peer.test",
                 str(worker),
                 str(model),
                 "30",
@@ -689,7 +764,9 @@ os.execvp(argv[0], argv)
             received = json.loads((delegated / "timing.json").read_text())
             self.assertEqual(received["token_ids"], [1, 2, 3])
             self.assertEqual(received["coordinator_worker"], 0)
-            self.assertEqual([w[0] for w in received["workers"]], ["relay.test"] * 2)
+            self.assertEqual(
+                [w[0] for w in received["workers"]], ["relay.test", "peer.test"]
+            )
             self.assertGreater(
                 received["delegated_request_seconds"], received["end_to_end_seconds"]
             )
@@ -726,8 +803,8 @@ os.execvp(argv[0], argv)
                     with patch.dict(
                         os.environ,
                         {
-                            "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH": "1",
-                            "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE": "1",
+                            "ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH": "1",
+                            "ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE": "1",
                         },
                     ):
                         result = asyncio.run(

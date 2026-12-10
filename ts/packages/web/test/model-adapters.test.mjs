@@ -1,8 +1,9 @@
 // Copyright 2026 Antfly, Inc. SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolveAdapter, inspectModel } from "../dist/runtime-assets/runtime/model-adapters.js";
 import { inspectBundle } from "../dist/runtime-assets/runtime/extraction-bundle.js";
+import { inspectModel, resolveAdapter } from "../dist/runtime-assets/runtime/model-adapters.js";
+
 const marker = {
   model_type: "extractor",
   architecture: "span",
@@ -214,7 +215,10 @@ function whisperFiles(dtype = "F32") {
       new Blob([
         JSON.stringify({
           model: { type: "BPE", vocab: { hello: 0 } },
-          added_tokens: [{ id: 50363, content: "<|notimestamps|>", special: true }],
+          added_tokens: [
+            { id: 50361, content: "<|startofprev|>", special: true },
+            { id: 50363, content: "<|notimestamps|>", special: true },
+          ],
         }),
       ]),
     ],
@@ -247,6 +251,7 @@ test("Whisper inspection recognizes upstream bundles without fetching an extract
     assert.equal(bundle.precision, precision);
     assert.equal(bundle.bytes, weights.size);
     assert.deepEqual(bundle.weights, ["model.safetensors"]);
+    assert.equal(bundle.controls.startOfPrev, 50361);
   }
 });
 

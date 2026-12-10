@@ -95,7 +95,7 @@ def measure(payload):
             diagnostic = subprocess.run(
                 command,
                 capture_output=True,
-                env={**env, "TERMITE_GEN_STAGE_DEBUG": "1"},
+                env={**env, "ANTFLY_GEN_STAGE_DEBUG": "1"},
             )
             if diagnostic.returncode:
                 raise RuntimeError(diagnostic.stderr.decode(errors="replace")[-4096:])

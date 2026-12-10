@@ -85,11 +85,14 @@ def series_query(
     )
     return {
         "limit": 0,
-        "filter_query": {
-            "conjuncts": [
-                {"field": timestamp, "start": start, "end": end, "inclusive_start": True, "inclusive_end": False},
-                *({"field": key, "equals": value} for key, value in (dimensions or {}).items()),
-            ]
+        # A non-scoring filter: the temporal materializations recognize `bool.filter`.
+        "query": {
+            "bool": {
+                "filter": [
+                    {"field": timestamp, "start": start, "end": end, "inclusive_start": True, "inclusive_end": False},
+                    *({"field": key, "equals": value} for key, value in (dimensions or {}).items()),
+                ]
+            }
         },
         "aggregations": aggregates,
     }

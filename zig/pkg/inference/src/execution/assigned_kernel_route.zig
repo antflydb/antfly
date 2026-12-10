@@ -291,6 +291,14 @@ pub fn belongsToProgram(selected: *const route.Owned, backend: ops.ComputeBacken
     return owner.support == support;
 }
 
+/// The authored descriptor of a Direct owned by this backend, for providers
+/// that attest per operation within one program family.
+pub fn programDescriptor(selected: *const route.Owned, backend: ops.ComputeBackend) ?*const ops.kernel_descriptor.Descriptor {
+    if (!belongsTo(selected, backend)) return null;
+    const owner: *const Direct = @ptrCast(@alignCast(selected.context));
+    return &owner.descriptor;
+}
+
 /// Exact authored-operation metadata, after the target selected this private
 /// Direct implementation. No caller-supplied opaque descriptor is trusted.
 pub fn validateDescriptor(selected: *const route.Owned, descriptor: *const ops.kernel_descriptor.Descriptor) !void {

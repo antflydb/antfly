@@ -205,10 +205,10 @@ pub fn Owner(comptime Backend: type) type {
                 if (!try runtime.decoderRuntimeApplyBinaryInto(self.compute.provider_impl, .multiply, input, inputs[self.source_indices[4]], destinations[0], input.elemCount())) return error.PreparedRegionDispatchFailed;
                 input = destinations[0];
             }
-            if (runtime.termite_metal_decode_runtime_lora_linear_f32_device(runtime_handle, input.deviceHandle(), input.deviceByteOffset(), base.deviceHandle(), base.deviceByteOffset(), a.deviceHandle(), a.deviceByteOffset(), b.deviceHandle(), b.deviceByteOffset(), s.rows, s.width, s.rank, s.columns, s.coefficient, after_a.deviceHandle(), after_a.deviceByteOffset(), after_b.deviceHandle(), after_b.deviceByteOffset(), out.deviceHandle(), out.deviceByteOffset()) != 0) return error.PreparedRegionDispatchFailed;
+            if (runtime.antfly_metal_decode_runtime_lora_linear_f32_device(runtime_handle, input.deviceHandle(), input.deviceByteOffset(), base.deviceHandle(), base.deviceByteOffset(), a.deviceHandle(), a.deviceByteOffset(), b.deviceHandle(), b.deviceByteOffset(), s.rows, s.width, s.rank, s.columns, s.coefficient, after_a.deviceHandle(), after_a.deviceByteOffset(), after_b.deviceHandle(), after_b.deviceByteOffset(), out.deviceHandle(), out.deviceByteOffset()) != 0) return error.PreparedRegionDispatchFailed;
             if (self.nplanes > first + 3) {
                 const scaled = destinations[first + 3];
-                if (runtime.termite_metal_decode_runtime_apply_scale_device(runtime_handle, after_b.deviceHandle(), after_b.deviceByteOffset(), after_b.elemCount(), s.coefficient, scaled.deviceHandle(), scaled.deviceByteOffset()) != 0) return error.PreparedRegionDispatchFailed;
+                if (runtime.antfly_metal_decode_runtime_apply_scale_device(runtime_handle, after_b.deviceHandle(), after_b.deviceByteOffset(), after_b.elemCount(), s.coefficient, scaled.deviceHandle(), scaled.deviceByteOffset()) != 0) return error.PreparedRegionDispatchFailed;
             }
             for (outputs[0..args.outputs.len]) |output| output.noteDeviceWrite();
             return .completed;

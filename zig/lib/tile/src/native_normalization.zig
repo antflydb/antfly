@@ -41,10 +41,27 @@ pub const RmsExport = struct { name: []const u8, params_macro: []const u8, weigh
 pub fn cudaRms(comptime e: RmsExport, comptime family: []const u8) []const u8 {
     const register = if (e.register_row) |schedule| blk: {
         if (!e.weighted or e.bf16 or e.scale == .before_residual or (!e.residual and e.scale != .none)) @compileError("register RMS requires weighted F32 and the qualified residual/output-scale order");
-        break :blk std.fmt.comptimePrint("    if (blockIdx.x >= rows) return;\n    if (dim == {d}u && blockDim.x == 256u) {{\n        termite_rms_register_{d}_f32<{d}u>(dst, input, weight, {s}, {s}, eps);\n        return;\n    }}\n", .{ schedule.width, schedule.width, if (!e.residual) @as(u32, 0) else if (e.scale == .output) @as(u32, 2) else @as(u32, 1), if (e.residual) "residual" else "nullptr", if (e.scale == .output) "scalar" else "nullptr" });
+        break :blk std.fmt.comptimePrint("    if (blockIdx.x >= rows) return;\n    if (dim == {d}u && blockDim.x == 256u) {{\n        antfly_rms_register_{d}_f32<{d}u>(dst, input, weight, {s}, {s}, eps);\n        return;\n    }}\n", .{ schedule.width, schedule.width, if (!e.residual) @as(u32, 0) else if (e.scale == .output) @as(u32, 2) else @as(u32, 1), if (e.residual) "residual" else "nullptr", if (e.scale == .output) "scalar" else "nullptr" });
     } else "";
     return std.fmt.comptimePrint("extern \"C\" __global__ void {s}({s}) {{\n{s}    {s}<{s}, {s}, {s}, {d}>(dst, {s}, input, {s}, {s}, {s}, rows, dim, eps);\n}}\n", .{ e.name, e.params_macro, register, family, if (e.weighted) "true" else "false", if (e.residual) "true" else "false", if (e.bf16) "true" else "false", @backingInt(e.scale), if (e.bf16) "dst_bf16" else "nullptr", if (e.weighted) "weight" else "nullptr", if (e.residual) "residual" else "nullptr", if (e.scale == .none) "nullptr" else "scalar" });
 }
+
+/// Shared scalar-order packed sum for one or several affine publications.
+pub const metal_ordered_packed_rms_inverse =
+    \\__attribute__((always_inline)) inline float antfly_ordered_packed_rms_inverse(
+    \\    device const packed_float4 *values, uint width, float eps) {
+    \\    float sum = 0.0f;
+    \\    for (uint i = 0; i < width / 4u; ++i) {
+    \\        float4 x = values[i];
+    \\        sum += x.x * x.x;
+    \\        sum += x.y * x.y;
+    \\        sum += x.z * x.z;
+    \\        sum += x.w * x.w;
+    \\    }
+    \\    return rsqrt(sum / float(width) + eps);
+    \\}
+    \\
+;
 
 /// Serial RMS has its own ordered sum-of-squares schedule. Row and one-row
 /// adapters differ only in addressing; neither selects a parallel tree.
@@ -52,32 +69,29 @@ pub fn metalSerialRms(comptime name: []const u8, comptime rows: bool, comptime p
     const base = if (rows) "row_base + i" else "i";
     const normalized = math.rms(.scale_then_weight).renderNative(math.metal, .{ .value = "input[" ++ base ++ "]", .weight = "weight[i]", .inverse = "inv_rms" }, null);
     const sum = "    float mean_square = 0.0f;\n    for (uint i = 0; i < p.hidden_size; ++i) { float x = input[" ++ base ++ "]; mean_square += x * x; }\n    mean_square /= float(p.hidden_size);\n";
-    const attrs: []const []const u8 = if (rows) &.{ "uint2 gid [[thread_position_in_grid]]", "uint2 grid [[threads_per_grid]]" } else &.{"uint gid [[thread_position_in_grid]]"};
+    const attrs: []const []const u8 = if (rows) &.{ "uint2 gid [[thread_position_in_grid]]", "uint2 grid [[threads_per_grid]]", "ushort simd_lane [[thread_index_in_simdgroup]]" } else &.{"uint gid [[thread_position_in_grid]]"};
     const setup = if (rows)
         "    const bool cooperative = grid.y > 1u;\n    const uint row = cooperative ? gid.y : gid.x;\n    const uint lane = cooperative ? gid.x : 0u;\n    if (row >= p.rows || p.hidden_size == 0u) return;\n    const uint row_base = row * p.hidden_size;\n"
     else
         "    if (gid != 0) return;\n    if (p.hidden_size == 0) return;\n";
     // Packed loads preserve scalar accumulation order and accept four-byte buffer offsets.
     const packed_rows = if (rows)
+        \\#if defined(ANTFLY_PACKED_ROW_RMS) || defined(ANTFLY_PACKED_SINGLE_ROW_RMS)
+        \\    if (p.hidden_size == 2816u && (false
         \\#if defined(ANTFLY_PACKED_ROW_RMS)
-        \\    if (p.hidden_size == 2816u && p.rows > 32u && p.rows <= 896u) {
+        \\        || (p.rows > 32u && p.rows <= 896u)
+        \\#endif
+        \\#if defined(ANTFLY_PACKED_SINGLE_ROW_RMS)
+        \\        || p.rows == 1u
+        \\#endif
+        \\    )) {
         \\        device const packed_float4 *values = (device const packed_float4 *)(input + row_base);
         \\        device const packed_float4 *weights = (device const packed_float4 *)weight;
         \\        device packed_float4 *results = (device packed_float4 *)(output + row_base);
         \\        const uint vectors = p.hidden_size / 4u;
         \\        float inv_rms = 0.0f;
-        \\        if (lane == 0u) {
-        \\            float sum = 0.0f;
-        \\            for (uint i = 0; i < vectors; ++i) {
-        \\                float4 x = values[i];
-        \\                sum += x.x * x.x;
-        \\                sum += x.y * x.y;
-        \\                sum += x.z * x.z;
-        \\                sum += x.w * x.w;
-        \\            }
-        \\            inv_rms = rsqrt(sum / float(p.hidden_size) + p.eps);
-        \\        }
-        \\        if (cooperative) inv_rms = simd_broadcast_first(inv_rms);
+        \\        if (lane == 0u) inv_rms = antfly_ordered_packed_rms_inverse(values, p.hidden_size, p.eps);
+        \\        if (cooperative) inv_rms = grid.x == 8u ? simd_shuffle(inv_rms, simd_lane & 24u) : simd_broadcast_first(inv_rms);
         \\        for (uint i = lane; i < vectors; i += cooperative ? grid.x : 1u)
         \\            results[i] = float4(values[i]) * inv_rms * float4(weights[i]);
         \\        return;
@@ -99,7 +113,7 @@ pub fn cudaRegisterRms(comptime schedule: RegisterRms) []const u8 {
     return std.fmt.comptimePrint(
         \\// Keep the original 256-thread reduction tree, but publish its final five
         \\// levels with warp shuffles instead of block-wide barriers.
-        \\__device__ __forceinline__ float termite_rms_sum_tree_256_f32(float value, float* partial) {{
+        \\__device__ __forceinline__ float antfly_rms_sum_tree_256_f32(float value, float* partial) {{
         \\    const unsigned tid = threadIdx.x;
         \\    partial[tid] = value;
         \\    __syncthreads();
@@ -129,7 +143,7 @@ pub fn cudaRegisterRmsBody(comptime schedule: RegisterRms) []const u8 {
         \\// the reduction. Each lane accumulates in exactly the original order.
         \\// Op 0: weighted RMS; 1: weighted RMS + residual; 2: scale after residual.
         \\template <unsigned Op>
-        \\__device__ __forceinline__ void termite_rms_register_{d}_f32(
+        \\__device__ __forceinline__ void antfly_rms_register_{d}_f32(
         \\    float* dst, const float* input, const float* weight,
         \\    const float* residual, const float* scalar, float eps
         \\) {{
@@ -147,7 +161,7 @@ pub fn cudaRegisterRmsBody(comptime schedule: RegisterRms) []const u8 {
         \\    float sum = 0.0f;
         \\#pragma unroll
         \\    for (unsigned j = 0u; j < {d}u; ++j) sum += values[j] * values[j];
-        \\    const float sumsq = termite_rms_sum_tree_256_f32(sum, partial);
+        \\    const float sumsq = antfly_rms_sum_tree_256_f32(sum, partial);
         \\    // Match the historical runtime-divisor rounding, even though this shape
         \\    // is specialized: a constant reciprocal multiply is not equivalent.
         \\    float mean;
@@ -200,9 +214,9 @@ test "CUDA register row RMS is explicit and preserves ordinary fallback exports"
     const tuned: RmsExport = .{ .name = "tuned", .params_macro = "PARAMS", .residual = true, .scale = .output, .register_row = .{ .width = 2560 } };
     const plain = comptime cudaRms(ordinary, "fallback");
     const specialized = comptime cudaRms(tuned, "fallback");
-    try std.testing.expect(std.mem.indexOf(u8, plain, "termite_rms_register_") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "antfly_rms_register_") == null);
     try std.testing.expect(std.mem.indexOf(u8, specialized, "dim == 2560u && blockDim.x == 256u") != null);
-    try std.testing.expect(std.mem.indexOf(u8, specialized, "termite_rms_register_2560_f32<2u>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, specialized, "antfly_rms_register_2560_f32<2u>") != null);
     // Every unsupported dimension/block still invokes the original adapter.
     try std.testing.expect(std.mem.indexOf(u8, specialized, "fallback<true, true, false, 2>") != null);
 }

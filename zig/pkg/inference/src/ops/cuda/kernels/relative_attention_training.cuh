@@ -107,7 +107,7 @@ __device__ __forceinline__ DTAdjoint dt_adjoint(const float* qkv, const float* r
 
 
 static_assert(sizeof(DTParams) == 88, "attention descriptor ABI");
-extern "C" __global__ void termite_gliner25_dt_validate_f32(
+extern "C" __global__ void antfly_gliner25_dt_validate_f32(
 const float* qkv, const float* relative, const int* control, const float* dout,
 float* output, float* rows, const int* group_rows, const int* offsets,
 const int* order, unsigned int* status, DTParams p) {
@@ -119,7 +119,7 @@ const float* input = p.operand == 0u ? qkv : (p.operand == 1u ? relative : dout)
     if (gid < p.count) dt_finite(input[p.begin + gid], status);
     // quant-kernel-codegen:end shared GPU training attention validate_f32
 }
-extern "C" __global__ void termite_gliner25_dt_validate_control(
+extern "C" __global__ void antfly_gliner25_dt_validate_control(
 const float* qkv, const float* relative, const int* control, const float* dout,
 float* output, float* rows, const int* group_rows, const int* offsets,
 const int* order, unsigned int* status, DTParams p) {
@@ -137,7 +137,7 @@ const int* input = control;
     } else if (value < 0 || uint(value) >= p.relative_rows) dt_bad(status, 2u);
     // quant-kernel-codegen:end shared GPU training attention validate_control
 }
-extern "C" __global__ void termite_gliner25_dt_zero(
+extern "C" __global__ void antfly_gliner25_dt_zero(
 const float* qkv, const float* relative, const int* control, const float* dout,
 float* output, float* rows, const int* group_rows, const int* offsets,
 const int* order, unsigned int* status, DTParams p) {
@@ -149,7 +149,7 @@ const int* order, unsigned int* status, DTParams p) {
     // quant-kernel-codegen:end shared GPU training attention zero
 }
 
-extern "C" __global__ void termite_gliner25_dt_forward(
+extern "C" __global__ void antfly_gliner25_dt_forward(
 const float* qkv, const float* relative, const int* control, const float* dout,
 float* output, float* rows, const int* group_rows, const int* offsets,
 const int* order, unsigned int* status, DTParams p) {
@@ -202,7 +202,7 @@ const int* order, unsigned int* status, DTParams p) {
     // quant-kernel-codegen:end shared GPU training attention forward
 }
 
-extern "C" __global__ void termite_gliner25_dt_rows(
+extern "C" __global__ void antfly_gliner25_dt_rows(
 const float* qkv, const float* relative, const int* control, const float* dout,
 float* output, float* rows, const int* group_rows, const int* offsets,
 const int* order, unsigned int* status, DTParams p) {
@@ -249,7 +249,7 @@ const int* order, unsigned int* status, DTParams p) {
     // quant-kernel-codegen:end shared GPU training attention rows
 }
 
-extern "C" __global__ void termite_gliner25_dt_dq(
+extern "C" __global__ void antfly_gliner25_dt_dq(
 const float* qkv, const float* relative, const int* control, const float* dout,
 float* output, float* rows, const int* group_rows, const int* offsets,
 const int* order, unsigned int* status, DTParams p) {
@@ -285,7 +285,7 @@ const int* order, unsigned int* status, DTParams p) {
     // quant-kernel-codegen:end shared GPU training attention dq
 }
 
-extern "C" __global__ void termite_gliner25_dt_dkdv(
+extern "C" __global__ void antfly_gliner25_dt_dkdv(
 const float* qkv, const float* relative, const int* control, const float* dout,
 float* output, float* rows, const int* group_rows, const int* offsets,
 const int* order, unsigned int* status, DTParams p) {
@@ -326,7 +326,7 @@ const int* order, unsigned int* status, DTParams p) {
     // quant-kernel-codegen:end shared GPU training attention dkdv
 }
 
-extern "C" __global__ void termite_gliner25_dt_relative(
+extern "C" __global__ void antfly_gliner25_dt_relative(
 const float* qkv, const float* relative, const int* control, const float* dout,
 float* output, float* rows, const int* group_rows, const int* offsets,
 const int* order, unsigned int* status, DTParams p) {

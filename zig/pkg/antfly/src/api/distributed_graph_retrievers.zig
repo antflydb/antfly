@@ -484,6 +484,7 @@ pub fn executeCoordinatorFusion(
             stamp,
             retriever.query,
             retriever.name,
+            retriever.score_json,
             start.hits,
             consistency,
         );
@@ -559,14 +560,9 @@ pub fn executeCoordinatorFusion(
 /// Captures the relations aggregations read that only fusion sees: each
 /// referenced retriever's global list and the fused window.
 fn recordFusionRelations(req: db_mod.types.SearchRequest, named_sets: []const graph_exec.NamedResultSet, base: *db_mod.types.SearchResult) !void {
-    if (req.relation_aggregations_json.len == 0) return;
-    var parsed = try std.json.parseFromSlice(std.json.Value, base.alloc, req.relation_aggregations_json, .{});
-    defer parsed.deinit();
-    for (parsed.value.object.values()) |relation| {
-        const from = relation.object.get("from").?.string;
-        if (graph_exec.findNamedSetByRef(named_sets, from)) |set| {
-            try base.recordRelationMembers(from, set.hits);
-        }
+    for (req.captured_relations) |name| {
+        if (!db_mod.types.isRetrieverListRelation(name)) continue;
+        if (graph_exec.findNamedSetByRef(named_sets, name)) |set| try base.recordRelationMembers(name, set.hits);
     }
 }
 

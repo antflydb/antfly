@@ -2,7 +2,7 @@
 // plan_id=cuda/attention/prefill_flash/sm89/hd256/gqa8/page16/q512-or-q3/swa512/f32q-f16kv-hmma
 // source_id=antfly_gqa_attention_prefill_flash_sm89_hd256_swa512_f32_v1
 // kernel_id=antfly_gqa_attention_prefill_flash_sm89_hd256_swa512_f32_v1
-// production_baseline=termite_gqa_attention_prefill_tiled_f16_warp_f32
+// production_baseline=antfly_gqa_attention_prefill_tiled_f16_warp_f32
 // runtime_default_enabled=true
 // exact_token_parity_qualified=true
 // Default-on automatic SM89 selection; rollback: ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=off.

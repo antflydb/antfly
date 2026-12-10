@@ -297,7 +297,7 @@ fn exercise(comptime backend: enum { native, metal, cuda }) !void {
         if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     }
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_TRAINING_ATTENTION_FIXTURE_DIR") orelse {
-        if (backend == .cuda and @import("antfly_platform").env.getenvBoolDefault("TERMITE_REQUIRE_CUDA_TESTS", false)) return error.RequiredAttentionFixtureMissing;
+        if (backend == .cuda and @import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return error.RequiredAttentionFixtureMissing;
         return error.SkipZigTest;
     };
     var owner = bounded{ .backing = std.testing.allocator, .limit = 64 * 1024 * 1024 };

@@ -68,7 +68,7 @@ source control and public browser code. Repeat the Quickstart query:
 
 ```bash
 antfly query --table wikipedia \
-  --full-text-search 'body:"Korea"' \
+  --text 'body:"Korea"' \
   --fields "title,url" \
   --limit 5
 ```
@@ -107,7 +107,7 @@ In another terminal, reconnect the CLI locally and repeat the query:
 ```bash
 unset ANTFLY_URL ANTFLY_TOKEN
 antfly query --table wikipedia \
-  --full-text-search 'body:"Korea"' \
+  --text 'body:"Korea"' \
   --fields "title,url" \
   --limit 5
 ```

@@ -74,7 +74,7 @@
               }
             ]
           },
-          "envFlagNames": ["TERMITE_METAL_DISABLE_DEBERTA_FUSED_EMBEDDINGS"],
+          "envFlagNames": ["ANTFLY_METAL_DISABLE_DEBERTA_FUSED_EMBEDDINGS"],
           "backend": "metal"
         },
         {
@@ -194,10 +194,10 @@
             ]
           },
           "kernels": [
-            "termite_disentangled_relative_attention_f32",
-            "termite_disentangled_relative_attention_f32_flash4"
+            "antfly_disentangled_relative_attention_f32",
+            "antfly_disentangled_relative_attention_f32_flash4"
           ],
-          "envFlagNames": ["TERMITE_METAL_DISABLE_DEBERTA_FLASH_ATTENTION"],
+          "envFlagNames": ["ANTFLY_METAL_DISABLE_DEBERTA_FLASH_ATTENTION"],
           "attrs": {
             "scale": "1/√(3·head_dim)",
             "note": "Schematic fused graph node: packed Q/K/V, packed relative Q/K and additive padding mask. Scores combine all three terms; no causal mask."
@@ -273,7 +273,7 @@
               }
             ]
           },
-          "envFlagNames": ["TERMITE_METAL_DISABLE_GLINER_DEBERTA_DIRECT_FFN"],
+          "envFlagNames": ["ANTFLY_METAL_DISABLE_GLINER_DEBERTA_DIRECT_FFN"],
           "backend": "metal",
           "attrs": {
             "weightFormat": "q4_k weights; activations use the displayed dtype",
@@ -345,7 +345,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_word_embeddings_f32"],
+          "kernels": ["antfly_gliner_word_embeddings_f32"],
           "attrs": {
             "note": "Serving path selects the first subtoken per word using words_mask. The separate graph-training helper averages subtokens; its pooling semantics differ."
           },
@@ -404,7 +404,7 @@
               }
             ]
           },
-          "envFlagNames": ["TERMITE_METAL_DISABLE_GLINER_HEAD_CUSTOM_MLP2"],
+          "envFlagNames": ["ANTFLY_METAL_DISABLE_GLINER_HEAD_CUSTOM_MLP2"],
           "source": {
             "path": "zig/pkg/inference/src/architectures/gliner_head_graph.zig"
           },
@@ -480,7 +480,7 @@
               }
             ]
           },
-          "kernels": ["termite_gliner_gru_combine_f32"],
+          "kernels": ["antfly_gliner_gru_combine_f32"],
           "source": {
             "path": "zig/pkg/inference/src/architectures/gliner_head_graph.zig"
           },

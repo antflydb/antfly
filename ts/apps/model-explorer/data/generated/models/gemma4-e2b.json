@@ -176,7 +176,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_embedding_lookup"
+      "antfly_embedding_lookup"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -214,7 +214,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_embedding_lookup"
+      "antfly_embedding_lookup"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -367,7 +367,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_q4_0_linear_1x_reduce"
+      "antfly_q4_0_linear_1x_reduce"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -410,10 +410,10 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_apply_head_rms_rope"
+      "antfly_apply_head_rms_rope"
      ],
      "envFlagNames": [
-      "TERMITE_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION"
+      "ANTFLY_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION"
      ],
      "backend": "metal",
      "fusedOps": [
@@ -466,12 +466,12 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_paged_attention_kv_decode_gqa_split_stage",
-      "termite_paged_attention_kv_decode_gqa_split_reduce"
+      "antfly_paged_attention_kv_decode_gqa_split_stage",
+      "antfly_paged_attention_kv_decode_gqa_split_reduce"
      ],
      "envFlagNames": [
-      "TERMITE_METAL_DECODE_GQA_SPLIT_COUNT",
-      "TERMITE_METAL_DECODE_GQA_SPLIT_KEY_CHUNK"
+      "ANTFLY_METAL_DECODE_GQA_SPLIT_COUNT",
+      "ANTFLY_METAL_DECODE_GQA_SPLIT_KEY_CHUNK"
      ],
      "backend": "metal",
      "fusedOps": []
@@ -508,7 +508,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_q4_0_linear_1x_reduce"
+      "antfly_q4_0_linear_1x_reduce"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -545,7 +545,7 @@
      "kernelRouteIds": [],
      "kernels": [],
      "envFlagNames": [
-      "TERMITE_METAL_DISABLE_A4B_RMS_NORM_ADD_FUSION"
+      "ANTFLY_METAL_DISABLE_A4B_RMS_NORM_ADD_FUSION"
      ],
      "backend": "metal",
      "fusedOps": [
@@ -620,7 +620,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_q4_0_pair_activation_1x_reduce"
+      "antfly_q4_0_pair_activation_1x_reduce"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -662,7 +662,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_q4_0_linear_1x_reduce"
+      "antfly_q4_0_linear_1x_reduce"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -787,7 +787,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_paged_f16_kv_seed"
+      "antfly_paged_f16_kv_seed"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -860,7 +860,7 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_q6_k_linear_1x_reduce"
+      "antfly_q6_k_linear_1x_reduce"
      ],
      "envFlagNames": [],
      "backend": "metal",
@@ -900,8 +900,8 @@
      },
      "kernelRouteIds": [],
      "kernels": [
-      "termite_sample_gumbel_partials",
-      "termite_argmax_logits_reduce"
+      "antfly_sample_gumbel_partials",
+      "antfly_argmax_logits_reduce"
      ],
      "envFlagNames": [],
      "backend": "metal",

@@ -1339,7 +1339,7 @@ self.onmessage = async (e) => {
         break;
       }
       case 'whisper-run': {
-        const result = whisper.transcribe(e.data.pcm, e.data.max_tokens);
+        const result = whisper.transcribe(e.data.pcm, e.data.max_tokens, e.data.prompt);
         self.postMessage({ type: 'whisper-run-done', id, result });
         break;
       }

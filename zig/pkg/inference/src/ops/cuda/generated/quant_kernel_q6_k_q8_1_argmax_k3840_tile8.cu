@@ -15,7 +15,7 @@
 // Dev-only generated kernel candidate from graph/quant_kernel_compiler.zig.
 // plan_id=cuda/q6_k/rows_1/argmax/mmv
 // kernel_id=antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1
-// production_baseline=termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8+termite_argmax_reduce_rows_pairs_f32_w16
+// production_baseline=antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8+antfly_argmax_reduce_rows_pairs_f32_w16
 // production_enabled=false
 // Standalone shape candidates. The handwritten Q6_K x Q8_1 LM-head route
 // remains authoritative until exact-token and target-specific speed gates pass.

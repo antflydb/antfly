@@ -134,7 +134,7 @@ fn now() !u64 {
     if (std.posix.errno(std.posix.system.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return error.ClockFailed;
     return @intCast(@as(i128, ts.sec) * std.time.ns_per_s + ts.nsec);
 }
-extern fn termite_metal_host_vm_counters(out: *[3]u64) c_int;
+extern fn antfly_metal_host_vm_counters(out: *[3]u64) c_int;
 const Timing = struct {
     queries: usize,
     head_dim: usize,
@@ -159,7 +159,7 @@ fn benchmark(io: std.Io, a: std.mem.Allocator, model: []const u8, output: []cons
     const compute: *internal.native_compute.metal.MetalCompute = @ptrCast(@alignCast(cb.ptr));
     const runtime = compute.provider_impl.raw_decode_runtime;
     var device: internal.metal_runtime.MetalDeviceInfo = .{};
-    if (internal.metal_runtime.termite_metal_device_info_get(&device) != 0) return error.RuntimeUnavailable;
+    if (internal.metal_runtime.antfly_metal_device_info_get(&device) != 0) return error.RuntimeUnavailable;
     var results = std.ArrayList(Timing).empty;
     defer results.deinit(a);
     var random_source = std.Random.DefaultPrng.init(14517);
@@ -247,7 +247,7 @@ fn benchmark(io: std.Io, a: std.mem.Allocator, model: []const u8, output: []cons
                         .metal_query_tile = if (candidate == 6) null else result.query_tile,
                         .metal_key_block = if (candidate == 6) null else if (candidate == 7) 1 else if (candidate == 5) 64 else if (candidate == 4) 32 else 8,
                     };
-                    if (iteration == 2 and termite_metal_host_vm_counters(&result.vm_before) != 0) return error.VmCountersUnavailable;
+                    if (iteration == 2 and antfly_metal_host_vm_counters(&result.vm_before) != 0) return error.VmCountersUnavailable;
                     const start = try now();
                     if (!try cb.decoderRuntimeBeginFrame()) return error.FrameUnavailable;
                     var active = true;
@@ -262,7 +262,7 @@ fn benchmark(io: std.Io, a: std.mem.Allocator, model: []const u8, output: []cons
                         result.gpu_ns[iteration - 2] = internal.metal_runtime.lastFrameGpuNanos(runtime);
                         if (result.gpu_ns[iteration - 2] == 0) return error.ClockFailed;
                     }
-                    if (iteration == 11 and termite_metal_host_vm_counters(&result.vm_after) != 0) return error.VmCountersUnavailable;
+                    if (iteration == 11 and antfly_metal_host_vm_counters(&result.vm_after) != 0) return error.VmCountersUnavailable;
                     if (iteration == 1) {
                         const actual = try cb.toFloat32(out, a);
                         defer a.free(actual);

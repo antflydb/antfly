@@ -19,51 +19,51 @@ kernel void antfly_mpp_bf16_gate_up0(device bfloat*x[[buffer(0)]],device bfloat*
 // native-program:entry antfly_mpp_bf16_gate_up1
 // native-program:indent 8
 kernel void antfly_mpp_bf16_gate_up1(device bfloat*x[[buffer(0)]],device bfloat*g[[buffer(1)]],device bfloat*u[[buffer(2)]],device float*gb[[buffer(3)]],device float*ub[[buffer(4)]],device ushort*y[[buffer(5)]],constant Params&p[[buffer(6)]],uint2 group[[threadgroup_position_in_grid]]){antfly_mpp_bf16_gate_up<64,32,4>(x,g,u,gb,ub,y,p,group);}
-// native-program:entry termite_gate_split_reduce
+// native-program:entry antfly_gate_split_reduce
 // native-program:indent 8
-kernel void termite_gate_split_reduce(device const float*s[[buffer(0)]],device const float*gb[[buffer(1)]],device const float*ub[[buffer(2)]],device float*y[[buffer(3)]],constant GateSplitParams&p[[buffer(4)]],uint i[[thread_position_in_grid]]){uint count=p.rows*p.out_dim;if(i>=count)return;float g=0,u=0;for(uint j=0;j<p.pad;j++){g+=s[j*count+i];u+=s[(p.pad+j)*count+i];}g+=gb[i%p.out_dim];u+=ub[i%p.out_dim];y[i]=(g/(1.0f+exp(-g)))*u;}
-// native-program:entry termite_lightonocr3_down_split_reduce
+kernel void antfly_gate_split_reduce(device const float*s[[buffer(0)]],device const float*gb[[buffer(1)]],device const float*ub[[buffer(2)]],device float*y[[buffer(3)]],constant GateSplitParams&p[[buffer(4)]],uint i[[thread_position_in_grid]]){uint count=p.rows*p.out_dim;if(i>=count)return;float g=0,u=0;for(uint j=0;j<p.pad;j++){g+=s[j*count+i];u+=s[(p.pad+j)*count+i];}g+=gb[i%p.out_dim];u+=ub[i%p.out_dim];y[i]=(g/(1.0f+exp(-g)))*u;}
+// native-program:entry antfly_lightonocr3_down_split_reduce
 // native-program:indent 8
-kernel void termite_lightonocr3_down_split_reduce(device const float*s[[buffer(0)]], device const float*bias[[buffer(1)]], device float*y[[buffer(2)]], constant Params&p[[buffer(3)]],uint i[[thread_position_in_grid]]) {
+kernel void antfly_lightonocr3_down_split_reduce(device const float*s[[buffer(0)]], device const float*bias[[buffer(1)]], device float*y[[buffer(2)]], constant Params&p[[buffer(3)]],uint i[[thread_position_in_grid]]) {
  if(i>=p.rows*p.out_dim)return;float sum=0;for(uint j=0;j<p.pad;j++)sum+=s[j*p.rows*p.out_dim+i];y[i]=sum+bias[i%p.out_dim];
 }
-// native-program:entry termite_lightonocr3_down_split32
+// native-program:entry antfly_lightonocr3_down_split32
 // native-program:indent 8
-kernel void termite_lightonocr3_down_split32(device float*x[[buffer(0)]],device bfloat*w[[buffer(1)]],device float*s[[buffer(2)]],constant Params&p[[buffer(3)]],uint2 g[[threadgroup_position_in_grid]]){ antfly_mpp_split_affine<32>(x,w,s,p,g); }
-// native-program:entry termite_lightonocr3_down_split64
+kernel void antfly_lightonocr3_down_split32(device float*x[[buffer(0)]],device bfloat*w[[buffer(1)]],device float*s[[buffer(2)]],constant Params&p[[buffer(3)]],uint2 g[[threadgroup_position_in_grid]]){ antfly_mpp_split_affine<32>(x,w,s,p,g); }
+// native-program:entry antfly_lightonocr3_down_split64
 // native-program:indent 8
-kernel void termite_lightonocr3_down_split64(device float*x[[buffer(0)]],device bfloat*w[[buffer(1)]],device float*s[[buffer(2)]],constant Params&p[[buffer(3)]],uint2 g[[threadgroup_position_in_grid]]){ antfly_mpp_split_affine<64>(x,w,s,p,g); }
-// native-program:entry termite_apply_linear_bias_2d
+kernel void antfly_lightonocr3_down_split64(device float*x[[buffer(0)]],device bfloat*w[[buffer(1)]],device float*s[[buffer(2)]],constant Params&p[[buffer(3)]],uint2 g[[threadgroup_position_in_grid]]){ antfly_mpp_split_affine<64>(x,w,s,p,g); }
+// native-program:entry antfly_apply_linear_bias_2d
 // native-program:indent 11
-kernel void termite_apply_linear_bias_2d(device float *output [[buffer(0)]], device const float *bias [[buffer(1)]], constant termite_metal_linear_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+kernel void antfly_apply_linear_bias_2d(device float *output [[buffer(0)]], device const float *bias [[buffer(1)]], constant antfly_metal_linear_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
     uint total = p.rows * p.out_dim; if (gid >= total || p.out_dim == 0u) return;
     uint col = gid - (gid / p.out_dim) * p.out_dim;
     output[gid] += bias[col];
 }
-// native-program:entry termite_q6_k_high_row_mm_matrix_m64_n64
+// native-program:entry antfly_q6_k_high_row_mm_matrix_m64_n64
 // native-program:indent 11
-kernel void termite_q6_k_high_row_mm_matrix_m64_n64(device const float *input [[buffer(0)]], device const uchar *weight_q6_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {
+kernel void antfly_q6_k_high_row_mm_matrix_m64_n64(device const float *input [[buffer(0)]], device const uchar *weight_q6_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]) {
     threadgroup uchar shared[16384];
-    termite_k_mm_matrix_m64_n64<float, float, true>(input, weight_q6_k, output, rows, in_dim, out_dim, thread_pos, group_pos, simdgroup_id, shared);
+    antfly_k_mm_matrix_m64_n64<float, float, true>(input, weight_q6_k, output, rows, in_dim, out_dim, thread_pos, group_pos, simdgroup_id, shared);
 }
-// native-program:entry termite_q8_0_qkv_linear_mmv
+// native-program:entry antfly_q8_0_qkv_linear_mmv
 // native-program:indent 11
-kernel void termite_q8_0_qkv_linear_mmv(device const float *input [[buffer(0)]], device const uchar *weight_q [[buffer(1)]], device const uchar *weight_k [[buffer(2)]], device const uchar *weight_v [[buffer(3)]], device float *output_q [[buffer(4)]], device float *output_k [[buffer(5)]], device float *output_v [[buffer(6)]], constant termite_metal_qkv_linear_params &p [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+kernel void antfly_q8_0_qkv_linear_mmv(device const float *input [[buffer(0)]], device const uchar *weight_q [[buffer(1)]], device const uchar *weight_k [[buffer(2)]], device const uchar *weight_v [[buffer(3)]], device float *output_q [[buffer(4)]], device float *output_k [[buffer(5)]], device float *output_v [[buffer(6)]], constant antfly_metal_qkv_linear_params &p [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
     uint q_groups = (p.q_out_dim + 1u) / 2u;
     if (tg.x < q_groups) {
-        termite_q8_0_mmv_single(input, weight_q + p.q_weight_offset, output_q, p.rows, p.in_dim, p.q_out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 2u, tg.y);
+        antfly_q8_0_mmv_single(input, weight_q + p.q_weight_offset, output_q, p.rows, p.in_dim, p.q_out_dim, p.row_blocks, shmem, lane, sgitg, tg.x * 2u, tg.y);
     } else {
-        termite_q8_0_mmv_pair(input, weight_k + p.k_weight_offset, weight_v + p.v_weight_offset, output_k, output_v, p.rows, p.in_dim, p.kv_out_dim, p.row_blocks, shmem, lane, sgitg, (tg.x - q_groups) * 2u, tg.y);
+        antfly_q8_0_mmv_pair(input, weight_k + p.k_weight_offset, weight_v + p.v_weight_offset, output_k, output_v, p.rows, p.in_dim, p.kv_out_dim, p.row_blocks, shmem, lane, sgitg, (tg.x - q_groups) * 2u, tg.y);
     }
 }
-// native-program:entry termite_i2_s_linear_i8
+// native-program:entry antfly_i2_s_linear_i8
 // native-program:indent 11
-kernel void termite_i2_s_linear_i8(device const char *qinput [[buffer(0)]], device const uchar *weight [[buffer(1)]], device const float *scales [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_linear_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
-    termite_i2_s_projection<false, true >(qinput, weight, nullptr, scales, output, nullptr, p, gid);
+kernel void antfly_i2_s_linear_i8(device const char *qinput [[buffer(0)]], device const uchar *weight [[buffer(1)]], device const float *scales [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_linear_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    antfly_i2_s_projection<false, true >(qinput, weight, nullptr, scales, output, nullptr, p, gid);
 }
-// native-program:entry termite_apply_linear_1x_reduce_simd
+// native-program:entry antfly_apply_linear_1x_reduce_simd
 // native-program:indent 11
-kernel void termite_apply_linear_1x_reduce_simd(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_apply_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort simdgroup [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
+kernel void antfly_apply_linear_1x_reduce_simd(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort simdgroup [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
     const uint row = group * 4u + uint(simdgroup);
     if (row >= p.out_dim) return;
     float acc = lane == 0u ? bias[row] : 0.0f;
@@ -72,28 +72,28 @@ kernel void termite_apply_linear_1x_reduce_simd(device const float *input [[buff
     for (ushort delta = 16u; delta > 0u; delta >>= 1u) acc += simd_shuffle_xor(acc, delta);
     if (lane == 0u) output[row] = acc;
 }
-// native-program:entry termite_lightonocr3_gemv_vec4
+// native-program:entry antfly_lightonocr3_gemv_vec4
 // native-program:indent 11
-kernel void termite_lightonocr3_gemv_vec4(device const float *x [[buffer(0)]], device const ushort *w [[buffer(1)]], device const float *b [[buffer(2)]], device float *y [[buffer(3)]], constant termite_metal_apply_linear_params &p [[buffer(4)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
+kernel void antfly_lightonocr3_gemv_vec4(device const float *x [[buffer(0)]], device const ushort *w [[buffer(1)]], device const float *b [[buffer(2)]], device float *y [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
  antfly_bf16_gemv_vec4<1,1>(x,w,w,b,b,y,p.in_dim,p.out_dim,group,lane);
 }
-// native-program:entry termite_lightonocr3_gemv_vec4_rows2
+// native-program:entry antfly_lightonocr3_gemv_vec4_rows2
 // native-program:indent 11
-kernel void termite_lightonocr3_gemv_vec4_rows2(device const float *x [[buffer(0)]], device const ushort *w [[buffer(1)]], device const float *b [[buffer(2)]], device float *y [[buffer(3)]], constant termite_metal_apply_linear_params &p [[buffer(4)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
+kernel void antfly_lightonocr3_gemv_vec4_rows2(device const float *x [[buffer(0)]], device const ushort *w [[buffer(1)]], device const float *b [[buffer(2)]], device float *y [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
  antfly_bf16_gemv_vec4<2,1>(x,w,w,b,b,y,p.in_dim,p.out_dim,group,lane);
 }
-// native-program:entry termite_lightonocr3_gate_up_gemv
+// native-program:entry antfly_lightonocr3_gate_up_gemv
 // native-program:indent 11
-kernel void termite_lightonocr3_gate_up_gemv(device const float *x [[buffer(0)]], device const ushort *gate_w [[buffer(1)]], device const ushort *up_w [[buffer(2)]], device const float *gate_b [[buffer(3)]], device const float *up_b [[buffer(4)]], device float *y [[buffer(5)]], constant termite_metal_linear_params &p [[buffer(6)]], uint lane [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
+kernel void antfly_lightonocr3_gate_up_gemv(device const float *x [[buffer(0)]], device const ushort *gate_w [[buffer(1)]], device const ushort *up_w [[buffer(2)]], device const float *gate_b [[buffer(3)]], device const float *up_b [[buffer(4)]], device float *y [[buffer(5)]], constant antfly_metal_linear_params &p [[buffer(6)]], uint lane [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
  if(row>=p.out_dim)return;
  antfly_bf16_gemv_vec4<1,2>(x,gate_w,up_w,gate_b,up_b,y,p.in_dim,p.out_dim,row,lane);
 }
-// native-program:entry termite_lightonocr3_four_row_segment
+// native-program:entry antfly_lightonocr3_four_row_segment
 // native-program:indent 11
-kernel void termite_lightonocr3_four_row_segment(device const float*x[[buffer(0)]],device const ushort*w[[buffer(1)]],device const float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant termite_metal_linear_params&p[[buffer(4)]],uint lane[[thread_index_in_threadgroup]],uint group[[threadgroup_position_in_grid]]){termite_lightonocr3_segment_body<4>(x,w,bias,y,p,lane,group);}
-// native-program:entry termite_apply_linear_pair_1x_reduce
+kernel void antfly_lightonocr3_four_row_segment(device const float*x[[buffer(0)]],device const ushort*w[[buffer(1)]],device const float*bias[[buffer(2)]],device float*y[[buffer(3)]],constant antfly_metal_linear_params&p[[buffer(4)]],uint lane[[thread_index_in_threadgroup]],uint group[[threadgroup_position_in_grid]]){antfly_lightonocr3_segment_body<4>(x,w,bias,y,p,lane,group);}
+// native-program:entry antfly_apply_linear_pair_1x_reduce
 // native-program:indent 11
-kernel void termite_apply_linear_pair_1x_reduce(device const float *input [[buffer(0)]], device const float *weight_a [[buffer(1)]], device const float *weight_b [[buffer(2)]], device const float *bias_a [[buffer(3)]], device const float *bias_b [[buffer(4)]], device float *output_a [[buffer(5)]], device float *output_b [[buffer(6)]], constant termite_metal_apply_linear_params &p [[buffer(7)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
+kernel void antfly_apply_linear_pair_1x_reduce(device const float *input [[buffer(0)]], device const float *weight_a [[buffer(1)]], device const float *weight_b [[buffer(2)]], device const float *bias_a [[buffer(3)]], device const float *bias_b [[buffer(4)]], device float *output_a [[buffer(5)]], device float *output_b [[buffer(6)]], constant antfly_metal_apply_linear_params &p [[buffer(7)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
     if (group >= p.out_dim) return;
     threadgroup float partials_a[32];
     threadgroup float partials_b[32];
@@ -108,16 +108,16 @@ kernel void termite_apply_linear_pair_1x_reduce(device const float *input [[buff
 {{pair_tree}}
     if (lane == 0u) { output_a[group] = partials_a[0]; output_b[group] = partials_b[0]; }
 }
-// native-program:entry termite_apply_linear_bf16_multi_row_shared_reduce
+// native-program:entry antfly_apply_linear_bf16_multi_row_shared_reduce
 // native-program:indent 11
-kernel void termite_apply_linear_bf16_multi_row_shared_reduce(device const float *input [[buffer(0)]], device const ushort *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_linear_params &p [[buffer(4)]], threadgroup float *partials [[threadgroup(0)]], ushort lane [[thread_index_in_threadgroup]], uint o [[threadgroup_position_in_grid]]) {
+kernel void antfly_apply_linear_bf16_multi_row_shared_reduce(device const float *input [[buffer(0)]], device const ushort *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_linear_params &p [[buffer(4)]], threadgroup float *partials [[threadgroup(0)]], ushort lane [[thread_index_in_threadgroup]], uint o [[threadgroup_position_in_grid]]) {
     if (o >= p.out_dim || p.rows == 0u || p.rows > 64u) return;
     if (p.rows <= 4u) {
         float init = lane == 0u ? bias[o] : 0.0f;
         float a0 = init, a1 = init, a2 = init, a3 = init;
         uint w_base = o * p.in_dim;
         for (uint i = lane; i < p.in_dim; i += 32u) {
-            float w = termite_bf16_to_f32(weight[w_base + i]);
+            float w = antfly_bf16_to_f32(weight[w_base + i]);
             a0 += input[i] * w;
             if (p.rows > 1u) a1 += input[p.in_dim + i] * w;
             if (p.rows > 2u) a2 += input[2u * p.in_dim + i] * w;
@@ -142,7 +142,7 @@ kernel void termite_apply_linear_bf16_multi_row_shared_reduce(device const float
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint w_base = o * p.in_dim;
     for (uint i = lane; i < p.in_dim; i += 32u) {
-        float w = termite_bf16_to_f32(weight[w_base + i]);
+        float w = antfly_bf16_to_f32(weight[w_base + i]);
         for (uint r = 0u; r < p.rows; ++r) partials[r * 32u + lane] += input[r * p.in_dim + i] * w;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -151,9 +151,9 @@ kernel void termite_apply_linear_bf16_multi_row_shared_reduce(device const float
         for (uint r = 0u; r < p.rows; ++r) output[r * p.out_dim + o] = partials[r * 32u];
     }
 }
-// native-program:entry termite_apply_linear_argmax_1x
+// native-program:entry antfly_apply_linear_argmax_1x
 // native-program:indent 11
-kernel void termite_apply_linear_argmax_1x(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device uint *output [[buffer(3)]], constant termite_metal_apply_linear_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+kernel void antfly_apply_linear_argmax_1x(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device uint *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
     if (gid != 0) return;
     float best = -INFINITY;
     uint best_idx = 0u;
@@ -165,9 +165,9 @@ kernel void termite_apply_linear_argmax_1x(device const float *input [[buffer(0)
     }
     output[0] = best_idx;
 }
-// native-program:entry termite_whisper_logits_partials
+// native-program:entry antfly_whisper_logits_partials
 // native-program:indent 11
-kernel void termite_whisper_logits_partials(device const float *logits [[buffer(0)]], device const int *suppress_ids [[buffer(1)]], device float *partials [[buffer(2)]], constant termite_metal_whisper_logits_params &p [[buffer(3)]], device const uint *grammar [[buffer(4)]], threadgroup float *sh [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort tg_size [[threads_per_threadgroup]], uint block [[threadgroup_position_in_grid]]) {
+kernel void antfly_whisper_logits_partials(device const float *logits [[buffer(0)]], device const int *suppress_ids [[buffer(1)]], device float *partials [[buffer(2)]], constant antfly_metal_whisper_logits_params &p [[buffer(3)]], device const uint *grammar [[buffer(4)]], threadgroup float *sh [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort tg_size [[threads_per_threadgroup]], uint block [[threadgroup_position_in_grid]]) {
     const uint block_size = 1024u;
     uint text_allowed = p.text_allowed; uint ts_min = p.ts_min; uint ts_max = p.ts_max;
     if ((p.mode & 1u) != 0u) { text_allowed = grammar[0]; ts_min = grammar[1]; ts_max = grammar[2]; }
@@ -180,16 +180,16 @@ kernel void termite_whisper_logits_partials(device const float *logits [[buffer(
     float all_m = -INFINITY; float all_s = 0.0f; float tsl_m = -INFINITY; float tsl_s = 0.0f; float raw_m = -INFINITY; float raw_s = 0.0f;
     for (uint i = start + uint(tid); i < end; i += uint(tg_size)) {
         float v = logits[i];
-        termite_whisper_best_push(raw_v, raw_i, v, i);
-        termite_whisper_lse_push(raw_m, raw_s, v);
+        antfly_whisper_best_push(raw_v, raw_i, v, i);
+        antfly_whisper_lse_push(raw_m, raw_s, v);
         bool is_ts = i >= p.ts_begin;
         bool allowed = (i == p.eot) || (is_ts ? (i >= ts_min && i < ts_max) : (text_allowed != 0u));
-        if (allowed && p.suppress_count != 0u && termite_argmax_suppressed_token(i, suppress_ids, p.suppress_count)) allowed = false;
+        if (allowed && p.suppress_count != 0u && antfly_argmax_suppressed_token(i, suppress_ids, p.suppress_count)) allowed = false;
         if (!allowed) continue;
-        termite_whisper_best_push(best_v, best_i, v, i);
-        termite_whisper_lse_push(all_m, all_s, v);
-        if (is_ts) { termite_whisper_best_push(ts_v, ts_i, v, i); termite_whisper_lse_push(tsl_m, tsl_s, v); }
-        else { termite_whisper_best_push(text_v, text_i, v, i); }
+        antfly_whisper_best_push(best_v, best_i, v, i);
+        antfly_whisper_lse_push(all_m, all_s, v);
+        if (is_ts) { antfly_whisper_best_push(ts_v, ts_i, v, i); antfly_whisper_lse_push(tsl_m, tsl_s, v); }
+        else { antfly_whisper_best_push(text_v, text_i, v, i); }
     }
     const uint n = uint(tg_size);
     sh[0u * n + tid] = best_v; sh[1u * n + tid] = as_type<float>(best_i);
@@ -207,13 +207,13 @@ kernel void termite_whisper_logits_partials(device const float *logits [[buffer(
                 uint id = as_type<uint>(sh[(2u * c + 1u) * n + o]);
                 if (id != 0xffffffffu) {
                     float bv = sh[(2u * c) * n + tid]; uint bi = as_type<uint>(sh[(2u * c + 1u) * n + tid]);
-                    termite_whisper_best_push(bv, bi, sh[(2u * c) * n + o], id);
+                    antfly_whisper_best_push(bv, bi, sh[(2u * c) * n + o], id);
                     sh[(2u * c) * n + tid] = bv; sh[(2u * c + 1u) * n + tid] = as_type<float>(bi);
                 }
             }
             for (uint c = 4u; c < 7u; ++c) {
                 float m = sh[(2u * c) * n + tid]; float sm = sh[(2u * c + 1u) * n + tid];
-                termite_whisper_lse_merge(m, sm, sh[(2u * c) * n + o], sh[(2u * c + 1u) * n + o]);
+                antfly_whisper_lse_merge(m, sm, sh[(2u * c) * n + o], sh[(2u * c + 1u) * n + o]);
                 sh[(2u * c) * n + tid] = m; sh[(2u * c + 1u) * n + tid] = sm;
             }
         }
@@ -221,9 +221,9 @@ kernel void termite_whisper_logits_partials(device const float *logits [[buffer(
     }
     if (tid == 0u) { for (uint c = 0u; c < 14u; ++c) partials[block * 16u + c] = sh[c * n]; partials[block * 16u + 14u] = 0.0f; partials[block * 16u + 15u] = 0.0f; }
 }
-// native-program:entry termite_whisper_logits_reduce
+// native-program:entry antfly_whisper_logits_reduce
 // native-program:indent 11
-kernel void termite_whisper_logits_reduce(device const float *logits [[buffer(0)]], device const float *partials [[buffer(1)]], device float *output_base [[buffer(2)]], constant termite_metal_whisper_logits_params &p [[buffer(3)]], constant uint &partial_count [[buffer(4)]], device uint *grammar [[buffer(5)]], device uint *token_out [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
+kernel void antfly_whisper_logits_reduce(device const float *logits [[buffer(0)]], device const float *partials [[buffer(1)]], device float *output_base [[buffer(2)]], constant antfly_metal_whisper_logits_params &p [[buffer(3)]], constant uint &partial_count [[buffer(4)]], device uint *grammar [[buffer(5)]], device uint *token_out [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
     if (gid != 0u) return;
     device float *output = output_base + p.stats_slot * 16u;
     float best_v = -INFINITY; uint best_i = 0xffffffffu; float text_v = -INFINITY; uint text_i = 0xffffffffu; float ts_v = -INFINITY; uint ts_i = 0xffffffffu; float raw_v = -INFINITY; uint raw_i = 0xffffffffu;
@@ -231,13 +231,13 @@ kernel void termite_whisper_logits_reduce(device const float *logits [[buffer(0)
     for (uint b = 0u; b < partial_count; ++b) {
         const uint q = b * 16u;
         uint id;
-        id = as_type<uint>(partials[q + 1u]); if (id != 0xffffffffu) termite_whisper_best_push(best_v, best_i, partials[q + 0u], id);
-        id = as_type<uint>(partials[q + 3u]); if (id != 0xffffffffu) termite_whisper_best_push(text_v, text_i, partials[q + 2u], id);
-        id = as_type<uint>(partials[q + 5u]); if (id != 0xffffffffu) termite_whisper_best_push(ts_v, ts_i, partials[q + 4u], id);
-        id = as_type<uint>(partials[q + 7u]); if (id != 0xffffffffu) termite_whisper_best_push(raw_v, raw_i, partials[q + 6u], id);
-        termite_whisper_lse_merge(all_m, all_s, partials[q + 8u], partials[q + 9u]);
-        termite_whisper_lse_merge(tsl_m, tsl_s, partials[q + 10u], partials[q + 11u]);
-        termite_whisper_lse_merge(raw_m, raw_s, partials[q + 12u], partials[q + 13u]);
+        id = as_type<uint>(partials[q + 1u]); if (id != 0xffffffffu) antfly_whisper_best_push(best_v, best_i, partials[q + 0u], id);
+        id = as_type<uint>(partials[q + 3u]); if (id != 0xffffffffu) antfly_whisper_best_push(text_v, text_i, partials[q + 2u], id);
+        id = as_type<uint>(partials[q + 5u]); if (id != 0xffffffffu) antfly_whisper_best_push(ts_v, ts_i, partials[q + 4u], id);
+        id = as_type<uint>(partials[q + 7u]); if (id != 0xffffffffu) antfly_whisper_best_push(raw_v, raw_i, partials[q + 6u], id);
+        antfly_whisper_lse_merge(all_m, all_s, partials[q + 8u], partials[q + 9u]);
+        antfly_whisper_lse_merge(tsl_m, tsl_s, partials[q + 10u], partials[q + 11u]);
+        antfly_whisper_lse_merge(raw_m, raw_s, partials[q + 12u], partials[q + 13u]);
     }
     output[0] = best_v; output[1] = as_type<float>(best_i); output[2] = text_v; output[3] = as_type<float>(text_i);
     output[4] = ts_v; output[5] = as_type<float>(ts_i); output[6] = raw_v; output[7] = as_type<float>(raw_i);
@@ -274,9 +274,9 @@ kernel void termite_whisper_logits_reduce(device const float *logits [[buffer(0)
     if (ts_max < ts_min) ts_max = ts_min;
     grammar[0] = text_allowed; grammar[1] = ts_min; grammar[2] = ts_max; grammar[3] = last_is_ts; grammar[4] = penult_is_ts; grammar[5] = has_last_ts; grammar[6] = last_ts; grammar[7] = tok;
 }
-// native-program:entry termite_tl1_linear
+// native-program:entry antfly_tl1_linear
 // native-program:indent 11
-kernel void termite_tl1_linear(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_tl1_params &p [[buffer(3)]], uint2 tid [[thread_position_in_grid]]) {
+kernel void antfly_tl1_linear(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_tl1_params &p [[buffer(3)]], uint2 tid [[thread_position_in_grid]]) {
     uint o = tid.x; uint r = tid.y; if (o >= p.out_dim || r >= p.rows) return;
     uint input_base = r * p.in_dim; float abs_max = 0.0f;
     for (uint i = 0; i < p.in_dim; ++i) abs_max = fmax(abs_max, fabs(input[input_base + i]));
@@ -287,9 +287,9 @@ kernel void termite_tl1_linear(device const float *input [[buffer(0)]], device c
     for (uint pair_col = 0; pair_col < pair_count; ++pair_col) { uint col_block = pair_col / (p.cfg_by / 2u); uint col_in_block = pair_col % (p.cfg_by / 2u); uint by_block = col_in_block / (tl_by / 2u); uint pair_in_by = col_in_block % (tl_by / 2u); uint by4 = pair_in_by / 2u; uint nibble = pair_in_by % 2u; uint index = ((((((row_outer * col_blocks + col_block) * (p.bm / p.bmm) + bm_block) * (p.cfg_by / tl_by) + by_block) * (p.bmm / 16u) + bmm16) * (tl_by / 4u) + by4) * 16u + row16); uchar packed = weight[index]; uint code = nibble == 0u ? uint(packed >> 4) : uint(packed & 0x0Fu); float w0 = floor(float(code) / 3.0f) - 1.0f; float w1 = float(code % 3u) - 1.0f; uint col = pair_col * 2u; float a0 = clamp(round(input[input_base + col] / act_scale), -127.0f, 127.0f) * act_scale; float a1 = clamp(round(input[input_base + col + 1u] / act_scale), -127.0f, 127.0f) * act_scale; acc += a0 * w0 + a1 * w1; }
     output[r * p.out_dim + o] = acc * weight_scale;
 }
-// native-program:entry termite_tl2_linear
+// native-program:entry antfly_tl2_linear
 // native-program:indent 11
-kernel void termite_tl2_linear(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_tl2_params &p [[buffer(3)]], uint2 tid [[thread_position_in_grid]]) {
+kernel void antfly_tl2_linear(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_tl2_params &p [[buffer(3)]], uint2 tid [[thread_position_in_grid]]) {
     uint o = tid.x; uint r = tid.y; if (o >= p.out_dim || r >= p.rows) return;
     uint input_base = r * p.in_dim; float abs_max = 0.0f;
     for (uint i = 0; i < p.in_dim; ++i) abs_max = fmax(abs_max, fabs(input[input_base + i]));
@@ -308,9 +308,9 @@ kernel void antfly_masked_mean_batch(device const float *input [[buffer(0)]], de
     for (uint r = start; r < end; ++r) if (segmented || mask[r] != 0) sum += input[r * p.y + d] / count;
     output[gid] = sum;
 }
-// native-program:entry termite_lora_rank1_linear_f32
+// native-program:entry antfly_lora_rank1_linear_f32
 // native-program:indent 11
-kernel void termite_lora_rank1_linear_f32(device const float *input [[buffer(0)]], device const float *base [[buffer(1)]], device const float *lora_a [[buffer(2)]], device const float *lora_b [[buffer(3)]], device float *after_a [[buffer(4)]], device float *after_b [[buffer(5)]], device float *output [[buffer(6)]], constant termite_metal_lora_linear_f32_params &p [[buffer(7)]], threadgroup float *partials [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
+kernel void antfly_lora_rank1_linear_f32(device const float *input [[buffer(0)]], device const float *base [[buffer(1)]], device const float *lora_a [[buffer(2)]], device const float *lora_b [[buffer(3)]], device float *after_a [[buffer(4)]], device float *after_b [[buffer(5)]], device float *output [[buffer(6)]], constant antfly_metal_lora_linear_f32_params &p [[buffer(7)]], threadgroup float *partials [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
     if (p.rank != 1u || row >= p.rows || p.in_dim == 0u) return; float acc = 0.0f;
     for (uint i = uint(sgitg) * 32u + uint(lane); i < p.in_dim; i += 256u) acc += input[row * p.in_dim + i] * lora_a[i];
     if (sgitg == 0u) partials[lane] = 0.0f; acc = simd_sum(acc); threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -318,9 +318,9 @@ kernel void termite_lora_rank1_linear_f32(device const float *input [[buffer(0)]
     float a = simd_sum(partials[lane]); if (lane == 0u && sgitg == 0u) { partials[0] = a; after_a[row] = a; } threadgroup_barrier(mem_flags::mem_threadgroup);
     a = partials[0]; for (uint out = uint(sgitg) * 32u + uint(lane); out < p.out_dim; out += 256u) { uint idx = row * p.out_dim + out; float b = a * lora_b[out]; after_b[idx] = b; output[idx] = base[idx] + b * p.scale; }
 }
-// native-program:entry termite_dot_general_batched_f32
+// native-program:entry antfly_dot_general_batched_f32
 // native-program:indent 11
-kernel void termite_dot_general_batched_f32(device const float *lhs [[buffer(0)]], device const float *rhs [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_dot_general_batched_f32_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+kernel void antfly_dot_general_batched_f32(device const float *lhs [[buffer(0)]], device const float *rhs [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_dot_general_batched_f32_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
     uint per_batch = p.m * p.n; uint total = p.batch_count * per_batch; if (gid >= total || p.k == 0u || per_batch == 0u) return; uint batch = gid / per_batch; uint inner = gid - batch * per_batch; uint row = inner / p.n; uint col = inner - row * p.n; uint lhs_base = batch * p.m * p.k; uint rhs_base = batch * p.n * p.k; float acc = 0.0f;
     for (uint kk = 0u; kk < p.k; ++kk) { float r = p.rhs_contract_axis == 0u ? rhs[rhs_base + kk * p.n + col] : rhs[rhs_base + col * p.k + kk]; acc += lhs[lhs_base + row * p.k + kk] * r; }
     output[gid] = acc;
@@ -352,24 +352,24 @@ kernel void antfly_bf16_gemv_pair_asymmetric_vec4(device const float *x [[buffer
 // native-program:indent 11
 template<uint Splits> inline void antfly_project_bf16_pair_split_k(
     device const float *x, device const ushort *w, device const float *b, device float *y,
-    constant termite_lightonocr3_local_params &p, uint group, uint sg, uint lane, uint tid,
+    constant antfly_lightonocr3_local_params &p, uint group, uint sg, uint lane, uint tid,
     threadgroup float *scratch) {
     switch(p.rows) {
-    case 1: termite_lightonocr3_recurrent_gate_body<1,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
-    case 2: termite_lightonocr3_recurrent_gate_body<2,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
-    case 3: termite_lightonocr3_recurrent_gate_body<3,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
-    case 4: termite_lightonocr3_recurrent_gate_body<4,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
-    case 5: termite_lightonocr3_recurrent_gate_body<5,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
-    case 6: termite_lightonocr3_recurrent_gate_body<6,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
-    case 7: termite_lightonocr3_recurrent_gate_body<7,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
-    case 8: termite_lightonocr3_recurrent_gate_body<8,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 1: antfly_lightonocr3_recurrent_gate_body<1,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 2: antfly_lightonocr3_recurrent_gate_body<2,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 3: antfly_lightonocr3_recurrent_gate_body<3,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 4: antfly_lightonocr3_recurrent_gate_body<4,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 5: antfly_lightonocr3_recurrent_gate_body<5,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 6: antfly_lightonocr3_recurrent_gate_body<6,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 7: antfly_lightonocr3_recurrent_gate_body<7,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
+    case 8: antfly_lightonocr3_recurrent_gate_body<8,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;
     }
 }
-kernel void antfly_bf16_projection_pair_split_k8(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant termite_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {
+kernel void antfly_bf16_projection_pair_split_k8(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant antfly_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {
     antfly_project_bf16_pair_split_k<8>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);
 }
 // native-program:entry antfly_bf16_projection_pair_split_k16
 // native-program:indent 11
-kernel void antfly_bf16_projection_pair_split_k16(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant termite_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {
+kernel void antfly_bf16_projection_pair_split_k16(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant antfly_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {
     antfly_project_bf16_pair_split_k<16>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);
 }

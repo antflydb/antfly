@@ -15,7 +15,7 @@
 // Dev-only generated kernel candidate from graph/quant_kernel_compiler.zig.
 // plan_id=cuda/q4_0/rows_1/gated_down/mmv
 // kernel_id=antfly_q4_0_down_f32_e2b_6144_exact_v1
-// production_baseline=termite_linear_q4_0_f32_tile4
+// production_baseline=antfly_linear_q4_0_f32_tile4
 // production_enabled=false
 // Runtime-wired exact F32 E2B FFN candidate. It preserves the handwritten
 // activation buffer and reduction order; promotion still requires GPU parity
@@ -23,11 +23,11 @@
 
 #include <cuda_fp16.h>
 
-__device__ __forceinline__ float termite_half_to_float(unsigned short h) {
+__device__ __forceinline__ float antfly_half_to_float(unsigned short h) {
     return __half2float(__ushort_as_half(h));
 }
 
-__device__ __forceinline__ float termite_warp_reduce_sum(float v) {
+__device__ __forceinline__ float antfly_device_warp_reduce_sum(float v) {
     v += __shfl_down_sync(0xffffffffu, v, 16);
     v += __shfl_down_sync(0xffffffffu, v, 8);
     v += __shfl_down_sync(0xffffffffu, v, 4);
@@ -36,19 +36,19 @@ __device__ __forceinline__ float termite_warp_reduce_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float termite_q4_0_value_nibble(
+__device__ __forceinline__ float antfly_q4_0_value_nibble(
     const unsigned char* bp,
     unsigned int q_offset,
     unsigned int high_nibble
 ) {
     unsigned short h = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
-    float d = termite_half_to_float(h);
+    float d = antfly_half_to_float(h);
     unsigned char packed = bp[q_offset];
     int q = high_nibble != 0u ? (int)(packed >> 4) : (int)(packed & 0x0fu);
     return (float)(q - 8) * d;
 }
 
-__device__ __forceinline__ float termite_decoder_activation_f32(float x, unsigned int activation) {
+__device__ __forceinline__ float antfly_decoder_activation_precise_f32(float x, unsigned int activation) {
     if (activation <= 1u) return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
     if (activation == 2u) return x / (1.0f + expf(-x));
     if (activation == 3u) return fmaxf(x, 0.0f);
@@ -90,14 +90,14 @@ extern "C" __global__ void antfly_q4_0_down_f32_e2b_6144_exact_v1(
             const unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                acc[c] += x * termite_q4_0_value_nibble(bp, q_offset, high_nibble);
+                acc[c] += x * antfly_q4_0_value_nibble(bp, q_offset, high_nibble);
             }
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0u; c < 4u; ++c) {
-        const float sum = termite_warp_reduce_sum(acc[c]);
+        const float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u && warp < 8u) warp_partial[c][warp] = sum;
     }
     __syncthreads();

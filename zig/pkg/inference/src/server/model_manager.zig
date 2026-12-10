@@ -17302,14 +17302,14 @@ const CudaHostAdmissionTests = if (build_options.enable_cuda) struct {
         var host: ?memory.AdmissionLease = try manager.admissionController().tryAcquire(.gpu, .{}, .{ .host_weight_bytes = 4096 }, false);
         defer if (host) |*lease| lease.release();
         host.?.lifetime = (try manager.retainResourceLifetime()).leaseLifetime();
-        var compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a);
+        var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a) catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);
         var alive = true;
         defer {
             if (alive) compute.deinit();
             retirement.process.retry();
         }
-        compute.gemma4_ple_host = try buffer.MappedHostBuffer.allocAdmitted(&compute.ctx, 4096, &host);
-        const owner = compute.gemma4_ple_host.owner.?;
+        compute.gemma4.ple_host = try buffer.MappedHostBuffer.allocAdmitted(&compute.ctx, 4096, &host);
+        const owner = compute.gemma4.ple_host.owner.?;
         FailOnce.original = owner.driver.fns.cuMemFreeHost.?;
         FailOnce.calls = 0;
         owner.driver.fns.cuMemFreeHost = FailOnce.free;

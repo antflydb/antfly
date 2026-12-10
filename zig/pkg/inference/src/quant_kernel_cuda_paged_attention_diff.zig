@@ -1746,7 +1746,7 @@ pub fn main(init: std.process.Init) !void {
     defer ctx.deinit();
     var baseline_module = try Module.loadEmbedded(&ctx);
     defer baseline_module.deinit(&ctx);
-    const baseline_function = try loadFunction(&ctx, baseline_module.module, "termite_gqa_attention_decode_turboquant_fast_f32");
+    const baseline_function = try loadFunction(&ctx, baseline_module.module, "antfly_gqa_attention_decode_turboquant_fast_f32");
     if (cfg.production_oracle) {
         var warp_module: ?cuda_kernels.KernelModule = if (cfg.warp_f16) try cuda_kernels.KernelModule.load(&ctx) else null;
         defer if (warp_module) |*module| module.unload(&ctx);
@@ -1841,7 +1841,7 @@ pub fn main(init: std.process.Init) !void {
     if (cfg.json) {
         try writeResultsJson(stdout, output, ctx.info.nameSlice(), ctx.info.compute_major, ctx.info.compute_minor, provenance);
     } else {
-        try stdout.print("CUDA paged attention differential: device={s} cc={d}.{d} baseline=termite_gqa_attention_decode_turboquant_fast_f32 candidate=generated_score_prework unused_storage=nan_poison hd256_kernel={s} hd512_kernel={s}", .{
+        try stdout.print("CUDA paged attention differential: device={s} cc={d}.{d} baseline=antfly_gqa_attention_decode_turboquant_fast_f32 candidate=generated_score_prework unused_storage=nan_poison hd256_kernel={s} hd512_kernel={s}", .{
             ctx.info.nameSlice(),
             ctx.info.compute_major,
             ctx.info.compute_minor,
