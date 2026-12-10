@@ -4835,6 +4835,54 @@ pub const ControlledRaftHost = struct {
     }
 };
 
+/// Owns one admitted native range and its private peer route. The owner
+/// serializes Raft progress and unregisters the route before closing storage.
+pub const NativeRaftMount = struct {
+    const cohort = @import("../raft/transport/managed_cohort.zig");
+    const replica = @import("managed_replica.zig");
+    alloc: std.mem.Allocator,
+    router: *cohort.Router,
+    registration: cohort.Router.Registration,
+    link: cohort.Link,
+    host: *ControlledRaftHost,
+
+    pub fn open(a: std.mem.Allocator, io: std.Io, cfg: DataServerConfig, authority: replica.Authority, cut: *@import("../metadata/native_primary_birth.zig").PreparationCut, router: *cohort.Router, executor: antfly.raft.transport.http_common.RequestExecutor, max_bytes: usize) !*NativeRaftMount {
+        const node = try cfg.controlledReplicaNode();
+        if (router.local_node != node.node_id) return error.Forbidden;
+        const mount = try a.create(NativeRaftMount);
+        errdefer a.destroy(mount);
+        mount.alloc = a;
+        mount.router = router;
+        mount.link = try cohort.Link.initNative(a, io, node.replica_root_dir, authority, cut, node.node_id, node.store_id, executor, .{ .ptr = mount, .accept = accept }, max_bytes);
+        errdefer mount.link.deinit();
+        const transport = if (mount.link.voter_ids.len > 1) peer: {
+            try mount.link.startAsyncDelivery(.{ .async_send_worker_count = 2 });
+            break :peer mount.link.transport();
+        } else null;
+        mount.host = try cfg.openControlledAdmittedNativeHost(a, io, authority, cut, transport, null);
+        errdefer {
+            mount.link.beginDeliveryShutdown();
+            mount.host.deinit();
+        }
+        mount.registration = try router.register(&mount.link);
+        return mount;
+    }
+
+    fn accept(ptr: *anyopaque, identity: replica.Replica.PeerIdentity, batch: raft_engine.runtime.transport_iface.PeerBatch) !void {
+        const self: *NativeRaftMount = @ptrCast(@alignCast(ptr));
+        try self.host.raft.host.enqueueCohortBatch(identity, batch);
+    }
+
+    pub fn deinit(self: *NativeRaftMount) void {
+        self.link.beginDeliveryShutdown();
+        const removed = self.router.unregister(self.registration);
+        std.debug.assert(removed);
+        self.host.deinit();
+        self.link.deinit();
+        self.alloc.destroy(self);
+    }
+};
+
 /// Owns the authenticated route, worker pool, and storage host at stable
 /// addresses. The caller serializes Raft rounds and borrows the shared
 /// router and executor until this range has been closed.

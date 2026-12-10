@@ -3344,10 +3344,15 @@ writer admission. A separate authenticated writer cut includes the verified
 range plan when the current assignment still matches it. The preparation
 response keeps its existing wire shape during upgrades. A controlled
 Raft host consumes the writer cut, reopens the prepared writer, and uses the
-committed voter roster. Ordered apply makes primary writes durable before
-advancing the apply projection. The projection records entry digests
-and the encrypted Raft WAL retains the payloads. Public CREATE still
-needs to publish the table and activate its serving routes atomically.
+committed voter roster. The private peer mount registers with the
+authenticated Raft router. Its signed channel binds the admitted plan,
+group and enrolled store roots, and takes peer addresses from that same
+metadata cut. The Raft TLS policy still controls the connection's key
+exchange and server authentication. Ordered apply makes primary writes
+durable before advancing the apply projection. The projection records
+entry digests and the encrypted Raft WAL retains the payloads. Normal
+data-server startup still needs to reconcile these mounts from committed
+metadata before public CREATE can publish the table and its serving routes.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

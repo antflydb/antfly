@@ -173,6 +173,18 @@ pub const PreparationCut = struct {
         try writer.endObject();
     }
 
+    pub fn admittedPlan(self: *PreparationCut, a: std.mem.Allocator, authority: primary_placement.Authority, group: u64) !readiness.Plan {
+        const committed = self.admitted_plan orelse return error.StorageOwnerAdmissionPending;
+        if (!std.meta.eql(self.authority, authority) or self.range.group_id != group)
+            return error.InvalidNativePrimaryReadiness;
+        const catalog = self.snapshot();
+        var plan = try readiness.Plan.fromCatalog(a, authority, &catalog, group);
+        errdefer plan.deinit(a);
+        if (!std.crypto.timing_safe.eql(readiness.Digest, plan.digest, committed))
+            return error.InvalidNativePrimaryReadiness;
+        return plan;
+    }
+
     pub fn snapshot(self: *PreparationCut) metadata.AdminSnapshot {
         return .{
             .status = .{

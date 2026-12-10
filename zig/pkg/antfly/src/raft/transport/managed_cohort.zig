@@ -24,6 +24,8 @@ const checkpoint_proof = @import("managed_checkpoint_proof.zig");
 const activation_proof = @import("managed_checkpoint_activation.zig");
 const snapshots = raft.runtime.snapshot_transport_iface;
 const Identity = @import("../../metadata/store_root_enrollment.zig").Identity;
+const native_birth = @import("../../metadata/native_primary_birth.zig");
+const peer_address = @import("../../metadata/managed_replica_cohort.zig").Candidate;
 const wire = @import("../../metadata/managed_table_file.zig");
 const signing = local.storage_db_root_signing_identity;
 const RowActivation = @import("../../data/managed_row_log.zig").Activation;
@@ -307,18 +309,66 @@ pub const Link = struct {
     driver: ?*sender_driver.HttpFrameDriver = null,
 
     pub fn init(a: std.mem.Allocator, io: std.Io, root: []const u8, ticket: wire.BootstrapTicket, request: wire.TicketRequest, destinations: []const Endpoint, executor: http.RequestExecutor, receiver: Receiver, max_bytes: usize) !Link {
-        if (max_bytes <= envelope_size) return error.InvalidArgument;
         const parsed = try ticket.verifiedCohort(a, request);
         defer parsed.deinit();
-        var signer = try signing.load(a, io, root);
-        defer std.crypto.secureZero(u8, &signer.seed);
-        const own = request.identity;
-        if (own.root_incarnation != signer.root_incarnation or !std.mem.eql(u8, &own.public_key, &signer.public_key)) return error.Forbidden;
-        const voter_ids = try parsed.value.voterIds(a);
-        errdefer a.free(voter_ids);
         const peers = try a.alloc(Peer, parsed.value.replicas.len);
         for (parsed.value.replicas, peers) |replica, *peer| peer.* = .{ .identity = replica.identity, .endpoint = null };
         errdefer freePeers(a, peers);
+        return initBound(a, io, root, request.range_group, request.identity.node_id, ticket.file.entry.plan.cohort_digest.?, peers, destinations, executor, receiver, max_bytes);
+    }
+
+    /// The plan is independently read from the metadata leader. Deriving a
+    /// separate commitment keeps native writes outside every managed-file
+    /// cohort's signed channel transcript, even when the voters coincide.
+    pub fn initNative(a: std.mem.Allocator, io: std.Io, root: []const u8, authority: @import("../../metadata/managed_primary_placement.zig").Authority, cut: *native_birth.PreparationCut, node: u64, store_id: u64, executor: http.RequestExecutor, receiver: Receiver, max_bytes: usize) !Link {
+        const group = cut.range.group_id;
+        var plan = try cut.admittedPlan(a, authority, group);
+        defer plan.deinit(a);
+        const peers = try a.alloc(Peer, plan.members.len);
+        for (plan.members, peers) |member, *peer| peer.* = .{ .identity = .{
+            .metadata_incarnation = authority.metadata_incarnation,
+            .node_id = member.node_id,
+            .store_id = member.store_id,
+            .root_incarnation = member.root_incarnation,
+            .public_key = member.public_key,
+        }, .endpoint = null };
+        errdefer freePeers(a, peers);
+        const endpoints = try a.alloc(Endpoint, peers.len - 1);
+        defer a.free(endpoints);
+        var local_found = false;
+        var next: usize = 0;
+        for (plan.members) |member| {
+            if (member.node_id == node) {
+                if (member.store_id != store_id) return error.Forbidden;
+                local_found = true;
+                continue;
+            }
+            const store = for (cut.stores) |store| {
+                if (store.store_id == member.store_id) break store;
+            } else return error.InvalidNativePrimaryReadiness;
+            if (next == endpoints.len) return error.Forbidden;
+            if (!peer_address.validUrl(store.raft_url)) return error.MissingPeerEndpoint;
+            endpoints[next] = .{ .node_id = member.node_id, .base_uri = store.raft_url };
+            next += 1;
+        }
+        if (!local_found) return error.Forbidden;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/raft/native-primary/cohort/v1\x00");
+        hash.update(&plan.digest);
+        var commitment: [32]u8 = undefined;
+        hash.final(&commitment);
+        return initBound(a, io, root, group, node, commitment, peers, endpoints, executor, receiver, max_bytes);
+    }
+
+    fn initBound(a: std.mem.Allocator, io: std.Io, root: []const u8, group: u64, node: u64, commitment: [32]u8, peers: []Peer, destinations: []const Endpoint, executor: http.RequestExecutor, receiver: Receiver, max_bytes: usize) !Link {
+        if (max_bytes <= envelope_size) return error.InvalidArgument;
+        var signer = try signing.load(a, io, root);
+        defer std.crypto.secureZero(u8, &signer.seed);
+        const voter_ids = try a.alloc(u64, peers.len);
+        errdefer a.free(voter_ids);
+        for (peers, voter_ids) |peer, *voter| voter.* = peer.identity.node_id;
+        const own = peers[findPeer(voter_ids, node) orelse return error.Forbidden].identity;
+        if (own.root_incarnation != signer.root_incarnation or !std.mem.eql(u8, &own.public_key, &signer.public_key)) return error.Forbidden;
         for (destinations) |destination| {
             const index = findPeer(voter_ids, destination.node_id) orelse return error.Forbidden;
             if (destination.node_id == own.node_id or peers[index].endpoint != null or destination.base_uri.len == 0) return error.InvalidArgument;
@@ -329,9 +379,9 @@ pub const Link = struct {
             .alloc = a,
             .io = io,
             .signer = signer,
-            .group = request.range_group,
-            .local_node = own.node_id,
-            .commitment = ticket.file.entry.plan.cohort_digest.?,
+            .group = group,
+            .local_node = node,
+            .commitment = commitment,
             .peers = peers,
             .voter_ids = voter_ids,
             .executor = executor,
@@ -936,6 +986,87 @@ pub const Link = struct {
         return .{ .ptr = self, .vtable = &.{ .send_messages = sendMessages, .send_peer_batches = sendPeerBatches } };
     }
 };
+
+test "native Raft link authenticates the committed range plan and exact store roots" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "left", .default_dir);
+    try tmp.dir.createDir(io, "right", .default_dir);
+    const left_path = try tmp.dir.realPathFileAlloc(io, "left", a);
+    defer a.free(left_path);
+    const right_path = try tmp.dir.realPathFileAlloc(io, "right", a);
+    defer a.free(right_path);
+    var left = try signing.loadOrCreate(a, io, left_path);
+    defer std.crypto.secureZero(u8, &left.seed);
+    var right = try signing.loadOrCreate(a, io, right_path);
+    defer std.crypto.secureZero(u8, &right.seed);
+
+    const group = 31;
+    const authority: @import("../../metadata/managed_primary_placement.zig").Authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') };
+    const table = @import("../../metadata/table_manager.zig");
+    const Placement = @import("../reconciler.zig").PlacementIntent;
+    var stores = [_]table.StoreRecord{
+        .{ .node_id = 3, .store_id = 9, .replica_root_incarnation = left.root_incarnation, .replica_root_public_key = left.public_key, .raft_url = "https://left.test" },
+        .{ .node_id = 5, .store_id = 11, .replica_root_incarnation = right.root_incarnation, .replica_root_public_key = right.public_key, .raft_url = "https://right.test" },
+    };
+    var placements = [_]Placement{
+        .{ .record = .{ .group_id = group, .local_node_id = 3, .replica_id = 1, .metadata_version = 1, .bootstrap_mode = .empty }, .store_id = 9, .peer_node_ids = &.{ 3, 5 }, .serving_state = .planned },
+        .{ .record = .{ .group_id = group, .local_node_id = 5, .replica_id = 2, .metadata_version = 1, .bootstrap_mode = .empty }, .store_id = 11, .peer_node_ids = &.{ 3, 5 }, .serving_state = .planned },
+    };
+    var cut: native_birth.PreparationCut = .{
+        .authority = authority,
+        .epoch = 1,
+        .table = .{ .name = "accounts", .table_id = 7, .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(9) } }, .desired_replica_count = 2 },
+        .range = .{ .group_id = group, .range_id = 9, .table_id = 7, .start_key = "", .end_key = null, .doc_identity_shard_id = group, .doc_identity_range_id = 9 },
+        .stores = &stores,
+        .placements = &placements,
+    };
+    const Test = struct {
+        fn reject(_: *anyopaque, _: Identity, _: raft.runtime.transport_iface.PeerBatch) !void {
+            return error.Forbidden;
+        }
+    };
+    const receiver: Receiver = .{ .ptr = &cut, .accept = Test.reject };
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, Link.initNative(a, io, left_path, authority, &cut, 3, 9, undefined, receiver, 8192));
+    const readiness = @import("../../metadata/native_primary_readiness.zig");
+    const catalog = cut.snapshot();
+    var plan = try readiness.Plan.fromCatalog(a, authority, &catalog, group);
+    defer plan.deinit(a);
+    cut.admitted_plan = plan.digest;
+    try std.testing.expectError(error.Forbidden, Link.initNative(a, io, right_path, authority, &cut, 3, 9, undefined, receiver, 8192));
+    try std.testing.expectError(error.Forbidden, Link.initNative(a, io, left_path, authority, &cut, 3, 11, undefined, receiver, 8192));
+    var sender = try Link.initNative(a, io, left_path, authority, &cut, 3, 9, undefined, receiver, 8192);
+    defer sender.deinit();
+    var recipient = try Link.initNative(a, io, right_path, authority, &cut, 5, 11, undefined, receiver, 8192);
+    defer recipient.deinit();
+    try std.testing.expectEqualSlices(u64, &.{ 3, 5 }, sender.voter_ids);
+    try std.testing.expectEqualStrings("https://right.test", sender.peers[1].endpoint.?);
+    try std.testing.expectEqualStrings("https://left.test", recipient.peers[0].endpoint.?);
+
+    const header = sender.prefix(5, @splat(1));
+    const request = header ++ try sender.signer.sign(&sender.transcript("antfly/raft/cohort/open/v1", &header, ""));
+    var router = Router.init(a, io, 5);
+    defer router.deinit();
+    const registration = try router.register(&recipient);
+    defer std.debug.assert(router.unregister(registration));
+    var opened = try router.handle(a, .{ .method = .POST, .uri = open_path, .body = &request });
+    defer opened.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), opened.status);
+    try std.testing.expectEqual(@as(usize, 96), opened.body.len);
+    try signing.verify(right.public_key, &sender.transcript("antfly/raft/cohort/accept/v1", &header, opened.body[0..32]), opened.body[32..96].*);
+
+    cut.range.end_key = "m";
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, Link.initNative(a, io, right_path, authority, &cut, 5, 11, undefined, receiver, 8192));
+    const replacement_catalog = cut.snapshot();
+    var replacement = try readiness.Plan.fromCatalog(a, authority, &replacement_catalog, group);
+    defer replacement.deinit(a);
+    cut.admitted_plan = replacement.digest;
+    var other_range = try Link.initNative(a, io, right_path, authority, &cut, 5, 11, undefined, receiver, 8192);
+    defer other_range.deinit();
+    try std.testing.expectError(error.Forbidden, other_range.acceptOpen(&request));
+}
 
 test "managed cohort router drains one registration while another stays available" {
     const io = std.testing.io;

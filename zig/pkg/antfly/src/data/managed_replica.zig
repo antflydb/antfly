@@ -1249,14 +1249,10 @@ pub const Replica = struct {
     /// A committed metadata cut can mount only an already prepared directory.
     /// Keep its exact roster and entry scope for the lifetime of the host.
     pub fn openAdmittedNativePlacement(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, cut: *native_birth.PreparationCut) !Replica {
-        const committed = cut.admitted_plan orelse return error.StorageOwnerAdmissionPending;
-        if (!std.meta.eql(cut.authority, authority)) return error.InvalidNativePrimaryReadiness;
         const group = cut.range.group_id;
-        const snapshot = cut.snapshot();
-        var plan = try native_readiness.Plan.fromCatalog(a, authority, &snapshot, group);
+        var plan = try cut.admittedPlan(a, authority, group);
         errdefer plan.deinit(a);
-        if (!std.crypto.timing_safe.eql(native_readiness.Digest, plan.digest, committed))
-            return error.InvalidNativePrimaryReadiness;
+        const snapshot = cut.snapshot();
         const mapped = try placement_mod.NativePlacement.fromCatalog(authority, &snapshot, group, node.node_id, node.store_id);
         const native: NativePrimary = .{ .range = mapped.range, .schema_json = mapped.schema_json, .require_existing = true };
         var replica = try openBoundPlacement(a, io, node, mapped.storage, null, native);
@@ -2947,7 +2943,11 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
     var context: ?*anyopaque = null;
     try kernel_errors.statusToError(kernel_abi.antfly_storage_context_create(&.{}, &context));
     defer std.testing.expectEqual(kernel_abi.Status.ok, kernel_abi.antfly_storage_context_destroy(context)) catch unreachable;
-    const cfg: @import("runtime.zig").DataServerConfig = .{
+    const runtime = @import("runtime.zig");
+    const transport = @import("../raft/transport/managed_cohort.zig");
+    var router = transport.Router.init(a, io, 4);
+    defer router.deinit();
+    const cfg: runtime.DataServerConfig = .{
         .replica_root_dir = root,
         .store_registration = .{ .store_id = 19, .node_id = 4 },
         .primary_key_registry = .{ .directory = root },
@@ -2973,8 +2973,9 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
     var index: u64 = 0;
     var term: u64 = 0;
     {
-        const host = try cfg.openControlledAdmittedNativeHost(a, io, authority, &cut, null, null);
-        defer host.deinit();
+        const mount = try runtime.NativeRaftMount.open(a, io, cfg, authority, &cut, &router, undefined, 16 * 1024 * 1024);
+        defer mount.deinit();
+        const host = mount.host;
         try std.testing.expectEqualSlices(u64, &.{4}, host.replica.voterIds().?);
         try host.raft.host.campaignGroup(31);
         for (0..16) |_| _ = try host.raft.runRound(1, 8);
@@ -3024,8 +3025,9 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         try std.testing.expectEqual(index, (try interrupted.projection.latestBatch(31)).?.commit_index);
     }
     {
-        const host = try cfg.openControlledAdmittedNativeHost(a, io, authority, &cut, null, null);
-        defer host.deinit();
+        const mount = try runtime.NativeRaftMount.open(a, io, cfg, authority, &cut, &router, undefined, 16 * 1024 * 1024);
+        defer mount.deinit();
+        const host = mount.host;
         for (0..32) |_| {
             _ = try host.raft.runRound(1, 8);
             if ((try host.replica.projection.latestBatch(31)).?.commit_index == next_index) break;
