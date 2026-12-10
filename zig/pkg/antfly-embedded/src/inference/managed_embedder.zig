@@ -1783,6 +1783,27 @@ pub const ManagedEmbedder = struct {
         return embedQueryTemplateForEntry(alloc, &request_entry, text, embedding_template);
     }
 
+    pub fn isSparseQueryIndex(self: *const ManagedEmbedder, name: []const u8) bool {
+        const entry = self.findQueryEntry(name) orelse return false;
+        return entry.sparse;
+    }
+
+    pub fn embedSparseQuery(self: *const ManagedEmbedder, alloc: std.mem.Allocator, name: []const u8, text: []const u8, template: ?[]const u8, deadline: u64, cancellation: ?CancellationToken, request_id: []const u8, retry_hint: ?*u64) !db_embedder.SparseEmbedding {
+        var prepared = try self.prepareQueryEmbeddingForInvocation(alloc, name, deadline, cancellation, request_id, retry_hint, template != null);
+        defer prepared.deinit(alloc);
+        const entry = &prepared.entry;
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const input = if (template) |pattern| input: {
+            const rendered = try renderQueryTemplateWithEntry(scratch.allocator(), pattern, text, entry);
+            try validateRenderedTemplate(scratch.allocator(), rendered);
+            const parts = try template_mod.textToParts(scratch.allocator(), rendered);
+            if (parts.len != 1 or parts[0] != .text) return error.UnsupportedQueryRequest;
+            break :input parts[0].text;
+        } else text;
+        return withQueryEmbeddingRetry(db_embedder.SparseEmbedding, alloc, entry, embedSparseWithEntryForTask, .{ input, EmbeddingTaskType.retrieval_query }, .retrieval_query, textWindowPlacement(1));
+    }
+
     fn findQueryEntry(self: *const ManagedEmbedder, index_name: []const u8) ?*const ManagedEmbeddingEntry {
         // Query names have a global precedence order. In particular, a public
         // index alias must not lose to an unrelated artifact whose producer
@@ -7668,7 +7689,11 @@ fn embedSparseWithEntry(
     entry: *const ManagedEmbeddingEntry,
     text: []const u8,
 ) !db_embedder.SparseEmbedding {
-    var batch = try embedSparseBatchWithEntry(alloc, entry, &.{text});
+    return embedSparseWithEntryForTask(alloc, entry, text, .retrieval_document);
+}
+
+fn embedSparseWithEntryForTask(alloc: std.mem.Allocator, entry: *const ManagedEmbeddingEntry, text: []const u8, task: EmbeddingTaskType) !db_embedder.SparseEmbedding {
+    var batch = try embedSparseBatchForTask(alloc, entry, &.{text}, task);
     errdefer db_embedder.freeSparseEmbeddingBatch(alloc, batch);
     if (batch.len == 0) return error.EmptyEmbeddingResponse;
 
@@ -7685,7 +7710,11 @@ fn embedSparseBatchWithEntry(
     entry: *const ManagedEmbeddingEntry,
     texts: []const []const u8,
 ) ![]db_embedder.SparseEmbedding {
-    try embeddingRequestContext(entry, .retrieval_document).request.updateDetail(
+    return embedSparseBatchForTask(alloc, entry, texts, .retrieval_document);
+}
+
+fn embedSparseBatchForTask(alloc: std.mem.Allocator, entry: *const ManagedEmbeddingEntry, texts: []const []const u8, task: EmbeddingTaskType) ![]db_embedder.SparseEmbedding {
+    try embeddingRequestContext(entry, task).request.updateDetail(
         if (entry.provider == .antfly) .loading_model else .executing,
         0,
         1,
@@ -7696,7 +7725,7 @@ fn embedSparseBatchWithEntry(
         .antfly => {
             if (entry.antfly_provider) |local| {
                 try checkEntryDispatchDeadline(entry);
-                const context = embeddingRequestContext(entry, .retrieval_document);
+                const context = embeddingRequestContext(entry, task);
                 try context.check();
                 if ((context.model_revision != null or context.model_identity != null) and local.embed_sparse_texts_with_context == null) return error.InvalidEmbeddingIdentity;
                 const embeddings = (if (local.embed_sparse_texts_with_context) |embed_with_context|

@@ -59,7 +59,10 @@ pub fn choose(a: A, indexes: std.json.ObjectMap, need: Need) !Choice {
         if (kind != .string or !std.mem.eql(u8, kind.string, "embeddings")) continue;
         const external = flag(config.object.get("external"));
         const is_sparse = flag(config.object.get("sparse"));
-        if (need.text and (external or config.object.get("embedder") == null)) continue;
+        if (need.text) {
+            const embedder = config.object.get("embedder") orelse continue;
+            if (external or embedder != .object) continue;
+        }
         if (need.vector_len) |len| {
             if (is_sparse) continue;
             const dimension = config.object.get("dimension") orelse continue;
@@ -110,6 +113,11 @@ pub fn bindAuto(a: A, value: *V, index: []const u8) !void {
     if (member(value, "merge_config")) |merge| {
         if (member(merge, "weights")) |weights| try renameKey(a, weights, index);
     }
+    if (member(value, "_relation_aggregations")) |relations| {
+        if (relations.* == .object) for (relations.object.values()) |*relation| {
+            if (member(relation, "from")) |from| try bindResultRef(a, from, index);
+        };
+    }
     for ([_][]const u8{ "graph_queries", "_graph_retrievers" }) |field| {
         const graphs = member(value, field) orelse continue;
         if (graphs.* != .object) continue;
@@ -158,16 +166,14 @@ pub fn bindRequest(alloc: A, scratch: A, indexes_json: []const u8, body: []const
 
 pub fn mentionsAuto(a: A, body: []const u8) !bool {
     if (std.mem.indexOf(u8, body, auto_index) == null) return false;
-    const parsed = std.json.parseFromSlice(V, a, body, .{}) catch |err| switch (err) {
+    const Header = struct { indexes: ?[]const []const u8 = null };
+    const parsed = std.json.parseFromSlice(Header, a, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const indexes = parsed.value.object.get("indexes") orelse return false;
-    if (indexes != .array) return false;
-    for (indexes.array.items) |name|
-        if (name == .string and std.mem.eql(u8, name.string, auto_index)) return true;
+    for (parsed.value.indexes orelse return false) |name|
+        if (std.mem.eql(u8, name, auto_index)) return true;
     return false;
 }
 
@@ -180,7 +186,7 @@ test "api query contract semantic index selection binds the only eligible index"
         \\ "body_emb":{"type":"embeddings","dimension":3,"embedder":{"provider":"antfly","model":"m"}},
         \\ "raw":{"type":"embeddings","dimension":5},
         \\ "ext":{"type":"embeddings","external":true,"dimension":2},
-        \\ "splade":{"type":"embeddings","sparse":true}}
+        \\ "splade":{"type":"embeddings","sparse":true,"embedder":{}}}
     , .{});
     // Text: the external index cannot embed it; dense beats sparse.
     try std.testing.expectEqualStrings("body_emb", (try choose(a, catalog.object, .{ .text = true })).index);

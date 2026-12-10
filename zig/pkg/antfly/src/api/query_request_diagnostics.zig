@@ -23,7 +23,8 @@ const reranking = @import("antfly_reranking");
 /// Storage lives on the request stack so reused worker threads and nested
 /// internal queries cannot leak details between requests.
 pub const Context = struct {
-    candidates: ?std.json.Parsed([]const []const u8) = null,
+    candidate_names: []const []const u8 = &.{},
+    candidate_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     missing_index: ?struct { alloc: std.mem.Allocator, name: []u8 } = null,
 
     validation: query_contract.ValidationDiagnosticStorage = .{},
@@ -33,28 +34,25 @@ pub const Context = struct {
     fn clearIndexes(self: *Context) void {
         if (self.missing_index) |index| index.alloc.free(index.name);
         self.missing_index = null;
-        if (self.candidates) |c| c.deinit();
-        self.candidates = null;
+        self.candidate_names = &.{};
+        _ = self.candidate_arena.reset(.free_all);
     }
 };
 
 threadlocal var active_context: ?*Context = null;
 
-pub fn recordIndexCandidates(alloc: std.mem.Allocator, names: []const []const u8) !void {
+pub fn recordIndexCandidates(names: []const []const u8) !void {
     const context = active_context orelse return;
     context.clearIndexes();
-    const arena = try alloc.create(std.heap.ArenaAllocator);
-    errdefer alloc.destroy(arena);
-    arena.* = .init(alloc);
-    errdefer arena.deinit();
-    const owned = try arena.allocator().alloc([]const u8, names.len);
-    for (owned, names) |*slot, name| slot.* = try arena.allocator().dupe(u8, name);
-    context.candidates = .{ .arena = arena, .value = owned };
+    const scratch = context.candidate_arena.allocator();
+    const owned = try scratch.alloc([]const u8, names.len);
+    for (owned, names) |*slot, name| slot.* = try scratch.dupe(u8, name);
+    context.candidate_names = owned;
 }
 
 pub fn indexCandidates() []const []const u8 {
     const context = active_context orelse return &.{};
-    return if (context.candidates) |c| c.value else &.{};
+    return context.candidate_names;
 }
 
 pub fn recordMissingIndex(alloc: std.mem.Allocator, name: []const u8) !void {
@@ -244,4 +242,20 @@ test "missing index diagnostics retain full names and restore the enclosing quer
         try std.testing.expect(missingIndex() == null);
     }
     try std.testing.expectEqualStrings(&name, missingIndex().?);
+}
+
+test "index candidates preserve all names within their query scope" {
+    var context: Context = .{};
+    const scope = Scope.init(&context);
+    defer scope.deinit();
+    const long: [1024]u8 = @splat('a');
+    try recordIndexCandidates(&.{ &long, "with,comma" });
+    {
+        var inner: Context = .{};
+        const nested = Scope.init(&inner);
+        defer nested.deinit();
+        try std.testing.expectEqual(@as(usize, 0), indexCandidates().len);
+    }
+    try std.testing.expectEqualStrings(&long, indexCandidates()[0]);
+    try std.testing.expectEqualStrings("with,comma", indexCandidates()[1]);
 }

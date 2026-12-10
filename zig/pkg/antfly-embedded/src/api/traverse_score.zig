@@ -161,7 +161,7 @@ pub const Scorer = struct {
                     .number_string => |text| std.fmt.parseFloat(f64, text) catch 0,
                     else => 0,
                 };
-                break :blk if (std.math.isFinite(number)) number else 0;
+                break :blk if (std.math.isFinite(number)) std.math.clamp(number, -std.math.floatMax(f32), std.math.floatMax(f32)) else 0;
             },
         };
     }
@@ -183,7 +183,7 @@ pub const NodeScoring = struct {
         errdefer self.arena.deinit();
         const scratch = self.arena.allocator();
         const mode: Mode = if (score_json.len == 0) .path_cost else blk: {
-            const value = std.json.parseFromSliceLeaky(V, scratch, score_json, .{}) catch return error.InvalidQueryRequest;
+            const value = std.json.parseFromSliceLeaky(V, scratch, score_json, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidQueryRequest;
             break :blk try parse(scratch, value);
         };
         self.scorer = try Scorer.init(scratch, mode);
