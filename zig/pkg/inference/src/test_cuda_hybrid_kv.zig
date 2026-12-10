@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const kv = @import("ops/cuda/hybrid_paged_kv.zig");
+const matching = @import("ops/cuda/attention_match_pairs.zig");
 const relative = @import("ops/cuda/paged_relative_attention.zig");
 const buffer = @import("ops/cuda/buffer.zig");
 const CudaContext = @import("ops/cuda/context.zig").CudaContext;
@@ -81,8 +82,11 @@ fn fill(dst: []u8, start: usize, rows: usize, visit: usize, salt: usize) void {
             const position = start + row;
             const base: u16 = @truncate(position * 193 + visit * 4999 + operand * 2131 + salt);
             const high: u16 = @truncate(position * 1237 + visit * 743 + operand * 3569 + salt * 97);
-            for (words[row * row_values ..][0..row_values], 0..) |*value, column|
-                value.* = (base +% @as(u16, @intCast(column)) *% 11) ^ (if (column % 2 == 1) high else 0);
+            for (words[row * row_values ..][0..row_values], 0..) |*value, column| {
+                const bits = (base +% @as(u16, @intCast(column)) *% 11) ^ (if (column % 2 == 1) high else 0);
+                // Finite BF16 inputs for the held-out fitting check.
+                value.* = (bits & 0x83ff) | 0x3c00;
+            }
         }
     }
 }
@@ -244,7 +248,14 @@ test "CUDA hybrid paged KV verifies BF16 payload and abort across 48 visits at 3
 }
 
 test "CUDA hybrid paged KV retries a multi-page append after SnapKV eviction" {
-    const matching = @import("ops/cuda/attention_match_pairs.zig");
+    try retryCompactedAppend(.snapkv);
+}
+
+test "CUDA hybrid paged KV retries a two-page append after pair fitting" {
+    try retryCompactedAppend(.pairs);
+}
+
+fn retryCompactedAppend(mode: matching.Mode) !void {
     var ctx = try CudaContext.initDefault();
     defer ctx.deinit();
     const prefix = 2048;
@@ -265,7 +276,7 @@ test "CUDA hybrid paged KV retries a multi-page append after SnapKV eviction" {
         try cache.commit();
     }
     var plan = matching.Plan.init(.relative_bf16_d128, prefix, shape.layout.max_tokens, shape.layout.window_tokens).?;
-    plan.mode = .snapkv;
+    plan.mode = mode;
     cache.matching = try matching.Cache.init(&ctx, plan);
     const queries = try source.device.borrowRange(0, 24 * 24 * 128 * 2);
     @memset(source.host.bytes()[0..queries.len], 0);
@@ -276,7 +287,7 @@ test "CUDA hybrid paged KV retries a multi-page append after SnapKV eviction" {
     try std.testing.expect(cache.matching.?.active);
     try std.testing.expect(cache.usage().device_bytes < before);
     try verify(&cache, &ctx, &readback, &source, 0, 16, .full);
-    try std.testing.expectError(error.InvalidKvRange, cache.queueRead(.{ .group = .full, .slot = 0 }, 16, 1, readback.planes(0, row_bytes)));
+    if (mode == .snapkv) try std.testing.expectError(error.InvalidKvRange, cache.queueRead(.{ .group = .full, .slot = 0 }, 16, 1, readback.planes(0, row_bytes)));
     try verify(&cache, &ctx, &readback, &source, prefix - 64, 64, null);
     try stage(&cache, &ctx, &source, &readback, &program, 32, 7);
     const staged = try cache.stagedBinding(.{ .group = .full, .slot = 0 });
@@ -285,6 +296,10 @@ test "CUDA hybrid paged KV retries a multi-page append after SnapKV eviction" {
     try cache.abortSubmitted();
     try std.testing.expectEqual(prefix, cache.committedTokens());
     try stage(&cache, &ctx, &source, &readback, &program, 32, 0);
+    var ids: [(prefix + 32) / config.layout.page_tokens]u32 = undefined;
+    const pages = try cache.stagedPageIds(.full, &ids);
+    try std.testing.expectEqual((prefix + 32 - plan.removed()) / config.layout.page_tokens, pages);
+    for (ids[0..pages], 0..) |id, logical| try std.testing.expectEqual(logical, id);
     try cache.commit();
     try verify(&cache, &ctx, &readback, &source, prefix - 16, 48, null);
     try stage(&cache, &ctx, &source, &readback, &program, 1, 0);

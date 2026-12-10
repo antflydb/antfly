@@ -507,6 +507,7 @@ pub const Pipeline = struct {
                 graph.external_kv = owner.planes().key.ptr;
                 graph.shared_kv = true;
             } else graph.history_hooks = null;
+            if (permit.lease) |*lease| try owner.plan.retainDecodeLease(lease, owner);
         }
         var graphs: Runtime.RequestGraphs = .{ .graph = &graph, .slot = stream_slot, .id = self.resident.next_request_id.fetchAdd(1, .monotonic) };
         defer graphs.deinit();

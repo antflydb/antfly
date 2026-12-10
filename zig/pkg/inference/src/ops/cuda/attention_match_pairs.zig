@@ -16,6 +16,7 @@
 //! Request-local attention-matched historical pairs. Decode expands one visit at
 //! a time so existing attention kernels retain their position, sink and gate ABI.
 const std = @import("std");
+const memory = @import("../../runtime/tier/memory.zig");
 const Context = @import("context.zig").CudaContext;
 const Buffer = @import("buffer.zig").DeviceBuffer;
 const Program = @import("embedded_module.zig").EmbeddedModule(struct {
@@ -153,6 +154,22 @@ pub const Plan = struct {
         if (self.probe) |probe| return self.queryBufferBytes() + if (self.geometry == .relative_bf16_d128) @as(usize, self.prefix) * @popCount(probe.slots) * 24 * (1024 + 1) * 2 else 0;
         const snap_temp = if (self.mode == .snapkv) (training * self.geometry.heads() * self.geometry.groups() + 4 * self.geometry.heads()) * (2 * self.pairs) * 4 else 0;
         return self.exactBytes() + snap_temp + 4 * self.planeBytes() + self.geometry.queryBytes() * samples * self.geometry.slots() + 1024 * 1024;
+    }
+    /// Replace the fitting peak with the winning bank and its decode workspace.
+    pub fn retainDecodeLease(self: Plan, lease: *memory.AdmissionLease, cache: ?*const Cache) !void {
+        var kept = lease.amounts;
+        kept.backend_scratch_bytes -= self.extraBytes();
+        if (cache) |owner| {
+            if (owner.active) {
+                kept.backend_kv_bytes -= self.exactBytes() - owner.retained_bytes;
+                kept.backend_scratch_bytes += owner.workspace.allocation_bytes;
+            }
+        }
+        lease.retain(kept) catch |err| switch (err) {
+            // An external quota owner may keep the original lease through decode.
+            error.ResourceTemporarilyUnavailable, error.ResourceLimitExceeded => {},
+            else => return err,
+        };
     }
 };
 pub fn requested(g: Geometry, prefix: usize, capacity: usize, recent: usize) ?Plan {
@@ -384,7 +401,10 @@ pub const Cache = struct {
     pub fn finish(self: *Cache) !bool {
         if (self.prepared != self.plan.geometry.slots()) return error.IncompleteKvWriteSet;
         self.queries.free(self.ctx);
-        if (self.plan.probe != null) return false;
+        if (self.plan.probe != null) {
+            self.probe_bias.free(self.ctx);
+            return false;
+        }
         const exact = self.plan.exactBytes();
         const scratch = if (self.plan.mode != .snapkv) 2 * self.plan.planeBytes() else if (self.plan.geometry == .grouped_f16_d256) 2 * self.plan.planeBytes() + 4 else 0;
         if (self.retained_bytes + scratch < exact) {
@@ -432,4 +452,41 @@ test "resident pair fitting protects the query horizon and accounts for the expa
     const plan = Plan.init(.relative_bf16_d128, 4096, 4208, 1024).?;
     try std.testing.expect(protect + 2 * plan.pairs + samples + 1024 <= plan.prefix);
     try std.testing.expect(plan.extraBytes() > plan.exactBytes());
+}
+
+test "resident pair fitting returns admission capacity for either decode bank" {
+    const plan = Plan.init(.relative_bf16_d128, 2048, 2112, 1024).?;
+    const peak: memory.AdmissionAmounts = .{
+        .host_scratch_bytes = 64,
+        .backend_kv_bytes = plan.exactBytes() + 1024,
+        .backend_scratch_bytes = plan.extraBytes() + 512,
+    };
+    const limits: memory.Limits = .{ .backend_limit_bytes = peak.backendTotalBytes() };
+    for ([_]bool{ false, true }) |active| {
+        var controller: memory.AdmissionController = .{};
+        defer controller.deinit();
+        var lease = try controller.tryAcquire(.gpu, limits, peak, false);
+        defer lease.release();
+        const cache: Cache = .{
+            .ctx = undefined,
+            .plan = plan,
+            .active = active,
+            .retained_bytes = plan.exactBytes() / 2,
+            .workspace = .{ .allocation_bytes = if (active) 2 * plan.planeBytes() else 0 },
+        };
+        const decode_kv = if (active) cache.retained_bytes else plan.exactBytes();
+        const refunded: memory.AdmissionAmounts = .{
+            .backend_kv_bytes = plan.exactBytes() - decode_kv,
+            .backend_scratch_bytes = plan.extraBytes() - cache.workspace.allocation_bytes,
+        };
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquire(.gpu, limits, refunded, false));
+        try plan.retainDecodeLease(&lease, &cache);
+        try std.testing.expectEqual(memory.AdmissionAmounts{
+            .host_scratch_bytes = 64,
+            .backend_kv_bytes = 1024 + decode_kv,
+            .backend_scratch_bytes = 512 + cache.workspace.allocation_bytes,
+        }, lease.amounts);
+        var second = try controller.tryAcquire(.gpu, limits, refunded, false);
+        defer second.release();
+    }
 }

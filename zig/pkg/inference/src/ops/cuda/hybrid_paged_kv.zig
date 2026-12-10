@@ -264,10 +264,6 @@ pub const Cache = struct {
                 try buffer.validateRegions(4, .{ source.key, source.value, dest.key, dest.value }, .{ bytes, bytes, dest.key.len, dest.value.len }, .{ 2, 2, 2, 2 }, 2);
                 return .{ .pending = pending, .bank = selected, .start = start, .end = end };
             }
-            const page = self.sequence.layout.page_tokens;
-            for (start / page..(end - 1) / page + 1) |logical| {
-                if (pending.append.pageId(.full, logical) != @as(u32, @intCast(logical))) return error.InvalidKvRange;
-            }
             pending.submitted = true;
             errdefer pending.failed = true;
             try owner.expand(visit.slot, @intCast(start), 0);
@@ -282,12 +278,12 @@ pub const Cache = struct {
         const write = try self.prepareWrite(visit, source);
         write.pending.submitted = true;
         errdefer write.pending.failed = true;
-        if (self.selectedHistory(visit)) |owner| {
-            const dest = owner.snapPlanes(visit.slot);
-            const offset = (write.start - owner.plan.removed()) * self.row_bytes;
+        if (write.bank.shared) {
+            const dest = try self.writeView(visit, &write.pending.append);
+            const offset = (write.start - dest.position_offset) * self.row_bytes;
             const n = (write.end - write.start) * self.row_bytes;
-            try view(dest.key, offset, n).copyFromDevice(self.ctx, source.key, n);
-            try view(dest.value, offset, n).copyFromDevice(self.ctx, source.value, n);
+            try view(dest.planes.key, offset, n).copyFromDevice(self.ctx, source.key, n);
+            try view(dest.planes.value, offset, n).copyFromDevice(self.ctx, source.value, n);
         } else try self.copyRows(write.bank.planes(visit.slot), source, visit.group, write.start, write.end, &write.pending.append, .to_cache);
         write.finish(visit.slot);
     }
@@ -325,10 +321,10 @@ pub const Cache = struct {
     pub fn stagedPageIds(self: *Cache, group: Group, page_ids: []u32) !usize {
         const pending = if (self.pending) |*value| value else return error.KvAppendMissing;
         if (pending.failed) return error.KvAppendFailed;
-        if (self.selectedHistory(.{ .group = group, .slot = 0 })) |owner| {
-            // The packed bank is contiguous. A retried append may receive
-            // different metadata page IDs after the previous reservation aborts.
-            const rows = pending.append.next_tokens - owner.plan.removed();
+        if (self.bank(group).shared) {
+            // Both packed SnapKV and the expanded fitting workspace are dense.
+            // Their row addresses are independent of recycled metadata page IDs.
+            const rows = pending.append.next_tokens - self.matching.?.plan.removed();
             const count = (rows - 1) / self.sequence.layout.page_tokens + 1;
             if (page_ids.len < count) return error.KvCapacityTooSmall;
             for (page_ids[0..count], 0..) |*id, index| id.* = @intCast(index);
@@ -403,16 +399,25 @@ pub const Cache = struct {
         if (visit.slot >= selected.written.len or start < oldest or end > available_end) return error.InvalidKvRange;
         const bytes = rows * self.row_bytes;
         try buffer.validateRegions(4, .{ self.full.device, self.sliding.device, destination.key, destination.value }, .{ self.full.device.len, self.sliding.device.len, bytes, bytes }, .{ 2, 2, 2, 2 }, 2);
-        if (self.selectedHistory(visit)) |owner| {
+        if (selected.shared) {
             if (rows == 0) return;
-            const offset = if (end <= match.protected_rows) @as(usize, 0) else if (start >= match.protected_rows + 2 * owner.plan.pairs) owner.plan.removed() else return error.InvalidKvRange;
-            const src = owner.snapPlanes(visit.slot);
+            const owner = &self.matching.?;
+            var row = start;
+            const src = if (owner.plan.mode == .snapkv) blk: {
+                if (end > match.protected_rows) {
+                    if (start < match.protected_rows + 2 * owner.plan.pairs) return error.InvalidKvRange;
+                    row -= owner.plan.removed();
+                }
+                break :blk owner.snapPlanes(visit.slot);
+            } else blk: {
+                try owner.expand(visit.slot, @intCast(end), 0);
+                break :blk owner.planes();
+            };
             try buffer.validateRegions(4, .{ src.key, src.value, destination.key, destination.value }, .{ src.key.len, src.value.len, bytes, bytes }, .{ 2, 2, 2, 2 }, 2);
-            try destination.key.copyFromDevice(self.ctx, view(src.key, (start - offset) * self.row_bytes, bytes), bytes);
-            try destination.value.copyFromDevice(self.ctx, view(src.value, (start - offset) * self.row_bytes, bytes), bytes);
+            try destination.key.copyFromDevice(self.ctx, view(src.key, row * self.row_bytes, bytes), bytes);
+            try destination.value.copyFromDevice(self.ctx, view(src.value, row * self.row_bytes, bytes), bytes);
             return;
         }
-        if (selected.shared and rows != 0) try self.matching.?.expand(visit.slot, @intCast(end), 0);
         try self.copyRows(selected.planes(visit.slot), destination, visit.group, start, end, append, .from_cache);
     }
 

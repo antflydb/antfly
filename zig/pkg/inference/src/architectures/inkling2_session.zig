@@ -545,12 +545,16 @@ pub const Pipeline = struct {
         }
         const after = self.prompt.suffix;
         try self.publishPrefill(&request, after[0 .. after.len - 1]);
-        if (plan != null) {
-            var turn: StepScheduler.Waiter = .{};
-            try model.enterStep(&turn, self.control);
-            defer StepScheduler.leave(&turn);
-            try request.kv.compactFullHistory(self.control);
+        if (plan) |p| {
+            {
+                var turn: StepScheduler.Waiter = .{};
+                try model.enterStep(&turn, self.control);
+                defer StepScheduler.leave(&turn);
+                try request.kv.compactFullHistory(self.control);
+            }
             if (!request.kv.full.shared) request.replay_enabled = admitted.plan.replay_enabled;
+            if (admitted.permit.lease) |*lease|
+                try p.retainDecodeLease(lease, if (request.kv.matching) |*owner| owner else null);
         }
         var history: std.ArrayList(i64) = .empty;
         defer history.deinit(self.allocator);
