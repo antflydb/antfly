@@ -214,6 +214,19 @@ def test_semantic_retrievers_bind_the_only_eligible_index(stateful_api):
     )
     assert required.status_code == 400, required.text
     assert required.json()["code"] == "semantic_index_required", required.text
+    literal = _query(stateful_api, table, {"text": "$auto", "fields": ["prefix.$auto"]})
+    assert literal.status_code == 200, literal.text
+    collision = _query(
+        stateful_api,
+        table,
+        {
+            "retrievers": {
+                "automatic": {"semantic": {"vector": [1, 0, 0]}},
+                "named": {"semantic": {"index": "first", "vector": [0, 1, 0]}},
+            }
+        },
+    )
+    assert collision.status_code == 400, collision.text
     # Two candidates: Antfly names them instead of guessing.
     add("second")
     ambiguous = _query(stateful_api, table, {"vector": [1, 0, 0]})

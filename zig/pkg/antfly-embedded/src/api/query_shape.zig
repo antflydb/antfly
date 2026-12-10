@@ -323,6 +323,14 @@ const Lowering = struct {
             order[count] = kind;
             count += 1;
         }
+        if (self.evaluate) |*evaluation| {
+            const scope = evaluation.get("scope");
+            if (scope != null and scope.? == .string and std.mem.eql(u8, scope.?.string, "candidates") and
+                !evaluation.contains("graph_query") and !evaluation.contains("candidate_count"))
+            {
+                try evaluation.put(self.arena, "candidate_count", .{ .integer = try self.evaluationWindow(stages.array.items) });
+            }
+        }
         const default_order = [_][]const u8{ "graph_metric", "model", "evaluate" };
         var expected: usize = 0;
         const in_default = for (order[0..count]) |kind| {
@@ -331,6 +339,34 @@ const Lowering = struct {
             expected += 1;
         } else true;
         if (!in_default) try self.put(rerank_order_field, .{ .string = try std.mem.join(self.arena, ",", order[0..count]) });
+    }
+
+    fn unsignedOption(value: ?Value, default: u32) Error!u32 {
+        const number = value orelse return default;
+        return switch (number) {
+            .integer => std.math.cast(u32, number.integer) orelse error.InvalidQueryRequest,
+            .number_string => std.fmt.parseInt(u32, number.number_string, 10) catch error.InvalidQueryRequest,
+            else => error.InvalidQueryRequest,
+        };
+    }
+
+    fn evaluationWindow(self: *Lowering, stages: []const Value) Error!u32 {
+        const types = @import("../storage/db/types.zig");
+        const offset = try unsignedOption(self.root.get("offset"), 0);
+        const limit = try unsignedOption(self.root.get("limit"), (types.SearchRequest{}).limit);
+        var specs: [3]types.RerankOrder.Window = undefined;
+        var eval_index: usize = 0;
+        for (stages, 0..) |stage, i| {
+            const name = stage.object.keys()[0];
+            const config = stage.object.values()[0].object;
+            if (std.mem.eql(u8, name, "evaluate")) eval_index = i;
+            specs[i] = .{
+                .explicit = if (config.get("candidate_count")) |count| try unsignedOption(count, 0) else null,
+                .fallback = if (std.mem.eql(u8, name, "graph_metric")) types.defaultGraphMetricWindow(offset, limit) else offset +| limit,
+            };
+        }
+        var out: [3]u32 = undefined;
+        return types.RerankOrder.resolveWindows(specs[0..stages.len], &out)[eval_index];
     }
 
     fn lowerComputed(self: *Lowering) Error!void {
@@ -1375,6 +1411,7 @@ test "api query contract rerank stage windows cascade in list order" {
     for ([_]Case{
         // A model without a count orders every evaluated candidate.
         .{ .rerank = "[{\"model\":{\"provider\":\"antfly\",\"field\":\"body\"}},{\"evaluate\":{\"scope\":\"candidates\",\"candidate_count\":50}}]", .windows = &.{ 50, 50 } },
+        .{ .rerank = "[{\"model\":{\"provider\":\"antfly\",\"field\":\"body\",\"candidate_count\":37}},{\"evaluate\":{\"scope\":\"candidates\"}}]", .windows = &.{ 37, 37 } },
         // An explicit cascade: evaluate 50, then the model reranks the top 20.
         .{ .rerank = "[{\"evaluate\":{\"scope\":\"candidates\",\"candidate_count\":50}},{\"model\":{\"provider\":\"antfly\",\"field\":\"body\",\"candidate_count\":20}}]", .windows = &.{ 50, 20 } },
         // A later stage without a count inherits its predecessor's window.

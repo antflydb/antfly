@@ -2058,6 +2058,7 @@ pub const SemanticStatusResolver = struct {
             .vtable = &.{
                 .bind_index_aliases = bindIndexAliases,
                 .resolve_dense_query = resolveDenseQuery,
+                .resolve_query = resolveQuery,
             },
         };
     }
@@ -2084,15 +2085,16 @@ pub const SemanticStatusResolver = struct {
         errdefer if (selected_body) |owned| alloc.free(owned);
         const aliases = @import("antfly_local_sources").api_index_metadata.aliases;
         if (std.mem.indexOf(u8, indexes_json, "_index_aliases") == null and std.mem.indexOfScalar(u8, indexes_json, '\\') == null) {
-            return if (selected_body) |owned| .{ .body = owned, .indexes_json = null } else null;
+            return if (selected_body) |owned| try self.pinInferredCatalog(alloc, indexes_json, owned) else null;
         }
         const compact = try server.index_alias_cache.project(server.alloc, owner, indexes_json);
         const owned_compact = self.catalog_resolver == null;
         errdefer if (owned_compact) alloc.free(compact);
         const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, compact, .{});
         if (!catalog.object.contains(aliases.key)) {
+            const inferred = if (selected_body) |owned| try self.pinInferredCatalog(alloc, indexes_json, owned) else null;
             if (owned_compact) alloc.free(compact);
-            return if (selected_body) |owned| .{ .body = owned, .indexes_json = null } else null;
+            return inferred;
         }
         self.pinned_indexes_json = compact;
         var query = try std.json.parseFromSliceLeaky(std.json.Value, a, effective_body, .{ .allocate = .alloc_always });
@@ -2107,6 +2109,12 @@ pub const SemanticStatusResolver = struct {
         if (selected_body) |owned| alloc.free(owned);
         return .{ .body = bound, .indexes_json = if (owned_compact) compact else null };
     }
+    fn pinInferredCatalog(self: *SemanticStatusResolver, alloc: std.mem.Allocator, catalog: []const u8, body: []u8) !query_contract.BoundIndexAliases {
+        const owned = if (self.catalog_resolver == null and self.statement_indexes_json == null) try alloc.dupe(u8, catalog) else null;
+        self.pinned_indexes_json = owned orelse catalog;
+        return .{ .body = body, .indexes_json = owned };
+    }
+
     /// Binds the placeholder index of a semantic retriever that named none to
     /// the table's only eligible embedding index (`index_selection.choose`).
     fn bindAutoSemanticIndex(alloc: std.mem.Allocator, a: std.mem.Allocator, indexes_json: []const u8, body: []const u8) ![]u8 {
@@ -2144,9 +2152,34 @@ pub const SemanticStatusResolver = struct {
         embedding_template: ?[]const u8,
         limit: u32,
     ) !db_mod.types.DenseKnnQuery {
+        return (try resolveQueryKind(false, ptr, alloc, table_name, index_name, semantic_search, embedding_template, limit)).dense;
+    }
+
+    fn resolveQuery(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        index_name: []const u8,
+        semantic_search: []const u8,
+        embedding_template: ?[]const u8,
+        limit: u32,
+    ) !query_contract.SemanticQuery {
+        return resolveQueryKind(true, ptr, alloc, table_name, index_name, semantic_search, embedding_template, limit);
+    }
+
+    fn resolveQueryKind(
+        allow_sparse: bool,
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        index_name: []const u8,
+        semantic_search: []const u8,
+        embedding_template: ?[]const u8,
+        limit: u32,
+    ) !query_contract.SemanticQuery {
         const self: *SemanticStatusResolver = @ptrCast(@alignCast(ptr));
         try ensureRequestActive(self.query_cancellation);
-        const planned = internal_query_operations.planSemanticQuery(.{
+        const planned = internal_query_operations.planSemanticQueryKind(allow_sparse, .{
             .distinguish_missing_index = self.server != null,
             .indexes_json = self.pinned_indexes_json,
             .ptr = self.source.ptr,
@@ -2174,7 +2207,7 @@ pub const SemanticStatusResolver = struct {
             if (err == error.QueryIndexNotFound) try query_request_diagnostics.recordMissingIndex(self.server.?.alloc, index_name);
             return err;
         };
-        errdefer alloc.free(planned.vector);
+        errdefer planned.deinit(alloc);
         try ensureRequestActive(self.query_cancellation);
         return planned;
     }

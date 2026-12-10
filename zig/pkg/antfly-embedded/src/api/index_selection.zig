@@ -58,7 +58,10 @@ pub fn choose(a: A, indexes: std.json.ObjectMap, need: Need) !Choice {
         if (kind != .string or !std.mem.eql(u8, kind.string, "embeddings")) continue;
         const external = flag(config.object.get("external"));
         const is_sparse = flag(config.object.get("sparse"));
-        if (need.text and external) continue;
+        if (need.text) {
+            const embedder = config.object.get("embedder") orelse continue;
+            if (external or embedder != .object) continue;
+        }
         if (need.vector_len) |len| {
             if (is_sparse) continue;
             const dimension = config.object.get("dimension") orelse continue;
@@ -145,9 +148,9 @@ test "api query contract semantic index selection binds the only eligible index"
     const a = arena.allocator();
     const catalog = try std.json.parseFromSliceLeaky(V, a,
         \\{"full_text_index_v0":{"type":"full_text"},"_index_aliases":{},
-        \\ "body_emb":{"type":"embeddings","dimension":3},
+        \\ "body_emb":{"type":"embeddings","dimension":3,"embedder":{}},
         \\ "ext":{"type":"embeddings","external":true,"dimension":2},
-        \\ "splade":{"type":"embeddings","sparse":true}}
+        \\ "splade":{"type":"embeddings","sparse":true,"embedder":{}}}
     , .{});
     // Text: the external index cannot embed it; dense beats sparse.
     try std.testing.expectEqualStrings("body_emb", (try choose(a, catalog.object, .{ .text = true })).index);
@@ -156,7 +159,7 @@ test "api query contract semantic index selection binds the only eligible index"
     try std.testing.expect(try choose(a, catalog.object, .{ .vector_len = 7 }) == .none);
 
     const two = try std.json.parseFromSliceLeaky(V, a,
-        \\{"a":{"type":"embeddings","dimension":3},"b":{"type":"embeddings","dimension":3}}
+        \\{"a":{"type":"embeddings","dimension":3,"embedder":{}},"b":{"type":"embeddings","dimension":3,"embedder":{}}}
     , .{});
     const ambiguous = try choose(a, two.object, .{ .text = true });
     try std.testing.expectEqual(@as(usize, 2), ambiguous.ambiguous.len);

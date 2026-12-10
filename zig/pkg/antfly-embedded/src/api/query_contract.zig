@@ -2499,6 +2499,21 @@ pub const BoundIndexAliases = struct {
     }
 };
 
+pub const SemanticQuery = union(enum) {
+    dense: db_mod.types.DenseKnnQuery,
+    sparse: db_mod.types.SparseKnnQuery,
+
+    pub fn deinit(self: SemanticQuery, alloc: std.mem.Allocator) void {
+        switch (self) {
+            .dense => |q| alloc.free(q.vector),
+            .sparse => |q| {
+                alloc.free(q.indices);
+                alloc.free(q.values);
+            },
+        }
+    }
+};
+
 pub const SemanticResolver = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -2506,6 +2521,7 @@ pub const SemanticResolver = struct {
     pub const VTable = struct {
         /// Coordinator-only catalog binding, before parsing or embedding.
         bind_index_aliases: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8) anyerror!?BoundIndexAliases = null,
+        resolve_query: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8, ?[]const u8, u32) anyerror!SemanticQuery = null,
         resolve_dense_query: *const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -3314,7 +3330,34 @@ fn parseQueryRequestWithDeadlineCore(
     // include-all projections at the DB boundary.
     try validateCanonicalHierarchyExecutionBudget(req);
 
-    var normalized_query = try normalizePublicQueryBucketsAlloc(alloc, request, if (req.hasHitEvaluation()) req.evaluation_limit else req.limit);
+    if (contract_fields.rerank_order) |order| req.rerank_order = order;
+    req.graph_metric_rerank = try parseGraphMetricRerankAlloc(alloc, request.graph_metric_rerank, effective_body);
+    if (req.graph_metric_rerank) |rerank| {
+        try db_mod.types.validateGraphMetricRerankWindow(rerank, req.offset, req.limit);
+    }
+    {
+        // Each rerank stage reranks the top of its predecessor's output.
+        var staged = req;
+        if (req.evaluation_graph) staged.evaluation_limit = 0;
+        try req.rerank_order.validateWindows(staged);
+        // A model that inherits a window must still fit its provider.
+        if (req.reranker) |cfg| {
+            var stage_buf: [3]db_mod.types.RerankStage = undefined;
+            var window_buf: [3]u32 = undefined;
+            const stages = req.rerank_order.present(staged, &stage_buf);
+            const windows = req.rerank_order.windows(staged, &window_buf);
+            for (stages, windows) |stage, window| if (stage == .model) {
+                var effective = cfg;
+                effective.candidate_count = window;
+                reranking_mod.validateQueryWindow(effective, 0, 0) catch |err| switch (err) {
+                    error.InvalidRerankerConfig => return error.InvalidQueryRequest,
+                    else => return err,
+                };
+            };
+        }
+    }
+    const retrieval_limit = req.rerank_order.retrievalWindow(req) orelse req.limit;
+    var normalized_query = try normalizePublicQueryBucketsAlloc(alloc, request, retrieval_limit);
     errdefer normalized_query.deinit(alloc);
     try ensureQueryDeadline(execution_deadline_ns);
 
@@ -3408,7 +3451,7 @@ fn parseQueryRequestWithDeadlineCore(
     }
 
     {
-        const vector_queries = try buildSemanticVectorQueries(alloc, semantic_resolver, table_name, request, if (req.hasHitEvaluation()) req.evaluation_limit else req.limit);
+        const vector_queries = try buildSemanticVectorQueries(alloc, semantic_resolver, table_name, request, retrieval_limit);
         errdefer vector_queries.deinit(alloc);
         try ensureQueryDeadline(execution_deadline_ns);
         req.dense_queries = vector_queries.dense;
@@ -3417,35 +3460,9 @@ fn parseQueryRequestWithDeadlineCore(
     try normalizeVectorMatchAllComponent(alloc, request, &req);
     if (contract_fields.has_embedding_limits)
         try applyInternalEmbeddingLimits(alloc, effective_body, &req);
-    if (contract_fields.rerank_order) |order| req.rerank_order = order;
     req.graph_queries = try buildGraphQueries(alloc, request);
     try applyDecisionGraphInputProjection(alloc, &req);
     req.graph_metric_queries = try parseGraphMetricQueriesAlloc(alloc, effective_body);
-    req.graph_metric_rerank = try parseGraphMetricRerankAlloc(alloc, request.graph_metric_rerank, effective_body);
-    if (req.graph_metric_rerank) |rerank| {
-        try db_mod.types.validateGraphMetricRerankWindow(rerank, req.offset, req.limit);
-    }
-    {
-        // Each rerank stage reranks the top of its predecessor's output.
-        var staged = req;
-        if (req.evaluation_graph) staged.evaluation_limit = 0;
-        try req.rerank_order.validateWindows(staged);
-        // A model that inherits a window must still fit its provider.
-        if (req.reranker) |cfg| {
-            var stage_buf: [3]db_mod.types.RerankStage = undefined;
-            var window_buf: [3]u32 = undefined;
-            const stages = req.rerank_order.present(staged, &stage_buf);
-            const windows = req.rerank_order.windows(staged, &window_buf);
-            for (stages, windows) |stage, window| if (stage == .model) {
-                var effective = cfg;
-                effective.candidate_count = window;
-                reranking_mod.validateQueryWindow(effective, 0, 0) catch |err| switch (err) {
-                    error.InvalidRerankerConfig => return error.InvalidQueryRequest,
-                    else => return err,
-                };
-            };
-        }
-    }
     if (req.graph_queries.len > 0) {
         req.graph_query_transport = try captureGraphQueryTransportAlloc(alloc, effective_body, req.graph_queries);
     }
@@ -10372,17 +10389,19 @@ fn buildSemanticVectorQueries(
         }
         if (request.semantic_search) |semantic_search| {
             const resolver = semantic_resolver orelse return error.UnsupportedQueryRequest;
-            const query = try resolver.resolveDenseQuery(alloc, table_name, index_name, semantic_search, request.embedding_template, limit);
-            errdefer alloc.free(query.vector);
+            const query: SemanticQuery = if (resolver.vtable.resolve_query) |resolve|
+                try resolve(resolver.ptr, alloc, table_name, index_name, semantic_search, request.embedding_template, limit)
+            else
+                .{ .dense = try resolver.resolveDenseQuery(alloc, table_name, index_name, semantic_search, request.embedding_template, limit) };
+            errdefer query.deinit(alloc);
             const name = try alloc.dupe(u8, index_name);
             errdefer alloc.free(name);
             const owned_index_name = try alloc.dupe(u8, index_name);
             errdefer alloc.free(owned_index_name);
-            try dense_queries.append(alloc, .{
-                .name = name,
-                .index_name = owned_index_name,
-                .query = query,
-            });
+            switch (query) {
+                .dense => |q| try dense_queries.append(alloc, .{ .name = name, .index_name = owned_index_name, .query = q }),
+                .sparse => |q| try sparse_queries.append(alloc, .{ .name = name, .index_name = owned_index_name, .query = q }),
+            }
             continue;
         }
         return error.UnsupportedQueryRequest;
