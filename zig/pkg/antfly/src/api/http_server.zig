@@ -30678,7 +30678,8 @@ pub const ApiHttpServer = struct {
         backups_api.validateBackupId(request.backup_id) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid backup id");
         const policy = @import("antfly_local_sources").common_table_storage.PrimaryKeyPolicyId.parse(request.destination_primary_key_policy_id.?) catch
             return try contextualJsonErrorResponse(self.alloc, 400, "invalid destination primary key policy");
-        if (std.mem.allEqual(u8, &policy.bytes, 0) or (request.routine_mappings orelse &.{}).len != 0)
+        const has_routine_mappings = if (request.routine_mappings) |mappings| mappings.len != 0 else false;
+        if (std.mem.allEqual(u8, &policy.bytes, 0) or has_routine_mappings)
             return try contextualJsonErrorResponse(self.alloc, 400, "encrypted document restore requires a destination key policy and supports no routine mappings");
         const namespace = try restoreIdempotencyNamespaceAlloc(self.alloc, transactionPrincipal(identity), .table, table_name);
         defer self.alloc.free(namespace);

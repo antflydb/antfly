@@ -3191,6 +3191,25 @@ pub fn metadataApplyStoreProjection(
                     handle.store.nativePrimaryPublicationControl(group_id, input.publication, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, true);
                 },
+                .native_restore_range_control => |input| {
+                    handle.store.nativeRestoreRangeControl(group_id, input.bytes, input.observe) catch |err| break :blk switch (err) {
+                        error.InvalidNativePrimaryReadiness => .invalid_argument,
+                        else => storageOwnerStatusFromError(err),
+                    };
+                    break :blk metadataProjectionJson(alloc, out_json, true);
+                },
+                .native_restore_publication_plan => |input| {
+                    const publication = handle.store.nativeRestorePublicationPlan(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, publication);
+                },
+                .native_restore_publication_control => |input| {
+                    handle.store.nativeRestorePublicationControl(group_id, input.publication, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, true);
+                },
+                .observe_native_restore_publication => |input| {
+                    const publication = handle.store.observeNativeRestorePublication(group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, publication);
+                },
                 .native_primary_retirement_control => |input| {
                     handle.store.nativePrimaryRetirementControl(group_id, input.publication, input.observe) catch |err| {
                         if (err == error.MetadataMutationOutcomeUnknown) break :blk metadataProjectionJson(alloc, out_json, false);

@@ -1473,6 +1473,26 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.InvalidNativePrimaryReadiness;
     }
 
+    pub fn nativeRestoreRangeControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_restore_range_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn nativeRestorePublicationPlan(self: *RaftApplyStore, group: u64, request: @import("../metadata/native_primary_birth.zig").RestorePublicationRequest) !@import("../metadata/native_primary_birth.zig").Publication {
+        const Publication = @import("../metadata/native_primary_birth.zig").Publication;
+        return self.catalogProjection(Publication, self.alloc, group, .{ .native_restore_publication_plan = request });
+    }
+
+    pub fn nativeRestorePublicationControl(self: *RaftApplyStore, group: u64, publication: @import("../metadata/native_primary_birth.zig").Publication, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_restore_publication_control = .{ .publication = publication, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn observeNativeRestorePublication(self: *RaftApplyStore, group: u64, request: @import("../metadata/native_primary_birth.zig").RestorePublicationLookup) !?@import("../metadata/native_primary_birth.zig").Publication {
+        const Publication = @import("../metadata/native_primary_birth.zig").Publication;
+        return self.catalogProjection(?Publication, self.alloc, group, .{ .observe_native_restore_publication = request });
+    }
+
     pub fn nativePrimaryRetirementControl(self: *RaftApplyStore, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication, observe: bool) !void {
         const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_retirement_control = .{ .publication = serving, .observe = observe } });
         if (!ok) return error.MetadataMutationOutcomeUnknown;
