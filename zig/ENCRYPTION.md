@@ -572,7 +572,8 @@ identities, and the authenticated artifact inventory. Configure recovery
 with an independently trusted minimum policy so a retained, older
 manifest cannot lower the requirement for newly produced backups. A
 valid historical signature remains usable only for archives explicitly
-covered by the historical policy.
+covered by the historical policy. Use a stateless signer so restoring or
+cloning the signer does not require recovering a monotonic signing counter.
 
 Run a recovery drill from a fresh destination using the packaged recovery
 reader and independently provisioned trust roots. Restore a valid backup,
@@ -586,10 +587,12 @@ recovery drill.
 
 For recipient encryption, treat FrodoKEM as a diversification candidate
 within lattice cryptography and HQC as the candidate from a separate
-family. Exercise archival recovery and algorithm retirement before
-enabling a public-key recipient profile. Keep algorithm negotiation at
+family. Qualify the standard salted FrodoKEM variant for long-lived
+recipient keys that wrap more than one archive. Include repeated
+encapsulation to the same key, tampered envelopes, and cold recovery
+before and after recipient rotation in the drill. Keep algorithm negotiation at
 connection and key-envelope boundaries so these evaluations carry no
-per-page or per-row public-key cost. [FrodoKEM specification draft](https://datatracker.ietf.org/doc/html/draft-longa-cfrg-frodokem-04) · [NIST HQC selection](https://www.nist.gov/news-events/news/2025/03/nist-selects-hqc-fifth-algorithm-post-quantum-encryption)
+per-page or per-row public-key cost. [FrodoKEM security considerations draft](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-frodokem-security-considerations-00#section-4.1) · [NIST HQC selection](https://www.nist.gov/news-events/news/2025/03/nist-selects-hqc-fifth-algorithm-post-quantum-encryption)
 
 Inventory retained archives by wrapping suite and key generation, and
 record which copies of each archive can be replaced. For routine suite
