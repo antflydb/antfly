@@ -79,6 +79,30 @@ def observe(query, expected, *, targeted):
     return result
 
 
+def serving_window(events):
+    latencies = sorted(e["arrival_latency_s"] for e in events if e.get("match") is True)
+    n = len(latencies)
+    skipped = sum(e["probe"] == "active_skipped" for e in events)
+    failed = len(events) - n - skipped
+    p95 = latencies[math.ceil(0.95 * n) - 1] if n else None
+    p99 = latencies[math.ceil(0.99 * n) - 1] if n else None
+    maximum = latencies[-1] if n else None
+    return dict(
+        arrivals=len(events),
+        successful=n,
+        failed=failed,
+        skipped=skipped,
+        p95_s=p95,
+        p99_s=p99,
+        max_s=maximum,
+        passed=bool(n)
+        and not (failed or skipped)
+        and p95 <= 1
+        and p99 <= 2
+        and maximum <= 5,
+    )
+
+
 class LifecycleProbes:
     def __init__(self, path, *, interval=0.5, scheduled=False):
         if interval <= 0:
@@ -135,7 +159,7 @@ class LifecycleProbes:
 
             def reader():
                 if self.scheduled:
-                    self.run_schedule(stop, read)
+                    self.run_schedule(stop, read, first_arrival)
                     return
                 while not stop.is_set():
                     began = read()
@@ -143,10 +167,12 @@ class LifecycleProbes:
                     wake_reader.clear()
 
             with ThreadPoolExecutor(max_workers=1) as pool:
+                first_arrival = time.monotonic()
                 future = pool.submit(reader)
                 try:
                     yield wake_reader.set
                 finally:
+                    self.schedule_end = time.monotonic()
                     stop.set()
                     wake_reader.set()
                     future.result()
@@ -156,12 +182,11 @@ class LifecycleProbes:
                         failed=self.active_failed,
                     )
 
-    def run_schedule(self, stop, read):
+    def run_schedule(self, stop, read, arrival):
         # The coordinator owns the pending set. Workers never queue behind a
         # saturated client: every scheduled arrival is dispatched or counted.
         with ThreadPoolExecutor(max_workers=8) as workers:
             pending = set()
-            arrival = time.monotonic()
             while not stop.wait(max(0, arrival - time.monotonic())):
                 now = time.monotonic()
                 for future in tuple(pending):
@@ -179,6 +204,13 @@ class LifecycleProbes:
                 else:
                     pending.add(workers.submit(read, arrival))
                 arrival += self.interval
+            while arrival <= self.schedule_end:
+                self.record(
+                    "active_skipped",
+                    scheduled_s=arrival - self.start,
+                    reason="scheduler_late",
+                )
+                arrival += self.interval
             for future in pending:
                 future.result()
 
@@ -186,23 +218,56 @@ class LifecycleProbes:
         """Report first observed matching targeted hit and broad rank one separately."""
         self.record("ack", ack_seconds=ack_time - self.start)
 
+        visible = threading.Event()
+
+        def sample_catch_up():
+            # On this single-writer replacement, observing the unique final row
+            # proves the sequence sample that follows is from after its replay.
+            while time.monotonic() < deadline:
+                witnessed = visible.is_set()
+                try:
+                    current = status()
+                    applied = current["dense_replay_applied_sequence"]
+                    target = current["dense_replay_target_sequence"]
+                    if not all(type(n) is int and n >= 0 for n in (applied, target)):
+                        raise ValueError("invalid sequence")
+                except Exception as exc:
+                    if isinstance(exc, HTTPError):
+                        exc.close()
+                    self.record("replacement_sequence", error_type=type(exc).__name__)
+                else:
+                    end = time.monotonic()
+                    self.record(
+                        "replacement_sequence",
+                        applied=applied,
+                        target=target,
+                        final_row_witnessed=witnessed,
+                        since_ack_s=end - ack_time,
+                    )
+                    if witnessed and applied == target and end <= deadline:
+                        return end - ack_time
+                time.sleep(max(0, min(self.interval, deadline - time.monotonic())))
+            return None
+
         def poll(label, query, targeted_probe):
             first_match = None
             scope_violations = sequence_samples = 0
             while time.monotonic() < deadline:
-                try:
-                    s = status()
-                    seq = dict(
-                        applied=s["dense_replay_applied_sequence"],
-                        target=s["dense_replay_target_sequence"],
-                    )
-                    if not all(type(v) is int and v >= 0 for v in seq.values()):
-                        raise ValueError("invalid sequence")
-                    sequence_samples += 1
-                except Exception as exc:
-                    if isinstance(exc, HTTPError):
-                        exc.close()
-                    seq = dict(status_error=type(exc).__name__)
+                seq = {}
+                if not self.scheduled:
+                    try:
+                        s = status()
+                        seq = dict(
+                            applied=s["dense_replay_applied_sequence"],
+                            target=s["dense_replay_target_sequence"],
+                        )
+                        if not all(type(v) is int and v >= 0 for v in seq.values()):
+                            raise ValueError("invalid sequence")
+                        sequence_samples += 1
+                    except Exception as exc:
+                        if isinstance(exc, HTTPError):
+                            exc.close()
+                        seq = dict(status_error=type(exc).__name__)
                 sampled = time.monotonic()
                 if sampled >= deadline:
                     break
@@ -223,20 +288,24 @@ class LifecycleProbes:
                 ):
                     if first_match is None:
                         first_match = end - ack_time
-                    if sequence_samples:
+                    if targeted_probe:
+                        visible.set()
+                    if self.scheduled or sequence_samples:
                         break
                 time.sleep(max(0, min(self.interval, deadline - end)))
             return first_match, scope_violations, sequence_samples
 
         # A cold broad query can take a minute. Allow at most one outstanding
         # call of each kind so it cannot hide earlier targeted visibility.
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            sequence = pool.submit(sample_catch_up) if self.scheduled else None
             narrow = pool.submit(poll, "replacement_targeted", targeted, True)
             wide = pool.submit(poll, "replacement_broad", broad, False)
             first_visible, narrow_violations, narrow_samples = narrow.result()
             first_one, wide_violations, wide_samples = wide.result()
         return self.record(
             "freshness_summary",
+            first_caught_up_s=sequence.result() if sequence else None,
             first_targeted_hit_s=first_visible,
             first_broad_rank_one_s=first_one,
             scope_violations=narrow_violations + wide_violations,
@@ -291,53 +360,45 @@ def qualify(
             ack_time=ack,
             deadline=ack + timeout,
         )
-    skipped = overlapping = arrivals = failed = write_skips = 0
-    good = []
+    skipped = overlapping = sequence_samples = 0
+    scheduled_events = []
+    ack_s = ack - probes.start
     with probes.path.open() as events:
         for event in map(json.loads, events):
             kind = event["probe"]
+            if kind == "replacement_sequence" and "applied" in event:
+                sequence_samples += 1
             if kind not in ("active", "active_skipped"):
                 continue
             if kind == "active_skipped":
                 skipped += 1
-            elif (
-                event["began_s"] <= ack - probes.start and event["ended_s"] >= dispatch
-            ):
+            elif event["began_s"] <= ack_s and event["ended_s"] >= dispatch:
                 overlapping += 1
             if (
-                not probes.scheduled
-                or not dispatch <= event["scheduled_s"] <= ack - probes.start
+                probes.scheduled
+                and dispatch <= event["scheduled_s"] <= freshness["seconds"]
             ):
-                continue
-            arrivals += 1
-            if kind == "active_skipped":
-                write_skips += 1
-            elif event["match"]:
-                good.append(event["arrival_latency_s"])
-            else:
-                failed += 1
+                scheduled_events.append(event)
     schedule = {}
     if probes.scheduled:
-        good.sort()
-        p95 = good[math.ceil(0.95 * len(good)) - 1] if good else None
-        p99 = good[math.ceil(0.99 * len(good)) - 1] if good else None
-        maximum = good[-1] if good else None
+        freshness["sequence_samples"] = sequence_samples
+        milestones = (
+            (freshness["first_targeted_hit_s"], 2),
+            (freshness["first_broad_rank_one_s"], 10),
+            (freshness["first_caught_up_s"], 10),
+        )
         schedule = dict(
-            scheduled_write_window=dict(
-                arrivals=arrivals,
-                successful=len(good),
-                failed=failed,
-                skipped=write_skips,
-                p95_s=p95,
-                p99_s=p99,
-                max_s=maximum,
-                passed=bool(good)
-                and failed == 0
-                and write_skips == 0
-                and p95 <= 1
-                and p99 <= 2
-                and maximum <= 5,
+            scheduled_write_window=serving_window(
+                [e for e in scheduled_events if e["scheduled_s"] <= ack_s]
             ),
+            scheduled_post_ack_window=serving_window(
+                [e for e in scheduled_events if e["scheduled_s"] > ack_s]
+            ),
+            scheduled_replacement_window=serving_window(scheduled_events),
+            freshness_passed=all(
+                t is not None and t <= limit for t, limit in milestones
+            ),
+            first_caught_up_s=freshness["first_caught_up_s"],
             active_skipped=skipped,
         )
     return dict(
@@ -486,7 +547,14 @@ if __name__ == "__main__":
     )
     print(json.dumps(result))
     if (
-        (args.scheduled and not result["scheduled_write_window"]["passed"])
+        (
+            args.scheduled
+            and not (
+                result["scheduled_write_window"]["passed"]
+                and result["scheduled_replacement_window"]["passed"]
+                and result["freshness_passed"]
+            )
+        )
         or not result["active_verified"]
         or not result["active_reads_overlapping_write"]
         or not result["sequence_samples"]
