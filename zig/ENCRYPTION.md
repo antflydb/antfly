@@ -75,6 +75,16 @@ varied across the trials.
 | `80160a7d4f` | 82.66 s, 64.85 s | 73.75 s | 550.9 MiB, 629.1 MiB |
 | Complete-image validation reuse | 64.03 s, 66.53 s | 65.28 s | 955.3 MiB, 521.8 MiB |
 
+A further two pairs measured streaming identity and visibility validation
+and borrowed batch payloads together on the same retained archive. All
+four restores verified 1,024 values. The host and timing method matched
+the preceding comparisons, with other builds running concurrently.
+
+| CLI build | Restore samples | Median restore | Peak RSS by sample |
+| --- | ---: | ---: | ---: |
+| Complete-image validation reuse | 75.82 s, 70.63 s | 73.23 s | 650.8 MiB, 487.0 MiB |
+| `fc4aff6211` | 64.67 s, 66.91 s | 65.79 s | 670.3 MiB, 470.7 MiB |
+
 A separate Python SDK run exported an encrypted Lite database with records in
 both the root and a named table. Each record held 32 KiB of seeded random
 bytes encoded as hex. Four trials per format alternated order on macOS arm64
