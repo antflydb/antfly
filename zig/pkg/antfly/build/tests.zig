@@ -1855,6 +1855,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "portable archive accepts long history with a bounded decoded working set",
             "encrypted positional portable restore reads released AFB1 and AFB2 generations",
             "portable complete image validation reports legacy canonical map gaps",
+            "identity validation accepts missing canonical rows but rejects conflicts",
             "ordinary portable restore rejects private source graph artifacts",
             "portable merge source copy preserves recorded context audiences",
             "direct portable restore fences context outputs with missing archived audiences",
