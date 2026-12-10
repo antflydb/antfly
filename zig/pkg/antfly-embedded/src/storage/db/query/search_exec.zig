@@ -13618,7 +13618,7 @@ fn searchQueryCanUseMappedDocValues(
     };
     if (mapping.field_type != expected_type) return false;
     if (!runtime_schema_mod.mappingHasNativeDocValues(mapping)) return false;
-    const coverage = try snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
+    const coverage = snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
         snapshot,
         field,
         mapping,
@@ -13630,7 +13630,16 @@ fn searchQueryCanUseMappedDocValues(
             .sort_or_legacy_filter
         else
             numeric_range_mode,
-    );
+    ) catch |err| switch (err) {
+        // Another reader can be loading the immutable range witness or the
+        // typed column coverage. Leave predicate evaluation to the existing
+        // fallback until that proof is published.
+        error.StorageReadTemporarilyUnavailable => {
+            try control.check();
+            return false;
+        },
+        else => return err,
+    };
     return coverage.status == .covered;
 }
 
@@ -43486,6 +43495,35 @@ test "time series exact keyword filters admit empty shards without accepting mis
     defer a.free(bytes);
     try writer.addSegment(bytes);
     try std.testing.expect(!try searchQueryCanUseSnapshot(writer.snapshot(), query, .{}, schema, false));
+}
+
+test "cold numeric range proof contention declines the indexed plan" {
+    const a = std.testing.allocator;
+    const schema: runtime_schema_mod.TableSchema = .{
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+        .exact_fields = &.{.{ .field = "retention_years", .source_field = "retention_years", .mapping = .{ .field_type = .numeric, .doc_values = true } }},
+    };
+    const bytes = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "match", .value = "{\"body\":\"page\",\"retention_years\":6}" },
+        .{ .key = "other", .value = "{\"body\":\"page\",\"retention_years\":2}" },
+    }, .{}, schema)).?;
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    const snapshot = writer.snapshot();
+    const query: search_mod.SearchQuery = .{ .numeric_range = .{ .field = "retention_years", .min = 6, .max = 6, .inclusive_max = true } };
+    {
+        const directory = snapshot.segments[0].reader.encoded().numeric_range_directory.?;
+        try std.testing.expect(directory.lock.tryLock());
+        defer directory.lock.unlock();
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, snapshot.segments[0].reader.numericRangeCoverage("retention_years"));
+        try std.testing.expect(!try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
+    }
+    try std.testing.expect(try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
+    const matches = try snapshot.executeFilter(a, .{ .range = .{ .field = "retention_years", .min_val = 6, .max_val = 6, .inclusive_max = true } });
+    defer a.free(matches);
+    try std.testing.expectEqualSlices(u32, &.{0}, matches);
 }
 
 test "optional numeric range coverage survives compaction and rejects unproven inputs" {
