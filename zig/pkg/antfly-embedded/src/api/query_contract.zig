@@ -90,6 +90,7 @@ const query_shape = @import("query_shape.zig");
 /// Lowers stage-shaped public requests (`retrievers`, `fusion`, `rerank`, ...)
 /// onto executor fields. Ingress points call it before inspecting raw keys.
 pub const lowerPublicQueryShapeAlloc = query_shape.lowerAlloc;
+pub const mayUsePublicQueryShape = query_shape.mayUseStageShape;
 pub const ProjectionReceipt = field_projection.Receipt;
 test {
     _ = field_projection;
@@ -2504,6 +2505,21 @@ pub const BoundIndexAliases = struct {
     }
 };
 
+pub const SemanticQuery = union(enum) {
+    dense: db_mod.types.DenseKnnQuery,
+    sparse: db_mod.types.SparseKnnQuery,
+
+    pub fn deinit(self: SemanticQuery, alloc: std.mem.Allocator) void {
+        switch (self) {
+            .dense => |q| alloc.free(q.vector),
+            .sparse => |q| {
+                alloc.free(q.indices);
+                alloc.free(q.values);
+            },
+        }
+    }
+};
+
 pub const SemanticResolver = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -2511,6 +2527,7 @@ pub const SemanticResolver = struct {
     pub const VTable = struct {
         /// Coordinator-only catalog binding, before parsing or embedding.
         bind_index_aliases: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8) anyerror!?BoundIndexAliases = null,
+        resolve_query: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8, ?[]const u8, u32) anyerror!SemanticQuery = null,
         resolve_dense_query: *const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -3142,6 +3159,9 @@ pub fn parseQueryRequestWithDeadline(
 ) !OwnedQueryRequest {
     const bound = if (semantic_resolver) |resolver| if (resolver.vtable.bind_index_aliases) |bind| try bind(resolver.ptr, alloc, table_name, body) else null else null;
     defer if (bound) |value| value.deinit(alloc);
+    // A catalog binds a semantic retriever's missing index; without one (no
+    // resolver, or Lite) the request must name it.
+    if (try @import("index_selection.zig").mentionsAuto(alloc, if (bound) |value| value.body else body)) return error.SemanticIndexRequired;
     var owned = try parseQueryRequestWithDeadlineCore(alloc, semantic_resolver, table_name, if (bound) |value| value.body else body, execution_deadline_ns);
     errdefer owned.deinit(alloc);
     const effective_body = if (bound) |value| value.body else body;
@@ -3316,7 +3336,34 @@ fn parseQueryRequestWithDeadlineCore(
     // include-all projections at the DB boundary.
     try validateCanonicalHierarchyExecutionBudget(req);
 
-    var normalized_query = try normalizePublicQueryBucketsAlloc(alloc, request, if (req.hasHitEvaluation()) req.evaluation_limit else req.limit);
+    if (contract_fields.rerank_order) |order| req.rerank_order = order;
+    req.graph_metric_rerank = try parseGraphMetricRerankAlloc(alloc, request.graph_metric_rerank, effective_body);
+    if (req.graph_metric_rerank) |rerank| {
+        try db_mod.types.validateGraphMetricRerankWindow(rerank, req.offset, req.limit);
+    }
+    {
+        // Each rerank stage reranks the top of its predecessor's output.
+        var staged = req;
+        if (req.evaluation_graph) staged.evaluation_limit = 0;
+        try req.rerank_order.validateWindows(staged);
+        // A model that inherits a window must still fit its provider.
+        if (req.reranker) |cfg| {
+            var stage_buf: [3]db_mod.types.RerankStage = undefined;
+            var window_buf: [3]u32 = undefined;
+            const stages = req.rerank_order.present(staged, &stage_buf);
+            const windows = req.rerank_order.windows(staged, &window_buf);
+            for (stages, windows) |stage, window| if (stage == .model) {
+                var effective = cfg;
+                effective.candidate_count = window;
+                reranking_mod.validateQueryWindow(effective, 0, 0) catch |err| switch (err) {
+                    error.InvalidRerankerConfig => return error.InvalidQueryRequest,
+                    else => return err,
+                };
+            };
+        }
+    }
+    const retrieval_limit = req.rerank_order.retrievalWindow(req) orelse req.limit;
+    var normalized_query = try normalizePublicQueryBucketsAlloc(alloc, request, retrieval_limit);
     errdefer normalized_query.deinit(alloc);
     try ensureQueryDeadline(execution_deadline_ns);
 
@@ -3410,7 +3457,7 @@ fn parseQueryRequestWithDeadlineCore(
     }
 
     {
-        const vector_queries = try buildSemanticVectorQueries(alloc, semantic_resolver, table_name, request, if (req.hasHitEvaluation()) req.evaluation_limit else req.limit);
+        const vector_queries = try buildSemanticVectorQueries(alloc, semantic_resolver, table_name, request, retrieval_limit);
         errdefer vector_queries.deinit(alloc);
         try ensureQueryDeadline(execution_deadline_ns);
         req.dense_queries = vector_queries.dense;
@@ -3419,14 +3466,9 @@ fn parseQueryRequestWithDeadlineCore(
     try normalizeVectorMatchAllComponent(alloc, request, &req);
     if (contract_fields.has_embedding_limits)
         try applyInternalEmbeddingLimits(alloc, effective_body, &req);
-    if (contract_fields.rerank_order) |order| req.rerank_order = order;
     req.graph_queries = try buildGraphQueries(alloc, request);
     try applyDecisionGraphInputProjection(alloc, &req);
     req.graph_metric_queries = try parseGraphMetricQueriesAlloc(alloc, effective_body);
-    req.graph_metric_rerank = try parseGraphMetricRerankAlloc(alloc, request.graph_metric_rerank, effective_body);
-    if (req.graph_metric_rerank) |rerank| {
-        try db_mod.types.validateGraphMetricRerankWindow(rerank, req.offset, req.limit);
-    }
     if (req.graph_queries.len > 0) {
         req.graph_query_transport = try captureGraphQueryTransportAlloc(alloc, effective_body, req.graph_queries);
     }
@@ -5812,8 +5854,9 @@ pub fn parseAggregationRequestsJson(
 ) ![]aggregations_mod.SearchAggregationRequest {
     if (aggregations_json.len == 0) return &.{};
 
-    var parsed = std.json.parseFromSlice(std.json.ArrayHashMap(metadata_openapi.AggregationRequest), alloc, aggregations_json, .{}) catch {
-        return error.InvalidQueryRequest;
+    var parsed = std.json.parseFromSlice(std.json.ArrayHashMap(metadata_openapi.AggregationRequest), alloc, aggregations_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidQueryRequest,
     };
     defer parsed.deinit();
     return try parseAggregationRequestsAlloc(alloc, parsed.value);
@@ -10310,69 +10353,7 @@ fn buildSemanticVectorQueries(
     request: anytype,
     limit: u32,
 ) !NamedVectorQueries {
-    if (request.semantic_search == null and request.embeddings == null) return .{};
-
-    var parsed_embeddings = try public_search_request_mod.parseEmbeddingsAlloc(alloc, request, limit);
-    defer parsed_embeddings.deinit(alloc);
-    const index_names = (try public_search_request_mod.cloneRequestedIndexesAlloc(alloc, request, parsed_embeddings)) orelse
-        return error.UnsupportedQueryRequest;
-    defer {
-        for (index_names) |index_name| alloc.free(index_name);
-        alloc.free(index_names);
-    }
-
-    if (index_names.len == 0) return error.UnsupportedQueryRequest;
-
-    var dense_queries = std.ArrayListUnmanaged(db_mod.types.NamedDenseQuery).empty;
-    errdefer freeNamedDenseQueries(alloc, dense_queries.items);
-    var sparse_queries = std.ArrayListUnmanaged(db_mod.types.NamedSparseQuery).empty;
-    errdefer freeNamedSparseQueries(alloc, sparse_queries.items);
-
-    for (index_names) |index_name| {
-        if (parsed_embeddings.find(index_name)) |embedding| {
-            switch (embedding.query) {
-                .dense => |dense_query| try dense_queries.append(alloc, .{
-                    .name = try alloc.dupe(u8, index_name),
-                    .index_name = try alloc.dupe(u8, index_name),
-                    .query = .{
-                        .vector = try alloc.dupe(f32, dense_query.vector),
-                        .k = dense_query.k,
-                    },
-                }),
-                .sparse => |sparse_query| try sparse_queries.append(alloc, .{
-                    .name = try alloc.dupe(u8, index_name),
-                    .index_name = try alloc.dupe(u8, index_name),
-                    .query = .{
-                        .indices = try alloc.dupe(u32, sparse_query.indices),
-                        .values = try alloc.dupe(f32, sparse_query.values),
-                        .k = sparse_query.k,
-                    },
-                }),
-            }
-            continue;
-        }
-        if (request.semantic_search) |semantic_search| {
-            const resolver = semantic_resolver orelse return error.UnsupportedQueryRequest;
-            const query = try resolver.resolveDenseQuery(alloc, table_name, index_name, semantic_search, request.embedding_template, limit);
-            errdefer alloc.free(query.vector);
-            const name = try alloc.dupe(u8, index_name);
-            errdefer alloc.free(name);
-            const owned_index_name = try alloc.dupe(u8, index_name);
-            errdefer alloc.free(owned_index_name);
-            try dense_queries.append(alloc, .{
-                .name = name,
-                .index_name = owned_index_name,
-                .query = query,
-            });
-            continue;
-        }
-        return error.UnsupportedQueryRequest;
-    }
-
-    return .{
-        .dense = try dense_queries.toOwnedSlice(alloc),
-        .sparse = try sparse_queries.toOwnedSlice(alloc),
-    };
+    return buildVectorQueries(alloc, request, limit, .{ .execute = .{ .resolver = semantic_resolver, .table = table_name } });
 }
 
 fn buildPreflightSemanticVectorQueries(
@@ -10380,6 +10361,15 @@ fn buildPreflightSemanticVectorQueries(
     request: anytype,
     limit: u32,
 ) !NamedVectorQueries {
+    return buildVectorQueries(alloc, request, limit, .preflight);
+}
+
+const VectorPlanning = union(enum) {
+    preflight,
+    execute: struct { resolver: ?SemanticResolver, table: []const u8 },
+};
+
+fn buildVectorQueries(alloc: std.mem.Allocator, request: anytype, limit: u32, planning: VectorPlanning) !NamedVectorQueries {
     if (request.semantic_search == null and request.embeddings == null) return .{};
 
     var parsed_embeddings = try public_search_request_mod.parseEmbeddingsAlloc(alloc, request, limit);
@@ -10393,52 +10383,54 @@ fn buildPreflightSemanticVectorQueries(
 
     if (index_names.len == 0) return error.UnsupportedQueryRequest;
 
-    var dense_queries = std.ArrayListUnmanaged(db_mod.types.NamedDenseQuery).empty;
-    errdefer freeNamedDenseQueries(alloc, dense_queries.items);
-    var sparse_queries = std.ArrayListUnmanaged(db_mod.types.NamedSparseQuery).empty;
-    errdefer freeNamedSparseQueries(alloc, sparse_queries.items);
-
-    for (index_names) |index_name| {
-        if (parsed_embeddings.find(index_name)) |embedding| {
-            switch (embedding.query) {
-                .dense => |dense_query| try dense_queries.append(alloc, .{
-                    .name = try alloc.dupe(u8, index_name),
-                    .index_name = try alloc.dupe(u8, index_name),
-                    .query = .{
-                        .vector = try alloc.dupe(f32, dense_query.vector),
-                        .k = dense_query.k,
-                    },
-                }),
-                .sparse => |sparse_query| try sparse_queries.append(alloc, .{
-                    .name = try alloc.dupe(u8, index_name),
-                    .index_name = try alloc.dupe(u8, index_name),
-                    .query = .{
-                        .indices = try alloc.dupe(u32, sparse_query.indices),
-                        .values = try alloc.dupe(f32, sparse_query.values),
-                        .k = sparse_query.k,
-                    },
-                }),
-            }
-            continue;
-        }
-        if (request.semantic_search != null) {
-            try dense_queries.append(alloc, .{
-                .name = try alloc.dupe(u8, index_name),
-                .index_name = try alloc.dupe(u8, index_name),
-                .query = .{
-                    .vector = try alloc.alloc(f32, 0),
-                    .k = limit,
-                },
-            });
-            continue;
-        }
-        return error.UnsupportedQueryRequest;
+    var dense = std.ArrayListUnmanaged(db_mod.types.NamedDenseQuery).empty;
+    errdefer {
+        for (dense.items) |item| freeNamedDenseQuery(alloc, item);
+        dense.deinit(alloc);
     }
+    var sparse = std.ArrayListUnmanaged(db_mod.types.NamedSparseQuery).empty;
+    errdefer {
+        for (sparse.items) |item| freeNamedSparseQuery(alloc, item);
+        sparse.deinit(alloc);
+    }
+    for (index_names) |index_name| {
+        const query: SemanticQuery = if (parsed_embeddings.find(index_name)) |embedding| switch (embedding.query) {
+            .dense => |q| .{ .dense = .{ .vector = try alloc.dupe(f32, q.vector), .k = q.k } },
+            .sparse => |q| blk: {
+                const indices = try alloc.dupe(u32, q.indices);
+                errdefer alloc.free(indices);
+                break :blk .{ .sparse = .{ .indices = indices, .values = try alloc.dupe(f32, q.values), .k = q.k } };
+            },
+        } else blk: {
+            const text = request.semantic_search orelse return error.UnsupportedQueryRequest;
+            switch (planning) {
+                .preflight => break :blk .{ .dense = .{ .vector = &.{}, .k = limit } },
+                .execute => |ctx| {
+                    const resolver = ctx.resolver orelse return error.UnsupportedQueryRequest;
+                    if (resolver.vtable.resolve_query) |resolve| break :blk try resolve(resolver.ptr, alloc, ctx.table, index_name, text, request.embedding_template, limit);
+                    break :blk .{ .dense = try resolver.resolveDenseQuery(alloc, ctx.table, index_name, text, request.embedding_template, limit) };
+                },
+            }
+        };
+        errdefer query.deinit(alloc);
+        const name = try alloc.dupe(u8, index_name);
+        errdefer alloc.free(name);
+        const index = try alloc.dupe(u8, index_name);
+        errdefer alloc.free(index);
+        switch (query) {
+            .dense => |q| try dense.append(alloc, .{ .name = name, .index_name = index, .query = q }),
+            .sparse => |q| try sparse.append(alloc, .{ .name = name, .index_name = index, .query = q }),
+        }
+    }
+    const dense_items = try dense.toOwnedSlice(alloc);
+    errdefer freeNamedDenseQueries(alloc, dense_items);
+    return .{ .dense = dense_items, .sparse = try sparse.toOwnedSlice(alloc) };
+}
 
-    return .{
-        .dense = try dense_queries.toOwnedSlice(alloc),
-        .sparse = try sparse_queries.toOwnedSlice(alloc),
-    };
+test "api query contract releases earlier vectors when a later index cannot be embedded" {
+    try std.testing.expectError(error.UnsupportedQueryRequest, parsePublicQueryRequest(std.testing.allocator, null, "docs",
+        \\{"embeddings":{"a":[1,0]},"indexes":["a","b"],"semantic_search":"x"}
+    ));
 }
 
 fn buildGraphQueries(
@@ -11765,6 +11757,7 @@ fn freeSearchRequest(alloc: std.mem.Allocator, req: *db_mod.types.SearchRequest)
     if (req.field_projection_json.len > 0) alloc.free(req.field_projection_json);
     if (req.evaluation_json.len > 0) alloc.free(req.evaluation_json);
     if (req.aggregations_json.len > 0) alloc.free(req.aggregations_json);
+    if (req.doc_value_aggregations_json.len > 0) alloc.free(req.doc_value_aggregations_json);
     if (req.filter_prefix.len > 0) alloc.free(req.filter_prefix);
     if (req.highlight) |highlight| freeHighlightRequest(alloc, highlight);
     if (req.reranker) |*reranker| reranker.deinit(alloc);
@@ -12014,8 +12007,8 @@ fn parseGraphRetrieversAlloc(alloc: std.mem.Allocator, body: []const u8) !struct
     if (retrievers != .object or retrievers.object.count() == 0 or retrievers.object.count() > max_graph_retrievers) return error.InvalidQueryRequest;
     var out = std.ArrayListUnmanaged(db_mod.types.NamedGraphRetriever).empty;
     errdefer {
-        freeNamedGraphRetrievers(alloc, out.items);
-        if (out.items.len == 0) out.deinit(alloc);
+        for (out.items) |item| freeNamedGraphRetriever(alloc, item);
+        out.deinit(alloc);
     }
     var it = retrievers.object.iterator();
     while (it.next()) |entry| {
@@ -12043,7 +12036,14 @@ fn parseGraphRetrieversAlloc(alloc: std.mem.Allocator, body: []const u8) !struct
         errdefer alloc.free(name);
         const owned_start = try alloc.dupe(u8, start_set.string);
         errdefer alloc.free(owned_start);
-        try out.append(alloc, .{ .name = name, .start_set = owned_start, .query = query });
+        const score_json: []const u8 = if (spec.object.get("score")) |score| blk: {
+            var scratch = std.heap.ArenaAllocator.init(alloc);
+            defer scratch.deinit();
+            _ = try @import("traverse_score.zig").parse(scratch.allocator(), score);
+            break :blk try std.json.Stringify.valueAlloc(alloc, score, .{});
+        } else "";
+        errdefer if (score_json.len > 0) alloc.free(score_json);
+        try out.append(alloc, .{ .name = name, .start_set = owned_start, .query = query, .score_json = score_json });
     }
     const json = try std.json.Stringify.valueAlloc(alloc, retrievers, .{});
     errdefer alloc.free(json);
@@ -12051,12 +12051,15 @@ fn parseGraphRetrieversAlloc(alloc: std.mem.Allocator, body: []const u8) !struct
 }
 
 fn freeNamedGraphRetrievers(alloc: std.mem.Allocator, items: []const db_mod.types.NamedGraphRetriever) void {
-    for (items) |item| {
-        alloc.free(item.name);
-        alloc.free(item.start_set);
-        freeGraphQuery(alloc, item.query);
-    }
+    for (items) |item| freeNamedGraphRetriever(alloc, item);
     if (items.len > 0) alloc.free(items);
+}
+
+fn freeNamedGraphRetriever(alloc: std.mem.Allocator, item: db_mod.types.NamedGraphRetriever) void {
+    alloc.free(item.name);
+    alloc.free(item.start_set);
+    if (item.score_json.len > 0) alloc.free(item.score_json);
+    freeGraphQuery(alloc, item.query);
 }
 
 /// Parses `_full_text_queries`: named text lists, each with an optional
@@ -13099,6 +13102,7 @@ const internal_shard_field_names = [_][]const u8{
     "_privacy_policy_version",
     "_index_name",
     "_primary_text_index_name",
+    "_doc_value_aggregations",
     "_embedding_limits",
     "_rerank_order",
     query_shape.full_text_queries_field,
@@ -13452,6 +13456,7 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "_privacy_policy_version",
         "_index_name",
         "_primary_text_index_name",
+        "_doc_value_aggregations",
         "_embedding_limits",
         "_rerank_order",
         query_shape.full_text_queries_field,
@@ -13985,6 +13990,10 @@ fn parseInternalDocIdConstraintsAlloc(
         }
         req.primary_text_index_name = try alloc.dupe(u8, value.string);
     }
+    if (parsed.value.object.get("_doc_value_aggregations")) |value| {
+        if (value != .object or req.doc_value_aggregations_json.len != 0) return error.InvalidQueryRequest;
+        req.doc_value_aggregations_json = try jsonStringifyAlloc(alloc, value);
+    }
     if (parsed.value.object.get("_hierarchy_parent_admitted")) |value| {
         if (value != .bool or !value.bool or req.hierarchy_children == null or req.hierarchy_children.?.artifact_name == null) return error.InvalidQueryRequest;
         req.hierarchy_parent_admitted = true;
@@ -14094,22 +14103,26 @@ fn jsonValueToU64(value: std.json.Value) !u64 {
 }
 
 fn freeNamedDenseQueries(alloc: std.mem.Allocator, items: []const db_mod.types.NamedDenseQuery) void {
-    for (items) |item| {
-        alloc.free(item.name);
-        alloc.free(item.index_name);
-        alloc.free(item.query.vector);
-    }
+    for (items) |item| freeNamedDenseQuery(alloc, item);
     if (items.len > 0) alloc.free(items);
 }
 
+fn freeNamedDenseQuery(alloc: std.mem.Allocator, item: db_mod.types.NamedDenseQuery) void {
+    alloc.free(item.name);
+    alloc.free(item.index_name);
+    alloc.free(item.query.vector);
+}
+
 fn freeNamedSparseQueries(alloc: std.mem.Allocator, items: []const db_mod.types.NamedSparseQuery) void {
-    for (items) |item| {
-        alloc.free(item.name);
-        alloc.free(item.index_name);
-        alloc.free(item.query.indices);
-        alloc.free(item.query.values);
-    }
+    for (items) |item| freeNamedSparseQuery(alloc, item);
     if (items.len > 0) alloc.free(items);
+}
+
+fn freeNamedSparseQuery(alloc: std.mem.Allocator, item: db_mod.types.NamedSparseQuery) void {
+    alloc.free(item.name);
+    alloc.free(item.index_name);
+    alloc.free(item.query.indices);
+    alloc.free(item.query.values);
 }
 
 fn freeNamedGraphQueries(alloc: std.mem.Allocator, items: []const db_mod.types.NamedGraphQuery) void {

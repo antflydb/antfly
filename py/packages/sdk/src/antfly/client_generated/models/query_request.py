@@ -110,6 +110,17 @@ class QueryRequest:
             path; text clauses are resolved through the text index before scoring.
              Example: {'bool': {'must': [{'match': {'field': 'body', 'text': 'computer'}}], 'filter': [{'term': {'path':
             '/tenant', 'value': 'acme'}}], 'must_not': [{'exists': {'path': '/deleted_at'}}]}}.
+        text (str | Unset): Shorthand for one text retriever named `text` matching every text field:
+            `{"text": "raft snapshots"}` is
+            `{"retrievers": {"text": {"text": {"query": {"match": {"field": "_all", "text": "raft snapshots"}}}}}}`.
+            May not be combined with `retrievers`; with `vector`, the two lists are fused
+            like any two retrievers. To scope a field or name an index, use the
+            `retrievers` form.
+             Example: raft snapshots.
+        vector (list[float] | Unset): Shorthand for one semantic retriever named `vector` over the table's only
+            embeddings index of the vector's dimension (400 `semantic_index_required`
+            when none fits, `ambiguous_semantic_index` when several do). May not be
+            combined with `retrievers`; to name the index, use the `retrievers` form.
         retrievers (QueryRequestRetrievers | Unset): Named ranked sources. Each retriever produces one ranked list; with
             several,
             `fusion` combines them. When retrievers are present, `query` decides
@@ -418,18 +429,19 @@ class QueryRequest:
             This enables joining Antfly search results with structured relational data (customer records,
             product catalogs, etc.) without ingesting that data into Antfly.
 
-            **Supported operations on foreign tables:** filter_query, filter_prefix, field selection,
+            **Supported operations on foreign tables:** `query` (membership; also the v0.4 `filter_query` alias),
+            filter_prefix, field selection,
             order_by, limit/offset, joins (including nested joins and joins between two foreign tables),
             and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as
             SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422.
-            **Not supported when the foreign table drives the query:** full_text_search, semantic_search,
-            graph_queries, reranker, search_after.
+            **Not supported when the foreign table drives the query:** `retrievers` and the other ranking
+            stages (`fusion`, `rerank`), `graph`, search_after.
 
             **Example - Join Antfly products with Postgres customers:**
             ```json
             {
               "table": "products",
-              "full_text_search": {"query": "category:electronics"},
+              "query": {"term": {"field": "category", "value": "electronics"}},
               "join": {
                 "right_table": "pg_customers",
                 "on": {"left_field": "customer_id", "right_field": "id"}
@@ -452,6 +464,8 @@ class QueryRequest:
     table_target: CatalogTableTarget | Unset = UNSET
     table: str | Unset = UNSET
     query: QueryRequestQuery | Unset = UNSET
+    text: str | Unset = UNSET
+    vector: list[float] | Unset = UNSET
     retrievers: QueryRequestRetrievers | Unset = UNSET
     fusion: QueryFusion | Unset = UNSET
     rerank: list[QueryRerankStage] | Unset = UNSET
@@ -656,6 +670,12 @@ class QueryRequest:
         query: dict[str, Any] | Unset = UNSET
         if not isinstance(self.query, Unset):
             query = self.query.to_dict()
+
+        text = self.text
+
+        vector: list[float] | Unset = UNSET
+        if not isinstance(self.vector, Unset):
+            vector = self.vector
 
         retrievers: dict[str, Any] | Unset = UNSET
         if not isinstance(self.retrievers, Unset):
@@ -1014,6 +1034,10 @@ class QueryRequest:
             field_dict["table"] = table
         if query is not UNSET:
             field_dict["query"] = query
+        if text is not UNSET:
+            field_dict["text"] = text
+        if vector is not UNSET:
+            field_dict["vector"] = vector
         if retrievers is not UNSET:
             field_dict["retrievers"] = retrievers
         if fusion is not UNSET:
@@ -1197,6 +1221,10 @@ class QueryRequest:
             query = UNSET
         else:
             query = QueryRequestQuery.from_dict(_query)
+
+        text = d.pop("text", UNSET)
+
+        vector = cast(list[float], d.pop("vector", UNSET))
 
         _retrievers = d.pop("retrievers", UNSET)
         retrievers: QueryRequestRetrievers | Unset
@@ -2301,6 +2329,8 @@ class QueryRequest:
             table_target=table_target,
             table=table,
             query=query,
+            text=text,
+            vector=vector,
             retrievers=retrievers,
             fusion=fusion,
             rerank=rerank,

@@ -99,26 +99,30 @@ export function fixedDurationNanoseconds(text: string): bigint {
   return total;
 }
 
+// Series membership is a non-scoring filter: `bool.filter` constrains without
+// ranking, which is the shape the server's temporal materializations recognize.
 function rangeFilter(range: SeriesRange) {
   if (!range.timestamp || instant(range.start) >= instant(range.end))
     throw new TypeError("A timestamp field and increasing [start, end) range are required");
   return {
-    conjuncts: [
-      {
-        field: range.timestamp,
-        start: range.start,
-        end: range.end,
-        inclusive_start: true,
-        inclusive_end: false,
-      },
-      ...Object.entries(range.dimensions ?? {}).map(([field, equals]) => ({ field, equals })),
-    ],
+    bool: {
+      filter: [
+        {
+          field: range.timestamp,
+          start: range.start,
+          end: range.end,
+          inclusive_start: true,
+          inclusive_end: false,
+        },
+        ...Object.entries(range.dimensions ?? {}).map(([field, equals]) => ({ field, equals })),
+      ],
+    },
   };
 }
 
 /** Builds an ordinary JSON query; no separate time-series endpoint is needed. */
 export function seriesQuery(options: SeriesQueryOptions): GlobalQueryRequest {
-  const filter_query = rangeFilter(options);
+  const query = rangeFilter(options);
   if (options.bucket.every !== undefined && options.bucket.calendar !== undefined)
     throw new TypeError("Choose a fixed or calendar interval, not both");
   if (
@@ -180,7 +184,7 @@ export function seriesQuery(options: SeriesQueryOptions): GlobalQueryRequest {
     table: options.table,
     timeout_ms: 30000,
     profile: options.profile,
-    filter_query,
+    query,
     limit: 0,
     aggregations: groupBy.length
       ? {
@@ -210,7 +214,7 @@ export function seriesRead(
     throw new RangeError("limit must be between 1 and 1000");
   return {
     table: options.table,
-    filter_query: rangeFilter(options),
+    query: rangeFilter(options),
     limit,
     order_by: [{ field: options.timestamp, desc: options.descending ?? true }],
     search_after: options.continuation?.search_after,
@@ -345,7 +349,7 @@ function ownFieldPath(document: unknown, path: string): unknown {
       !value ||
       typeof value !== "object" ||
       Array.isArray(value) ||
-      !Object.prototype.hasOwnProperty.call(value, segment)
+      !Object.hasOwn(value, segment)
     )
       return undefined;
     value = (value as Record<string, unknown>)[segment];

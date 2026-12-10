@@ -11,7 +11,10 @@ T = TypeVar("T", bound="EnrichmentContextQueryVector")
 
 @_attrs_define
 class EnrichmentContextQueryVector:
-    """Shorthand ranking clause: `{"$source":"/pointer"}` to a query vector in the dependent row, with `vector_index`."""
+    """v0.4 alias for one semantic retriever: `{"$source":"/pointer"}` to a query vector in the dependent row, searched in
+    `vector_index`.
+
+    """
 
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 

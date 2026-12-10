@@ -60,6 +60,7 @@ var restore_staging_diagnostic_gate: @import("antfly_local_sources").api_bounded
 const batch_api = @import("antfly_local_sources").api_internal_batch;
 const cluster_api_http = @import("cluster_api_http.zig");
 const public_table_http = @import("public_table_http.zig");
+const index_selection = @import("antfly_local_sources").api_index_selection;
 const query_request_diagnostics = @import("query_request_diagnostics.zig");
 const graph_query_diagnostic = @import("graph_query_diagnostic.zig");
 const linear_merge_api = @import("linear_merge.zig");
@@ -2066,6 +2067,7 @@ pub const SemanticStatusResolver = struct {
             .vtable = &.{
                 .bind_index_aliases = bindIndexAliases,
                 .resolve_dense_query = resolveDenseQuery,
+                .resolve_query = resolveQuery,
             },
         };
     }
@@ -2085,18 +2087,26 @@ pub const SemanticStatusResolver = struct {
             })) orelse return null;
             break :table_indexes table.indexes_json;
         };
+        // A semantic retriever without `index` binds the table's only
+        // eligible embedding index before anything reads the request.
+        const selected_body: ?[]u8 = if (try index_selection.mentionsAuto(a, body)) try bindAutoSemanticIndex(alloc, a, indexes_json, body) else null;
+        const effective_body = selected_body orelse body;
+        errdefer if (selected_body) |owned| alloc.free(owned);
         const aliases = @import("antfly_local_sources").api_index_metadata.aliases;
-        if (std.mem.indexOf(u8, indexes_json, "_index_aliases") == null and std.mem.indexOfScalar(u8, indexes_json, '\\') == null) return null;
+        if (std.mem.indexOf(u8, indexes_json, "_index_aliases") == null and std.mem.indexOfScalar(u8, indexes_json, '\\') == null) {
+            return if (selected_body) |owned| try self.pinInferredCatalog(alloc, indexes_json, owned) else null;
+        }
         const compact = try server.index_alias_cache.project(server.alloc, owner, indexes_json);
         const owned_compact = self.catalog_resolver == null;
         errdefer if (owned_compact) alloc.free(compact);
         const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, compact, .{});
         if (!catalog.object.contains(aliases.key)) {
+            const inferred = if (selected_body) |owned| try self.pinInferredCatalog(alloc, indexes_json, owned) else null;
             if (owned_compact) alloc.free(compact);
-            return null;
+            return inferred;
         }
         self.pinned_indexes_json = compact;
-        var query = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .allocate = .alloc_always });
+        var query = try std.json.parseFromSliceLeaky(std.json.Value, a, effective_body, .{ .allocate = .alloc_always });
         try aliases.bindQuery(a, catalog, &query);
         if (query.object.getPtr("_index_alias_fences")) |fences| for (fences.array.items) |*fence| {
             if (fence.object.get("incarnation").?.integer != 0) continue;
@@ -2104,7 +2114,27 @@ pub const SemanticStatusResolver = struct {
             const identity = (try indexes_api.indexRuntimeIdentity(a, name, catalog.object.get(name) orelse return error.InvalidTableIndexMetadata)) orelse return error.InvalidTableIndexMetadata;
             try fence.object.put(a, "incarnation", .{ .integer = @intCast(identity.incarnation) });
         };
-        return .{ .body = try std.json.Stringify.valueAlloc(alloc, query, .{}), .indexes_json = if (owned_compact) compact else null };
+        const bound = try std.json.Stringify.valueAlloc(alloc, query, .{});
+        if (selected_body) |owned| alloc.free(owned);
+        return .{ .body = bound, .indexes_json = if (owned_compact) compact else null };
+    }
+    fn pinInferredCatalog(self: *SemanticStatusResolver, alloc: std.mem.Allocator, catalog: []const u8, body: []u8) !query_contract.BoundIndexAliases {
+        const owned = if (self.catalog_resolver == null and self.statement_indexes_json == null) try alloc.dupe(u8, catalog) else null;
+        self.pinned_indexes_json = owned orelse catalog;
+        return .{ .body = body, .indexes_json = owned };
+    }
+
+    /// Binds the placeholder index of a semantic retriever that named none to
+    /// the table's only eligible embedding index (`index_selection.choose`).
+    fn bindAutoSemanticIndex(alloc: std.mem.Allocator, a: std.mem.Allocator, indexes_json: []const u8, body: []const u8) ![]u8 {
+        return switch (try index_selection.bindRequest(alloc, a, indexes_json, body)) {
+            .body => |bound| bound,
+            .none => error.SemanticIndexRequired,
+            .ambiguous => |names| {
+                try query_request_diagnostics.recordIndexCandidates(names);
+                return error.AmbiguousSemanticIndex;
+            },
+        };
     }
 
     fn resolveDenseQuery(
@@ -2116,9 +2146,34 @@ pub const SemanticStatusResolver = struct {
         embedding_template: ?[]const u8,
         limit: u32,
     ) !db_mod.types.DenseKnnQuery {
+        return (try resolveQueryKind(false, ptr, alloc, table_name, index_name, semantic_search, embedding_template, limit)).dense;
+    }
+
+    fn resolveQuery(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        index_name: []const u8,
+        semantic_search: []const u8,
+        embedding_template: ?[]const u8,
+        limit: u32,
+    ) !query_contract.SemanticQuery {
+        return resolveQueryKind(true, ptr, alloc, table_name, index_name, semantic_search, embedding_template, limit);
+    }
+
+    fn resolveQueryKind(
+        allow_sparse: bool,
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        index_name: []const u8,
+        semantic_search: []const u8,
+        embedding_template: ?[]const u8,
+        limit: u32,
+    ) !query_contract.SemanticQuery {
         const self: *SemanticStatusResolver = @ptrCast(@alignCast(ptr));
         try ensureRequestActive(self.query_cancellation);
-        const planned = internal_query_operations.planSemanticQuery(.{
+        const planned = internal_query_operations.planSemanticQueryKind(allow_sparse, .{
             .distinguish_missing_index = self.server != null,
             .indexes_json = self.pinned_indexes_json,
             .ptr = self.source.ptr,
@@ -2146,7 +2201,7 @@ pub const SemanticStatusResolver = struct {
             if (err == error.QueryIndexNotFound) try query_request_diagnostics.recordMissingIndex(self.server.?.alloc, index_name);
             return err;
         };
-        errdefer alloc.free(planned.vector);
+        errdefer planned.deinit(alloc);
         try ensureRequestActive(self.query_cancellation);
         return planned;
     }
@@ -17547,6 +17602,9 @@ pub const ApiHttpServer = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityUnavailable,
             error.IndexRebuilding => return error.IndexRebuilding,
             error.QueryIndexNotFound => return error.QueryIndexNotFound,
+            error.SemanticIndexRequired => return error.SemanticIndexRequired,
+            error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
+            error.AmbiguousTextIndex => return error.AmbiguousTextIndex,
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
             error.HAReadWaitForApply,
             error.HAReadWaitForMetadata,
@@ -17998,6 +18056,9 @@ pub const ApiHttpServer = struct {
                 error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
                 error.IndexRebuilding => return error.IndexRebuilding,
                 error.QueryIndexNotFound => return error.QueryIndexNotFound,
+                error.SemanticIndexRequired => return error.SemanticIndexRequired,
+                error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
+                error.AmbiguousTextIndex => return error.AmbiguousTextIndex,
                 error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
                 error.HAReadWaitForApply,
                 error.HAReadWaitForMetadata,
@@ -18088,6 +18149,9 @@ pub const ApiHttpServer = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
             error.QueryIndexNotFound => return error.QueryIndexNotFound,
+            error.SemanticIndexRequired => return error.SemanticIndexRequired,
+            error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
+            error.AmbiguousTextIndex => return error.AmbiguousTextIndex,
             error.TableNotFound, error.NotFound => return error.NotFound,
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
             error.HAReadWaitForApply,
@@ -18215,6 +18279,9 @@ pub const ApiHttpServer = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
             error.QueryIndexNotFound => return error.QueryIndexNotFound,
+            error.SemanticIndexRequired => return error.SemanticIndexRequired,
+            error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
+            error.AmbiguousTextIndex => return error.AmbiguousTextIndex,
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
             error.HAReadWaitForApply,
             error.HAReadWaitForMetadata,
@@ -21548,10 +21615,12 @@ pub const ApiHttpServer = struct {
                         // A live traversal filters the rows it reaches; graph
                         // operations run by the query engine return graph
                         // results the filter does not narrow.
-                        if (target.object.get("graph_queries") != null and
-                            !@import("antfly_local_sources").storage_db_enrichment_context_sources.isLiveTraversal(target.object)) return error.Forbidden;
-                        const next = if (target.object.get("filter_query")) |existing| try conjoinJson(a, existing, row_filter) else row_filter;
-                        try target.object.put(a, "filter_query", next);
+                        if (target.object.get("graph") != null or (target.object.get("graph_queries") != null and
+                            !@import("antfly_local_sources").storage_db_enrichment_context_sources.isLiveTraversal(target.object))) return error.Forbidden;
+                        // Narrow whichever membership spelling the source uses.
+                        const key: []const u8 = if (target.object.get("filter_query") == null and target.object.get("query") != null) "query" else "filter_query";
+                        const next = if (target.object.get(key)) |existing| try conjoinJson(a, existing, row_filter) else row_filter;
+                        try target.object.put(a, key, next);
                     } else {
                         // Key lookups cannot be narrowed.
                         return error.Forbidden;
@@ -28032,6 +28101,23 @@ pub const ApiHttpServer = struct {
                 defer response.deinit(self.alloc);
                 break :blk try contextualResponseFromPublicTable(self.alloc, response);
             },
+            error.SemanticIndexRequired => blk: {
+                var response = try public_table_http.semanticIndexRequiredOwnedResponse(self.alloc);
+                defer response.deinit(self.alloc);
+                break :blk try contextualResponseFromPublicTable(self.alloc, response);
+            },
+            error.AmbiguousSemanticIndex => blk: {
+                var response = try public_table_http.ambiguousSemanticIndexOwnedResponse(self.alloc);
+                defer response.deinit(self.alloc);
+                break :blk try contextualResponseFromPublicTable(self.alloc, response);
+            },
+            error.AmbiguousTextIndex => blk: {
+                var response = try public_table_http.ambiguousTextIndexOwnedResponse(self.alloc);
+                defer response.deinit(self.alloc);
+                break :blk try contextualResponseFromPublicTable(self.alloc, response);
+            },
+            // A `${secret:...}` reference (a foreign source DSN) names no configured secret.
+            error.SecretNotFound => try contextualCodedErrorResponse(true, self.alloc, 404, "secret_not_found", "a ${secret:...} reference in this request names a secret that no configured secret source holds", false),
             error.ReembedBudgetExceeded => try contextualCodedErrorResponse(true, self.alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
             error.ReembedSetupRetry => try contextualCodedErrorResponse(true, self.alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
             error.IncompletePublishedSnapshot => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),
@@ -35276,6 +35362,9 @@ pub fn normalizeQueryOperationalError(err: anyerror) ?anyerror {
 
 fn normalizePublicQueryParseError(err: anyerror) anyerror {
     if (err == error.QueryIndexNotFound or
+        err == error.SemanticIndexRequired or
+        err == error.AmbiguousSemanticIndex or
+        err == error.AmbiguousTextIndex or
         err == error.EmbeddingIndexNotFound or
         err == error.ModelNotFound or
         err == error.OutOfMemory or

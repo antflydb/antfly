@@ -1682,6 +1682,14 @@ fn approximateSortPageDiagnosticField(req: types.SearchRequest) []const u8 {
     return "*";
 }
 
+/// `_score` descending, optionally followed by `_id` ascending: the order a
+/// top-k by score already defines, with ties broken by id.
+fn orderIsScoreOnly(order_by: []const types.SortField) bool {
+    if (order_by.len == 0 or order_by.len > 2) return false;
+    if (!sortFieldIsScore(order_by[0]) or !order_by[0].desc) return false;
+    return order_by.len == 1 or (sortFieldIsId(order_by[1]) and !order_by[1].desc);
+}
+
 fn sortFieldIsId(field: types.SortField) bool {
     return std.mem.eql(u8, field.field, "_id");
 }
@@ -1914,6 +1922,10 @@ fn appendGraphRetrieverSets(
             },
             else => {},
         }
+        // Reached nodes take the retriever's `score`, seeded by the start list.
+        const scoring = try @import("../../../api/traverse_score.zig").NodeScoring.create(alloc, retriever.score_json, start.hits);
+        defer scoring.destroy(alloc);
+        query.retriever_score = scoring.callback();
         var result = try search_graph(executor.ctx, alloc, graph_req, query, start.hits);
         errdefer result.deinit();
         var kept = std.ArrayListUnmanaged(types.SearchHit).empty;
@@ -1931,7 +1943,6 @@ fn appendGraphRetrieverSets(
                 hit.deinit(result.alloc);
                 continue;
             }
-            hit.score = 1.0 / (1.0 + @max(hit.score orelse 0, 0));
             kept.appendAssumeCapacity(hit.*);
         }
         // Every hit moved into `kept` or was released; retire the old array.
@@ -8268,7 +8279,9 @@ fn decorateSortHitAlloc(
         keys_initialized += 1;
         try appendSortValueJson(alloc, &values, plan, field.field, sort_value);
     }
-    owned_hit.sort_values = try values.toOwnedSlice(alloc);
+    const sort_values = try values.toOwnedSlice(alloc);
+    types.freeJsonValues(alloc, owned_hit.sort_values);
+    owned_hit.sort_values = sort_values;
     return .{ .hit = owned_hit, .keys = keys };
 }
 
@@ -8329,14 +8342,14 @@ fn sortAndPageSearchResultInPlace(
     observeSortCandidateSource(if (collect_sort_profile) &profile else null, "existing_hits");
     const alloc = result.alloc;
     const input_hits = result.hits;
-    result.hits = &.{};
-    const window_capacity = sortWindowCapacity(effective_req);
+    const window_capacity = @min(input_hits.len, sortWindowCapacity(effective_req));
     if (collect_sort_profile) profile.window_capacity = window_capacity;
     const keep_previous_page = effective_req.search_before.len > 0;
     var window: []DecoratedSortHit = if (window_capacity > 0)
         try alloc.alloc(DecoratedSortHit, window_capacity)
     else
         &.{};
+    result.hits = &.{};
     var window_len: usize = 0;
     var processed_hits: usize = 0;
     var input_owned = true;
@@ -17805,6 +17818,15 @@ pub fn searchTextQuery(
     var execute_ns: u64 = 0;
     var hits_ns: u64 = 0;
     var postprocess_ns: u64 = 0;
+    // A score-only order (`_score` desc, optionally `_id` asc) needs no field
+    // values: order the scored candidates in memory and verify stored
+    // presence for the requested window, growing it when rows are missing,
+    // as the unordered top-k does, instead of for every candidate. Composed
+    // reciprocal-rank fusion orders each source this way.
+    var score_only_window = requires_field_sort and orderIsScoreOnly(effective_req.order_by) and
+        !chunk_backed and !group_chunk_parents and !effective_req.count_only and effective_req.limit != 0 and
+        effective_req.aggregations_json.len == 0 and effective_req.graph_queries.len == 0 and doc_predicate == null;
+    var score_window: u32 = @max(@as(u32, 16), (requested_visible_end +| 1) *| 2);
 
     while (true) {
         try checkSearchRequestDeadline(effective_req);
@@ -17933,6 +17955,20 @@ pub fn searchTextQuery(
         if (collect_score_timing) hits_ns += platform_time.monotonicNs() - hits_start_ns;
 
         owns_hits = false;
+        var skipped_score_candidates = false;
+        var score_window_full = false;
+        if (score_only_window) {
+            // Consumes `hits`: the cursor applies, then the window is kept.
+            var window: types.SearchResult = .{ .alloc = alloc, .hits = hits, .total_hits = result.total_hits, .graph_results = &.{} };
+            errdefer window.deinit();
+            var window_req = effective_req;
+            window_req.offset = 0;
+            window_req.limit = score_window;
+            try sortAndPageSearchResultInPlace(&window, window_req, executor.ctx, executor.load_stored, field_sort_plan, null);
+            skipped_score_candidates = window.hits.len < hits.len;
+            score_window_full = window.hits.len >= score_window;
+            hits = window.hits;
+        }
         const postprocess_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
         const exhaustive_candidate_window = candidate_limit >= full_candidate_limit and
             result.hits.len == @as(usize, result.total_hits);
@@ -17954,6 +17990,18 @@ pub fn searchTextQuery(
         if (collect_score_timing) postprocess_ns += platform_time.monotonicNs() - postprocess_start_ns;
 
         const visible_candidate_count: u32 = @intCast(@min(out.hits.len, @as(usize, std.math.maxInt(u32))));
+        if (skipped_score_candidates and out.hits.len < requested_visible_end) {
+            // A short page needs an exhaustion proof. Grow while the limit
+            // cut the window. If only the cursor cut it, verify the corpus
+            // once so the final page reports a consistent total.
+            out.deinit();
+            if (score_window_full) score_window = score_window *| 2 else score_only_window = false;
+            continue;
+        }
+        if (skipped_score_candidates) {
+            out.total_hits = visible_candidate_count;
+            out.total_hits_relation = .gte;
+        }
         const grouped_page_is_stable = group_chunk_parents and groupedResultHasStableRequestedPage(
             paging,
             out,
@@ -25956,6 +26004,11 @@ fn textQueryToSearchQueryWithValues(
     runtime_schema: ?runtime_schema_mod.TableSchema,
     values: ?*ValueExecution,
 ) anyerror!search_mod.SearchQuery {
+    if (try expandUnfedAllAlloc(alloc, text_query, runtime_schema)) |expanded| {
+        expanding_all = true;
+        defer expanding_all = false;
+        return textQueryToSearchQueryWithValues(alloc, expanded, text_analysis, runtime_schema, values);
+    }
     return switch (text_query) {
         .value => |spec| if (values) |execution| try execution.prepare(alloc, spec, text_analysis, runtime_schema) else return error.UnsupportedQueryRequest,
         .autocomplete => |query| blk: {
@@ -26120,6 +26173,92 @@ fn textQueryToSearchQueryWithValues(
     };
 }
 
+/// `_all` collects text a table's schema opts in (`x-antfly-include-in-all`);
+/// schemaless tables put every string there. When a declared schema feeds it
+/// nothing, a query on `_all` would match nothing, so it means what it does
+/// for a schemaless table: every declared text field. The expansion is a
+/// `should` over those fields plus the original `_all` clause, so an index
+/// that does hold `_all` postings (selected-field and member indexes) still
+/// matches. Nothing is reindexed; null leaves the query as written.
+/// Set while lowering an expansion: its own `_all` clause lowers as written.
+threadlocal var expanding_all = false;
+
+fn expandUnfedAllAlloc(alloc: Allocator, query: types.TextQuery, runtime_schema: ?runtime_schema_mod.TableSchema) !?types.TextQuery {
+    if (expanding_all) return null;
+    const field = switch (query) {
+        .match => |leaf| leaf.field,
+        .match_phrase => |leaf| leaf.field,
+        .prefix => |leaf| leaf.field,
+        .term => |leaf| leaf.field,
+        .fuzzy => |leaf| leaf.field,
+        .phrase => |leaf| leaf.field,
+        .multi_phrase => |leaf| leaf.field,
+        .wildcard => |leaf| leaf.field,
+        .regexp => |leaf| leaf.field,
+        else => return null,
+    };
+    if (!std.mem.eql(u8, field, "_all")) return null;
+    const schema = runtime_schema orelse return null;
+    if (!allFieldUnfed(schema)) return null;
+    var clauses: std.ArrayListUnmanaged(types.TextQuery) = .empty;
+    for (schema.full_text_documents) |document| for (document.fields) |text_field| {
+        // Roots only: companions (`.keyword`, `._2gram`, ...) never join `_all`.
+        if (!std.mem.eql(u8, text_field.emitted_name, text_field.path)) continue;
+        if (std.mem.eql(u8, text_field.emitted_name, "_all") or std.mem.eql(u8, text_field.analyzer, "keyword")) continue;
+        const duplicate = for (clauses.items) |prior| {
+            if (std.mem.eql(u8, textQueryField(prior), text_field.emitted_name)) break true;
+        } else false;
+        if (!duplicate) try clauses.append(alloc, withField(query, text_field.emitted_name));
+    };
+    if (clauses.items.len == 0) {
+        clauses.deinit(alloc);
+        return null;
+    }
+    try clauses.append(alloc, withField(query, "_all"));
+    return .{ .bool_query = .{ .should = try clauses.toOwnedSlice(alloc), .min_should = 1, .boost = textQueryBoost(query) } };
+}
+
+/// True when nothing in a declared schema writes into `_all` (see the
+/// document mapper's `_all` producers).
+fn allFieldUnfed(schema: runtime_schema_mod.TableSchema) bool {
+    if (!mapper_mod.runtimeHasSchemaDrivenText(schema)) return false;
+    for (schema.exact_fields) |exact| if (exact.mapping.include_in_all) return false;
+    for (schema.dynamic_templates) |template| if (template.mapping.include_in_all) return false;
+    for (schema.full_text_documents) |document| {
+        if (document.open_dynamic_paths.len != 0 or document.infer_type_dynamic_paths.len != 0) return false;
+        for (document.fields) |text_field| if (text_field.include_in_all) return false;
+        for (document.dynamic_rules) |rule| for (rule.variants) |variant| if (variant.include_in_all) return false;
+    }
+    return true;
+}
+
+fn textQueryField(query: types.TextQuery) []const u8 {
+    return switch (query) {
+        inline .match, .match_phrase, .prefix, .term, .fuzzy, .phrase, .multi_phrase, .wildcard, .regexp => |leaf| leaf.field,
+        else => "",
+    };
+}
+
+fn textQueryBoost(query: types.TextQuery) f32 {
+    return switch (query) {
+        inline .match, .match_phrase, .prefix, .term, .fuzzy, .phrase, .multi_phrase, .wildcard, .regexp => |leaf| leaf.boost,
+        else => 1,
+    };
+}
+
+/// The same leaf on another field; the outer `should` carries its boost.
+fn withField(query: types.TextQuery, field: []const u8) types.TextQuery {
+    var copy = query;
+    switch (copy) {
+        inline .match, .match_phrase, .prefix, .term, .fuzzy, .phrase, .multi_phrase, .wildcard, .regexp => |*leaf| {
+            leaf.field = field;
+            leaf.boost = 1;
+        },
+        else => unreachable,
+    }
+    return copy;
+}
+
 // A missing clause means analysis removed its entire text. Keep actual
 // match-none queries and terms with no postings in the Boolean expression.
 fn lowerQueryStringClause(
@@ -26164,6 +26303,12 @@ fn lowerQueryStringClause(
         } };
     }
 
+    // Expand before pruning so each field's clause is pruned by its own analysis.
+    if (try expandUnfedAllAlloc(alloc, query, runtime_schema)) |expanded| {
+        expanding_all = true;
+        defer expanding_all = false;
+        return lowerQueryStringClause(alloc, expanded, text_analysis, runtime_schema);
+    }
     var lowered = try textQueryToSearchQuery(alloc, query, text_analysis, runtime_schema);
     switch (lowered) {
         inline .match, .phrase => |*clause| {
@@ -28117,6 +28262,45 @@ test "resolveSearchEffort maps effort to leaf-aware HBC width" {
     try std.testing.expectEqual(@as(usize, 6), resolveRerankFactor(0.0));
     try std.testing.expectEqual(@as(usize, 9), resolveRerankFactor(default_balanced_search_effort));
     try std.testing.expectEqual(@as(usize, 12), resolveRerankFactor(1.0));
+}
+
+test "text on _all searches declared text fields when the schema feeds _all nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const text_analysis: introducer_mod.TextAnalysisConfig = .{};
+    const fields = [_]runtime_schema_mod.FullTextField{
+        .{ .path = "body", .emitted_name = "body", .analyzer = "standard" },
+        .{ .path = "body", .emitted_name = "body.keyword", .analyzer = "keyword" },
+        .{ .path = "title", .emitted_name = "title", .analyzer = "standard" },
+        .{ .path = "sku", .emitted_name = "sku", .analyzer = "keyword" },
+    };
+    const documents = [_]runtime_schema_mod.FullTextDocument{.{ .name = "doc", .fields = &fields }};
+    const declared: runtime_schema_mod.TableSchema = .{ .full_text_documents = &documents };
+    const query: types.TextQuery = .{ .match = .{ .field = "_all", .text = "computer", .boost = 2 } };
+
+    const expanded = try textQueryToSearchQuery(alloc, query, text_analysis, declared);
+    try std.testing.expect(expanded == .bool_query);
+    const should = expanded.bool_query.should;
+    // Root text fields, then `_all` itself; companions and keyword roots are out.
+    try std.testing.expectEqual(@as(usize, 3), should.len);
+    try std.testing.expectEqualStrings("body", should[0].match.field);
+    try std.testing.expectEqualStrings("title", should[1].match.field);
+    try std.testing.expectEqualStrings("_all", should[2].match.field);
+    try std.testing.expectEqual(@as(f32, 2), expanded.bool_query.boost);
+    try std.testing.expectEqual(@as(f32, 1), should[0].match.boost);
+
+    // A schema that opts fields into `_all`, and schemaless tables, keep `_all`.
+    var opted_fields = fields;
+    opted_fields[0].include_in_all = true;
+    const opted_documents = [_]runtime_schema_mod.FullTextDocument{.{ .name = "doc", .fields = &opted_fields }};
+    const opted = try textQueryToSearchQuery(alloc, query, text_analysis, .{ .full_text_documents = &opted_documents });
+    try std.testing.expectEqualStrings("_all", opted.match.field);
+    const schemaless = try textQueryToSearchQuery(alloc, query, text_analysis, null);
+    try std.testing.expectEqualStrings("_all", schemaless.match.field);
+    // Named fields are never rewritten.
+    const named = try textQueryToSearchQuery(alloc, .{ .match = .{ .field = "body", .text = "x" } }, text_analysis, declared);
+    try std.testing.expectEqualStrings("body", named.match.field);
 }
 
 test "multi_match bool_prefix index prefix uses trailing shingle window" {
@@ -32308,6 +32492,12 @@ test "score sort uses hit score and implicit id cursor" {
     defer first_page.deinit();
 
     const order_by = [_]types.SortField{.{ .field = "_score", .desc = true }};
+    try sortAndPageSearchResultInPlace(&first_page, .{
+        .order_by = &order_by,
+        .include_stored = false,
+        .limit = 2,
+    }, null, testUnexpectedLoadStoredCallback, .{ .kind = .score_top_k }, null);
+
     try sortAndPageSearchResultInPlace(&first_page, .{
         .order_by = &order_by,
         .include_stored = false,
