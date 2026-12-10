@@ -8700,9 +8700,21 @@ pub const DataServer = struct {
         return server.executeContextStatement(a, owner_table_id, request);
     }
 
-    fn contextParseQuery(_: *anyopaque, a: std.mem.Allocator, table_name: []const u8, body: []const u8) anyerror!antfly.db.types.SearchRequest {
-        // Arena-owned: the parsed request lives as long as `a`.
-        const owned = try @import("antfly_local_sources").api_query_contract.parseQueryRequest(a, null, table_name, body);
+    fn contextParseQuery(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, body: []const u8) anyerror!antfly.db.types.SearchRequest {
+        // Arena-owned: the parsed request lives as long as `a`. Context
+        // requests take the same stage shape as `/query`, so lower it first.
+        const contract = @import("antfly_local_sources").api_query_contract;
+        const selection = @import("antfly_local_sources").api_index_selection;
+        const lowered = (try contract.lowerPublicQueryShapeAlloc(a, body)) orelse body;
+        const bound = if (try selection.mentionsAuto(a, lowered)) blk: {
+            const table = antfly.public_api.context_host.findByName(try contextTables(ptr, a), table_name) orelse return error.ContextSourceTableUnavailable;
+            break :blk switch (try selection.bindRequest(a, a, table.indexes_json, lowered)) {
+                .body => |request| request,
+                .none => return error.SemanticIndexRequired,
+                .ambiguous => return error.AmbiguousSemanticIndex,
+            };
+        } else lowered;
+        const owned = try contract.parseQueryRequest(a, null, table_name, bound);
         return owned.req;
     }
 

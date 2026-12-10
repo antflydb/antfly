@@ -1,0 +1,101 @@
+{
+  "native_sha256": "56f3648b9cfc757f527696722c10d6f6e93d15b9ff6794805883e5ad49615542",
+  "fork_sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6",
+  "projector_sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+  "checkpoint_verification_receipt": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+  "scope": "Public Antfly and pinned fork with same Wolfspider BF16 decoder and projector. Each process receives the raw file. The fork receives the frozen expanded prompt IDs. Warm sequential checkpoint read precedes each timed fresh process. Native emits frozen IDs and each arm must return the correct answer with one commit.",
+  "runs": [
+    {
+      "case": "invoice",
+      "engine": "native",
+      "rotation": 0,
+      "code": 0,
+      "warm_s": 43.9376381249167,
+      "fresh_s": 159.35733304196037,
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+      "prompt_tokens": 287,
+      "process_memory_bytes": {
+        "maximum_resident_set_size": 8715485184,
+        "peak_memory_footprint": 14283351856
+      },
+      "native_timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10332590320,
+        "peak_process_rss_bytes": 8715485184,
+        "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 287,
+        "output_tokens": 15,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 21426446000,
+        "media_projection_ns": 6924842000,
+        "prompt_prefill_ns": 55799676000,
+        "refinement_ns": 81793644000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 137594349000,
+        "total_ns": 159020795000,
+        "first_commit_ns": 159019942000,
+        "first_commit_monotonic_ns": 1871371720944000,
+        "first_visible_ns": 159020554000
+      },
+      "first_commit_s": 159.019942,
+      "output_tokens": 15,
+      "passes": 2,
+      "exact_prompt": true,
+      "exact_output": true,
+      "output_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+      "correct": true
+    },
+    {
+      "case": "invoice",
+      "engine": "fork",
+      "rotation": 0,
+      "code": 0,
+      "warm_s": 51.640847749775276,
+      "fresh_s": 610.2640055830125,
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+      "prompt_tokens": 287,
+      "ready_s": 100.77132270787843,
+      "process_memory_bytes": {
+        "maximum_resident_set_size": 30466867200,
+        "peak_memory_footprint": 6731375704
+      },
+      "stats": {
+        "prompt_n": "287",
+        "predicted_n": "15",
+        "prompt_prepare_ms": "0.702",
+        "wall_ms": "508843.661",
+        "decode_ms": "508841.575",
+        "blocks": "1",
+        "steps": "4",
+        "canvas": "256",
+        "n_ctx": "1024"
+      },
+      "first_commit_s": 609.613206082955,
+      "output_tokens": 15,
+      "passes": 4,
+      "correct": true
+    },
+    {
+      "case": "invoice",
+      "engine": "fork",
+      "rotation": 1,
+      "code": -15,
+      "warm_s": 45.20488716685213,
+      "fresh_s": 1501.0193548339885,
+      "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+      "prompt_tokens": 287,
+      "ready_s": 969.2948508751579,
+      "process_memory_bytes": {}
+    }
+  ],
+  "followup": {
+    "invoice": true
+  },
+  "conditions": "The fork requested 14 offloaded layers. Both completed invoice comparisons ran native first. A reversed-order fork attempt exceeded the 1,500 s cutoff before its first commit."
+}

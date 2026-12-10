@@ -1,10 +1,10 @@
 # Native Qwen4 CUDA generation
 
-The production inference server and standalone qualification runner share a decoder that runs one sequence of the Qwen4-35B-A3B Q4_K_M release on NVIDIA GB10 (SM121a). Zig loads GGUF tensors, captures the prefill and decode graphs, and returns greedy tokens. The graphs use Antfly's shipped stream-mixing and D256 attention PTX, CUDA C++ kernels for the remaining operations, and cuBLAS for dense projections. Both entry points call the same GGUF loader and graph implementation.
+The production inference server and resident qualification runner share the Qwen4-35B-A3B CUDA graph on NVIDIA GB10 (SM121a). Zig loads either the Q4_K_M GGUF or the RadixArk ModelOpt NVFP4 text weights, captures prefill and decode, and returns greedy tokens. The graphs use Antfly's shipped stream-mixing and D256 attention PTX, CUDA C++ kernels for the remaining operations, and cuBLAS for dense projections.
 
-The decoder accepts up to 2,048 input and decode positions combined. The first prediction comes from prefill, so a 2,048-token prompt can produce one new token and a 2,000-token prompt can produce 49. This limit follows the released checkpoint's 2,048-cell attention selection budget. Every causal key is eligible within that budget. Chat, serving and standalone generation accept any positive output allowance that fits the combined position limit. Reasoning tokens count toward that allowance.
+The default F16 path accepts up to 2,048 input and decode positions combined. The first prediction comes from prefill, so a 2,048-token prompt can produce one new token and a 2,000-token prompt can produce 49. This limit follows the released checkpoint's 2,048-cell attention selection budget. Every causal key is eligible within that budget. The optional retain-all FP8 path in chat and serving uses the checkpoint's indexer to select blocks through 32,768 positions. Each path accepts any positive output allowance that fits its combined position limit. Reasoning tokens count toward that allowance.
 
-Prefill above 128 prompt tokens uses the existing 64-row D256 tile with FP16 queries, keys, values and probability tiles, and FP32 accumulation. The runner repeats both KV heads to match the tile's four-query-head groups. Decode retains the original token-order FP32 accumulation and distributes key scoring across blocks for histories with at least 512 allocated positions.
+F16 prefill above 128 prompt tokens uses the existing 64-row D256 tile with FP16 queries, keys, values and probability tiles, and FP32 accumulation. The runner repeats both KV heads to match the tile's four-query-head groups. Decode retains the original token-order FP32 accumulation and distributes key scoring across blocks for histories with at least 512 allocated positions.
 
 ## Build and generate
 
@@ -18,6 +18,61 @@ python3 "$runner/run.py" build
 python3 "$runner/run.py" generate --model "$MODEL" --tokenizer "$TOKENIZER" \
   --template "$TEMPLATE" --question "What is the capital of Japan?" --max-new-tokens 16
 ```
+
+## ModelOpt NVFP4 weights
+
+Pull the pinned RadixArk checkpoint into the models directory used by chat or the HTTP worker. The managed installation includes the 11 weight shards, their index, the configuration and the compatibility tokenizer at `tokenizer-compat/tokenizer.json`. [Checkpoint and precision details](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/b5e5f103d0413640b83981af5b9cb932fd0e6d53)
+
+```sh
+model=RadixArk/Qwen4-35B-A3B-NVFP4
+revision=b5e5f103d0413640b83981af5b9cb932fd0e6d53
+ref="$model:safetensors@$revision"
+MODEL_DIR="$MODELS_DIR/$model/safetensors@$revision"
+antfly inference pull "$ref" --models-dir "$MODELS_DIR"
+antfly inference chat "$ref" --models-dir "$MODELS_DIR" --backend cuda --temperature 0 --reasoning-effort off
+```
+
+The inference-only package accepts the same chat arguments via `zig/zig-out/bin/antfly-inference chat`. The first model load took about 96 seconds on the qualification GB10, including weight upload and expert tiling. Subsequent turns reuse the resident weights.
+
+For a running native HTTP worker, use the same model ID for either cache precision.
+
+```sh
+curl --fail-with-body http://127.0.0.1:8090/ai/v1/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"RadixArk/Qwen4-35B-A3B-NVFP4","backend":"cuda","cache_dtype":"fp8","messages":[{"role":"user","content":"What is the capital of Japan?"}],"max_tokens":16,"temperature":0,"reasoning_effort":"off"}'
+```
+
+The loader interleaves each bank of packed E2M1 expert weights and its E4M3 block scales for the Blackwell `m16n8k64` instruction. During prefill, the worker groups routes to the same expert with a histogram and scatter. Packets of 48–767 tokens group eight routes and compute 16 output columns per block. At 768 tokens and above, the worker groups 64 routes and computes 32 output columns per block. Gate, up and down share the route table. Each projection applies its own checkpoint calibration and uses the same four-way split-K reduction. Prefills shorter than 48 tokens use the single-route projection and submit directly on the request stream. Larger prefills and repeated decode steps use captured graphs. Independent decode lanes also use the single-route projection.
+
+Long NVFP4 requests using retain-all FP8 KV can group up to 2,048 prompt tokens per packet when the request scratch budget admits it. Under memory pressure the worker uses 256. Requests above 2,048 prompt tokens wait for their prefill turn before reserving scratch. After the first prediction, the worker releases the prefill allocation and keeps only the scratch required for batched decode. The dense cuBLAS projections retain their 256-row geometry in both schedules, including the original final-packet boundary.
+
+The dense trunk and shared experts use their BF16 weights. For the vocabulary head and selected 2,048-wide projections, the loader packs the BF16 exponent bits when that reduces storage. Each 256-weight tile can encode a local exponent range. Outlier tiles retain the original BF16 values. Decode consumes the packed representation directly for one to four rows. Prefill restores those weights in stream-local scratch for cuBLAS. For two to four independent requests the shared-expert projection reads each weight once and follows the serial GB10 cuBLAS accumulation order. PLE reads the FP8 n-gram table with its checkpoint scale. KV precision remains selectable per request.
+
+To reproduce the GPU projection checks with PyTorch and safetensors installed, run from the repository root. The Zig generator verifies the standalone CUDA catalog. The NVCC 13.0.88 check rebuilds the profile and compares its bytes with the checked-in PTX. The GPU check compares the published experts with an independent CPU reference.
+
+```sh
+(cd zig/pkg/inference && zig build tile-kernel-codegen -- --check)
+python3 zig/pkg/inference/scripts/regen_cuda_standalone.py --family routed_block_scaled_matvec_sm120
+python3 zig/pkg/inference/scripts/regen_cuda_standalone.py --family dense_bf16_matvec
+python3 zig/pkg/inference/scripts/qwen4/check_nvfp4.py --model "$MODEL_DIR"
+```
+
+To check serial and concurrent greedy decode on the running worker, use the four-request serving regression.
+
+```sh
+python3 zig/pkg/inference/scripts/qwen4/check_serving.py --decode-lanes --model RadixArk/Qwen4-35B-A3B-NVFP4
+```
+
+To replay the matched GB10 HTTP workloads, run each engine on the GPU separately. Serve the same model revision and compatibility tokenizer with the n-gram embeddings on-device, four decode lanes, FP8 KV, a 32,768-position limit and greedy sampling. Disable prefix caching and speculative decoding. The seed reproduces each short and long prompt on both engines. The benchmark records time to first visible text, 512-token single-stream decode, and four-client throughput including prefill.
+
+```sh
+bench=zig/pkg/inference/scripts/qwen4/benchmark_serving.py
+model=RadixArk/Qwen4-35B-A3B-NVFP4
+python3 "$bench" --engine native --model "$model" --runs 3 --prompt-seed qwen4-nvfp4-gb10
+python3 "$bench" --engine vllm --model "$model" --runs 3 --prompt-seed qwen4-nvfp4-gb10
+```
+
+To include four simultaneous 9K prompts, start the native worker with `--max-work-units 96` and add `--concurrent-long` to both benchmark commands. Both engines receive the same four seeded prompts. Each concurrent reply is checked against its serial replay.
 
 ## Reasoning effort
 
@@ -44,7 +99,17 @@ curl --fail-with-body http://127.0.0.1:8090/ai/v1/generate \
   -d '{"model":"qwen/Qwen4-35B-A3B-Q4_K_M","backend":"cuda","messages":[{"role":"user","content":"What is the capital of Japan?"}],"max_tokens":16,"temperature":0}'
 ```
 
-This route keeps one copy of the weights resident and admits one active sequence per model. It serves greedy text responses at all four effort levels and supports streaming. Messages containing literal reserved control tokens receive a request error. Use `python3 "$runner/check_serving.py" --model qwen/Qwen4-35B-A3B-Q4_K_M COMPARISON_DIR...` to compare single, streamed, batched, and concurrent HTTP responses, exact token counts, and context-limit handling against the saved long-prompt CLI comparisons below.
+This route shares one copy of the weights across up to four active sequences per model. Each sequence exclusively holds a CUDA stream and cuBLAS workspace through completion or cancellation. The four 32 MiB workspaces enter model-load admission. Each request separately reserves its KV and scratch memory. The server’s concurrent request limit can reduce the number of active sequences.
+
+When two to four requests are ready to decode, one CUDA graph runs a token
+for each across all 40 layers. Attention projections, stream mixing, experts
+and the vocabulary head operate on packed rows in the first request’s scratch.
+Each request retains its own KV cache, recurrent state, position and token
+selection. The serving worker recaptures the graph when the participating
+requests change. A single request, a fitted cache, or a request with fewer
+than five scratch rows uses its single-sequence graph.
+
+The worker serves greedy text responses at all four effort levels and supports streaming. Messages containing literal reserved control tokens receive a request error. Use `python3 "$runner/check_serving.py" --model qwen/Qwen4-35B-A3B-Q4_K_M COMPARISON_DIR...` to compare single, streamed, batched, and concurrent HTTP responses, exact token counts, and context-limit handling against the saved long-prompt CLI comparisons below.
 
 The HTTP executable embeds `src/ops/cuda/hybrid_decode_sm121a.cubin`. Regenerate it from the inference package directory with the following command.
 
@@ -53,13 +118,35 @@ nvcc -O3 --cubin -arch=sm_121a -std=c++17 src/ops/cuda/kernels/hybrid_decode.cu 
   -o src/ops/cuda/hybrid_decode_sm121a.cubin
 ```
 
+### Retain-all FP8 cache
+
+Run local chat on GB10 with the FP8 cache.
+
+```sh
+antfly inference chat "$MODEL_DIR" --backend cuda --cache-dtype fp8 --max-context 32768
+```
+
+For the native HTTP API, send `"cache_dtype":"fp8"` on `/ai/v1/generate`.
+The dense F16 default supports 2,048 positions. For the FP8 storage layout,
+learned indexer and qualification, see the
+[retain-all cache](../../../../../docs/design/inference/native-kv-compaction.md#qwen4-retain-all-fp8-cuda-cache).
+
 ## Verify and benchmark
 
-The kernel check covers full and partial expert groups, recurrent state across every timestep, and an 8:1 grouped-query layout, partial tiles, output gating, and the split decode schedule. It compares sampled causal rows to a NumPy float64 calculation and checks the full decode output against the scalar GPU path.
+The kernel check covers full and partial expert groups, routed and shared outputs for two to four independent requests, recurrent state across every timestep, an 8:1 grouped-query layout, partial tiles, output gating, and the split decode schedule. It compares sampled causal rows to a NumPy float64 calculation and checks the full decode output against the scalar GPU path.
 
 ```sh
 OPENBLAS_NUM_THREADS=1 python3 zig/pkg/inference/scripts/check_cuda_qwen4_decoder.py
 ```
+
+Use `--cubin zig/pkg/inference/src/ops/cuda/hybrid_decode_sm121a.cubin` to
+check the production image. Pass `--scalar-cubin BASELINE.cubin` to compare
+the projections and recurrence against a frozen build. The 256-row expert
+fixture spans multiple groups of 128 descriptors and checks the production K
+splits against both the frozen output and GGML dequantization.
+The `qualify-resident-decode batch qwen4 MODEL_DIR PROMPT_FILE OUTPUT_TOKENS LANES`
+command checks complete token IDs from two to four overlapping generations
+against each request decoded serially.
 
 For the end-to-end comparison, set `LLAMA_SOURCE` to a llama.cpp checkout at `72a780e6a6b5e64aee96379f67765760003d7948` and `LLAMA_BUILD` to its build directory. Build the CUDA shared libraries as follows.
 
@@ -79,6 +166,266 @@ done
 Each fixture places a different retrieval code before a station log, then asks for the code and a summary. Both tokenizers must produce identical IDs. The harness records the full greedy continuation from each engine and native predictions conditioned on llama.cpp's token history. With the default 16 decode steps, it checks the retrieval code in both free-running outputs. Use `--rendered-prompt FILE` for other workloads and `--llama-ubatch N` to measure a different physical microbatch on the reference engine.
 
 Each process warms up once and measures seven trials. Prefill includes synchronization, greedy selection and the first token readback. Model loading, tokenizer work, graph capture and state reset are outside the timed region. The harness excludes trials with observed GPU contention and requires at least five clean trials. The printed results directory contains the rendered prompt, token IDs, per-trial timings and `summary.json`.
+
+### Long prompts and concurrent HTTP requests
+
+With the production server running, measure single-stream decode, four concurrent
+clients and time to first response text on fresh 9K-token prompts.
+
+```sh
+python3 zig/pkg/inference/scripts/qwen4/benchmark_serving.py --runs 3
+```
+
+The harness warms the model and requests 512 output tokens per essay by default.
+Use `--essay-tokens 1024` for longer generations. Each concurrent response
+must match its serial counterpart in text, prompt length and output length. It records every
+four-client wave in `four_runs` and the median in `four_median_aggregate_tok_s`. The
+four-client rate includes prefill and uses the elapsed time for all four
+responses. The 9K-token requests use a fresh prefix and a 32-token output cap.
+All measurements use the native FP8 KV cache, greedy decoding and thinking off.
+The workload and decode timing convention follow the
+[public DGX Spark benchmark](https://github.com/tonyd2wild/Qwen4-35B-A3B-DGX-Spark/tree/main/bench).
+
+#### Grouped expert and recurrent decode on GB10
+
+Each of four clients streamed a distinct 67-token prompt through the native HTTP
+server with Q4_K_M weights, retain-all FP8 KV and greedy decoding. The baseline
+was a replay of the previous full-graph server on the same GB10. The 512-token
+comparison used a warmup, three solo essays and six four-client
+waves per build. The 1,024-token comparison used two four-client waves per
+build. A separate replay overlapped another GPU test in all six 512-token
+waves. The reported replay accepted waves only when the one-second utilization
+samples showed no outside GPU work. Both timed baseline workloads also
+passed this check. Throughput includes prefill and runs through completion
+of the last stream.
+
+| Measurement | Previous native | Tuned native | Published vLLM |
+| --- | ---: | ---: | ---: |
+| Four clients × 512 output tokens, aggregate tokens/s | 125.1 | 142.1 | 140.9 |
+| Four clients × 1,024 output tokens, aggregate tokens/s | 124.6 | 138.0 | — |
+| Four clients × 512, wall time for all streams | 16.37 s | 14.42 s | 14.53 s |
+| Four clients × 512, last client to receive text | 0.42 s | 0.47 s | 0.20 s |
+| Solo 512-token decode, tokens/s | 64.4 | 64.0 | 48.1 |
+
+The six tuned 512-token waves delivered 147.7, 141.7, 138.0, 138.0, 146.4
+and 142.4 output tokens/s. Four exceeded the published vLLM figure. The native median was 13.6% higher
+than the frozen native server, and 0.8% higher than the published result.
+The vLLM result is one four-client wave on another GB10 with NVFP4 weights,
+temperature 0.7 and one MTP speculative token. Before the long-prompt prefill changes, serial 9K prompts on the native
+server took 5.11 s to first text (median of three). See the updated
+[long-prompt measurements](#long-prompt-fp8-prefill-on-gb10).
+The published warm vLLM trials took 1.76 and 1.79 s.
+[vLLM measurements](https://github.com/tonyd2wild/Qwen4-35B-A3B-DGX-Spark/blob/main/bench/results/ab_vllm_nvfp4_mtp1.json)
+
+Across 4,920 captured routing decisions for four requests, the 32 routed slots
+selected 21.5 distinct experts on average. Blocks now unpack weights once for
+up to four consumers and stride over the active experts. Sixteen CUDA lanes
+evaluate each quantization block in the scalar reduction order. In the
+46-step full-model traces, gate/up fell from 8.59 to 5.32 ms per four-token
+step, and the two down projections together fell from 4.67 to 2.95 ms.
+Building the groups took 0.05 ms per step across all 40 layers. Sorting jobs
+by expert still loaded weights separately for each job and measured 128 µs
+for gate/up, versus 122 µs when the block shared weights in the initial trial.
+
+Packing the recurrent activations cut the graph from 1,745 to 1,355 kernel
+launches per four-token step. Each request keeps its own position, four-tap
+convolution history and recurrent matrix. The grouped-expert build alone
+measured 5.81 ms for gate/up across 44 four-request steps. It delivered
+140.0 tokens/s at 512 output tokens and 140.3 at 1,024. Adding recurrent
+batching raised the 512-token median to 142.1 and lowered the two-wave
+1,024-token median to 138.0.
+
+Every 512- and 1,024-token stream matched the frozen serial output for its
+prompt. Batched logits and expert outputs matched the frozen scalar kernels
+bit for bit at two, three and four rows, including disjoint and overlapping
+routes. Recurrent matrices and convolution rings matched across partial,
+wrapped and unequal positions. CUDA memcheck, racecheck and synccheck were
+clean. The real-model token-ID check matched all 1,024 short-prompt and
+768 indexed long-prompt IDs.
+
+#### Earlier full-graph rollout
+
+The local before/after comparison used the same GB10, the same Q4_K_M
+checkpoint, retain-all FP8 KV, greedy decoding and thinking off.
+Each build ran six waves in two blocks of three. Both blocks started with a warmup.
+The second also ran three solo essays before timing the concurrent work.
+Each wave streamed 512 tokens to each of four clients with distinct 67-token
+prompts. The published vLLM run used a separate GB10, RadixArk NVFP4 weights,
+temperature 0.7 and one MTP speculative token. [vLLM raw measurements](https://github.com/tonyd2wild/Qwen4-35B-A3B-DGX-Spark/blob/main/bench/results/ab_vllm_nvfp4_mtp1.json)
+
+| Four-client measurement, median of six local waves | Shared output head | Full decode graph | Published vLLM |
+| --- | ---: | ---: | ---: |
+| Aggregate output tokens/s, including prefill | 95.0 | 123.7 | 140.9 |
+| Wall time for all 2,048 output tokens | 21.56 s | 16.55 s | 14.53 s |
+| Last client to receive text | 0.46 s | 0.49 s | 0.20 s |
+
+The full-graph runs measured 123.7, 123.4, 121.6, 126.3, 127.0, 123.8 output tokens/s.
+At two and three clients the same worker delivered 93.4 and
+114.2 aggregate tokens/s in one wave each. A single essay
+decoded at 62.5 tokens/s, compared to
+64.5 on a replay of the frozen server (medians of three). On three serial
+9K prompts, median time to first text was 5.14 s. The
+published vLLM figures for single-client decode and 9K time to first text were
+48.1 tokens/s and 1.77 s, respectively.
+
+All four concurrent essays reproduced their frozen serial text. Additional
+production checks covered mixed F16 and FP8 caches, different reasoning
+efforts, client disconnects, and slot reuse while other clients kept decoding.
+The native token-ID check matched 1,024 of 1,024 tokens on short prompts and
+768 of 768 on 2,628-token prompts with the FP8 indexer active.
+
+To run four simultaneous 9K prompts, start the server with
+`--max-work-units 96` and pass `--concurrent-long` to the benchmark.
+Each of these 40 KB requests costs 21 work units. With the default
+32-unit budget, one request succeeded and three received retryable HTTP 503
+responses. With 96 units, the full-graph worker served all four and reproduced
+their serial outputs. Measured from simultaneous arrival, their first text
+arrived after 5.1, 10.5, 16.0 and 21.5 s. In the earlier prefill scheduling
+comparison, allowing all four long prefills to overlap had put the median
+client at 21.3 s and completed the wave in 22.65 s. The FIFO
+hands the GPU to the next long prompt after the previous prefill produces
+its first token. Decode and short prefills continue on separate streams.
+
+In the projection tuning trial, vectorized inputs reduced the four-row BF16
+projection at width 8,192 from 30.6 to 22.8 µs for 260 outputs. The width-256
+projection to 8,192 outputs fell from 27.0 to 21.8 µs. The production
+entrypoints measured 23.1 and 21.1 µs in a subsequent replay, and the
+four-row Q6_K vocabulary projection took 2.19 ms. The packed BF16, Q4_K and Q6_K
+projections matched frozen scalar outputs bit for bit at two, three and four rows. CUDA memcheck and
+racecheck reported zero errors or hazards in those comparisons.
+The scalar BF16, Q4_K and Q6_K projections each use 40 registers, matching the frozen
+server. Combining the scalar and batched schedules in one entrypoint had
+increased the Q6_K projection to 54 registers and reduced single-client
+decode to 60.0 tokens/s. Giving the scalar vocabulary head its own
+entrypoint brought it back to 1.84 ms from 2.15 ms.
+
+A separate expert projection sweep varied warps per output and threads per
+block. Gate times ranged from 173–195 µs against 183 µs for the existing
+schedule. The best Q6_K down projection was within 1 µs of the existing
+121 µs schedule. That version retained the original expert reduction geometry.
+
+In the profiled 9K prefill, grouped attention took 0.67 s of GPU time across
+the ten global attention layers, down from 2.01 s. Routed Q4_K and Q6_K
+expert projections took 1.75 s. A 1,024-row trial changed the first greedy
+token. Retaining 256-row projection tiles inside that larger chunk restored
+the first token but required about four times the prefill scratch and measured
+5.40 s on the 9,004-token control. Paired eight-token expert tiles and fixed
+projection shapes gave mixed results in isolated expert timings. That trial kept
+256-row chunks and the original routed prefill schedule.
+
+### Long-prompt FP8 prefill on GB10
+
+The native server processes 256 prompt tokens per full packet. For routed
+Q4_K and Q6_K projections, neighboring CUDA blocks process the same output
+tile across successive expert groups. The recurrent kernel shares each
+query, key and gate pair across four value columns per warp. On continuing
+packets the final layer writes all KV rows, pooled index keys and rolling
+index state. Only the packet producing logits needs that layer’s attention
+output.
+
+In the final 9,004-token Nsight control, the 35 continuing packets spent
+1.47 s in routed projections, down from 1.71 s. Recurrence fell from 453 to
+336 ms, and retained attention fell from 664 to 592 ms. The graph launched
+315 attention kernels and retained all 350 KV writes. All 24 generated IDs
+matched the frozen build. The 256-row expert and recurrent kernels passed
+bitwise checks against the frozen image and independent numerical checks.
+CUDA memcheck, racecheck and synccheck passed. The SM121a image rebuilt
+byte for byte from source.
+
+A trial interleaved eight adjacent queries in FP8 attention and unrolled
+value accumulation. It reduced prefill time in isolation, but shared the
+compiled kernel with single-token decode. In the four-client traces that
+kernel averaged 47.1 µs per call, up from 14.7 µs. Restoring the original
+kernel brought it back to 14.8 µs. Its compiled instructions match the
+frozen image byte for byte.
+
+Processing more eight-token expert groups in a single warp gave a 5–7%
+gain at the production packet size on the sampled routing histogram. Staging
+recurrent queries and keys in shared memory also trailed the four-column
+register schedule. Cooperative softmax merging saved about 5% in its isolated
+kernel. The server retains the original merge.
+
+Warm HTTP time to first text (TTFT) was measured on one NVIDIA GB10 using
+driver 580.178.04, the same Q4_K_M weights, FP8 KV and index, greedy decoding
+and reasoning off. Each request had a fresh sequence and a 32-token output
+cap. Both builds received the same prompts. Runs with observed external GPU
+activity were excluded. The technical prose prompt used the first 24,000
+characters of `docs/architecture.mdx`. The other prompts used 60, 125, 252,
+560, 1,000 or 1,990 repetitions of the sentence in `benchmark_serving.py`,
+with a nonce at the start. Each time in the table is the median.
+
+| Prompt tokens | Runs per build | Frozen TTFT | Updated TTFT | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| 1,027–1,028 | 3 | 0.676 s | 0.623 s | 7.9% |
+| 2,067–2,068 | 3 | 1.236 s | 1.133 s | 8.4% |
+| 4,099–4,100 | 3 | 2.352 s | 2.133 s | 9.3% |
+| 5,749 (technical prose) | 2 | 3.769 s | 3.451 s | 8.4% |
+| 9,027–9,028 | 7 | 5.039 s | 4.572 s | 9.3% |
+| 16,068 | 2 | 8.949 s | 8.105 s | 9.4% |
+| 31,907–31,908 | 3 | 18.595 s | 16.734 s | 10.0% |
+
+With four simultaneous 9K prompts, the last client received text after
+19.43 s, down from 21.67 s. The full wave of four 32-token responses took
+19.94 s, down from 22.20 s. With four short prompts and 512 generated tokens
+per client, aggregate throughput was 137.3 tokens/s. The two frozen-server control
+sessions measured 146.1 and 142.4 tokens/s. Each session ran three waves per
+workload with a 96-unit admission budget. All 47 updated HTTP responses
+matched the frozen text, reasoning hashes and token counts. The four-client
+native check also reproduced all 2,048 serial token IDs. The 1,575-token F16
+control matched all 24 frozen output IDs.
+
+A separate short-prompt control alternated the two binaries after compilation
+finished. It ran two four-client waves per server start in frozen, updated,
+updated, frozen order. Median aggregate throughput across four waves per
+build was 131.9 tokens/s frozen and 133.0 updated. The ranges overlapped. The
+published vLLM 9K warm TTFT was 1.76–1.79 s on a separate GB10 with NVFP4
+weights and one speculative token.
+[Published vLLM benchmark](https://github.com/tonyd2wild/Qwen4-35B-A3B-DGX-Spark/blob/main/bench/results/ab_vllm_nvfp4_mtp1.json)
+
+### Warm FP8 attention on the merged serving path
+
+For a full 256-row packet, each warp reduces eight query-head scores against
+the same physical KV head. It exchanges half the heads with its partner at
+each of the first three reduction stages. Four lanes then finish each head.
+This takes nine warp shuffles for eight scores and preserves the five-stage
+FP32 addition order. Value accumulation still follows the selected key order.
+The compiled instructions for all 65 earlier CUDA entrypoints match the
+frozen image byte for byte.
+
+On GB10, the 9,004-token Nsight control launched the prefill attention
+kernel 315 times across 35 continuing packets. Those calls took 463 ms,
+down from 631 ms on the merged baseline. The summed GPU kernel time for
+those packets fell from 4.593 s to 4.399 s. Routed expert projections
+accounted for 1.55 s of the updated total.
+
+The HTTP comparison used Qwen4-35B-A3B Q4_K_M with the retain-all FP8
+cache on the same GB10. Both servers were built from main at
+`92f6283e9a` with the compaction work applied. Each server start warmed
+the model first. Matched prompts used fresh prefixes, greedy decoding and
+a 32-token cap. The 9K control ran in both binary orders. All admitted
+requests passed the competing-GPU-activity check.
+
+| Warm HTTP workload | Trials per build | Baseline median | Updated median |
+| --- | ---: | ---: | ---: |
+| 9,027–9,028 tokens, first text | 14 | 4.655 s | 4.528 s |
+| 9,036–9,037 tokens of documentation, first text | 3 | 5.555 s | 5.386 s |
+| 16,068 tokens, first text | 2 | 8.465 s | 8.041 s |
+| Four simultaneous 9K prompts, last client’s first text | 2 waves | 20.828 s | 19.685 s |
+
+All 43 paired HTTP responses matched the baseline text hashes and token
+counts. The 9,004-token native control matched all 24 output IDs, and a
+31,917-token document matched all 16. The independent FP8 oracle matched
+every split partial across the grouped and scalar schedules at short,
+split-boundary and first-sparse positions. CUDA memcheck, racecheck and
+synccheck passed. Four short clients generating 512 tokens each measured
+143.6 and 144.0 aggregate tokens/s across three waves per build.
+
+The 512- and 1,024-row trials preserved the 24-token greedy output when the
+projections kept their 256-row reduction geometry. In a separate resident
+replay, 512 rows saved about 2% over 256 rows at roughly twice the packet
+scratch. The Q4_K_M worker retains the 256-row packet. Prepacking the routed Q8
+activation fragments and fusing the residual update with RMS normalization
+also gave little or inconsistent benefit.
 
 ## GB10 measurements
 

@@ -9838,7 +9838,7 @@ fn validateDecisionRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchReq
 fn decisionCollectionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
     var copy = req;
     if (req.hasHitEvaluation()) {
-        copy.limit = req.evaluation_limit;
+        copy.limit = distributedSearchShardLimit(req);
         copy.offset = 0;
         copy.count_only = false;
     } else if (req.relationAggregationsNeedWindow() and req.reranker == null and req.pruner == null and req.graph_metric_rerank == null) {
@@ -21612,6 +21612,8 @@ fn consumerTests() type {
             hits.evaluation_graph = false;
             try std.testing.expectEqual(@as(u32, 20), decisionCollectionRequest(hits).limit);
             try std.testing.expectEqual(@as(u32, 0), distributedCoordinatorPaging(hits).offset);
+            hits.reranker = .{ .provider = .antfly, .field = "body", .candidate_count = 50 };
+            try std.testing.expectEqual(@as(u32, 50), decisionCollectionRequest(hits).limit);
         }
 
         test "distributed reranking widens retrieval and stays coordinator owned" {

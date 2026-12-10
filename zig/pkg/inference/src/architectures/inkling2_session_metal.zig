@@ -298,8 +298,9 @@ pub const TextPipeline = struct {
         reasoning: ?generation.TokenCallback = null,
     };
 
-    pub fn init(a: std.mem.Allocator, tokenizer: Tokenizer, control: Control, messages: []const generation.Message, config: generation.GenerationConfig, input_limit: ?usize, context_limit: u32, options: chat.ChatOptions) !TextPipeline {
+    pub fn init(a: std.mem.Allocator, tokenizer: Tokenizer, control: Control, messages: []const generation.Message, config: generation.GenerationConfig, input_limit: ?usize, context_limit: u32, chat_options: chat.ChatOptions) !TextPipeline {
         try control.check();
+        const options = try chat_options.withRequestEffort(config.reasoning_effort);
         _ = try requestCacheFormat(config);
         const prompt = try chat.Prompt.init(a, tokenizer, messages, options, config.enable_thinking);
         errdefer prompt.deinit(a);
@@ -527,6 +528,10 @@ pub const ServingPipeline = struct {
     reasoning_callback: ?generation.TokenCallback = null,
     continue_ctx: ?*anyopaque = null,
     continue_fn: ?*const fn (*anyopaque) bool = null,
+
+    pub fn init(a: std.mem.Allocator, model: *Runtime, session: backends.Session, tokenizer: Tokenizer, control: Control, messages: []const generation.Message, config: generation.GenerationConfig, input_limit: ?usize) !ServingPipeline {
+        return .{ .resident = model, .session = session, .text = try TextPipeline.init(a, tokenizer, control, messages, config, input_limit, model.model.text.model_max_length, .{}) };
+    }
 
     pub fn deinit(self: *ServingPipeline) void {
         self.text.deinit();

@@ -649,6 +649,29 @@ pub const RoutedExperts = struct {
         return publishNormBf16(cb, try arithmetic.rmsNorm(cb, rounded, self.post_norm, self.down.rows, self.epsilon));
     }
 
+    fn mixGroupedRanksMetal(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, grouped: CT, routes: ops.MoeRouteSelection, indices: []const usize, control: ?*const Control) !CT {
+        const positions = try allocator.alloc(i64, indices.len);
+        defer allocator.free(positions);
+        for (indices, 0..) |route, slot| {
+            positions[(route % routes.top_k) * routes.rows + route / routes.top_k] = @intCast(slot);
+        }
+        var sum = (try cb.zeroTensor(routes.rows, self.down.rows)) orelse return error.UnsupportedBackendOp;
+        defer cb.free(sum);
+        // Match the source Metal reduction, including its initial positive
+        // zero, the separate FP32 products and the final BF16 rounding.
+        for (0..routes.top_k) |rank| {
+            if (control) |c| try c.check();
+            const weighted = try weightedRank(cb, allocator, grouped, routes, positions, self.down.rows, rank);
+            defer cb.free(weighted);
+            const next = try cb.add(sum, weighted);
+            cb.free(sum);
+            sum = next;
+        }
+        const rounded = try roundBf16(cb, sum);
+        defer cb.free(rounded);
+        return self.normalizeMix(cb, rounded);
+    }
+
     pub fn forward(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, residual: CT, routes: ops.MoeRouteSelection, control: ?*const Control) !CT {
         const width = self.down.rows;
         const shape = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
@@ -673,6 +696,11 @@ pub const RoutedExperts = struct {
             const projected = try self.projectGroupedRows(cb, allocator, normalized, indices, ends, routes.top_k, control);
             defer cb.free(projected);
             if (cuda_grouped and routes.top_k == 8 and cudaDeviceExpertMix()) return self.mixGroupedRanks(cb, allocator, projected, routes, packing.inverse);
+            if (metal_grouped and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_DEVICE_EXPERT_MIX")) {
+                if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
+                    std.log.info("diffusion Metal device expert mix rows={d} ranks={d}", .{ routes.rows, routes.top_k });
+                return self.mixGroupedRanksMetal(cb, allocator, projected, routes, indices, control);
+            }
             break :readback try cb.toFloat32(projected, allocator);
         } else null;
         defer if (grouped) |values| allocator.free(values);

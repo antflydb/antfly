@@ -26,9 +26,7 @@ async function queryData() {
   const result = await client.query({
     table: "products",
     limit: 10,
-    full_text_search: {
-      query: "laptop",
-    },
+    text: "laptop",
   });
   console.log("Query results:", result?.hits?.hits);
 }

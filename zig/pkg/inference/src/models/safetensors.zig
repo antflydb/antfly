@@ -1029,12 +1029,21 @@ pub const ShardedReader = struct {
     readers: std.StringHashMapUnmanaged(*MMapReader),
     keep_file_cache: bool = false,
     metadata_budget: ?MetadataBudget = null,
+    options: HeaderOptions,
 
     pub fn initAbsolute(allocator: std.mem.Allocator, index_path: []const u8) !*ShardedReader {
-        return initAbsoluteWithBudget(allocator, index_path, null);
+        return initAbsoluteWithOptions(allocator, index_path, .{});
     }
 
-    pub fn initAbsoluteWithBudget(allocator: std.mem.Allocator, index_path: []const u8, budget: ?MetadataBudget) !*ShardedReader {
+    pub fn initAbsoluteWithOptions(allocator: std.mem.Allocator, index_path: []const u8, options: HeaderOptions) !*ShardedReader {
+        return initShards(allocator, index_path, options, null);
+    }
+
+    pub fn initAbsoluteWithBudget(allocator: std.mem.Allocator, index_path: []const u8, budget: MetadataBudget) !*ShardedReader {
+        return initShards(allocator, index_path, .{}, budget);
+    }
+
+    fn initShards(allocator: std.mem.Allocator, index_path: []const u8, options: HeaderOptions, budget: ?MetadataBudget) !*ShardedReader {
         const self = try allocator.create(ShardedReader);
         errdefer allocator.destroy(self);
 
@@ -1055,6 +1064,7 @@ pub const ShardedReader = struct {
         self.* = .{
             .allocator = allocator,
             .model_dir = model_dir,
+            .options = options,
             .index = if (remaining) |limits| try ShardedIndex.loadLimited(allocator, index_bytes, limits.tensors) else try ShardedIndex.load(allocator, index_bytes),
             .readers = .{},
             .metadata_budget = remaining,
@@ -1093,7 +1103,7 @@ pub const ShardedReader = struct {
         reader.* = if (budget) |*remaining|
             try remaining.openReader(self.allocator, shard_path)
         else
-            try MMapReader.openFileAbsolute(self.allocator, shard_path);
+            try MMapReader.openFileAbsoluteWithOptions(self.allocator, shard_path, std.math.maxInt(usize), max_header_size, self.options);
         errdefer reader.deinit();
 
         const key = try self.allocator.dupe(u8, shard_name);

@@ -169,7 +169,11 @@ entire filtered source. SQL COUNT results follow the SQL API's lossless bigint w
 representation and can be decimal strings. JSON metric responses retain 64-bit floating-point
 precision, matching SQL floating measurements. Exact decimal SQL values retain
 their separate numeric type semantics. Use `date_trunc('day', observed_at)` for UTC
-calendar grouping. SQL emits populated groups; bounded empty generation is a JSON
+calendar grouping. A timestamp declared with `"x-antfly-field": {"type": "date"}`
+or `format: date-time` is a `timestamptz` column, so `date_bin` and `date_trunc`
+take it without a cast. SQL bucket values use PostgreSQL timestamp text
+(`2026-11-06 12:00:00+00`), the same as over pgwire, while JSON histogram keys use
+RFC 3339 (`2026-11-06T12:00:00Z`). SQL emits populated groups; bounded empty generation is a JSON
 presentation option. `seriesSQL(options)` produces parameterized SQL with quoted
 identifiers. Dotted field names resolve to nested JSON paths in timestamps,
 dimensions, grouping, and measurements. To address a literal dotted SQL column,

@@ -20,6 +20,7 @@ const Buffer = @import("buffer.zig").DeviceBuffer;
 const Blas = @import("libraries.zig").Cublas;
 const embedded = @import("embedded_module.zig");
 const programs = @import("../../tile/cuda_standalone.zig");
+pub const dense_bf16 = @import("dense_bf16_matvec.zig");
 const Op = @import("hybrid_decode_ops.zig").Op;
 
 pub const workspace_bytes = 32 << 20;
@@ -28,12 +29,18 @@ pub const Device = struct {
     allocator: std.mem.Allocator,
     ctx: Context,
     blas: Blas,
-    modules: [3]driver.CUmodule = @splat(null),
+    modules: [4]driver.CUmodule = @splat(null),
     functions: std.EnumArray(Op, driver.CUfunction) = undefined,
+    dense_staging: u64 = 0,
+    packed_dense: dense_bf16.Module = .{},
     allocations: std.AutoHashMapUnmanaged(u64, Buffer) = .empty,
     memset: *const fn (u64, u8, usize, driver.CUstream) callconv(.c) driver.CUresult,
 
     pub fn init(d: *Device, a: std.mem.Allocator) !void {
+        return d.initWithNvfp4(a, false);
+    }
+
+    pub fn initWithNvfp4(d: *Device, a: std.mem.Allocator, nvfp4: bool) !void {
         d.* = .{ .allocator = a, .ctx = try Context.initDefault(), .blas = undefined, .memset = undefined };
         errdefer d.ctx.deinit();
         if (d.ctx.info.compute_major != 12 or d.ctx.info.compute_minor != 1) return error.UnsupportedCudaCapability;
@@ -46,21 +53,34 @@ pub const Device = struct {
             @embedFile("hybrid_decode_sm121a.cubin"),
             embedded.profile(programs.stream_gates).image,
             embedded.profile(programs.paged_causal_prefill).image,
+            embedded.profile(programs.routed_block_scaled_matvec).image,
         };
-        inline for (images, 0..) |image, i| try d.ctx.driver.check(d.ctx.driver.fns.cuModuleLoadDataEx(&d.modules[i], image.ptr, 0, null, null));
+        inline for (images, 0..) |image, i| {
+            if (i != 3 or nvfp4) try d.ctx.driver.check(d.ctx.driver.fns.cuModuleLoadDataEx(&d.modules[i], image.ptr, 0, null, null));
+        }
+        if (nvfp4) try d.packed_dense.program.initCurrent(&d.ctx.driver);
         inline for (std.enums.values(Op)) |op| {
+            if (op == .packed_bf16_f32_rows_2048 or op == .unpack_bf16_exponent_tiles or op == .shared_expert_f32) {
+                d.functions.set(op, d.packed_dense.program.function(@field(dense_bf16.Module.Entry, @tagName(op))));
+                continue;
+            }
             const module = switch (op) {
                 .mean, .add => 1,
                 .tiled_attention => 2,
+                .pack_calibrated_e2m1, .pack_nvfp4_tiles, .routed_nvfp4, .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8, .group_rows64_count, .group_rows64_scatter, .nvfp4_routes64_cols32 => 3,
                 else => 0,
             };
             const symbol = switch (op) {
                 .mean => programs.stream_gates_entries.mean,
                 .add => programs.stream_gates_entries.add_strided,
                 .tiled_attention => programs.paged_causal_prefill.entry,
+                .pack_calibrated_e2m1 => programs.routed_block_scaled_matvec_entries.quantize_nvfp4_calibrated,
+                .pack_nvfp4_tiles => programs.routed_block_scaled_matvec_entries.pack,
+                .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8, .group_rows64_count, .group_rows64_scatter, .nvfp4_routes64_cols32 => @field(programs.routed_block_scaled_matvec_entries, @tagName(op)),
+                .routed_nvfp4 => programs.routed_block_scaled_matvec_entries.nvfp4,
                 else => @tagName(op),
             };
-            try d.ctx.driver.check(d.ctx.driver.fns.cuModuleGetFunction(d.functions.getPtr(op), d.modules[module], symbol));
+            if (module != 3 or nvfp4) try d.ctx.driver.check(d.ctx.driver.fns.cuModuleGetFunction(d.functions.getPtr(op), d.modules[module], symbol));
         }
         const attr = d.ctx.driver.fns.cuFuncSetAttribute orelse return error.CudaSymbolMissing;
         try d.ctx.driver.check(attr(d.functions.get(.tiled_attention), 8, programs.paged_causal_prefill.shared));
@@ -68,6 +88,7 @@ pub const Device = struct {
     }
 
     fn releaseResources(d: *Device) void {
+        d.packed_dense.deinit(&d.ctx);
         var buffers = d.allocations.valueIterator();
         while (buffers.next()) |buf| buf.free(&d.ctx);
         d.allocations.deinit(d.allocator);
@@ -91,9 +112,22 @@ pub const Device = struct {
         d.allocations.putAssumeCapacityNoClobber(buf.ptr, buf);
         return buf.ptr;
     }
+    pub fn tryPackBf16Weights(d: *Device, raw: u64, k: u32, n: u32) !?dense_bf16.PackedPointers {
+        var matrix = try d.packed_dense.tryPack(&d.ctx, d.allocations.get(raw).?, k, n, .f32);
+        if (matrix.storage.ptr == 0) return null;
+        errdefer matrix.deinit(&d.ctx);
+        try d.allocations.put(d.allocator, matrix.storage.ptr, matrix.storage);
+        d.free(raw);
+        return matrix.pointers(0);
+    }
     pub fn free(d: *Device, ptr: u64) void {
         var buf = d.allocations.fetchRemove(ptr).?.value;
         buf.free(&d.ctx);
+    }
+    pub fn freeChecked(d: *Device, ptr: u64) !void {
+        const buf = d.allocations.getPtr(ptr).?;
+        _ = try buf.freeChecked(&d.ctx);
+        _ = d.allocations.remove(ptr);
     }
     pub fn upload(d: *Device, ptr: u64, data: []const u8) !void {
         const dst: Buffer = .{ .ptr = ptr, .len = data.len };
@@ -102,6 +136,9 @@ pub const Device = struct {
     }
     pub fn sync(d: *Device) !void {
         try d.ctx.synchronize();
+    }
+    pub fn drainOrRestart(d: *Device) void {
+        d.sync() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
     }
     pub fn beginCapture(d: *Device) !void {
         try d.ctx.beginStreamCapture(1);
@@ -132,12 +169,19 @@ pub const Device = struct {
     pub fn clear(d: *Device, ptr: u64, bytes: usize) !void {
         try d.ctx.driver.check(d.memset(ptr, 0, bytes, d.ctx.stream));
     }
-    pub fn token(d: *Device, graph: driver.CUgraphExec, ptr: u64) !i32 {
-        try d.ctx.launchGraph(graph);
+    pub fn readToken(d: *Device, ptr: u64, result: *i32) !void {
+        const src: Buffer = .{ .ptr = ptr, .len = @sizeOf(i32) };
+        try src.copyIndexMetadataToHost(&d.ctx, std.mem.asBytes(result));
+    }
+    pub fn awaitToken(d: *Device, ptr: u64) !i32 {
         var result: i32 = undefined;
-        const src: Buffer = .{ .ptr = ptr, .len = 4 };
-        try src.copyIndexMetadataToHost(&d.ctx, std.mem.asBytes(&result));
+        errdefer d.drainOrRestart();
+        try d.readToken(ptr, &result);
         try d.sync();
         return result;
+    }
+    pub fn token(d: *Device, graph: driver.CUgraphExec, ptr: u64) !i32 {
+        try d.ctx.launchGraph(graph);
+        return d.awaitToken(ptr);
     }
 };

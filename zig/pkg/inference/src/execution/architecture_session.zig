@@ -10434,29 +10434,49 @@ fn glideImageTowerWorkspace(cfg: gpt_mod.Config, rows: usize, gb10: bool) !usize
     const hidden: usize = cfg.vision_hidden_size;
     const heads: usize = cfg.vision_num_attention_heads;
     const ffn: usize = cfg.vision_intermediate_size;
-    const vendor = try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(rows, hidden);
+    const block = try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(rows, hidden);
     // The qualified tower's cuDNN workspace is capped in the dispatcher.
     // Ordered CUDA attention adds one bounded score tile; if either path
     // declines, sdpaLaunch's token-major kernel streams scores on chip.
-    if (gb10 and hidden == 1152 and heads == 16 and ffn <= hidden * 4 and
+    if (gb10 and hidden == 1152 and heads == 16 and ffn == 4304 and
+        cfg.vision_patch_size == 16 and cfg.vision_spatial_merge_size == 2 and cfg.vision_temporal_patch_size == 2 and
+        cfg.hidden_size == 5120 and cfg.vision_out_hidden_size == cfg.hidden_size and
         @import("../ops/cuda/cudnn_sdpa.zig").singleImageHd72Shape(1, rows, heads, hidden / heads))
     {
         const tile = try @import("../ops/kernel_geometry.zig").UnmaskedAttentionTile.cudaF32(1, rows, heads, hidden / heads);
-        return std.math.add(usize, vendor, tile.score_bytes);
+        // encodeNamedPatchTensorResident keeps the uploaded spatial patches,
+        // their reshape, the two-frame expansion, and the embedded and
+        // positional rows alive while encoderBlock runs.
+        const area: usize = cfg.vision_patch_size * cfg.vision_patch_size;
+        const staging = try std.math.mul(usize, rows, (12 * area + 2 * hidden) * @sizeOf(f32));
+        return std.math.add(usize, try std.math.add(usize, block, staging), tile.score_bytes);
     }
-    return @max(vendor, try attentionFfnWorkspace(1, rows, rows, hidden, heads, ffn));
+    return @max(block, try attentionFfnWorkspace(1, rows, rows, hidden, heads, ffn));
 }
 
 test "GLiDE CUDA image workspace includes the actual score tile and retains the generic bound outside the qualified route" {
-    const cfg = gpt_mod.Config{ .vision_hidden_size = 1152, .vision_num_attention_heads = 16, .vision_intermediate_size = 4304 };
+    const cfg = gpt_mod.Config{
+        .hidden_size = 5120,
+        .vision_out_hidden_size = 5120,
+        .vision_hidden_size = 1152,
+        .vision_num_attention_heads = 16,
+        .vision_intermediate_size = 4304,
+        .vision_patch_size = 16,
+        .vision_spatial_merge_size = 2,
+        .vision_temporal_patch_size = 2,
+    };
     const rows = 4096;
     const linear = try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(rows, cfg.vision_hidden_size);
     const bounded = try glideImageTowerWorkspace(cfg, rows, true);
-    try std.testing.expectEqual(linear + 64 * 1024 * 1024, bounded);
+    const staging = rows * (4 * 3 * 16 * 16 + 2 * 1152) * @sizeOf(f32);
+    try std.testing.expectEqual(linear + staging + 64 * 1024 * 1024, bounded);
     try std.testing.expect(bounded < 2 * 1024 * 1024 * 1024);
     const generic = try attentionFfnWorkspace(1, rows, rows, 1152, 16, 4304);
     try std.testing.expectEqual(generic, try glideImageTowerWorkspace(cfg, rows, false));
     var different_tower = cfg;
+    different_tower.vision_patch_size = 32;
+    try std.testing.expectEqual(generic, try glideImageTowerWorkspace(different_tower, rows, true));
+    different_tower = cfg;
     different_tower.vision_num_attention_heads = 18;
     try std.testing.expectEqual(try attentionFfnWorkspace(1, rows, rows, 1152, 18, 4304), try glideImageTowerWorkspace(different_tower, rows, true));
 }
@@ -23153,7 +23173,7 @@ pub fn createSessionFromManifestWithCudaOptions(
     }
 
     if (manifest.isQwen4()) {
-        if (backend != .cuda or !manifest.usesGgufWeights() or jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
+        if (backend != .cuda or !manifest.hasQwen4CudaWeights() or jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         return @import("../architectures/qwen4_session.zig").Runtime.load(allocator, manifest);
     }

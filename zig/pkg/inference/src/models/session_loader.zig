@@ -996,7 +996,7 @@ pub const BoundModelSource = struct {
         if (self.kind != .directory) return self.view();
         const directory = &self.directory_manifest.?;
         const man = &directory.manifest;
-        if (man.isQwen4() and (backend != .cuda or !man.usesGgufWeights())) return null;
+        if (man.isQwen4() and (backend != .cuda or !man.hasQwen4CudaWeights())) return null;
         if (man.isInkling2() and backend != .metal and (backend != .cuda or man.usesGgufWeights())) return null;
         if (backend == .wasm or !manifestHasNativeAssets(man.*)) {
             if (man.onnx_path) |selected| {

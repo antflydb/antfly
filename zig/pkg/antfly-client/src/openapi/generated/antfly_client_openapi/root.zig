@@ -1000,6 +1000,7 @@ pub const QueryResult = types.QueryResult;
 pub const QueryResultBase = types.QueryResultBase;
 pub const QueryRetriever = types.QueryRetriever;
 pub const QueryScoreDetails = types.QueryScoreDetails;
+pub const QuerySourceFusion = types.QuerySourceFusion;
 pub const QueryStrategy = types.QueryStrategy;
 pub const QueryStringQuery = types.QueryStringQuery;
 pub const QueryTemporarilyUnavailableError = types.QueryTemporarilyUnavailableError;

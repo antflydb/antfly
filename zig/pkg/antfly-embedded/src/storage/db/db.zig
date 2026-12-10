@@ -54159,6 +54159,58 @@ pub const DB = struct {
         return try self.searchWithExecutionContext(alloc, req, .{});
     }
 
+    /// Hits whose stored body is the aggregated fields read from typed
+    /// doc-value columns, or null when the stored documents must load:
+    /// a field without an exact column, a privacy-projected or member text
+    /// index, or a column a matching segment lacks.
+    fn searchWithAggregationDocValues(self: *DB, alloc: Allocator, req: types.SearchRequest, runner: anytype) !?types.SearchResult {
+        if (req.doc_value_aggregations_json.len == 0 or !req.include_stored) return null;
+        const doc_values = @import("aggregation_doc_values.zig");
+        // Columns hold unprojected values: only tables without a protective
+        // privacy policy (an all-zero serving version) read them.
+        if (req.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) return null;
+        {
+            var scratch = std.heap.ArenaAllocator.init(alloc);
+            defer scratch.deinit();
+            const serving = try @import("privacy_read.zig").servingVersion(self, scratch.allocator());
+            if (!std.mem.allEqual(u8, &serving, 0)) return null;
+        }
+        const manager = self.core.index_manager;
+        var plan = plan: {
+            const entry = manager.textIndexEntry(req.index_name) orelse return null;
+            if (entry.isPrivacyProjection() or !entry.coversPrimaryDocuments() or entry.backfill_active.load(.acquire) != 0) return null;
+            var applied = try self.core.loadAppliedSequence(alloc, entry.config.name);
+            if (self.executor.appliedSequence(entry.config.name)) |live| applied = @max(applied, live);
+            if (applied < self.core.nextDerivedSequence() and
+                applied < try self.managedIndexReplayTargetSequence(alloc, entry.config.name, .full_text, applied)) return null;
+            var parse_arena = std.heap.ArenaAllocator.init(platform.allocator.reclaimingScratch(alloc));
+            defer parse_arena.deinit();
+            const requests = @import("../../api/query_contract.zig").parseAggregationRequestsJson(parse_arena.allocator(), req.doc_value_aggregations_json) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return null,
+            };
+            entry.lockAnalysisShared();
+            defer entry.unlockAnalysisShared();
+            const schema = entry.runtime_schema orelse return null;
+            break :plan (try doc_values.planAlloc(alloc, schema, requests)) orelse return null;
+        };
+        defer plan.deinit(alloc);
+        var lean = req;
+        lean.include_stored = false;
+        lean.doc_value_aggregations_json = "";
+        lean.aggregation_doc_value_scan = true;
+        var result = try runner.run(alloc, lean);
+        errdefer result.deinit();
+        var lease = (try manager.acquireTextQueryLease(alloc, req.index_name, &.{})) orelse {
+            result.deinit();
+            return null;
+        };
+        defer lease.deinit();
+        if (try doc_values.projectHits(result.alloc, lease.snapshot, plan, result.hits, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns })) return result;
+        result.deinit();
+        return null;
+    }
+
     /// Execute a general query while retaining the single dense component's
     /// profile when the request is composed (for example text+dense hybrid).
     /// The public response currently has one dense profile slot; compositions
@@ -54284,7 +54336,17 @@ pub const DB = struct {
         var identity_prefix = try db.searchRequestWithIdentityPrefixFilterAlloc(snapshot_req);
         defer identity_prefix.deinit();
         var profile: db_query_search.DenseSearchProfile = .{};
-        const result = try db.searchLockedWithExecutionContextImpl(alloc, identity_prefix.req, .{}, true, if (req.profile) &profile else null);
+        const Locked = struct {
+            db: *DB,
+            profile: ?*db_query_search.DenseSearchProfile,
+            fn run(runner: @This(), a: Allocator, lean: types.SearchRequest) !types.SearchResult {
+                return runner.db.searchLockedWithExecutionContextImpl(a, lean, .{}, true, runner.profile);
+            }
+        };
+        const locked: Locked = .{ .db = db, .profile = if (req.profile) &profile else null };
+        // An aggregation rerun may be answered from typed doc-value columns.
+        const result = (try db.searchWithAggregationDocValues(alloc, identity_prefix.req, locked)) orelse
+            try locked.run(alloc, identity_prefix.req);
         return .{
             .request = snapshot_req,
             .result = result,
@@ -54390,7 +54452,8 @@ pub const DB = struct {
         defer privacy_arena.deinit();
         const privacy_policy = try @import("privacy_read.zig").capture(self, privacy_arena.allocator());
         try @import("privacy_read.zig").requireExpected(privacy_arena.allocator(), req.privacy_policy_version, privacy_policy);
-        if (privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor) {
+        const protected = privacy_policy != null and privacy_policy.?.prepared.policy.mode != .monitor;
+        if (protected or (req.doc_value_aggregations_json.len != 0 and req.include_stored)) {
             try self.lockApplySharedForPortableRuntime();
             defer self.core.unlockApplyShared();
             _ = try @import("privacy_read.zig").requirePublished(self, alloc, req);
@@ -54398,7 +54461,16 @@ pub const DB = struct {
             external_work.activate();
             defer external_work.deinit();
             const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
-            return .{ .request = snapshot_req, .result = try self.searchLockedWithExecutionContext(alloc, snapshot_req, exec_ctx) };
+            const Locked = struct {
+                db: *DB,
+                ctx: types.ExecutionContext,
+                fn run(runner: @This(), a: Allocator, request: types.SearchRequest) !types.SearchResult {
+                    return runner.db.searchLockedWithExecutionContext(a, request, runner.ctx);
+                }
+            };
+            const locked: Locked = .{ .db = self, .ctx = exec_ctx };
+            const result = (try self.searchWithAggregationDocValues(alloc, snapshot_req, locked)) orelse try locked.run(alloc, snapshot_req);
+            return .{ .request = snapshot_req, .result = result };
         }
         if (std.meta.eql(exec_ctx, types.ExecutionContext{})) {
             const snapshot_input = directSingleVectorRequest(req) orelse req;
@@ -57598,8 +57670,7 @@ pub const DB = struct {
             .all_docs_visible = allDocsVisibleFastCallback,
             .requires_full_candidate_visibility_filter = requiresFullCandidateVisibilityFilterCallback,
             .nonvisible_doc_set = nonVisibleDocSetCallback,
-            .postprocess = postprocessTextSearchResultCallback,
-            .postprocess_controlled = postprocessControlledTextSearchResultCallback,
+            .postprocess_with_visibility = postprocessTextSearchResultCallback,
         });
         db_query_metrics.observeSortProfile(metric_name, .search, platform_time.monotonicNs() -| start_ns, result.sort_profile);
         return result;
@@ -57921,20 +57992,15 @@ pub const DB = struct {
         req: types.SearchRequest,
         raw: types.SearchResult,
         chunk_backed: bool,
+        stop: ?*const std.atomic.Value(bool),
+        identity_visibility_proven: bool,
     ) anyerror!types.SearchResult {
-        return postprocessControlledTextSearchResult(ctx, alloc, req, raw, chunk_backed, null);
-    }
-
-    fn postprocessControlledTextSearchResultCallback(ctx: ?*anyopaque, alloc: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool, stop: *const std.atomic.Value(bool)) anyerror!types.SearchResult {
-        return postprocessControlledTextSearchResult(ctx, alloc, req, raw, chunk_backed, stop);
-    }
-
-    fn postprocessControlledTextSearchResult(ctx: ?*anyopaque, alloc: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool, stop: ?*const std.atomic.Value(bool)) !types.SearchResult {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
         return try db_query_result_shape.postprocessTextSearchResult(alloc, req, raw, chunk_backed, .{
             .worker_stop = stop,
             .ctx = self,
             .is_visible = isVisibleSearchHitCallback,
+            .visibility_proven = identity_visibility_proven and ttlDurationNs(self) == 0,
             .filter_visible_many = if (chunk_backed) filterStoredArtifactCandidatesManyCallback else filterStoredSearchCandidatesManyCallback,
             .filter_visible_many_controlled = if (!chunk_backed) filterStoredSearchCandidatesManyControlled else null,
             .resolve_parent_id = resolveChunkParentIdCallback,
@@ -107782,6 +107848,66 @@ test "db text totals require presence proof beyond the requested page" {
             }
         }
     }
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var writes: [24]types.BatchWrite = undefined;
+    for (&writes, 0..) |*write, i| write.* = .{
+        .key = try std.fmt.allocPrint(arena.allocator(), "window-{d:0>2}", .{i}),
+        .value = if (i < 16) "{\"body\":\"window\",\"rank\":\"high\"}" else "{\"body\":\"window\"}",
+    };
+    try db.batch(.{ .writes = &writes, .sync_level = .full_index });
+    const missing = try internal_keys.documentKeyAlloc(arena.allocator(), writes[23].key);
+    try db.core.store.delete(missing);
+    const ranked = types.SearchRequest{
+        .index_name = "ft_rows",
+        .full_text = .{ .match = .{ .field = "body", .text = "window" } },
+        .order_by = &.{.{ .field = "_score", .desc = true }},
+        .limit = 1,
+    };
+    var first = try db.search(alloc, ranked);
+    defer first.deinit();
+    try std.testing.expectEqualStrings(writes[0].key, first.hits[0].id);
+    try std.testing.expectEqual(types.TotalHitsRelation.gte, first.total_hits_relation);
+    try std.testing.expect(first.total_hits <= 23);
+
+    var after = ranked;
+    after.offset = 22;
+    var last = try db.search(alloc, after);
+    defer last.deinit();
+    try std.testing.expectEqualStrings(writes[22].key, last.hits[0].id);
+    after.offset = 0;
+    after.search_after = last.hits[0].sort_values;
+    var end = try db.search(alloc, after);
+    defer end.deinit();
+    try std.testing.expectEqual(@as(usize, 0), end.hits.len);
+    try std.testing.expectEqual(@as(u32, 23), end.total_hits);
+    try std.testing.expectEqual(types.TotalHitsRelation.exact, end.total_hits_relation);
+
+    // Exactly 16 candidates rank above the remaining matches, so the raw
+    // prefix ends at the initial window with no ties across the boundary.
+    var boosted = ranked;
+    boosted.full_text = .{ .bool_query = .{
+        .must = &.{ranked.full_text.?},
+        .should = &.{.{ .term = .{ .field = "rank", .term = "high" } }},
+    } };
+    var prefix = try db.search(alloc, boosted);
+    defer prefix.deinit();
+    try std.testing.expectEqual(@as(usize, 1), prefix.hits.len);
+    try std.testing.expectEqualStrings(writes[0].key, prefix.hits[0].id);
+    try std.testing.expectEqual(@as(u32, 16), prefix.total_hits);
+    try std.testing.expectEqual(types.TotalHitsRelation.gte, prefix.total_hits_relation);
+
+    for (writes[0..16]) |write| {
+        const key = try internal_keys.documentKeyAlloc(arena.allocator(), write.key);
+        try db.core.store.delete(key);
+    }
+    var widened = try db.search(alloc, boosted);
+    defer widened.deinit();
+    try std.testing.expectEqual(@as(usize, 1), widened.hits.len);
+    try std.testing.expectEqualStrings(writes[16].key, widened.hits[0].id);
+    try std.testing.expectEqual(@as(u32, 7), widened.total_hits);
+    try std.testing.expectEqual(types.TotalHitsRelation.exact, widened.total_hits_relation);
 }
 
 test "db materialized dense enrichment survives artifact write list growth" {
@@ -173256,6 +173382,120 @@ test "privacy SQL text sessions enforce fences and release transferred owners on
     // the same session-owned privacy setup used by ordinary row scans.
     try std.testing.checkAllAllocationFailures(a, Exercise.run, .{ &db, options });
     try Exercise.run(a, &db, options);
+}
+
+test "db aggregation reruns read declared doc-value columns instead of stored documents" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("aggregation-doc-values");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a, "{\"version\":1,\"default_type\":\"doc\",\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"properties\":{" ++
+        "\"body\":{\"type\":\"string\",\"x-antfly-field\":{\"type\":\"text\"}}," ++
+        "\"tag\":{\"type\":\"string\",\"x-antfly-field\":{\"type\":\"keyword\",\"sortable\":true}}," ++
+        "\"n\":{\"type\":\"number\",\"x-antfly-field\":{\"type\":\"numeric\",\"sortable\":true}}}}}}}");
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"body\":\"needle\",\"tag\":\"x\",\"n\":1.5,\"extra\":\"long stored text\"}" },
+        .{ .key = "b", .value = "{\"body\":\"needle needle\",\"tag\":\"y\",\"n\":2}" },
+        .{ .key = "c", .value = "{\"body\":\"other\",\"tag\":\"x\",\"n\":3}" },
+    } });
+    try db.catchUpPendingDerivedReplay();
+    var req: types.SearchRequest = .{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "needle" } },
+        .limit = 10,
+        .include_stored = true,
+        .doc_value_aggregations_json = "{\"tags\":{\"type\":\"terms\",\"field\":\"tag\",\"exclude_null\":true,\"sub_aggregations\":{\"avg_n\":{\"type\":\"avg\",\"field\":\"n\"}}}}",
+    };
+    var result = try db.search(a, req);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 2), result.hits.len);
+    for (result.hits) |hit| {
+        // Only the aggregated columns, never the stored document.
+        const body = hit.stored_data.?;
+        try std.testing.expect(std.mem.indexOf(u8, body, "extra") == null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "needle") == null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 2), parsed.value.object.count());
+        const a_hit = std.mem.eql(u8, hit.id, "a");
+        try std.testing.expectEqualStrings(if (a_hit) "x" else "y", parsed.value.object.get("tag").?.string);
+        const n = parsed.value.object.get("n").?;
+        const number: f64 = switch (n) {
+            .integer => |value| @floatFromInt(value),
+            .float => |value| value,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqual(@as(f64, if (a_hit) 1.5 else 2), number);
+    }
+    const column_aggregations = req.doc_value_aggregations_json;
+    const missing = try internal_keys.documentKeyAlloc(a, "b");
+    defer a.free(missing);
+    try db.core.store.delete(missing);
+
+    // A column-backed rerun may use the live identity of an orphaned posting.
+    var column_matches = try db.search(a, req);
+    defer column_matches.deinit();
+    try std.testing.expectEqual(@as(usize, 2), column_matches.hits.len);
+    try std.testing.expectEqual(@as(u32, 2), column_matches.total_hits);
+
+    // The stored-document fallback verifies candidates before filling its
+    // page, so the higher-scoring orphan cannot displace the surviving row.
+    req.doc_value_aggregations_json = "{\"tags\":{\"type\":\"terms\",\"field\":\"tag\"}}";
+    req.limit = 1;
+    var stored = try db.search(a, req);
+    defer stored.deinit();
+    try std.testing.expectEqual(@as(usize, 1), stored.hits.len);
+    try std.testing.expectEqualStrings("a", stored.hits[0].id);
+    try std.testing.expect(std.mem.indexOf(u8, stored.hits[0].stored_data.?, "needle") != null);
+
+    // Tombstones prevent the all-visible shortcut. The native live filter
+    // still lets the column rerun use the surviving orphan’s live identity.
+    try db.batch(.{ .deletes = &.{"a"}, .sync_level = .full_index });
+    req.doc_value_aggregations_json = column_aggregations;
+    req.limit = 10;
+    var live_filtered = try db.search(a, req);
+    defer live_filtered.deinit();
+    try std.testing.expectEqual(@as(usize, 1), live_filtered.hits.len);
+    try std.testing.expectEqualStrings("b", live_filtered.hits[0].id);
+}
+
+test "db document SQL sessions deliver typed timestamp cells and compare pushed conditions" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("document-sql-typed-timestamps");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    // A string the schema declares a timestamp is a timestamptz column.
+    try db.setSchemaJson(a, "{\"version\":1,\"storage_mode\":\"document\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"at\":{\"type\":\"string\",\"format\":\"date-time\",\"x-antfly-field\":{\"type\":\"date\"}}}}}}}");
+    try db.batch(.{ .writes = &.{
+        .{ .key = "early", .value = "{\"at\":\"1969-12-31T23:59:00Z\"}" },
+        .{ .key = "late", .value = "{\"at\":\"2026-11-06T12:00:00Z\"}" },
+    } });
+    const Read = struct {
+        fn ids(database: *DB, alloc: Allocator, conditions: []const types.RelationalRowQuery.Condition) ![]const u8 {
+            const session = try database.openDocumentReadSession(alloc, "", "", .{ .limit = 10, .relational_query = .{ .fields = &.{"at"}, .schema_version = 1, .conditions = conditions } });
+            defer session.deinit();
+            var page = try session.next(alloc, 10);
+            defer page.deinit();
+            var out: std.ArrayList(u8) = .empty;
+            for (page.rows) |row| {
+                // The row carries its native cell, not an empty JSON value.
+                const cell = try row.cell("at");
+                try std.testing.expect(cell.temporal() != null);
+                try out.appendSlice(alloc, row.id);
+                try out.append(alloc, ' ');
+            }
+            return out.toOwnedSlice(alloc);
+        }
+    };
+    const all = try Read.ids(&db, a, &.{});
+    defer a.free(all);
+    try std.testing.expectEqualStrings("early late ", all);
+    const after_epoch = try Read.ids(&db, a, &.{.{ .column = "at", .op = .gte, .value = .{ .string = "1970-01-01T00:00:00Z" } }});
+    defer a.free(after_epoch);
+    try std.testing.expectEqualStrings("late ", after_epoch);
 }
 
 test "privacy ordinary SQL session projects genuine receipts and rejects text and mutation preimages" {

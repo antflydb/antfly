@@ -17,6 +17,7 @@
 
 import asyncio
 import hashlib
+import inspect
 import os
 from pathlib import Path
 import json
@@ -30,9 +31,20 @@ from unittest.mock import AsyncMock, patch
 
 from benchmark_a4b_pipeline import activation_blocks, benchmark, file_digests
 from a4b_pipeline import read_stage_headers, reap_worker
+from profile_a4b_decode_relay import echo_worker, measure
 
 
 class PipelineTest(unittest.TestCase):
+    def test_decode_calibration_consumes_complete_relay_result(self):
+        worker = (
+            "import hashlib, struct, sys\n"
+            + inspect.getsource(echo_worker)
+            + "\necho_worker()"
+        )
+        result = asyncio.run(measure(["local", "local"], None, None, 4, worker, True))
+        self.assertEqual(len(result["stage_and_transport_seconds"]), 2)
+        self.assertGreater(result["decode_seconds"], 0)
+
     def test_failed_header_read_releases_other_workers_stdout(self):
         async def run():
             closed = asyncio.StreamReader()

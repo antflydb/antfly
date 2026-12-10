@@ -6631,11 +6631,7 @@ pub const Node = struct {
                 else
                     unreachable,
                 .metal => |resident| if (comptime build_options.enable_metal)
-                    .{ .metal = .{
-                        .resident = resident,
-                        .session = model.session,
-                        .text = try InklingMetal.TextPipeline.init(allocator, model.getTokenizer(), control, input, config, limit, resident.model.text.model_max_length, .{}),
-                    } }
+                    .{ .metal = try InklingMetal.ServingPipeline.init(allocator, resident, model.session, model.getTokenizer(), control, input, config, limit) }
                 else
                     unreachable,
                 .diffusion_cuda => |resident| if (comptime build_options.enable_cuda)
@@ -18477,6 +18473,7 @@ pub const Node = struct {
             .cache_dtype = body.cache_dtype orelse (if (native_transfer != null) "f16" else null),
             .cache_compaction_ratio = body.cache_compaction_ratio,
             .kv_cache_mode = if (selected_kv) .select_v1 else .exact_hybrid,
+            .kv_cache_mode_explicit = body.kv_cache != null,
             .prompt_cache_enabled = self.config.prompt_cache.enabled and (body.prompt_cache orelse true) and prompt_cache_key != null,
             .prompt_cache_key = prompt_cache_key,
         };
@@ -18668,7 +18665,7 @@ pub const Node = struct {
 
         if (comptime build_options.enable_cuda) {
             if (Qwen4Cuda.Runtime.fromSession(model.session)) |resident| {
-                if (body.context_management != null or body.kv_cache != null or native_transfer != null or requested_draft_model_name != null or
+                if (body.context_management != null or selected_kv or native_transfer != null or requested_draft_model_name != null or
                     body.speculation_calibration != null or tool_parser != null or inkling_tools.items.len != 0 or body.tool_choice != null or wants_logprobs or
                     backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
                     return generationErrorResponse(ctx, error.UnsupportedQwen4Request);
@@ -18692,15 +18689,10 @@ pub const Node = struct {
                     body.speculation_calibration != null or tool_parser != null or wants_logprobs or
                     backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
                     return generationErrorResponse(ctx, error.UnsupportedInkling2Request);
-                const raw_effort = body.reasoning_effort;
-                const ChatOptions = @import("../architectures/inkling2_chat.zig").ChatOptions;
-                const effort = if (raw_effort) |value| ChatOptions.parseEffort(value) catch |err|
-                    return generationErrorResponse(ctx, err) else null;
                 var pipeline: inkling.ServingPipeline = .{
                     .resident = resident,
                     .session = model.session,
                     .text = inkling.TextPipeline.init(ctx.allocator, model.getTokenizer(), execution_control, messages.items, config, executor_contract.batch.max_input_tokens_per_item, resident.model.text.model_max_length, .{
-                        .effort = effort,
                         .tools = inkling_tools.items,
                         .choice = parsed_tool_choice,
                     }) catch |err| return generationErrorResponse(ctx, err),
@@ -18725,11 +18717,7 @@ pub const Node = struct {
                     body.speculation_calibration != null or tool_parser != null or wants_logprobs or
                     backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
                     return generationErrorResponse(ctx, error.UnsupportedInkling2Request);
-                const raw_effort = body.reasoning_effort;
-                const effort = if (raw_effort) |value| inkling.ChatOptions.parseEffort(value) catch |err|
-                    return generationErrorResponse(ctx, err) else null;
                 var pipeline = inkling.Pipeline.initChat(ctx.allocator, resident, model.session, model.getTokenizer(), execution_control, messages.items, config, executor_contract.batch.max_input_tokens_per_item, .{
-                    .effort = effort,
                     .tools = inkling_tools.items,
                     .choice = parsed_tool_choice,
                 }) catch |err|

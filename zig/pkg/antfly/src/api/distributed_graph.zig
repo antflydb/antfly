@@ -1867,10 +1867,14 @@ pub fn executeCrossRangeGraphRetriever(
     base_result: db_mod.types.SearchResult,
     retriever_query: graph_query_mod.GraphQuery,
     retriever_name: []const u8,
+    retriever_score_json: []const u8,
     start_hits: []const db_mod.types.SearchHit,
     consistency: raft_mod.ReadConsistency,
 ) !db_mod.types.GraphSearchResult {
     if (retriever_query.query_type != .traverse) return error.UnsupportedQueryRequest;
+    // Reached nodes take the retriever's `score`, seeded by the start list.
+    const scoring = try @import("antfly_local_sources").api_traverse_score.NodeScoring.create(alloc, retriever_score_json, start_hits);
+    defer scoring.destroy(alloc);
 
     var query = retriever_query;
     const selector_limit: usize = switch (query.start_nodes) {
@@ -1908,9 +1912,10 @@ pub fn executeCrossRangeGraphRetriever(
     try ranked.ensureTotalCapacity(alloc, result.nodes.len);
     for (result.nodes) |node| {
         if (node.table) |node_table| if (!std.mem.eql(u8, node_table, table_name)) continue;
+        const score = try scoring.callback().score(scoring, node);
         ranked.appendAssumeCapacity(.{
             .id = try alloc.dupe(u8, node.key),
-            .score = @floatCast(1.0 / (1.0 + @max(node.distance, 0))),
+            .score = @floatCast(score),
         });
     }
     const ranked_hits = try ranked.toOwnedSlice(alloc);

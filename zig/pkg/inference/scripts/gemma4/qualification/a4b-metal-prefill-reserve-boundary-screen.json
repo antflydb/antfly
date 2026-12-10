@@ -1,0 +1,345 @@
+{
+  "scope": "Resident M4 Max Q4_0 A4B, 3,750 tokens, 896-token chunks. Exact Nix Metal package. Only ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV differs in uninstrumented A/B controls. GPU intervals come from a separate trace; tracked GPU work is the union of command buffer intervals visible to the observer. Timed runs each launch and exit once.",
+  "stinkbug_package_sha256": "049ace36ce7c8cb8971eaf1840dc6e01106b8e272406724821887bd37d8004ac",
+  "stinkbug_alternate": [
+    {
+      "arm": "chunk-single-control-A",
+      "verified_output_ids": 32,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "process_peak_rss_bytes": 407814144,
+      "prefill_ms": 3518,
+      "decode_ms": 449,
+      "fresh_s": 4.2156
+    },
+    {
+      "arm": "chunk-single-control-C",
+      "verified_output_ids": 32,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "process_peak_rss_bytes": 407814144,
+      "prefill_ms": 3512,
+      "decode_ms": 449,
+      "fresh_s": 4.2108
+    },
+    {
+      "arm": "chunk-single-control512",
+      "verified_output_ids": 512,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "process_peak_rss_bytes": 408141824,
+      "prefill_ms": 3521,
+      "decode_ms": 6878,
+      "fresh_s": 10.6489
+    },
+    {
+      "arm": "chunk-single-reserve-B",
+      "verified_output_ids": 32,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "process_peak_rss_bytes": 409468928,
+      "prefill_ms": 3425,
+      "decode_ms": 449,
+      "fresh_s": 4.1283
+    },
+    {
+      "arm": "chunk-single-reserve512",
+      "verified_output_ids": 512,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "process_peak_rss_bytes": 409305088,
+      "prefill_ms": 3422,
+      "decode_ms": 6809,
+      "fresh_s": 10.4815
+    }
+  ],
+  "chunk_traces": {
+    "original": {
+      "trace_sha256": "0136aa319298fabd003d7834153a5b5cf6ae32867e8ac4e2bbad4a7a27de2de9",
+      "primary_ms": [
+        670.748,
+        718.229,
+        734.637,
+        754.162,
+        236.607
+      ],
+      "between_chunks": [
+        {
+          "interval_ms": 31.787,
+          "tracked_gpu_ms": 2.775,
+          "buffers": {
+            "no_compute_dispatch_recorded": 30,
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1
+          }
+        },
+        {
+          "interval_ms": 37.838,
+          "tracked_gpu_ms": 5.155,
+          "buffers": {
+            "no_compute_dispatch_recorded": 30,
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1
+          }
+        },
+        {
+          "interval_ms": 49.063,
+          "tracked_gpu_ms": 7.522,
+          "buffers": {
+            "no_compute_dispatch_recorded": 30,
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1
+          }
+        },
+        {
+          "interval_ms": 9.312,
+          "tracked_gpu_ms": 0.032,
+          "buffers": {
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1,
+            "no_compute_dispatch_recorded": 2
+          }
+        }
+      ]
+    },
+    "alternate": {
+      "trace_sha256": "bcadff96c8f0fc36bb8a4f3506d7515c95863858530b6882b615f871cc9693fb",
+      "primary_ms": [
+        683.678,
+        715.372,
+        731.586,
+        749.647,
+        235.121
+      ],
+      "between_chunks": [
+        {
+          "interval_ms": 28.797,
+          "tracked_gpu_ms": 2.809,
+          "buffers": {
+            "no_compute_dispatch_recorded": 30,
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1
+          }
+        },
+        {
+          "interval_ms": 38.042,
+          "tracked_gpu_ms": 5.192,
+          "buffers": {
+            "no_compute_dispatch_recorded": 30,
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1
+          }
+        },
+        {
+          "interval_ms": 50.112,
+          "tracked_gpu_ms": 7.564,
+          "buffers": {
+            "no_compute_dispatch_recorded": 30,
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1
+          }
+        },
+        {
+          "interval_ms": 9.171,
+          "tracked_gpu_ms": 0.029,
+          "buffers": {
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1,
+            "no_compute_dispatch_recorded": 2
+          }
+        }
+      ]
+    },
+    "growth-single-observe": {
+      "trace_sha256": "3a24fd8c6c6af19cd556c70b111657513018d712c96455dde12a4d1cb868e773",
+      "primary_ms": [
+        691.461,
+        751.595,
+        776.813,
+        805.772,
+        251.143
+      ],
+      "between_chunks": [
+        {
+          "interval_ms": 29.009,
+          "tracked_gpu_ms": 2.811,
+          "buffers": {
+            "no_compute_dispatch_recorded": 30,
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1
+          }
+        },
+        {
+          "interval_ms": 37.432,
+          "tracked_gpu_ms": 5.247,
+          "buffers": {
+            "no_compute_dispatch_recorded": 30,
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1
+          }
+        },
+        {
+          "interval_ms": 49.435,
+          "tracked_gpu_ms": 7.565,
+          "buffers": {
+            "no_compute_dispatch_recorded": 30,
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1
+          }
+        },
+        {
+          "interval_ms": 8.714,
+          "tracked_gpu_ms": 0.029,
+          "buffers": {
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1,
+            "no_compute_dispatch_recorded": 2
+          }
+        }
+      ]
+    },
+    "growth-single-reserve-observe": {
+      "trace_sha256": "4ff40852c5c77bc304d8d3c5e7d488e9f82e125f8a524b965821bc96abf75b35",
+      "primary_ms": [
+        690.523,
+        751.759,
+        776.205,
+        805.082,
+        251.262
+      ],
+      "between_chunks": [
+        {
+          "interval_ms": 9.079,
+          "tracked_gpu_ms": 0.068,
+          "buffers": {
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1
+          }
+        },
+        {
+          "interval_ms": 7.865,
+          "tracked_gpu_ms": 0.068,
+          "buffers": {
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1
+          }
+        },
+        {
+          "interval_ms": 7.925,
+          "tracked_gpu_ms": 0.068,
+          "buffers": {
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1
+          }
+        },
+        {
+          "interval_ms": 8.74,
+          "tracked_gpu_ms": 0.03,
+          "buffers": {
+            "antfly_q6_k_get_rows": 1,
+            "antfly_apply_scale_1x": 1,
+            "no_compute_dispatch_recorded": 2
+          }
+        }
+      ]
+    }
+  },
+  "wolfspider": [
+    {
+      "arm": "wa-single-control-repeat512",
+      "verified_output_ids": 512,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "process_peak_rss_bytes": 408125440,
+      "prefill_ms": 3377,
+      "decode_ms": 6780,
+      "fresh_s": 10.421,
+      "compiler_detected_at_exit": false
+    },
+    {
+      "arm": "wa-single-control32",
+      "verified_output_ids": 32,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "process_peak_rss_bytes": 416940032,
+      "prefill_ms": 3376,
+      "decode_ms": 444,
+      "fresh_s": 9.3652,
+      "compiler_detected_at_exit": false
+    },
+    {
+      "arm": "wa-single-control512",
+      "verified_output_ids": 512,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "process_peak_rss_bytes": 408403968,
+      "prefill_ms": 3483,
+      "decode_ms": 6368,
+      "fresh_s": 10.1324,
+      "compiler_detected_at_exit": true
+    },
+    {
+      "arm": "wa-single-reserve-repeat512",
+      "verified_output_ids": 512,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "process_peak_rss_bytes": 409518080,
+      "prefill_ms": 3288,
+      "decode_ms": 6733,
+      "fresh_s": 10.2902,
+      "compiler_detected_at_exit": false
+    },
+    {
+      "arm": "wa-single-reserve32",
+      "verified_output_ids": 32,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "process_peak_rss_bytes": 409387008,
+      "prefill_ms": 3287,
+      "decode_ms": 443,
+      "fresh_s": 3.9984,
+      "compiler_detected_at_exit": false
+    },
+    {
+      "arm": "wa-single-reserve512",
+      "verified_output_ids": 512,
+      "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "process_peak_rss_bytes": 409419776,
+      "prefill_ms": 3277,
+      "decode_ms": 6262,
+      "fresh_s": 9.8043,
+      "compiler_detected_at_exit": false
+    },
+    {
+      "arm": "wo-single-control32",
+      "verified_output_ids": 32,
+      "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "process_peak_rss_bytes": 407961600,
+      "prefill_ms": 3383,
+      "decode_ms": 442,
+      "fresh_s": 4.0946,
+      "compiler_detected_at_exit": false
+    },
+    {
+      "arm": "wo-single-control512",
+      "verified_output_ids": 512,
+      "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "process_peak_rss_bytes": 407928832,
+      "prefill_ms": 3378,
+      "decode_ms": 6629,
+      "fresh_s": 10.2836,
+      "compiler_detected_at_exit": false
+    },
+    {
+      "arm": "wo-single-reserve32",
+      "verified_output_ids": 32,
+      "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "process_peak_rss_bytes": 409305088,
+      "prefill_ms": 3298,
+      "decode_ms": 445,
+      "fresh_s": 3.9988,
+      "compiler_detected_at_exit": false
+    },
+    {
+      "arm": "wo-single-reserve512",
+      "verified_output_ids": 512,
+      "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "process_peak_rss_bytes": 409190400,
+      "prefill_ms": 3298,
+      "decode_ms": 6552,
+      "fresh_s": 10.0912,
+      "compiler_detected_at_exit": false
+    }
+  ],
+  "comparison_scope": "32-token screening using both orders across prompts; 512-token paired checks. The alternate-prompt control with a compiler at exit is retained and excluded from the comparison. Cold first launches can include Metal setup. GPU gap measurements use separate instrumented processes."
+}
