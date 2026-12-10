@@ -1,0 +1,388 @@
+\* All TLC check configs for AntflyEnrichmentLease.tla, one section per check.
+\* Sections are verbatim TLC config syntax extracted by scripts/tla-check.sh.
+\* Each Bad* mutant enables one Buggy* constant and pins the single named
+\* invariant or property it must violate.
+
+==== positive tier=fast
+\* Safety: crash, one takeover, side acquisition, rewind, late-commit environment.
+\* Two successive takeovers (MaxEpoch = 3) run in heavy-liveness.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 2
+    MaxFailures = 1
+    MaxCrashes = 1
+    MaxRewinds = 1
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANTS
+    TypeOK
+    WatermarksOrdered
+    NoStaleArtifactPublication
+    AppliedCoversOnlyFinishedWork
+    DurableScanCovered
+    PendingReplayRetained
+    ExhaustedRetryHasDurableRepairDebt
+    DeniedAcquireHasWaitBoundary
+    TicketRetriedOnlyWhenDue
+
+==== liveness tier=fast
+\* MaxCrashes = 0 keeps this in the fast tier; heavy-liveness-crash allows one crash.
+\* Drain liveness under FairSpec; one crash and lease churn, no rewind.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 2
+    MaxFailures = 1
+    MaxCrashes = 0
+    MaxRewinds = 0
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANTS
+    TypeOK
+    WatermarksOrdered
+    NoStaleArtifactPublication
+    AppliedCoversOnlyFinishedWork
+    DurableScanCovered
+    PendingReplayRetained
+    ExhaustedRetryHasDurableRepairDebt
+    DeniedAcquireHasWaitBoundary
+    TicketRetriedOnlyWhenDue
+
+PROPERTIES
+    EnrichmentEventuallyDrains
+
+==== heavy-liveness-crash tier=heavy
+\* The fast liveness section with one crash.
+\* Drain liveness under FairSpec; one crash and lease churn, no rewind.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 2
+    MaxFailures = 1
+    MaxCrashes = 1
+    MaxRewinds = 0
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANTS
+    TypeOK
+    WatermarksOrdered
+    NoStaleArtifactPublication
+    AppliedCoversOnlyFinishedWork
+    DurableScanCovered
+    PendingReplayRetained
+    ExhaustedRetryHasDurableRepairDebt
+    DeniedAcquireHasWaitBoundary
+    TicketRetriedOnlyWhenDue
+
+PROPERTIES
+    EnrichmentEventuallyDrains
+
+==== heavy-liveness tier=heavy
+\* Drain liveness plus safety at full bounds.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 3
+    MaxFailures = 1
+    MaxCrashes = 1
+    MaxRewinds = 1
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANTS
+    TypeOK
+    WatermarksOrdered
+    NoStaleArtifactPublication
+    AppliedCoversOnlyFinishedWork
+    DurableScanCovered
+    PendingReplayRetained
+    ExhaustedRetryHasDurableRepairDebt
+    DeniedAcquireHasWaitBoundary
+    TicketRetriedOnlyWhenDue
+
+PROPERTIES
+    EnrichmentEventuallyDrains
+
+==== BadUnfencedArtifactWrite
+\* Artifact publication trusts cached ownership instead of the in-txn lease record; a stale owner publishes after takeover.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 3
+    MaxFailures = 1
+    MaxCrashes = 1
+    MaxRewinds = 1
+    BuggyUnfencedArtifactWrite = TRUE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANT NoStaleArtifactPublication
+
+==== BadAppliedIgnoresTickets
+\* appliedThrough ignores oldestUnresolvedSequence; the watermark passes a parked ticket.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 3
+    MaxFailures = 1
+    MaxCrashes = 1
+    MaxRewinds = 1
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = TRUE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANT AppliedCoversOnlyFinishedWork
+
+==== BadLateReplayCommit
+\* writeReplayEntries accepts an append below the committed cut; a hidden reservation commits after the scan passed it.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 3
+    MaxFailures = 1
+    MaxCrashes = 1
+    MaxRewinds = 1
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = TRUE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANT AppliedCoversOnlyFinishedWork
+
+==== BadIgnoreGeneration
+\* Applied publication skips the replay-generation CAS; a pre-rewind pass republishes a stale cut.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 3
+    MaxFailures = 1
+    MaxCrashes = 1
+    MaxRewinds = 1
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = TRUE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANT AppliedCoversOnlyFinishedWork
+
+==== BadEarlyScanCursor
+\* The scan cursor is persisted before the window's outcomes are durable.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 3
+    MaxFailures = 1
+    MaxCrashes = 1
+    MaxRewinds = 1
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = TRUE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANT DurableScanCovered
+
+==== BadDropRepairDebt
+\* A terminal request failure retires its ticket without durable repair debt.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 3
+    MaxFailures = 1
+    MaxCrashes = 1
+    MaxRewinds = 1
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = TRUE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANT ExhaustedRetryHasDurableRepairDebt
+
+==== BadTruncateIgnoresEnrichment
+\* Replay truncation ignores the persisted enrichment applied sequence.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 3
+    MaxFailures = 1
+    MaxCrashes = 1
+    MaxRewinds = 1
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = TRUE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANT PendingReplayRetained
+
+==== BadNoDenialSleep
+\* A denied lease acquisition returns without the lease_denied_retry_sleep_ns wait.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 3
+    MaxFailures = 1
+    MaxCrashes = 1
+    MaxRewinds = 1
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = TRUE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANT DeniedAcquireHasWaitBoundary
+
+==== BadIgnoreTicketDeadline
+\* Due selection ignores ticket deadlines; a failed ticket is retried before its deadline.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 3
+    MaxFailures = 2
+    MaxCrashes = 1
+    MaxRewinds = 1
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = TRUE
+    BuggyDueOnlyWithNewWork = FALSE
+
+INVARIANT TicketRetriedOnlyWhenDue
+
+==== BadDueOnlyWithNewWork
+\* The due wave runs only when new replay exists; a parked ticket is never retried (stall).
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxEpoch = 2
+    MaxFailures = 1
+    MaxCrashes = 0
+    MaxRewinds = 0
+    BuggyUnfencedArtifactWrite = FALSE
+    BuggyAppliedIgnoresTickets = FALSE
+    BuggyLateReplayCommit = FALSE
+    BuggyIgnoreGeneration = FALSE
+    BuggyEarlyScanCursor = FALSE
+    BuggyDropRepairDebt = FALSE
+    BuggyTruncateIgnoresEnrichment = FALSE
+    BuggyNoDenialSleep = FALSE
+    BuggyIgnoreTicketDeadline = FALSE
+    BuggyDueOnlyWithNewWork = TRUE
+
+PROPERTY EnrichmentEventuallyDrains

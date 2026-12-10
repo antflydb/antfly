@@ -933,6 +933,10 @@ pub const Scenario = struct {
         complete: bool = false,
         tearing_down: bool = false,
         runtime_released: bool = false,
+        /// Teardown could not drain every canceled task. The runtime is
+        /// leaked (never freed under a parked task) so the history artifact
+        /// can still be written; `.cleanup` records the failure.
+        teardown_stalled: bool = false,
 
         fn init(alloc: std.mem.Allocator) !*State {
             const self = try alloc.create(State);
@@ -1051,10 +1055,12 @@ pub const Scenario = struct {
                     "full-cluster VOPR teardown could not drain canceled tasks: {s}; first capability violation={s} sequence={}",
                     .{ @errorName(err), @tagName(violation.operation), violation.sequence },
                 );
-                std.debug.panic(
-                    "full-cluster VOPR teardown could not drain canceled tasks: {s}",
+                std.debug.print(
+                    "full-cluster VOPR teardown could not drain canceled tasks: {s}; leaking the parked runtime so the artifact is still written\n",
                     .{@errorName(err)},
                 );
+                self.teardown_stalled = true;
+                return;
             };
             if (self.completion_future) |*future| {
                 future.cancel(self.sim.io());
@@ -1086,6 +1092,9 @@ pub const Scenario = struct {
 
         pub fn deinit(self: *State) void {
             self.releaseRuntime();
+            // Parked tasks still reference the simulator, fixtures and their
+            // allocator; freeing any of them would be a use-after-free.
+            if (self.teardown_stalled) return;
             self.sim.deinit();
             std.debug.assert(self.fixture_allocator.deinit() == 0);
             self.owner_alloc.destroy(self);

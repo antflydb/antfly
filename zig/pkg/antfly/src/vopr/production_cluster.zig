@@ -21,6 +21,7 @@ const std = @import("std");
 const casbin = @import("antfly_casbin");
 const vopr = @import("vopr");
 const data_runtime = @import("../data/runtime.zig");
+const topology_trace = @import("../topology_trace.zig");
 const metadata_api = @import("../metadata/api.zig");
 const metadata_http_server = @import("../metadata/http_server.zig");
 const metadata_http_test_runtime = @import("../metadata/http_test_runtime.zig");
@@ -405,6 +406,9 @@ pub const Fixture = struct {
     driver_rounds: u64 = 0,
     metadata_recovery_campaigns: u64 = 0,
     raft_driver_rounds: [node_count]u64 = @splat(0),
+    /// Driver rounds skipped because another task held `data_raft_mutex`
+    /// (tryRunRaftProgressRoundOnly returned false).
+    raft_driver_skips: [node_count]u64 = @splat(0),
     control_requests: std.Io.Semaphore = .{},
     control_completions: std.Io.Semaphore = .{},
     control_round_active: bool = false,
@@ -2664,7 +2668,7 @@ pub const Fixture = struct {
                 return;
             };
             self.raft_driver_active[index] = false;
-            if (advanced) self.raft_driver_rounds[index] +|= 1;
+            if (advanced) self.raft_driver_rounds[index] +|= 1 else self.raft_driver_skips[index] +|= 1;
             self.sim.io().sleep(.fromMilliseconds(cadence_ms), .awake) catch |err| {
                 if (err == error.Canceled and self.driver_stop) return;
                 self.driver_failure = err;
@@ -2904,6 +2908,7 @@ pub const Fixture = struct {
     }
 
     fn stopDataServerForRestart(self: *Fixture, index: usize) !void {
+        topology_trace.emit("fault.data_owner", .{ .node = @as(u64, index), .kind = "stop" });
         if (index >= self.data_server_count or !self.data_server_live[index])
             return error.ProductionDataRestartTargetUnavailable;
         self.data_server_paused[index] = true;
@@ -2933,6 +2938,7 @@ pub const Fixture = struct {
     }
 
     fn restartDataServer(self: *Fixture, index: usize) !void {
+        topology_trace.emit("fault.data_owner", .{ .node = @as(u64, index), .kind = "restart" });
         try self.initializeDataServer(index);
         errdefer {
             if (self.data_raft_listener_live[index]) {
@@ -5997,6 +6003,7 @@ pub const Fixture = struct {
         self.beginStandbyScalingOperation("restart metadata leader during split");
         self.transition_registrations[old_metadata_leader].?.deinit();
         self.transition_registrations[old_metadata_leader] = null;
+        topology_trace.emit("fault.metadata_leader", .{ .node = @as(u64, old_metadata_leader) });
         try self.metadata.?.cluster.restartNode(old_metadata_leader);
         self.transition_registrations[old_metadata_leader] = try self.metadata.?.replaceExternalTransitionOps(
             old_metadata_leader,
@@ -6717,6 +6724,13 @@ pub const Fixture = struct {
         if (self.standby_scaling_enabled) std.debug.print("standby cutoff wait={s} owner={} elapsed_ns={}\n", .{
             self.standby_scaling_wait, self.standby_scaling_wait_owner, self.sim.monotonic_ns - self.standby_scaling_wait_started_ns,
         });
+        if (self.metadata) |metadata| if (metadata.cluster_live) {
+            const net = metadata.cluster.virtual_network;
+            std.debug.print("metadata network at cutoff delivered={d} dropped={d} skipped_drains={d} queued={d} tick={d} foreign_drain_waits={d}\n", .{
+                net.delivered_count, net.dropped_count, net.skipped_drain_count, net.queued_requests.items.len, net.virtual_tick, metadata.cluster.foreign_drain_waits,
+            });
+        };
+        if (self.standby_scaling_enabled) std.debug.print("data raft driver at cutoff rounds={any} skipped={any}\n", .{ self.raft_driver_rounds, self.raft_driver_skips });
         if (self.standby_scaling_enabled and !self.complete) {
             var task_index: usize = 0;
             while (self.sim.taskSnapshotAt(task_index)) |task| : (task_index += 1) {

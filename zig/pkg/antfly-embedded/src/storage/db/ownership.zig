@@ -106,8 +106,12 @@ pub const State = struct {
         // A lease cannot be taken by a conforming peer before its durable
         // expiry. Keep the overwhelmingly common runtime tick on this
         // in-memory path and renew early enough to tolerate scheduler stalls.
-        if (!self.needsLeaseRefresh(now_ms)) return true;
+        if (!self.needsLeaseRefresh(now_ms)) {
+            @import("../../tracing/antfly_trace_writer.zig").protocolEvent("lease.cached", &.{ .text("key", self.lease.key), .text("owner", self.owner_id), .int("epoch", self.lease_epoch) });
+            return true;
+        }
         const acquired = try self.lease.tryAcquireFenced(self.owner_id, now_ms, self.lease_ttl_ms);
+        @import("../../tracing/antfly_trace_writer.zig").protocolEvent("lease.acquire", &.{ .text("key", self.lease.key), .text("owner", self.owner_id), .flag("acquired", acquired.acquired), .text("kind", @tagName(acquired.kind)), .int("epoch", acquired.epoch) });
         if (acquired.acquired) {
             self.has_lease = true;
             self.lease_epoch = acquired.epoch;
@@ -190,7 +194,8 @@ pub const State = struct {
 
     pub fn release(self: *State) void {
         if (self.lease_owned and self.has_lease) {
-            _ = self.lease.releaseFenced(self.owner_id, self.lease_epoch) catch false;
+            const released = self.lease.releaseFenced(self.owner_id, self.lease_epoch) catch false;
+            @import("../../tracing/antfly_trace_writer.zig").protocolEvent("lease.release", &.{ .text("key", self.lease.key), .text("owner", self.owner_id), .int("epoch", self.lease_epoch), .flag("released", released) });
         }
         self.has_lease = !self.lease_owned;
         self.lease_epoch = 0;

@@ -1,0 +1,102 @@
+\* Copyright 2026 Antfly, Inc.
+\*
+\* Licensed under the Apache License, Version 2.0 (the "License");
+\* you may not use this file except in compliance with the License.
+\* You may obtain a copy of the License at
+\*
+\*     http://www.apache.org/licenses/LICENSE-2.0
+\*
+\* Unless required by applicable law or agreed to in writing, software
+\* distributed under the License is distributed on an "AS IS" BASIS,
+\* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+\* See the License for the specific language governing permissions and
+\* limitations under the License.
+
+\* TLC config for TraceAntflyDistributedTransactionRecovery.tla. Constants
+\* are derived from the trace (JSON env var). Run with -workers 1.
+\* positive: pass/fail (POSTCONDITION TraceAccepted; on rejection TLC prints
+\*   <<"TraceUnmatched", index, name, shardId>> for the first unmatched event).
+\* witness: same, plus INVARIANT TraceNotFinished, which the shortest
+\*   explaining behavior violates; its counterexample labels each step with
+\*   the model action (act). Used by scripts/tla-conformance.py.
+\*   TraceNotFinished is listed last: TLC stops at the first violated
+\*   invariant, so every safety invariant is checked on the final state first.
+
+==== positive
+CONSTANTS
+    Participants <- TraceParticipants
+    Coord <- TraceCoord
+    Lanes = {"coord"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = FALSE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 1
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TypeOK
+    Agreement
+    PreparedAbortJustified
+    DecisionNeverReverses
+    NoFalseFailure
+    DecisionOutlivesPrepared
+
+POSTCONDITION TraceAccepted
+
+==== witness
+CONSTANTS
+    Participants <- TraceParticipants
+    Coord <- TraceCoord
+    Lanes = {"coord"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = FALSE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 1
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TypeOK
+    Agreement
+    PreparedAbortJustified
+    DecisionNeverReverses
+    NoFalseFailure
+    DecisionOutlivesPrepared
+    TraceNotFinished
+
+POSTCONDITION TraceAccepted

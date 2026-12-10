@@ -1,0 +1,1603 @@
+\* Copyright 2026 Antfly, Inc.
+\*
+\* Licensed under the Apache License, Version 2.0 (the "License");
+\* you may not use this file except in compliance with the License.
+\* You may obtain a copy of the License at
+\*
+\*     http://www.apache.org/licenses/LICENSE-2.0
+\*
+\* Unless required by applicable law or agreed to in writing, software
+\* distributed under the License is distributed on an "AS IS" BASIS,
+\* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+\* See the License for the specific language governing permissions and
+\* limitations under the License.
+
+\* TLC checks for AntflyRaftReadyPipeline.tla, one section per check. Every
+\* section lists all constants; mutants flip one Buggy* flag (two for
+\* BadApplyUnstableEarly) and pin the single invariant or property it breaks.
+\* Environments: positive = pipeline, durability and membership; lanes = both
+\* progress lanes; quarantine = two ceilings, operator and permit expiry;
+\* liveness = hot group with budget 1 next to a quarantinable group.
+
+==== positive tier=fast
+\* Group 1 campaigns, appends, heartbeats and commits a membership change at index 2; group 2 only heartbeats. Cadence lane.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANTS
+    TypeOK
+    NoDuplicateFairVisit
+    FairCoverageBeforeContinuation
+    ContinuationRequiresProductiveAdvance
+    ReadyStepBudgetBounded
+    NoConcurrentGroupProcessing
+    DurableMessagesBacked
+    HeartbeatsCarryNoPendingPromise
+    AppliedInOrderOnce
+    ApplyRequiresCommitAndDurable
+    ReadmissionBoundsQueues
+    AcceptedReadyOwned
+    ConfChangeAppliedOnce
+    ReadyMessagesPreserved
+    SnapshotMembershipMatchesAppliedIndex
+    QuarantineFreezesGroup
+    QuarantinedReadyRetained
+    OversizedReadyNeedsPermit
+    ResumeFencedByIncident
+    PermitsScopedToRetainedReady
+
+==== sync tier=fast
+\* The production paths the trace conformance run exercises: inline (synchronous) persistence, groups registered and removed between rounds, and activity hints without Ready work. Otherwise as positive.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = TRUE
+    DynamicGroups = TRUE
+    ActivityHints = TRUE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANTS
+    TypeOK
+    NoDuplicateFairVisit
+    FairCoverageBeforeContinuation
+    ContinuationRequiresProductiveAdvance
+    ReadyStepBudgetBounded
+    NoConcurrentGroupProcessing
+    DurableMessagesBacked
+    HeartbeatsCarryNoPendingPromise
+    AppliedInOrderOnce
+    ApplyRequiresCommitAndDurable
+    ReadmissionBoundsQueues
+    AcceptedReadyOwned
+    ConfChangeAppliedOnce
+    ReadyMessagesPreserved
+    SnapshotMembershipMatchesAppliedIndex
+    QuarantineFreezesGroup
+    QuarantinedReadyRetained
+    OversizedReadyNeedsPermit
+    ResumeFencedByIncident
+    PermitsScopedToRetainedReady
+
+==== lanes tier=fast
+\* As positive with one entry, plus the request lane (runProgressRound) contending for the mutex.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 1
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 1
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = TRUE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANTS
+    TypeOK
+    NoDuplicateFairVisit
+    FairCoverageBeforeContinuation
+    ContinuationRequiresProductiveAdvance
+    ReadyStepBudgetBounded
+    NoConcurrentGroupProcessing
+    DurableMessagesBacked
+    HeartbeatsCarryNoPendingPromise
+    AppliedInOrderOnce
+    ApplyRequiresCommitAndDurable
+    ReadmissionBoundsQueues
+    AcceptedReadyOwned
+    ConfChangeAppliedOnce
+    ReadyMessagesPreserved
+    SnapshotMembershipMatchesAppliedIndex
+    QuarantineFreezesGroup
+    QuarantinedReadyRetained
+    OversizedReadyNeedsPermit
+    ResumeFencedByIncident
+    PermitsScopedToRetainedReady
+
+==== quarantine tier=fast
+\* Group 2 grows a Ready past the persistence and apply ceilings; group 1 heartbeats. Operator list/resume and one permit expiry.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 2
+    ConfGroup = 0
+    ConfIdx = 2
+    OversizeReasons = {"persist", "apply"}
+    CampaignGroups = {}
+    HeartbeatGroups = {1}
+    AppendGroups = {}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 1
+    MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANTS
+    TypeOK
+    NoDuplicateFairVisit
+    FairCoverageBeforeContinuation
+    ContinuationRequiresProductiveAdvance
+    ReadyStepBudgetBounded
+    NoConcurrentGroupProcessing
+    DurableMessagesBacked
+    HeartbeatsCarryNoPendingPromise
+    AppliedInOrderOnce
+    ApplyRequiresCommitAndDurable
+    ReadmissionBoundsQueues
+    AcceptedReadyOwned
+    ConfChangeAppliedOnce
+    ReadyMessagesPreserved
+    SnapshotMembershipMatchesAppliedIndex
+    QuarantineFreezesGroup
+    QuarantinedReadyRetained
+    OversizedReadyNeedsPermit
+    ResumeFencedByIncident
+    PermitsScopedToRetainedReady
+
+==== liveness tier=fast
+\* Hot group 1 with budget 1 next to group 2, which appends and can be quarantined for the apply ceiling.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 1
+    MaxIndex = 2
+    MaxTerm = 1
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 1
+    BigGroup = 2
+    ConfGroup = 0
+    ConfIdx = 1
+    OversizeReasons = {"apply"}
+    CampaignGroups = {}
+    HeartbeatGroups = {}
+    AppendGroups = {2}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 1
+    MaxInc = 5
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION FairSpec
+PROPERTIES
+    ReadyGroupEventuallyServed
+    QuarantineEventuallyRecovers
+
+==== heavy-liveness tier=heavy
+\* Liveness with two ceilings on the quarantinable group and two backpressure denials.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 1
+    MaxIndex = 2
+    MaxTerm = 1
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 1
+    BigGroup = 2
+    ConfGroup = 0
+    ConfIdx = 1
+    OversizeReasons = {"persist", "apply"}
+    CampaignGroups = {}
+    HeartbeatGroups = {}
+    AppendGroups = {2}
+    RequestLane = FALSE
+    MaxDenials = 2
+    MaxExpiries = 1
+    MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION FairSpec
+PROPERTIES
+    ReadyGroupEventuallyServed
+    QuarantineEventuallyRecovers
+
+==== heavy tier=heavy
+\* Pipeline and quarantine together: group 1 as in positive; group 2 heartbeats and grows oversized entries, so the two groups' writes contend for MaxPendingIO = 1.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 2
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {"persist", "apply"}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 1
+    MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANTS
+    TypeOK
+    NoDuplicateFairVisit
+    FairCoverageBeforeContinuation
+    ContinuationRequiresProductiveAdvance
+    ReadyStepBudgetBounded
+    NoConcurrentGroupProcessing
+    DurableMessagesBacked
+    HeartbeatsCarryNoPendingPromise
+    AppliedInOrderOnce
+    ApplyRequiresCommitAndDurable
+    ReadmissionBoundsQueues
+    AcceptedReadyOwned
+    ConfChangeAppliedOnce
+    ReadyMessagesPreserved
+    SnapshotMembershipMatchesAppliedIndex
+    QuarantineFreezesGroup
+    QuarantinedReadyRetained
+    OversizedReadyNeedsPermit
+    ResumeFencedByIncident
+    PermitsScopedToRetainedReady
+
+==== BadRepeatHot expect=NoDuplicateFairVisit
+\* nextReadyGroup's fallback scan ignores ready_visit_epoch and probes a group the pass already visited.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = TRUE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT NoDuplicateFairVisit
+
+==== BadEarlyContinuation expect=FairCoverageBeforeContinuation
+\* Continuation work starts before the fair pass has given every active group its opportunity.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = TRUE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT FairCoverageBeforeContinuation
+
+==== BadDeniedContinuation expect=ContinuationRequiresProductiveAdvance
+\* deferReady queues a denied frontier for same-round continuation instead of the next fair pass.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = TRUE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT ContinuationRequiresProductiveAdvance
+
+==== BadOverBudget expect=ReadyStepBudgetBounded
+\* The Ready loops ignore max_ready_steps.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 1
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = TRUE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT ReadyStepBudgetBounded
+
+==== BadUnlockedProgress expect=NoConcurrentGroupProcessing
+\* The request lane runs runProgressRound without data_raft_mutex.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 1
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 1
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = TRUE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = TRUE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT NoConcurrentGroupProcessing
+
+==== BadSendBeforeDurable expect=DurableMessagesBacked
+\* The Ready's storage_append responses (votes, append acks) are sent when begin_ready starts the write.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = TRUE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT DurableMessagesBacked
+
+==== BadPrepareWhilePending expect=DurableMessagesBacked
+\* A second Ready is prepared and written while the group's first write is still pending; the later write can finish first.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 2
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = TRUE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT DurableMessagesBacked
+
+==== BadHeartbeatAnyTerm expect=HeartbeatsCarryNoPendingPromise
+\* takeDurabilityIndependentControl drops the durable_term filter and releases a heartbeat from a newer, not yet durable term.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = TRUE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT HeartbeatsCarryNoPendingPromise
+
+==== BadPartialCompletion expect=AppliedInOrderOnce
+\* A completed write hands its committed entries to apply before outbound re-admission, then retries the whole completion.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = TRUE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT AppliedInOrderOnce
+
+==== BadApplyUnstableEarly expect=ApplyRequiresCommitAndDurable
+\* Both protections removed: prepareReady releases committed-but-unstable entries AND apply is enqueued at begin_ready. Either one alone is masked by the other (see the report).
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = TRUE
+    BuggyApplyAtAccept = TRUE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT ApplyRequiresCommitAndDurable
+
+==== BadSkipReadmission expect=ReadmissionBoundsQueues
+\* A completed write is released without re-checking outbound/apply capacity.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = TRUE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT ReadmissionBoundsQueues
+
+==== BadAcceptBeforeAdmission expect=AcceptedReadyOwned
+\* acceptPreparedReady runs before the admission gates; a denied Ready is then neither persisted nor retained.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = TRUE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT AcceptedReadyOwned
+
+==== BadApplyConfBeforeAdmission expect=ConfChangeAppliedOnce
+\* applyCommittedConfChanges runs before the admission gates; a denial makes the next attempt apply it again.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = TRUE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT ConfChangeAppliedOnce
+
+==== BadAliasMessages expect=ReadyMessagesPreserved
+\* Acceptance clears the whole message buffer after the conf change appended to it, losing the new message.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = TRUE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT ReadyMessagesPreserved
+
+==== BadLiveMembership expect=SnapshotMembershipMatchesAppliedIndex
+\* The snapshot candidate takes live Raft membership instead of the apply task's conf_state.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 1
+    ConfIdx = 2
+    OversizeReasons = {}
+    CampaignGroups = {1}
+    HeartbeatGroups = {1, 2}
+    AppendGroups = {1}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 0
+    MaxInc = 4
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = TRUE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT SnapshotMembershipMatchesAppliedIndex
+
+==== BadIgnoreQuiesced expect=QuarantineFreezesGroup
+\* nextReadyGroup does not skip quiesced (quarantined) groups.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 2
+    ConfGroup = 0
+    ConfIdx = 2
+    OversizeReasons = {"persist", "apply"}
+    CampaignGroups = {}
+    HeartbeatGroups = {1}
+    AppendGroups = {}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 1
+    MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = TRUE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT QuarantineFreezesGroup
+
+==== BadDropOversized expect=QuarantinedReadyRetained
+\* An oversized Ready is consumed (accepted and discarded) when its group is quarantined.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 2
+    ConfGroup = 0
+    ConfIdx = 2
+    OversizeReasons = {"persist", "apply"}
+    CampaignGroups = {}
+    HeartbeatGroups = {1}
+    AppendGroups = {}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 1
+    MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = TRUE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT QuarantinedReadyRetained
+
+==== BadIgnoreApplyCeiling expect=OversizedReadyNeedsPermit
+\* The apply hard ceiling is not checked; an oversized Ready crosses the boundary without a permit.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 2
+    ConfGroup = 0
+    ConfIdx = 2
+    OversizeReasons = {"persist", "apply"}
+    CampaignGroups = {}
+    HeartbeatGroups = {1}
+    AppendGroups = {}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 1
+    MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = TRUE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT OversizedReadyNeedsPermit
+
+==== BadStaleResume expect=ResumeFencedByIncident
+\* resumeQuarantinedGroup ignores expected_incident_id; a delayed resume clears a newer incident.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 2
+    ConfGroup = 0
+    ConfIdx = 2
+    OversizeReasons = {"persist", "apply"}
+    CampaignGroups = {}
+    HeartbeatGroups = {1}
+    AppendGroups = {}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 1
+    MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = TRUE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT ResumeFencedByIncident
+
+==== BadPermitReuse expect=PermitsScopedToRetainedReady
+\* crossIrreversibleBoundary does not consume the recovery permits it used.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 2
+    MaxIndex = 2
+    MaxTerm = 2
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 0
+    BigGroup = 2
+    ConfGroup = 0
+    ConfIdx = 2
+    OversizeReasons = {"persist", "apply"}
+    CampaignGroups = {}
+    HeartbeatGroups = {1}
+    AppendGroups = {}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 1
+    MaxInc = 6
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = TRUE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION Spec
+INVARIANT PermitsScopedToRetainedReady
+
+==== BadContinuationPreemptsFair expect=ReadyGroupEventuallyServed
+\* A productive group with more work is pushed to the head of the fair queue; with budget 1 the hot group starves its peer.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 1
+    MaxIndex = 2
+    MaxTerm = 1
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 1
+    BigGroup = 2
+    ConfGroup = 0
+    ConfIdx = 1
+    OversizeReasons = {"apply"}
+    CampaignGroups = {}
+    HeartbeatGroups = {}
+    AppendGroups = {2}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 1
+    MaxInc = 5
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = TRUE
+    BuggyResumeWithoutPermit = FALSE
+SPECIFICATION FairSpec
+PROPERTY ReadyGroupEventuallyServed
+
+==== BadResumeWithoutPermit expect=QuarantineEventuallyRecovers
+\* Resume clears the quarantine without a recovery permit; the unchanged Ready is quarantined again forever.
+CONSTANTS
+    N = 2
+    MaxReadySteps = 1
+    MaxIndex = 2
+    MaxTerm = 1
+    MaxPendingIO = 1
+    CapOut = 1
+    CapApply = 2
+    HotGroup = 1
+    BigGroup = 2
+    ConfGroup = 0
+    ConfIdx = 1
+    OversizeReasons = {"apply"}
+    CampaignGroups = {}
+    HeartbeatGroups = {}
+    AppendGroups = {2}
+    RequestLane = FALSE
+    MaxDenials = 1
+    MaxExpiries = 1
+    MaxInc = 5
+    SyncPersist = FALSE
+    DynamicGroups = FALSE
+    ActivityHints = FALSE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = TRUE
+SPECIFICATION FairSpec
+PROPERTY QuarantineEventuallyRecovers

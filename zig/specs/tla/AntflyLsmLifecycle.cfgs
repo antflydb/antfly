@@ -1,0 +1,22 @@
+==== positive tier=core
+\* TLC config for AntflyLsmLifecycle.tla.
+\* Run from zig/: bash ../scripts/tla-check.sh run AntflyLsmLifecycle
+
+CONSTANTS
+    ReadCache = ReadCache
+    WriteCache = WriteCache
+
+SPECIFICATION Spec
+
+INVARIANTS
+    Safety
+    TypeOK
+    CacheActiveLeaseReachable
+    CacheNoRetiredEntryWithoutLease
+    CachePublishedEntryHasRetireCapacity
+    CacheDestroyedHasNoLease
+    SnapshotActiveReaderReachable
+    SnapshotPublishedHasRetireCapacity
+    SnapshotNoRetiredWithoutReader
+    IndexNoTempLeak
+    IndexFailedOpFreedTemps

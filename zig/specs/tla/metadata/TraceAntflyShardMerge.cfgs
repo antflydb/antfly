@@ -1,0 +1,108 @@
+\* Copyright 2026 Antfly, Inc.
+\*
+\* Licensed under the Apache License, Version 2.0 (the "License");
+\* you may not use this file except in compliance with the License.
+\* You may obtain a copy of the License at
+\*
+\*     http://www.apache.org/licenses/LICENSE-2.0
+\*
+\* Unless required by applicable law or agreed to in writing, software
+\* distributed under the License is distributed on an "AS IS" BASIS,
+\* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+\* See the License for the specific language governing permissions and
+\* limitations under the License.
+
+\* TLC config for TraceAntflyShardMerge.tla. Bounds are derived from the
+\* trace (JSON env var). Run with -workers 1.
+\* positive: pass/fail (POSTCONDITION TraceAccepted; on rejection TLC prints
+\*   <<"TraceUnmatched", index, name, detail>> for the first unmatched event).
+\* witness: same, plus INVARIANT TraceNotFinished; the counterexample is the
+\*   shortest explaining behavior with each step labeled (act). Used by
+\*   scripts/tla-conformance.py.
+\* Both check today's ordinary protocol (Mode = "ordinary", every Buggy* and
+\* lead switch FALSE). Client writes are silent, so NWrites = 1 is enough.
+\* Keep TraceNotFinished last in witness: TLC stops at the first violated
+\*   invariant, so one listed after it is never checked on the final state.
+
+==== positive
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 1
+    MaxTerm <- TraceMaxTerm
+    MaxAttempt <- TraceMaxAttempt
+    MaxTid = 1
+    MaxCrash <- TraceMaxCrash
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TypeOK
+    NoAckedWriteLost
+    NoDoubleServe
+    RolledBackLeavesDonorAuthoritative
+    AcceptingOnlyCurrentTransition
+    ArbitrationExclusive
+    TerminalReleasesReservation
+
+POSTCONDITION TraceAccepted
+
+==== witness
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 1
+    MaxTerm <- TraceMaxTerm
+    MaxAttempt <- TraceMaxAttempt
+    MaxTid = 1
+    MaxCrash <- TraceMaxCrash
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TypeOK
+    NoAckedWriteLost
+    NoDoubleServe
+    RolledBackLeavesDonorAuthoritative
+    AcceptingOnlyCurrentTransition
+    ArbitrationExclusive
+    TerminalReleasesReservation
+    TraceNotFinished
+
+POSTCONDITION TraceAccepted

@@ -25,6 +25,7 @@ const snapshot_iface = @import("snapshot_iface.zig");
 const backpressure_iface = @import("backpressure_iface.zig");
 const replica_mod = @import("replica.zig");
 const replica_catalog_iface = @import("replica_catalog_iface.zig");
+const ready_trace_mod = @import("ready_trace.zig");
 
 pub const RuntimeConfig = struct {
     tick_interval_ms: u32 = 100,
@@ -81,6 +82,9 @@ pub const RuntimeHooks = struct {
     backpressure: ?backpressure_iface.Backpressure = null,
     replica_catalog: ?replica_catalog_iface.ReplicaCatalog = null,
     replica_factory: ?replica_catalog_iface.ReplicaFactory = null,
+    /// Simulator-only observation of Ready pipeline decisions (see
+    /// ready_trace.zig). Null in production.
+    ready_trace: ?ready_trace_mod.ReadyTrace = null,
 };
 
 pub const ReadyGroupDiagnostics = struct {
@@ -578,6 +582,7 @@ pub const MultiRaft = struct {
     metrics: HostMetrics = .{},
 
     pub fn init(alloc: std.mem.Allocator, cfg: RuntimeConfig, hooks: RuntimeHooks) MultiRaft {
+        if (hooks.ready_trace) |trace| trace.emit(.{ .host_init = {} });
         return .{
             .alloc = alloc,
             .cfg = cfg,
@@ -658,6 +663,7 @@ pub const MultiRaft = struct {
             self.metrics.transport_group_serves += 1;
         }
         self.refreshMetricsTopology();
+        if (self.hooks.ready_trace) |trace| trace.emit(.{ .group_added = ready_trace_mod.snapshot(self, cfg.group_id) });
     }
 
     pub fn ensureReplica(self: *MultiRaft, desc: replica_mod.ReplicaDescriptor) !replica_mod.EnsureReplicaResult {
@@ -717,6 +723,7 @@ pub const MultiRaft = struct {
             if (self.isGroupQuiesced(desc.group.group_id)) {
                 result.resumed = self.scheduler.resumeGroupOnActivity(desc.group.group_id);
                 if (result.resumed) self.refreshMetricsTopology();
+                if (result.resumed) if (self.hooks.ready_trace) |trace| trace.emit(.{ .group_resumed = desc.group.group_id });
             }
         } else {
             try self.addGroup(desc.group);
@@ -844,6 +851,7 @@ pub const MultiRaft = struct {
         var grp = removed.value;
         grp.deinit();
         _ = self.scheduler.unregisterGroup(group_id);
+        if (self.hooks.ready_trace) |trace| trace.emit(.{ .group_removed = group_id });
         if (self.hooks.transport) |transport| {
             transport.unserveGroup(group_id) catch unreachable;
             self.metrics.transport_group_unserves += 1;
@@ -857,6 +865,7 @@ pub const MultiRaft = struct {
         if (!self.groups.contains(group_id)) return error.UnknownGroup;
         try self.scheduler.quiesceGroup(group_id);
         self.refreshMetricsTopology();
+        if (self.hooks.ready_trace) |trace| trace.emit(.{ .group_quiesced = group_id });
     }
 
     pub fn resumeGroup(self: *MultiRaft, group_id: core.types.GroupId) !void {
@@ -865,6 +874,7 @@ pub const MultiRaft = struct {
             return error.GroupHardQuarantined;
         _ = self.scheduler.resumeGroup(group_id);
         self.refreshMetricsTopology();
+        if (self.hooks.ready_trace) |trace| trace.emit(.{ .group_resumed = group_id });
     }
 
     /// Explicitly acknowledge and retry a quarantined group after an operator
@@ -905,6 +915,7 @@ pub const MultiRaft = struct {
             return error.QuarantineLimitStillExceeded;
         }
         _ = try self.scheduler.resumeQuarantinedGroup(group_id, options.expected_incident_id);
+        if (self.hooks.ready_trace) |trace| trace.emit(.{ .quarantine_resume = .{ .group = group_id, .incident = options.expected_incident_id } });
         self.metrics.quarantine_resume_successes +|= 1;
         self.refreshMetricsTopology();
     }
@@ -1018,10 +1029,16 @@ pub const MultiRaft = struct {
             // messages. Inbound traffic still progresses; established-term
             // leaders retain their heartbeat and quorum clocks.
             if (hard.current_term != pending.operation.durable_term or
-                hard.voted_for != pending.operation.durable_vote) return;
+                hard.voted_for != pending.operation.durable_vote)
+            {
+                if (self.hooks.ready_trace) |trace| trace.emit(.{ .tick = .{ .snap = ready_trace_mod.snapshot(self, group_id), .hinted = false, .skipped = true } });
+                return;
+            }
         }
         grp.tick();
-        if (grp.hasReady()) self.scheduler.noteReady(group_id);
+        const hinted = grp.hasReady();
+        if (hinted) self.scheduler.noteReady(group_id);
+        if (self.hooks.ready_trace) |trace| trace.emit(.{ .tick = .{ .snap = ready_trace_mod.snapshot(self, group_id), .hinted = hinted, .skipped = false } });
     }
 
     pub fn tickBatch(self: *MultiRaft, alloc: std.mem.Allocator) ![]core.types.GroupId {
@@ -1048,6 +1065,7 @@ pub const MultiRaft = struct {
     pub fn runRound(self: *MultiRaft, max_tick_groups: usize, max_ready_steps: usize) !HostRound {
         const round_start_ns = clock.monotonicNs();
         const virtual_time = self.scheduler.advanceVirtualTime();
+        if (self.hooks.ready_trace) |trace| ready_trace_mod.emitRoundBegin(self, trace, .cadence, max_ready_steps);
         var ticked_groups: usize = 0;
         const tick_limit = @min(max_tick_groups, self.scheduler.activeGroupCount());
 
@@ -1059,6 +1077,7 @@ pub const MultiRaft = struct {
         const tick_elapsed_ns = clock.elapsedSinceNs(tick_start_ns);
 
         var drain_diag = DrainReadyDiagnostics{};
+        if (self.hooks.ready_trace) |trace| ready_trace_mod.emitDrainBegin(self, trace, .cadence);
         const drain_ready_start_ns = clock.monotonicNs();
         const ready_result = try self.drainReadyWithDiagnostics(max_ready_steps, &drain_diag);
         const drain_ready_elapsed_ns = clock.elapsedSinceNs(drain_ready_start_ns);
@@ -1097,6 +1116,10 @@ pub const MultiRaft = struct {
     pub fn runProgressRound(self: *MultiRaft, max_ready_steps: usize) !HostRound {
         const round_start_ns = clock.monotonicNs();
         var drain_diag = DrainReadyDiagnostics{};
+        if (self.hooks.ready_trace) |trace| {
+            ready_trace_mod.emitRoundBegin(self, trace, .request, max_ready_steps);
+            ready_trace_mod.emitDrainBegin(self, trace, .request);
+        }
         const drain_ready_start_ns = clock.monotonicNs();
         const ready_result = try self.drainReadyWithDiagnostics(max_ready_steps, &drain_diag);
 
@@ -1152,8 +1175,10 @@ pub const MultiRaft = struct {
     pub fn stepWithDisposition(self: *MultiRaft, group_id: core.types.GroupId, msg: core.Message) !StepDisposition {
         if (try self.activityDisposition(group_id) == .quarantined) {
             self.metrics.quarantined_inbound_messages +|= 1;
+            if (self.hooks.ready_trace) |trace| ready_trace_mod.emitActivity(self, trace, group_id, .quarantined_step, true);
             return .quarantined;
         }
+        defer self.traceActivity(group_id, .step);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
         try grp.step(msg);
         return .applied;
@@ -1166,18 +1191,21 @@ pub const MultiRaft = struct {
 
     pub fn campaignGroup(self: *MultiRaft, group_id: core.types.GroupId) !void {
         try self.resumeOnActivity(group_id);
+        defer self.traceActivity(group_id, .campaign);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
         try grp.campaign();
     }
 
     pub fn transferLeader(self: *MultiRaft, group_id: core.types.GroupId, transferee: core.types.NodeId) !void {
         try self.resumeOnActivity(group_id);
+        defer self.traceActivity(group_id, .transfer_leader);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
         try grp.transferLeader(transferee);
     }
 
     pub fn forgetLeader(self: *MultiRaft, group_id: core.types.GroupId) !void {
         try self.resumeOnActivity(group_id);
+        defer self.traceActivity(group_id, .forget_leader);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
         try grp.forgetLeader();
     }
@@ -1195,6 +1223,7 @@ pub const MultiRaft = struct {
     ) !void {
         accepted_index.* = null;
         try self.resumeOnActivity(group_id);
+        defer self.traceActivity(group_id, .propose);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
         try grp.proposeWithReceipt(data, accepted_index);
     }
@@ -1209,6 +1238,7 @@ pub const MultiRaft = struct {
         accepted_first_index.* = null;
         accepted_last_index.* = null;
         try self.resumeOnActivity(group_id);
+        defer self.traceActivity(group_id, .propose);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
         try grp.proposeBatchWithReceipt(
             payloads,
@@ -1264,12 +1294,14 @@ pub const MultiRaft = struct {
 
     pub fn readIndex(self: *MultiRaft, group_id: core.types.GroupId, request_ctx: []const u8) !void {
         try self.resumeOnActivity(group_id);
+        defer self.traceActivity(group_id, .read_index);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
         try grp.readIndex(request_ctx);
     }
 
     pub fn fetchSnapshot(self: *MultiRaft, req: snapshot_transport_iface.SnapshotFetchRequest) !void {
         try self.resumeOnActivity(req.group_id);
+        defer self.traceActivity(req.group_id, .fetch_snapshot);
         const snapshot_transport = self.hooks.snapshot_transport orelse return error.MissingSnapshotTransport;
         try snapshot_transport.fetchSnapshot(req, self.snapshotReceiver());
     }
@@ -1300,12 +1332,14 @@ pub const MultiRaft = struct {
 
     pub fn proposeConfChange(self: *MultiRaft, group_id: core.types.GroupId, conf_change: core.ConfChange) !void {
         try self.resumeOnActivity(group_id);
+        defer self.traceActivity(group_id, .conf_change);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
         try grp.proposeConfChange(conf_change);
     }
 
     pub fn proposeConfChangeV2(self: *MultiRaft, group_id: core.types.GroupId, conf_change: core.ConfChangeV2) !void {
         try self.resumeOnActivity(group_id);
+        defer self.traceActivity(group_id, .conf_change);
         const grp = self.group(group_id) orelse return error.UnknownGroup;
         try grp.proposeConfChangeV2(conf_change);
     }
@@ -1394,7 +1428,9 @@ pub const MultiRaft = struct {
             defer self.scheduler.finishReadyPass(&ready_pass);
             while (fair_attempts < scan_limit) : (fair_attempts += 1) {
                 if (result.processed_ready_steps >= max_ready_steps) break;
+                const fallback_before = ready_pass.fallback_checked;
                 const group_id = self.scheduler.nextReadyGroup(&ready_pass) orelse break;
+                if (self.hooks.ready_trace) |trace| trace.emit(.{ .ready_pick = .{ .pass = .fair, .group = group_id, .fallback = ready_pass.fallback_checked != fallback_before } });
                 if (try self.processReadyCandidate(group_id, &outbox, batch, diagnostics, oversized_ready_groups)) {
                     result.processed_groups += 1;
                     result.processed_ready_steps += 1;
@@ -1404,6 +1440,17 @@ pub const MultiRaft = struct {
         self.quiesceOversizedReadyGroups(
             oversized_ready_groups.items,
             &oversized_quarantine_cursor,
+        );
+        if (self.hooks.ready_trace) |trace| ready_trace_mod.emitPassEnd(
+            self,
+            trace,
+            .fair,
+            result.processed_ready_steps,
+            fair_attempts,
+            result.processed_ready_steps,
+            result.processed_ready_steps > 0 and
+                result.processed_ready_steps < max_ready_steps and
+                self.scheduler.hasQueuedContinuation(),
         );
 
         // If budget remains, every group received one fair opportunity above.
@@ -1425,6 +1472,7 @@ pub const MultiRaft = struct {
                     continuation_attempts < continuation_attempt_limit)
                 {
                     const group_id = self.scheduler.nextReadyGroup(&ready_pass) orelse break;
+                    if (self.hooks.ready_trace) |trace| trace.emit(.{ .ready_pick = .{ .pass = .continuation, .group = group_id, .fallback = false } });
                     continuation_attempts += 1;
                     attempted_this_pass += 1;
                     if (try self.processReadyCandidate(group_id, &outbox, batch, diagnostics, oversized_ready_groups)) {
@@ -1437,6 +1485,18 @@ pub const MultiRaft = struct {
                 oversized_ready_groups.items,
                 &oversized_quarantine_cursor,
             );
+            if (self.hooks.ready_trace) |trace| ready_trace_mod.emitPassEnd(
+                self,
+                trace,
+                .continuation,
+                result.processed_ready_steps,
+                attempted_this_pass,
+                progressed_this_pass,
+                attempted_this_pass != 0 and progressed_this_pass != 0 and
+                    result.processed_ready_steps < max_ready_steps and
+                    continuation_attempts < continuation_attempt_limit and
+                    self.scheduler.hasQueuedContinuation(),
+            );
             if (attempted_this_pass == 0 or progressed_this_pass == 0) break;
         }
         if (diagnostics) |diag| diag.scan_elapsed_ns = clock.elapsedSinceNs(scan_start_ns);
@@ -1448,6 +1508,7 @@ pub const MultiRaft = struct {
         try self.flushPendingApply();
         if (diagnostics) |diag| diag.apply_flush_elapsed_ns = clock.elapsedSinceNs(apply_flush_start_ns);
         const transport_flush_start_ns = if (diagnostics != null) clock.monotonicNs() else 0;
+        if (self.hooks.ready_trace) |trace| trace.emit(.{ .transport_flush = .{ .messages = self.pending_outbox.len() } });
         try self.flushPendingTransport();
         if (diagnostics) |diag| diag.transport_flush_elapsed_ns = clock.elapsedSinceNs(transport_flush_start_ns);
         if (batch) |persist_batch| {
@@ -1482,8 +1543,15 @@ pub const MultiRaft = struct {
                     .{ oversized.group_id, @errorName(err) },
                 );
                 self.scheduler.deferReady(oversized.group_id);
+                if (self.hooks.ready_trace) |trace| trace.emit(.{ .hint = .{ .group = oversized.group_id } });
                 continue;
             };
+            if (self.hooks.ready_trace) |trace| trace.emit(.{ .quarantine = .{
+                .group = oversized.group_id,
+                .reason = @tagName(oversized.reason),
+                .incident = if (self.scheduler.groupQuarantine(oversized.group_id)) |q| q.incident_id else 0,
+                .observed_bytes = oversized.observed_bytes,
+            } });
             changed = true;
         }
         if (changed) self.refreshMetricsTopology();
@@ -1539,7 +1607,10 @@ pub const MultiRaft = struct {
     ) !bool {
         const grp = self.group(group_id) orelse return error.UnknownGroup;
         if (self.pending_persistence.getPtr(group_id)) |pending| {
-            if (pending.failure) |err| return err;
+            if (pending.failure) |err| {
+                self.traceOutcome(group_id, .pending_failure);
+                return err;
+            }
             if (pending.operation.isComplete()) {
                 const pressure = summarizeReady(group_id, pending.ready);
                 const apply_tasks: usize = if (pending.ready.snapshot != null or pending.ready.committed_entries.len != 0 or pending.ready.read_states.len != 0) 1 else 0;
@@ -1549,6 +1620,7 @@ pub const MultiRaft = struct {
                 const apply_admitted = self.hasApplyCapacity(apply_tasks, apply_bytes) or
                     (self.pending_apply.items.len == 0 and apply_tasks <= self.cfg.max_pending_apply_tasks);
                 if (outbound_admitted and apply_admitted) {
+                    const completed_summary = if (self.hooks.ready_trace != null) ready_trace_mod.summarize(pending.ready) else ready_trace_mod.ReadySummary{};
                     pending.operation.complete() catch |err| {
                         pending.failure = err;
                         return err;
@@ -1572,6 +1644,7 @@ pub const MultiRaft = struct {
                     completed.deinit(self.alloc);
                     if (published_snapshot) self.clearSnapshotPublish(&self.snapshot_publish.?);
                     self.scheduler.completeReady(group_id, true);
+                    if (self.hooks.ready_trace) |trace| ready_trace_mod.emitCrossed(self, trace, group_id, .completed, completed_summary, false, true, 0);
                     return true;
                 }
             }
@@ -1598,6 +1671,7 @@ pub const MultiRaft = struct {
                 }
             }
             self.scheduler.deferReady(group_id);
+            if (self.hooks.ready_trace) |trace| ready_trace_mod.emitCrossed(self, trace, group_id, .wait, .{}, false, false, heartbeats.len);
             return heartbeats.len != 0 or reads_progressed;
         }
         if (grp.asyncStorageWrites() and persist_batch == null and self.pending_persistence.count() < self.cfg.max_pending_persistence_tasks) {
@@ -1606,17 +1680,20 @@ pub const MultiRaft = struct {
                 if (try begin(storage.ptr, group_id, &admission, self.persistence_wake)) |operation| {
                     self.consumeRecoveryPermit(group_id, .persistence_ready_too_large);
                     self.retainMaintenance(group_id, operation, .maintenance);
+                    self.traceOutcome(group_id, .maintenance);
                     return true;
                 }
                 if (admission.observed_bytes > admission.max_bytes) {
                     if (self.pending_persistence.count() == 0) oversized_ready_groups.appendAssumeCapacity(.{ .group_id = group_id, .reason = .persistence_ready_too_large, .observed_bytes = admission.observed_bytes, .configured_limit = self.cfg.max_single_persistence_bytes });
                     self.scheduler.deferReady(group_id);
+                    self.traceOutcome(group_id, .maintenance_oversized);
                     return false;
                 }
             };
         }
         if (!grp.hasReady()) {
             self.scheduler.completeReady(group_id, false);
+            self.traceOutcome(group_id, .no_ready);
             return false;
         }
 
@@ -1625,6 +1702,7 @@ pub const MultiRaft = struct {
         if (diagnostics) |diag| diag.ready_build_elapsed_ns = clock.elapsedSinceNs(ready_build_start_ns);
         if (ready.isEmpty()) {
             self.scheduler.completeReady(group_id, false);
+            self.traceOutcome(group_id, .empty_ready);
             return false;
         }
 
@@ -1645,6 +1723,7 @@ pub const MultiRaft = struct {
                 .observed_bytes = persistence_bytes,
                 .configured_limit = self.cfg.max_single_persistence_bytes,
             });
+            self.traceOutcome(group_id, .oversized_persist);
             return false;
         }
         if (has_async_persistence and ready.requiresPersistence() and
@@ -1653,6 +1732,7 @@ pub const MultiRaft = struct {
                     persistence_bytes > self.cfg.max_pending_persistence_bytes -| self.pending_persistence_bytes)))
         {
             self.scheduler.deferReady(group_id);
+            self.traceOutcome(group_id, .deferred_persist_capacity);
             return false;
         }
         if (diagnostics) |diag| {
@@ -1676,6 +1756,7 @@ pub const MultiRaft = struct {
                 if (diagnostics) |diag| diag.denied_by_backpressure = true;
                 self.metrics.backpressure_denials += 1;
                 self.scheduler.deferReady(group_id);
+                self.traceOutcome(group_id, .deferred_backpressure);
                 return false;
             }
         }
@@ -1728,6 +1809,7 @@ pub const MultiRaft = struct {
                 .observed_bytes = ready_pressure.message_bytes,
                 .configured_limit = self.cfg.max_single_outbound_ready_bytes,
             });
+            self.traceOutcome(group_id, .oversized_outbound);
             return false;
         }
         if (!outbound_capacity_available and !outbound_single_ready_progress) {
@@ -1737,6 +1819,7 @@ pub const MultiRaft = struct {
             }
             self.metrics.transport_queue_denials += 1;
             self.scheduler.deferReady(group_id);
+            self.traceOutcome(group_id, .deferred_outbound);
             return false;
         }
         const new_apply_tasks: usize = if (ready.snapshot != null or ready.committed_entries.len > 0 or ready.read_states.len > 0) 1 else 0;
@@ -1772,6 +1855,7 @@ pub const MultiRaft = struct {
                 .observed_bytes = apply_ready_bytes,
                 .configured_limit = self.cfg.max_single_apply_ready_bytes,
             });
+            self.traceOutcome(group_id, .oversized_apply);
             return false;
         }
         if (!apply_capacity_available and !apply_single_ready_progress) {
@@ -1781,6 +1865,7 @@ pub const MultiRaft = struct {
             }
             self.metrics.apply_queue_denials += 1;
             self.scheduler.deferReady(group_id);
+            self.traceOutcome(group_id, .deferred_apply);
             return false;
         }
         if (diagnostics) |diag| diag.capacity_check_elapsed_ns = clock.elapsedSinceNs(capacity_check_start_ns);
@@ -1804,6 +1889,7 @@ pub const MultiRaft = struct {
                     }
                     self.metrics.snapshot_throttle_denials += 1;
                     self.scheduler.deferReady(group_id);
+                    self.traceOutcome(group_id, .deferred_snapshot_throttle);
                     return false;
                 }
                 break :blk true;
@@ -1842,7 +1928,9 @@ pub const MultiRaft = struct {
         // instead of silently reusing an old operator authorization.
         recovery_attempt.crossIrreversibleBoundary();
 
-        if (try grp.applyCommittedConfChanges(ready.committed_entries)) {
+        const ready_summary = if (self.hooks.ready_trace != null) ready_trace_mod.summarize(ready) else ready_trace_mod.ReadySummary{};
+        const conf_applied = try grp.applyCommittedConfChanges(ready.committed_entries);
+        if (conf_applied) {
             ready.conf_state = grp.status().conf_state;
             if (retained_ready) |*retained| {
                 const conf = try ready.conf_state.?.clone(self.alloc);
@@ -1869,6 +1957,7 @@ pub const MultiRaft = struct {
                         retained_ready = null;
                         self.pending_persistence_bytes += persistence_bytes;
                         self.scheduler.deferReady(group_id);
+                        if (self.hooks.ready_trace) |trace| ready_trace_mod.emitCrossed(self, trace, group_id, .crossed_async, ready_summary, conf_applied, false, 0);
                         return true;
                     }
                 }
@@ -1933,6 +2022,7 @@ pub const MultiRaft = struct {
         const has_more_ready = grp.hasReady();
         if (diagnostics) |diag| diag.has_more_ready = has_more_ready;
         self.scheduler.completeReady(group_id, has_more_ready);
+        if (self.hooks.ready_trace) |trace| ready_trace_mod.emitCrossed(self, trace, group_id, .crossed, ready_summary, conf_applied, has_more_ready, 0);
         return true;
     }
 
@@ -2545,6 +2635,7 @@ pub const MultiRaft = struct {
         self.pending_persistence_bytes +|= operation.owned_bytes;
         self.refreshPersistenceAge();
         self.scheduler.noteReady(group_id);
+        if (self.hooks.ready_trace) |trace| trace.emit(.{ .hint = .{ .group = group_id } });
     }
 
     fn clearSnapshotPublish(self: *MultiRaft, result: *SnapshotBuildResult) void {
@@ -2806,6 +2897,14 @@ pub const MultiRaft = struct {
         self.pending_apply.items.len = retained;
     }
 
+    fn traceActivity(self: *MultiRaft, group_id: core.types.GroupId, kind: ready_trace_mod.ActivityKind) void {
+        if (self.hooks.ready_trace) |trace| ready_trace_mod.emitActivity(self, trace, group_id, kind, false);
+    }
+
+    fn traceOutcome(self: *MultiRaft, group_id: core.types.GroupId, outcome: ready_trace_mod.Outcome) void {
+        if (self.hooks.ready_trace) |trace| ready_trace_mod.emitOutcome(self, trace, group_id, outcome);
+    }
+
     fn activityDisposition(self: *MultiRaft, group_id: core.types.GroupId) !StepDisposition {
         if (!self.groups.contains(group_id)) return error.UnknownGroup;
         if (self.scheduler.isHardQuarantined(group_id)) return .quarantined;
@@ -2952,6 +3051,7 @@ pub const MultiRaft = struct {
     }
 
     fn acknowledgeAppliedTask(self: *MultiRaft, task: PendingApplyTask) void {
+        if (self.hooks.ready_trace) |trace| ready_trace_mod.emitApply(trace, task.group_id, task.entries, task.read_states.len, task.snapshot != null);
         if (!task.async_storage_apply) return;
         const grp = self.group(task.group_id) orelse unreachable;
         // RawNode creates this local response from the same committed entries.

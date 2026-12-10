@@ -252,7 +252,10 @@ pub const Source = struct {
     pub fn noMatchingRecordThrough(self: Source, alloc: Allocator, from_sequence: u64, hint: TargetHint, through: u64) !bool {
         // The hint's own index settles it in one seek, however much other
         // consumers' work lies in between.
-        if (self.vtable.hint_record_between) |record_between| if (try record_between(self.ptr, hint, from_sequence, through)) |found| return !found;
+        if (self.vtable.hint_record_between) |record_between| if (try record_between(self.ptr, hint, from_sequence, through)) |found| {
+            @import("../../../tracing/antfly_trace_writer.zig").protocolEvent("replay.probe", &.{ .int("hint", @backingInt(hint)), .int("from", from_sequence), .int("through", through), .text("via", "index"), .flag("none", !found) });
+            return !found;
+        };
         var cursor = try self.openMatchingCursor(alloc, from_sequence, hint);
         defer cursor.deinit(alloc);
         cursor.setUpperSequence(through);
@@ -267,8 +270,11 @@ pub const Source = struct {
         var probe = Probe{ .through = through };
         while (true) {
             const scan = try cursor.forEachNext(1, &probe, Probe.consume);
-            if (scan.matched_entries != 0) return !probe.pending;
-            if (!scan.scan_budget_exhausted or scan.last_sequence >= through) return true;
+            if (scan.matched_entries != 0 or !scan.scan_budget_exhausted or scan.last_sequence >= through) {
+                const none = scan.matched_entries == 0 or !probe.pending;
+                @import("../../../tracing/antfly_trace_writer.zig").protocolEvent("replay.probe", &.{ .int("hint", @backingInt(hint)), .int("from", from_sequence), .int("through", through), .text("via", "scan"), .flag("none", none) });
+                return none;
+            }
         }
     }
 

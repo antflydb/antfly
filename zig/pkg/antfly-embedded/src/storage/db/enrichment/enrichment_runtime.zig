@@ -12956,6 +12956,7 @@ fn runForegroundCatchUpPassOwned(
     try scheduler.activateDueSleeperPage(runtime);
     const due = try scheduler.state.dueWithReferences(runtime.alloc, runtime.clock.nowRealtimeMs(), ScopedReplay.documentResolver(runtime), 4 * 1024 * 1024);
     defer due.deinit(runtime.alloc);
+    @import("../../../tracing/antfly_trace_writer.zig").protocolEvent("pass.begin", &.{ .text("owner", runtime.ownership.owner_id), .int("epoch", runtime.ownership.lease_epoch), .flag("refreshed", refreshed_lease), .int("generation", generation), .int("scanned", scheduler.state.scanned_sequence), .int("applied", runtime.applied_sequence), .int("tickets", scheduler.state.tickets.items.len), .int("due", due.groups.len), .int("target", target_sequence) });
     var processed_request_count: u64 = 0;
     var due_publication_pending = false;
     if (due.groups.len != 0) {
@@ -12997,6 +12998,7 @@ fn runForegroundCatchUpPassOwned(
     };
     const end = start + try scheduler.activateDiscoveryPrefix(runtime, replay_window.groups[start..]);
     const pending = replay_window.groups[start..end];
+    @import("../../../tracing/antfly_trace_writer.zig").protocolEvent("discovery.window", &.{ .text("owner", runtime.ownership.owner_id), .int("from", scheduler.state.scanned_sequence), .int("through", replay_window.last_sequence), .int("groups", replay_window.groups.len), .int("pending", pending.len) });
     const replay_applied = runtime.appliedSequence();
     var replay_cursor_assets = if (config_changed) null else try loadReplayCursorForPass(runtime, replay_applied, .assets, config_hash, generation);
     defer if (replay_cursor_assets) |*cursor| cursor.deinit(runtime.alloc);
@@ -13041,6 +13043,7 @@ fn runForegroundCatchUpPassOwned(
     // publications, but can never advance retention past deferred work.
     try scheduler.save(runtime);
     const completed = scheduler.state.appliedThrough(scheduler.state.completedSequence());
+    @import("../../../tracing/antfly_trace_writer.zig").protocolEvent("scheduler.saved", &.{ .text("owner", runtime.ownership.owner_id), .int("epoch", runtime.ownership.lease_epoch), .int("generation", generation), .int("scanned", scheduler.state.scanned_sequence), .int("tickets", scheduler.state.tickets.items.len), .int("completed", completed) });
     runtime.mutex.lockUncancelable(io);
     // A full queue still checks a newly notified primary revision once, so
     // deletion/replacement can release slots without a busy polling loop.
@@ -13078,6 +13081,7 @@ fn runForegroundCatchUpPassOwned(
             return error.EnrichmentSourceChanged;
         }
         runtime.applied_sequence = @max(runtime.applied_sequence, published.applied);
+        @import("../../../tracing/antfly_trace_writer.zig").protocolEvent("applied.published", &.{ .text("owner", runtime.ownership.owner_id), .int("generation", generation), .int("completed", completed), .int("applied", published.applied) });
         broadcastRuntimeStateChanged(runtime, io);
     } else {
         try saveRuntimeStatusWithPlan(runtime, .current, config_hash, generation, null);

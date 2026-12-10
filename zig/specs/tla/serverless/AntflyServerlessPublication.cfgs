@@ -1,0 +1,732 @@
+\* All TLC check configs for AntflyServerlessPublication.tla, one section per
+\* check. Sections are verbatim TLC config syntax; scripts/tla-check.sh
+\* extracts them. Bad* sections must fail on the single named invariant or
+\* property they pin. BadLead* sections are code paths (not injected bugs)
+\* that the model shows can violate a property; see the model header.
+
+==== positive tier=fast
+\* Safety: two publishers, crashing vacuum, pinned reader, all store assumptions hold.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    HeadManifestDurable
+    AdoptableManifestDurable
+    FencedHeadWrites
+    NoForkedCommit
+    CommittedManifestImmutable
+    ReaderSnapshotIntact
+    ReaderSeesCommittedSnapshot
+    NeverAdoptedAndCollected
+
+==== liveness tier=fast
+\* MaxAttempts = MaxBarriers = 1 keeps this in the fast tier; heavy-liveness runs 2/2.
+\* Liveness under FairSpec: no vacuum crash, vacuum runs on demand.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxAttempts = 1
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = FALSE
+    VacuumOnDemand = TRUE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = FALSE
+    OtherPinners = FALSE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+
+PROPERTIES
+    LeaseHolderCommits
+    OrphansEventuallyCollected
+
+==== heavy-liveness tier=heavy
+\* The fast liveness section at MaxAttempts = MaxBarriers = 2.
+\* Liveness under FairSpec: no vacuum crash, vacuum runs on demand.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 2
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = FALSE
+    VacuumOnDemand = TRUE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = FALSE
+    OtherPinners = FALSE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+
+PROPERTIES
+    LeaseHolderCommits
+    OrphansEventuallyCollected
+
+==== heavy-attempts tier=heavy
+\* Safety with three publication attempts.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 3
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    HeadManifestDurable
+    AdoptableManifestDurable
+    FencedHeadWrites
+    NoForkedCommit
+    CommittedManifestImmutable
+    ReaderSnapshotIntact
+    ReaderSeesCommittedSnapshot
+    NeverAdoptedAndCollected
+
+==== heavy-runs tier=heavy
+\* Safety with two vacuum runs.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 2
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    HeadManifestDurable
+    AdoptableManifestDurable
+    FencedHeadWrites
+    NoForkedCommit
+    CommittedManifestImmutable
+    ReaderSnapshotIntact
+    ReaderSeesCommittedSnapshot
+    NeverAdoptedAndCollected
+
+==== BadManifestBeforeArtifacts
+\* Expected failure on AdoptableManifestDurable: Publisher writes its manifest before uploading the artifact it references.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = TRUE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    AdoptableManifestDurable
+
+==== BadStaleHeadRead
+\* Expected failure on HeadManifestDurable: Store assumption weakened: retention may read a stale HEAD, then collects the real HEAD as a retired candidate.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = FALSE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    HeadManifestDurable
+
+==== BadEtagIgnoresLeaseFields
+\* Expected failure on FencedHeadWrites: HEAD body without the lease fingerprint on a body-derived-ETag store: a takeover keeps the revision, so a stale owner's CAS lands.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = FALSE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    FencedHeadWrites
+
+==== BadNonAtomicConditionalPut
+\* Expected failure on NoForkedCommit: Store assumption weakened: conditional put checks the revision, then writes later.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = FALSE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    NoForkedCommit
+
+==== BadSkipFenceCheck
+\* Expected failure on FencedHeadWrites: compareAndSwapHeadMaybeFenced without the owner/token/released check.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = TRUE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    FencedHeadWrites
+
+==== BadManifestOverwrite
+\* Expected failure on CommittedManifestImmutable: putManifestForPublication overwrites an existing version instead of create-only put.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = TRUE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    CommittedManifestImmutable
+
+==== BadFloorCheckBeforePin
+\* Expected failure on ReaderSnapshotIntact: Reader checks the GC floor before publishing its pin (acquireAt order reversed).
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = TRUE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    ReaderSnapshotIntact
+
+==== BadVacuumIgnoresPins
+\* Expected failure on ReaderSnapshotIntact: Retention does not treat live read pins as roots.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = TRUE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    ReaderSnapshotIntact
+
+==== BadClockSkew
+\* Expected failure on ReaderSnapshotIntact: Assumption weakened: a pin expires (for GC) while its reader still reads.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = FALSE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = FALSE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    ReaderSnapshotIntact
+
+==== BadReaderUsesLatestManifest
+\* Expected failure on ReaderSeesCommittedSnapshot: Reader opens the greatest stored manifest version instead of HEAD.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = TRUE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    ReaderSeesCommittedSnapshot
+
+==== BadCollectUnfencedCandidates
+\* Expected failure on NeverAdoptedAndCollected: Retention collects above-HEAD candidates regardless of their fencing token.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = TRUE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    NeverAdoptedAndCollected
+
+==== BadIgnoreRetained
+\* Expected failure on HeadManifestDurable: Retention deletes all artifacts of pruned manifests, including ones shared with retained manifests.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = TRUE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    HeadManifestDurable
+
+==== BadRenewAfterFenceRead
+\* Expected failure on LeaseHolderCommits: The pre-publication renew lands between the fenced HEAD read and the put, so an undisturbed holder never commits.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxAttempts = 1
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = FALSE
+    VacuumOnDemand = TRUE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = FALSE
+    OtherPinners = FALSE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = TRUE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+
+PROPERTIES
+    LeaseHolderCommits
+
+==== BadSweepSkipsUnmanifested
+\* Expected failure on OrphansEventuallyCollected: Retention omits sweepScopedUploads: an artifact uploaded by a crashed publisher before its manifest is never collected.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxAttempts = 1
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = FALSE
+    VacuumOnDemand = TRUE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = FALSE
+    OtherPinners = FALSE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = TRUE
+
+INVARIANTS
+    TypeOK
+
+PROPERTIES
+    OrphansEventuallyCollected
+
+==== BadLeadAdminHeadPublish
+\* Lead, not a mutant: the unfenced admin publish-head route (HttpHandler.handlePublishHead) races retention. Expected failure on HeadManifestDurable.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 2
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = TRUE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = TRUE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    HeadManifestDurable
+
+==== BadLeadUnpinnedReader tier=heavy
+\* tier=heavy: the counterexample is at depth 31 and needs MaxAttempts = 3 (about 2.7M states, over a minute).
+\* Lead, not a mutant: openVersionSession for manifests without document_facts/paged graph roots takes no pin and checks no floor. Expected failure on ReaderSeesCommittedSnapshot.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxAttempts = 3
+    MaxBarriers = 1
+    StoreAtomicConditionalPut = TRUE
+    StoreReadAfterWrite = TRUE
+    HeadEtagCoversLeaseFields = TRUE
+    ReaderStopsBeforePinExpiry = TRUE
+    ReaderPinsSnapshot = FALSE
+    VacuumMayCrash = TRUE
+    VacuumOnDemand = FALSE
+    IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
+    BuggyManifestBeforeArtifacts = FALSE
+    BuggySkipFenceCheck = FALSE
+    BuggyManifestOverwrite = FALSE
+    BuggyRenewAfterFenceRead = FALSE
+    BuggyFloorCheckBeforePin = FALSE
+    BuggyVacuumIgnoresPins = FALSE
+    BuggyReaderUsesLatestManifest = FALSE
+    BuggyCollectUnfencedCandidates = FALSE
+    BuggyIgnoreRetained = FALSE
+    BuggySweepSkipsUnmanifested = FALSE
+
+INVARIANTS
+    TypeOK
+    ReaderSeesCommittedSnapshot

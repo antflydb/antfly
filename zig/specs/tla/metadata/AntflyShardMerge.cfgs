@@ -1,0 +1,819 @@
+==== positive tier=fast
+\* MaxAttempt = 2 keeps this in the fast tier; heavy runs MaxAttempt = 4.
+\* Ordinary controller-driven merge: copy attempts, finalize fence, rollback,
+\* fresh retry under a new transition id, one coordinator crash, one donor leader change.
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 2
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANTS
+    TypeOK
+    NoAckedWriteLost
+    NoDoubleServe
+    RolledBackLeavesDonorAuthoritative
+    AcceptingOnlyCurrentTransition
+    ArbitrationExclusive
+    TerminalReleasesReservation
+
+==== heavy tier=heavy
+\* The positive section at MaxAttempt = 4.
+\* Ordinary controller-driven merge: copy attempts, finalize fence, rollback,
+\* fresh retry under a new transition id, one coordinator crash, one donor leader change.
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANTS
+    TypeOK
+    NoAckedWriteLost
+    NoDoubleServe
+    RolledBackLeavesDonorAuthoritative
+    AcceptingOnlyCurrentTransition
+    ArbitrationExclusive
+    TerminalReleasesReservation
+
+==== online tier=fast
+\* Online merge; prior-term donor writes may land at any time (apply-time fences).
+CONSTANTS
+    Mode = "online"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = TRUE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANTS
+    TypeOK
+    NoAckedWriteLost
+    NoDoubleServe
+    RolledBackLeavesDonorAuthoritative
+    AcceptingOnlyCurrentTransition
+    ArbitrationExclusive
+    TerminalReleasesReservation
+
+==== race tier=fast
+\* MaxAttempt = 2 keeps this in the fast tier; heavy-race runs MaxAttempt = 4.
+\* Ordinary dispatch and online admission race on the same record (arbitration).
+CONSTANTS
+    Mode = "race"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 2
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANTS
+    TypeOK
+    NoAckedWriteLost
+    NoDoubleServe
+    RolledBackLeavesDonorAuthoritative
+    AcceptingOnlyCurrentTransition
+    ArbitrationExclusive
+    TerminalReleasesReservation
+
+==== heavy-race tier=heavy
+\* The race section at MaxAttempt = 4.
+\* Ordinary dispatch and online admission race on the same record (arbitration).
+CONSTANTS
+    Mode = "race"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANTS
+    TypeOK
+    NoAckedWriteLost
+    NoDoubleServe
+    RolledBackLeavesDonorAuthoritative
+    AcceptingOnlyCurrentTransition
+    ArbitrationExclusive
+    TerminalReleasesReservation
+
+==== liveness tier=fast
+\* MaxAttempt = 2, MaxTid = 1 keeps this in the fast tier; heavy-liveness-w1 runs 4 and 2.
+\* Progress under weak fairness of protocol steps (one client write).
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 1
+    MaxTerm = 2
+    MaxAttempt = 2
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION FairSpec
+CONSTRAINT StateBound
+PROPERTIES
+    EventuallyTerminal
+    RouteFollowsFinalize
+    FenceResolves
+
+==== heavy-liveness-w1 tier=heavy
+\* The fast liveness section at MaxAttempt = 4, MaxTid = 2.
+\* Progress under weak fairness of protocol steps (one client write).
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 1
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION FairSpec
+CONSTRAINT StateBound
+PROPERTIES
+    EventuallyTerminal
+    RouteFollowsFinalize
+    FenceResolves
+
+==== liveness-online tier=fast
+\* Online progress, including cancel.
+CONSTANTS
+    Mode = "online"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = TRUE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION FairSpec
+CONSTRAINT StateBound
+PROPERTIES
+    EventuallyTerminal
+    RouteFollowsFinalize
+    FenceResolves
+
+==== heavy-liveness tier=heavy
+\* Ordinary progress with two client writes.
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION FairSpec
+CONSTRAINT StateBound
+PROPERTIES
+    EventuallyTerminal
+    RouteFollowsFinalize
+    FenceResolves
+
+==== heavy-liveness-race tier=heavy
+\* Progress when ordinary dispatch races online admission.
+CONSTANTS
+    Mode = "race"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION FairSpec
+CONSTRAINT StateBound
+PROPERTIES
+    EventuallyTerminal
+    RouteFollowsFinalize
+    FenceResolves
+
+==== BadNoWriteGate
+\* Copy runs without the node-local write admission gate: a write lands after the page read.
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = TRUE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT NoAckedWriteLost
+
+==== BadIgnoreCopyAttempt
+\* Receiver applies a page from a superseded copy attempt (proposer crashed, page committed late).
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = TRUE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT NoAckedWriteLost
+
+==== BadFinalizeWithoutTermCheck
+\* Donor finalize from a deposed leader's coordinator (no required_local_term).
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = TRUE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT NoAckedWriteLost
+
+==== BadDonorAcceptsAfterFinalize
+\* Donor applies writes after its merge_source is finalized (no MergeSourceFenced).
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = TRUE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT NoAckedWriteLost
+
+==== BadRouteOnCutoverReady
+\* Routing moves to the receiver on cutover_ready, before the donor finalize fence.
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = TRUE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT NoDoubleServe
+
+==== BadRollbackKeepsReceiverData
+\* Rollback skips the receiver's donor-range deletes.
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = TRUE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT RolledBackLeavesDonorAuthoritative
+
+==== BadResurrectRolledBack
+\* A delayed accept re-opens a rolled-back transition id.
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = TRUE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT AcceptingOnlyCurrentTransition
+
+==== BadOnlineSkipFreeze
+\* Online cutover from tail without freeze/final fence.
+CONSTANTS
+    Mode = "online"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = TRUE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = TRUE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT NoDoubleServe
+
+==== BadTailReplay
+\* Receiver re-applies an older retained frame after a newer one.
+CONSTANTS
+    Mode = "online"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = TRUE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = TRUE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT NoAckedWriteLost
+
+==== BadNoArbitration
+\* Online admit ignores ordinary donor state and ordinary controls ignore the reservation.
+CONSTANTS
+    Mode = "race"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = TRUE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT ArbitrationExclusive
+
+==== BadLateAdmitAfterCancel
+\* Closed admission epoch does not reject a late ambiguous admit.
+CONSTANTS
+    Mode = "online"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = TRUE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = TRUE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT TerminalReleasesReservation
+
+==== BadCancelSkipsReceiver
+\* Online cancel_receiver records rollback without removing donor rows.
+CONSTANTS
+    Mode = "online"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = TRUE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = TRUE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT RolledBackLeavesDonorAuthoritative
+
+==== BadCancelKeepsFence
+\* Stall mutant: cancel_source_admission never aborts the topology fence.
+CONSTANTS
+    Mode = "online"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = TRUE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = TRUE
+SPECIFICATION FairSpec
+CONSTRAINT StateBound
+PROPERTY FenceResolves
+
+==== BadLeadPriorTermWriteAfterCopy
+\* LEAD, not a mutant: today's code as read. A write proposed by the previous donor
+\* leader commits after the new leader's copy watermark and before its finalize; the
+\* node-local gate does not drain it and merge_source is still accepting.
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 2
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 2
+    MaxCrash = 1
+    PriorTermEntriesMayLand = TRUE
+    LateRollback = FALSE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT NoAckedWriteLost
+
+==== BadLeadRollbackRacesFinalize
+\* LEAD, not a mutant: today's code as read. Rollback intent set while finalize is in
+\* flight; donor finalize applies, receiver finalize does not. rollback_merge then
+\* applies on the donor as a no-op (same transition id, already finalized), rolls the
+\* receiver back, and the record reaches rolled_back with routing on a donor that
+\* stays write-fenced (MergeSourceFenced) and rejects a fresh prepare.
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 1
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = TRUE
+    EarlyRollback = FALSE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION Spec
+CONSTRAINT StateBound
+INVARIANT RolledBackLeavesDonorAuthoritative
+
+==== BadLeadRollbackBeforeReceiverAccept
+\* LEAD, not a mutant: today's code as read. Rollback intent before the receiver has
+\* state for this transition; localRollbackMerge returns MergeReceiverProjectionNotReady
+\* after the donor rollback and the controller retries forever.
+CONSTANTS
+    Mode = "ordinary"
+    NWrites = 1
+    MaxTerm = 2
+    MaxAttempt = 4
+    MaxTid = 1
+    MaxCrash = 1
+    PriorTermEntriesMayLand = FALSE
+    LateRollback = FALSE
+    EarlyRollback = TRUE
+    BuggyNoWriteGate = FALSE
+    BuggyIgnoreCopyAttempt = FALSE
+    BuggyFinalizeWithoutTermCheck = FALSE
+    BuggyDonorAcceptsAfterFinalize = FALSE
+    BuggyRouteOnCutoverReady = FALSE
+    BuggyRollbackKeepsReceiverData = FALSE
+    BuggyResurrectRolledBack = FALSE
+    BuggyOnlineSkipFreeze = FALSE
+    BuggyTailReplay = FALSE
+    BuggyNoArbitration = FALSE
+    BuggyLateAdmitAfterCancel = FALSE
+    BuggyCancelSkipsReceiver = FALSE
+    BuggyCancelKeepsFence = FALSE
+SPECIFICATION FairSpec
+CONSTRAINT StateBound
+PROPERTY EventuallyTerminal

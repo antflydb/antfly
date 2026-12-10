@@ -81,7 +81,7 @@ inference-e2e-models: ## Prefetch the curated inference E2E model set with `antf
 # TLA+ Verification Commands
 # ====================================================================================
 
-.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-trace-raft tla-trace-txn
+.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-list tla-audit tla-clean tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-trace tla-trace-raft tla-trace-txn
 
 generate: engine-errors-generate openapi-generate snowball-generate sql-grammar-generate cabi-header-generate source-catalog-generate ## Regenerate checked-in generated sources.
 
@@ -147,40 +147,57 @@ license-check: ## Check first-party source files have license headers.
 	$(SCRIPTS_PY) ../scripts/license_headers.py --check
 	$(SCRIPTS_PY) ../scripts/check_apache_boundary.py
 
-tla-tools:
+tla-tools: ## Download tla2tools.jar and CommunityModules into ~/.tla-tools.
 	@bash ../scripts/tla-tools.sh
 
-tla-check: tla-check-txn tla-check-split tla-check-snap tla-check-lsm
+# TLA+ checks are sections of specs/tla/**/<Model>.cfgs; see specs/tla/README.md.
+# JSON=<path> writes one result per check (JSON Lines); JOBS=<n> sets the
+# number of concurrent TLC runs for fast checks and mutants.
+TLA_CHECK_OPTS = $(if $(JSON),--json "$(JSON)") $(if $(JOBS),--jobs $(JOBS))
 
+tla-check: tla-tools ## Full TLA+ run (audit, parse, core, fast, heavy, every mutant; tens of minutes). QUICK=1 skips heavy; TIER=<core|fast|heavy|manual> or CHECK=<id> runs a subset.
+ifdef CHECK
+	@bash ../scripts/tla-check.sh $(TLA_CHECK_OPTS) run $(CHECK)
+else ifdef TIER
+	@bash ../scripts/tla-check.sh $(TLA_CHECK_OPTS) tier $(TIER)
+else ifdef QUICK
+	@bash ../scripts/tla-check.sh $(TLA_CHECK_OPTS) quick
+else
+	@bash ../scripts/tla-check.sh $(TLA_CHECK_OPTS) gate
+endif
+
+tla-list: ## List TLA+ check ids with their tiers.
+	@bash ../scripts/tla-check.sh list
+
+tla-audit: ## Static hygiene audit of the TLA+ specs (no model checking).
+	@bash ../scripts/tla-check.sh audit
+
+tla-clean: ## Remove generated TLA+ configs, TLC state directories, and TTrace files.
+	@bash ../scripts/tla-check.sh clean
+
+# Per-model names from before the dispatcher, kept as aliases.
 tla-check-txn: tla-tools
-	@echo "==> Model checking transaction spec..."
-	source ../scripts/tla-tools.sh && \
-	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
-	  -config specs/tla/AntflyTransaction.cfg specs/tla/MC.tla \
-	  -workers auto -deadlock
+	@bash ../scripts/tla-check.sh run AntflyTransaction
 
 tla-check-split: tla-tools
-	@echo "==> Model checking shard split spec..."
-	source ../scripts/tla-tools.sh && \
-	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
-	  -config specs/tla/AntflyShardSplit.cfg specs/tla/ShardSplitMC.tla \
-	  -workers auto -deadlock
+	@bash ../scripts/tla-check.sh run AntflyShardSplit
 
 tla-check-snap: tla-tools
-	@echo "==> Model checking snapshot transfer spec (safety only, symmetry reduced)..."
-	source ../scripts/tla-tools.sh && \
-	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
-	  -config specs/tla/AntflySnapshotTransfer-safety.cfg specs/tla/SnapshotTransferMC.tla \
-	  -workers auto -deadlock
+	@bash ../scripts/tla-check.sh run AntflySnapshotTransfer-safety
 
 tla-check-lsm: tla-tools
-	@echo "==> Model checking LSM lifecycle OOM safety..."
-	source ../scripts/tla-tools.sh && \
-	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
-	  -config specs/tla/AntflyLsmLifecycle.cfg specs/tla/AntflyLsmLifecycle.tla \
-	  -workers auto -deadlock
+	@bash ../scripts/tla-check.sh run AntflyLsmLifecycle
 
-tla-trace-raft: tla-tools
+tla-trace: tla-tools ## Validate NDJSON files against one Trace* module: TRACE_MODEL=<module> TRACE_FILES=...
+ifndef TRACE_MODEL
+	$(error TRACE_MODEL is required. Example: make tla-trace TRACE_MODEL=TraceAntflyTransaction TRACE_FILES=/tmp/segment.ndjson)
+endif
+ifndef TRACE_FILES
+	$(error TRACE_FILES is required)
+endif
+	@bash ../scripts/tla-check.sh $(TLA_CHECK_OPTS) trace $(TRACE_MODEL) $(TRACE_FILES)
+
+tla-trace-raft: tla-tools ## Segment and validate live raft traces against Traceetcdraft: TRACE_FILES=...
 ifndef TRACE_FILES
 	$(error TRACE_FILES is required. Example: make tla-trace-raft TRACE_FILES=/tmp/raft-trace.ndjson)
 endif
@@ -203,12 +220,13 @@ endif
 	  exit 1; \
 	fi
 
-tla-trace-txn: tla-tools
+tla-trace-txn: tla-tools ## Filter, segment, and validate live transaction traces against TraceAntflyTransaction: TRACE_FILES=...
 ifndef TRACE_FILES
 	$(error TRACE_FILES is required. Example: make tla-trace-txn TRACE_FILES=/tmp/txn-trace.ndjson)
 endif
 	@python3 ../scripts/test_tla_filter_txn_trace.py
 	@set -e; \
+	cfg=$$(bash ../scripts/tla-check.sh config TraceAntflyTransaction); \
 	validated=0; \
 	tmpfiles=""; tmpdirs=""; \
 	trap 'rm -f $$tmpfiles; rm -rf $$tmpdirs' EXIT; \
@@ -223,8 +241,8 @@ endif
 	    segments=$$(find "$$segdir" -name '*.ndjson' -size +0c | sort); \
 	    if [ -n "$$segments" ]; then \
 	      bash ../scripts/tla-validate-trace.sh -S \
-	        -s specs/tla/TraceAntflyTransaction.tla \
-	        -c specs/tla/TraceAntflyTransaction.cfg \
+	        -s specs/tla/storage/db/TraceAntflyTransaction.tla \
+	        -c "$$cfg" \
 	        $$segments; \
 	      validated=$$((validated + 1)); \
 	    else \
@@ -239,6 +257,31 @@ endif
 	  echo "No spec-compatible transactions found after filtering"; \
 	  exit 1; \
 	fi
+
+# Trace conformance: simulator histories replayed through a Trace* module.
+# SCENARIO=distributed-transaction is the default. Other wired runs (each also
+# sets TRACE_MODEL_CONFORMANCE to its Trace* module; see specs/tla):
+#   SCENARIO=transaction-occ (DOMAIN=transaction, the default)
+#   SCENARIO=placement-evidence DOMAIN=placement
+#   SCENARIO=node-drain DOMAIN=drain
+#   SCENARIO=metadata DOMAIN=raft-ready | host-lifecycle
+#   SCENARIO=ha-handoff DOMAIN=ha-handoff
+#   SCENARIO=serverless-publication DOMAIN=serverless
+#   SCENARIO=managed-index-readiness DOMAIN=derived
+#   SCENARIO=metadata DOMAIN=raft VOPR_RUN_ARGS="--transitions 64"
+TLA_CONFORMANCE_SCENARIO = $(or $(SCENARIO),distributed-transaction)
+HISTORIES ?= 200
+TRACE_MODEL_CONFORMANCE ?= TraceAntflyDistributedTransactionRecovery
+TLA_CONFORMANCE_DIR ?= .tla-conformance
+
+.PHONY: tla-conformance
+tla-conformance: tla-tools ## Record VOPR histories, export, and validate each with TLC: SCENARIO=distributed-transaction HISTORIES=200 [DOMAIN=<vopr tla domain>] [TRACE_SECTION=witness] [VOPR_RUN_ARGS=...] [VOPR=<prebuilt vopr>] [JOBS=n] [TIMEOUT=s]. Results in .tla-conformance/<run>/.
+	@if [ -z "$(VOPR)" ]; then python3 tools/run_bounded_zig_build.py --zig "$(ZIG)" -- build vopr-build $(ZIG_BUILD_FLAGS); fi
+	@run="$(TLA_CONFORMANCE_DIR)/$$(date +%Y%m%d-%H%M%S)-$(TLA_CONFORMANCE_SCENARIO)"; \
+	python3 ../scripts/tla-conformance.py --vopr "$(or $(VOPR),zig-out/bin/vopr)" \
+	  --scenario "$(TLA_CONFORMANCE_SCENARIO)" --histories "$(HISTORIES)" --trace-model "$(TRACE_MODEL_CONFORMANCE)" \
+	  $(if $(JOBS),--jobs $(JOBS)) $(if $(DOMAIN),--domain $(DOMAIN)) $(if $(TRACE_SECTION),--section $(TRACE_SECTION)) $(if $(TIMEOUT),--timeout $(TIMEOUT)) \
+	  $(foreach a,$(VOPR_RUN_ARGS),--run-arg=$(a)) --out "$$run"
 
 # Zig watch uses fanotify; Docker's default seccomp policy blocks it.
 .PHONY: watch-linux

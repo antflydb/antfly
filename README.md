@@ -170,12 +170,13 @@ End-to-end [chaos tests](zig/e2e/antfly) — inspired by [Jepsen](https://jepsen
 
 Critical distributed protocols are formally specified, model-checked, and trace-validated with [TLA+](https://lamport.azurewebsites.net/tla/tla.html) under [`zig/specs/tla`](zig/specs/tla):
 
-- [AntflyTransaction](zig/specs/tla/AntflyTransaction.tla) — distributed transaction protocol
-- [occ-2pc](zig/specs/tla/occ-2pc.tla) — optimistic concurrency control with two-phase commit
+- [AntflyTransaction](zig/specs/tla/storage/db/AntflyTransaction.tla) — transaction records, OCC intents, recovery, and cleanup
 - [AntflySnapshotTransfer](zig/specs/tla/AntflySnapshotTransfer.tla) — Raft snapshot transfer
-- [AntflyShardSplit](zig/specs/tla/AntflyShardSplit.tla) — shard split coordination
+- [AntflyShardSplit](zig/specs/tla/metadata/AntflyShardSplit.tla) — shard split coordination
 - [AntflyLsmLifecycle](zig/specs/tla/AntflyLsmLifecycle.tla) — LSM ownership handoff under allocation failure
 - [etcdraft](zig/specs/tla/etcdraft.tla) — Raft, trace-validated against the Zig implementation
+
+Every model, with its code anchors, checks, and known gaps, is listed in [INVENTORY.md](zig/specs/tla/INVENTORY.md).
 
 ## Community
 

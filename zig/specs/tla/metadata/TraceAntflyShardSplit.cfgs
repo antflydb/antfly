@@ -1,0 +1,99 @@
+\* Copyright 2026 Antfly, Inc.
+\*
+\* Licensed under the Apache License, Version 2.0 (the "License");
+\* you may not use this file except in compliance with the License.
+\* You may obtain a copy of the License at
+\*
+\*     http://www.apache.org/licenses/LICENSE-2.0
+\*
+\* Unless required by applicable law or agreed to in writing, software
+\* distributed under the License is distributed on an "AS IS" BASIS,
+\* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+\* See the License for the specific language governing permissions and
+\* limitations under the License.
+
+\* TLC config for TraceAntflyShardSplit.tla. Bounds are derived from the
+\* trace (JSON env var). Run with -workers 1.
+\* positive: pass/fail (POSTCONDITION TraceAccepted; on rejection TLC prints
+\*   <<"TraceUnmatched", index, name, detail>> for the first unmatched event).
+\* witness: same, plus INVARIANT TraceNotFinished; the counterexample is the
+\*   shortest explaining behavior with each step labeled (act). Used by
+\*   scripts/tla-conformance.py.
+\* Both check the guarded protocol (BuggyFinalizeWithoutAckCheck = FALSE): a
+\* finalize that applies with the acknowledgement behind the source delta
+\* sequence is rejected.
+\* Keep TraceNotFinished last in witness: TLC stops at the first violated
+\*   invariant, so one listed after it is never checked on the final state.
+
+==== positive
+CONSTANTS
+    LeftKey = "l"
+    RightKeys = {"r"}
+    MaxWrites <- TraceMaxWrites
+    MaxAttempts <- TraceMaxAttempts
+    MaxFaults <- TraceMaxFaults
+    MaxAborts <- TraceMaxAborts
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TypeOK
+    NoAckedWriteLost
+    AckNeverAheadOfDestination
+    DestinationIsSequencePrefix
+    RouteChildRequiresFinalizedCaughtUp
+    RollbackKeepsParentOwner
+    BootstrapOnlyOnReadyDestination
+    TerminalTopologyPublished
+
+POSTCONDITION TraceAccepted
+
+==== witness
+CONSTANTS
+    LeftKey = "l"
+    RightKeys = {"r"}
+    MaxWrites <- TraceMaxWrites
+    MaxAttempts <- TraceMaxAttempts
+    MaxFaults <- TraceMaxFaults
+    MaxAborts <- TraceMaxAborts
+    BuggyFinalizeWithoutAckCheck = FALSE
+    BuggyRollbackNoopWithoutSourceState = FALSE
+    BuggyReplayDuplicates = FALSE
+    BuggyAckBeforePush = FALSE
+    BuggyFoldOnCutoverReady = FALSE
+    BuggyRecordRollbackOnRequest = FALSE
+    BuggyBootstrapUnready = FALSE
+    BuggySeedDropsTerminal = FALSE
+    BuggyReadIgnoresOwnership = FALSE
+    BuggyCatchUpNeverAcks = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TypeOK
+    NoAckedWriteLost
+    AckNeverAheadOfDestination
+    DestinationIsSequencePrefix
+    RouteChildRequiresFinalizedCaughtUp
+    RollbackKeepsParentOwner
+    BootstrapOnlyOnReadyDestination
+    TerminalTopologyPublished
+    TraceNotFinished
+
+POSTCONDITION TraceAccepted

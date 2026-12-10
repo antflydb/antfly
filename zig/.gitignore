@@ -5,9 +5,10 @@
 zig-out*/
 __pycache__/
 .tla-tools/
-specs/tla/states/
-specs/tla/*_TTrace_*.tla
-specs/tla/*_TTrace_*.bin
+specs/tla/**/states/
+specs/tla/**/*_TTrace_*.tla
+specs/tla/**/*_TTrace_*.bin
+specs/tla/.generated/
 /states/
 /antflydb/
 /api-restore-jobs/
@@ -26,3 +27,6 @@ pkg/inference/onnxruntime/
 
 # Local standalone research-job state
 /api-research-jobs/
+
+# Trace conformance runs (make tla-conformance)
+.tla-conformance/

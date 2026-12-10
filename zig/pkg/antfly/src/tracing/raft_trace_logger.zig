@@ -96,7 +96,12 @@ pub const RaftNdjsonTraceLogger = struct {
                 // etcd emits self-vote send after BecomeCandidate
                 self.writeSyntheticSelfVote(event, "SendRequestVoteResponse") catch {};
                 self.needs_self_vote_receive = true;
+                self.pending_self_ack_count = 0;
             },
+            // Self-acks of an ended leadership (or incarnation) are never
+            // received; flushing them in a later term would log a receive of
+            // a message that was never sent in that term.
+            .become_follower, .init_state => self.pending_self_ack_count = 0,
             .ready => {
                 if (event.role == .candidate and self.needs_self_vote_receive) {
                     // etcd emits self-vote receive after Ready-as-candidate (once per election)

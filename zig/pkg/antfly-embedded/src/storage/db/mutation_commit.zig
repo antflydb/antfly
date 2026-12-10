@@ -7741,6 +7741,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             deferred_progress: bool,
         ) !void {
             if (updates.len == 0) return;
+            const protocol_trace = @import("../../tracing/antfly_trace_writer.zig");
+            if (protocol_trace.protocolTracing()) {
+                for (updates) |update| protocol_trace.protocolEvent("derived.applied", &.{ .text("index", update.index_name), .int("seq", update.sequence), .text("site", "batch") });
+            }
             const enriched_updates = try appliedSequenceUpdatesWithConfigHashes(ctx.alloc, ctx.index_manager, updates);
             defer ctx.alloc.free(enriched_updates);
             if (ctx.async_context) |async_ctx| {

@@ -19,6 +19,7 @@ const shard_ops = @import("shard_ops.zig");
 const transition_runtime = @import("transition_runtime.zig");
 const data = @import("../data/domain.zig");
 const platform_time = @import("antfly_platform").time;
+const topology_trace = @import("../topology_trace.zig");
 const raft_state_machine = @import("state_machine/mod.zig");
 
 const transition_retry_initial_ms: u64 = 100;
@@ -564,6 +565,20 @@ pub const TransitionService = struct {
                 observation,
             );
             const state = metadata.TransitionController.describeSplit(record.*, observation);
+            topology_trace.emit("split.observe", .{
+                .tid = record.transition_id,
+                .epoch = record.attempt_epoch,
+                .src_group = record.source_group_id,
+                .dst_group = record.destination_group_id,
+                .rec_phase = @tagName(record.phase),
+                .rollback = record.rollback_reason != null,
+                .tag = @tagName(state.tag),
+                .obs_phase = @tagName(observation.status.phase),
+                .src_phase = if (observation.status.source_split_phase) |phase| @tagName(phase) else "absent",
+                .bootstrapped = observation.status.bootstrapped,
+                .src_seq = observation.status.source_delta_sequence,
+                .ack_seq = observation.status.dest_delta_sequence,
+            });
             switch (state.tag) {
                 .awaiting_source_start => result.awaiting_split_source_start += 1,
                 .bootstrapping_destination => result.bootstrapping_split_destination += 1,
@@ -572,11 +587,13 @@ pub const TransitionService = struct {
                 else => {},
             }
             _ = metadata.TransitionDriver.stepSplitObserved(runtime, record, observation) catch |err| {
+                topology_trace.emit("split.step", .{ .tid = record.transition_id, .epoch = record.attempt_epoch, .ok = false, .err = @errorName(err), .next_phase = @tagName(record.phase) });
                 if (!self.pendingRecordMatches(expected)) continue;
                 try recordRetry(self.alloc, &self.split_retries, record.transition_id, now_ms, self.retry_jitter_salt);
                 std.log.warn("split transition step failed transition_id={d} phase={s} err={s}", .{ record.transition_id, @tagName(record.phase), @errorName(err) });
                 continue;
             };
+            topology_trace.emit("split.step", .{ .tid = record.transition_id, .epoch = record.attempt_epoch, .ok = true, .err = "", .next_phase = @tagName(record.phase) });
             if (!self.pendingRecordMatches(expected)) continue;
             // Re-find the live entry after I/O; never retain an array pointer.
             self.pendingRecord(expected).?.phase = record.phase;
@@ -683,6 +700,19 @@ pub const TransitionService = struct {
             _ = self.merge_observation_retries.remove(record.transition_id);
             try self.rememberCachedMergeObservation(record.transition_id, now_ms, observation);
             const state = metadata.TransitionController.describeMerge(record.*, observation);
+            topology_trace.emit("merge.observe", .{
+                .tid = record.transition_id,
+                .donor_group = record.donor_group_id,
+                .receiver_group = record.receiver_group_id,
+                .rec_phase = @tagName(record.phase),
+                .rollback = record.rollback_reason != null,
+                .tag = @tagName(state.tag),
+                .donor_phase = @tagName(observation.donor.phase),
+                .receiver_phase = @tagName(observation.receiver.phase),
+                .bootstrapped = observation.receiver.bootstrapped,
+                .donor_seq = observation.receiver.donor_delta_sequence,
+                .receiver_seq = observation.receiver.receiver_delta_sequence,
+            });
             switch (state.tag) {
                 .awaiting_receiver_acceptance => result.awaiting_merge_receiver_acceptance += 1,
                 .bootstrapping_receiver => result.bootstrapping_merge_receiver += 1,
@@ -691,11 +721,13 @@ pub const TransitionService = struct {
                 else => {},
             }
             _ = metadata.TransitionDriver.stepMergeObserved(runtime, record, observation) catch |err| {
+                topology_trace.emit("merge.step", .{ .tid = record.transition_id, .ok = false, .err = @errorName(err), .next_phase = @tagName(record.phase) });
                 if (!self.pendingRecordMatches(expected)) continue;
                 try recordRetry(self.alloc, &self.merge_retries, record.transition_id, now_ms, self.retry_jitter_salt);
                 std.log.warn("merge transition step failed transition_id={d} phase={s} err={s}", .{ record.transition_id, @tagName(record.phase), @errorName(err) });
                 continue;
             };
+            topology_trace.emit("merge.step", .{ .tid = record.transition_id, .ok = true, .err = "", .next_phase = @tagName(record.phase) });
             if (!self.pendingRecordMatches(expected)) continue;
             // Re-find the live entry after I/O; never retain an array pointer.
             self.pendingRecord(expected).?.phase = record.phase;

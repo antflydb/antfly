@@ -1,0 +1,166 @@
+\* Copyright 2026 Antfly, Inc.
+\*
+\* Licensed under the Apache License, Version 2.0 (the "License");
+\* you may not use this file except in compliance with the License.
+\* You may obtain a copy of the License at
+\*
+\*     http://www.apache.org/licenses/LICENSE-2.0
+\*
+\* Unless required by applicable law or agreed to in writing, software
+\* distributed under the License is distributed on an "AS IS" BASIS,
+\* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+\* See the License for the specific language governing permissions and
+\* limitations under the License.
+
+\* TLC config for TraceAntflyRaftReadyPipeline.tla. Constants are derived
+\* from the trace (JSON env var); capacities and budgets are effectively
+\* unbounded because the observed host decides them. Run with -workers 1.
+\* positive: pass/fail (POSTCONDITION TraceAccepted; on rejection TLC prints
+\*   <<"TraceUnmatched", index, name, "node.. g.. seq..">> for the first
+\*   unmatched event).
+\* witness: same, plus INVARIANT TraceNotFinished, which the shortest
+\*   explaining behavior violates; its counterexample labels each step with
+\*   the model action (act). Used by scripts/tla-conformance.py.
+\* Keep TraceNotFinished last in witness: TLC stops at the first violated
+\*   invariant, so one listed after it is never checked on the final state.
+
+==== positive
+CONSTANTS
+    N <- TraceN
+    MaxReadySteps <- TraceMaxReadySteps
+    MaxIndex = 1000000000
+    MaxTerm = 1000000000
+    MaxPendingIO = 1
+    CapOut = 1000000000
+    CapApply = 1000000000
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 0
+    ConfIdx = 1
+    OversizeReasons = {}
+    CampaignGroups = {}
+    HeartbeatGroups = {}
+    AppendGroups = {}
+    RequestLane = TRUE
+    MaxDenials = 1000000000
+    MaxExpiries = 0
+    MaxInc = 1000000000
+    SyncPersist = TRUE
+    DynamicGroups = TRUE
+    ActivityHints = TRUE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    NoDuplicateFairVisit
+    FairCoverageBeforeContinuation
+    ContinuationRequiresProductiveAdvance
+    ReadyStepBudgetBounded
+    NoConcurrentGroupProcessing
+    DurableMessagesBacked
+    HeartbeatsCarryNoPendingPromise
+    AppliedInOrderOnce
+    ApplyRequiresCommitAndDurable
+    AcceptedReadyOwned
+    ConfChangeAppliedOnce
+    QuarantineFreezesGroup
+    PermitsScopedToRetainedReady
+
+POSTCONDITION TraceAccepted
+
+==== witness
+CONSTANTS
+    N <- TraceN
+    MaxReadySteps <- TraceMaxReadySteps
+    MaxIndex = 1000000000
+    MaxTerm = 1000000000
+    MaxPendingIO = 1
+    CapOut = 1000000000
+    CapApply = 1000000000
+    HotGroup = 0
+    BigGroup = 0
+    ConfGroup = 0
+    ConfIdx = 1
+    OversizeReasons = {}
+    CampaignGroups = {}
+    HeartbeatGroups = {}
+    AppendGroups = {}
+    RequestLane = TRUE
+    MaxDenials = 1000000000
+    MaxExpiries = 0
+    MaxInc = 1000000000
+    SyncPersist = TRUE
+    DynamicGroups = TRUE
+    ActivityHints = TRUE
+    BuggyRepeatHot = FALSE
+    BuggyEarlyContinuation = FALSE
+    BuggyDeniedContinuation = FALSE
+    BuggyOverBudget = FALSE
+    BuggyUnlockedProgress = FALSE
+    BuggySendBeforeDurable = FALSE
+    BuggyPrepareWhilePending = FALSE
+    BuggyHeartbeatAnyTerm = FALSE
+    BuggyPartialCompletion = FALSE
+    BuggyApplyUnstableEntries = FALSE
+    BuggyApplyAtAccept = FALSE
+    BuggySkipReadmission = FALSE
+    BuggyAcceptBeforeAdmission = FALSE
+    BuggyApplyConfBeforeAdmission = FALSE
+    BuggyAliasMessages = FALSE
+    BuggyUseLiveMembership = FALSE
+    BuggyIgnoreQuiesced = FALSE
+    BuggyDropOversized = FALSE
+    BuggyIgnoreApplyCeiling = FALSE
+    BuggyStaleResume = FALSE
+    BuggyPermitReuse = FALSE
+    BuggyContinuationPreemptsFair = FALSE
+    BuggyResumeWithoutPermit = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    NoDuplicateFairVisit
+    FairCoverageBeforeContinuation
+    ContinuationRequiresProductiveAdvance
+    ReadyStepBudgetBounded
+    NoConcurrentGroupProcessing
+    DurableMessagesBacked
+    HeartbeatsCarryNoPendingPromise
+    AppliedInOrderOnce
+    ApplyRequiresCommitAndDurable
+    AcceptedReadyOwned
+    ConfChangeAppliedOnce
+    QuarantineFreezesGroup
+    PermitsScopedToRetainedReady
+    TraceNotFinished
+
+POSTCONDITION TraceAccepted

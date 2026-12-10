@@ -88,22 +88,48 @@ passed=0
 failed=0
 total=${#trace_files[@]}
 
+fail_input() { # $1 = trace, $2 = reason
+    echo "FAIL ${1}"
+    echo "----- ${1}: ${2} -----"
+}
+
 validate_one() {
     local trace="${1}"
     local name
     name="$(basename "${trace}" .ndjson)"
 
+    # An unreadable or empty input would reach TLC as an empty trace, which
+    # every Trace module accepts.
+    if [ ! -f "${trace}" ] || [ ! -r "${trace}" ]; then
+        fail_input "${trace}" "not a readable file"; return 1
+    fi
+    if [ ! -s "${trace}" ]; then
+        fail_input "${trace}" "empty file"; return 1
+    fi
+
     local preprocessed
-    preprocessed="$(mktemp)"
-    preprocess_trace "${trace}" "${preprocessed}"
+    if ! preprocessed="$(mktemp)"; then
+        fail_input "${trace}" "cannot create a temporary file"; return 1
+    fi
+    if ! preprocess_trace "${trace}" "${preprocessed}"; then
+        rm -f "${preprocessed}"
+        fail_input "${trace}" "preprocessing failed"; return 1
+    fi
+    if ! grep -q '{' "${preprocessed}"; then
+        rm -f "${preprocessed}"
+        fail_input "${trace}" "no JSON events after preprocessing"; return 1
+    fi
 
     local state_dir
-    state_dir="$(mktemp -d "${STATEDIR}/${name}.XXXXXX")"
+    if ! state_dir="$(mktemp -d "${STATEDIR}/${name}.XXXXXX")"; then
+        rm -f "${preprocessed}"
+        fail_input "${trace}" "cannot create a TLC state directory"; return 1
+    fi
 
     if env JSON="${preprocessed}" "${TLA_JAVA}" -XX:+UseParallelGC \
         -cp "${TLA2TOOLS}:${COMMUNITY_MODULES}" \
         tlc2.TLC -config "${CONFIG}" "${SPEC}" \
-        -lncheck final -metadir "${state_dir}" -fpmem 0.9 \
+        -lncheck final -metadir "${state_dir}" -fpmem 0.9 -noGenerateSpecTE \
         > "${state_dir}/tlc.log" 2>&1; then
         echo "PASS ${trace}"
         rm -f "${preprocessed}"
@@ -129,12 +155,13 @@ if [ "${PARALLEL}" -le 1 ] || [ ${total} -eq 1 ]; then
         fi
     done
 else
-    export -f validate_one preprocess_trace
+    export -f validate_one preprocess_trace fail_input
     export TLA_JAVA TLA2TOOLS COMMUNITY_MODULES SPEC CONFIG STATEDIR SKIP_SORT
 
     results="${STATEDIR}/results"
     printf '%s\n' "${trace_files[@]}" | \
         xargs -P "${PARALLEL}" -I{} bash -c '
+            set -o pipefail
             trace="$1"
             trace_output="$(mktemp "${STATEDIR}/validation-output.XXXXXX")"
             if validate_one "${trace}" > "${trace_output}" 2>&1; then
@@ -156,6 +183,7 @@ fi
 echo ""
 echo "${passed} of ${total} trace(s) passed"
 
-if [ "${failed}" -gt 0 ]; then
+# Every trace must have passed; a worker that reported nothing counts as a failure.
+if [ "${failed}" -gt 0 ] || [ "${passed}" -ne "${total}" ]; then
     exit 1
 fi

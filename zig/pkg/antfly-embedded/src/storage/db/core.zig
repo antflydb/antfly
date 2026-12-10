@@ -1158,6 +1158,7 @@ pub const DBCore = struct {
     }
 
     pub fn saveAppliedSequence(self: *DBCore, index_name: []const u8, sequence: u64) !void {
+        @import("../../tracing/antfly_trace_writer.zig").protocolEvent("derived.applied", &.{ .text("index", index_name), .int("seq", sequence), .text("site", "save") });
         const cfg = self.index_manager.get(index_name);
         const config_hash = if (cfg) |value|
             types.indexConfigHash(value.*)

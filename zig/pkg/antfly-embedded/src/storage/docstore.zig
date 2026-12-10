@@ -528,6 +528,8 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
             } else try storeJournalCreditLedger(txn, ledger);
         } else try storeJournalCreditLedger(txn, ledger);
     }
+    const protocol_trace = @import("../tracing/antfly_trace_writer.zig");
+    protocol_trace.protocolEvent("replay.append", &.{ .int("seq", sequence), .bits("hints", mask_all), .flag("shared", !keep_base_layout) });
 }
 // ============================================================================
 // KV types
@@ -4577,6 +4579,7 @@ pub const DocStore = struct {
 
         try batch.commit();
         committed = true;
+        @import("../tracing/antfly_trace_writer.zig").protocolEvent("replay.retire", &.{ .int("up_to", up_to_sequence), .int("through", plan.stats.retired_through), .int("all_through", plan.deleted_through[0] -| 1), .int("keys", plan.stats.keys_deleted), .flag("done", plan.stats.done) });
         return plan.stats;
     }
 

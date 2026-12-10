@@ -19329,6 +19329,7 @@ pub const DB = struct {
         };
         const control_revision = try index_repair_state.putEntryAt(alloc, location, state.identity, expected, entry);
         const persisted_revision = entry.intent.revision +| 1;
+        @import("../../tracing/antfly_trace_writer.zig").protocolEvent("repair.intent", &.{ .text("index", entry.intent.index_name), .text("phase", @tagName(entry.intent.phase)), .int("revision", persisted_revision), .int("candidate_applied", entry.intent.candidate_applied_sequence), .int("target", entry.intent.target_sequence), .text("trigger", @tagName(entry.intent.trigger)) });
         if (admission_fence) |*fence| {
             self.core.index_manager.finishRepairAdmissionFence(
                 fence,
@@ -19750,6 +19751,7 @@ pub const DB = struct {
             else => return err,
         };
         const persisted_revision: u64 = 1;
+        @import("../../tracing/antfly_trace_writer.zig").protocolEvent("repair.intent", &.{ .text("index", intent.index_name), .text("phase", @tagName(intent.phase)), .int("revision", persisted_revision), .int("candidate_applied", intent.candidate_applied_sequence), .int("target", intent.target_sequence), .text("trigger", @tagName(intent.trigger)) });
         if (admission_fence) |*fence| {
             self.core.index_manager.finishRepairAdmissionFence(
                 fence,
@@ -20546,6 +20548,7 @@ pub const DB = struct {
             .owner_epoch = entry.intent.owner_epoch,
         });
         noteIndexRepairSchedulerRemove(ctx, state.identity, repair_id, control_revision);
+        @import("../../tracing/antfly_trace_writer.zig").protocolEvent("repair.intent", &.{ .text("index", entry.intent.index_name), .text("phase", "none"), .text("from_phase", @tagName(entry.intent.phase)), .int("revision", entry.intent.revision +| 1) });
         ctx.index_repair_replay_pinned.store(remaining_replay_pin, .release);
         ctx.index_manager.publishRepairAdmission(
             entry.intent.index_name,
@@ -24153,6 +24156,7 @@ pub const DB = struct {
         defer if (apply_lock_held) self.core.unlockApply();
 
         const final_target = self.core.nextDerivedSequence();
+        @import("../../tracing/antfly_trace_writer.zig").protocolEvent("repair.fence", &.{ .text("index", cfg.name), .text("state", "acquired"), .int("final_target", final_target) });
         if (!repairActivationAdmissible(
             final_target -| converged_sequence,
             observed_ns_per_sequence,
@@ -24302,6 +24306,7 @@ pub const DB = struct {
         );
         unpublished_replacement = null;
         shadow_installed = true;
+        @import("../../tracing/antfly_trace_writer.zig").protocolEvent("repair.pointer", &.{ .text("index", cfg.name), .text("generation", "candidate") });
         if (self.shadow_index_repair_hook) |hook| {
             if (hook.after_pointer_activation) |after_activation| try after_activation(hook.ptr, self, cfg.name);
         }
@@ -24338,6 +24343,7 @@ pub const DB = struct {
         const activation_pause_ns = self.repairPacingNowNs() -| activation_started_ns;
         self.core.unlockApply();
         apply_lock_held = false;
+        @import("../../tracing/antfly_trace_writer.zig").protocolEvent("repair.fence", &.{ .text("index", cfg.name), .text("state", "released"), .int("final_target", final_target) });
         structural_guard.releaseCatalogBarrier();
         if (retired_generation) |*retired| {
             self.core.index_manager.destroyDetachedReplacementIndex(retired);
@@ -24475,6 +24481,7 @@ pub const DB = struct {
                 ));
                 max_items_per_window = max_records_per_window;
             }
+            @import("../../tracing/antfly_trace_writer.zig").protocolEvent("derived.open", &.{ .text("index", index_ref.name), .text("kind", @tagName(index_ref.kind)), .text("role", "shadow"), .text("site", "shadow"), .int("from", applied), .int("target", target_sequence) });
             const catch_up_stats = try derived_worker.catchUpIndexWithOptions(
                 alloc,
                 self.core.replaySource(),
@@ -24519,6 +24526,7 @@ pub const DB = struct {
                 }
                 break :blk applied;
             };
+            @import("../../tracing/antfly_trace_writer.zig").protocolEvent("derived.close", &.{ .text("index", index_ref.name), .text("role", "shadow"), .text("via", if (advanced <= applied) "none" else if (catch_up_stats.appliedSequenceAdvance(applied) != null) "scan" else "target"), .int("to", @max(advanced, applied)), .int("last", catch_up_stats.last_sequence), .int("target", target_sequence) });
             if (advanced <= applied) return .{ .applied_sequence = applied };
             try self.saveShadowReplacementAppliedSequence(alloc, shadow_manager, index_ref, advanced);
             applied = advanced;
@@ -71292,6 +71300,7 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext) !void {
             managedIndexReplayHint(index_ref.kind),
         );
         const use_dense_maintenance = index_ref.kind == .dense_vector;
+        @import("../../tracing/antfly_trace_writer.zig").protocolEvent("derived.open", &.{ .text("index", index_ref.name), .text("kind", @tagName(index_ref.kind)), .text("role", "live"), .text("site", "pending"), .int("from", applied), .int("target", target_sequence) });
         const stats = try derived_worker.catchUpIndexWithOptions(
             ctx.alloc,
             ctx.replay_source,
@@ -71319,6 +71328,7 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext) !void {
                 .index_name = index_ref.name,
                 .sequence = sequence,
             });
+            @import("../../tracing/antfly_trace_writer.zig").protocolEvent("derived.close", &.{ .text("index", index_ref.name), .text("role", "live"), .text("via", "scan"), .int("to", sequence), .int("last", stats.last_sequence), .int("target", target_sequence) });
         } else if (stats.shouldTryTargetAdvance(applied, target_sequence) and
             try canAdvanceDerivedReplayTargetContext(ctx, index_ref, applied, target_sequence, stats.targetAdvanceFromSequence(applied, target_sequence)))
         {
@@ -71328,7 +71338,11 @@ fn replayPendingDerivedBatchesContext(ctx: *const BatchExecutionContext) !void {
                 .index_name = index_ref.name,
                 .sequence = target_sequence,
             });
-        } else try abortReplayCaptureContext(&replay_ctx, index_ref);
+            @import("../../tracing/antfly_trace_writer.zig").protocolEvent("derived.close", &.{ .text("index", index_ref.name), .text("role", "live"), .text("via", "target"), .int("to", target_sequence), .int("last", stats.last_sequence), .int("target", target_sequence) });
+        } else {
+            try abortReplayCaptureContext(&replay_ctx, index_ref);
+            @import("../../tracing/antfly_trace_writer.zig").protocolEvent("derived.close", &.{ .text("index", index_ref.name), .text("role", "live"), .text("via", "none"), .int("to", applied), .int("last", stats.last_sequence), .int("target", target_sequence) });
+        }
     }
     // Background replay catch-up (apply_state.contributeProgressDeferred).
     try saveAppliedSequencesBatchContext(ctx, updates.items, true);
@@ -71963,6 +71977,7 @@ fn replayPendingDerivedBatches(
         var replay_completed = false;
         defer if (options.bounded_replay and !replay_completed)
             replay_state.replay_budget.observe(replay_lane, adaptive_budget, monotonicTimeNs() - replay_started, 0, true);
+        @import("../../tracing/antfly_trace_writer.zig").protocolEvent("derived.open", &.{ .text("index", index_ref.name), .text("kind", @tagName(index_ref.kind)), .text("role", "live"), .text("site", "foreground"), .int("from", applied), .int("target", target_sequence) });
         const stats = try derived_worker.catchUpIndexWithOptions(
             self.alloc,
             resources.replay_source,
@@ -72020,13 +72035,18 @@ fn replayPendingDerivedBatches(
             try resources.index_manager.checkpointLsmWalForManagedIndex(index_ref);
             try finishReplayCapture(&replay_ctx, index_ref, sequence);
             try self.core.saveAppliedSequence(index_ref.name, sequence);
+            @import("../../tracing/antfly_trace_writer.zig").protocolEvent("derived.close", &.{ .text("index", index_ref.name), .text("role", "live"), .text("via", "scan"), .int("to", sequence), .int("last", stats.last_sequence), .int("target", target_sequence) });
         } else if (stats.shouldTryTargetAdvance(applied, target_sequence) and
             try canAdvanceDerivedToTargetAfterReplayAsync(self.async_context, index_ref, applied, target_sequence, stats.targetAdvanceFromSequence(applied, target_sequence)))
         {
             try resources.index_manager.checkpointLsmWalForManagedIndex(index_ref);
             try finishReplayCapture(&replay_ctx, index_ref, target_sequence);
             try self.core.saveAppliedSequence(index_ref.name, target_sequence);
-        } else try abortReplayCapture(&replay_ctx, index_ref);
+            @import("../../tracing/antfly_trace_writer.zig").protocolEvent("derived.close", &.{ .text("index", index_ref.name), .text("role", "live"), .text("via", "target"), .int("to", target_sequence), .int("last", stats.last_sequence), .int("target", target_sequence) });
+        } else {
+            try abortReplayCapture(&replay_ctx, index_ref);
+            @import("../../tracing/antfly_trace_writer.zig").protocolEvent("derived.close", &.{ .text("index", index_ref.name), .text("role", "live"), .text("via", "none"), .int("to", applied), .int("last", stats.last_sequence), .int("target", target_sequence) });
+        }
         if (options.bounded_replay)
             replay_state.replay_budget.observe(replay_lane, adaptive_budget, monotonicTimeNs() - replay_started, stats.scanned_entries, false);
         replay_completed = true;

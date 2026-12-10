@@ -1,0 +1,105 @@
+\* Copyright 2026 Antfly, Inc.
+\*
+\* Licensed under the Apache License, Version 2.0 (the "License");
+\* you may not use this file except in compliance with the License.
+\* You may obtain a copy of the License at
+\*
+\*     http://www.apache.org/licenses/LICENSE-2.0
+\*
+\* Unless required by applicable law or agreed to in writing, software
+\* distributed under the License is distributed on an "AS IS" BASIS,
+\* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+\* See the License for the specific language governing permissions and
+\* limitations under the License.
+
+\* TLC config for TraceAntflyManagedHostLifecycle.tla. Groups, identities,
+\* None and Restore come from the trace (JSON env var); environment budgets
+\* are effectively unbounded because the observed host decides them. FK
+\* retirement and quarantine are disabled (FkGroups = QGroups = {}). Run
+\* with -workers 1.
+\* positive: pass/fail (POSTCONDITION TraceAccepted; on rejection TLC prints
+\*   <<"TraceUnmatched", index, name, "node.. seq..">>).
+\* witness: same, plus INVARIANT TraceNotFinished, whose counterexample
+\*   labels each step with the model action (act). Used by
+\*   scripts/tla-conformance.py.
+\* Keep TraceNotFinished last in witness: TLC stops at the first violated
+\*   invariant, so one listed after it is never checked on the final state.
+
+==== positive
+CONSTANTS
+    Groups <- TraceGroups
+    Ids <- TraceIds
+    None <- TraceNone
+    Restore <- TraceRestore
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 1000000000
+    MaxCrashes = 1000000000
+    MaxIncidents = 0
+    FkGroups = {}
+    QGroups = {}
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    LiveReplicaCatalogBound
+    RecoverableCatalog
+    TombstonedNeverLive
+    NoUnauthorizedDestroy
+    LiveBackedByVerifiedArtifact
+    NoStrandedBootstrapStatus
+    QuarantineClearMatchesIncident
+
+POSTCONDITION TraceAccepted
+
+==== witness
+CONSTANTS
+    Groups <- TraceGroups
+    Ids <- TraceIds
+    None <- TraceNone
+    Restore <- TraceRestore
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 1000000000
+    MaxCrashes = 1000000000
+    MaxIncidents = 0
+    FkGroups = {}
+    QGroups = {}
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    LiveReplicaCatalogBound
+    RecoverableCatalog
+    TombstonedNeverLive
+    NoUnauthorizedDestroy
+    LiveBackedByVerifiedArtifact
+    NoStrandedBootstrapStatus
+    QuarantineClearMatchesIncident
+    TraceNotFinished
+
+POSTCONDITION TraceAccepted

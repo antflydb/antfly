@@ -1,0 +1,71 @@
+\* Copyright 2026 Antfly, Inc.
+\*
+\* Licensed under the Apache License, Version 2.0 (the "License");
+\* you may not use this file except in compliance with the License.
+\* You may obtain a copy of the License at
+\*
+\*     http://www.apache.org/licenses/LICENSE-2.0
+\*
+\* Unless required by applicable law or agreed to in writing, software
+\* distributed under the License is distributed on an "AS IS" BASIS,
+\* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+\* See the License for the specific language governing permissions and
+\* limitations under the License.
+
+\* TLC checks for AntflySnapshotTransfer.tla, one section per check (see README.md).
+\* Check ids: AntflySnapshotTransfer-safety, AntflySnapshotTransfer-liveness.
+
+==== safety tier=core spec=SnapshotTransferMC
+\* Safety only: invariants without temporal properties (fast).
+
+CONSTANTS
+    n1 = n1
+    n2 = n2
+    n3 = n3
+    Nodes       <- MCNodes
+    MaxRetries  <- MCMaxRetries
+    MaxSnapshots <- MCMaxSnapshots
+
+SPECIFICATION Spec
+
+\* Nodes are model values with symmetric initial state and transitions. TLC
+\* checks one canonical representative for each node-id permutation.
+SYMMETRY MCSymmetry
+
+\* Safety invariants checked at every reachable state
+INVARIANTS
+    TypeOK
+    AppliedSnapshotIsValid
+    GCSafety
+    RetryBound
+    NoFetchingWithoutNeed
+    SnapshotIDsMonotonic
+
+==== liveness tier=manual spec=SnapshotTransferMC
+\* Liveness needs reduced constants in SnapshotTransferMC.tla
+\* (MCMaxRetries == 1, MCMaxSnapshots == 1); see README.md.
+\* Safety plus liveness under fairness.
+
+CONSTANTS
+    n1 = n1
+    n2 = n2
+    n3 = n3
+    Nodes       <- MCNodes
+    MaxRetries  <- MCMaxRetries
+    MaxSnapshots <- MCMaxSnapshots
+
+SPECIFICATION Spec
+
+\* Safety invariants checked at every reachable state
+INVARIANTS
+    TypeOK
+    AppliedSnapshotIsValid
+    GCSafety
+    RetryBound
+    NoFetchingWithoutNeed
+    SnapshotIDsMonotonic
+
+\* Liveness properties checked under fairness
+PROPERTIES
+    EventualTransferResolution
+    EventualPermanentDetection
