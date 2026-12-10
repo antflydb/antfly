@@ -74,6 +74,11 @@ truncation, trailing data, unavailable or incorrect keys, named documents,
 SQL records, and index and enrichment recovery in Lite and directory storage.
 Go, Rust and Node each restored an encrypted archive through the public SDK.
 Same-namespace restores leave the validated canonical identity map in place.
+Complete document and relational image imports reuse the canonical coverage
+check from archive validation while the destination is unpublished. This
+avoids a second identity scan when the archive already uses the destination's
+namespace. A relational restore regression verifies current row values and
+canonical mappings across both retained and reassigned namespaces.
 The reassignment path still repairs missing canonical mappings and upgrades
 legacy namespace headers before publication.
 [Identity reassignment tests](pkg/antfly-embedded/src/storage/db/doc_identity.zig)
