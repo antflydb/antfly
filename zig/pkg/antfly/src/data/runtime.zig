@@ -47211,8 +47211,23 @@ fn consumerTests() type {
         }
 
         test "data runtime native reset generation two births a real owner under the current recovering Boot" {
-            try qualifyNativeResetBirth(false);
-            try qualifyNativeResetBirth(true);
+            const Worker = struct {
+                fn run(result: *anyerror!void) void {
+                    result.* = qualify();
+                }
+
+                fn qualify() !void {
+                    try qualifyNativeResetBirth(false);
+                    try qualifyNativeResetBirth(true);
+                }
+            };
+            // This fixture crosses the hosted storage and kernel owner
+            // boundaries in debug mode, where native batches need more stack
+            // than the test runner's main thread receives on macOS.
+            var result: anyerror!void = undefined;
+            const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Worker.run, .{&result});
+            thread.join();
+            try result;
         }
 
         fn qualifyNativeResetBirth(comptime constrained: bool) !void {
