@@ -18,5 +18,5 @@
 const program = @import("../../native_program.zig");
 
 const gpu = @import("antfly_tile").gpu_model;
-pub const source_0 = program.metal(gpu.nativeMetalRotary("termite_apply_rope", &.{.{ .input = "input", .output = "output" }}));
-pub const source_1 = program.metal(gpu.nativeMetalRotary("termite_apply_rope_pair", &.{ .{ .input = "first_input", .output = "first_output", .prefix = "first_" }, .{ .input = "second_input", .output = "second_output", .prefix = "second_" } }));
+pub const source_0 = program.metal(gpu.nativeMetalRotary("antfly_apply_rope", &.{.{ .input = "input", .output = "output" }}));
+pub const source_1 = program.metal(gpu.nativeMetalRotary("antfly_apply_rope_pair", &.{ .{ .input = "first_input", .output = "first_output", .prefix = "first_" }, .{ .input = "second_input", .output = "second_output", .prefix = "second_" } }));

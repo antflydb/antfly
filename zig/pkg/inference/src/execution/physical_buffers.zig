@@ -1999,7 +1999,7 @@ pub const Pool = struct {
             }
             kernel.auxiliaries = auxiliaries;
             if (required.capture != .supported) {
-                if (@import("antfly_platform").env.getenvBool("TERMITE_GRAPH_PARTITION_REPORT")) {
+                if (@import("antfly_platform").env.getenvBool("ANTFLY_GRAPH_PARTITION_REPORT")) {
                     std.debug.print("graph-partition-report CUDA replay rejects route node={d} op={s} profile={x}\n", .{ node, @tagName(kernel.descriptor.operation), required.profile });
                 }
                 capture_supported = false;
@@ -3065,7 +3065,7 @@ pub const Frame = struct {
             // they must never mutate a shared immutable captured address.
             if (binding.constant_index != null) return self.declineReplay(.literal_override);
             if (!self.isBoundReplayIngress(binding, input.value) and !cb.vtable.kernels.?.physicalReplayTensorSupported.?(cb.ptr, input.value) and !self.preparedImmutableReplayInput(cb.*, binding, input)) {
-                if (@import("antfly_platform").env.getenvBool("TERMITE_GRAPH_PARTITION_REPORT")) {
+                if (@import("antfly_platform").env.getenvBool("ANTFLY_GRAPH_PARTITION_REPORT")) {
                     std.debug.print("graph-partition-report CUDA replay rejects binding node={d} dtype={s} immutable={}\n", .{ binding.node, @tagName(binding.shape.dtype), binding.allocation == null });
                 }
                 if (binding.allocation == null) self.replay_disabled = .unsupported_representation;
@@ -5678,7 +5678,7 @@ test "mixed Native Metal owned admission executes the declared transfer without 
 
 test "mixed Native CUDA owned admission executes the declared transfer without fallback" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    try mixedOwnedTransferCase(.cuda);
+    mixedOwnedTransferCase(.cuda) catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);
 }
 
 fn mixedOwnedTransferCase(comptime target_kind: ops.BackendKind) !void {

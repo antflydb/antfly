@@ -144,21 +144,21 @@ follow-up, not grounds to restore a shorter-lived cache identity.
 ## Metal kernel enablement
 
 Several Qwen3-VL Metal kernel routes are opt-in and model-neutral, each with
-a matching `TERMITE_METAL_DISABLE_*` rollback switch:
+a matching `ANTFLY_METAL_DISABLE_*` rollback switch:
 
-- `TERMITE_METAL_ENABLE_Q4_K_HIGH_ROW_MM=1` accelerates the Q4_K attention
+- `ANTFLY_METAL_ENABLE_Q4_K_HIGH_ROW_MM=1` accelerates the Q4_K attention
   and gate/up projections.
-- `TERMITE_METAL_ENABLE_Q6_K_HIGH_ROW_MM=1` accelerates the Q6_K FFN-down
+- `ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM=1` accelerates the Q6_K FFN-down
   projection.
-- `TERMITE_METAL_ENABLE_VISION_SDPA_HD64_FLASH_Q32=1` enables the Qwen vision
+- `ANTFLY_METAL_ENABLE_VISION_SDPA_HD64_FLASH_Q32=1` enables the Qwen vision
   attention shape.
-- `TERMITE_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION=1` enables direct
+- `ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION=1` enables direct
   prefill K/V.
-- `TERMITE_METAL_ENABLE_QWEN3VL_PREPARED_FFN=1` runs the prepared gated-FFN
+- `ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_FFN=1` runs the prepared gated-FFN
   residual path after the whole-block fast path declines. It has a hard
   dependency on two other flags: enabling only this one is a no-op unless
-  both `TERMITE_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS=1` and
-  `TERMITE_METAL_ENABLE_QWEN3VL_PREFILL_FRAME=1` are also set.
+  both `ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS=1` and
+  `ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_FRAME=1` are also set.
 
 A complete opt-in qualification profile enables all of the above together;
 qualification and performance reports must record the full environment and
@@ -423,13 +423,13 @@ has deterministic output tokens, expected image count, and no RSS/free-memory/
 swap/timeout violation.
 
 ```sh
-env TERMITE_METAL_ENABLE_Q4_K_HIGH_ROW_MM=1 \
-  TERMITE_METAL_ENABLE_Q6_K_HIGH_ROW_MM=1 \
-  TERMITE_METAL_ENABLE_VISION_SDPA_HD64_FLASH_Q32=1 \
-  TERMITE_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION=1 \
-  TERMITE_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS=1 \
-  TERMITE_METAL_ENABLE_QWEN3VL_PREFILL_FRAME=1 \
-  TERMITE_METAL_ENABLE_QWEN3VL_PREPARED_FFN=1 \
+env ANTFLY_METAL_ENABLE_Q4_K_HIGH_ROW_MM=1 \
+  ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM=1 \
+  ANTFLY_METAL_ENABLE_VISION_SDPA_HD64_FLASH_Q32=1 \
+  ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION=1 \
+  ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS=1 \
+  ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_FRAME=1 \
+  ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_FFN=1 \
   python scripts/qwen3vl/benchmark_qwen3vl_native_image_batch.py \
   --model-dir /path/to/managed/qwen3-vl-2b-q4-q8 \
   --antfly-bin zig-out/bin/antfly-inference-dev \

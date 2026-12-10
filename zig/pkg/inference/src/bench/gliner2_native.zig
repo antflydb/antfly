@@ -32,19 +32,19 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 
-const termite_internal = @import("inference_internal");
-const deberta_arch = termite_internal.architectures.deberta;
-const deberta_config_mod = termite_internal.models.deberta;
-const gliner_head = termite_internal.architectures.gliner_head;
-const native_compute = termite_internal.native_compute.native;
-const NativeCompute = termite_internal.native_compute.native.NativeCompute;
-const cuda_compute = if (build_options.enable_cuda) termite_internal.native_compute.cuda else struct {};
-const WeightStore = termite_internal.native_compute.native.WeightStore;
-const LoadedWeight = termite_internal.models.weight_source.LoadedWeight;
-const QuantizedStorage = termite_internal.models.weight_source.QuantizedStorage;
-const Tensor = termite_internal.backends.Tensor;
-const quant_codec = termite_internal.gguf.quant_codec;
-const tensor_types = termite_internal.gguf.tensor_types;
+const antfly_internal = @import("inference_internal");
+const deberta_arch = antfly_internal.architectures.deberta;
+const deberta_config_mod = antfly_internal.models.deberta;
+const gliner_head = antfly_internal.architectures.gliner_head;
+const native_compute = antfly_internal.native_compute.native;
+const NativeCompute = antfly_internal.native_compute.native.NativeCompute;
+const cuda_compute = if (build_options.enable_cuda) antfly_internal.native_compute.cuda else struct {};
+const WeightStore = antfly_internal.native_compute.native.WeightStore;
+const LoadedWeight = antfly_internal.models.weight_source.LoadedWeight;
+const QuantizedStorage = antfly_internal.models.weight_source.QuantizedStorage;
+const Tensor = antfly_internal.backends.Tensor;
+const quant_codec = antfly_internal.gguf.quant_codec;
+const tensor_types = antfly_internal.gguf.tensor_types;
 
 const QuantMode = enum {
     none,

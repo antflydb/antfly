@@ -934,7 +934,7 @@ fn directPiiParity(a: Allocator, node: *Node, directory: []const u8, cases: []co
                 try std.testing.expect(metal_provider.raw_linear_slots_prepared[slot]);
                 try std.testing.expectEqual(
                     @as(c_int, @backingInt(metal_runtime.DenseLinearSlotDtype.f32_mps)),
-                    metal_runtime.termite_metal_decode_runtime_linear_slot_dtype(runtime, slot),
+                    metal_runtime.antfly_metal_decode_runtime_linear_slot_dtype(runtime, slot),
                 );
                 const elements = try std.math.mul(
                     u64,

@@ -24,7 +24,7 @@ static bool verify_packed_projection_output(id<MTLBuffer> output, size_t rows, s
     return true;
 }
 
-static int check_packed_projection_cache(termite_metal_decode_runtime *runtime) {
+static int check_packed_projection_cache(antfly_metal_decode_runtime *runtime) {
     @autoreleasepool {
         const size_t k = 1536, n = 256, bytes = n * k / 32 * 18;
         id<MTLDevice> device = runtime->device;
@@ -61,20 +61,20 @@ static int check_packed_projection_cache(termite_metal_decode_runtime *runtime) 
             output[i] = [device newBufferWithLength:rows[i] * n * sizeof(float) options:MTLResourceStorageModeShared];
             if (output[i] == nil) return 1;
         }
-        termite_metal_decode_runtime_prepare_quantized_linear_slot_from_buffer(runtime,
-            TERMITE_METAL_QUANT_FORMAT_Q4_0, 0, weights[0], 0, k, n, 32, 18);
+        antfly_metal_decode_runtime_prepare_quantized_linear_slot_from_buffer(runtime,
+            ANTFLY_METAL_QUANT_FORMAT_Q4_0, 0, weights[0], 0, k, n, 32, 18);
         id<MTLCommandBuffer> command = [runtime->queue commandBufferWithUnretainedReferences];
         if (command == nil || command.retainedReferences) return 2;
         antfly_metal_publish_active_frame(runtime, command);
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         if (encoder == nil) return 2;
         @try {
-            termite_metal_quant_matmul_descriptor descriptor = {
-                .slot = 0, .format = TERMITE_METAL_QUANT_FORMAT_Q4_0,
-                .activation_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
-                .input_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
-                .output_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
-                .epilogue = TERMITE_METAL_QUANT_MATMUL_EPILOGUE_NONE,
+            antfly_metal_quant_matmul_descriptor descriptor = {
+                .slot = 0, .format = ANTFLY_METAL_QUANT_FORMAT_Q4_0,
+                .activation_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+                .input_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+                .output_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+                .epilogue = ANTFLY_METAL_QUANT_MATMUL_EPILOGUE_NONE,
                 .input_buffer = input, .weight_buffer = weights[1], .output_buffer = output[0],
                 .rows = rows[0], .in_dim = k, .out_dim = n, .values_per_block = 32,
                 .bytes_per_block = 18, .failure_code = -1,
@@ -83,14 +83,14 @@ static int check_packed_projection_cache(termite_metal_decode_runtime *runtime) 
             descriptor.weight_buffer = weights[0];
             for (size_t i = 0; i < 3; ++i) {
                 if (i == 2) {
-                    termite_metal_decode_runtime_prepare_quantized_linear_slot_from_buffer(runtime,
-                        TERMITE_METAL_QUANT_FORMAT_Q4_0, 0, weights[1], 0, k, n, 32, 18);
+                    antfly_metal_decode_runtime_prepare_quantized_linear_slot_from_buffer(runtime,
+                        ANTFLY_METAL_QUANT_FORMAT_Q4_0, 0, weights[1], 0, k, n, 32, 18);
                     if (runtime->tiled_weight_bytes != 0 || runtime->tiled_weights[0].packed != nil) return 4;
                     descriptor.weight_buffer = weights[1];
                 }
                 descriptor.rows = rows[i];
                 descriptor.output_buffer = output[i];
-                if (termite_metal_encode_quant_matmul_generic_none_on_encoder(runtime, encoder, &descriptor) != 0) return 5;
+                if (antfly_metal_encode_quant_matmul_generic_none_on_encoder(runtime, encoder, &descriptor) != 0) return 5;
                 if (runtime->tiled_weights[0].source != descriptor.weight_buffer ||
                     runtime->tiled_weights[0].producer != command ||
                     runtime->tiled_input.length < rows[i] * k * sizeof(uint16_t)) {
@@ -118,10 +118,10 @@ static int check_packed_projection_cache(termite_metal_decode_runtime *runtime) 
         for (size_t i = 0; i < 3; ++i)
             if (!verify_packed_projection_output(output[i], rows[i], n, (float)(k * (i == 2 ? 2 : 1)))) return 8;
         size_t profiled = 0;
-        for (size_t i = 0; i < TERMITE_METAL_WORKLOAD_PROFILE_CAPACITY; ++i) {
-            const termite_metal_workload_profile_entry *entry = &runtime->workload_profile_entries[i];
-            if (entry->occupied && entry->format == TERMITE_METAL_QUANT_FORMAT_Q4_0 &&
-                entry->dispatch == TERMITE_METAL_QUANT_MATMUL_DISPATCH_MM) profiled += entry->call_count;
+        for (size_t i = 0; i < ANTFLY_METAL_WORKLOAD_PROFILE_CAPACITY; ++i) {
+            const antfly_metal_workload_profile_entry *entry = &runtime->workload_profile_entries[i];
+            if (entry->occupied && entry->format == ANTFLY_METAL_QUANT_FORMAT_Q4_0 &&
+                entry->dispatch == ANTFLY_METAL_QUANT_MATMUL_DISPATCH_MM) profiled += entry->call_count;
         }
         if (profiled != 3) return 9;
         puts("Metal packed Q4 projection passed raw-weight decline, unretained scratch growth, and slot rebind");
@@ -129,13 +129,13 @@ static int check_packed_projection_cache(termite_metal_decode_runtime *runtime) 
     }
 }
 
-static int check_bounded_q6_cache(termite_metal_decode_runtime *runtime) {
+static int check_bounded_q6_cache(antfly_metal_decode_runtime *runtime) {
     @autoreleasepool {
         id<MTLDevice> device = runtime->device;
         if (![device.name hasPrefix:@"Apple M4"]) return 0;
-        runtime->q6_screen.pack = termite_metal_make_pipeline(device, runtime->precise_library, @"antfly_q6_k_prepare_q4_bounds");
-        runtime->q6_screen.seed = termite_metal_make_pipeline(device, runtime->precise_library, @"antfly_q6_k_argmax_seed");
-        runtime->q6_screen.refine = termite_metal_make_pipeline(device, runtime->precise_library, @"antfly_q6_k_argmax_refine");
+        runtime->q6_screen.pack = antfly_metal_make_pipeline(device, runtime->precise_library, @"antfly_q6_k_prepare_q4_bounds");
+        runtime->q6_screen.seed = antfly_metal_make_pipeline(device, runtime->precise_library, @"antfly_q6_k_argmax_seed");
+        runtime->q6_screen.refine = antfly_metal_make_pipeline(device, runtime->precise_library, @"antfly_q6_k_argmax_refine");
         const size_t vocab = 262144, width = 1536, larger_width = 2560;
         const size_t stride = width / 256 * 210;
         id<MTLBuffer> weights = [device newBufferWithLength:vocab * stride options:MTLResourceStorageModeShared];
@@ -154,21 +154,21 @@ static int check_bounded_q6_cache(termite_metal_decode_runtime *runtime) {
         }
         float *x = input.contents;
         for (size_t i = 0; i < larger_width; ++i) x[i] = 1.0f;
-        termite_metal_decode_runtime_prepare_quantized_linear_slot_from_buffer(runtime,
-            TERMITE_METAL_QUANT_FORMAT_Q6_K, 0, weights, 0, width, vocab, 256, 210);
-        termite_metal_decode_runtime_prepare_quantized_linear_slot_from_buffer(runtime,
-            TERMITE_METAL_QUANT_FORMAT_Q6_K, 1, larger_weights, 0, larger_width, vocab, 256, 210);
-        if (termite_metal_decode_runtime_begin_frame(runtime) != 0) return 11;
-        if (termite_metal_decode_runtime_begin_planned_compute_scope(runtime,
-            TERMITE_METAL_COMPUTE_SOURCE_TAIL, TERMITE_METAL_COMPUTE_REGION_TAIL) != 0) return 11;
+        antfly_metal_decode_runtime_prepare_quantized_linear_slot_from_buffer(runtime,
+            ANTFLY_METAL_QUANT_FORMAT_Q6_K, 0, weights, 0, width, vocab, 256, 210);
+        antfly_metal_decode_runtime_prepare_quantized_linear_slot_from_buffer(runtime,
+            ANTFLY_METAL_QUANT_FORMAT_Q6_K, 1, larger_weights, 0, larger_width, vocab, 256, 210);
+        if (antfly_metal_decode_runtime_begin_frame(runtime) != 0) return 11;
+        if (antfly_metal_decode_runtime_begin_planned_compute_scope(runtime,
+            ANTFLY_METAL_COMPUTE_SOURCE_TAIL, ANTFLY_METAL_COMPUTE_REGION_TAIL) != 0) return 11;
         id<MTLCommandBuffer> command = runtime->active_frame_cb;
         id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
-        termite_metal_quant_matmul_descriptor descriptor = {
-            .slot = 0, .format = TERMITE_METAL_QUANT_FORMAT_Q6_K,
-            .activation_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
-            .input_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
-            .output_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
-            .epilogue = TERMITE_METAL_QUANT_MATMUL_EPILOGUE_NONE,
+        antfly_metal_quant_matmul_descriptor descriptor = {
+            .slot = 0, .format = ANTFLY_METAL_QUANT_FORMAT_Q6_K,
+            .activation_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .input_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .output_dtype = ANTFLY_METAL_QUANT_MATMUL_ACTIVATION_F32,
+            .epilogue = ANTFLY_METAL_QUANT_MATMUL_EPILOGUE_NONE,
             .input_buffer = input, .weight_buffer = weights, .output_buffer = output,
             .rows = 1, .in_dim = width, .out_dim = vocab, .values_per_block = 256,
             .bytes_per_block = 210, .failure_code = -42,
@@ -177,7 +177,7 @@ static int check_bounded_q6_cache(termite_metal_decode_runtime *runtime) {
         id<MTLBuffer> original_proxy = runtime->q6_screen.proxy;
         if (original_proxy == nil || runtime->q6_screen.source != weights) return 12;
 
-        termite_metal_quant_matmul_descriptor invalid = descriptor;
+        antfly_metal_quant_matmul_descriptor invalid = descriptor;
         invalid.slot = 1;
         invalid.in_dim = larger_width;
         invalid.weight_buffer = larger_weights;
@@ -187,10 +187,10 @@ static int check_bounded_q6_cache(termite_metal_decode_runtime *runtime) {
         if (antfly_metal_encode_greedy_q6_projection(runtime, command, encoder, &invalid, suppressed, 1) != -42 ||
             runtime->q6_screen.proxy != original_proxy || runtime->q6_screen.source != weights) return 13;
         if (antfly_metal_encode_greedy_q6_projection(runtime, command, encoder, &descriptor, suppressed, 1) != 0 ||
-            termite_metal_encode_argmax_logits_suppress_on_encoder(runtime, encoder, output, 0, vocab, suppressed, 1, -43) != 0) return 14;
-        if (termite_metal_decode_runtime_end_planned_compute_scope(runtime) != 0 ||
-            termite_metal_decode_runtime_submit_frame(runtime) != 0 ||
-            termite_metal_decode_runtime_wait_frame(runtime) != 0) return 15;
+            antfly_metal_encode_argmax_logits_suppress_on_encoder(runtime, encoder, output, 0, vocab, suppressed, 1, -43) != 0) return 14;
+        if (antfly_metal_decode_runtime_end_planned_compute_scope(runtime) != 0 ||
+            antfly_metal_decode_runtime_submit_frame(runtime) != 0 ||
+            antfly_metal_decode_runtime_wait_frame(runtime) != 0) return 15;
         const uint32_t *winner = runtime->token_buffer.contents;
         if (winner == NULL || winner[0] != 2) return 16;
         puts("Metal bounded Q6 argmax passed failed replacement, cache reuse, ties, and suppression");

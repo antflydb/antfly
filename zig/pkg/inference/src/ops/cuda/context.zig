@@ -149,7 +149,11 @@ pub const CudaContext = struct {
         var driver = try CudaDriver.open();
         errdefer driver.deinit();
 
-        checkStep(&driver, "cuInit", driver.fns.cuInit(0)) catch |err| return err;
+        // A driver without a usable device may report that from cuInit,
+        // before enumeration; treat it like a zero device count.
+        const initialized = driver.fns.cuInit(0);
+        if (initialized == driver_mod.CUDA_ERROR_NO_DEVICE) return error.NoCudaDevices;
+        checkStep(&driver, "cuInit", initialized) catch |err| return err;
 
         var info = DeviceInfo{};
         checkStep(&driver, "cuDriverGetVersion", driver.fns.cuDriverGetVersion(&info.driver_version)) catch |err| return err;

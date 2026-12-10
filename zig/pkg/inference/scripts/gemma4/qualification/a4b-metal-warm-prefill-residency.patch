@@ -1,0 +1,182 @@
+--- a/zig/pkg/inference/src/native_generate.zig
++++ b/zig/pkg/inference/src/native_generate.zig
+@@ -920,6 +920,33 @@
+     };
+     if (live_whole_model_executed) {
+         debugGenerateSetup("live whole-model executor handled request", .{});
++        if (getenvBool("ANTFLY_QUALIFY_FRESH_KV_REPEAT")) {
++            if (opts.backend != .metal or opts.stream or !opts.raw_prompt or !opts.print_token_ids) return error.UnsupportedShape;
++            var repeat_opts = opts;
++            const repeat_path = try std.fmt.allocPrint(allocator, "{s}.repeat", .{opts.json_timing_path orelse return error.MissingTimingPath});
++            defer allocator.free(repeat_path);
++            repeat_opts.json_timing_path = repeat_path;
++            // Each invocation constructs and releases a runtime. Both requests
++            // start at position zero and prefill every input row.
++            const second_started = std.Io.Timestamp.now(io, .awake);
++            if (!try tryRunLiveWholeModelExecutorGenerate(
++                allocator,
++                io,
++                &repeat_opts,
++                model,
++                gpt_config,
++                tokenizer,
++                config,
++                kv_dtype,
++                kv_capacity_policy,
++                prompt_encoded.ids[0..countPromptTokens(prompt_encoded.attention_mask)],
++                prompt_tokens,
++                second_started,
++                second_started,
++                second_started,
++            )) return error.SecondRequestDeclined;
++            print("fresh_kv_repeat: prompt_rows={d} cached_prompt=0\n", .{prompt_tokens});
++        }
+         return;
+     }
+     debugGenerateSetup("live whole-model executor skipped", .{});
+--- a/zig/pkg/inference/src/backends/metal_runtime.zig
++++ b/zig/pkg/inference/src/backends/metal_runtime.zig
+@@ -22085,6 +22085,9 @@
+     in_dim: usize,
+     out_dim: usize,
+ ) c_int;
++pub extern fn antfly_qualification_residency_start(bytes: [*]const u8, len: usize) ?*anyopaque;
++pub extern fn antfly_qualification_residency_finish(runtime: ?*RawMetalDecodeRuntime, ticket: *anyopaque) void;
++
+ pub extern fn antfly_metal_decode_runtime_prepare_model_mapped_buffer(
+     runtime: ?*RawMetalDecodeRuntime,
+     mapped_raw: [*]const u8,
+--- a/zig/pkg/inference/src/ops/metal_compute.zig
++++ b/zig/pkg/inference/src/ops/metal_compute.zig
+@@ -2851,7 +2851,14 @@
+         const provider_impl = data.shared_metal_native_provider orelse blk: {
+             const created = try std.heap.c_allocator.create(MetalNativeProvider);
+             errdefer std.heap.c_allocator.destroy(created);
++            const early = if (getenvBool("ANTFLY_QUALIFY_EARLY_MODEL_RESIDENCY")) blk2: {
++                const store = data.tensor_store orelse break :blk2 null;
++                const mapping = store.primaryGgufMapping() orelse break :blk2 null;
++                break :blk2 metal_runtime.antfly_qualification_residency_start(mapping.bytes.ptr, mapping.bytes.len);
++            } else null;
++            errdefer if (early) |ticket| metal_runtime.antfly_qualification_residency_finish(null, ticket);
+             created.* = try MetalNativeProvider.createWithKernelJitOptionsAndPipelineFormats(kernel_jit_options, modelPipelineFormats(data, kernel_jit_options));
++            if (early) |ticket| metal_runtime.antfly_qualification_residency_finish(created.raw_decode_runtime, ticket);
+             data.shared_metal_native_provider = created;
+             break :blk created;
+         };
+--- a/zig/pkg/inference/src/backends/metal_kernels.m
++++ b/zig/pkg/inference/src/backends/metal_kernels.m
+@@ -1810,6 +1810,17 @@
+     size_t offset, width;
+     uint64_t generation;
+ } antfly_metal_tiled_weight;
++
++// Measurement-only state. The worker touches its own allocation and set.
++@interface AntflyQualificationResidency : NSObject
++@property(nonatomic, strong) id<MTLBuffer> buffer;
++@property(nonatomic, strong) id<MTLResidencySet> residency;
++@property(nonatomic, strong) dispatch_group_t work;
++@property(nonatomic) uint64_t started;
++@property(nonatomic) uint64_t finished;
++@end
++@implementation AntflyQualificationResidency
++@end
+ 
+ typedef struct antfly_metal_decode_runtime {
+     uint16_t pipeline_quant_formats;
+@@ -2312,6 +2323,7 @@
+     // model mmap and quantized slots become offsets into it. This mirrors the
+     // allocation shape used by mature GGUF Metal runtimes and avoids dozens of
+     // independently resident tensor allocations.
++    AntflyQualificationResidency *qualification_residency;
+     id<MTLBuffer> mapped_model_buffer;
+     const uint8_t *mapped_model_source_base;
+     size_t mapped_model_source_bytes;
+@@ -39266,6 +39278,10 @@
+             (void)antfly_metal_decode_runtime_wait_frame(runtime);
+         }
+     }
++    if (runtime->qualification_residency)
++        dispatch_group_wait(runtime->qualification_residency.work, DISPATCH_TIME_FOREVER);
++    if (@available(macOS 15.0, *)) [runtime->qualification_residency.residency endResidency];
++    runtime->qualification_residency = nil;
+     antfly_metal_ocr_residency_shutdown(runtime);
+     if (@available(macOS 15.0, *)) {
+         id<MTLResidencySet> mapped_moe_residency_set = runtime->mapped_moe_residency_set;
+@@ -47755,6 +47771,50 @@
+     }
+ }
+ 
++void *antfly_qualification_residency_start(const uint8_t *bytes, size_t length) {
++    if (@available(macOS 15.0, *)) {
++        const size_t page = (size_t)getpagesize();
++        // This pilot only covers the single full mapping used by the M4 Max.
++        if (!bytes || (uintptr_t)bytes % page || length < (12ull << 30) ||
++            length > SIZE_MAX - page) return NULL;
++        const size_t size = (length + page - 1) / page * page;
++        AntflyQualificationResidency *ticket = [AntflyQualificationResidency new];
++        ticket.work = dispatch_group_create();
++        dispatch_group_async(ticket.work, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++            @autoreleasepool {
++                ticket.started = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++                id<MTLDevice> dev = antfly_metal_shared_device();
++                if (size <= dev.maxBufferLength) {
++                    ticket.buffer = [dev newBufferWithBytesNoCopy:(void *)bytes length:size options:MTLResourceStorageModeShared deallocator:nil];
++                    if (ticket.buffer) {
++                        MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
++                        desc.initialCapacity = 1;
++                        ticket.residency = [dev newResidencySetWithDescriptor:desc error:NULL];
++                        [ticket.residency addAllocation:ticket.buffer];
++                        [ticket.residency commit];
++                        [ticket.residency requestResidency];
++                    }
++                }
++                ticket.finished = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++            }
++        });
++        return (__bridge_retained void *)ticket;
++    }
++    return NULL;
++}
++
++void antfly_qualification_residency_finish(antfly_metal_decode_runtime *runtime, void *handle) {
++    if (@available(macOS 15.0, *)) {
++        AntflyQualificationResidency *ticket = (__bridge_transfer AntflyQualificationResidency *)handle;
++        if (runtime) {
++            runtime->qualification_residency = ticket;
++        } else {
++            dispatch_group_wait(ticket.work, DISPATCH_TIME_FOREVER);
++            [ticket.residency endResidency];
++        }
++    }
++}
++
+ int antfly_metal_decode_runtime_prepare_model_mapped_buffer(
+     antfly_metal_decode_runtime *runtime,
+     const uint8_t *mapped_raw,
+@@ -47817,11 +47877,21 @@
+         return 0;
+     }
+     @autoreleasepool {
+-        id<MTLBuffer> buffer = antfly_observe_metal_buffer([runtime->device
+-            newBufferWithBytesNoCopy:(void *)allocation_raw
+-                              length:allocated_bytes
+-                             options:MTLResourceStorageModeShared
+-                         deallocator:nil], ANTFLY_BUFFER_ALIAS);
++        if (runtime->qualification_residency) {
++            AntflyQualificationResidency *ticket = runtime->qualification_residency;
++            uint64_t begin = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++            dispatch_group_wait(ticket.work, DISPATCH_TIME_FOREVER);
++            fprintf(stderr, "residency_overlap: work_ns=%llu join_ns=%llu bytes=%zu\n",
++                (unsigned long long)(ticket.finished-ticket.started),
++                (unsigned long long)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)-begin),
++                (size_t)ticket.buffer.length);
++        }
++        id<MTLBuffer> early = runtime->qualification_residency.buffer;
++        bool reuse = early && early.contents == allocation_raw && early.length == allocated_bytes;
++        if (early) fprintf(stderr,"residency_overlap_reused=%d\n",(int)reuse);
++        id<MTLBuffer> buffer = antfly_observe_metal_buffer(reuse ? early : [runtime->device
++            newBufferWithBytesNoCopy:(void *)allocation_raw length:allocated_bytes
++                             options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
+         if (buffer == nil) {
+             runtime->mapped_model_prepare_failures = antfly_metal_u64_saturating_add(
+                 runtime->mapped_model_prepare_failures, 1);

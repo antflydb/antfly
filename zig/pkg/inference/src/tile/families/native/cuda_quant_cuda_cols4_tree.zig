@@ -20,7 +20,7 @@ const cuda_phases = @import("cuda_phases.zig");
 
 pub const source_0 =
     program.render(
-        \\extern "C" __global__ void termite_linear_q8_0_pair_nobias_f32_tile4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
+        \\extern "C" __global__ void antfly_linear_q8_0_pair_nobias_f32_tile4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
         \\    const unsigned int cols = 4u;
         \\    unsigned int tiles = (out_dim + cols - 1u) / cols;
         \\    unsigned int tiles_per_row = tiles * 2u;
@@ -32,7 +32,7 @@ pub const source_0 =
 
 pub const source_1 =
     program.render(
-        \\extern "C" __global__ void termite_linear_q4_k_pair_nobias_f32_tile4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
+        \\extern "C" __global__ void antfly_linear_q4_k_pair_nobias_f32_tile4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
         \\    const unsigned int cols = 4u;
         \\    unsigned int tiles = (out_dim + cols - 1u) / cols;
         \\    unsigned int tiles_per_row = tiles * 2u;
@@ -52,7 +52,7 @@ pub const source_1 =
         \\                unsigned int col = col_tile + c;
         \\                if (col < out_dim) {
         \\                    const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
-        \\                    acc[c] += x * termite_q4k_value(bp, tid);
+        \\                    acc[c] += x * antfly_q4k_value(bp, tid);
         \\                }
         \\            }
         \\        }
@@ -62,7 +62,7 @@ pub const source_1 =
         \\#include "../kernels/quant_tile4_publish.cuh"
         \\}
         \\
-        \\extern "C" __global__ void termite_linear_q8_0_argmax_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+        \\extern "C" __global__ void antfly_linear_q8_0_argmax_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
         \\    const unsigned int cols = 4u;
         \\    unsigned int tile = blockIdx.x;
         \\    unsigned int col_tile = tile * cols;
@@ -83,14 +83,14 @@ pub const source_1 =
         \\            unsigned int col = col_tile + c;
         \\            if (col < out_dim) {
         \\                const unsigned char* bp = weight + (col * row_blocks + block) * 34u;
-        \\                acc[c] += x * termite_q8_0_value(bp, lane);
+        \\                acc[c] += x * antfly_q8_0_value(bp, lane);
         \\            }
         \\        }
         \\    }
         \\#include "../kernels/quant_argmax_publish.cuh"
         \\}
         \\
-        \\extern "C" __global__ void termite_linear_q4_k_argmax_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+        \\extern "C" __global__ void antfly_linear_q4_k_argmax_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
         \\    const unsigned int cols = 4u;
         \\    unsigned int tile = blockIdx.x;
         \\    unsigned int col_tile = tile * cols;
@@ -109,7 +109,7 @@ pub const source_1 =
         \\            unsigned int col = col_tile + c;
         \\            if (col < out_dim) {
         \\                const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
-        \\                acc[c] += x * termite_q4k_value(bp, tid);
+        \\                acc[c] += x * antfly_q4k_value(bp, tid);
         \\            }
         \\        }
         \\    }
@@ -119,15 +119,15 @@ pub const source_1 =
     , cuda_phases.projection);
 
 pub const source_2 =
-    \\extern "C" __global__ void termite_linear_q8_0_argmax_rows_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
-    \\    termite_scalar_projection_argmax_impl<true, 4u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
+    \\extern "C" __global__ void antfly_linear_q8_0_argmax_rows_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+    \\    antfly_scalar_projection_argmax_impl<true, 4u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
     \\}
     \\
 ;
 
 pub const source_3 =
-    \\extern "C" __global__ void termite_linear_q4_k_argmax_rows_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
-    \\    termite_k_projection_argmax_impl<false, 4u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
+    \\extern "C" __global__ void antfly_linear_q4_k_argmax_rows_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+    \\    antfly_k_projection_argmax_impl<false, 4u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
     \\}
     \\
 ;

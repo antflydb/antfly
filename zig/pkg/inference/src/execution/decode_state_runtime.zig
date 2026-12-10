@@ -1233,7 +1233,7 @@ pub const NativeDecodeState = struct {
             @memset(&self.qwen3vl_decode_positions, @intCast(position));
             break :blk &self.qwen3vl_decode_positions;
         } else null;
-        if (platform.env.getenvBool("TERMITE_DISABLE_PAGED_KV") or self.force_full_recompute) {
+        if (platform.env.getenvBool("ANTFLY_DISABLE_PAGED_KV") or self.force_full_recompute) {
             return .{
                 .attention_mode = .full_recompute,
                 .total_sequence_len = seq_len,

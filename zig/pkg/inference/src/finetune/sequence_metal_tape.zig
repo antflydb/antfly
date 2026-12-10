@@ -448,9 +448,9 @@ pub const Tape = struct {
     }
     fn sharedBytes(src: *const Tensor) ![]u8 {
         const abi = struct {
-            extern fn termite_metal_buffer_contents(*anyopaque) ?*anyopaque;
+            extern fn antfly_metal_buffer_contents(*anyopaque) ?*anyopaque;
         };
-        const base = abi.termite_metal_buffer_contents(src.deviceHandle() orelse return error.InvalidTrainingView) orelse return error.ExpectedSharedExpertStorage;
+        const base = abi.antfly_metal_buffer_contents(src.deviceHandle() orelse return error.InvalidTrainingView) orelse return error.ExpectedSharedExpertStorage;
         return @as([*]u8, @ptrCast(base))[src.deviceByteOffset()..][0..src.deviceByteLen()];
     }
     fn gatherExpertRows(t: *Tape, src: *const Tensor, experts: u32, ids: []const u32) !*Tensor {

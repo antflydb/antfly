@@ -110,15 +110,15 @@ extern "C" __global__ void antfly_gemma4_e4b_pair_prefetch_l2(
             unsigned int col = col_tile + c;
             const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
             const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-            gate_acc[c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-            up_acc[c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            gate_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            up_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0; c < cols; ++c) {
-        float gate_sum = termite_warp_reduce_sum(gate_acc[c]);
-        float up_sum = termite_warp_reduce_sum(up_acc[c]);
+        float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
+        float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
         if (lane == 0u && warp < 8u) {
             gate_partial[c][warp] = gate_sum;
             up_partial[c][warp] = up_sum;
@@ -135,7 +135,7 @@ extern "C" __global__ void antfly_gemma4_e4b_pair_prefetch_l2(
                     gate_y += gate_partial[c][w];
                     up_y += up_partial[c][w];
                 }
-                dst[col_tile + c] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+                dst[col_tile + c] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
         }
     }
 }
@@ -168,13 +168,13 @@ extern "C" __global__ void antfly_gemma4_e4b_down_prefetch_l2(
             }
             unsigned int col = col_tile + c;
             const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-            acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0; c < cols; ++c) {
-        float sum = termite_warp_reduce_sum(acc[c]);
+        float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u && warp < 10u) warp_partial[c][warp] = sum;
     }
     __syncthreads();

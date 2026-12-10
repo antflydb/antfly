@@ -505,13 +505,13 @@ class RouteAndEnvironmentTests(unittest.TestCase):
             "PATH": "/bin",
             "SECRET": "do-not-record",
             "ANTFLY_INFERENCE_CUDA_UNREVIEWED": "1",
-            "TERMITE_UNREVIEWED": "1",
+            "ANTFLY_UNREVIEWED": "1",
         }
         spec = custom_spec()
         env = quality.build_runtime_environment(parent, spec, True, 2432)
         self.assertNotIn("SECRET", env)
         self.assertNotIn("ANTFLY_INFERENCE_CUDA_UNREVIEWED", env)
-        self.assertNotIn("TERMITE_UNREVIEWED", env)
+        self.assertNotIn("ANTFLY_UNREVIEWED", env)
         self.assertEqual("required-candidate", env[spec.environment_variable])
         self.assertEqual("locked", env["ANTFLY_INFERENCE_CUDA_FIXED"])
         self.assertEqual("2432", env[candidate_validator.CAPTURE_KV_CAPACITY_ENV])

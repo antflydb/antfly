@@ -70,8 +70,64 @@ static bool replay(id<MTLDevice> device, size_t width, size_t columns, size_t ro
   return antfly_reference_bf16_matrix_file_weight((__bridge void *)x, (__bridge void *)mapped,
       fileno(file), offset, rows, width, columns) != 0;
 }
-int main() {
+static bool replayResident(id<MTLDevice> device, size_t width, size_t columns, size_t rows) {
+  auto allocate = [&](size_t bytes) {
+    return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+  };
+  auto input = allocate(rows * width * sizeof(float));
+  auto expandedWeight = allocate(width * columns * sizeof(float));
+  auto residentWeight = allocate(width * columns * sizeof(uint16_t));
+  const size_t outputBytes = rows * columns * sizeof(float);
+  id<MTLBuffer> output[2] = {allocate(outputBytes), allocate(outputBytes)};
+  if (!input || !expandedWeight || !residentWeight || !output[0] || !output[1])
+    return false;
+
+  for (size_t i = 0; i < rows * width; ++i) {
+    static_cast<float *>(input.contents)[i] = static_cast<float>(static_cast<int>(i % 2791) - 1395) / 1024.0f;
+  }
+  for (size_t i = 0; i < width * columns; ++i) {
+    const float value = static_cast<float>(static_cast<int>(i % 509) - 254) / 1024.0f;
+    uint16_t bits;
+    convert(&bits, &value, 1);
+    static_cast<uint16_t *>(residentWeight.contents)[i] = bits;
+    uint32_t expanded = static_cast<uint32_t>(bits) << 16;
+    std::memcpy(static_cast<float *>(expandedWeight.contents) + i, &expanded, sizeof(expanded));
+  }
+  for (unsigned pair = 0; pair < 6; ++pair) {
+    double ms[2];
+    for (unsigned index = 0; index < 2; ++index) {
+      const unsigned arm = (pair + index) % 2;
+      const auto start = std::chrono::steady_clock::now();
+      const int status = arm == 0
+          ? antfly_reference_device_bf16_matrix((__bridge void *)input, (__bridge void *)expandedWeight,
+                (__bridge void *)output[arm], rows, width, columns)
+          : antfly_bf16_resident_projection_f32((__bridge void *)input, (__bridge void *)residentWeight,
+                (__bridge void *)output[arm], rows, width, columns);
+      if (status) return false;
+      ms[arm] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    }
+    if (std::memcmp(output[0].contents, output[1].contents, outputBytes)) return false;
+    std::printf("%zu,%zu,%zu,%u,%zu,%.6f,%.6f\n", width, columns, rows, pair,
+                rows * columns, ms[0], ms[1]);
+  }
+  auto shortWeight = allocate(width * columns * sizeof(uint16_t) - 1);
+  return antfly_bf16_resident_projection_f32((__bridge void *)input, (__bridge void *)shortWeight,
+      (__bridge void *)output[1], rows, width, columns) == 2;
+}
+int main(int argc, char **argv) {
   @autoreleasepool {
+    if (argc == 2 && std::strcmp(argv[1], "--resident") == 0) {
+      id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+      if (!device) return 1;
+      setenv("ANTFLY_DIFFUSIONGEMMA_MPS_BOUND_RESULT", "1", 1);
+      std::puts("width,columns,rows,pair,exact_words,expanded_ms,resident_ms");
+      for (size_t rows : {size_t(16), size_t(256), size_t(630), size_t(1024)}) {
+        if (!replayResident(device, 1152, 1152, rows) ||
+            !replayResident(device, 1152, 4304, rows) ||
+            !replayResident(device, 4304, 1152, rows)) return 2;
+      }
+      return 0;
+    }
     FILE *file = tmpfile();
     if (!file) return 1;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();

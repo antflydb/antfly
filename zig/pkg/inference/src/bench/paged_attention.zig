@@ -223,7 +223,7 @@ fn parseBackend(arg: []const u8) !BackendKind {
 
 fn printUsage() !void {
     std.debug.print(
-        \\Usage: termite-paged-attention-bench [options]
+        \\Usage: antfly-inference-paged-attention-bench [options]
         \\  --backend native
         \\  --prompt-len N
         \\  --decode-steps N

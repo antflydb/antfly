@@ -42,7 +42,7 @@ const backend_contracts = @import("../graph/backend_contracts.zig");
 const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
 
 pub fn directQuantEnabled() bool {
-    return !platform.env.getenvBool("TERMITE_NATIVE_DISABLE_DIRECT_QUANT");
+    return !platform.env.getenvBool("ANTFLY_NATIVE_DISABLE_DIRECT_QUANT");
 }
 
 pub fn glinerBaseWeightKey(full_name: []const u8) []const u8 {
@@ -267,6 +267,7 @@ fn layaQ8Weight(allocator: std.mem.Allocator, store: tensor_store_mod.TensorStor
 pub const HostPreparation = struct {
     intent: enum { execute, device_upload } = .execute,
     include_auxiliary_tensors: bool = false,
+    bind_native_packed_experts: bool = false,
 };
 
 /// Detect the model architecture from config.json.
@@ -1205,6 +1206,18 @@ pub fn appendPackedMoeLazyWeights(
     full_name: []const u8,
     plan_context: runtime.tier.planner.PlanContext,
 ) !bool {
+    return appendPackedMoeWeights(allocator, lazy_weights, null, store, arch_config, full_name, plan_context);
+}
+
+fn appendPackedMoeWeights(
+    allocator: std.mem.Allocator,
+    lazy_weights: anytype,
+    resident_weights: ?*std.StringHashMapUnmanaged(LoadedWeight),
+    store: tensor_store_mod.TensorStore,
+    arch_config: ArchConfig,
+    full_name: []const u8,
+    plan_context: runtime.tier.planner.PlanContext,
+) !bool {
     if (store.kind() != .gguf) return false;
     const packed_tensor = parsePackedMoeTensor(full_name) orelse return false;
     const gpt_cfg = switch (arch_config) {
@@ -1232,19 +1245,42 @@ pub fn appendPackedMoeLazyWeights(
             .{ packed_tensor.layer, proj },
         );
         errdefer allocator.free(key);
-        try lazy_weights.put(allocator, key, .{
-            .tensor_ref = .{
-                .name = try allocator.dupe(u8, key),
-                .source_name = try allocator.dupe(u8, base_ref.name),
-                .byte_len = base_ref.byte_len,
-                .quantized = base_ref.quantized,
-                .packed_expert_count = gpt_cfg.num_local_experts,
-                .fused_gate_up = packed_tensor.fused_gate_up,
-                .fused_gate_up_index = @intCast(proj_idx),
-            },
-            .projection_mask = projectionMaskForWeightKey(key),
-            .placement = runtime.tier.planner.planForContext(plan_context, key, base_ref.byte_len),
-        });
+        var ref: tensor_store_mod.LazyTensorRef = .{
+            .name = key,
+            .source_name = base_ref.name,
+            .byte_len = base_ref.byte_len,
+            .quantized = base_ref.quantized,
+            .packed_expert_count = gpt_cfg.num_local_experts,
+            .fused_gate_up = packed_tensor.fused_gate_up,
+            .fused_gate_up_index = @intCast(proj_idx),
+        };
+        if (resident_weights) |resident| {
+            var storage = (try store.loadQuantizedStorageRef(&ref)) orelse return error.UnsupportedTensorType;
+            errdefer storage.deinit();
+            try resident.putNoClobber(allocator, key, .{
+                .tensor = .{
+                    .data = &.{},
+                    .dtype = .f32,
+                    .shape = &.{},
+                    .name = key,
+                    .allocator = allocator,
+                    .owns_data = false,
+                    .owns_shape = false,
+                },
+                .quantized = true,
+                .quantized_storage = storage,
+            });
+        } else {
+            ref.name = try allocator.dupe(u8, key);
+            errdefer allocator.free(ref.name);
+            ref.source_name = try allocator.dupe(u8, base_ref.name);
+            errdefer allocator.free(ref.source_name.?);
+            try lazy_weights.put(allocator, key, .{
+                .tensor_ref = ref,
+                .projection_mask = projectionMaskForWeightKey(key),
+                .placement = runtime.tier.planner.planForContext(plan_context, key, base_ref.byte_len),
+            });
+        }
     }
 
     return true;
@@ -1992,8 +2028,13 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
         lazy_weights.deinit(allocator);
     };
 
+    // Managed native requests cannot hydrate a cold expert bank. Bind the
+    // qualified packed projections as views of the session-owned GGUF before
+    // admitting requests. Gate and up can share the same mapped bytes.
+    const bind_packed_experts = preparation.bind_native_packed_experts and direct_quant_enabled and
+        if (store.ggufFile()) |file| qualifiedA4bPackedExpertLayout(arch_config, file) else false;
     for (all_names) |full_name| {
-        if (try appendPackedMoeLazyWeights(allocator, &lazy_weights, store, arch_config, full_name, cpu_plan_context)) {
+        if (try appendPackedMoeWeights(allocator, &lazy_weights, if (bind_packed_experts) &resident_weights else null, store, arch_config, full_name, cpu_plan_context)) {
             continue;
         }
 
@@ -2270,11 +2311,11 @@ pub fn destroyGlideHead(allocator: std.mem.Allocator, head: *glide_mod.Head) voi
 /// Admission and upload resolve identical architecture geometry before any
 /// device-weight discount. An unrelated table name is never enough to offload.
 pub fn cudaPleHostBytes(allocator: std.mem.Allocator, model_path: []const u8, manifest: manifest_mod.ModelManifest) !usize {
-    return cudaPleHostBytesForPolicy(allocator, model_path, manifest, @import("../ops/cuda/ple_host.zig").requested());
+    return cudaPleHostBytesForPolicy(allocator, model_path, manifest, @import("../ops/cuda/families/gemma4/ple_host.zig").requested());
 }
 
 pub fn cudaPleHostBytesForPolicy(allocator: std.mem.Allocator, model_path: []const u8, manifest: manifest_mod.ModelManifest, enabled: bool) !usize {
-    const ple = @import("../ops/cuda/ple_host.zig");
+    const ple = @import("../ops/cuda/families/gemma4/ple_host.zig");
     if (!enabled or !manifest.usesGgufWeights()) return 0;
     var mapped = try c_file.MmapRegion.init(allocator, manifest.gguf_path.?);
     mapped.preserveFileCacheOnDeinit();

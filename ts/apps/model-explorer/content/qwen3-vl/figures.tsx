@@ -839,7 +839,7 @@ export function RerankerFigure() {
 
 export function VlSpineNotesFigure() {
   const rows = [
-    { name: "termite_apply_mrope", note: "3-axis rotary positions" },
+    { name: "antfly_apply_mrope", note: "3-axis rotary positions" },
     { name: "vision tower + merger", note: "Conv3D path, per-image" },
     { name: "DeepStack injection", note: "adds features in early layers" },
     { name: "paged GQA attention", note: "shared decoder primitive" },

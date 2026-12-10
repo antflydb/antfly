@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_sdpa_f32_segments_tiled
-           TERMITE_MSL_ABI_SEGMENTS_MATRIX(termite_sdpa_f32_segments_tiled) "\n"
+// native-program:entry antfly_sdpa_f32_segments_tiled
+           ANTFLY_MSL_ABI_SEGMENTS_MATRIX(antfly_sdpa_f32_segments_tiled) "\n"
            "    constexpr uint BQ = 32u, BK = 16u, DM = 64u;\n"
            "    threadgroup float ks[BK * DM], vs[BK * DM], ss[BQ * BK], diag[4u * 64u];\n"
            "    threadgroup uint rg[BQ * 6u];\n"
@@ -33,21 +33,21 @@
            "    if (L < nq) { for (uint r = 0u; r < 3u; ++r) { uint a = rg[L * 6u + 2u * r], b = rg[L * 6u + 2u * r + 1u]; if (a < b) { lo = min(lo, a); hi = max(hi, b); } } pmin = qp[L]; pmax = qp[L]; }\n"
            "    lo = simd_min(lo); hi = simd_max(hi); pmin = simd_min(pmin); pmax = simd_max(pmax);\n"
            "    // Q fragments (pre-scaled), staged through this simdgroup's score rows.\n"
-           TERMITE_MSL_SEGMENT_FLASH32_BODY(
+           ANTFLY_MSL_SEGMENT_FLASH32_BODY(
                "q",
-               "    TERMITE_FOR_UNROLL(uint i = 0u; i < 8u; ++i) o[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n",
+               "    ANTFLY_FOR_UNROLL(uint i = 0u; i < 8u; ++i) o[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n",
                "kpos",
-               "termite_segments_visible(rg, qp, kp[c], r, kb + c, p.window)",
+               "antfly_segments_visible(rg, qp, kp[c], r, kb + c, p.window)",
                "            for (uint j = 0u; j < 4u; ++j) { float w = vals[j] == neg ? 0.0f : exp(vals[j] - mnew); ss[r * BK + c0 + j] = w; sum += w; }\n",
                "            // 8 rows x 16 keys: four lanes per row, four keys per lane.\n")
            "    for (uint i = L; i < 64u; i += 32u) { uint r = s8 + i / 8u; diag[uint(sg) * 64u + i] = (i / 8u == i % 8u) ? (lrow[r] > 0.0f ? 1.0f / lrow[r] : 0.0f) : 0.0f; }\n"
            "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    simdgroup_float8x8 dg; simdgroup_load(dg, diag + uint(sg) * 64u, 8u);\n"
-           "    TERMITE_FOR_UNROLL(uint dt = 0u; dt < 8u; ++dt) if (dt < nd) {\n"
+           "    ANTFLY_FOR_UNROLL(uint dt = 0u; dt < 8u; ++dt) if (dt < nd) {\n"
            "        simdgroup_multiply(o[dt], dg, o[dt]);\n"
 {{segment_tensor_publish}}
-// native-program:entry termite_sdpa_f32_segments_wide
-           TERMITE_MSL_ABI_SEGMENTS_MATRIX(termite_sdpa_f32_segments_wide) "\n"
+// native-program:entry antfly_sdpa_f32_segments_wide
+           ANTFLY_MSL_ABI_SEGMENTS_MATRIX(antfly_sdpa_f32_segments_wide) "\n"
            "    constexpr uint BQ = 8u, BK = 8u, DM = 512u;\n"
            "    threadgroup float kv[BK * DM], parts[4u * 64u], mrow[BQ], lrow[BQ], alpha[BQ];\n"
            "    threadgroup uint rg[BQ * 6u];\n"
@@ -62,7 +62,7 @@
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            ANTFLY_MSL_SEGMENT_RANGE_ENVELOPE()
            "    simdgroup_float8x8 qm[16], o[16];\n"
-           "    TERMITE_FOR_UNROLL(uint dt = 0u; dt < 16u; ++dt) if (dt < nd) {\n"
+           "    ANTFLY_FOR_UNROLL(uint dt = 0u; dt < 16u; ++dt) if (dt < nd) {\n"
            "        simdgroup_load(qm[dt], kv + s * panel + dt * 8u, DM);\n"
            "        o[dt] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
            "    }\n"
@@ -94,7 +94,7 @@
            "    if (t < 64u) parts[t] = t / 8u == t % 8u && lrow[t / 8u] > 0.0f ? 1.0f / lrow[t / 8u] : 0.0f;\n"
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    simdgroup_float8x8 dg; simdgroup_load(dg, parts, 8u);\n"
-           "    TERMITE_FOR_UNROLL(uint dt = 0u; dt < 16u; ++dt) if (dt < nd) {\n"
+           "    ANTFLY_FOR_UNROLL(uint dt = 0u; dt < 16u; ++dt) if (dt < nd) {\n"
            "        simdgroup_multiply(o[dt], dg, o[dt]);\n"
            "        simdgroup_store(o[dt], kv + s * 64u, 8u);\n"
            "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -102,28 +102,28 @@
            "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    }\n"
            "}\n"
-// native-program:entry termite_sdpa_f32_segments_blocks
-           TERMITE_MSL_ABI_SEGMENTS_BLOCKS(termite_sdpa_f32_segments_blocks) "\n"
+// native-program:entry antfly_sdpa_f32_segments_blocks
+           ANTFLY_MSL_ABI_SEGMENTS_BLOCKS(antfly_sdpa_f32_segments_blocks) "\n"
            "    threadgroup float kv[8u * 512u], parts[16u * 64u], mrow[32u], lrow[32u], alpha[32u];\n"
            "    threadgroup uint rg[32u * 6u];\n"
            "    threadgroup int qp[32u], kp[8u];\n"
-           "    termite_sdpa_f32_blocks_impl<false, 512u>(q, k, v, ranges, qpos, kpos, output, p, tid, sg, lane, tpg, tg, kv, parts, mrow, lrow, alpha, rg, qp, kp);\n"
+           "    antfly_sdpa_f32_blocks_impl<false, 512u>(q, k, v, ranges, qpos, kpos, output, p, tid, sg, lane, tpg, tg, kv, parts, mrow, lrow, alpha, rg, qp, kp);\n"
            "}\n"
-// native-program:entry termite_sdpa_f32_grouped_short256
-           TERMITE_MSL_ABI_GROUPED_SHORT_ATTENTION(termite_sdpa_f32_grouped_short256) " termite_sdpa_f32_grouped_short_impl<256>(q,k,v,ranges,qpos,kpos,output,p,lane,tg); }\n"
-// native-program:entry termite_sdpa_f32_grouped_short512
-           TERMITE_MSL_ABI_GROUPED_SHORT_ATTENTION(termite_sdpa_f32_grouped_short512) " termite_sdpa_f32_grouped_short_impl<512>(q,k,v,ranges,qpos,kpos,output,p,lane,tg); }\n"
-// native-program:entry termite_sdpa_f32_grouped_matrix64
-           TERMITE_MSL_ABI_SEGMENTS_MATRIX(termite_sdpa_f32_grouped_matrix64) "\n"
+// native-program:entry antfly_sdpa_f32_grouped_short256
+           ANTFLY_MSL_ABI_GROUPED_SHORT_ATTENTION(antfly_sdpa_f32_grouped_short256) " antfly_sdpa_f32_grouped_short_impl<256>(q,k,v,ranges,qpos,kpos,output,p,lane,tg); }\n"
+// native-program:entry antfly_sdpa_f32_grouped_short512
+           ANTFLY_MSL_ABI_GROUPED_SHORT_ATTENTION(antfly_sdpa_f32_grouped_short512) " antfly_sdpa_f32_grouped_short_impl<512>(q,k,v,ranges,qpos,kpos,output,p,lane,tg); }\n"
+// native-program:entry antfly_sdpa_f32_grouped_matrix64
+           ANTFLY_MSL_ABI_SEGMENTS_MATRIX(antfly_sdpa_f32_grouped_matrix64) "\n"
            "    constexpr uint BQ = 16u, BK = 64u, D = 512u;\n"
            "    threadgroup float partial[4096], weights[1024], diagonal[128], mrow[BQ], lrow[BQ], alpha[BQ];\n"
            "    threadgroup uint rg[BQ * 6u];\n"
            "    threadgroup int qp[BQ];\n"
            ANTFLY_MSL_GROUPED_MATRIX_GEOMETRY()
            "    const uint nq = min(BQ, p.queries - q0), pb = qb * 2048u + s * 512u;\n"
-           TERMITE_MSL_GROUPED_MATRIX_RANGES
+           ANTFLY_MSL_GROUPED_MATRIX_RANGES
            "    simdgroup_float8x8 qm[16], o[16];\n"
-           "    TERMITE_FOR_UNROLL(uint dt = 0; dt < 16u; ++dt) {\n"
+           "    ANTFLY_FOR_UNROLL(uint dt = 0; dt < 16u; ++dt) {\n"
            "        simdgroup_load(qm[dt], q + (q0 + qb * 8u) * hidden + h * D + s * 128u + dt * 8u, hidden);\n"
            "        o[dt] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
            "    }\n"
@@ -156,7 +156,7 @@
            "            const float sum = simd_sum(w0 + w1);\n"
            "            if (L == 0u) { alpha[r] = rescale; lrow[r] = lrow[r] * rescale + sum; mrow[r] = maximum; }\n"
            "        }\n"
-           TERMITE_MSL_GROUPED_MATRIX_RESCALE
+           ANTFLY_MSL_GROUPED_MATRIX_RESCALE
            ANTFLY_MSL_GROUPED_MATRIX_PV(
                "8",
                "            if (key >= p.keys) break;\n",
@@ -165,24 +165,24 @@
                "")
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    }\n"
-           TERMITE_MSL_GROUPED_MATRIX_PUBLISH
+           ANTFLY_MSL_GROUPED_MATRIX_PUBLISH
            "}\n"
-// native-program:entry termite_sdpa_f32_grouped_matrix32
-           TERMITE_MSL_ABI_SEGMENTS_MATRIX(termite_sdpa_f32_grouped_matrix32) "\n"
+// native-program:entry antfly_sdpa_f32_grouped_matrix32
+           ANTFLY_MSL_ABI_SEGMENTS_MATRIX(antfly_sdpa_f32_grouped_matrix32) "\n"
            "    constexpr uint BQ = 16u, BK = 32u, D = 512u;\n"
            "    threadgroup float partial[2048], weights[512], diagonal[128], tail[4096], mrow[BQ], lrow[BQ], alpha[BQ];\n"
            "    threadgroup uint rg[BQ * 6u];\n"
            "    threadgroup int qp[BQ];\n"
            ANTFLY_MSL_GROUPED_MATRIX_GEOMETRY()
            "    const uint nq = min(BQ, p.queries - q0), pb = qb * 1024u + s * 256u;\n"
-           TERMITE_MSL_GROUPED_MATRIX_RANGES
+           ANTFLY_MSL_GROUPED_MATRIX_RANGES
            "    simdgroup_float8x8 qm[16], o[16];\n"
            "    for (uint b = 0; b < 2u; ++b) {\n"
            "        if (q0 + b * 8u + 8u > p.queries) {\n"
            "            for (uint i = t; i < 8u * D; i += 256u) tail[i] = b * 8u + i / D < nq ? q[(q0 + b * 8u + i / D) * hidden + h * D + i % D] : 0;\n"
            "        }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "        if (qb == b) TERMITE_FOR_UNROLL(uint dt = 0; dt < 16u; ++dt) {\n"
+           "        if (qb == b) ANTFLY_FOR_UNROLL(uint dt = 0; dt < 16u; ++dt) {\n"
            "            if (q0 + b * 8u + 8u <= p.queries) simdgroup_load(qm[dt], q + (q0 + b * 8u) * hidden + h * D + s * 128u + dt * 8u, hidden);\n"
            "            else simdgroup_load(qm[dt], tail + s * 128u + dt * 8u, D);\n"
            "            o[dt] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
@@ -211,7 +211,7 @@
            "            const float sum = simd_sum(weight);\n"
            "            if (L == 0u) { alpha[r] = rescale; lrow[r] = lrow[r] * rescale + sum; mrow[r] = maximum; }\n"
            "        }\n"
-           TERMITE_MSL_GROUPED_MATRIX_RESCALE
+           ANTFLY_MSL_GROUPED_MATRIX_RESCALE
            ANTFLY_MSL_GROUPED_MATRIX_PV(
                "4",
                "            if (key + 8u > p.keys) for (uint i = t; i < 8u * D; i += 256u) tail[i] = key + i / D < p.keys ? v[(key + i / D) * kv_hidden + kh * D + i % D] : 0;\n            threadgroup_barrier(mem_flags::mem_threadgroup);\n",
@@ -219,24 +219,24 @@
                "                if (key + 8u <= p.keys) simdgroup_load(vm, v + key * kv_hidden + kh * D + s * 128u + dt * 8u, kv_hidden);\n                else simdgroup_load(vm, tail + s * 128u + dt * 8u, D);\n",
                "            threadgroup_barrier(mem_flags::mem_threadgroup);\n")
            "    }\n"
-           TERMITE_MSL_GROUPED_MATRIX_PUBLISH
+           ANTFLY_MSL_GROUPED_MATRIX_PUBLISH
            "}\n"
-// native-program:entry termite_sdpa_f32_grouped_blocks
-           TERMITE_MSL_ABI_SEGMENTS_BLOCKS(termite_sdpa_f32_grouped_blocks) "\n"
+// native-program:entry antfly_sdpa_f32_grouped_blocks
+           ANTFLY_MSL_ABI_SEGMENTS_BLOCKS(antfly_sdpa_f32_grouped_blocks) "\n"
            "    threadgroup float kv[8u * 512u], parts[16u * 64u], mrow[32u], lrow[32u], alpha[32u];\n"
            "    threadgroup uint rg[32u * 6u];\n"
            "    threadgroup int qp[32u], kp[8u];\n"
-           "    termite_sdpa_f32_blocks_impl<true, 512u>(q, k, v, ranges, qpos, kpos, output, p, tid, sg, lane, tpg, tg, kv, parts, mrow, lrow, alpha, rg, qp, kp);\n"
+           "    antfly_sdpa_f32_blocks_impl<true, 512u>(q, k, v, ranges, qpos, kpos, output, p, tid, sg, lane, tpg, tg, kv, parts, mrow, lrow, alpha, rg, qp, kp);\n"
            "}\n"
-// native-program:entry termite_sdpa_f32_grouped_blocks256
-           TERMITE_MSL_ABI_SEGMENTS_BLOCKS(termite_sdpa_f32_grouped_blocks256) "\n"
+// native-program:entry antfly_sdpa_f32_grouped_blocks256
+           ANTFLY_MSL_ABI_SEGMENTS_BLOCKS(antfly_sdpa_f32_grouped_blocks256) "\n"
            "    threadgroup float kv[8u * 256u], parts[16u * 64u], mrow[32u], lrow[32u], alpha[32u];\n"
            "    threadgroup uint rg[32u * 6u];\n"
            "    threadgroup int qp[32u], kp[8u];\n"
-           "    termite_sdpa_f32_blocks_impl<true, 256u>(q, k, v, ranges, qpos, kpos, output, p, tid, sg, lane, tpg, tg, kv, parts, mrow, lrow, alpha, rg, qp, kp);\n"
+           "    antfly_sdpa_f32_blocks_impl<true, 256u>(q, k, v, ranges, qpos, kpos, output, p, tid, sg, lane, tpg, tg, kv, parts, mrow, lrow, alpha, rg, qp, kp);\n"
            "}\n"
-// native-program:entry termite_sdpa_f32_grouped_blocks256x16
-           TERMITE_MSL_ABI_SEGMENTS_BLOCKS(termite_sdpa_f32_grouped_blocks256x16) "\n"
+// native-program:entry antfly_sdpa_f32_grouped_blocks256x16
+           ANTFLY_MSL_ABI_SEGMENTS_BLOCKS(antfly_sdpa_f32_grouped_blocks256x16) "\n"
            "    constexpr uint MQ = 32u, BK = 16u, DM = 256u, PS = 128u;\n"
            "    const uint width = uint(tpg.x), blocks = width / 128u, BQ = blocks * 8u;\n"
            "    threadgroup float kv[BK * DM], parts[4u * 4u * PS], mrow[MQ], lrow[MQ], alpha[MQ];\n"
@@ -254,14 +254,14 @@
            "    for (uint block = 0u; block < blocks; ++block) {\n"
            "        for (uint i = t; i < 8u * D; i += width) { uint r = i / D + block * 8u, d = i % D; kv[(i / D) * DM + d] = r < nq ? q[(q0 + r) * hidden + h * D + d] : 0.0f; }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "        if (qb == block) TERMITE_FOR_UNROLL(uint dt = 0u; dt < 8u; ++dt) if (dt < nd) { simdgroup_load(qm[dt], kv + s * panel + dt * 8u, DM); o[dt] = make_filled_simdgroup_matrix<float, 8>(0.0f); }\n"
+           "        if (qb == block) ANTFLY_FOR_UNROLL(uint dt = 0u; dt < 8u; ++dt) if (dt < nd) { simdgroup_load(qm[dt], kv + s * panel + dt * 8u, DM); o[dt] = make_filled_simdgroup_matrix<float, 8>(0.0f); }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    }\n"
            "    for (uint kb = lo; kb < hi; kb += BK) {\n"
            ANTFLY_MSL_SEGMENT_KEY_STAGE("i += width", "k[(kb + c) * kv_hidden + kh * D + d]")
            "        for (uint ki = 0; ki < 2; ++ki) {\n"
            "            simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
-           "            TERMITE_FOR_UNROLL(uint dt = 0u; dt < 8u; ++dt) if (dt < nd) { simdgroup_float8x8 km; simdgroup_load(km, kv + ki * 8u * DM + s * panel + dt * 8u, DM, ulong2(0, 0), true); simdgroup_multiply_accumulate(acc, qm[dt], km, acc); }\n"
+           "            ANTFLY_FOR_UNROLL(uint dt = 0u; dt < 8u; ++dt) if (dt < nd) { simdgroup_float8x8 km; simdgroup_load(km, kv + ki * 8u * DM + s * panel + dt * 8u, DM, ulong2(0, 0), true); simdgroup_multiply_accumulate(acc, qm[dt], km, acc); }\n"
            "            simdgroup_store(acc, parts + pb + s * PS + ki * 8u, BK);\n"
            "        }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -289,22 +289,22 @@
            "        for (uint i = t; i < BK * D; i += width) { uint c = i / D, d = i % D; kv[c * DM + d] = c < nk ? v[(kb + c) * kv_hidden + kh * D + d] : 0.0f; }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        simdgroup_float8x8 dg; simdgroup_load(dg, parts + pb + PS, 8u);\n"
-           "        TERMITE_FOR_UNROLL(uint dt = 0u; dt < 8u; ++dt) if (dt < nd) simdgroup_multiply(o[dt], dg, o[dt]);\n"
+           "        ANTFLY_FOR_UNROLL(uint dt = 0u; dt < 8u; ++dt) if (dt < nd) simdgroup_multiply(o[dt], dg, o[dt]);\n"
            "        for (uint ki = 0; ki < 2; ++ki) {\n"
            "            simdgroup_float8x8 pm; simdgroup_load(pm, parts + pb + ki * 8u, BK);\n"
-           "            TERMITE_FOR_UNROLL(uint dt = 0u; dt < 8u; ++dt) if (dt < nd) { simdgroup_float8x8 vm; simdgroup_load(vm, kv + ki * 8u * DM + s * panel + dt * 8u, DM); simdgroup_multiply_accumulate(o[dt], pm, vm, o[dt]); }\n"
+           "            ANTFLY_FOR_UNROLL(uint dt = 0u; dt < 8u; ++dt) if (dt < nd) { simdgroup_float8x8 vm; simdgroup_load(vm, kv + ki * 8u * DM + s * panel + dt * 8u, DM); simdgroup_multiply_accumulate(o[dt], pm, vm, o[dt]); }\n"
            "        }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    }\n"
            "    if (t < blocks * 64u) { uint b = t / 64u, i = t % 64u, r = b * 8u + i / 8u; parts[b * 4u * PS + i] = i / 8u == i % 8u && lrow[r] > 0.0f ? 1.0f / lrow[r] : 0.0f; }\n"
            ANTFLY_MSL_SEGMENT_BLOCK_PUBLISH("8u","        simdgroup_multiply(o[dt], dg, o[dt]); simdgroup_store(o[dt], kv + uint(sg) * 64u, 8u);")
            "}\n"
-// native-program:entry termite_sdpa_f32_vision_hd64_q8
-           TERMITE_MSL_ABI_VISION_SDPA(termite_sdpa_f32_vision_hd64_q8) " threadgroup float weights[8][32], kv_tile[32][64]; termite_sdpa_vision_hd64_impl<1>(q, k, v, bias, mask, output, p, tid, lane, sgitg, tg, weights, kv_tile); }\n"
-// native-program:entry termite_sdpa_f32_vision_hd64_q32
-           TERMITE_MSL_ABI_VISION_SDPA(termite_sdpa_f32_vision_hd64_q32) " threadgroup float weights[32][32], kv_tile[32][64]; termite_sdpa_vision_hd64_impl<4>(q, k, v, bias, mask, output, p, tid, lane, sgitg, tg, weights, kv_tile); }\n"
-// native-program:entry termite_sdpa_f32_vision_hd64_flash_q16
-           TERMITE_MSL_ABI_VISION_SDPA(termite_sdpa_f32_vision_hd64_flash_q16) "\n"
+// native-program:entry antfly_sdpa_f32_vision_hd64_q8
+           ANTFLY_MSL_ABI_VISION_SDPA(antfly_sdpa_f32_vision_hd64_q8) " threadgroup float weights[8][32], kv_tile[32][64]; antfly_sdpa_vision_hd64_impl<1>(q, k, v, bias, mask, output, p, tid, lane, sgitg, tg, weights, kv_tile); }\n"
+// native-program:entry antfly_sdpa_f32_vision_hd64_q32
+           ANTFLY_MSL_ABI_VISION_SDPA(antfly_sdpa_f32_vision_hd64_q32) " threadgroup float weights[32][32], kv_tile[32][64]; antfly_sdpa_vision_hd64_impl<4>(q, k, v, bias, mask, output, p, tid, lane, sgitg, tg, weights, kv_tile); }\n"
+// native-program:entry antfly_sdpa_f32_vision_hd64_flash_q16
+           ANTFLY_MSL_ABI_VISION_SDPA(antfly_sdpa_f32_vision_hd64_flash_q16) "\n"
            "    (void)bias; (void)mask; if (p.seq_len == 0u || p.head_dim != 64u || p.bias_mode != 0u || p.has_mask != 0u || p.layout != 1u || sgitg >= 8u) return;\n"
            "    const uint query_tile_count = (p.seq_len + 15u) / 16u; const uint query_tile = tg.x % query_tile_count; const uint tmp = tg.x / query_tile_count; const uint h = tmp % p.num_heads; const uint b = tmp / p.num_heads; if (b >= p.batch) return;\n"
            "    const uint q0 = query_tile * 16u; const uint hidden = p.num_heads * 64u; const uint qgroup = uint(sgitg) >> 2u; const uint subgroup = uint(sgitg) & 3u; const uint dslice = subgroup * 16u; const float neg_inf = -3.402823466e+38f;\n"
@@ -330,8 +330,8 @@
            "    const uint output_base = (b * p.seq_len + q0 + qgroup * 8u) * hidden + h * 64u + dslice; if (q0 + 16u <= p.seq_len) { for (uint dt = 0u; dt < 2u; ++dt) simdgroup_store(mo[dt], output + output_base + dt * 8u, hidden); return; }\n"
            "    for (uint dt = 0u; dt < 2u; ++dt) simdgroup_store(mo[dt], so + uint(sgitg) * 128u + dt * 8u, 16u); " ANTFLY_MSL_VISION64_TAIL() "\n"
            "}\n"
-// native-program:entry termite_sdpa_f32_bert_prefill_s256_hd64_q8
-           TERMITE_MSL_ABI_VISION_SDPA(termite_sdpa_f32_bert_prefill_s256_hd64_q8) "\n"
+// native-program:entry antfly_sdpa_f32_bert_prefill_s256_hd64_q8
+           ANTFLY_MSL_ABI_VISION_SDPA(antfly_sdpa_f32_bert_prefill_s256_hd64_q8) "\n"
            "    (void)bias; (void)mask; if (p.seq_len != 256u || p.head_dim != 64u || p.bias_mode != 0u || p.has_mask != 0u || sgitg >= 8u) return;\n"
            "    const uint tile = tg.x & 31u; const uint tmp = tg.x >> 5u; const uint h = tmp % p.num_heads; const uint b = tmp / p.num_heads; if (b >= p.batch) return;\n"
            "    const uint qi = tile * 8u + uint(sgitg); const uint hidden = p.num_heads * 64u; const uint bh = b * p.num_heads + h; const uint q_base = p.layout == 1u ? (b * 256u + qi) * hidden + h * 64u : (bh * 256u + qi) * 64u;\n"
@@ -350,8 +350,8 @@
            )
            "    output[q_base + uint(lane)] = acc0 / denom; output[q_base + uint(lane) + 32u] = acc1 / denom;\n"
            "}\n"
-// native-program:entry termite_sdpa_f32_nomic_q8
-           TERMITE_MSL_ABI_VISION_SDPA(termite_sdpa_f32_nomic_q8) "\n"
+// native-program:entry antfly_sdpa_f32_nomic_q8
+           ANTFLY_MSL_ABI_VISION_SDPA(antfly_sdpa_f32_nomic_q8) "\n"
            "    (void)bias; if (p.seq_len == 0u || p.seq_len > 128u || (p.seq_len & 7u) != 0u || p.head_dim != 64u || p.bias_mode != 0u || p.layout != 1u || sgitg >= 8u) return;\n"
            "    const uint query_tiles = p.seq_len >> 3u; const uint query_tile = tg.x % query_tiles; const uint tmp = tg.x / query_tiles; const uint h = tmp % p.num_heads; const uint b = tmp / p.num_heads; if (b >= p.batch) return;\n"
            "    const uint qi = query_tile * 8u + uint(sgitg); const uint hidden = p.num_heads * 64u; const uint q_base = (b * p.seq_len + qi) * hidden + h * 64u;\n"
@@ -372,8 +372,8 @@
            )
            "    output[q_base + uint(lane)] = denom > 0.0f ? acc0 / denom : 0.0f; output[q_base + uint(lane) + 32u] = denom > 0.0f ? acc1 / denom : 0.0f;\n"
            "}\n"
-// native-program:entry termite_disentangled_relative_attention_f32_tg
-           TERMITE_MSL_ABI_RELATIVE_ATTENTION(termite_disentangled_relative_attention_f32_tg) "\n"
+// native-program:entry antfly_disentangled_relative_attention_f32_tg
+           ANTFLY_MSL_ABI_RELATIVE_ATTENTION(antfly_disentangled_relative_attention_f32_tg) "\n"
            "    if (p.seq_len == 0u || p.head_dim == 0u || p.num_heads == 0u) return;\n"
            "    uint qi = tg.x; uint h = tg.y; uint b = tg.z; if (qi >= p.seq_len || h >= p.num_heads || b >= p.batch) return;\n"
            "    uint hidden = p.num_heads * p.head_dim; uint head_off = h * p.head_dim; uint q_base = (b * p.seq_len + qi) * hidden + head_off; float scale = rsqrt(float(p.head_dim) * 3.0f);\n"
@@ -395,8 +395,8 @@
            "    for (uint ki = lid; ki < p.seq_len; ki += width) { float s = scores[ki]; scores[ki] = s > -3.0e38f ? exp(s - best) * inv_sum : 0.0f; } threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    for (uint d = lid; d < p.head_dim; d += width) { float accum = 0.0f; for (uint ki = 0u; ki < p.seq_len; ++ki) { uint k_base = (b * p.seq_len + ki) * hidden + head_off; accum += scores[ki] * v[k_base + d]; } output[(b * p.seq_len + qi) * hidden + head_off + d] = accum; }\n"
            "}\n"
-// native-program:entry termite_disentangled_relative_attention_f32_flash4
-           TERMITE_MSL_ABI_RELATIVE_ATTENTION(termite_disentangled_relative_attention_f32_flash4) "\n"
+// native-program:entry antfly_disentangled_relative_attention_f32_flash4
+           ANTFLY_MSL_ABI_RELATIVE_ATTENTION(antfly_disentangled_relative_attention_f32_flash4) "\n"
            "    if (p.seq_len == 0u || p.head_dim == 0u || p.num_heads == 0u) return;\n"
            "    uint q0 = tg.x * 4u; uint h = tg.y; uint b = tg.z; if (q0 >= p.seq_len || h >= p.num_heads || b >= p.batch) return;\n"
            "    uint block_m = min(4u, p.seq_len - q0); uint lid = uint(tid); uint width = uint(tpg.x); uint hidden = p.num_heads * p.head_dim; uint head_off = h * p.head_dim; float scale = rsqrt(float(p.head_dim) * 3.0f);\n"
@@ -407,10 +407,10 @@
            "        if (allowed) { uint k_base = (b * p.seq_len + ki) * hidden + head_off;\n"
            "            if (p.head_dim == 64u) { const device float4 *k4 = reinterpret_cast<const device float4 *>(k + k_base); float acc0 = 0.0f; float acc1 = 0.0f; float acc2 = 0.0f; float acc3 = 0.0f;\n"
            "                for (uint x4 = 0u; x4 < 16u; ++x4) { float4 kx = k4[x4];\n"
-           TERMITE_MSL_RELATIVE_QUERY_ROWS(TERMITE_MSL_RELATIVE_QUERY_VECTOR)
+           ANTFLY_MSL_RELATIVE_QUERY_ROWS(ANTFLY_MSL_RELATIVE_QUERY_VECTOR)
            "                } s0 = acc0 * scale; s1 = acc1 * scale; s2 = acc2 * scale; s3 = acc3 * scale;\n"
            "            } else { float acc0 = 0.0f; float acc1 = 0.0f; float acc2 = 0.0f; float acc3 = 0.0f; for (uint x = 0u; x < p.head_dim; ++x) { float kx = k[k_base + x];\n"
-           TERMITE_MSL_RELATIVE_QUERY_ROWS(TERMITE_MSL_RELATIVE_QUERY_SCALAR)
+           ANTFLY_MSL_RELATIVE_QUERY_ROWS(ANTFLY_MSL_RELATIVE_QUERY_SCALAR)
            "                } s0 = acc0 * scale; s1 = acc1 * scale; s2 = acc2 * scale; s3 = acc3 * scale; }\n"
            "        }\n"
            "        if (block_m > 0u) { scores[ki] = s0; local_best0 = max(local_best0, s0); } if (block_m > 1u) { scores[p.seq_len + ki] = s1; local_best1 = max(local_best1, s1); } if (block_m > 2u) { scores[2u * p.seq_len + ki] = s2; local_best2 = max(local_best2, s2); } if (block_m > 3u) { scores[3u * p.seq_len + ki] = s3; local_best3 = max(local_best3, s3); }\n"
@@ -429,16 +429,16 @@
            "        if (block_m > 0u) output[(b * p.seq_len + q0) * hidden + head_off + d] = accum0; if (block_m > 1u) output[(b * p.seq_len + q0 + 1u) * hidden + head_off + d] = accum1;\n"
            "        if (block_m > 2u) output[(b * p.seq_len + q0 + 2u) * hidden + head_off + d] = accum2; if (block_m > 3u) output[(b * p.seq_len + q0 + 3u) * hidden + head_off + d] = accum3; }\n"
            "}\n"
-// native-program:entry termite_attention_f32_dense_causal_sg_q16_f16kv
-           TERMITE_MSL_ABI_ATTENTION_F16_KV(termite_attention_f32_dense_causal_sg_q16_f16kv) "\n"
-           "    termite_attention_dense_q16_impl<half, true, 0u>(q, k, v, output, p, shmem, tid, lane, sgitg, tg);\n"
+// native-program:entry antfly_attention_f32_dense_causal_sg_q16_f16kv
+           ANTFLY_MSL_ABI_ATTENTION_F16_KV(antfly_attention_f32_dense_causal_sg_q16_f16kv) "\n"
+           "    antfly_attention_dense_q16_impl<half, true, 0u>(q, k, v, output, p, shmem, tid, lane, sgitg, tg);\n"
            "}\n"
-// native-program:entry termite_attention_f32_dense_causal_sg_q16_f16kv_hd128
-           TERMITE_MSL_ABI_ATTENTION_F16_KV(termite_attention_f32_dense_causal_sg_q16_f16kv_hd128) "\n"
-           "    termite_attention_dense_q16_impl<half, true, 128u>(q, k, v, output, p, shmem, tid, lane, sgitg, tg);\n"
+// native-program:entry antfly_attention_f32_dense_causal_sg_q16_f16kv_hd128
+           ANTFLY_MSL_ABI_ATTENTION_F16_KV(antfly_attention_f32_dense_causal_sg_q16_f16kv_hd128) "\n"
+           "    antfly_attention_dense_q16_impl<half, true, 128u>(q, k, v, output, p, shmem, tid, lane, sgitg, tg);\n"
            "}\n"
-// native-program:entry termite_attention_f32_dense_causal_sg_q16_f16kv_gqa2
-           TERMITE_MSL_ABI_ATTENTION_F16_KV(termite_attention_f32_dense_causal_sg_q16_f16kv_gqa2) "\n"
+// native-program:entry antfly_attention_f32_dense_causal_sg_q16_f16kv_gqa2
+           ANTFLY_MSL_ABI_ATTENTION_F16_KV(antfly_attention_f32_dense_causal_sg_q16_f16kv_gqa2) "\n"
            "    const uint hd = p.head_dim; const uint q0 = tg.x * 16u; const uint kv_h = tg.y;\n"
            "    if (q0 >= p.q_len || kv_h >= p.num_kv_heads || p.num_heads != 2u * p.num_kv_heads || hd % 32u != 0u || hd > 128u || p.has_bias != 0u || p.has_mask != 0u) return;\n"
            "    const float scale = rsqrt(float(hd)); const uint kv_head_base = kv_h * hd; const uint h0 = kv_h * 2u;\n"
@@ -455,7 +455,7 @@
            "    if (tid < 32u) { sM[tid] = -3.402823466e+38f; sS[tid] = 0.0f; }\n"
            "    if (tid < 256u) sdiag[tid] = 0.0f;\n"
            "    const uint head_sel = uint(sgitg) >> 2u; const uint quarter = uint(sgitg) & 3u; const uint dslice = quarter * (hd / 4u);\n"
-           TERMITE_MSL_DENSE_Q16_ACCUMULATORS
+           ANTFLY_MSL_DENSE_Q16_ACCUMULATORS
            "        const bool fast = (kc + 32u <= p.kv_len);\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        if (!fast) { " ANTFLY_MSL_DENSE_Q16_STAGE("256u", "k[ki * kv_stride + kv_head_base + d]") " threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
@@ -475,11 +475,11 @@
            ANTFLY_MSL_DENSE_Q16_PV("if (fast)", "sp + head_sel * 512u + rb * 256u + kk8 * 8u", "simdgroup_load(mv, v + (kc + kk8 * 8u) * kv_stride + kv_head_base + d8, kv_stride);")
            ANTFLY_MSL_DENSE_Q16_PV("else", "sp + head_sel * 512u + rb * 256u + kk8 * 8u", "simdgroup_load(mv, skv + kk8 * 8u * hd + d8, hd);")
            "    }\n"
-// native-program:entry termite_polar4_attention_span
-           TERMITE_MSL_ABI_COMPRESSED_ATTENTION_SPAN(termite_polar4_attention_span) "\n"
-           "    termite_compressed_attention_span<termite_polar4_span_codec>(q, encoded_key, v, output, p, h);\n"
+// native-program:entry antfly_polar4_attention_span
+           ANTFLY_MSL_ABI_COMPRESSED_ATTENTION_SPAN(antfly_polar4_attention_span) "\n"
+           "    antfly_compressed_attention_span<antfly_polar4_span_codec>(q, encoded_key, v, output, p, h);\n"
            "}\n"
-// native-program:entry termite_turbo3_attention_span
-           TERMITE_MSL_ABI_COMPRESSED_ATTENTION_SPAN(termite_turbo3_attention_span) "\n"
-           "    termite_compressed_attention_span<termite_turbo3_span_codec>(q, encoded_key, v, output, p, h);\n"
+// native-program:entry antfly_turbo3_attention_span
+           ANTFLY_MSL_ABI_COMPRESSED_ATTENTION_SPAN(antfly_turbo3_attention_span) "\n"
+           "    antfly_compressed_attention_span<antfly_turbo3_span_codec>(q, encoded_key, v, output, p, h);\n"
            "}\n"];

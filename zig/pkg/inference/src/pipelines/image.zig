@@ -2586,7 +2586,7 @@ fn preprocessClipJpegChwInto(
 }
 
 fn clipJpegDctScaleEnabled() bool {
-    const raw = std.c.getenv("TERMITE_CLIP_JPEG_DCT_SCALE") orelse return false;
+    const raw = std.c.getenv("ANTFLY_CLIP_JPEG_DCT_SCALE") orelse return false;
     const value = std.mem.span(raw);
     return std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "TRUE");
 }

@@ -273,7 +273,7 @@ noinline fn nativeActivationBodyEnabled(activation: []const u8, vector_width: us
 }
 
 const MetalDispatchSink = *const fn (usize, usize, u32, u64, u64, u64, u64, u64, u64, bool) callconv(.c) void;
-extern fn termite_metal_observation_exchange_dispatch_sink(sink: ?MetalDispatchSink) ?MetalDispatchSink;
+extern fn antfly_metal_observation_exchange_dispatch_sink(sink: ?MetalDispatchSink) ?MetalDispatchSink;
 
 /// Serial schedule decisions and successful callbacks on the submitting thread.
 pub const SerialWorkspaceObservation = struct {
@@ -394,12 +394,12 @@ pub const KernelScope = struct {
         // Referencing the callback here forces only observing link roots to
         // emit it. C numerical entrypoints have no required Zig export.
         if (comptime build_options.enable_metal)
-            self.previous_metal_sink = termite_metal_observation_exchange_dispatch_sink(antfly_runtime_observe_metal_dispatch);
+            self.previous_metal_sink = antfly_metal_observation_exchange_dispatch_sink(antfly_runtime_observe_metal_dispatch);
     }
     pub fn finish(self: *KernelScope) Kernels {
         @import("std").debug.assert(self.attached and active_kernels == self);
         if (comptime build_options.enable_metal)
-            _ = termite_metal_observation_exchange_dispatch_sink(self.previous_metal_sink);
+            _ = antfly_metal_observation_exchange_dispatch_sink(self.previous_metal_sink);
         active_kernels = self.previous;
         self.attached = false;
         return self.values;
@@ -744,9 +744,9 @@ pub inline fn cudaHostWait(comptime event: bool, success: bool) void {
 threadlocal var native_depth: usize = 0;
 threadlocal var native_dispatches: u64 = 0;
 
-extern fn termite_metal_observation_begin() void;
-extern fn termite_metal_observation_end() void;
-extern fn termite_metal_observation_snapshot(values: [*]u64) void;
+extern fn antfly_metal_observation_begin() void;
+extern fn antfly_metal_observation_end() void;
+extern fn antfly_metal_observation_snapshot(values: [*]u64) void;
 
 /// Record only completed execution, never a descriptor eligibility query.
 pub inline fn nativeAssignedDispatch() void {
@@ -755,7 +755,7 @@ pub inline fn nativeAssignedDispatch() void {
 
 fn metalCounters() [4]u64 {
     var values: [4]u64 = @splat(0);
-    if (comptime build_options.enable_metal) termite_metal_observation_snapshot(&values);
+    if (comptime build_options.enable_metal) antfly_metal_observation_snapshot(&values);
     return values;
 }
 
@@ -771,7 +771,7 @@ pub const Scope = struct {
     /// Its lifetime must remain on this submitting thread.
     pub fn init() Scope {
         native_depth += 1;
-        if (comptime build_options.enable_metal) termite_metal_observation_begin();
+        if (comptime build_options.enable_metal) antfly_metal_observation_begin();
         return .{ .active = true, .native_start = native_dispatches, .cuda_audio_start = cuda_audio, .cuda_host_wait_start = if (comptime build_options.enable_cuda) cuda_host_waits else .{}, .entry_start = entryStarts(), .metal_start = metalCounters() };
     }
 
@@ -792,7 +792,7 @@ pub const Scope = struct {
         if (!self.active) return;
         self.active = false;
         native_depth -= 1;
-        if (comptime build_options.enable_metal) termite_metal_observation_end();
+        if (comptime build_options.enable_metal) antfly_metal_observation_end();
     }
 };
 
@@ -805,23 +805,23 @@ test "Metal dispatch bridge links without SDK work and restores nested and forei
             calls += 1;
         }
     };
-    const original = termite_metal_observation_exchange_dispatch_sink(Foreign.observe);
-    defer _ = termite_metal_observation_exchange_dispatch_sink(original);
+    const original = antfly_metal_observation_exchange_dispatch_sink(Foreign.observe);
+    defer _ = antfly_metal_observation_exchange_dispatch_sink(original);
     Foreign.calls = 0;
     var parent = KernelScope{};
     parent.begin();
     var child = KernelScope{};
     child.begin();
     // Read the actual C TLS slot, then restore it before emitting evidence.
-    const nested_sink = termite_metal_observation_exchange_dispatch_sink(null);
-    _ = termite_metal_observation_exchange_dispatch_sink(nested_sink);
+    const nested_sink = antfly_metal_observation_exchange_dispatch_sink(null);
+    _ = antfly_metal_observation_exchange_dispatch_sink(nested_sink);
     nested_sink.?(1, 2, 0, 32, 1, 1, 32, 1, 1, false);
     _ = child.finish();
-    const parent_sink = termite_metal_observation_exchange_dispatch_sink(null);
-    _ = termite_metal_observation_exchange_dispatch_sink(parent_sink);
+    const parent_sink = antfly_metal_observation_exchange_dispatch_sink(null);
+    _ = antfly_metal_observation_exchange_dispatch_sink(parent_sink);
     parent_sink.?(1, 2, 0, 64, 1, 1, 32, 1, 1, false);
     _ = parent.finish();
-    const restored = termite_metal_observation_exchange_dispatch_sink(null);
+    const restored = antfly_metal_observation_exchange_dispatch_sink(null);
     try std.testing.expectEqual(@intFromPtr(&Foreign.observe), @intFromPtr(restored.?));
     restored.?(1, 2, 0, 1, 1, 1, 1, 1, 1, false);
     try std.testing.expectEqual(@as(usize, 1), Foreign.calls);
@@ -832,7 +832,7 @@ test "Metal dispatch bridge links without SDK work and restores nested and forei
     var root = KernelScope{};
     root.begin();
     _ = root.finish();
-    try std.testing.expect(termite_metal_observation_exchange_dispatch_sink(null) == null);
+    try std.testing.expect(antfly_metal_observation_exchange_dispatch_sink(null) == null);
 }
 
 /// Existing outer dispatch note sites have explicit phase units. A note before

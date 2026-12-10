@@ -27,6 +27,27 @@ pub const Online = struct {
 };
 
 pub const CausalWindow = struct {
+    pub const KeySpan = struct { begin: usize, end: usize };
+
+    /// Logical key indices for a contiguous group of queries. A future-key
+    /// override still needs its own per-key mask inside the returned span.
+    pub fn keySpan(first_query: usize, last_query: usize, key_offset: usize, key_count: usize, window: usize, may_see_future: bool) KeySpan {
+        const end = if (may_see_future)
+            key_count
+        else if (last_query < key_offset)
+            0
+        else
+            @min(key_count, (last_query - key_offset) +| 1);
+        const begin = if (window == 0) 0 else (first_query -| (window - 1)) -| key_offset;
+        return .{ .begin = @min(begin, end), .end = end };
+    }
+    /// Start at the tile containing the oldest possibly visible key. Physical
+    /// page mapping and the per-query mask still apply to the boundary tile.
+    pub const metal_tile_start_fmt =
+        \\    uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u) {{ const uint window_minus_one = p.sliding_window - 1u; const uint earliest_live_key = tile_first_q >= window_minus_one ? tile_first_q - window_minus_one : 0u; if (earliest_live_key > p.kv_position_offset) {{ const uint earliest_logical_key = earliest_live_key - p.kv_position_offset; kc_start = (earliest_logical_key / {d}u) * {d}u; }} }}
+        \\
+    ;
+
     /// Native U32 phases. Callers retain zero initialization, empty/query
     /// guards and replay admission. Arguments are side-effect-free names or
     /// lvalues; the native wrapping add/subtract association is intentional.
@@ -237,3 +258,21 @@ pub const DecodeReplay = struct {
         ;
     }
 };
+
+test "causal window span keeps exactly the keys visible to a contiguous query group" {
+    const std = @import("std");
+    for (0..7) |first| for (first..7) |last| {
+        for (0..7) |offset| for (0..7) |count| for (0..7) |window| {
+            const span = CausalWindow.keySpan(first, last, offset, count, window, false);
+            const override = CausalWindow.keySpan(first, last, offset, count, window, true);
+            for (0..count) |key| {
+                var visible = false;
+                for (first..last + 1) |query| {
+                    visible = visible or CausalWindow.contains(@intCast(query), @intCast(offset + key), @intCast(window));
+                }
+                try std.testing.expectEqual(visible, key >= span.begin and key < span.end);
+                try std.testing.expectEqual(window == 0 or offset + key + window > first, key >= override.begin and key < override.end);
+            }
+        };
+    };
+}

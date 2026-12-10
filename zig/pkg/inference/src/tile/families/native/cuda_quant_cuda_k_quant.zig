@@ -21,14 +21,14 @@ const program = @import("../../native_program.zig");
 
 const program_0 =
     \\extern "C" __global__ void {{name}}(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    \\    termite_q4k_tile_rows_cols<{{literal_0}}, {{literal_1}}, {{literal_2}}>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+    \\    antfly_q4k_tile_rows_cols<{{literal_0}}, {{literal_1}}, {{literal_2}}>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
     \\}
     \\
 ;
 
 pub const source_0 = program.join(&.{
-    \\extern "C" __global__ void termite_linear_q4_k_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-    \\    termite_q4k_tile_cols<4u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_q4_k_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    \\    antfly_q4k_tile_cols<4u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -37,10 +37,10 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q6_k_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-    \\#define TERMITE_K_TILE_INPUT(index) input[index]
-    \\#define TERMITE_K_TILE_BYTES 210u
-    \\#define TERMITE_K_TILE_VALUE termite_q6k_value
+    \\extern "C" __global__ void antfly_linear_q6_k_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    \\#define ANTFLY_K_TILE_INPUT(index) input[index]
+    \\#define ANTFLY_K_TILE_BYTES 210u
+    \\#define ANTFLY_K_TILE_VALUE antfly_q6k_value
     \\#include "../kernels/quant_k_tile4_partials.cuh"
     \\}
     \\
@@ -50,10 +50,10 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
-    \\#define TERMITE_K_TILE_INPUT(index) termite_decoder_activation_f32(gate[index], activation) * up[index]
-    \\#define TERMITE_K_TILE_BYTES 144u
-    \\#define TERMITE_K_TILE_VALUE termite_q4k_value
+    \\extern "C" __global__ void antfly_linear_q4_k_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
+    \\#define ANTFLY_K_TILE_INPUT(index) antfly_decoder_activation_precise_f32(gate[index], activation) * up[index]
+    \\#define ANTFLY_K_TILE_BYTES 144u
+    \\#define ANTFLY_K_TILE_VALUE antfly_q4k_value
     \\#include "../kernels/quant_k_tile4_partials.cuh"
     \\}
     \\
@@ -63,10 +63,10 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q6_k_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
-    \\#define TERMITE_K_TILE_INPUT(index) termite_decoder_activation_f32(gate[index], activation) * up[index]
-    \\#define TERMITE_K_TILE_BYTES 210u
-    \\#define TERMITE_K_TILE_VALUE termite_q6k_value
+    \\extern "C" __global__ void antfly_linear_q6_k_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
+    \\#define ANTFLY_K_TILE_INPUT(index) antfly_decoder_activation_precise_f32(gate[index], activation) * up[index]
+    \\#define ANTFLY_K_TILE_BYTES 210u
+    \\#define ANTFLY_K_TILE_VALUE antfly_q6k_value
     \\#include "../kernels/quant_k_tile4_partials.cuh"
     \\}
     \\
@@ -76,8 +76,8 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_f32_tile8(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-    \\    termite_q4k_tile_cols<8u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_q4_k_f32_tile8(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    \\    antfly_q4k_tile_cols<8u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -86,8 +86,8 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_bias_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    \\    termite_q4k_tile_cols<4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    \\    antfly_q4k_tile_cols<4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -95,29 +95,19 @@ pub const source_0 = program.join(&.{
     \\
     \\
     ,
-    program.render(program_0, .{ .name = "termite_linear_q4_k_bias_f32_tile4_r2", .literal_0 = "2u", .literal_1 = "4u", .literal_2 = "1u" }),
+    program.render(program_0, .{ .name = "antfly_linear_q4_k_bias_f32_tile4_r2", .literal_0 = "2u", .literal_1 = "4u", .literal_2 = "1u" }),
 
     \\
     \\
     ,
-    program.render(program_0, .{ .name = "termite_linear_q4_k_bias_gelu_f32_tile4_r2", .literal_0 = "2u", .literal_1 = "4u", .literal_2 = "2u" }),
-
-    \\
-    \\
-    ,
-
-    \\extern "C" __global__ void termite_linear_q4_k_bias_add_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
-    \\    termite_q4k_tile_rows_cols<2u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
-    \\}
-    \\
-    ,
+    program.render(program_0, .{ .name = "antfly_linear_q4_k_bias_gelu_f32_tile4_r2", .literal_0 = "2u", .literal_1 = "4u", .literal_2 = "2u" }),
 
     \\
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_bias_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    \\    termite_quant_tile_rows_cols_fast<true, 2u, 8u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_add_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
+    \\    antfly_q4k_tile_rows_cols<2u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -126,8 +116,8 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_bias_gelu_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    \\    termite_quant_tile_rows_cols_fast<true, 2u, 8u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    \\    antfly_quant_tile_rows_cols_fast<true, 2u, 8u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -136,8 +126,8 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_bias_add_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
-    \\    termite_quant_tile_rows_cols_fast<true, 2u, 8u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_gelu_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    \\    antfly_quant_tile_rows_cols_fast<true, 2u, 8u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -146,8 +136,8 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_bias_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    \\    termite_quant_tile_rows_cols_fast<true, 4u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_add_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
+    \\    antfly_quant_tile_rows_cols_fast<true, 2u, 8u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -156,8 +146,8 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_bias_gelu_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    \\    termite_quant_tile_rows_cols_fast<true, 4u, 4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    \\    antfly_quant_tile_rows_cols_fast<true, 4u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -166,38 +156,8 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_bias_add_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
-    \\    termite_quant_tile_rows_cols_fast<true, 4u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
-    \\}
-    \\
-    ,
-
-    \\
-    \\
-    ,
-    program.render(program_0, .{ .name = "termite_linear_q4_k_span_bias_f32_tile8_r2", .literal_0 = "2u", .literal_1 = "8u", .literal_2 = "1u" }),
-
-    \\
-    \\
-    ,
-    program.render(program_0, .{ .name = "termite_linear_q4_k_span_bias_relu_f32_tile8_r2", .literal_0 = "2u", .literal_1 = "8u", .literal_2 = "4u" }),
-
-    \\
-    \\
-    ,
-    program.render(program_0, .{ .name = "termite_linear_q4_k_span_bias_f32_tile4_r8", .literal_0 = "8u", .literal_1 = "4u", .literal_2 = "1u" }),
-
-    \\
-    \\
-    ,
-    program.render(program_0, .{ .name = "termite_linear_q4_k_span_bias_relu_f32_tile4_r8", .literal_0 = "8u", .literal_1 = "4u", .literal_2 = "4u" }),
-
-    \\
-    \\
-    ,
-
-    \\extern "C" __global__ void termite_linear_q4_k_span_pair_bias_f32_tile8_r2(ANTFLY_CUDA_LINEAR_Q4_K_PAIR_BIAS_F32_TILED_PARAMS) {
-    \\    termite_q4k_pair_tile_rows_cols<2u, 8u, false, false>(dst_a, dst_b, input, nullptr, weight_a, bias_a, weight_b, bias_b, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_gelu_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    \\    antfly_quant_tile_rows_cols_fast<true, 4u, 4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -206,7 +166,47 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_span_pair_bias_relu_f32_tile8_r2(
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_add_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
+    \\    antfly_quant_tile_rows_cols_fast<true, 4u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
+    \\}
+    \\
+    ,
+
+    \\
+    \\
+    ,
+    program.render(program_0, .{ .name = "antfly_linear_q4_k_span_bias_f32_tile8_r2", .literal_0 = "2u", .literal_1 = "8u", .literal_2 = "1u" }),
+
+    \\
+    \\
+    ,
+    program.render(program_0, .{ .name = "antfly_linear_q4_k_span_bias_relu_f32_tile8_r2", .literal_0 = "2u", .literal_1 = "8u", .literal_2 = "4u" }),
+
+    \\
+    \\
+    ,
+    program.render(program_0, .{ .name = "antfly_linear_q4_k_span_bias_f32_tile4_r8", .literal_0 = "8u", .literal_1 = "4u", .literal_2 = "1u" }),
+
+    \\
+    \\
+    ,
+    program.render(program_0, .{ .name = "antfly_linear_q4_k_span_bias_relu_f32_tile4_r8", .literal_0 = "8u", .literal_1 = "4u", .literal_2 = "4u" }),
+
+    \\
+    \\
+    ,
+
+    \\extern "C" __global__ void antfly_linear_q4_k_span_pair_bias_f32_tile8_r2(ANTFLY_CUDA_LINEAR_Q4_K_PAIR_BIAS_F32_TILED_PARAMS) {
+    \\    antfly_q4k_pair_tile_rows_cols<2u, 8u, false, false>(dst_a, dst_b, input, nullptr, weight_a, bias_a, weight_b, bias_b, rows, in_dim, out_dim);
+    \\}
+    \\
+    ,
+
+    \\
+    \\
+    ,
+
+    \\extern "C" __global__ void antfly_linear_q4_k_span_pair_bias_relu_f32_tile8_r2(
     \\    float* dst_a,
     \\    float* dst_b,
     \\    const float* input,
@@ -218,7 +218,7 @@ pub const source_0 = program.join(&.{
     \\    unsigned int in_dim,
     \\    unsigned int out_dim
     \\) {
-    \\    termite_q4k_pair_tile_rows_cols<2u, 8u, true, false>(dst_a, dst_b, input, nullptr, weight_a, bias_a, weight_b, bias_b, rows, in_dim, out_dim);
+    \\    antfly_q4k_pair_tile_rows_cols<2u, 8u, true, false>(dst_a, dst_b, input, nullptr, weight_a, bias_a, weight_b, bias_b, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -227,7 +227,7 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_span_pair2_bias_f32_tile8_r2(
+    \\extern "C" __global__ void antfly_linear_q4_k_span_pair2_bias_f32_tile8_r2(
     \\    float* dst_a,
     \\    float* dst_b,
     \\    const float* input_a,
@@ -240,7 +240,7 @@ pub const source_0 = program.join(&.{
     \\    unsigned int in_dim,
     \\    unsigned int out_dim
     \\) {
-    \\    termite_q4k_pair_tile_rows_cols<2u, 8u, false, true>(dst_a, dst_b, input_a, input_b, weight_a, bias_a, weight_b, bias_b, rows, in_dim, out_dim);
+    \\    antfly_q4k_pair_tile_rows_cols<2u, 8u, false, true>(dst_a, dst_b, input_a, input_b, weight_a, bias_a, weight_b, bias_b, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -249,8 +249,8 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_bias_quick_gelu_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    \\    termite_q4k_tile_cols<4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_quick_gelu_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    \\    antfly_q4k_tile_cols<4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -259,8 +259,8 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_bias_relu_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    \\    termite_q4k_tile_cols<4u, 4u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_relu_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    \\    antfly_q4k_tile_cols<4u, 4u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -268,14 +268,14 @@ pub const source_0 = program.join(&.{
     \\
     \\
     ,
-    program.render(program_0, .{ .name = "termite_linear_q4_k_bias_relu_f32_tile4_r2", .literal_0 = "2u", .literal_1 = "4u", .literal_2 = "4u" }),
+    program.render(program_0, .{ .name = "antfly_linear_q4_k_bias_relu_f32_tile4_r2", .literal_0 = "2u", .literal_1 = "4u", .literal_2 = "4u" }),
 
     \\
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_bias_add_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
-    \\    termite_q4k_tile_cols<4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_add_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
+    \\    antfly_q4k_tile_cols<4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
     \\}
     \\
     ,
@@ -284,7 +284,7 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    \\extern "C" __global__ void antfly_linear_q4_k_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
     \\    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     \\    unsigned int total = rows * out_dim;
     \\    if (idx >= total) return;
@@ -295,7 +295,7 @@ pub const source_0 = program.join(&.{
     \\    for (unsigned int block = 0; block < row_blocks; ++block) {
     \\        const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
     \\        for (unsigned int i = 0; i < 256u; ++i) {
-    \\            acc += input[row * in_dim + block * 256u + i] * termite_q4k_value(bp, i);
+    \\            acc += input[row * in_dim + block * 256u + i] * antfly_q4k_value(bp, i);
     \\        }
     \\    }
     \\    dst[idx] = acc;
@@ -308,7 +308,7 @@ pub const source_0 = program.join(&.{
     ,
 
     program.render(
-        \\extern "C" __global__ void termite_linear_q4_k_bias_f32(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+        \\extern "C" __global__ void antfly_linear_q4_k_bias_f32(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
         \\    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
         \\    unsigned int total = rows * out_dim;
         \\    if (idx >= total) return;
@@ -324,7 +324,7 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_f32_tiled(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    \\extern "C" __global__ void antfly_linear_q4_k_f32_tiled(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
     \\    unsigned int out_idx = blockIdx.x;
     \\    unsigned int total = rows * out_dim;
     \\    if (out_idx >= total) return;
@@ -340,7 +340,7 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_bias_f32_tiled(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_f32_tiled(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
     \\    unsigned int out_idx = blockIdx.x;
     \\    unsigned int total = rows * out_dim;
     \\    if (out_idx >= total) return;
@@ -356,7 +356,7 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_bias_quick_gelu_f32_tiled(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    \\extern "C" __global__ void antfly_linear_q4_k_bias_quick_gelu_f32_tiled(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
     \\    unsigned int out_idx = blockIdx.x;
     \\    unsigned int total = rows * out_dim;
     \\    if (out_idx >= total) return;
@@ -376,7 +376,7 @@ pub const source_0 = program.join(&.{
     ,
 
     program.render(
-        \\extern "C" __global__ void termite_linear_q4_k_triple_bias_f32(ANTFLY_CUDA_LINEAR_Q4_K_TRIPLE_BIAS_F32_PARAMS) {
+        \\extern "C" __global__ void antfly_linear_q4_k_triple_bias_f32(ANTFLY_CUDA_LINEAR_Q4_K_TRIPLE_BIAS_F32_PARAMS) {
         \\    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
         \\    unsigned int plane = rows * out_dim;
         \\    unsigned int total = plane * 3u;
@@ -398,7 +398,7 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_triple_bias_f32_tiled(ANTFLY_CUDA_LINEAR_Q4_K_TRIPLE_BIAS_F32_PARAMS) {
+    \\extern "C" __global__ void antfly_linear_q4_k_triple_bias_f32_tiled(ANTFLY_CUDA_LINEAR_Q4_K_TRIPLE_BIAS_F32_PARAMS) {
     \\    unsigned int plane = rows * out_dim;
     \\    unsigned int global = blockIdx.x;
     \\    if (global >= plane * 3u) return;
@@ -419,7 +419,7 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_linear_q4_k_pair_bias_f32_tiled(ANTFLY_CUDA_LINEAR_Q4_K_PAIR_BIAS_F32_TILED_PARAMS) {
+    \\extern "C" __global__ void antfly_linear_q4_k_pair_bias_f32_tiled(ANTFLY_CUDA_LINEAR_Q4_K_PAIR_BIAS_F32_TILED_PARAMS) {
     \\    unsigned int plane = rows * out_dim;
     \\    unsigned int global = blockIdx.x;
     \\    if (global >= plane * 2u) return;

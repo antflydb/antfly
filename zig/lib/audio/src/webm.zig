@@ -98,10 +98,28 @@ pub const DecodedInterleaved = struct {
     }
 };
 
+/// Upper bound before decoding, including gaps on the presentation timeline.
+pub fn sampleUpperBound(track: DemuxedAudio, control: @import("work_control.zig").Control) !?struct { samples: usize, rate: u32 } {
+    if (track.codec == .flac) return null;
+    const header = if (track.codec == .vorbis)
+        try vorbis.parseIdentificationHeader((try splitXiphLacedTriple(track.codec_private))[0])
+    else
+        null;
+    const rate: u32 = if (header) |h| h.sample_rate else 48_000;
+    var cursor: usize = 0;
+    for (track.access_units, track.access_unit_times_ns, 0..) |packet, ns, index| {
+        if (index % 128 == 0) try control.check();
+        const frames: usize = if (header) |h| h.blocksize_large else try opus.packetSamples(packet, rate);
+        cursor = @max(cursor, container.sampleCount(ns, rate)) +| frames;
+    }
+    return .{ .samples = cursor, .rate = rate };
+}
+
 /// Demuxes and decodes a Matroska/WebM file's first audio track to
 /// interleaved PCM in one call.
 pub fn decodeInterleaved(allocator: std.mem.Allocator, audio_bytes: []const u8) !DecodedInterleaved {
-    var demuxed = try demux(allocator, audio_bytes);
+    const control = @import("work_control.zig").current();
+    var demuxed = try container.demuxControlled(allocator, audio_bytes, .{ .context = control.context, .check_fn = control.check_fn });
     defer demuxed.deinit();
 
     const track = switch (demuxed.codec) {
@@ -345,8 +363,15 @@ fn decodeOpusTrack(allocator: std.mem.Allocator, demuxed: DemuxedAudio) !Decoded
 fn effectiveOpusPreSkip(head_pre_skip: u16, codec_delay_ns: u64) u16 {
     if (head_pre_skip != 0) return head_pre_skip;
     if (codec_delay_ns == 0) return 0;
-    const samples = (codec_delay_ns * 48_000 + 500_000_000) / 1_000_000_000;
+    const samples = (@as(u128, codec_delay_ns) * 48_000 + 500_000_000) / 1_000_000_000;
     return std.math.cast(u16, samples) orelse std.math.maxInt(u16);
+}
+
+test "WebM Opus codec delay conversion preserves rounding and saturation" {
+    try std.testing.expectEqual(@as(u16, 312), effectiveOpusPreSkip(0, 6_500_000));
+    try std.testing.expectEqual(@as(u16, 1), effectiveOpusPreSkip(0, 10_417));
+    try std.testing.expectEqual(std.math.maxInt(u16), effectiveOpusPreSkip(0, std.math.maxInt(u64)));
+    try std.testing.expectEqual(@as(u16, 312), effectiveOpusPreSkip(312, std.math.maxInt(u64)));
 }
 
 fn decodeVorbisTrack(allocator: std.mem.Allocator, demuxed: DemuxedAudio) !DecodedTrack {
