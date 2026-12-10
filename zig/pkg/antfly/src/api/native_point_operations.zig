@@ -19,6 +19,8 @@ const operation = @import("antfly_local_sources").api_operation;
 
 pub const timeout_ms: u32 = 1_000;
 pub const max_request_bytes = 8 * 1024;
+pub const max_response_bytes = 16 * 1024 * 1024;
+pub const version_header = "X-Antfly-Version";
 pub const read_path = @import("../internal/routes.zig").native_primary_point_read;
 
 pub const Request = struct {

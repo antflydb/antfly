@@ -3369,9 +3369,13 @@ the admitted range by key and returns its plan and voters. The
 certified leader is a routing hint. The authenticated data service
 rechecks the publication and range binding, then waits for a live Raft
 ReadIndex and the mounted writer's apply completion before reading a
-document and its version. Public create and query entry points still
-need to call this routing path. Native batch writes and typed relational
-reads still need serving entry points.
+document and its version. Public document lookup in the default database
+and namespace uses these published routes for native tables. It checks
+table permissions and caller row filters, retries admitted voters when
+a leader hint is stale, and returns the usual document and version header.
+Derived fields and catalog row policies need separate serving support.
+Public create, batch writes, search, and typed relational reads still
+need to use the native owners.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

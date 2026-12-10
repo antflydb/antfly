@@ -3883,6 +3883,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "linked metadata owner resolves a Raft snapshot format",
             "managed hidden table staging rolls back",
             "HTTP managed public document lookup",
+            "HTTP public native encrypted lookup follows the admitted voters",
             "HTTP managed table principal issues live document and typed SQL point grants",
             "managed point read requires a service credential",
             "managed coordinator retries only definitely unsubmitted writes",

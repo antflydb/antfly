@@ -4987,12 +4987,17 @@ pub const AntflyApiHandler = struct {
             error.StorageOwnerAdmissionPending, error.MetadataUnavailable => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
         }) orelse return textResponse(ctx, 404, "row not found");
+        var version_buffer: [32]u8 = undefined;
+        if (document.json.len > point.max_response_bytes) {
+            std.crypto.secureZero(u8, document.json);
+            ctx.allocator.free(document.json);
+            return textResponse(ctx, 413, "native point response exceeds byte limit");
+        }
         errdefer {
             std.crypto.secureZero(u8, document.json);
             ctx.allocator.free(document.json);
         }
-        var version_buffer: [32]u8 = undefined;
-        try ctx.setHeader("X-Antfly-Version", try std.fmt.bufPrint(&version_buffer, "{d}", .{document.version}));
+        try ctx.setHeader(point.version_header, try std.fmt.bufPrint(&version_buffer, "{d}", .{document.version}));
         try ctx.setHeader("Content-Type", "application/json");
         _ = ctx.response.bodyOwned(ctx.allocator, document.json);
         return ctx.response.build();
@@ -11041,12 +11046,19 @@ pub const AntflyApiHandler = struct {
     }
 
     const managed_birth = @import("../metadata/managed_table_birth.zig");
+    const native_birth = @import("../metadata/native_primary_birth.zig");
 
     const PublicTableOperation = union(enum) { ordinary, lookup: []const u8, batch };
 
     const PublicTableSelection = union(enum) {
         ordinary: PublicTableBinding,
         managed_batch: []u8,
+        native: struct {
+            routing: std.json.Parsed(?native_birth.PointRoute),
+            logical: []u8,
+            key: []u8,
+            key_hex: []u8,
+        },
         managed: struct {
             routing: std.json.Parsed(?managed_birth.PointRoute),
             logical: []u8,
@@ -11115,6 +11127,16 @@ pub const AntflyApiHandler = struct {
                     if (managed) |selection| return selection;
                 },
             };
+            if (operation == .lookup) {
+                const native = self.resolvePublicNativeDocument(ctx, target, operation.lookup, identity.*) catch |err| switch (err) {
+                    error.InvalidArgument => {
+                        _ = try ctx.response.status(400).text("invalid path parameter");
+                        return null;
+                    },
+                    else => return err,
+                };
+                if (native) |selection| return selection;
+            }
             _ = try ctx.response.status(404).text("not found");
             return null;
         };
@@ -11123,6 +11145,36 @@ pub const AntflyApiHandler = struct {
         if (identity.*) |*value| try http_server_mod.projectCatalogIdentity(self.api_server.alloc, value, logical, table.name);
         const physical = try alloc.dupe(u8, table.name);
         return .{ .ordinary = .{ .physical = physical, .logical = logical, .table_id = table.table_id } };
+    }
+
+    fn resolvePublicNativeDocument(self: *AntflyApiHandler, ctx: *httpx.Context, target: system_catalog.Target, encoded_key: []const u8, identity: ?AuthenticatedIdentity) !?PublicTableSelection {
+        const server = self.api_server;
+        if (server.cfg.internal_service_secret == null or server.cfg.internal_service_issuer == null or
+            !target.isDefault()) return null;
+        const a = ctx.allocator;
+        const key = try http_route_helpers.decodePercentEncodedPathComponentAlloc(a, encoded_key);
+        var retained = false;
+        defer if (!retained) a.free(key);
+        if (!std.unicode.utf8ValidateSlice(key)) return null;
+        const key_hex = managed_birth.PointRouteRequest.keyHexAlloc(a, key) catch |err| switch (err) {
+            error.InvalidCatalogMutation => return null,
+            else => return err,
+        };
+        defer if (!retained) a.free(key_hex);
+        const request: native_birth.PointRouteRequest = .{ .table = target.table, .key_hex = key_hex };
+        const bytes = server.source.systemCatalog(a, operationContext(ctx, identity), .{ .native_primary_point_route = request }) catch |err| switch (err) {
+            error.UnsupportedOperation, error.TableTopologyProtocolUpgradeRequired => return null,
+            error.StorageOwnerAdmissionPending, error.StoreRootEnrollmentChanged, error.ReadUnavailable, error.NotLeader => return error.CatalogRoutingUnavailable,
+            else => return err,
+        };
+        defer a.free(bytes);
+        if (bytes.len > native_birth.PointRoute.max_encoded_bytes) return error.CatalogRoutingUnavailable;
+        var routing = try std.json.parseFromSlice(?native_birth.PointRoute, a, bytes, .{ .allocate = .alloc_always });
+        defer if (!retained) routing.deinit();
+        if (routing.value == null) return null;
+        const logical = try target.resourceNameAlloc(a);
+        retained = true;
+        return .{ .native = .{ .routing = routing, .logical = logical, .key = key, .key_hex = key_hex } };
     }
 
     fn resolvePublicManagedDocument(
@@ -12180,7 +12232,7 @@ pub const AntflyApiHandler = struct {
         defer switch (selection) {
             .ordinary => |binding| binding.deinit(a),
             .managed_batch => |logical| a.free(logical),
-            .managed => unreachable,
+            .managed, .native => unreachable,
         };
         const body_data = (try ctx.body()) orelse {
             _ = ctx.status(400);
@@ -12194,7 +12246,7 @@ pub const AntflyApiHandler = struct {
                 const identity = if (authenticated_identity) |*user| user else return jsonErrorResponse(ctx, 403, "managed document authentication required");
                 return self.batchManagedDocuments(ctx, try system_catalog.Target.parse(logical), identity, body_data);
             },
-            .managed => unreachable,
+            .managed, .native => unreachable,
         };
         if (self.api_server.tryObjectTableRequest(decoded_table_name, .post, "batch", body_data, authenticated_identity, operationContext(ctx, authenticated_identity)) catch |err| switch (err) {
             error.TableGenerationChanged => return jsonErrorResponse(ctx, 409, "table incarnation changed; refresh and retry"),
@@ -13181,6 +13233,7 @@ pub const AntflyApiHandler = struct {
         const binding = switch (resolved) {
             .ordinary => |ordinary| ordinary,
             .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null, decrypt),
+            .native => |native| return self.lookupNativeDocument(ctx, native, authenticated_identity, decrypt),
             .managed_batch => unreachable,
         };
         defer binding.deinit(alloc);
@@ -13380,6 +13433,80 @@ pub const AntflyApiHandler = struct {
             }
             break :blk formatDocumentLookup(ctx, json, version);
         };
+    }
+
+    fn lookupNativeDocument(self: *AntflyApiHandler, ctx: *httpx.Context, selection: @FieldType(PublicTableSelection, "native"), identity: ?AuthenticatedIdentity, decrypt: bool) !httpx.Response {
+        const a = ctx.allocator;
+        var routing = selection.routing;
+        defer routing.deinit();
+        defer a.free(selection.logical);
+        defer a.free(selection.key);
+        defer a.free(selection.key_hex);
+        if (decrypt) return textResponse(ctx, 400, "decrypt is supported only for managed document tables");
+        if (self.api_server.cfg.auth_enabled and identity == null) return unauthorizedResponse(ctx);
+        if (!try http_server_mod.tablePermissionCurrentlyAllowed(identity, selection.logical, .read))
+            return textResponse(ctx, 403, "forbidden");
+        const query = ctx.request.uri.query orelse "";
+        var options = http_route_helpers.parseLookupOptions(a, query) catch |err| switch (err) {
+            error.InvalidQueryRequest => return textResponse(ctx, 400, "invalid artifact_view: expected descriptive or seed"),
+            else => return err,
+        };
+        defer options.deinit(a);
+        _ = http_server_mod.parseLookupReadConsistency(query) catch return textResponse(ctx, 400, "invalid read consistency");
+        const projection = @import("antfly_local_sources").storage_db_query_projection.buildLookupFieldSelectionPlan(options.opts);
+        if (options.opts.artifact_view != .descriptive or projection.special.all_artifacts or projection.special.all_chunks or projection.special.all_embeddings)
+            return textResponse(ctx, 400, "native document lookup does not serve derived fields");
+        try ctx.setHeader("cache-control", "private, no-store");
+
+        const server = self.api_server;
+        const context = operationContext(ctx, identity);
+        const target = try system_catalog.Target.parse(selection.logical);
+        const route = routing.value.?;
+        if (try server.rowPolicyReadProof(a, if (identity) |*value| value else null, context, route.publication.table_id, target.table, target.database, null)) |proof| {
+            std.crypto.secureZero(u8, proof);
+            a.free(proof);
+            return error.RowPolicyUnsupported;
+        }
+        const client: @import("native_point_client.zig").Client = .{
+            .executor = server.cfg.session_executor orelse return textResponse(ctx, 503, "native document read unavailable"),
+            .secret = server.cfg.internal_service_secret orelse return error.SettingAuthorityUnavailable,
+            .issuer = server.cfg.internal_service_issuer orelse return error.SettingAuthorityUnavailable,
+        };
+        var result = (client.read(a, route, .{ .table = target.table, .key_hex = selection.key_hex }, context) catch |err| switch (err) {
+            error.CatalogGenerationChanged => return textResponse(ctx, 409, "native document routing changed"),
+            error.DocumentTooLarge => return textResponse(ctx, 413, "native document exceeds byte limit"),
+            error.ReadUnavailable, error.InvalidResponse => return textResponse(ctx, 503, "native document read unavailable"),
+            error.DeadlineExceeded, error.Timeout => return textResponse(ctx, 504, "request deadline exceeded"),
+            error.Cancelled, error.Canceled => return textResponse(ctx, 408, "request canceled"),
+            else => return err,
+        }) orelse return textResponse(ctx, 404, "not found");
+        defer result.deinit();
+
+        var decoded = std.json.parseFromSlice(std.json.Value, a, result.row.json, .{ .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 503, "native document read unavailable"),
+        };
+        defer decoded.deinit();
+        if (decoded.value != .object) return textResponse(ctx, 503, "native document read unavailable");
+        var removed = false;
+        for ([_][]const u8{ "_artifacts", "_chunks", "_embeddings" }) |field|
+            removed = decoded.value.object.orderedRemove(field) or removed;
+        const filtered = if (removed) try std.json.Stringify.valueAlloc(a, decoded.value, .{}) else null;
+        defer if (filtered) |bytes| a.free(bytes);
+        const visible = filtered orelse result.row.json;
+
+        if (try http_server_mod.resolveEffectiveRowFilterJson(a, identity, selection.logical)) |row_filter| {
+            defer a.free(row_filter);
+            if (!try server.docJsonMatchesRowFilter(selection.key, visible, row_filter))
+                return textResponse(ctx, 404, "not found");
+        }
+        if (options.opts.fields.len == 0) return formatDocumentLookup(ctx, visible, result.row.version);
+        const document_query = @import("antfly_local_sources").storage_db_document_query;
+        var projected = try document_query.projectLookupView(a, decoded.value, options.opts);
+        defer document_query.deinitProjectionView(a, &projected);
+        const json = try std.json.Stringify.valueAlloc(a, projected, .{});
+        defer a.free(json);
+        return formatDocumentLookup(ctx, json, result.row.version);
     }
 
     fn formatDocumentLookup(ctx: *httpx.Context, json: []const u8, version: u64) !httpx.Response {
@@ -22868,6 +22995,158 @@ test "httpx relational row query mutation endpoints enforce exact versions and s
     var stale_schema = try requestWithRetry(&client, io.io(), .POST, query_url, "{\"fields\":[],\"schema_version\":99}", &headers, 20);
     defer stale_schema.deinit();
     try std.testing.expectEqual(@as(u16, 409), stale_schema.status.code);
+}
+
+test "HTTP public native encrypted lookup follows the admitted voters after an election" {
+    const a = std.testing.allocator;
+    const point = @import("native_point_operations.zig");
+    const Fixture = struct {
+        const secret = "0123456789abcdef0123456789abcdef";
+        const issuer = "native-public-point";
+        const target: system_catalog.Target = .{ .database = "default", .namespace = "public", .table = "accounts" };
+        const route: @import("../metadata/native_primary_birth.zig").PointRoute = .{
+            .publication = .{ .table_id = 7, .transition_generation = 0, .reservation = @splat(1), .mount_plan = @splat(2) },
+            .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+            .group_id = 31,
+            .range_id = 9,
+            .plan = @splat(12),
+            .mounted = .{ .leader_id = 5, .term = 2, .index = 3 },
+            .endpoints = &.{
+                .{ .target = .{ .node_id = 3, .store_id = 4, .root_incarnation = 7 }, .api_url = "https://elected.invalid" },
+                .{ .target = .{ .node_id = 5, .store_id = 6, .root_incarnation = 8 }, .api_url = "https://previous.invalid" },
+            },
+        };
+
+        published: bool = false,
+        missing: bool = false,
+        calls: usize = 0,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn catalog(ptr: *anyopaque, allocator: std.mem.Allocator, context: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return switch (call) {
+                .resolve => allocator.dupe(u8, "null"),
+                .native_primary_point_route => |point_request| blk: {
+                    try std.testing.expectEqualStrings(target.table, point_request.table);
+                    try std.testing.expectEqualStrings("646f633a61", point_request.key_hex);
+                    break :blk if (self.published) std.json.Stringify.valueAlloc(allocator, route, .{}) else allocator.dupe(u8, "null");
+                },
+                .policy_publication_status => |id| blk: {
+                    try std.testing.expect(context.row_policy_install_authority);
+                    try std.testing.expectEqual(route.publication.table_id, id);
+                    break :blk allocator.dupe(u8, "null");
+                },
+                else => error.UnexpectedTestCall,
+            };
+        }
+
+        fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const first = self.calls % 2 == 0;
+            self.calls += 1;
+            try std.testing.expectEqualStrings(if (first) "https://previous.invalid" ++ point.read_path else "https://elected.invalid" ++ point.read_path, request.uri);
+            const internal = @import("internal_service_auth.zig");
+            const credential = request.header(internal.header_name) orelse return error.UnexpectedTestCall;
+            try internal.verifyToken(allocator, credential, .{ .issuer = issuer, .secret = secret }, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+            var parsed = try std.json.parseFromSlice(point.Request, allocator, request.body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqual(route.binding(), parsed.value.expected);
+            if (first) return .{ .status = 503, .body = try allocator.dupe(u8, "NotLeader") };
+            if (self.missing) return .{ .status = 404, .body = try allocator.dupe(u8, "row not found") };
+            const body = try allocator.dupe(u8, "{\"balance\":9007199254740993,\"secret\":7,\"_artifacts\":{\"unverified\":42}}");
+            errdefer allocator.free(body);
+            const headers = try allocator.alloc(http_common.Header, 1);
+            errdefer allocator.free(headers);
+            const name = try allocator.dupe(u8, point.version_header);
+            errdefer allocator.free(name);
+            headers[0] = .{ .name = name, .value = try allocator.dupe(u8, "9007199254740993") };
+            return .{ .status = 200, .body = body, .headers = headers };
+        }
+
+        fn lookup(handler: *AntflyApiHandler, authorization: []const u8, namespace: []const u8, query: []const u8) !httpx.Response {
+            const path = try std.fmt.allocPrint(a, "/db/v1/databases/default/namespaces/{s}/tables/accounts/documents/doc%3Aa{s}", .{ namespace, query });
+            defer a.free(path);
+            var request = try httpx.Request.init(a, .GET, path);
+            defer request.deinit();
+            try request.headers.append("authorization", authorization);
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            return handler.lookupNamespaceTableDocument(&ctx, "default", namespace, "accounts", "doc%3Aa", .{});
+        }
+    };
+
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    const logical = try Fixture.target.resourceNameAlloc(a);
+    defer a.free(logical);
+    var permission = try usermgr.Permission.initOwned(a, .table, logical, .admin);
+    defer permission.deinit(a);
+    var reader = try auth.manager.createUser("native-reader", "secret", &.{permission});
+    defer reader.deinit(a);
+    const authorization = try encodeBasicAuthorization(a, "native-reader", "secret");
+    defer a.free(authorization);
+    var fixture: Fixture = .{};
+    var server = ApiHttpServer.init(a, .{
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .internal_service_secret = Fixture.secret,
+        .internal_service_issuer = Fixture.issuer,
+        .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &server };
+
+    {
+        var response = try Fixture.lookup(&handler, authorization, "public", "");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 404), response.status.code);
+        try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    }
+    fixture.published = true;
+    var denied = try auth.manager.createUser("native-denied", "secret", &.{});
+    defer denied.deinit(a);
+    const denied_auth = try encodeBasicAuthorization(a, "native-denied", "secret");
+    defer a.free(denied_auth);
+    {
+        var response = try Fixture.lookup(&handler, denied_auth, "public", "");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+        try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    }
+    {
+        var response = try Fixture.lookup(&handler, authorization, "public", "?fields=_artifacts");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+        try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    }
+    for ([_][]const u8{ "", "?fields=balance&consistency=read_index" }, 0..) |query, index| {
+        var response = try Fixture.lookup(&handler, authorization, "public", query);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        try std.testing.expectEqualStrings("9007199254740993", response.header(point.version_header).?);
+        try std.testing.expectEqualStrings("private, no-store", response.header("cache-control").?);
+        try std.testing.expectEqualStrings(if (index == 0) "{\"balance\":9007199254740993,\"secret\":7}" else "{\"balance\":9007199254740993}", response.body.?);
+    }
+    try auth.manager.setRowFilter("native-reader", logical, "{\"term\":{\"tenant\":\"different\"}}");
+    {
+        var response = try Fixture.lookup(&handler, authorization, "public", "?fields=balance");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 404), response.status.code);
+    }
+    try auth.manager.removeRowFilter("native-reader", logical);
+    fixture.missing = true;
+    {
+        var response = try Fixture.lookup(&handler, authorization, "public", "");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 404), response.status.code);
+    }
+    try std.testing.expectEqual(@as(usize, 8), fixture.calls);
 }
 
 test "HTTP managed public document lookup and batch use the published encrypted owner" {
