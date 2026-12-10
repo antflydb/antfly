@@ -380,7 +380,6 @@ def test_aggregations_read_declared_columns_like_stored_documents(stateful_api):
                         },
                         "at": {
                             "type": "string",
-                            "format": "date-time",
                             "x-antfly-field": {"type": "date", "sortable": True},
                         },
                     },
