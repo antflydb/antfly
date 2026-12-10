@@ -4,8 +4,8 @@
 import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 import { AntflyClient } from "../src/client.js";
-import { RequestAdmission } from "../src/request-admission.js";
 import { parseMemoryJSON, stringifyMemoryJSON } from "../src/memory.js";
+import { RequestAdmission } from "../src/request-admission.js";
 
 afterEach(() => vi.unstubAllGlobals());
 

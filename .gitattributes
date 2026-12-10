@@ -40,3 +40,6 @@ zig/pkg/inference/scripts/gemma4/qualification/*.patch whitespace=-blank-at-eol,
 
 # Keep the pinned NVRTC image byte-identical to its qualification digest.
 zig/pkg/inference/src/ops/cuda/artifacts/reduce_contiguous_rows_f32.ptx whitespace=-blank-at-eof
+
+# nvcc emits a final blank line in this embedded compaction kernel.
+zig/pkg/inference/src/ops/cuda/attention_match_pairs.ptx linguist-generated=true whitespace=-blank-at-eof

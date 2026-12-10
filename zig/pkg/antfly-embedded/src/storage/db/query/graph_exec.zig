@@ -1874,7 +1874,7 @@ fn buildGraphNodeHits(
             .id = id,
             .source_table = source_table,
             .doc_ordinal = doc_ordinal,
-            .score = @floatCast(node.distance),
+            .score = @floatCast(if (graph_query.retriever_score) |ranked| try ranked.score(ranked.ctx, node) else node.distance),
             .stored_data = stored_data,
         };
         initialized += 1;

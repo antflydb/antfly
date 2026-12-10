@@ -39,6 +39,7 @@ pub const source_1 =
         ,
         program.metal(norm.metal_ordered_packed_rms_inverse),
         program.metal(norm.metalSerialRms("antfly_apply_rms_norm_rows", true, "antfly_metal_apply_row_norm_params")),
+        program.metal(norm.metalPackedSerialRowRms("antfly_rms_norm_rows_f32_packed4_ordered", "antfly_metal_apply_row_norm_params")),
         program.metal(
             \\kernel void antfly_apply_rms_norm_rows_reduce(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_apply_row_norm_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
             \\    if (row >= p.rows) return; antfly_rms_norm_tree<false, false>(input, weight, input, output, shmem, row * p.hidden_size, p.hidden_size, p.eps, 1.0f, tid, tpg);

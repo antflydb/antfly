@@ -653,6 +653,7 @@
       "antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120",
       "antfly_routed_e4m3_e8m0_m16n8k32_bf16_sm120",
       "antfly_quantize_bf16_rows_e2m1_e4m3_sm120",
+      "antfly_quantize_bf16_routed_e2m1_e4m3_calibrated",
       "antfly_quantize_bf16_tokens_e2m1_e4m3_routes_sm120",
       "antfly_quantize_bf16_w2304_e2m1_e4m3_compact8_sm120",
       "antfly_quantize_bf16_w1152_e2m1_e4m3_quad_sm120",
@@ -671,6 +672,8 @@
       "antfly_group_routed_rows8",
       "antfly_group_routed_rows8_512",
       "antfly_group_routed_rows32_4096",
+      "antfly_group_routed_rows8_count",
+      "antfly_group_routed_rows8_scatter",
       "antfly_group_routed_rows64_count",
       "antfly_group_routed_rows64_scatter",
       "antfly_routed_e2m1_e4m3_bf16_input_grouped_m16n8k16_sm120",
@@ -734,7 +737,12 @@
       "antfly_q4_q8_projection_upper_bounds_2304",
       "antfly_bf16_projection_seed_score_2304",
       "antfly_bf16_projection_refine_candidates_2304",
-      "antfly_projection_greedy_index"
+      "antfly_projection_greedy_index",
+      "antfly_unpack_bf16_exponent_tiles",
+      "antfly_dense_packed_bf16_f32_rows_2048",
+      "antfly_count_adaptive_bf16_spill_tiles",
+      "antfly_pack_adaptive_bf16_tiles",
+      "antfly_dense_bf16_shared_expert_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",

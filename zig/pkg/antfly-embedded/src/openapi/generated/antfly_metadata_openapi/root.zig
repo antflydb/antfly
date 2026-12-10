@@ -231,6 +231,7 @@ pub const QueryResult = types.QueryResult;
 pub const QueryResultBase = types.QueryResultBase;
 pub const QueryRetriever = types.QueryRetriever;
 pub const QueryScoreDetails = types.QueryScoreDetails;
+pub const QuerySourceFusion = types.QuerySourceFusion;
 pub const QueryTemporarilyUnavailableError = types.QueryTemporarilyUnavailableError;
 pub const QueryUnprocessableError = types.QueryUnprocessableError;
 pub const RawQuery = types.RawQuery;

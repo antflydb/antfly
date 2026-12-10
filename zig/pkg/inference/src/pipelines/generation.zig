@@ -497,6 +497,9 @@ pub const GenerationConfig = struct {
     /// 0.02 = 50x compression, 0.1 = 10x compression.
     cache_compaction_ratio: ?f32 = null,
     kv_cache_mode: KvCacheMode = .exact_hybrid,
+    /// Honor a caller's explicit KV policy even if the resident worker has
+    /// opted into experimental attention matching for requests with no policy.
+    kv_cache_mode_explicit: bool = false,
     kv_cache_version: KvCacheVersion = .v1,
     /// Absolute token spans that lossy selection must retain (system prompt,
     /// tool schema, and any unresolved tool-call exchange).
@@ -3202,7 +3205,10 @@ pub const NativeGenerationPipeline = struct {
             speculative_bonus_tokens,
             preliminary_media_allowance,
         );
-        const projector_kind = if (has_images or has_audio)
+        const shared_qwen_projector = if (has_images or has_audio) self.cb.session_projector else null;
+        const projector_kind: ?projector_format_mod.Kind = if (shared_qwen_projector != null)
+            .clip_qwen3vl_image
+        else if (has_images or has_audio)
             if (self.gguf_projector_path) |path| try projector_format_mod.detectPath(allocator, path) else null
         else
             null;
@@ -3276,7 +3282,8 @@ pub const NativeGenerationPipeline = struct {
             defer allocator.free(audio_clips);
             debugGenerationStage("multimodal collected images={d} audio={d}", .{ images.len, audio_clips.len });
 
-            if (self.gguf_projector_path) |projector_path| {
+            if (shared_qwen_projector != null or self.gguf_projector_path != null) {
+                const projector_path = self.gguf_projector_path orelse "";
                 if (projector_format_mod.isAntfly(projector_kind.?)) {
                     if (has_audio) return error.NativeAudioGenerationNotImplemented;
                     if (!self.gpt_config.isMultimodal()) return error.InvalidModelForGeneration;
@@ -3308,30 +3315,25 @@ pub const NativeGenerationPipeline = struct {
                     );
                 } else if (projector_kind.? == .clip_qwen3vl_image) {
                     if (has_audio or !has_images) return error.NativeAudioGenerationNotImplemented;
-                    if (self.gpt_config.family != .qwen3_vl or !decode_state.isPaged()) return error.InvalidModelForGeneration;
+                    if ((self.gpt_config.family != .qwen3_vl and !self.gpt_config.hasQwen35VisionArchitectureContract()) or !decode_state.isPaged()) return error.InvalidModelForGeneration;
                     if (images.len == 0 or images.len > 8) return error.ImageLimitExceeded;
-                    const per_image_budget = expanded_prompt_token_limit / images.len;
-                    // The pinned Qwen smart-resize contract has a 64-token
-                    // minimum (65,536 pixels). Reject before media work when
-                    // the text budget cannot hold that geometry.
-                    if (per_image_budget < 64) return error.InputTokenLimitExceeded;
-                    const per_image_limit = @min(@as(usize, 576), per_image_budget);
-                    var projected = if (config.qwen3vl_parity_json_path != null)
-                        try qwen3vl_projector.encodeProjectedImagesForQualification(
-                            &self.cb,
-                            allocator,
-                            projector_path,
-                            images,
-                            .{ .max_images = 8, .max_merged_tokens = per_image_limit },
-                        )
-                    else
-                        try qwen3vl_projector.encodeProjectedImages(
-                            &self.cb,
-                            allocator,
-                            projector_path,
-                            images,
-                            .{ .max_images = 8, .max_merged_tokens = per_image_limit },
-                        );
+                    const vision_limits = if (self.gpt_config.isQwen35()) limits: {
+                        const base = self.prompt_image_limits orelse try qwen3vl_projector.loadPreprocessorLimits(allocator, self.model_dir orelse return error.MissingModelDirForMultimodal, self.gpt_config);
+                        break :limits try base.forPrompt(expanded_prompt_token_limit, images.len);
+                    } else limits: {
+                        const per_image_budget = expanded_prompt_token_limit / images.len;
+                        if (per_image_budget < 64) return error.InputTokenLimitExceeded;
+                        break :limits qwen3vl_projector.Limits{ .max_images = 8, .max_merged_tokens = @min(@as(usize, 576), per_image_budget) };
+                    };
+                    var projected = try qwen3vl_projector.encodeProjectedImagesQualified(
+                        &self.cb,
+                        allocator,
+                        projector_path,
+                        images,
+                        vision_limits,
+                        config.qwen3vl_parity_json_path != null,
+                        if (self.gpt_config.isQwen35()) &self.gpt_config else null,
+                    );
                     defer projected.deinit();
                     prepared_qwen3vl_prompt = try qwen3vl_projector.prepareExpandedPromptEmbeddings(
                         &self.cb,

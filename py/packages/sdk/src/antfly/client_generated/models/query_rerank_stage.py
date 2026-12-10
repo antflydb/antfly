@@ -18,16 +18,25 @@ T = TypeVar("T", bound="QueryRerankStage")
 
 @_attrs_define
 class QueryRerankStage:
-    """Exactly one of `graph_metric`, `model` or `evaluate`.
+    """Exactly one of `graph_metric`, `model` or `evaluate`. Stages run in list order and
+    each one's `candidate_count` is its window: the first stage's window is the
+    retrieval window, and each later stage reranks the top `candidate_count` of the
+    previous stage's output, dropping the rest. A first stage without
+    `candidate_count` covers what the stages after it need (a model before `evaluate`
+    orders every evaluated candidate); a later one reranks everything its predecessor
+    kept. A later stage whose
+    `candidate_count` exceeds its predecessor's window is rejected, so a cascade such
+    as `[{"evaluate": {"candidate_count": 100, ...}}, {"model": {"candidate_count": 20}}]`
+    is always explicit.
 
-    Attributes:
-        graph_metric (GraphMetricRerank | Unset): Blends a published graph metric into hit scores. Multi-shard tables
-            require a globally coordinated metric snapshot and otherwise return
-            graph_metric_global_materialization_required.
-        model (RerankerConfig | Unset): A unified configuration for a reranking provider. Example: {'provider':
-            'cohere', 'model': 'rerank-v4.0-pro', 'field': 'content'}.
-        evaluate (QueryEvaluationStage | Unset): Inference over the candidates. Computed values that need it come from
-            `computed`; `post_filter` and `_computed` orders and aggregations apply here.
+        Attributes:
+            graph_metric (GraphMetricRerank | Unset): Blends a published graph metric into hit scores. Multi-shard tables
+                require a globally coordinated metric snapshot and otherwise return
+                graph_metric_global_materialization_required.
+            model (RerankerConfig | Unset): A unified configuration for a reranking provider. Example: {'provider':
+                'cohere', 'model': 'rerank-v4.0-pro', 'field': 'content'}.
+            evaluate (QueryEvaluationStage | Unset): Inference over the candidates. Computed values that need it come from
+                `computed`; `post_filter` and `_computed` orders and aggregations apply here.
     """
 
     graph_metric: GraphMetricRerank | Unset = UNSET

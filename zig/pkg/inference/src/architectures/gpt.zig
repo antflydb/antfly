@@ -883,7 +883,9 @@ pub fn forwardHiddenOnly(
     var cache_context: DecodeContext = undefined;
     const context = if (cb.kind() == .metal and batch == 1 and query_seq_len > 1 and
         effective_decode_context != null and effective_decode_context.?.attention_mode == .paged_prefill and
-        gemma4_runtime.isQualifiedA4bArchitecture(config) and getenvBool("ANTFLY_METAL_A4B_DISCARD_PREFILL_TAIL"))
+        effective_decode_context.?.kv_batch == null and effective_decode_context.?.selection_query_capture == null and
+        effective_decode_context.?.packed_terminal_rows == null and gemma4_runtime.isQualifiedA4bArchitecture(config) and
+        platform.env.getenvBoolDefault("ANTFLY_METAL_A4B_DISCARD_PREFILL_TAIL", a4b_feature_flags.resident_decode_request and query_seq_len == 896))
     blk: {
         cache_context = effective_decode_context.?.*;
         cache_context.discard_a4b_prefill_tail = true;
@@ -3625,13 +3627,16 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabled() and
         !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
     const prefill_frame_layers: usize = if (a4b_metal_prefill) blk: {
-        // Retain the existing envelope unless the resident frame-size pilot is enabled.
-        const limit: usize = if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_LARGE_FRAMES"))
-            @max(8, config.num_hidden_layers)
-        else
-            8;
-        break :blk std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse
-            @as(usize, if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1), 1, limit);
+        // These resident prompt chunks fit one command frame on the qualified M4 Max.
+        const resident_chunk = a4b_feature_flags.resident_decode_request and
+            decode_context.?.kv_batch == null and decode_context.?.selection_query_capture == null and
+            (query_seq_len == 870 or query_seq_len == 896 or query_seq_len == 166);
+        const large_frames = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_LARGE_FRAMES", resident_chunk);
+        const limit: usize = if (large_frames) @max(8, config.num_hidden_layers) else 8;
+        const default_layers: usize = if (platform.env.getenv("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS") != null)
+            if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1
+        else if (large_frames and resident_chunk) config.num_hidden_layers else 1;
+        break :blk std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse default_layers, 1, limit);
     } else 1;
     const group_prefill_layers = prefill_frame_layers > 1;
     if (trace_cpu) metalPrefillTimestamp("frame_begin", trace_rows);
@@ -3700,6 +3705,14 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     }
 
     var a4b_moe_checkpoint_started = false;
+    if (cb.kind() == .metal and isDecodeStep(decode_context) and
+        getenvBool("ANTFLY_INFERENCE_METAL_TRACE_EXPERT_SLOT_CHECKPOINT"))
+    {
+        std.log.info("Metal expert checkpoint frame needed={} owned={} foreign={} intermediate_output={} trace={} weight_overrides={}", .{
+            frame_needed,                                      a4b_frame.owns, a4b_frame.foreign, pre_norm_out != null, trace_sink != null,
+            !layer0DecoderOverridesEmpty(effective_overrides),
+        });
+    }
     if (frame_needed and a4b_frame.owns and pre_norm_out == null and trace_sink == null and
         layer0DecoderOverridesEmpty(effective_overrides))
     {
@@ -9927,10 +9940,17 @@ fn qwen35ProjectedCore(
         break :blk try cb.toFloat32(combined, allocator);
     } else null;
     defer if (packed_host) |data| allocator.free(data);
-    const mixed_host = if (packed_host) |data| data[0..conv_dim] else try cb.toFloat32(mixed, allocator);
-    defer if (packed_host == null) allocator.free(mixed_host);
-    const z_host = if (packed_host) |data| data[conv_dim..][0..value_dim] else try cb.toFloat32(z, allocator);
-    defer if (packed_host == null) allocator.free(z_host);
+    // Long native prefixes can consume Q/K/V as each head filters them.
+    // The persistent convolution history keeps its checkpoint channel order.
+    const stream_heads = cb.kind() == .native and @import("builtin").os.tag == .linux and
+        @import("builtin").cpu.arch == .aarch64 and seq_len >= 64 and key_heads != 0 and key_heads == value_heads and
+        key_head_dim == 128 and value_head_dim == 128 and conv_kernel == 4;
+    const borrowed_mixed = if (stream_heads) try cb.hostFloat32Read(mixed) else null;
+    const borrowed_gate = if (stream_heads) try cb.hostFloat32Read(z) else null;
+    const mixed_host = if (packed_host) |data| data[0..conv_dim] else borrowed_mixed orelse try cb.toFloat32(mixed, allocator);
+    defer if (packed_host == null and borrowed_mixed == null) allocator.free(mixed_host);
+    const z_host = if (packed_host) |data| data[conv_dim..][0..value_dim] else borrowed_gate orelse try cb.toFloat32(z, allocator);
+    defer if (packed_host == null and borrowed_gate == null) allocator.free(z_host);
     const beta_host = if (packed_host) |data| data[conv_dim + value_dim ..][0..value_heads] else try cb.toFloat32(beta_proj, allocator);
     defer if (packed_host == null) allocator.free(beta_host);
     const a_host = if (packed_host) |data| data[conv_dim + value_dim + value_heads ..][0..value_heads] else try cb.toFloat32(a_proj, allocator);
@@ -9945,6 +9965,46 @@ fn qwen35ProjectedCore(
     // Only Qwen3.5's decoder RMSNorms use the (1 + weight) convention.
     const norm_weight = try cb.toFloat32(norm_w, allocator);
     defer allocator.free(norm_weight);
+
+    const core_shape = [_]i32{ @intCast(total), @intCast(value_dim) };
+    if (stream_heads) {
+        if (try cb.allocUninitF32Shape(&core_shape)) |result| {
+            errdefer cb.free(result);
+            if (try cb.hostFloat32Write(result)) |target| {
+                const history = if (maybe_state) |state| state.conv else null;
+                const initialized = if (maybe_state) |state| state.initialized else false;
+                if (conv_weight.len < conv_dim * 4 or z_host.len != total * value_dim or norm_weight.len < 128 or
+                    (history != null and history.?.len != conv_dim * 4)) return error.InvalidTensorShape;
+                try qwen35RecurrentGatedDeltaRuleHost(
+                    cb.getIo(),
+                    mixed_host,
+                    beta_host,
+                    a_host,
+                    a_log,
+                    dt_bias,
+                    if (maybe_state) |state| state.recurrent else null,
+                    initialized,
+                    target,
+                    seq_len,
+                    key_heads,
+                    value_heads,
+                    128,
+                    128,
+                    .{
+                        .weights = conv_weight,
+                        .prior = if (initialized) history else null,
+                        .gate = z_host,
+                        .norm_weight = norm_weight,
+                        .eps = config.norm_eps,
+                    },
+                );
+                if (history) |h| updateConvHistory(mixed_host, h, initialized, seq_len, conv_dim, 4);
+                if (maybe_state) |state| state.initialized = true;
+                return result;
+            }
+            cb.free(result);
+        }
+    }
 
     const conv_out = try allocator.alloc(f32, total * conv_dim);
     defer allocator.free(conv_out);
@@ -9964,6 +10024,7 @@ fn qwen35ProjectedCore(
     const core = try allocator.alloc(f32, total * value_dim);
     defer allocator.free(core);
     try qwen35RecurrentGatedDeltaRuleHost(
+        if (cb.kind() == .native) cb.getIo() else null,
         conv_out,
         beta_host,
         a_host,
@@ -9977,12 +10038,12 @@ fn qwen35ProjectedCore(
         value_heads,
         key_head_dim,
         value_head_dim,
+        null,
     );
 
     if (maybe_state) |state| state.initialized = true;
 
     qwen35RmsNormGatedHost(core, z_host, norm_weight, config.norm_eps, total, value_heads, value_head_dim);
-    const core_shape = [_]i32{ @intCast(total), @intCast(value_dim) };
     // Resume on the device after the host recurrence. A host carrier here
     // selects a synchronous host-I/O linear and pulls its output back again.
     const core_ct = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(core, &core_shape));
@@ -10027,23 +10088,26 @@ fn qwen35CausalDepthwiseConv1d(
     }
     activations.silu(output);
 
-    if (state) |s| {
-        for (0..channels) |c| {
-            for (0..kernel) |slot| {
-                // History has one representation for every partition: the
-                // last kernel samples, with zeros on the left after reset.
-                const src = seq_len + slot;
-                s[c * kernel + slot] = if (src < kernel)
-                    (if (state_initialized) s[c * kernel + src] else 0)
-                else
-                    input[(src - kernel) * channels + c];
-            }
+    if (state) |s| updateConvHistory(input, s, state_initialized, seq_len, channels, kernel);
+}
+
+fn updateConvHistory(input: []const f32, s: []f32, state_initialized: bool, seq_len: usize, channels: usize, kernel: usize) void {
+    for (0..channels) |c| {
+        for (0..kernel) |slot| {
+            // History has one representation for every partition: the
+            // last kernel samples, with zeros on the left after reset.
+            const src = seq_len + slot;
+            s[c * kernel + slot] = if (src < kernel)
+                (if (state_initialized) s[c * kernel + src] else 0)
+            else
+                input[(src - kernel) * channels + c];
         }
     }
 }
 
 fn qwen35RecurrentGatedDeltaRuleHost(
-    conv_out: []const f32,
+    io: ?std.Io,
+    input: []const f32,
     beta_projection: []const f32,
     a_projection: []const f32,
     a_log: []const f32,
@@ -10056,11 +10120,12 @@ fn qwen35RecurrentGatedDeltaRuleHost(
     value_heads: usize,
     key_head_dim: usize,
     value_head_dim: usize,
+    stencil: ?DeltaHeadStream.Stencil,
 ) !void {
     const key_dim = key_heads * key_head_dim;
     const value_dim = value_heads * value_head_dim;
     const conv_dim = key_dim * 2 + value_dim;
-    if (conv_out.len != seq_len * conv_dim) return error.InvalidTensorShape;
+    if (input.len != seq_len * conv_dim) return error.InvalidTensorShape;
     if (beta_projection.len != seq_len * value_heads or a_projection.len != beta_projection.len) return error.InvalidTensorShape;
     if (a_log.len < value_heads or dt_bias.len < value_heads) return error.InvalidTensorShape;
     if (output.len != seq_len * value_dim) return error.InvalidTensorShape;
@@ -10085,42 +10150,216 @@ fn qwen35RecurrentGatedDeltaRuleHost(
         break :blk heap_state.?;
     };
 
-    const repeat = value_heads / key_heads;
-    const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(key_head_dim)));
-    var q_buf_stack: [512]f32 = undefined;
-    var k_buf_stack: [512]f32 = undefined;
-    if (key_head_dim > q_buf_stack.len) return error.UnsupportedQwen35HeadDim;
-    const q_buf = q_buf_stack[0..key_head_dim];
-    const k_buf = k_buf_stack[0..key_head_dim];
-
-    // Heads are independent. Finish one head's token stream while its
-    // recurrent matrix is hot in L1, instead of cycling through every head's
-    // matrix for each token.
-    for (0..value_heads) |vh| {
-        const kh = vh / repeat;
-        for (0..seq_len) |t| {
-            const row = conv_out[t * conv_dim ..][0..conv_dim];
-            const q_all = row[0..key_dim];
-            const k_all = row[key_dim..][0..key_dim];
-            const v_all = row[key_dim * 2 ..][0..value_dim];
-            const q_src = q_all[kh * key_head_dim ..][0..key_head_dim];
-            const k_src = k_all[kh * key_head_dim ..][0..key_head_dim];
-            l2NormInto(q_src, q_buf);
-            l2NormInto(k_src, k_buf);
-            for (q_buf) |*value| value.* *= q_scale;
-
-            const beta = 1.0 / (1.0 + @exp(-beta_projection[t * value_heads + vh]));
-            const g = -@exp(a_log[vh]) * softplus(a_projection[t * value_heads + vh] + dt_bias[vh]);
-            const g_exp = @exp(g);
-            const state_head = recurrent[vh * key_head_dim * value_head_dim ..][0 .. key_head_dim * value_head_dim];
-            const v_src = v_all[vh * value_head_dim ..][0..value_head_dim];
-            const out_dst = output[t * value_dim + vh * value_head_dim ..][0..value_head_dim];
-            qwen35DeltaHead(state_head, k_buf, q_buf, v_src, out_dst, g_exp, beta);
+    if (key_head_dim > 512) return error.UnsupportedQwen35HeadDim;
+    const work = DeltaHeadStream{
+        .input = input,
+        .stencil = stencil,
+        .beta_projection = beta_projection,
+        .a_projection = a_projection,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .recurrent = recurrent,
+        .output = output,
+        .seq_len = seq_len,
+        .key_heads = key_heads,
+        .value_heads = value_heads,
+        .key_head_dim = key_head_dim,
+        .value_head_dim = value_head_dim,
+    };
+    const pool = @import("inference_linalg").pool;
+    if (@import("builtin").os.tag == .linux and @import("builtin").cpu.arch == .aarch64 and
+        seq_len >= 64 and key_head_dim == 128 and value_head_dim == 128)
+    {
+        if (io) |handle| {
+            const workers = @min(value_heads, pool.cachedCpuCount(), pool.max_workers);
+            if (workers > 1) {
+                var ranges: [pool.max_workers]DeltaHeadStream.Range = undefined;
+                var jobs: [pool.max_workers]pool.Job = undefined;
+                for (0..workers) |i| {
+                    ranges[i] = .{ .stream = &work, .begin = i * value_heads / workers, .end = (i + 1) * value_heads / workers };
+                    jobs[i] = .{ .fn_ptr = DeltaHeadStream.Range.run, .ctx = &ranges[i] };
+                }
+                return pool.dispatchJobsIo(handle, jobs[0..workers]);
+            }
         }
+    }
+    work.run(0, value_heads);
+}
+
+const DeltaHeadStream = struct {
+    const Stencil = struct {
+        weights: []const f32,
+        prior: ?[]const f32,
+        gate: []const f32,
+        norm_weight: []const f32,
+        eps: f32,
+    };
+    input: []const f32,
+    stencil: ?Stencil,
+    beta_projection: []const f32,
+    a_projection: []const f32,
+    a_log: []const f32,
+    dt_bias: []const f32,
+    recurrent: []f32,
+    output: []f32,
+    seq_len: usize,
+    key_heads: usize,
+    value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+
+    const Range = struct {
+        stream: *const DeltaHeadStream,
+        begin: usize,
+        end: usize,
+
+        fn run(raw: *anyopaque) void {
+            const range: *@This() = @ptrCast(@alignCast(raw));
+            range.stream.run(range.begin, range.end);
+        }
+    };
+
+    fn run(self: *const DeltaHeadStream, begin: usize, end: usize) void {
+        if (self.stencil != null) self.runHeads(true, begin, end) else self.runHeads(false, begin, end);
+    }
+
+    fn runHeads(self: *const DeltaHeadStream, comptime fused: bool, begin: usize, end: usize) void {
+        const key_dim = self.key_heads * self.key_head_dim;
+        const value_dim = self.value_heads * self.value_head_dim;
+        const conv_dim = key_dim * 2 + value_dim;
+        const repeat = self.value_heads / self.key_heads;
+        const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(self.key_head_dim)));
+        var q_buf_stack: [512]f32 = undefined;
+        var k_buf_stack: [512]f32 = undefined;
+        const q_buf = q_buf_stack[0..self.key_head_dim];
+        const k_buf = k_buf_stack[0..self.key_head_dim];
+
+        // Heads are independent. Finish one head's token stream while its
+        // self.recurrent matrix is hot in L1, instead of cycling through every head's
+        // matrix for each token.
+        for (begin..end) |vh| {
+            const kh = vh / repeat;
+            const offsets = [3]usize{ kh * self.key_head_dim, key_dim + kh * self.key_head_dim, 2 * key_dim + vh * self.value_head_dim };
+            const Filter = @import("../ops/gated_delta_recurrence.zig").CausalFourTap128;
+            var filters: if (fused) [3]Filter else void = undefined;
+            if (fused) for (&filters, offsets) |*filter, c| {
+                const stencil = self.stencil.?;
+                filter.init(stencil.weights[4 * c ..], if (stencil.prior) |prior| prior[4 * c ..] else null);
+            };
+            for (0..self.seq_len) |t| {
+                const row = self.input[t * conv_dim ..][0..conv_dim];
+                var values: if (fused) [3][128]f32 else void = undefined;
+                if (fused) for (&filters, offsets, &values) |*filter, c, *result| {
+                    filter.step(t, row[c..][0..128], result);
+                };
+                const q_src = if (fused) &values[0] else row[offsets[0]..][0..self.key_head_dim];
+                const k_src = if (fused) &values[1] else row[offsets[1]..][0..self.key_head_dim];
+                l2NormInto(q_src, q_buf);
+                l2NormInto(k_src, k_buf);
+                for (q_buf) |*value| value.* *= q_scale;
+
+                const beta = 1.0 / (1.0 + @exp(-self.beta_projection[t * self.value_heads + vh]));
+                const g = -@exp(self.a_log[vh]) * softplus(self.a_projection[t * self.value_heads + vh] + self.dt_bias[vh]);
+                const g_exp = @exp(g);
+                const state_head = self.recurrent[vh * self.key_head_dim * self.value_head_dim ..][0 .. self.key_head_dim * self.value_head_dim];
+                const v_src = if (fused) &values[2] else row[offsets[2]..][0..self.value_head_dim];
+                const out_dst = self.output[t * value_dim + vh * self.value_head_dim ..][0..self.value_head_dim];
+                qwen35DeltaHead(state_head, k_buf, q_buf, v_src, out_dst, g_exp, beta);
+                if (fused) {
+                    const stencil = self.stencil.?;
+                    qwen35RmsNormGatedHost(out_dst, stencil.gate[(t * self.value_heads + vh) * 128 ..][0..128], stencil.norm_weight, stencil.eps, 1, 1, 128);
+                }
+            }
+        }
+    }
+};
+
+const qwen35DeltaHead = @import("../ops/gated_delta_recurrence.zig").head;
+
+test "four-tap gated delta head streams match materialized prefill and continuation" {
+    const alloc = std.testing.allocator;
+    const heads = 3;
+    const dim = 128;
+    const channels = 3 * heads * dim;
+    const rows = 67;
+    const mixed = try alloc.alloc(f32, rows * channels);
+    defer alloc.free(mixed);
+    const filtered = try alloc.alloc(f32, mixed.len);
+    defer alloc.free(filtered);
+    const gate = try alloc.alloc(f32, rows * heads * dim);
+    defer alloc.free(gate);
+    const expected = try alloc.alloc(f32, gate.len);
+    defer alloc.free(expected);
+    const actual = try alloc.alloc(f32, gate.len);
+    defer alloc.free(actual);
+    const state = try alloc.alloc(f32, heads * dim * dim);
+    defer alloc.free(state);
+    const reference = try alloc.alloc(f32, state.len);
+    defer alloc.free(reference);
+    var history: [4 * channels]f32 = undefined;
+    var reference_history: [4 * channels]f32 = undefined;
+    var weights: [4 * channels]f32 = undefined;
+    var norm: [dim]f32 = undefined;
+    var beta: [rows * heads]f32 = undefined;
+    var a: [rows * heads]f32 = undefined;
+    const log = [_]f32{ -1, 0.3, -0.1 };
+    const bias = [_]f32{ -0.2, 0, 0.5 };
+    var rng = std.Random.DefaultPrng.init(297);
+    for ([_][]f32{ &weights, &norm, &beta, &a, gate, mixed }) |slice|
+        for (slice) |*v| {
+            v.* = rng.random().float(f32) - 0.5;
+        };
+    for ([_]usize{ 1, 67, 3, 65 }, 0..) |len, i| {
+        const initialized = i != 0;
+        const input = mixed[0 .. len * channels];
+        const conv = filtered[0..input.len];
+        const out = actual[0 .. len * heads * dim];
+        const want = expected[0..out.len];
+        const controls = len * heads;
+        try qwen35CausalDepthwiseConv1d(input, &weights, &reference_history, initialized, conv, len, channels, 4);
+        try qwen35RecurrentGatedDeltaRuleHost(null, conv, beta[0..controls], a[0..controls], &log, &bias, reference, initialized, want, len, heads, heads, dim, dim, null);
+        qwen35RmsNormGatedHost(want, gate, &norm, 1e-6, len, heads, dim);
+        try qwen35RecurrentGatedDeltaRuleHost(std.testing.io, input, beta[0..controls], a[0..controls], &log, &bias, state, initialized, out, len, heads, heads, dim, dim, .{ .weights = &weights, .prior = if (initialized) &history else null, .gate = gate, .norm_weight = &norm, .eps = 1e-6 });
+        updateConvHistory(input, &history, initialized, len, channels, 4);
+        try std.testing.expectEqualSlices(f32, want, out);
+        try std.testing.expectEqualSlices(f32, reference, state);
+        try std.testing.expectEqualSlices(f32, &reference_history, &history);
     }
 }
 
-const qwen35DeltaHead = @import("../ops/gated_delta_recurrence.zig").head;
+test "gated delta parallel head streams preserve prefill and continuation" {
+    const alloc = std.testing.allocator;
+    const rows = 65;
+    const heads = 3;
+    const dim = 128;
+    const channels = (2 + heads) * dim;
+    const mixed = try alloc.alloc(f32, rows * channels);
+    defer alloc.free(mixed);
+    const out = try alloc.alloc(f32, rows * heads * dim);
+    defer alloc.free(out);
+    const expected = try alloc.alloc(f32, out.len);
+    defer alloc.free(expected);
+    const state = try alloc.alloc(f32, heads * dim * dim);
+    defer alloc.free(state);
+    const reference = try alloc.alloc(f32, state.len);
+    defer alloc.free(reference);
+    var random = std.Random.DefaultPrng.init(42);
+    for (mixed) |*v| v.* = random.random().float(f32) - 0.5;
+    var beta: [rows * heads]f32 = undefined;
+    var a: [rows * heads]f32 = undefined;
+    for (&beta, &a) |*b, *x| {
+        b.* = random.random().float(f32);
+        x.* = random.random().float(f32);
+    }
+    const a_log = [_]f32{ -0.7, 0.1, -0.3 };
+    const bias = [_]f32{ 0.2, -0.1, 0.3 };
+    for ([_]bool{ false, true }) |initialized| {
+        try qwen35RecurrentGatedDeltaRuleHost(null, mixed, &beta, &a, &a_log, &bias, reference, initialized, expected, rows, 1, heads, dim, dim, null);
+        try qwen35RecurrentGatedDeltaRuleHost(std.testing.io, mixed, &beta, &a, &a_log, &bias, state, initialized, out, rows, 1, heads, dim, dim, null);
+        try std.testing.expectEqualSlices(f32, expected, out);
+        try std.testing.expectEqualSlices(f32, reference, state);
+    }
+}
 
 test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and reset without readbacks" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
@@ -10163,7 +10402,7 @@ test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and rese
     const recurrent = try a.alloc(f32, value_heads * dim * dim);
     defer a.free(recurrent);
     try qwen35CausalDepthwiseConv1d(&mixed, &conv_weight, null, false, &conv, seq, channels, 4);
-    try qwen35RecurrentGatedDeltaRuleHost(&conv, &beta, &ap, &alog, &dt, recurrent, false, &expected, seq, key_heads, value_heads, dim, dim);
+    try qwen35RecurrentGatedDeltaRuleHost(null, &conv, &beta, &ap, &alog, &dt, recurrent, false, &expected, seq, key_heads, value_heads, dim, dim, null);
     qwen35RmsNormGatedHost(&expected, &z, &norm_weight, 1e-6, seq, value_heads, dim);
     const cw = try cb.fromFloat32(&conv_weight);
     defer cb.free(cw);
@@ -10464,6 +10703,7 @@ test "qwen3.5 recurrent gated delta rule updates state" {
     var output = @as([2]f32, @splat(0));
 
     try qwen35RecurrentGatedDeltaRuleHost(
+        null,
         &conv_out,
         &beta,
         &a_proj,
@@ -10477,6 +10717,7 @@ test "qwen3.5 recurrent gated delta rule updates state" {
         1,
         1,
         1,
+        null,
     );
 
     try std.testing.expectApproxEqAbs(@as(f32, 2), output[0], 1e-4);
@@ -15800,7 +16041,7 @@ test "LightOnOCR3 CUDA recurrent core preserves continuation reset and device re
             const expected = try a.alloc(f32, seq * width);
             defer a.free(expected);
             try qwen35CausalDepthwiseConv1d(mixed, &cw, host_history, initialized, conv, seq, channels, 4);
-            try qwen35RecurrentGatedDeltaRuleHost(conv, beta, ap, &alog, &dt, host_state, initialized, expected, seq, kh, vh, 128, 128);
+            try qwen35RecurrentGatedDeltaRuleHost(null, conv, beta, ap, &alog, &dt, host_state, initialized, expected, seq, kh, vh, 128, 128, null);
             qwen35RmsNormGatedHost(expected, gate, &nw, 1e-6, seq, vh, 128);
             const dx = try cb.fromFloat32Shape(mixed, &.{ @intCast(seq), channels });
             defer cb.free(dx);

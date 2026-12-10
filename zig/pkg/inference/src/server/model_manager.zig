@@ -7226,17 +7226,31 @@ test "admission eviction only selects leases that relieve the rejected constrain
 
 const estimateModelArtifactBytes = load_plan.estimateModelArtifactBytes;
 
-/// A multimodal projector is opened, mapped, and consumed by an individual
-/// generation request; it is not part of the decoder session's retained
-/// residency. Charge its mapped artifact to the request that owns that mapping.
-/// Integrated vision weights are already resident, but their request scratch
-/// must still be reserved even when there is no separate projector artifact.
+/// Charge request-owned projector mappings and vision intermediates. The
+/// native LightOnOCR GGUF projector shares decoded weights through its model
+/// lease, so only its intermediates are charged here.
 pub fn projectorRunAdmissionAmounts(
     man: manifest_mod.ModelManifest,
+    session: backends.Session,
     backend: runtime.kv.pool.BackendKind,
     media: generation.NativeGenerationMediaAdmission,
 ) !runtime.tier.memory.AdmissionAmounts {
-    const bytes = if (man.gguf_projector_path) |path| std.math.cast(
+    const projector = session_factory.getSessionProjector(session);
+    var amounts = try projectorRunAdmissionAmountsForOwnership(man, projector != null, backend, media);
+    if (projector) |shared| {
+        amounts.host_scratch_bytes = std.math.add(usize, amounts.host_scratch_bytes, shared.request_host_scratch) catch return error.ResourceLimitExceeded;
+    }
+    return amounts;
+}
+
+fn projectorRunAdmissionAmountsForOwnership(
+    man: manifest_mod.ModelManifest,
+    session_owns_projector: bool,
+    backend: runtime.kv.pool.BackendKind,
+    media: generation.NativeGenerationMediaAdmission,
+) !runtime.tier.memory.AdmissionAmounts {
+    const request_path = if (session_owns_projector) null else man.gguf_projector_path;
+    const bytes = if (request_path) |path| std.math.cast(
         usize,
         try c_file.fileSize(man.allocator, path),
     ) orelse return error.ResourceLimitExceeded else 0;
@@ -10055,11 +10069,11 @@ test "projector residency follows its request-scoped lifecycle" {
         decoder_bytes,
         try estimateModelArtifactBytes(man),
     );
-    const request = try projectorRunAdmissionAmounts(man, .native, .{});
+    const request = try projectorRunAdmissionAmountsForOwnership(man, false, .native, .{});
     try std.testing.expectEqual(projector_bytes, request.host_weight_bytes);
     try std.testing.expectEqual(projector_bytes, request.hostTotalBytes());
 
-    const metal_request = try projectorRunAdmissionAmounts(man, .metal, .{
+    const metal_request = try projectorRunAdmissionAmountsForOwnership(man, false, .metal, .{
         .host_scratch_bytes = 32,
         .backend_scratch_bytes = 64,
     });
@@ -10091,7 +10105,7 @@ test "LightOnOCR3 integrated vision scratch is admitted without charging residen
     };
     const scratch = try std.math.add(usize, media.host_scratch_bytes, media.backend_scratch_bytes);
     inline for (.{ runtime.kv.pool.BackendKind.native, .metal, .cuda }) |backend| {
-        const amounts = try projectorRunAdmissionAmounts(man, backend, media);
+        const amounts = try projectorRunAdmissionAmountsForOwnership(man, false, backend, media);
         try std.testing.expectEqual(@as(usize, 0), amounts.host_weight_bytes);
         try std.testing.expectEqual(@as(usize, 0), amounts.backend_weight_bytes);
         try std.testing.expectEqual(if (backend == .native) scratch else media.host_scratch_bytes, amounts.host_scratch_bytes);
@@ -10108,6 +10122,32 @@ test "LightOnOCR3 integrated vision scratch is admitted without charging residen
         lease.release();
         try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, controller.snapshot());
     }
+}
+
+test "LightOnOCR3 native GGUF projector admission charges shared weights to the model lease" {
+    const allocator = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try writeTinyGgufForModelManagerTest(dir.dir, allocator, "mmproj.gguf", &.{}, .{ .known = .F16 });
+    var man = manifest_mod.ModelManifest{
+        .allocator = allocator,
+        .model_type = .generator,
+        .config_model_arch = try allocator.dupe(u8, "qwen3_5"),
+    };
+    defer man.deinit();
+    man.capabilities = try allocator.dupe([]const u8, &.{try allocator.dupe(u8, "lightonocr3")});
+    man.gguf_path = try allocator.dupe(u8, "model.gguf");
+    man.gguf_projector_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &dir.sub_path, "mmproj.gguf" });
+    const mapped_bytes = try c_file.fileSize(allocator, man.gguf_projector_path.?);
+    const uncached = try projectorRunAdmissionAmountsForOwnership(man, false, .native, .{});
+    try std.testing.expectEqual(@as(usize, @intCast(mapped_bytes)), uncached.host_weight_bytes);
+    const amounts = try projectorRunAdmissionAmountsForOwnership(man, true, .native, .{ .host_scratch_bytes = 32, .backend_scratch_bytes = 64 });
+    const expanded = 2 * @sizeOf(f32);
+    try std.testing.expectEqual(@as(usize, 0), amounts.host_weight_bytes);
+    try std.testing.expectEqual(@as(usize, 32 + 64), amounts.host_scratch_bytes);
+    const model = try withNativeAuxiliaryAdmission(man, .native, .{ .peak = .{}, .resident = .{} });
+    try std.testing.expectEqual(@as(usize, expanded), model.resident.host_weight_bytes);
+    try std.testing.expectEqual(@as(usize, @intCast(mapped_bytes)) + 2 * expanded, model.peak.host_weight_bytes);
 }
 
 test "onnx admission separates encoded staging from completed residency" {

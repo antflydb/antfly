@@ -208,6 +208,9 @@ pub const TableApi = struct {
         QueryEmbeddingInputTooLarge,
         EmbeddingIndexNotFound,
         QueryIndexNotFound,
+        SemanticIndexRequired,
+        AmbiguousSemanticIndex,
+        AmbiguousTextIndex,
         QueryEmbeddingOverloaded,
         EmbedRateLimited,
         EmbedTransientFailure,
@@ -993,6 +996,35 @@ pub fn queryIndexNotFoundOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse 
     return .{
         .status = 404,
         .body = try std.json.Stringify.valueAlloc(alloc, .{ .code = "index_not_found", .message = message, .index = name, .retryable = false }, .{}),
+        .json = true,
+    };
+}
+
+/// 400 `semantic_index_required`: no embedding index on the table can serve
+/// a semantic retriever that names none.
+pub fn semanticIndexRequiredOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    return queryDependencyErrorOwnedResponse(alloc, 400, "semantic_index_required", "no embedding index on this table can serve the semantic retriever; name one with index", false);
+}
+
+/// 400 `ambiguous_text_index`: a text retriever without `index` on a table
+/// with several full-text indexes and none active; name one.
+pub fn ambiguousTextIndexOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    return candidatesResponse(alloc, "ambiguous_text_index", "several full-text indexes match");
+}
+
+/// 400 `ambiguous_semantic_index` listing the indexes a semantic retriever
+/// without `index` could use. Name one; Antfly never guesses between them.
+pub fn ambiguousSemanticIndexOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    return candidatesResponse(alloc, "ambiguous_semantic_index", "several embedding indexes match");
+}
+
+fn candidatesResponse(alloc: std.mem.Allocator, code: []const u8, lead: []const u8) !OwnedResponse {
+    const candidates = query_request_diagnostics.indexCandidates();
+    const message = try std.fmt.allocPrint(alloc, "{s}; name one with index", .{lead});
+    defer alloc.free(message);
+    return .{
+        .status = 400,
+        .body = try std.json.Stringify.valueAlloc(alloc, .{ .code = code, .message = message, .candidates = candidates, .retryable = false }, .{}),
         .json = true,
     };
 }
@@ -2181,6 +2213,9 @@ pub fn handleTableQueryRequest(
                 return try queryDependencyErrorOwnedResponse(alloc, 422, "embedding_index_not_found", "embedding index not found", false);
             },
             error.QueryIndexNotFound => return try queryIndexNotFoundOwnedResponse(alloc),
+            error.SemanticIndexRequired => return try semanticIndexRequiredOwnedResponse(alloc),
+            error.AmbiguousSemanticIndex => return try ambiguousSemanticIndexOwnedResponse(alloc),
+            error.AmbiguousTextIndex => return try ambiguousTextIndexOwnedResponse(alloc),
             error.QueryEmbeddingOverloaded => {
                 return try queryDependencyErrorOwnedResponse(alloc, 429, "query_embedding_overloaded", "query embedding overloaded", true);
             },
