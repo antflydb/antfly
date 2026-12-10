@@ -412,23 +412,25 @@ function whisperInfo() {
   };
 }
 
-test("transcription selects the Whisper loader and preserves binary audio and empty text", async () => {
+test("transcription selects the Whisper loader and preserves binary audio, prompt, and empty text", async () => {
   whisperInfo();
   inferenceFixture.load = () => assert.fail("Whisper must not enter the extraction loader");
   inferenceFixture.run = () => assert.fail("Binary audio must not enter extraction JSON");
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   const states = [];
   client.subscribe((state) => states.push(state.operation));
   const model = await client.loadModel(bundle(), { backend: "wasm" });
   assert.equal(model.family, "whisper");
   assert.deepEqual(model.execution.tasks, ["transcribe"]);
   const audio = new Uint8Array([1, 2, 3]);
+  const prompt = "Glossary: Antfly, GLiNER.";
   inferenceFixture.transcribe = async (request) => {
     assert.equal(request.audio, audio);
     assert.equal(request.max_tokens, 8);
+    assert.equal(request.prompt, prompt);
     return { text: "" }; // EOS before the first text token is a valid transcript.
   };
-  assert.deepEqual((await client.transcribe({ audio, max_tokens: 8 })).value, { text: "" });
+  assert.deepEqual((await client.transcribe({ audio, max_tokens: 8, prompt })).value, { text: "" });
   assert(states.includes("transcribe"));
   await assert.rejects(client.extract(request), code("UNSUPPORTED_TASK"));
   assert.equal(client.state.status, "ready");
@@ -436,7 +438,7 @@ test("transcription selects the Whisper loader and preserves binary audio and em
 });
 
 test("non-Whisper models reject transcription without losing the loaded model", async () => {
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   const model = await client.loadModel(bundle());
   await assert.rejects(client.transcribe({ audio: new Blob(["audio"]) }), code("UNSUPPORTED_TASK"));
   assert.equal(client.model, model);
@@ -446,10 +448,11 @@ test("non-Whisper models reject transcription without losing the loaded model", 
 
 test("transcription shares concurrency, abort and automatic reload lifecycle", async () => {
   whisperInfo();
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   const files = bundle();
   await client.loadModel(files, { backend: "wasm" });
-  const entered = deferred(), finish = deferred();
+  const entered = deferred(),
+    finish = deferred();
   inferenceFixture.transcribe = async () => {
     entered.resolve();
     await finish.promise;
@@ -474,11 +477,13 @@ test("transcription shares concurrency, abort and automatic reload lifecycle", a
 
 test("transcription request errors retain the model and traps invalidate it with their cause", async () => {
   whisperInfo();
-  const client = new InferenceClient(assets);
+  const client = new Inference(assets);
   await client.loadModel(bundle(), { backend: "wasm" });
   const model = client.model;
   const invalid = new Error("Audio could not be decoded");
-  inferenceFixture.transcribe = async () => { throw invalid; };
+  inferenceFixture.transcribe = async () => {
+    throw invalid;
+  };
   await assert.rejects(client.transcribe({ audio: new Blob(["bad"]) }), (error) => {
     assert.equal(error.code, "INVALID_REQUEST");
     assert.equal(error.cause, invalid);
@@ -486,7 +491,9 @@ test("transcription request errors retain the model and traps invalidate it with
   });
   assert.equal(client.model, model);
   const trap = new WebAssembly.RuntimeError("unreachable");
-  inferenceFixture.transcribe = async () => { throw trap; };
+  inferenceFixture.transcribe = async () => {
+    throw trap;
+  };
   await assert.rejects(client.transcribe({ audio: new Blob(["audio"]) }), (error) => {
     assert.equal(error.code, "RUNTIME_FAILED");
     assert.equal(error.cause, trap);
@@ -499,7 +506,12 @@ test("transcription request errors retain the model and traps invalidate it with
 
 test("Whisper uses the last decoder row and accepts EOS on the first token", async () => {
   const { selectWhisperToken } = await import("../dist/runtime-assets/runtime/whisper-session.js");
-  const controls = { suppressed: new Set([2]), beginSuppressed: new Set([3]), eos: new Set([1]), timestampStart: 4 };
+  const controls = {
+    suppressed: new Set([2]),
+    beginSuppressed: new Set([3]),
+    eos: new Set([1]),
+    timestampStart: 4,
+  };
   const logits = Float32Array.of(100, 0, 0, 0, 0, 1, 2, 4, 3, 200);
   assert.equal(selectWhisperToken(logits, 5, controls, true), null);
   assert.equal(selectWhisperToken(logits, 5, controls, false), 3);

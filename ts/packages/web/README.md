@@ -126,6 +126,17 @@ The runtime accepts one decodable clip of at most 30 seconds. The default
 budget is 96 new tokens or the remaining model positions, whichever is smaller.
 The response is text only; the model may return an empty transcript.
 
+To bias the transcript toward known names and terms, pass `prompt`, as in
+`client.transcribe({ audio: file, prompt: "Glossary: Antfly, GLiNER, EmbeddingGemma." })`.
+Whisper reads the prompt as text that came before the audio, so earlier
+transcript works too. The runtime reads the last 8,192 UTF-16 code units of the
+prompt and rejects control tokens such as `<|endoftext|>` within that text. It
+keeps up to the last 223 tokens on OpenAI checkpoints. These tokens and the
+`<|startofprev|>` marker reduce the positions available for `max_tokens`.
+A prompt requires a checkpoint that provides that marker.
+A prompt is a hint: it improves spellings the model nearly had, and on silence
+or a very short clip it can make the model invent a sentence.
+
 `inspectModel(files)` reads model configuration sidecars and optional
 `model_manifest.json` without allocating model weights. Extraction and decision
 adapters use the prepared CPU WASM parser in an isolated instance that leaves the
