@@ -233,7 +233,9 @@ def main():
 
         # Existing link-time BLAS must not initialize a second runtime library.
         (out / "options.zig").write_text(
-            "pub const enable_system_blas = true;\npub const enable_runtime_openblas = true;\n"
+            "pub const enable_metal = false;\n"
+            "pub const enable_system_blas = true;\n"
+            "pub const enable_runtime_openblas = true;\n"
         )
         linked = out / "linked.o"
         run([args.cc, "-c", "-fPIC", out / "fixture.c", "-o", linked])
@@ -251,17 +253,20 @@ def main():
                 "-O",
                 "safe",
                 "--dep",
-                "native",
-                "--dep",
-                "inference_linalg",
-                f"-Mroot={out / 'probe.zig'}",
-                "--dep",
                 "build_options",
                 "--dep",
                 "inference_linalg",
-                f"-Mnative={root / 'pkg/inference/src/backends/native.zig'}",
+                "--dep",
+                "antfly_platform",
+                f"-Mroot={root / 'pkg/inference/src/openblas_probe_test.zig'}",
                 f"-Mbuild_options={out / 'options.zig'}",
+                "--dep",
+                "antfly_tile",
                 f"-Minference_linalg={root / 'lib/linalg/src/mod.zig'}",
+                f"-Mantfly_tile={root / 'lib/tile/src/mod.zig'}",
+                f"-Mantfly_platform={root / 'lib/platform/src/root.zig'}",
+                "--test-filter",
+                "OpenBLAS probe:",
                 "--test-no-exec",
                 f"-femit-bin={binary}",
                 *cache,
