@@ -23082,7 +23082,7 @@ pub fn createSessionFromManifestWithCudaOptions(
     }
 
     if (manifest.isQwen4()) {
-        if (backend != .cuda or !manifest.usesGgufWeights() or jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
+        if (backend != .cuda or !manifest.hasQwen4CudaWeights() or jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         return @import("../architectures/qwen4_session.zig").Runtime.load(allocator, manifest);
     }

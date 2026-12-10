@@ -34,6 +34,15 @@ struct PackedWeights {
         return id != 0 ? spilled(id, index % vectors_per_tile) : compact(index);
     }
 
+    // Adaptive tiles use the high descriptor bit for an explicit exponent
+    // base. Zero selects the original fixed base; positive spill IDs name
+    // the raw packets in the same layout as the fixed-base packer.
+    __device__ uint4 adaptive(size_t index) const {
+        const uint32_t id = tiles[index / vectors_per_tile];
+        if (id != 0 && (id >> 31) == 0) return spilled(id, index % vectors_per_tile);
+        return compact(index, id == 0 ? high_exponent_base : id & 127u);
+    }
+
     template<bool Stream = false>
     __device__ uint4 spilled(unsigned id, unsigned vector) const {
         const uint4* packet = spill + (size_t)(id - 1) * vectors_per_tile + vector;
@@ -41,17 +50,17 @@ struct PackedWeights {
     }
 
     template<bool Stream = false>
-    __device__ uint4 compact(size_t index) const {
+    __device__ uint4 compact(size_t index, unsigned base = high_exponent_base) const {
         const uint2 lo = Stream ? __ldcs(low + index) : low[index];
         const uint32_t code = Stream ? __ldcs(high + index) : high[index];
-        const uint32_t first = expand(code);
-        const uint32_t last = expand(code >> 4);
+        const uint32_t first = expand(code, base);
+        const uint32_t last = expand(code >> 4, base);
         return make_uint4(__byte_perm(lo.x, first, 0x5140), __byte_perm(lo.x, first, 0x7362),
                           __byte_perm(lo.y, last, 0x5140), __byte_perm(lo.y, last, 0x7362));
     }
 
-    static __device__ uint32_t expand(uint32_t code) {
-        const uint32_t exponent = (code & 0x07070707u) + high_exponent_base * 0x01010101u;
+    static __device__ uint32_t expand(uint32_t code, unsigned base) {
+        const uint32_t exponent = (code & 0x07070707u) + base * 0x01010101u;
         return exponent | ((code & 0x08080808u) << 4);
     }
 };
@@ -82,7 +91,7 @@ __device__ const uint4* row_input(InputSegments input, unsigned row) {
     return row < input.first_end ? input.first : row < input.second_end ? input.second : input.third;
 }
 
-template<bool Store>
+template<bool Store, bool Adaptive = false>
 __device__ void pack_tiles(const uint4* raw, PackedWeights packed, unsigned tile_count, unsigned* spill_count, unsigned spill_limit,
                            unsigned row_vectors = 0, unsigned lanes = 32) {
     const unsigned tile = blockIdx.x * (blockDim.x / vectors_per_tile) + threadIdx.x / vectors_per_tile;
@@ -91,14 +100,27 @@ __device__ void pack_tiles(const uint4* raw, PackedWeights packed, unsigned tile
     const size_t index = (size_t)tile * vectors_per_tile + lane;
     const uint4 value = raw[index];
     const unsigned words[] = { value.x, value.y, value.z, value.w };
+    unsigned base = high_exponent_base;
+    unsigned lowest = 127, highest = 0;
     bool fits = true;
     #pragma unroll
     for (unsigned word : words) {
         const unsigned a = (word >> 8) & 0x7fu;
         const unsigned b = (word >> 24) & 0x7fu;
         fits &= a - high_exponent_base < 8 && b - high_exponent_base < 8;
+        if constexpr (Adaptive) {
+            lowest = min(lowest, min(a, b));
+            highest = max(highest, max(a, b));
+        }
     }
-    if (__any_sync(0xffffffffu, !fits)) {
+    fits = __all_sync(0xffffffffu, fits);
+    if constexpr (Adaptive) {
+        if (!fits) {
+            base = __reduce_min_sync(0xffffffffu, lowest);
+            fits = __reduce_max_sync(0xffffffffu, highest) - base < 8;
+        }
+    }
+    if (!fits) {
         unsigned id = lane == 0 ? atomicAdd(spill_count, 1) : 0;
         if constexpr (Store) {
             id = __shfl_sync(0xffffffffu, id, 0);
@@ -109,7 +131,7 @@ __device__ void pack_tiles(const uint4* raw, PackedWeights packed, unsigned tile
         return;
     }
     if constexpr (Store) {
-        if (lane == 0) packed.tiles[tile] = 0;
+        if (lane == 0) packed.tiles[tile] = base == high_exponent_base ? 0 : (0x80000000u | base);
         uint2 low = {};
         uint32_t high = 0;
         #pragma unroll
@@ -117,8 +139,8 @@ __device__ void pack_tiles(const uint4* raw, PackedWeights packed, unsigned tile
             const unsigned word = words[i];
             const unsigned a = word >> 8 & 0xffu;
             const unsigned b = word >> 24;
-            const unsigned code_a = ((a & 0x7fu) - high_exponent_base) | ((a & 0x80u) >> 4);
-            const unsigned code_b = ((b & 0x7fu) - high_exponent_base) | ((b & 0x80u) >> 4);
+            const unsigned code_a = ((a & 0x7fu) - base) | ((a & 0x80u) >> 4);
+            const unsigned code_b = ((b & 0x7fu) - base) | ((b & 0x80u) >> 4);
             const unsigned shift = (i % 2) * 16;
             const unsigned lower_bytes = (word & 0xffu) | ((word >> 8) & 0xff00u);
             if (i < 2) low.x |= lower_bytes << shift;
@@ -205,9 +227,142 @@ __device__ void dense_interleaved(__nv_bfloat16* out, Input input, PackedWeights
         if (lane == 0) out[(size_t)item * n + row] = __float2bfloat16_rn(sum);
     }
 }
+// Keep the scalar 256-thread reduction tree for every independent row.
+template<unsigned Rows>
+__device__ void packed_f32_rows_2048(PackedWeights weights, const float* input,
+                                     float* out, unsigned n) {
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid % 32;
+    const unsigned warp = tid / 32;
+    const uint4 packet = weights.adaptive(size_t(blockIdx.x) * 256 + tid);
+    const auto* w = reinterpret_cast<const __nv_bfloat16*>(&packet);
+    __shared__ float partial[Rows][8];
+    #pragma unroll
+    for (unsigned row = 0; row < Rows; ++row) {
+        const auto* in = reinterpret_cast<const float4*>(input + row * 2048 + tid * 8);
+        float sum = 0.f;
+        #pragma unroll
+        for (unsigned h = 0; h < 2; ++h) {
+            const float4 x = in[h];
+            sum = __fmaf_rn(__bfloat162float(w[h * 4]), x.x, sum);
+            sum = __fmaf_rn(__bfloat162float(w[h * 4 + 1]), x.y, sum);
+            sum = __fmaf_rn(__bfloat162float(w[h * 4 + 2]), x.z, sum);
+            sum = __fmaf_rn(__bfloat162float(w[h * 4 + 3]), x.w, sum);
+        }
+        #pragma unroll
+        for (unsigned offset = 16; offset; offset /= 2)
+            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        if (!lane) partial[row][warp] = sum;
+    }
+    __syncthreads();
+    if (warp < Rows) {
+        float sum = lane < 8 ? partial[warp][lane] : 0.f;
+        #pragma unroll
+        for (unsigned offset = 16; offset; offset /= 2)
+            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        if (!lane) out[size_t(warp) * n + blockIdx.x] = sum;
+    }
+}
+// Match the serial SM121 cuBLAS BF16 shared-expert GEMV. Each warp owns one
+// output channel and reuses its matrix values across independent requests.
+// The gate/up GEMV stripes scalars across lanes. Down distributes contiguous
+// 16-value fragments. Both finish with the same descending warp reduction.
+template<unsigned Rows, unsigned Width>
+__device__ void shared_expert_rows(const __nv_bfloat16* weights, const __nv_bfloat16* input,
+                                   float* output, unsigned n) {
+    const unsigned channel = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (channel >= n) return;
+    const unsigned lane = threadIdx.x % 32;
+    const __nv_bfloat16* w = weights + size_t(channel) * Width;
+    float sums[Rows] = {};
+    if constexpr (Width == 2048) {
+        #pragma unroll 4
+        for (unsigned i = lane; i < Width; i += 32) {
+            const float value = __bfloat162float(w[i]);
+            #pragma unroll
+            for (unsigned r = 0; r < Rows; ++r)
+                sums[r] = __fmaf_rn(value, __bfloat162float(input[r * Width + i]), sums[r]);
+        }
+    } else {
+        #pragma unroll
+        for (unsigned half = 0; half < 2; ++half) {
+            const unsigned i = lane * 16 + half * 8;
+            const uint4 packet = *reinterpret_cast<const uint4*>(w + i);
+            const auto* v = reinterpret_cast<const __nv_bfloat16*>(&packet);
+            #pragma unroll
+            for (unsigned r = 0; r < Rows; ++r) {
+                const uint4 a = *reinterpret_cast<const uint4*>(input + r * Width + i);
+                const auto* x = reinterpret_cast<const __nv_bfloat16*>(&a);
+                #pragma unroll
+                for (unsigned j = 0; j < 8; ++j)
+                    sums[r] = __fmaf_rn(__bfloat162float(v[j]), __bfloat162float(x[j]), sums[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {
+        float sum = sums[r];
+        #pragma unroll
+        for (unsigned offset = 16; offset; offset /= 2)
+            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        if (lane == 0) output[r * n + channel] = sum;
+    }
+}
+
+template<unsigned Rows>
+__device__ void shared_expert_width(const __nv_bfloat16* w, const __nv_bfloat16* x,
+                                    float* out, unsigned n, unsigned k) {
+    if (k == 2048) shared_expert_rows<Rows, 2048>(w, x, out, n);
+    else shared_expert_rows<Rows, 512>(w, x, out, n);
+}
 } // namespace antfly_dense_bf16_matvec
 
 using namespace antfly_dense_bf16_matvec;
+
+extern "C" __global__ void antfly_dense_bf16_shared_expert_f32(
+    const __nv_bfloat16* w, const __nv_bfloat16* input, float* out,
+    unsigned n, unsigned k, unsigned rows
+) {
+    switch (rows) {
+    case 2: return shared_expert_width<2>(w, input, out, n, k);
+    case 3: return shared_expert_width<3>(w, input, out, n, k);
+    case 4: return shared_expert_width<4>(w, input, out, n, k);
+    }
+}
+
+// The prefill GEMM consumes the original BF16 bits in row-major order.
+extern "C" __global__ void antfly_unpack_bf16_exponent_tiles(
+    uint2* low, uint32_t* high, uint32_t* tiles, uint4* spill, uint4* raw, unsigned vectors
+) {
+    const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < vectors) raw[index] = PackedWeights{low, high, tiles, spill}.adaptive(index);
+}
+
+extern "C" __global__ void antfly_count_adaptive_bf16_spill_tiles(
+    const uint4* raw, unsigned tiles, unsigned* spill_count
+) {
+    pack_tiles<false, true>(raw, {}, tiles, spill_count, 0);
+}
+
+extern "C" __global__ void antfly_pack_adaptive_bf16_tiles(
+    const uint4* raw, const __grid_constant__ PackedWeights packed, unsigned tiles,
+    unsigned* spill_count, unsigned spill_limit, unsigned row_vectors, unsigned lanes
+) {
+    pack_tiles<true, true>(raw, packed, tiles, spill_count, spill_limit, row_vectors, lanes);
+}
+
+extern "C" __global__ void antfly_dense_packed_bf16_f32_rows_2048(
+    uint2* low, uint32_t* high, uint32_t* tiles, uint4* spill,
+    const float* input, float* out, unsigned n, unsigned rows
+) {
+    const PackedWeights w{low, high, tiles, spill};
+    switch (rows) {
+    case 1: return packed_f32_rows_2048<1>(w, input, out, n);
+    case 2: return packed_f32_rows_2048<2>(w, input, out, n);
+    case 3: return packed_f32_rows_2048<3>(w, input, out, n);
+    case 4: return packed_f32_rows_2048<4>(w, input, out, n);
+    }
+}
 
 extern "C" __global__ void antfly_count_bf16_exponent_spill_tiles(
     const uint4* raw, unsigned tile_count, unsigned* spill_count

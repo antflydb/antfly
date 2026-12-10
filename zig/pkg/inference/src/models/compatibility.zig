@@ -195,8 +195,9 @@ fn assessWithRuntimeFacts(
     }
 
     if (man.isQwen4()) {
-        if (man.model_type != .generator or !man.usesGgufWeights() or !@import("build_options").enable_cuda or !std.mem.eql(u8, architecture, "qwen4exp"))
-            return makeIncompatible(architecture, .unsupported_backend, "Qwen4 text generation requires the qualified GB10 CUDA GGUF");
+        const supported = if (man.usesGgufWeights()) std.mem.eql(u8, architecture, "qwen4exp") else std.mem.eql(u8, architecture, "qwen4_moe") and @import("../architectures/qwen4_nvfp4.zig").matchesRelease(man.allocator, man);
+        if (man.model_type != .generator or !@import("build_options").enable_cuda or !supported)
+            return makeIncompatible(architecture, .unsupported_backend, "Qwen4 text generation requires the qualified Q4_K_M GGUF or sharded ModelOpt NVFP4 checkpoint on GB10");
         return makeCompatible(architecture, "Qwen4 native CUDA text generation");
     }
 

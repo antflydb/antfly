@@ -54,7 +54,7 @@ pub fn artifactCandidateForBackend(
     backend: backends.BackendType,
 ) ?ArtifactCandidateKind {
     if (man.isDiffusionGemmaGguf() and backend != .metal and backend != .cuda) return null;
-    if (man.isQwen4() and (backend != .cuda or !man.usesGgufWeights())) return null;
+    if (man.isQwen4() and (backend != .cuda or !man.hasQwen4CudaWeights())) return null;
     if (man.isInkling2() and backend != .metal and (backend != .cuda or man.usesGgufWeights())) return null;
     if (backend == .wasm) return if (man.onnx_path != null) .onnx else null;
     if (man.nativeWeightArtifactKind()) |artifact| {
@@ -521,14 +521,16 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
     if (assessment.level == .incompatible) return summaryFromAssessment(assessment);
     if (man.isQwen4()) {
         const qwen = @import("../architectures/qwen4_graph.zig");
-        if (backend != .cuda or candidate != .gguf or manifestRequiresInput(man, "image") or manifestRequiresInput(man, "audio") or manifestRequiresInput(man, "video"))
-            return .{ .level = .incompatible, .code = .unsupported_backend, .message = "Qwen4 CUDA supports text generation from GGUF on GB10" };
-        var mapped = try c_file.MmapRegion.init(allocator, man.gguf_path.?);
-        mapped.preserveFileCacheOnDeinit();
-        defer mapped.deinit();
-        if (!qwen.matchesRelease(mapped.data.len, mapped.data[0..@min(qwen.header_bytes, mapped.data.len)]))
-            return .{ .level = .incompatible, .code = .artifact_unreadable, .message = "Qwen4 CUDA requires the qualified Qwen4-35B-A3B Q4_K_M checkpoint" };
-        return summaryFromAssessment(assessment);
+        if (backend != .cuda or manifestRequiresInput(man, "image") or manifestRequiresInput(man, "audio") or manifestRequiresInput(man, "video"))
+            return .{ .level = .incompatible, .code = .unsupported_backend, .message = "Qwen4 CUDA supports text generation on GB10" };
+        if (candidate == .gguf) {
+            var mapped = try c_file.MmapRegion.init(allocator, man.gguf_path.?);
+            mapped.preserveFileCacheOnDeinit();
+            defer mapped.deinit();
+            if (!qwen.matchesRelease(mapped.data.len, mapped.data[0..@min(qwen.header_bytes, mapped.data.len)]))
+                return .{ .level = .incompatible, .code = .artifact_unreadable, .message = "Qwen4 CUDA requires the qualified Qwen4-35B-A3B Q4_K_M checkpoint" };
+            return summaryFromAssessment(assessment);
+        }
     }
     if (candidate == .gguf and man.isInkling2()) {
         const requires_image = manifestRequiresInput(man, "image");
@@ -628,7 +630,7 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
             man.safetensors_path,
             man.safetensors_index_path,
             control,
-            if (man.isInkling2()) @import("../architectures/inkling2_checkpoint.zig").header_options else .{},
+            if (man.isInkling2() or man.isQwen4()) .{ .allow_e4m3fn = true } else .{},
         ) catch |err| {
             if (err == error.OutOfMemory or err == error.Timeout or err == error.Canceled or err == error.Cancelled) return err;
             return .{
