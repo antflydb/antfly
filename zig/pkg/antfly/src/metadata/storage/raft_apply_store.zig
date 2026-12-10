@@ -26916,32 +26916,57 @@ pub const RaftApplyStore = struct {
         }
     }
 
+    const NativeRetirementScope = struct {
+        route: native_birth.Retirement.Route,
+        plan: native_readiness.Plan,
+    };
+
+    fn nativePrimaryRetirementScopeTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, data_group: u64) !?NativeRetirementScope {
+        if (!group_ids.isDataGroupId(data_group)) return error.InvalidNativePrimaryReadiness;
+        var key: [256]u8 = undefined;
+        const raw = (try stagingGet(txn, try native_birth.groupKey(&key, group, data_group))) orelse return null;
+        const shard = try std.json.parseFromSliceLeaky(native_birth.Shard, a, raw, .{});
+        const header = try nativePrimaryHeader(a, txn, group, shard.table_id);
+        const publication = (try nativePrimaryPublicationTxn(txn, group, header)) orelse return null;
+        if (!try nativePrimaryRetirementTxn(txn, group, publication)) return null;
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_primary_retirement_version);
+        const admitted = try self.nativePrimaryAdmittedRouteTxn(a, txn, group, header, publication, data_group);
+        return .{
+            .route = .{ .point = admitted.point, .intent = native_birth.Retirement.intent(header.authority, publication) },
+            .plan = admitted.plan,
+        };
+    }
+
     /// Only a committed intent grants access to this route. Keep the writer
     /// cut readable so a restarted voter can still apply and prove its fence.
     pub fn nativePrimaryRetirementRouteJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
-        if (!group_ids.isDataGroupId(data_group)) return error.InvalidNativePrimaryReadiness;
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
-        const a = arena.allocator();
-        var key: [256]u8 = undefined;
-        const result: ?native_birth.Retirement.Route = observed: {
-            const raw = (try stagingGet(&txn, try native_birth.groupKey(&key, group, data_group))) orelse break :observed null;
-            const shard = try std.json.parseFromSliceLeaky(native_birth.Shard, a, raw, .{});
-            const header = try nativePrimaryHeader(a, &txn, group, shard.table_id);
-            const publication = (try nativePrimaryPublicationTxn(&txn, group, header)) orelse break :observed null;
-            if (!try nativePrimaryRetirementTxn(&txn, group, publication)) break :observed null;
-            _ = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.native_primary_retirement_version);
-            break :observed .{
-                .point = try self.nativePrimaryAdmittedRouteTxn(a, &txn, group, header, publication, data_group),
-                .intent = native_birth.Retirement.intent(header.authority, publication),
-            };
-        };
-        const bytes = try std.json.Stringify.valueAlloc(alloc, result, .{});
+        const scope = try self.nativePrimaryRetirementScopeTxn(arena.allocator(), &txn, group, data_group);
+        const bytes = try std.json.Stringify.valueAlloc(alloc, if (scope) |value| @as(?native_birth.Retirement.Route, value.route) else null, .{});
         errdefer alloc.free(bytes);
         if (bytes.len > native_birth.Retirement.Route.max_encoded_bytes) return error.CatalogCommandTooLarge;
         return bytes;
+    }
+
+    /// Check every voter's signatures against the same current enrollment
+    /// and retirement cut. A receipt from someone outside that cut, or
+    /// signed for another intent or another challenge, cannot qualify it.
+    pub fn verifyNativePrimaryRetirementSupport(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, proof: native_readiness.RetirementSupport) !void {
+        try proof.validate();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scope = (try self.nativePrimaryRetirementScopeTxn(arena.allocator(), &txn, group, proof.data_group)) orelse return error.CatalogGenerationChanged;
+        if (!std.crypto.timing_safe.eql([32]u8, scope.route.intent, proof.binding.intent))
+            return error.CatalogGenerationChanged;
+        const position = proof.binding.mount.position;
+        if (position.term < scope.route.point.mounted.term or position.index < scope.route.point.mounted.index)
+            return error.CatalogGenerationChanged;
+        try scope.plan.verifyRetirementSupport(a, &txn, proof);
     }
 
     fn publishNativePrimaryRoutesTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, publication: native_birth.Publication, mode: NativePrimaryAdmissionMode) !void {
@@ -27012,10 +27037,10 @@ pub const RaftApplyStore = struct {
         const ordinal = try tables.initialShardForKey(header.table.min_ranges, row_key);
         const data_group = try tables.deriveInitialRangeGroupIdForGeneration(table_name, ordinal, header.table.min_ranges, header.transition_generation);
         if (try nativePrimaryRetirementTxn(txn, group, publication)) return null;
-        return try self.nativePrimaryAdmittedRouteTxn(a, txn, group, header, publication, data_group);
+        return (try self.nativePrimaryAdmittedRouteTxn(a, txn, group, header, publication, data_group)).point;
     }
 
-    fn nativePrimaryAdmittedRouteTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, header: native_birth.Header, publication: native_birth.Publication, data_group: u64) !native_birth.PointRoute {
+    fn nativePrimaryAdmittedRouteTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, header: native_birth.Header, publication: native_birth.Publication, data_group: u64) !struct { point: native_birth.PointRoute, plan: native_readiness.Plan } {
         var key: [256]u8 = undefined;
         const admitted = (try stagingGet(txn, try native_readiness.key(&key, group, data_group))) orelse return error.StorageOwnerAdmissionPending;
         var cut = (try self.nativePrimaryBirthCutTxn(a, txn, group, data_group)) orelse return error.InvalidCatalogRecord;
@@ -27030,7 +27055,10 @@ pub const RaftApplyStore = struct {
                 .api_url = if (managed_cohort.Candidate.validUrl(store.api_url)) store.api_url else null,
             };
         }
-        return .{ .publication = publication, .authority = header.authority, .group_id = data_group, .range_id = cut.range.range_id, .plan = plan.digest, .mounted = mount.position, .endpoints = endpoints };
+        return .{
+            .point = .{ .publication = publication, .authority = header.authority, .group_id = data_group, .range_id = cut.range.range_id, .plan = plan.digest, .mounted = mount.position, .endpoints = endpoints },
+            .plan = plan,
+        };
     }
 
     fn nativePrimaryBirthStatusTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, header: native_birth.Header, stage: enum { prepared, mounted }) !native_readiness.TableStatus {
@@ -67862,6 +67890,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     mounted.binding = binding;
     mounted_receipts[0].mldsa87[0] ^= 1;
     try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryMount(a, group, binding.nonce, mounted));
+    mounted_receipts[0].mldsa87[0] ^= 1;
 
     const admitted_bytes = try source.nativePrimaryWriterCutJson(a, group, first_private_group);
     const preparation_only = try source.nativePrimaryPreparationCutJson(a, group, first_private_group);
@@ -67873,7 +67902,6 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectEqualSlices(u64, private_pending.pending_groups[1..], private_partial.pending_groups);
     try std.testing.expect(private_partial.plan == null);
 
-    mounted_receipts[0].mldsa87[0] ^= 1;
     const mounted_bytes = try std.json.Stringify.valueAlloc(a, mounted, .{});
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.nativePrimaryMountControl(group, mounted_bytes, false));
     upgraded.version = topology_protocol.native_primary_mount_version;
@@ -68123,6 +68151,45 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         try std.testing.expectEqual(native_birth.Retirement.intent(reserve.authority, publication), retiring.intent);
         try std.testing.expectEqual(nodes.len, retiring.point.endpoints.len);
     }
+    const retirement_scope = (try std.json.parseFromSliceLeaky(?native_birth.Retirement.Route, a, retiring_low, .{})) orelse return error.TestUnexpectedResult;
+    const support_binding: native_readiness.RetirementSupportBinding = .{
+        .intent = retirement_scope.intent,
+        .mount = binding,
+    };
+    var support_receipts: [nodes.len]native_readiness.Receipt = undefined;
+    for (private_plan.members, &support_receipts) |member, *receipt| {
+        const ordinal = std.mem.indexOfScalar(u64, &nodes, member.node_id).?;
+        receipt.* = try private_plan.signRetirementSupport(member.node_id, member.store_id, roots[ordinal], &pq_roots[ordinal], support_binding);
+    }
+    const support: native_readiness.RetirementSupport = .{
+        .data_group = first_private_group,
+        .plan = private_plan.digest,
+        .binding = support_binding,
+        .receipts = &support_receipts,
+    };
+    try source.verifyNativePrimaryRetirementSupport(a, group, support);
+    var altered = support;
+    altered.receipts = support_receipts[0 .. nodes.len - 1];
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementSupport(a, group, altered));
+    altered.receipts = &mounted_receipts;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementSupport(a, group, altered));
+    altered = support;
+    altered.binding.mount.nonce[0] ^= 1;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementSupport(a, group, altered));
+    altered = support;
+    altered.binding.intent[0] ^= 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, source.verifyNativePrimaryRetirementSupport(a, group, altered));
+    var wrong_pq_signature = support_receipts;
+    wrong_pq_signature[0].mldsa87[0] = if (wrong_pq_signature[0].mldsa87[0] == 'A') 'B' else 'A';
+    altered = support;
+    altered.receipts = &wrong_pq_signature;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementSupport(a, group, altered));
+    var duplicate = support_receipts;
+    duplicate[1] = duplicate[0];
+    altered = support;
+    altered.receipts = &duplicate;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementSupport(a, group, altered));
+
     const retirement_image = try source.snapshotBuilder().buildSnapshot(a, group);
     {
         const rows = try decodeMetadataSnapshotAlloc(a, retirement_image);
@@ -68144,6 +68211,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     defer retiring_store.deinit();
     try std.testing.expect(try retiring_store.snapshotBuilder().installSnapshot(a, group, 15, retirement_image));
     try retiring_store.nativePrimaryRetirementControl(group, publication, true);
+    try retiring_store.verifyNativePrimaryRetirementSupport(a, group, support);
     try std.testing.expectEqualStrings("null", try retiring_store.nativePrimaryPointRouteJson(a, group, low));
     try std.testing.expectEqualStrings(retiring_low, try retiring_store.nativePrimaryRetirementRouteJson(a, group, first_private_group));
     try std.testing.expectEqualStrings(retiring_high, try retiring_store.nativePrimaryRetirementRouteJson(a, group, second_group));

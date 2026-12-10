@@ -1573,17 +1573,34 @@ pub const Replica = struct {
         return plan.signPrepared(node.node_id, node.store_id, signer.root, &signer.pq);
     }
 
-    pub fn signNativeMount(self: *const Replica, a: std.mem.Allocator, io: std.Io, node: Node, request: native_readiness.MountRequest, position: native_readiness.MountPosition) !native_readiness.MountReceipt {
+    fn nativeProofPlan(self: *const Replica, node: Node, selected: native_readiness.PrepareRequest) !*const native_readiness.Plan {
         const writer = if (self.native_writer) |*value| value else return error.StorageOwnerAdmissionPending;
-        const selected = request.placement;
         if (selected.data_group != self.placement.record.group_id or selected.node_id != node.node_id or
             selected.store_id != node.store_id or !std.crypto.timing_safe.eql(native_readiness.Digest, selected.plan, writer.plan.digest))
             return error.InvalidNativePrimaryReadiness;
+        return &writer.plan;
+    }
+
+    pub fn signNativeRetirementSupport(self: *const Replica, a: std.mem.Allocator, io: std.Io, node: Node, request: native_readiness.RetirementSupportRequest, position: native_readiness.MountPosition) !native_readiness.MountReceipt {
+        const plan = try self.nativeProofPlan(node, request.placement);
         var signer = try NativeReadinessSigner.load(a, io, node);
         defer signer.deinit();
         return .{
             .position = position,
-            .proof = try writer.plan.signMounted(node.node_id, node.store_id, signer.root, &signer.pq, .{ .nonce = request.nonce, .position = position }),
+            .proof = try plan.signRetirementSupport(node.node_id, node.store_id, signer.root, &signer.pq, .{
+                .intent = request.intent,
+                .mount = .{ .nonce = request.nonce, .position = position },
+            }),
+        };
+    }
+
+    pub fn signNativeMount(self: *const Replica, a: std.mem.Allocator, io: std.Io, node: Node, request: native_readiness.MountRequest, position: native_readiness.MountPosition) !native_readiness.MountReceipt {
+        const plan = try self.nativeProofPlan(node, request.placement);
+        var signer = try NativeReadinessSigner.load(a, io, node);
+        defer signer.deinit();
+        return .{
+            .position = position,
+            .proof = try plan.signMounted(node.node_id, node.store_id, signer.root, &signer.pq, .{ .nonce = request.nonce, .position = position }),
         };
     }
 

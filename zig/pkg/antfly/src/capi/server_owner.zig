@@ -3198,6 +3198,10 @@ pub fn metadataApplyStoreProjection(
                     };
                     break :blk metadataProjectionJson(alloc, out_json, true);
                 },
+                .native_primary_verify_retirement_support => |proof| {
+                    handle.store.verifyNativePrimaryRetirementSupport(a, group_id, proof) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, true);
+                },
                 .native_primary_retirement_route => |data_group| {
                     const value = handle.store.nativePrimaryRetirementRouteJson(a, group_id, data_group) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);

@@ -5551,6 +5551,37 @@ pub fn beginNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, inpu
     return std.json.Stringify.valueAlloc(a, publication, .{});
 }
 
+/// Collect capability evidence without submitting a data fence. The two
+/// linearizable cuts bracket collection and keep it on one current roster.
+pub fn qualifyNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, data_group: u64) !@import("native_primary_readiness.zig").RetirementSupport {
+    if (!input.setting_admin) return error.Forbidden;
+    const coordinator = @import("managed_cohort_coordinator.zig");
+    const context = try coordinator.setupDeadline(input);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const bytes = try store.nativePrimaryRetirementRouteJson(a, service.metadata_group_id, data_group);
+    defer a.free(bytes);
+    const route = try std.json.parseFromSlice(?@import("native_primary_birth.zig").Retirement.Route, a, bytes, .{});
+    defer route.deinit();
+    const scope = route.value orelse return error.CatalogGenerationChanged;
+    if (scope.point.group_id != data_group) return error.CatalogGenerationChanged;
+
+    var local: ?CohortHttp = null;
+    defer if (local) |*executor| executor.deinit();
+    const transport: coordinator.ReplicaTransport = .{
+        .executor = try managedCohortHttpExecutor(service, &local),
+        .secret = service.internal_service_secret,
+        .issuer = service.internal_service_issuer,
+    };
+    var nonce: [32]u8 = undefined;
+    try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
+    const proof = try @import("native_primary_coordinator.zig").collectRetirementSupport(a, context, transport, scope, nonce);
+    errdefer a.free(proof.receipts);
+    try service.ensureLinearizableReadWithContext(context);
+    try store.verifyNativePrimaryRetirementSupport(a, service.metadata_group_id, proof);
+    return proof;
+}
+
 test "native primary preparation coordinator requires setting authority" {
     var service: MetadataService = undefined;
     try std.testing.expectError(error.Forbidden, advanceNativePrimaryTable(&service, std.testing.allocator, .{}, 7));
@@ -5560,6 +5591,7 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expectError(error.Forbidden, prepareNativePrimaryMounts(&service, std.testing.allocator, .{}, 7));
     try std.testing.expectError(error.Forbidden, publishNativePrimaryRoutes(&service, std.testing.allocator, .{}, 7));
     try std.testing.expectError(error.Forbidden, beginNativePrimaryRetirement(&service, std.testing.allocator, .{}, undefined));
+    try std.testing.expectError(error.Forbidden, qualifyNativePrimaryRetirement(&service, std.testing.allocator, .{}, 31));
     const request: @import("native_primary_birth.zig").CreateRequest = .{
         .name = "encrypted-docs",
         .definition = .{ .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(41) } }, .num_shards = 2 },

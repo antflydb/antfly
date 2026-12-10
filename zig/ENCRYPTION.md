@@ -3434,9 +3434,14 @@ an exact retirement intent and withdraw the table's point routes in the
 same mutation. Its private range lookup derives the fence intent from the
 original publication and metadata incarnation. The reservation and writer
 cut stay available for restart and retirement recovery. Snapshot install
-checks that the intent still matches the original publication. The public
-DROP coordinator still needs to verify voter support, collect fence
-receipts, drain owners and release the name before reclaiming storage.
+checks that the intent still matches the original publication. The private
+support probe challenges every admitted voter. Each voter signs the same
+nonce, retirement intent and observed Raft position with its enrolled
+Ed25519 and ML-DSA-87 keys. Metadata verifies both signatures for every
+voter against the current plan and the durable intent. The public DROP
+coordinator still needs to confirm the live Raft term and roster before
+proposing the fence, collect durable apply receipts, drain owners and
+release the name before reclaiming storage.
 Public backup and restore integration, cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 

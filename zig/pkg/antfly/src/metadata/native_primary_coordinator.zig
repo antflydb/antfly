@@ -81,3 +81,38 @@ pub fn collectMountedRange(a: std.mem.Allocator, context: Context, transport: tr
     }
     return .{ .data_group = group, .plan = plan.digest, .binding = .{ .nonce = nonce, .position = position.? }, .receipts = receipts };
 }
+
+/// Challenge every endpoint in the retirement cut. Metadata must verify the
+/// returned envelope against the current enrollment before it is used.
+pub fn collectRetirementSupport(a: std.mem.Allocator, context: Context, transport: transport_mod.ReplicaTransport, scope: @import("native_primary_birth.zig").Retirement.Route, nonce: [32]u8) !wire.RetirementSupport {
+    const route = scope.point;
+    if (route.endpoints.len == 0 or route.endpoints.len > wire.max_receipts)
+        return error.InvalidNativePrimaryReadiness;
+    const receipts = try a.alloc(wire.Receipt, route.endpoints.len);
+    errdefer a.free(receipts);
+    var position: ?wire.MountPosition = null;
+    for (route.endpoints, receipts) |endpoint, *receipt| {
+        try context.ensureActive();
+        const observed = try transport.attestNativeRetirementSupport(a, context, endpoint.api_url orelse return error.StoreRootEnrollmentChanged, .{
+            .placement = .{
+                .data_group = route.group_id,
+                .node_id = endpoint.target.node_id,
+                .store_id = endpoint.target.store_id,
+                .plan = route.plan,
+            },
+            .intent = scope.intent,
+            .nonce = nonce,
+        });
+        if (observed.proof.node_id != endpoint.target.node_id) return error.StoreRootEnrollmentChanged;
+        if (position) |current| {
+            if (!std.meta.eql(current, observed.position)) return error.StorageOwnerAdmissionPending;
+        } else position = observed.position;
+        receipt.* = observed.proof;
+    }
+    return .{
+        .data_group = route.group_id,
+        .plan = route.plan,
+        .binding = .{ .intent = scope.intent, .mount = .{ .nonce = nonce, .position = position.? } },
+        .receipts = receipts,
+    };
+}
