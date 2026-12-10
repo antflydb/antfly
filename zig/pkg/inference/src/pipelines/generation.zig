@@ -497,6 +497,9 @@ pub const GenerationConfig = struct {
     /// 0.02 = 50x compression, 0.1 = 10x compression.
     cache_compaction_ratio: ?f32 = null,
     kv_cache_mode: KvCacheMode = .exact_hybrid,
+    /// Honor a caller's explicit KV policy even if the resident worker has
+    /// opted into experimental attention matching for requests with no policy.
+    kv_cache_mode_explicit: bool = false,
     kv_cache_version: KvCacheVersion = .v1,
     /// Absolute token spans that lossy selection must retain (system prompt,
     /// tool schema, and any unresolved tool-call exchange).
