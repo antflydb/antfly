@@ -205,6 +205,32 @@ fn exerciseStagedColdOwnerBatch() !void {
     var doc = (try Source.lookupGroupLocal(&reopened, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
     defer doc.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, doc.json, "\"ack\"") != null);
+    const src = reopened.pairedWriteSource();
+    var reached_target = false;
+    for (0..16) |_| {
+        // Interleave foreground lookups with the same incremental repair call
+        // used by startup. The write above has already drained.
+        var read = (try Source.lookupGroupLocal(&reopened, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
+        read.deinit(a);
+        var observation = (try src.reconcileTableGroupLocalObserved(a, 2, "docs", "dense", true, .{}, false)) orelse return error.MissingTable;
+        defer observation.deinit(a);
+        if (observation.runtime_status) |status| {
+            for (status.stats.indexes) |index| {
+                if (std.mem.eql(u8, index.name, "dense") and index.replay_target_sequence > 0 and
+                    index.replay_applied_sequence >= index.replay_target_sequence) reached_target = true;
+            }
+        }
+        if (reached_target) break;
+    }
+    try std.testing.expect(reached_target);
+    var ranked = (try Source.searchResultGroupLocal(&reopened, a, 2, "docs", .{
+        .index_name = "dense",
+        .dense = .{ .vector = &.{ 0, 1 }, .k = 1 },
+        .limit = 1,
+    }, .stale)) orelse return error.MissingTable;
+    defer ranked.deinit();
+    try std.testing.expectEqual(@as(usize, 1), ranked.hits.len);
+    try std.testing.expectEqualStrings("last", ranked.hits[0].id);
 }
 
 test "query joins cold owner recovery and reads its acknowledged document before dense open returns" {
