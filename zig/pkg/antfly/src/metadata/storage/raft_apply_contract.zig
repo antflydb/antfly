@@ -596,6 +596,7 @@ pub const CatalogProjectionRequest = union(enum) {
     native_primary_publication_plan: u64,
     native_primary_publication_control: struct { publication: @import("../native_primary_birth.zig").Publication, observe: bool },
     native_primary_point_route: @import("../native_primary_birth.zig").PointRouteRequest,
+    native_primary_drop_target: []const u8,
     native_primary_retirement_control: struct { publication: @import("../native_primary_birth.zig").Publication, observe: bool },
     native_primary_retirement_route: u64,
     native_primary_fenced_range: u64,

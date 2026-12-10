@@ -3098,6 +3098,13 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
                 break :blk services.releaseNativePrimaryName(svc, alloc, context, publication);
             return error.UnsupportedOperation;
         },
+        .drop_native_primary_table => |publication| blk: {
+            const services = @import("../metadata/service.zig");
+            const Service = @TypeOf(svc.*);
+            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
+                break :blk services.dropNativePrimaryTable(svc, alloc, context, publication);
+            return error.UnsupportedOperation;
+        },
         .drain_native_primary_table => |publication| blk: {
             const services = @import("../metadata/service.zig");
             const Service = @TypeOf(svc.*);
@@ -3143,6 +3150,12 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try svc.ensureLinearizableReadWithContext(context);
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.nativePrimaryPointRouteJson(alloc, svc.metadata_group_id, request);
+        },
+        .native_primary_drop_target => |name| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk std.json.Stringify.valueAlloc(alloc, try store.nativePrimaryDropTarget(alloc, svc.metadata_group_id, name), .{});
         },
         .prepare_native_primary_mounts => |table_id| blk: {
             const services = @import("../metadata/service.zig");

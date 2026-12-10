@@ -5780,6 +5780,40 @@ pub fn releaseNativePrimaryName(service: anytype, a: std.mem.Allocator, input: a
     return std.json.Stringify.valueAlloc(a, publication, .{});
 }
 
+/// Retire the captured owner under a shared deadline and resume from each
+/// committed stage. A replay only acts on this exact publication.
+pub fn dropNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) ![]u8 {
+    if (!input.setting_admin) return error.Forbidden;
+    const birth = @import("native_primary_birth.zig");
+    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
+    try publication.validate();
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_name_release_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    if (store.nativePrimaryReleaseControl(service.metadata_group_id, publication, true)) |_| {
+        return std.json.Stringify.valueAlloc(a, publication, .{});
+    } else |err| switch (err) {
+        error.MetadataMutationOutcomeUnknown => {},
+        else => return err,
+    }
+
+    const retired = try advanceNativePrimaryRetirement(service, a, context, publication);
+    defer a.free(retired);
+    context.markSQLSubmission();
+    const retirement = std.json.parseFromSlice(birth.Retirement.Progress, a, retired, .{}) catch return error.MetadataMutationOutcomeUnknown;
+    defer retirement.deinit();
+    if (!std.meta.eql(retirement.value.publication, publication) or !retirement.value.retiring or retirement.value.pending_groups.len != 0)
+        return error.MetadataMutationOutcomeUnknown;
+
+    const drained = drainNativePrimaryTable(service, a, context, publication) catch return error.MetadataMutationOutcomeUnknown;
+    defer a.free(drained);
+    const drain = std.json.parseFromSlice(birth.Retirement.DrainProgress, a, drained, .{}) catch return error.MetadataMutationOutcomeUnknown;
+    defer drain.deinit();
+    if (!std.meta.eql(drain.value.publication, publication) or drain.value.pending_targets.len != 0)
+        return error.MetadataMutationOutcomeUnknown;
+    return releaseNativePrimaryName(service, a, context, publication) catch return error.MetadataMutationOutcomeUnknown;
+}
+
 test "native primary preparation coordinator requires setting authority" {
     var service: MetadataService = undefined;
     try std.testing.expectError(error.Forbidden, advanceNativePrimaryTable(&service, std.testing.allocator, .{}, 7));
@@ -5793,6 +5827,7 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expectError(error.Forbidden, advanceNativePrimaryRetirement(&service, std.testing.allocator, .{}, undefined));
     try std.testing.expectError(error.Forbidden, drainNativePrimaryTable(&service, std.testing.allocator, .{}, undefined));
     try std.testing.expectError(error.Forbidden, releaseNativePrimaryName(&service, std.testing.allocator, .{}, undefined));
+    try std.testing.expectError(error.Forbidden, dropNativePrimaryTable(&service, std.testing.allocator, .{}, undefined));
     const request: @import("native_primary_birth.zig").CreateRequest = .{
         .name = "encrypted-docs",
         .definition = .{ .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(41) } }, .num_shards = 2 },

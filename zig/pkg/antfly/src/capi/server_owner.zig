@@ -3247,6 +3247,10 @@ pub fn metadataApplyStoreProjection(
                     const route = handle.store.nativePrimaryPointRouteJson(a, group_id, lookup) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, route);
                 },
+                .native_primary_drop_target => |name| {
+                    const target = handle.store.nativePrimaryDropTarget(a, group_id, name) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, target);
+                },
                 .native_primary_mount_readiness => |table_id| {
                     var status = handle.store.nativePrimaryMountReadiness(a, group_id, table_id) catch |err| break :blk switch (err) {
                         error.InvalidNativePrimaryReadiness => .invalid_argument,

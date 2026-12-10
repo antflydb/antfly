@@ -11190,11 +11190,12 @@ pub const AntflyApiHandler = struct {
     const managed_birth = @import("../metadata/managed_table_birth.zig");
     const native_birth = @import("../metadata/native_primary_birth.zig");
 
-    const PublicTableOperation = union(enum) { ordinary, lookup: []const u8, batch };
+    const PublicTableOperation = union(enum) { ordinary, lookup: []const u8, batch, drop };
 
     const PublicTableSelection = union(enum) {
         ordinary: PublicTableBinding,
         encrypted_batch: []u8,
+        native_drop: []u8,
         native: struct {
             routing: std.json.Parsed(?native_birth.PointRoute),
             logical: []u8,
@@ -11247,11 +11248,13 @@ pub const AntflyApiHandler = struct {
         const parsed = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const table = parsed.value orelse {
+            if (operation == .drop and target.isDefault() and self.nativePointRoutingEnabled())
+                return .{ .native_drop = try alloc.dupe(u8, target.table) };
             if (operation == .batch and (self.api_server.cfg.managed_grant_secret != null or
                 (target.isDefault() and self.nativePointRoutingEnabled())))
                 return .{ .encrypted_batch = try target.resourceNameAlloc(alloc) };
             if (self.api_server.cfg.managed_grant_secret != null) switch (operation) {
-                .ordinary, .batch => {},
+                .ordinary, .batch, .drop => {},
                 .lookup => |key| {
                     const managed = self.resolvePublicManagedDocument(ctx, target, key, identity.*) catch |err| switch (err) {
                         error.InvalidArgument => {
@@ -11882,6 +11885,39 @@ pub const AntflyApiHandler = struct {
         return jsonErrorResponse(ctx, 503, "encrypted primary creation is not confirmed; retry with the same table definition");
     }
 
+    fn dropNativeDocumentTable(self: *AntflyApiHandler, ctx: *httpx.Context, identity: ?AuthenticatedIdentity, name: []const u8) !httpx.Response {
+        if (self.api_server.cfg.auth_enabled and identity == null) return unauthorizedResponse(ctx);
+        const a = ctx.allocator;
+        const logical = try (try system_catalog.Target.literal(name)).resourceNameAlloc(a);
+        defer a.free(logical);
+        if (!try http_server_mod.tablePermissionCurrentlyAllowed(identity, logical, .admin))
+            return jsonErrorResponse(ctx, 403, "forbidden");
+        const source = self.api_server.source;
+        var context = operationContext(ctx, identity);
+        const target = source.systemCatalog(a, context, .{ .native_primary_drop_target = name }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.UnsupportedOperation => return textResponse(ctx, 404, "not found"),
+            else => return metadataMutationNotAdmittedTextResponse(ctx, "encrypted table identity is unavailable; retry later"),
+        };
+        defer a.free(target);
+        const resolved = try std.json.parseFromSlice(?native_birth.Publication, a, target, .{});
+        defer resolved.deinit();
+        const publication = resolved.value orelse return textResponse(ctx, 404, "not found");
+        try publication.validate();
+        context.setting_admin = true;
+        const removed = source.systemCatalog(a, context, .{ .drop_native_primary_table = publication }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.Forbidden => return jsonErrorResponse(ctx, 403, "forbidden"),
+            error.TableTopologyProtocolUpgradeRequired => return metadataMutationNotAdmittedTextResponse(ctx, "metadata cluster upgrade in progress; retry later"),
+            else => return metadataMutationOutcomeUnknownResponse(ctx),
+        };
+        defer a.free(removed);
+        const result = std.json.parseFromSlice(native_birth.Publication, a, removed, .{}) catch return metadataMutationOutcomeUnknownResponse(ctx);
+        defer result.deinit();
+        if (!std.meta.eql(result.value, publication)) return metadataMutationOutcomeUnknownResponse(ctx);
+        return textResponse(ctx, 204, "");
+    }
+
     fn encodeNativeCreatedTable(a: std.mem.Allocator, table: metadata_table_manager.TableRecord, generation: u64) ![]u8 {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
@@ -12324,8 +12360,17 @@ pub const AntflyApiHandler = struct {
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         const alloc = ctx.allocator;
-        const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
-        defer alloc.free(decoded_table_name);
+        const selection = (try self.resolvePublicTable(ctx, table_name, &authenticated_identity, .drop)) orelse return ctx.response.build();
+        const binding = switch (selection) {
+            .ordinary => |value| value,
+            .native_drop => |name| {
+                defer alloc.free(name);
+                return self.dropNativeDocumentTable(ctx, authenticated_identity, name);
+            },
+            else => unreachable,
+        };
+        defer binding.deinit(alloc);
+        const decoded_table_name = binding.physical;
         const metadata_drop_start_ns = platform_time.monotonicNs();
         var metadata_drop_attempts: usize = 0;
         var drop_result: metadata_table_topology_mutations.DropResult = undefined;
@@ -12493,7 +12538,7 @@ pub const AntflyApiHandler = struct {
         defer switch (selection) {
             .ordinary => |binding| binding.deinit(a),
             .encrypted_batch => |logical| a.free(logical),
-            .managed, .native => unreachable,
+            .managed, .native, .native_drop => unreachable,
         };
         const body_data = (try ctx.body()) orelse {
             _ = ctx.status(400);
@@ -12506,7 +12551,7 @@ pub const AntflyApiHandler = struct {
             .encrypted_batch => |logical| {
                 return self.batchEncryptedDocuments(ctx, logical, &authenticated_identity, body_data);
             },
-            .managed, .native => unreachable,
+            .managed, .native, .native_drop => unreachable,
         };
         if (self.api_server.tryObjectTableRequest(decoded_table_name, .post, "batch", body_data, authenticated_identity, operationContext(ctx, authenticated_identity)) catch |err| switch (err) {
             error.TableGenerationChanged => return jsonErrorResponse(ctx, 409, "table incarnation changed; refresh and retry"),
@@ -13585,7 +13630,7 @@ pub const AntflyApiHandler = struct {
             .ordinary => |ordinary| ordinary,
             .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null, decrypt),
             .native => |native| return self.lookupNativeDocument(ctx, native, authenticated_identity, decrypt),
-            .encrypted_batch => unreachable,
+            .encrypted_batch, .native_drop => unreachable,
         };
         defer binding.deinit(alloc);
         if (decrypt) return textResponse(ctx, 400, "decrypt is supported only for managed document tables");
@@ -23594,6 +23639,100 @@ test "HTTP public native encrypted CREATE resumes one reservation and waits for 
         try std.testing.expectEqual(@as(u16, 409), response.status.code);
         try std.testing.expectEqual(@as(usize, 4), fixture.published);
     }
+}
+
+test "HTTP public native encrypted DROP binds the exact publication and requires confirmation" {
+    const a = std.testing.allocator;
+    const birth = @import("../metadata/native_primary_birth.zig");
+    const Fixture = struct {
+        const publication: birth.Publication = .{
+            .table_id = 9007199254740993,
+            .transition_generation = 7,
+            .reservation = @splat(1),
+            .mount_plan = @splat(2),
+        };
+        mode: enum { pending, mismatch, confirmed, absent } = .pending,
+        lookup_calls: usize = 0,
+        drop_calls: usize = 0,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, context: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (call) {
+                .resolve => return alloc.dupe(u8, "null"),
+                .native_primary_drop_target => |name| {
+                    try std.testing.expect(!context.setting_admin);
+                    try std.testing.expectEqualStrings("accounts", name);
+                    self.lookup_calls += 1;
+                    if (self.mode == .absent) return alloc.dupe(u8, "null");
+                    return std.json.Stringify.valueAlloc(alloc, publication, .{});
+                },
+                .drop_native_primary_table => |target| {
+                    try std.testing.expect(context.setting_admin);
+                    try std.testing.expectEqual(publication, target);
+                    self.drop_calls += 1;
+                    if (self.mode == .pending) return error.MetadataMutationOutcomeUnknown;
+                    var reply = publication;
+                    if (self.mode == .mismatch) reply.transition_generation += 1;
+                    return std.json.Stringify.valueAlloc(alloc, reply, .{});
+                },
+                else => return error.UnexpectedTestCall,
+            }
+        }
+
+        fn drop(handler: *AntflyApiHandler, authorization: []const u8, path: []const u8) !httpx.Response {
+            var request = try httpx.Request.init(a, .DELETE, path);
+            defer request.deinit();
+            try request.headers.append("authorization", authorization);
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            return handler.dropTable(&ctx, "accounts");
+        }
+    };
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var admin = try usermgr.Permission.initOwned(a, .table, "accounts", .admin);
+    defer admin.deinit(a);
+    var permitted = try auth.manager.createUser("native-drop-admin", "secret", &.{admin});
+    defer permitted.deinit(a);
+    var denied = try auth.manager.createUser("native-drop-denied", "secret", &.{});
+    defer denied.deinit(a);
+    const admin_auth = try encodeBasicAuthorization(a, "native-drop-admin", "secret");
+    defer a.free(admin_auth);
+    const denied_auth = try encodeBasicAuthorization(a, "native-drop-denied", "secret");
+    defer a.free(denied_auth);
+    var fixture: Fixture = .{};
+    var server = ApiHttpServer.init(a, .{
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .internal_service_secret = "private-service-credential-material",
+        .internal_service_issuer = "native-drop",
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &server };
+    const path = "/db/v1/databases/default/namespaces/public/tables/accounts";
+    {
+        var response = try Fixture.drop(&handler, denied_auth, path);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+        try std.testing.expectEqual(@as(usize, 0), fixture.lookup_calls);
+    }
+    for ([_]@FieldType(Fixture, "mode"){ .pending, .mismatch, .confirmed, .absent }, [_]u16{ 409, 409, 204, 404 }) |mode, expected| {
+        fixture.mode = mode;
+        var response = try Fixture.drop(&handler, admin_auth, path);
+        defer response.deinit();
+        try std.testing.expectEqual(expected, response.status.code);
+        if (expected == 409)
+            try std.testing.expectEqualStrings(metadata_http_routes.Routes.raft_mutation_outcome_unknown, response.header(metadata_http_routes.Routes.raft_mutation_outcome_header).?);
+    }
+    try std.testing.expectEqual(@as(usize, 4), fixture.lookup_calls);
+    try std.testing.expectEqual(@as(usize, 3), fixture.drop_calls);
 }
 
 test "HTTP public native encrypted lookup and batch follow the admitted voters after an election" {

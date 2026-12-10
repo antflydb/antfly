@@ -26896,6 +26896,25 @@ pub const RaftApplyStore = struct {
         return publication;
     }
 
+    /// Resolve published and retiring owners through the same exact name row.
+    pub fn nativePrimaryDropTarget(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, name: []const u8) !?native_birth.Publication {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const header = (try nativePrimaryHeaderByNameTxn(arena.allocator(), &txn, group, name)) orelse return null;
+        return nativePrimaryPublicationTxn(&txn, group, header);
+    }
+
+    fn nativePrimaryHeaderByNameTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, name: []const u8) !?native_birth.Header {
+        var key: [catalog_name_key_buffer_bytes]u8 = undefined;
+        const owner = (try stagingGet(txn, try native_birth.nameKey(&key, group, name))) orelse return null;
+        if (owner.len != 8) return error.InvalidCatalogRecord;
+        const header = try nativePrimaryHeader(a, txn, group, std.mem.readInt(u64, owner[0..8], .big));
+        if (!std.mem.eql(u8, header.table.name, name)) return error.InvalidCatalogRecord;
+        return header;
+    }
+
     fn nativePrimaryReleasedTxn(txn: *docstore.DocStore.Txn, group: u64, table_id: u64) !?native_birth.Retirement.Released {
         var key: [256]u8 = undefined;
         const bytes = (try stagingGet(txn, try native_birth.Retirement.Released.key(&key, group, table_id))) orelse return null;
@@ -27411,12 +27430,7 @@ pub const RaftApplyStore = struct {
     }
 
     fn nativePrimaryPointRouteTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, table_name: []const u8, row_key: []const u8) !?native_birth.PointRoute {
-        var key: [catalog_name_key_buffer_bytes]u8 = undefined;
-        const name = (try stagingGet(txn, try native_birth.nameKey(&key, group, table_name))) orelse return null;
-        if (name.len != 8) return error.InvalidCatalogRecord;
-        const table_id = std.mem.readInt(u64, name[0..8], .big);
-        const header = try nativePrimaryHeader(a, txn, group, table_id);
-        if (!std.mem.eql(u8, header.table.name, table_name)) return error.InvalidCatalogRecord;
+        const header = (try nativePrimaryHeaderByNameTxn(a, txn, group, table_name)) orelse return null;
         const publication = (try nativePrimaryPublicationTxn(txn, group, header)) orelse return null;
         _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_primary_publication_version);
         const tables = @import("../../api/tables.zig");
@@ -68676,6 +68690,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectError(error.NativePrimaryRetired, source.nativePrimaryPublicationControl(group, publication, false));
     try std.testing.expectEqualStrings("null", try source.nativePrimaryPointRouteJson(a, group, low));
     try std.testing.expectEqualStrings("null", try source.nativePrimaryPointRouteJson(a, group, high));
+    try std.testing.expectEqual(publication, (try source.nativePrimaryDropTarget(a, group, private_table.name)).?);
     const retiring_low = try source.nativePrimaryRetirementRouteJson(a, group, first_private_group);
     const retiring_high = try source.nativePrimaryRetirementRouteJson(a, group, second_group);
     for ([_][]const u8{ retiring_low, retiring_high }, [_]u64{ first_private_group, second_group }) |route_bytes, expected_group| {
@@ -68955,6 +68970,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try Apply.command(&drain_restored, a, group, @intCast(release_index), .{ .release_native_primary_name = publication });
     try drain_restored.nativePrimaryReleaseControl(group, publication, true);
     try std.testing.expectError(error.CatalogGenerationChanged, drain_restored.nativePrimaryReleaseControl(group, wrong, true));
+    try std.testing.expectEqual(@as(?native_birth.Publication, null), try drain_restored.nativePrimaryDropTarget(a, group, private_table.name));
     try std.testing.expectError(error.TableNotFound, drain_restored.listPublishedSystemCatalogTables(a, group, status_request));
     {
         var txn = try drain_restored.store.beginReadTxn();

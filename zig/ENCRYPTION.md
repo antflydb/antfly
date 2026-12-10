@@ -3470,8 +3470,12 @@ to stores without a committed acknowledgement. At metadata protocol floor
 before removing the exact table name from the catalog. The original
 publication and range claims stay available for cleanup. Recreating the
 name uses a new table identity and generation, and an old release retry
-cannot remove the new reservation. Public DROP still needs to invoke this
-sequence and reclaim the retired storage.
+cannot remove the new reservation. Public DELETE in the default database
+and public namespace captures the exact publication, then advances the
+fences, store drains, and name release under one deadline. It returns
+204 after the release is observable and reports an unconfirmed outcome
+when the sequence has not been confirmed. Physical storage reclamation
+remains open.
 Public backup and restore integration, cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 
