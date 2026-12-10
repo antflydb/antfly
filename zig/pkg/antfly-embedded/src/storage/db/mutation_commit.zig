@@ -6115,7 +6115,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn lockApplyForPortableRuntime(self: anytype) !void {
             try self.enforcePortableRuntimeGate();
-            lockApply(self);
+            S.ownerField(self, "core").*.apply_mutex.lockExclusiveFrom(@returnAddress());
             errdefer S.ownerField(self, "core").*.unlockApply();
             try self.enforcePortableRuntimeGate();
         }

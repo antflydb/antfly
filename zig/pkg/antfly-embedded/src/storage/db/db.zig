@@ -4758,6 +4758,9 @@ pub const DB = struct {
                 .replication_write_gate = replication_write_gate,
                 .optional_runtime_workers_enabled = false,
             };
+            if (openProfileEnabled()) std.log.info("db_open_stage path={s} phase=row_policy_gate_installed policy_phase={s} at_ns={d}", .{
+                path, @tagName(local_execution.row_policy_gate.currentPhase()), monotonicTimeNs(),
+            });
             var db = DB{
                 .local_execution = local_execution,
                 .owned_sql_preparation_authority = sql_authority,
@@ -160541,7 +160544,8 @@ test "owner schema reconciliation yields group admission behind live storage loc
             }
             guard.held.waitUncancelable(std.testing.io);
             const observation = try write.reconcileStorageKernelOwnerDb(a, &db, "docs", schema, "", null, false, null, null, .{}, null);
-            try std.testing.expectEqual(.busy, observation.state);
+            // An unchanged algebraic catalog can be inspected alongside other readers.
+            try std.testing.expectEqual(@as(@TypeOf(observation.state), if (kind == .catalog_reader) .complete else .busy), observation.state);
         }
         try std.testing.expect(!guard.expired);
     }

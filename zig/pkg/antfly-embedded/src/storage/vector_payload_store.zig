@@ -8222,3 +8222,114 @@ test "source checkpoint foreground write latency benchmark" {
     const usage = std.posix.getrusage(std.posix.rusage.SELF);
     std.debug.print("CHECKPOINT_RESULT n={d} pressure={} checkpoint_ns={d} p50_ns={d} p95_ns={d} p99_ns={d} max_ns={d} rss_kib={d}\n", .{ n, pressure, Trial.elapsed, durations[(n - 1) / 2], durations[(n * 95 + 99) / 100 - 1], durations[(n * 99 + 99) / 100 - 1], durations[n - 1], usage.maxrss });
 }
+
+test "durable passage writes during vector reads benchmark" {
+    if (@import("builtin").os.tag != .linux or !@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_PASSAGE_WAL")) return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    const Backend = @import("lsm_backend.zig").Backend;
+    const DocStore = @import("docstore.zig").DocStore;
+    const keys = @import("internal_keys.zig");
+    const trace = @import("db/write_stall_trace.zig");
+    if (trace.enabled()) std.testing.log_level = .info;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    const primary = try std.fs.path.join(a, &.{ root, "primary" });
+    defer a.free(primary);
+    const source = try std.fs.path.join(a, &.{ root, "vectors" });
+    defer a.free(source);
+    var disk = try lsm.NativeStorage.init(a, .threaded);
+    defer disk.deinit();
+    var coords: [768]f32 = undefined;
+    for (&coords, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) / 768;
+    const artifact = try codec.encodeAuthoredDenseEmbeddingAlloc(a, &coords);
+    defer a.free(artifact);
+    const Probe = struct {
+        db: *DocStore,
+        key: []const u8,
+        expected: []const u8,
+        reads: usize = 0,
+        failure: ?anyerror = null,
+        ready: std.Io.Event = .unset,
+        stop: std.atomic.Value(bool) = .init(false),
+        fn serve(self: *@This()) void {
+            defer self.ready.set(std.testing.io);
+            while (!self.stop.load(.acquire)) {
+                const value = self.db.get(std.heap.smp_allocator, self.key) catch |err| {
+                    self.failure = err;
+                    return;
+                };
+                defer std.heap.smp_allocator.free(value);
+                if (!std.mem.eql(u8, value, self.expected)) {
+                    self.failure = error.WrongServingVector;
+                    return;
+                }
+                self.reads += 1;
+                self.ready.set(std.testing.io);
+            }
+        }
+    };
+    const seed = try keys.embeddingArtifactKeyForDocumentAlloc(a, "seed", "model");
+    defer a.free(seed);
+    var elapsed: [32]u64 = undefined;
+    for ([_]bool{ false, true }) |recover| {
+        var options = @import("db/config.zig").primary_lsm_options_default;
+        options.storage = disk.storage();
+        options.wal_sync_on_commit = true;
+        var backend = try Backend.open(a, primary, options);
+        defer if (recover) backend.close() else backend.abandonAfterCrash();
+        var raw = try backend.runtimeStore(a, .{ .name = "docs" });
+        defer raw.deinit();
+        var vectors = try Store.open(a, disk.storage(), source, false);
+        defer vectors.deinit();
+        var store = try DocStore.openRuntime(a, &raw);
+        defer store.close();
+        store.payload_store = vectors.interface();
+        if (!recover) try store.put(seed, artifact);
+        var probe = Probe{ .db = &store, .key = seed, .expected = artifact };
+        const thread = if (!recover) try std.Thread.spawn(.{}, Probe.serve, .{&probe}) else null;
+        {
+            defer if (thread) |t| {
+                probe.stop.store(true, .release);
+                t.join();
+            };
+            if (thread != null) probe.ready.waitUncancelable(std.testing.io);
+            for (&elapsed, 0..) |*duration, batch_id| {
+                const prior = trace.enter(if (trace.enabled() and !recover) batch_id + 1 else null);
+                defer _ = trace.enter(prior);
+                const start = time.monotonicNs();
+                var txn = if (!recover) try store.beginWriteTxn() else null;
+                errdefer if (txn) |*t| t.abort();
+                for (0..128) |i| {
+                    var buf: [32]u8 = undefined;
+                    const id = try std.fmt.bufPrint(&buf, "row-{d}", .{128 * batch_id + i});
+                    const k = try keys.embeddingArtifactKeyForDocumentAlloc(a, id, "model");
+                    defer a.free(k);
+                    if (txn) |*t| {
+                        try t.put(id, id);
+                        try t.put(k, artifact);
+                    } else {
+                        const doc = try store.get(a, id);
+                        defer a.free(doc);
+                        try std.testing.expectEqualStrings(id, doc);
+                        const vec = try store.get(a, k);
+                        defer a.free(vec);
+                        try std.testing.expectEqualSlices(u8, artifact, vec);
+                    }
+                }
+                if (txn) |*t| {
+                    try t.commit();
+                    txn = null;
+                    duration.* = time.monotonicNs() - start;
+                }
+            }
+        }
+        if (probe.failure) |err| return err;
+        if (!recover) {
+            try std.testing.expect(probe.reads > 0);
+            std.mem.sort(u64, &elapsed, {}, std.sort.asc(u64));
+            std.debug.print("PASSAGE_WAL batches=32 rows=4096 reads={d} p95_ns={d} max_ns={d}\n", .{ probe.reads, elapsed[30], elapsed[31] });
+        }
+    }
+}

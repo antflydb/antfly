@@ -323,6 +323,79 @@ def serving_query(server, body):
     check_serving_response(server.request("/serve_vec/query", body), body)
 
 
+def verify_replacement(server, seed, last, baseline, rows, receipt):
+    """Probe the replacement itself while a separate client reads its old rows."""
+    start = time.monotonic()
+    deadline = start + server.args.timeout
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("replacement did not converge under reads")
+        return left
+
+    def lookup(row, scoped):
+        body = {"embeddings": row["_embeddings"], "indexes": ["build_vec"], "limit": 1}
+        if scoped:
+            body["filter_query"] = {"ids": [row["label"]]}
+        elif "cohort" in row:
+            body["filter_query"] = {"field": "cohort", "term": row["cohort"]}
+        reply = server.request("/build_vec/query", encoded(body), timeout=remaining())
+        hits = reply.get("responses", [reply])[0]["hits"]["hits"]
+        if not hits or hits[0]["_id"] != row["label"]:
+            raise RuntimeError("replacement did not return the expected top hit")
+
+    stop = threading.Event()
+    first = threading.Event()
+    pid = server.process.pid
+    receipt.update(pid=pid, deadline_s=server.args.timeout, reads=0, samples=[])
+
+    def read():
+        try:
+            while not stop.is_set():
+                lookup(seed, True)
+                receipt["reads"] += 1
+                first.set()
+                stop.wait(0.5)
+        finally:
+            first.set()
+
+    with ThreadPoolExecutor(1) as pool:
+        reader = pool.submit(read)
+        try:
+            if not first.wait(server.args.timeout):
+                raise TimeoutError("first replacement reader timed out")
+            while time.monotonic() - start < server.args.timeout:
+                if reader.done():
+                    reader.result()
+                    raise RuntimeError("replacement reader stopped")
+                status = server.request(
+                    "/build_vec/indexes/build_vec", timeout=remaining()
+                )["status"]
+                applied = status["dense_replay_applied_sequence"]
+                target = status["dense_replay_target_sequence"]
+                receipt["samples"].append(
+                    dict(
+                        seconds=time.monotonic() - start,
+                        applied=applied,
+                        target=target,
+                        rows=status["total_indexed"],
+                    )
+                )
+                if applied >= target > baseline and status["total_indexed"] == rows:
+                    lookup(last, False)
+                    if server.process.pid != pid or server.process.poll() is not None:
+                        raise RuntimeError("replacement process changed")
+                    remaining()
+                    receipt["last_ack_rank"] = 1
+                    return
+                time.sleep(0.5)
+            raise TimeoutError("replacement did not converge under reads")
+        finally:
+            stop.set()
+            reader.result()
+
+
 def probe_restart(server, key, query, receipts):
     """Probe all capabilities from process launch, including failed attempts."""
     probes = (
@@ -627,6 +700,22 @@ def run(args):
                                     ),
                                 }
                 last_ack = time.monotonic()
+                if getattr(args, "verify_replacement", False):
+                    seed = next(
+                        iter(json.loads(build[0].read_bytes())["inserts"].values())
+                    )
+                    last = next(
+                        reversed(json.loads(build[-1].read_bytes())["inserts"].values())
+                    )
+                    receipt["continued_read_replacement"] = {}
+                    verify_replacement(
+                        server,
+                        seed,
+                        last,
+                        initial["dense_replay_applied_sequence"],
+                        args.preload + args.rows,
+                        receipt["continued_read_replacement"],
+                    )
                 server.ready("build_vec", args.preload + args.rows)
                 ready = time.monotonic()
             finally:
@@ -773,6 +862,11 @@ if __name__ == "__main__":
         help="Filter dense queries to alternating indexed cohorts",
     )
     parser.add_argument("--dense-embeddings", choices=("primary_lsm", "vector_store"))
+    parser.add_argument(
+        "--verify-replacement",
+        action="store_true",
+        help="Verify same-process catch-up and last-write rank while the replacement serves reads",
+    )
     parser.add_argument("--seed", type=int, default=721)
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--read-start-after-batches", type=int, default=0)

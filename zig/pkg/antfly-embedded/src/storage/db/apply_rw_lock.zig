@@ -237,17 +237,17 @@ pub const ApplyRwLock = struct {
     }
 
     pub fn lockExclusiveIo(self: *@This(), io: std.Io, cancellation: anytype) (std.Io.Cancelable || error{Cancelled})!void {
-        return self.lockExclusiveWithIo(self.io orelse io, cancellation, null, false);
+        return self.lockExclusiveWithIo(self.io orelse io, cancellation, null, false, @returnAddress());
     }
 
     /// A deadline belongs to the bound owner's clock (or the fallback Io). Expiration releases writer
     /// intent and reader admission just like cancellation, returning Timeout.
     pub fn lockExclusiveDeadlineIo(self: *@This(), io: std.Io, deadline: std.Io.Clock.Timestamp) (std.Io.Cancelable || error{Timeout})!void {
-        return self.lockExclusiveWithIo(self.io orelse io, null, @as(?std.Io.Clock.Timestamp, deadline), false);
+        return self.lockExclusiveWithIo(self.io orelse io, null, @as(?std.Io.Clock.Timestamp, deadline), false, @returnAddress());
     }
 
-    fn lockExclusiveWithIo(self: *@This(), io: std.Io, cancellation: anytype, deadline: anytype, comptime uncancelable: bool) !void {
-        const trace = self.traceQueued(@returnAddress());
+    fn lockExclusiveWithIo(self: *@This(), io: std.Io, cancellation: anytype, deadline: anytype, comptime uncancelable: bool, caller: usize) !void {
+        const trace = self.traceQueued(caller);
         errdefer if (self.trace_id != 0) {
             std.log.info("antfly_stall_apply event=abandoned lock={d} op={d} batch={?d} at_ns={d}", .{ self.trace_id, trace, stall.currentBatch(), platform_time.monotonicNs() });
         };
@@ -321,11 +321,15 @@ pub const ApplyRwLock = struct {
     }
 
     pub fn lockExclusive(self: *@This()) void {
+        self.lockExclusiveFrom(@returnAddress());
+    }
+
+    pub fn lockExclusiveFrom(self: *@This(), caller: usize) void {
         if (self.io) |io| {
-            self.lockExclusiveWithIo(io, null, null, true) catch unreachable;
+            self.lockExclusiveWithIo(io, null, null, true, caller) catch unreachable;
             return;
         }
-        const trace = self.traceQueued(@returnAddress());
+        const trace = self.traceQueued(caller);
         const started_ns = monotonicNs();
         _ = self.exclusive_lock_calls.fetchAdd(1, .monotonic);
         _ = self.exclusive_waiters.fetchAdd(1, .acq_rel);
