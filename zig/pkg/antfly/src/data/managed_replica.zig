@@ -1097,16 +1097,43 @@ pub const Replica = struct {
 
         bounds: ByteRange,
         schema: local.api_local_tables.ParsedTableSchema,
+        retirement: ?NativeRetirement = null,
 
         const frame = "AFNW1";
         const frame_bytes = frame.len + @sizeOf(native_readiness.Digest);
         const max_payload = 8 * 1024 * 1024;
         const digest_frame = "AFNR1";
+        const fenced_frame = "AFNX1";
+        const retirement_frame = "AFNT1";
+        const retirement_key = "\x00managed/native-primary-retirement";
+        const retirement_put_prefix = "put:" ++ retirement_key ++ "=";
+        const retirement_value_bytes = 16 + @sizeOf(NativeRetirement.Intent);
+        const max_projection_bytes = retirement_put_prefix.len + retirement_value_bytes;
+
+        const Command = union(enum) {
+            rows: []const u8,
+            retirement: NativeRetirement.Intent,
+        };
+
+        fn decodeCommand(data: []const u8, plan: native_readiness.Digest) !Command {
+            if (!std.mem.startsWith(u8, data, retirement_frame))
+                return .{ .rows = try batchPayload(data, plan) };
+            if (data.len != frame_bytes + @sizeOf(NativeRetirement.Intent) or
+                !std.crypto.timing_safe.eql(native_readiness.Digest, data[retirement_frame.len..][0..@sizeOf(native_readiness.Digest)].*, plan))
+                return error.InvalidNativePrimaryReadiness;
+            const intent = data[frame_bytes..][0..@sizeOf(NativeRetirement.Intent)].*;
+            if (std.mem.allEqual(u8, &intent, 0)) return error.InvalidNativePrimaryReadiness;
+            return .{ .retirement = intent };
+        }
 
         fn payload(self: *const NativeWriter, data: []const u8) ![]const u8 {
+            return batchPayload(data, self.plan.digest);
+        }
+
+        fn batchPayload(data: []const u8, plan: native_readiness.Digest) ![]const u8 {
             if (data.len <= frame_bytes or data.len - frame_bytes > max_payload or
                 !std.mem.startsWith(u8, data, frame) or
-                !std.crypto.timing_safe.eql(native_readiness.Digest, data[frame.len..][0..@sizeOf(native_readiness.Digest)].*, self.plan.digest))
+                !std.crypto.timing_safe.eql(native_readiness.Digest, data[frame.len..][0..@sizeOf(native_readiness.Digest)].*, plan))
                 return error.InvalidNativePrimaryReadiness;
             return data[frame_bytes..];
         }
@@ -1140,6 +1167,26 @@ pub const Replica = struct {
         }
     };
 
+    /// The first retirement committed in the range wins. The intent binds
+    /// the receipt to the metadata retirement that authorized the proposal.
+    pub const NativeRetirement = struct {
+        term: u64,
+        index: u64,
+        intent: Intent,
+
+        pub const Intent = [32]u8;
+
+        fn encodeProjection(self: NativeRetirement, out: *[NativeWriter.max_projection_bytes]u8) []u8 {
+            const prefix = NativeWriter.retirement_put_prefix;
+            @memcpy(out[0..prefix.len], prefix);
+            const value = out[prefix.len..];
+            std.mem.writeInt(u64, value[0..8], self.term, .big);
+            std.mem.writeInt(u64, value[8..16], self.index, .big);
+            value[16..].* = self.intent;
+            return out;
+        }
+    };
+
     const activation_key = "\x00managed/conditional-decoder";
     const activation_put_prefix = "put:" ++ activation_key ++ "=";
     const reaffirmation_key = "\x00managed/conditional-reaffirm";
@@ -1168,7 +1215,8 @@ pub const Replica = struct {
     recovered_owner: ?struct { lease: local.storage_db_generation_lifecycle.ReadLease, primary: ManagedFileOwnerRef } = null,
 
     fn reservedActivationKey(key: []const u8) bool {
-        return std.mem.eql(u8, key, activation_key) or
+        return std.mem.eql(u8, key, NativeWriter.retirement_key) or
+            std.mem.eql(u8, key, activation_key) or
             std.mem.eql(u8, key, reaffirmation_key) or
             std.mem.eql(u8, key, operation_activation_key) or
             std.mem.eql(u8, key, no_match_activation_key);
@@ -1303,6 +1351,7 @@ pub const Replica = struct {
         const conf = replica.wal.store.conf_state;
         if (!std.mem.eql(u64, conf.voters, voters) or conf.learners.len != 0 or conf.learners_next.len != 0 or
             conf.voters_outgoing.len != 0 or conf.auto_leave) return error.InvalidNativePrimaryReadiness;
+        const retirement = try replica.recoverNativeRetirement(a, group, plan.digest);
         replica.native_writer = .{
             .alloc = a,
             .handle = owner,
@@ -1311,8 +1360,63 @@ pub const Replica = struct {
             .voters = voters,
             .bounds = .{ .start = start, .end = end },
             .schema = schema,
+            .retirement = retirement,
         };
         return replica;
+    }
+
+    fn recoverNativeRetirement(self: *Replica, a: std.mem.Allocator, group: u64, plan: native_readiness.Digest) !?NativeRetirement {
+        const projected = try self.projection.latestBatch(group);
+        const index = if (projected) |batch| batch.commit_index else 0;
+        const storage_iface = self.wal.store.storage();
+        if (index < self.wal.durableCompletedAppliedIndex() or index > try storage_iface.lastIndex())
+            return error.InvalidManagedApplyIdentity;
+        if (projected) |batch| {
+            if (batch.last_entry_index != index or batch.last_entry_term != try storage_iface.term(index))
+                return error.InvalidManagedApplyIdentity;
+        }
+
+        const key = NativeWriter.retirement_key;
+        var page = try self.projection.groupStatePageInRange(a, group, .{
+            .start = key,
+            .end = key ++ "\x00",
+        }, null, 1, NativeWriter.max_projection_bytes + 128);
+        defer page.deinit(a);
+        if (page.entries.len == 0) return null;
+        const record = page.entries[0];
+        if (!std.mem.eql(u8, record.key, key) or record.value.len != NativeWriter.retirement_value_bytes)
+            return error.InvalidManagedApplyIdentity;
+        const receipt: NativeRetirement = .{
+            .term = std.mem.readInt(u64, record.value[0..8], .big),
+            .index = std.mem.readInt(u64, record.value[8..16], .big),
+            .intent = record.value[16..][0..@sizeOf(NativeRetirement.Intent)].*,
+        };
+        const entries = self.wal.store.entries_state.items;
+        if (receipt.term == 0 or receipt.index == 0 or receipt.index > index or receipt.index > entries.len)
+            return error.InvalidManagedApplyIdentity;
+        const raw = entries[@intCast(receipt.index - 1)];
+        if (raw.term != receipt.term or raw.index != receipt.index or raw.entry_type != .normal)
+            return error.InvalidManagedApplyIdentity;
+        const command = try NativeWriter.decodeCommand(raw.data, plan);
+        if (command != .retirement or !std.meta.eql(command.retirement, receipt.intent)) return error.InvalidManagedApplyIdentity;
+        var projected_entry: [NativeWriter.max_projection_bytes]u8 = undefined;
+        try self.verifyNativeProjection(a, group, .{ .term = receipt.term, .index = receipt.index, .data = receipt.encodeProjection(&projected_entry) });
+        return receipt;
+    }
+
+    /// Call while the owning Raft worker is serialized. A caller returning a
+    /// retirement receipt must also observe the exact durable apply position.
+    pub fn nativeRetirement(self: *const Replica) ?NativeRetirement {
+        const writer = self.native_writer orelse return null;
+        return writer.retirement;
+    }
+
+    pub fn verifyCommittedNativeRetirement(self: *Replica, a: std.mem.Allocator, receipt: NativeRetirement) !void {
+        const current = self.nativeRetirement() orelse return error.ReadUnavailable;
+        if (!std.meta.eql(current, receipt)) return error.CatalogGenerationChanged;
+        if (self.wal.durableCompletedAppliedIndex() < receipt.index) return error.ReadUnavailable;
+        var projected_entry: [NativeWriter.max_projection_bytes]u8 = undefined;
+        try self.verifyNativeProjection(a, self.placement.record.group_id, .{ .term = receipt.term, .index = receipt.index, .data = receipt.encodeProjection(&projected_entry) });
     }
 
     pub fn nativePlanDigest(self: *const Replica) ?native_readiness.Digest {
@@ -1430,8 +1534,16 @@ pub const Replica = struct {
         return groups;
     }
 
+    pub fn encodeNativeRetirementProposal(self: *const Replica, a: std.mem.Allocator, intent: NativeRetirement.Intent) ![]u8 {
+        const writer = self.native_writer orelse return error.StorageOwnerAdmissionPending;
+        if (writer.retirement != null) return error.NativePrimaryRetired;
+        if (std.mem.allEqual(u8, &intent, 0)) return error.InvalidNativePrimaryReadiness;
+        return std.mem.concat(a, u8, &.{ NativeWriter.retirement_frame, &writer.plan.digest, &intent });
+    }
+
     pub fn encodeNativeProposal(self: *const Replica, a: std.mem.Allocator, request: local.storage_db_types.BatchRequest) ![]u8 {
         const writer = self.native_writer orelse return error.StorageOwnerAdmissionPending;
+        if (writer.retirement != null) return error.NativePrimaryRetired;
         const body = try local.api_internal_batch.encodeBatchRequest(a, request);
         defer {
             std.crypto.secureZero(u8, body);
@@ -1763,7 +1875,7 @@ pub const Replica = struct {
     pub fn requireEntry(self: *const Replica, entry: raft.Entry) !void {
         if (self.native_writer) |*writer| {
             if (entry.entry_type != .normal) return error.InvalidNativePrimaryReadiness;
-            if (entry.data.len != 0) _ = try writer.payload(entry.data);
+            if (entry.data.len != 0) _ = try NativeWriter.decodeCommand(entry.data, writer.plan.digest);
             return;
         }
         if (row_log.Activation.hasPrefix(entry.data)) {
@@ -2538,6 +2650,7 @@ pub const Replica = struct {
             try self.requireEntry(entry);
             // Raft appends an empty normal entry when it becomes leader.
             if (entry.data.len == 0) return;
+            if (self.nativeRetirement() != null) return error.NativePrimaryRetired;
             const admitted = self.admitted_native_digest orelse return error.Forbidden;
             var digest: [32]u8 = undefined;
             std.crypto.hash.Blake3.hash(entry.data, &digest, .{});
@@ -2732,23 +2845,42 @@ pub const Replica = struct {
         const latest = try self.projection.latestBatch(batch.group_id);
         const applied = if (latest) |prior| prior.commit_index else 0;
         if (entries[0].index > applied +| 1) return error.InvalidCommittedEntriesEncoding;
-        for (entries, projected, digests, 0..) |entry, *projection, *digest, i| {
-            if (entry.term == 0 or entry.index == 0 or (i != 0 and entries[i - 1].index != entry.index - 1))
+        var retirement = writer.retirement;
+        var retirement_projection: [NativeWriter.max_projection_bytes]u8 = undefined;
+        for (entries, projected, digests, 0..) |entry, *projection, *digest, i_entry| {
+            if (entry.term == 0 or entry.index == 0 or (i_entry != 0 and entries[i_entry - 1].index != entry.index - 1))
                 return error.InvalidCommittedEntriesEncoding;
+            if (entry.entry_type != .normal) return error.InvalidNativePrimaryReadiness;
             projection.* = .{ .term = entry.term, .index = entry.index, .entry_type = entry.entry_type, .data = @constCast(entry.data) };
-            try self.requireEntry(projection.*);
-            if (entry.data.len != 0) {
-                @memcpy(digest[0..NativeWriter.digest_frame.len], NativeWriter.digest_frame);
-                std.crypto.hash.Blake3.hash(entry.data, digest[NativeWriter.digest_frame.len..], .{});
-                projection.data = digest;
+            if (entry.data.len == 0) {
+                if (retirement) |receipt| if (receipt.index == entry.index) return error.ConflictingDataApplyBatch;
+            } else {
+                const command = try NativeWriter.decodeCommand(entry.data, writer.plan.digest);
+                const fenced = if (retirement) |receipt| receipt.index < entry.index else false;
+                if (command == .retirement and !fenced) {
+                    const receipt: NativeRetirement = .{ .term = entry.term, .index = entry.index, .intent = command.retirement };
+                    if (retirement) |prior| if (!std.meta.eql(prior, receipt)) return error.ConflictingDataApplyBatch;
+                    retirement = receipt;
+                    projection.data = receipt.encodeProjection(&retirement_projection);
+                } else {
+                    if (retirement) |receipt| if (receipt.index == entry.index) return error.ConflictingDataApplyBatch;
+                    const tag = if (fenced) NativeWriter.fenced_frame else NativeWriter.digest_frame;
+                    @memcpy(digest[0..tag.len], tag);
+                    std.crypto.hash.Blake3.hash(entry.data, digest[tag.len..], .{});
+                    projection.data = digest;
+                }
             }
             if (entry.index <= applied) try self.verifyNativeProjection(a, batch.group_id, projection.*);
         }
         const projection_bytes = try state_machine.encodeCommittedEntries(a, projected);
         defer a.free(projection_bytes);
 
+        // A committed fence must stop admissions even if applying the
+        // preceding data or publishing the projection needs a retry.
+        writer.retirement = retirement;
         var wrote = false;
         for (entries) |entry| {
+            if (retirement) |receipt| if (entry.index >= receipt.index) break;
             if (entry.data.len == 0 or entry.index <= applied) continue;
             try writer.apply(try writer.payload(entry.data), entry.term, entry.index);
             wrote = true;
@@ -2761,11 +2893,11 @@ pub const Replica = struct {
 
     fn verifyNativeProjection(self: *Replica, a: std.mem.Allocator, group: u64, entry: raft.Entry) !void {
         if (linked) {
-            var prior = try self.projection.committedNormalEntry(group, entry.term, entry.index, NativeWriter.digest_frame.len + 32);
+            var prior = try self.projection.committedNormalEntry(group, entry.term, entry.index, NativeWriter.max_projection_bytes);
             defer prior.deinit();
             if (!std.mem.eql(u8, prior.bytes(), entry.data)) return error.ConflictingDataApplyBatch;
         } else {
-            const prior = try self.projection.committedNormalEntry(a, group, entry.term, entry.index, NativeWriter.digest_frame.len + 32);
+            const prior = try self.projection.committedNormalEntry(a, group, entry.term, entry.index, NativeWriter.max_projection_bytes);
             defer a.free(prior);
             if (!std.mem.eql(u8, prior, entry.data)) return error.ConflictingDataApplyBatch;
         }
@@ -3169,6 +3301,9 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
     // Recover a crash after the primary commit but before the projection
     // watermark. The increment must be visible exactly once after replay.
     const next_index = index + 1;
+    const retirement_intent: Replica.NativeRetirement.Intent = @splat(0x37);
+    const late_batch: local.storage_db_types.BatchRequest = .{ .writes = &.{.{ .key = "private-native-late", .value = "{}" }} };
+    var retirement: ?Replica.NativeRetirement = null;
     {
         var interrupted = try Replica.openAdmittedNativePlacement(a, io, .{
             .node_id = 4,
@@ -3223,6 +3358,50 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         defer row.deinit();
         try std.testing.expectEqualStrings("encrypted-ordered-account", row.value.value);
         try std.testing.expectEqual(@as(u64, 1), row.value.counter);
+
+        try host.raft.host.campaignGroup(31);
+        for (0..16) |_| _ = try host.raft.runRound(1, 8);
+        const untrusted_fence = try host.replica.encodeNativeRetirementProposal(a, retirement_intent);
+        defer a.free(untrusted_fence);
+        try std.testing.expectError(error.Forbidden, host.raft.host.propose(31, untrusted_fence));
+        untrusted_fence[Replica.NativeWriter.retirement_frame.len] ^= 1;
+        try std.testing.expectError(error.InvalidNativePrimaryReadiness, host.replica.requireEntry(.{ .term = term, .index = next_index + 1, .data = untrusted_fence }));
+        try std.testing.expectError(error.InvalidNativePrimaryReadiness, host.replica.encodeNativeRetirementProposal(a, @splat(0)));
+
+        var retiring_index: ?u64 = null;
+        try host.proposeNativeRetirement(retirement_intent, &retiring_index);
+        try std.testing.expect(retiring_index != null);
+        try std.testing.expect((try host.durableNativeRetirement(retirement_intent)) == null);
+        // A stale request can be proposed after the fence has entered the
+        // log and before applying it. The reducer must reject it in order.
+        var late_index: ?u64 = null;
+        var late_digest: [32]u8 = undefined;
+        try host.proposeNativeBatch(late_batch, &late_index, &late_digest);
+        try std.testing.expect(late_index.? > retiring_index.?);
+        var retry_retirement: ?u64 = null;
+        try host.proposeNativeRetirement(@splat(0x77), &retry_retirement);
+        try std.testing.expect(retry_retirement.? > late_index.?);
+        for (0..32) |_| {
+            _ = try host.raft.runRound(1, 8);
+            if (host.replica.wal.completedAppliedIndex() >= retry_retirement.?) break;
+        }
+        retirement = (try host.durableNativeRetirement(retirement_intent)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(retiring_index.?, retirement.?.index);
+        try std.testing.expect(host.replica.wal.completedAppliedIndex() >= retry_retirement.?);
+        try std.testing.expectError(error.CatalogGenerationChanged, host.durableNativeRetirement(@splat(0x77)));
+        try std.testing.expectError(error.ConflictingDataApplyBatch, host.replica.verifyCommittedNativeBatch(a, retirement.?.term, late_index.?, late_digest));
+        try std.testing.expect((try host.replica.lookupNativeDocument(a, "private-native-late")) == null);
+        try std.testing.expectError(error.NativePrimaryRetired, host.proposeNativeBatch(late_batch, &late_index, null));
+    }
+    {
+        const mount = try runtime.NativeRaftMount.open(a, io, cfg, authority, &cut, &router, undefined, 16 * 1024 * 1024, null);
+        defer mount.deinit();
+        const host = mount.host;
+        try std.testing.expectEqualDeep(retirement, host.replica.nativeRetirement());
+        try std.testing.expectEqualDeep(retirement, try host.durableNativeRetirement(retirement_intent));
+        try std.testing.expect((try host.replica.lookupNativeDocument(a, "private-native-late")) == null);
+        var accepted: ?u64 = null;
+        try std.testing.expectError(error.NativePrimaryRetired, host.proposeNativeBatch(req, &accepted, null));
     }
 }
 

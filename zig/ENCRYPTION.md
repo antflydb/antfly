@@ -3415,6 +3415,14 @@ schemas, initial ranges and key-policy IDs under the usual read permissions.
 Native runtime storage counters are omitted. A local name index is rebuilt
 from publication records after snapshot install or upgrade. Pagination
 fences publication changes alongside ordinary catalog membership.
+A native range can commit a retirement fence in its encrypted Raft log.
+The first fence binds the range plan and retirement intent to a durable
+apply position. Earlier writes finish before the position is acknowledged.
+Later proposals already in the log record rejected outcomes without
+changing rows. Cold reopen verifies the fence against the retained WAL
+and encrypted apply projection. The metadata coordinator still needs to
+authorize and collect these receipts, retire the published routes and
+drain owners before releasing the name or reclaiming encrypted storage.
 Public drop, backup and restore integration, cross-range batches,
 policy-aware mutations, search, and typed relational serving remain open.
 

@@ -4818,6 +4818,29 @@ pub const ControlledRaftHost = struct {
             std.crypto.secureZero(u8, data);
             self.alloc.free(data);
         }
+        return self.proposeNativeEntry(data, accepted_index, out_digest);
+    }
+
+    /// Reserved for the metadata retirement coordinator after it verifies
+    /// the retirement intent and every voter supports the fence frame.
+    pub fn proposeNativeRetirement(self: *ControlledRaftHost, intent: @import("managed_replica.zig").Replica.NativeRetirement.Intent, accepted_index: *?u64) !void {
+        const data = try self.replica.encodeNativeRetirementProposal(self.alloc, intent);
+        defer self.alloc.free(data);
+        return self.proposeNativeEntry(data, accepted_index, null);
+    }
+
+    pub fn durableNativeRetirement(self: *ControlledRaftHost, intent: @import("managed_replica.zig").Replica.NativeRetirement.Intent) !?@import("managed_replica.zig").Replica.NativeRetirement {
+        const receipt = self.replica.nativeRetirement() orelse return null;
+        if (!std.meta.eql(receipt.intent, intent)) return error.CatalogGenerationChanged;
+        const wal = &self.replica.wal;
+        if (wal.completedAppliedIndex() < receipt.index or
+            !try wal.ensureDurablyAppliedThrough(wal.durable_hard_state.current_term, receipt.index))
+            return null;
+        try self.replica.verifyCommittedNativeRetirement(self.alloc, receipt);
+        return receipt;
+    }
+
+    fn proposeNativeEntry(self: *ControlledRaftHost, data: []const u8, accepted_index: *?u64, out_digest: ?*[32]u8) !void {
         if (self.replica.admitted_native_digest != null) return error.StorageBusy;
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(data, &digest, .{});
@@ -5596,6 +5619,33 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     const replaced = try std.json.parseFromSlice(struct { balance: u64 }, a, replacement.json, .{ .ignore_unknown_fields = true });
     defer replaced.deinit();
     try std.testing.expectEqual(@as(u64, 200), replaced.value.balance);
+
+    // Even a caller still holding the published route cannot serve a new
+    // read, complete an older barrier, or submit writes after retirement.
+    var stale_read = try ranges.beginNativePointRead(route, cut.table.name, "new", receipt.index);
+    defer ranges.cancelRead(stale_read);
+    const retirement_intent: [32]u8 = @splat(0x53);
+    var retirement_index: ?u64 = null;
+    {
+        try ranges.mutex.lock(io);
+        defer ranges.mutex.unlock(io);
+        try host.proposeNativeRetirement(retirement_intent, &retirement_index);
+    }
+    const fenced = settled: {
+        for (0..200) |_| {
+            {
+                try ranges.mutex.lock(io);
+                defer ranges.mutex.unlock(io);
+                if (try host.durableNativeRetirement(retirement_intent)) |durable| break :settled durable;
+            }
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expectEqual(retirement_index.?, fenced.index);
+    try std.testing.expectError(error.NativePrimaryRetired, ranges.qualifyNativePointRead(route, cut.table.name, "new", &stale_read));
+    try std.testing.expectError(error.NativePrimaryRetired, DataServer.readNativePrimaryPoint(&ranges, source, a, authority, lookup, .{}));
+    try std.testing.expectError(error.NativePrimaryRetired, DataServer.writeNativePrimaryPoint(&ranges, source, a, authority, mutation, .{}));
     request.placement.plan[0] ^= 1;
     try std.testing.expectError(error.InvalidNativePrimaryReadiness, ranges.attestNativeMount(node, authority, a, request));
 }
@@ -6244,6 +6294,7 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.native_mounts.get(route.group_id) orelse return error.ReadUnavailable;
+        if (mount.host.replica.nativeRetirement() != null) return error.NativePrimaryRetired;
         try mount.host.replica.requireNativeDocumentPoint(route, table, key);
         if (!mount.host.raft.host.isLocalLeader(route.group_id)) return error.NotLeader;
         return self.beginHostRead(mount.host, route.group_id, mount.owner_epoch, @max(minimum_index, route.mounted.index));
@@ -6317,6 +6368,7 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.native_mounts.get(route.group_id) orelse return error.NotLeader;
+        if (mount.host.replica.nativeRetirement() != null) return error.NativePrimaryRetired;
         try mount.host.replica.requireNativeDocumentPoint(route, table, key);
         if (try self.qualifyHostRead(mount.host, mount.owner_epoch, pending) == null) return null;
         pending.completed = true;
