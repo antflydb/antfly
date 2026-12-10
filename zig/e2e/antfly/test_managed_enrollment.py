@@ -1303,6 +1303,10 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
                 )
                 assert verified.returncode == 0, (verified.stdout, verified.stderr)
         assert_no_cleartext(repository, [private_value.encode()])
+        assert wait_until(
+            lambda: not any(cluster.root.rglob(".native-backup-*")),
+            timeout_s=5,
+        ), cluster.debug_logs()
         cluster.cold_restart_data_voters()
         assert wait_until(read, timeout_s=45) == {"secret": private_value}, (
             last_read,

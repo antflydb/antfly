@@ -50,8 +50,33 @@ pub const Capture = struct {
     directory: []const u8,
     file: std.Io.File,
     receipt: birth.BackupReceipt,
+    read_owner: *const fn (Capture, []u8, u64) ?usize,
+    close_owner: *const fn (Capture) void,
+
+    /// Filesystem operations and their error sets belong to the image that
+    /// opened the file. The linked API receives only bytes and a result.
+    pub fn open(alloc: std.mem.Allocator, io: std.Io, directory: []const u8, artifact_path: []const u8, receipt: birth.BackupReceipt) !Capture {
+        const file = try std.Io.Dir.openFileAbsolute(io, artifact_path, .{ .follow_symlinks = false });
+        errdefer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file or stat.size != receipt.artifact_size_bytes) return error.BackupIntegrityFailure;
+        return .{ .alloc = alloc, .io = io, .directory = directory, .file = file, .receipt = receipt, .read_owner = readOwned, .close_owner = closeOwned };
+    }
+
+    pub fn read(self: Capture, bytes: []u8, offset: u64) !void {
+        const size = self.read_owner(self, bytes, offset) orelse return error.BackupTransferFailed;
+        if (size != bytes.len) return error.BackupIntegrityFailure;
+    }
 
     pub fn deinit(self: Capture) void {
+        self.close_owner(self);
+    }
+
+    fn readOwned(self: Capture, bytes: []u8, offset: u64) ?usize {
+        return self.file.readPositionalAll(self.io, bytes, offset) catch null;
+    }
+
+    fn closeOwned(self: Capture) void {
         self.file.close(self.io);
         removeScratch(self.io, self.directory);
         self.alloc.free(self.directory);

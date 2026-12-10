@@ -11970,8 +11970,7 @@ pub const DataServer = struct {
             .path = path,
             .wrapping_keyring_path = keyring,
         }, context);
-        const file = try std.Io.Dir.openFileAbsolute(io, path, .{ .follow_symlinks = false });
-        return .{ .alloc = a, .io = io, .directory = directory, .file = file, .receipt = receipt };
+        return transfer.Capture.open(a, io, directory, path, receipt);
     }
 
     fn exportNativePrimaryBackup(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, request: @import("../metadata/native_primary_birth.zig").BackupRouteRequest, minimum_index: u64, destination: ManagedRaftRanges.NativeBackupDestination, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_birth.zig").BackupReceipt {

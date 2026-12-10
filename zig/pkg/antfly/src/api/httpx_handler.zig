@@ -2002,6 +2002,8 @@ pub const AntflyApiHandler = struct {
         const backup_limit = @import("native_backup_transfer.zig").max_request_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.native_primary_backup, backup_limit, httpx.Handler.bind(self, internalNativeBackup))
+        else if (comptime @hasDecl(@TypeOf(server.*), "postResponseStreaming"))
+            try server.postResponseStreaming(internal_routes.native_primary_backup, httpx.Handler.bind(self, internalNativeBackup))
         else
             try server.post(internal_routes.native_primary_backup, httpx.Handler.bind(self, internalNativeBackup));
         const prepare_limit = @import("../metadata/native_primary_readiness.zig").max_prepare_request_bytes;
@@ -5103,8 +5105,6 @@ pub const AntflyApiHandler = struct {
         };
         defer capture.deinit();
         try transfer.validateReceipt(parsed.value, capture.receipt);
-        const stat = try capture.file.stat(capture.io);
-        if (stat.kind != .file or stat.size != capture.receipt.artifact_size_bytes) return error.BackupIntegrityFailure;
         const receipt = try std.json.Stringify.valueAlloc(ctx.allocator, capture.receipt, .{});
         defer ctx.allocator.free(receipt);
         if (receipt.len > transfer.max_receipt_bytes) return error.BackupIntegrityFailure;
@@ -5114,13 +5114,12 @@ pub const AntflyApiHandler = struct {
         var writer = try ctx.streamResponseWithContentType(200, transfer.content_type);
         var buffer: [64 * 1024]u8 = undefined;
         var offset: u64 = 0;
-        while (offset < stat.size) {
+        while (offset < capture.receipt.artifact_size_bytes) {
             try context.ensureActive();
-            const wanted: usize = @intCast(@min(stat.size - offset, buffer.len));
-            const read = try capture.file.readPositionalAll(capture.io, buffer[0..wanted], offset);
-            if (read != wanted) return error.BackupIntegrityFailure;
-            try writer.write(buffer[0..read]);
-            offset += read;
+            const wanted: usize = @intCast(@min(capture.receipt.artifact_size_bytes - offset, buffer.len));
+            try capture.read(buffer[0..wanted], offset);
+            try writer.write(buffer[0..wanted]);
+            offset += wanted;
         }
         try writer.close();
         return ctx.response.build();
@@ -30717,7 +30716,8 @@ test "native backup transfer requires service authentication and verifies its st
             var scratch = try std.Io.Dir.openDirAbsolute(io, directory, .{});
             defer scratch.close(io);
             try scratch.writeFile(io, .{ .sub_path = "shard.afe", .data = wire });
-            const file = try scratch.openFile(io, "shard.afe", .{});
+            const path = try std.fs.path.join(alloc, &.{ directory, "shard.afe" });
+            defer alloc.free(path);
             var receipt: @import("../metadata/native_primary_birth.zig").BackupReceipt = .{
                 .binding = request.route.expected,
                 .backup_id_sha256 = undefined,
@@ -30731,7 +30731,7 @@ test "native backup transfer requires service authentication and verifies its st
             const Sha256 = std.crypto.hash.sha2.Sha256;
             Sha256.hash(request.backup_id, &receipt.backup_id_sha256, .{});
             Sha256.hash(wire, &receipt.artifact_sha256, .{});
-            return .{ .alloc = alloc, .io = io, .directory = directory, .file = file, .receipt = receipt };
+            return backup.Capture.open(alloc, io, directory, path, receipt);
         }
     };
     const Fault = enum { none, truncated, corrupt };
