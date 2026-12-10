@@ -187,6 +187,60 @@ def assert_no_unexpected_semantic_warning(
     assert "--until complete" in warning
 
 
+def test_lite_cli_reopens_dense_index_for_batch_and_query(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    database = tmp_path / "vectors.aflite"
+
+    def run(*command, body=None):
+        args = [binary, "lite", *command, str(database)]
+        if body is not None:
+            request = tmp_path / "request.json"
+            request.write_text(json.dumps(body))
+            args.extend(["--file", str(request)])
+        result = subprocess.run(args, capture_output=True, check=True, timeout=60)
+        return json.loads(result.stdout)
+
+    run("init")
+    run(
+        "index",
+        "create",
+        body={
+            "name": "vectors",
+            "kind": "dense_vector",
+            "config_json": json.dumps(
+                {
+                    "field": "embedding",
+                    "dims": 2,
+                    "metric": "l2_squared",
+                    "external": True,
+                }
+            ),
+        },
+    )
+    written = run(
+        "batch",
+        body={
+            "inserts": {
+                "doc:alpha": {"title": "Alpha", "_embeddings": {"vectors": [1, 0]}}
+            },
+            "sync_level": "full_index",
+        },
+    )
+    assert written["inserted"] == 1
+    response = run(
+        "query",
+        body={
+            "retrievers": {
+                "nearest": {"semantic": {"index": "vectors", "vector": [1, 0], "k": 1}}
+            },
+            "limit": 1,
+        },
+    )
+    assert [hit["_id"] for hit in response["responses"][0]["hits"]["hits"]] == [
+        "doc:alpha"
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Table lifecycle
 # ---------------------------------------------------------------------------
