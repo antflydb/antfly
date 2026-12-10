@@ -287,6 +287,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "distributed join search hit JSON normalizes non-finite scores",
         "distributed join unmatched worker returns only unmatched synthetic hits",
         "distributed join applies auth row filter to right table filter query",
+        "distributed join filters accept the structured query",
         "distributed join preserves native public filters when adding join predicates",
         "scan request errors map to stable client responses",
         "httpx antfly reads preserve availability and terminal failures",
