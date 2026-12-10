@@ -323,5 +323,146 @@
       ]
     }
   },
-  "additional_screens_method": "Stinkbug, 870 input IDs and resident weights. The Q4 unroll, dense MMA synchronization, contiguous attention and route selector trials substituted only the target shader body. The ordered long-profile trial used the packaged switches. The selector ran to 512 outputs and the remaining candidates to 32. Compile/interception cost affects fresh time."
+  "additional_screens_method": "Stinkbug, 870 input IDs and resident weights. The Q4 unroll, dense MMA synchronization, contiguous attention and route selector trials substituted only the target shader body. The ordered long-profile trial used the packaged switches. The selector ran to 512 outputs and the remaining candidates to 32. Compile/interception cost affects fresh time.",
+  "packaged_router": {
+    "source_commit": "3fa9a220cd",
+    "package_build": "Wolfspider Nix Zig ReleaseFast, 31/31 build steps succeeded. Generated source validation 4/4.",
+    "method": "Single fresh CLI per arm and prompt on Stinkbug. Control sets ANTFLY_INFERENCE_METAL_ORDERED_F32_DOT_2816_128=0. Default uses the generated ordered router. Shared enables ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS in addition. All 512 output IDs and each prompt digest checked. GPU library compilation state may differ across processes.",
+    "host": "stinkbug.local",
+    "package": "1fd14a5da9d76e85fcd09ba5a958cc866a0e5a99cddc068a5f03508f74e8e3d6",
+    "runs": [
+      {
+        "prompt": "medium",
+        "arm": "package-control",
+        "exact": true,
+        "prefill_ms": 920,
+        "decode_ms": 6349,
+        "fresh_s": 12.794929167022929,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "package-default",
+        "exact": true,
+        "prefill_ms": 918,
+        "decode_ms": 6033,
+        "fresh_s": 11.715697334031574,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "package-shared",
+        "exact": true,
+        "prefill_ms": 897,
+        "decode_ms": 6061,
+        "fresh_s": 7.331399332964793,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "package-control",
+        "exact": true,
+        "prefill_ms": 3360,
+        "decode_ms": 6502,
+        "fresh_s": 14.568531958037056,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "package-default",
+        "exact": true,
+        "prefill_ms": 3356,
+        "decode_ms": 6231,
+        "fresh_s": 14.261574291973375,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "package-shared",
+        "exact": true,
+        "prefill_ms": 3333,
+        "decode_ms": 6192,
+        "fresh_s": 9.958539374987595,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "package-shared",
+        "exact": true,
+        "prefill_ms": 3334,
+        "decode_ms": 6237,
+        "fresh_s": 10.040912667056546,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "package-default",
+        "exact": true,
+        "prefill_ms": 3348,
+        "decode_ms": 6235,
+        "fresh_s": 10.064903374994174,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "package-control",
+        "exact": true,
+        "prefill_ms": 3347,
+        "decode_ms": 6522,
+        "fresh_s": 14.696601708070375,
+        "first_difference": null
+      }
+    ]
+  },
+  "selector_on_packaged_router": {
+    "host": "stinkbug.local",
+    "package": "1fd14a5da9d76e85fcd09ba5a958cc866a0e5a99cddc068a5f03508f74e8e3d6",
+    "runs": [
+      {
+        "prompt": "medium",
+        "arm": "stack-base-a",
+        "exact": true,
+        "prefill_ms": 918,
+        "decode_ms": 6073,
+        "fresh_s": 11.730570167070255,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "stack-select",
+        "exact": true,
+        "prefill_ms": 919,
+        "decode_ms": 5985,
+        "fresh_s": 11.605038792011328,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "stack-base-b",
+        "exact": true,
+        "prefill_ms": 920,
+        "decode_ms": 6081,
+        "fresh_s": 11.782718666014262,
+        "first_difference": null
+      }
+    ]
+  },
+  "packaged_decode_trace": {
+    "scope": "Stinkbug, last 24 complete decode command buffers from 870/32. Same GPU observer with separate encoders. Means over encoder tick intervals in ms per generated step. End-to-end timings use uninstrumented runs.",
+    "control": {
+      "command_buffer_median": 14.277,
+      "router_linear": 0.719
+    },
+    "packaged": {
+      "command_buffer_median": 13.702,
+      "router_linear": 0.282,
+      "routed_expert_chain": 2.376,
+      "vocabulary_head_with_norm_and_argmax": 1.413,
+      "small_dense_q4": 1.057,
+      "qkv": 0.851,
+      "local_attention_including_merge": 0.761,
+      "paired_activation_projection": 0.749,
+      "router_selection": 0.517
+    }
+  }
 }
