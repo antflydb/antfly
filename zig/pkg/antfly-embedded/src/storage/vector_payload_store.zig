@@ -204,6 +204,7 @@ pub const Store = struct {
     garbage_since_ns: u64 = 0,
     garbage_deadline_seconds: ?u64 = null,
     capacity_observation: ?resources.CapacityObservation = null,
+    background_admission_deferred_ns: ?u64 = null,
     garbage_max_age_ns: u64 = 5 * std.time.ns_per_min,
     obsolete_debt: u64 = 0,
     inventory: Inventory = .{},
@@ -2770,11 +2771,34 @@ pub const Store = struct {
     /// after 30 seconds, subject to the normal reader and memory fences.
     pub fn collectBackgroundStepDeferredMark(self: *Store, primary: *erased.Store, budget_bytes: u64) !bool {
         self.lock();
+        self.background_admission_deferred_ns = null;
         const defer_scan = self.shouldDeferMark(time.monotonicNs());
         if (defer_scan) self.stats.collection_debt_deferrals += 1;
         self.mutex.unlock();
         if (defer_scan) return false;
         return self.collectStepWithPolicy(primary, budget_bytes, true);
+    }
+
+    /// A periodic mark with no known garbage may wait for a gap between
+    /// readers. Actual debt and a collection already in progress keep their
+    /// normal admission, including persisted reclaim deadlines.
+    pub fn backgroundCollectionAdmission(self: *Store) enum { idle, opportunistic, required } {
+        if (self.backgroundCollectionStepBytes() == 0) return .idle;
+        self.lock();
+        defer self.mutex.unlock();
+        const now = time.monotonicNs();
+        if (self.shouldDeferMark(now)) {
+            self.background_admission_deferred_ns = null;
+            return .idle;
+        }
+        if (self.poisoned or self.collection != null or self.marking != null or self.retiring != null or
+            self.obsolete_debt != 0 or self.garbage_deadline_seconds != null or
+            self.stats.unreferenced_payload_bytes_at_collection != 0) return .required;
+        // Even an audit with no previously recorded debt eventually runs
+        // under continuous serving. Use the existing storage GC age budget.
+        const first = self.background_admission_deferred_ns orelse now;
+        self.background_admission_deferred_ns = first;
+        return if (now -| first >= self.garbage_max_age_ns) .required else .opportunistic;
     }
 
     fn shouldDeferMark(self: *const Store, now: u64) bool {
@@ -7361,6 +7385,31 @@ test "source vector payloads metadata inventory does not validate cold payload b
     try store.inventoryRetainedPayloads();
     try std.testing.expectEqual(@as(u64, 1), store.stats.retained_payloads);
     try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, Store.resolve(&store, a, "model", ref));
+}
+
+test "background collection admission preserves debt and bounds audit deferral" {
+    const a = std.testing.allocator;
+    var memory = lsm.MemoryStorage.init(a);
+    defer memory.deinit();
+    var store = try Store.openWithPolicy(a, memory.storage(), "/gc-admission", false, .float32, .{});
+    defer store.deinit();
+    store.background_gc = true;
+    store.debt_scheduling = false;
+    store.garbage_max_age_ns = std.math.maxInt(u64);
+    try std.testing.expect(store.backgroundCollectionAdmission() == .opportunistic);
+    try std.testing.expect(store.background_admission_deferred_ns != null);
+    store.obsolete_debt = 1;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    store.obsolete_debt = 0;
+    store.garbage_deadline_seconds = 1;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    store.garbage_deadline_seconds = null;
+    store.garbage_max_age_ns = 0;
+    try std.testing.expect(store.backgroundCollectionAdmission() == .required);
+    store.debt_scheduling = true;
+    store.last_mark_completed_ns = time.monotonicNs();
+    try std.testing.expect(store.backgroundCollectionAdmission() == .idle);
+    try std.testing.expect(store.background_admission_deferred_ns == null);
 }
 
 test "source vector payloads background checkpoint starts below hard admission without published reads" {

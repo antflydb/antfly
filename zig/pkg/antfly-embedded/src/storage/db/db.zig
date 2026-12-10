@@ -44448,7 +44448,37 @@ pub const DB = struct {
     fn runArtifactRepairMetadataMaintenanceAfterScan(self: *DB) !bool {
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
+        return self.runArtifactRepairMetadataLocked();
+    }
 
+    fn runScheduledArtifactRepairMetadataAfterScan(self: *DB) !bool {
+        self.tryLockApplyForPortableRuntime() catch |err| switch (err) {
+            error.WriterLocked => {
+                {
+                    // Registering writer intent here would block new readers
+                    // for the lifetime of an unrelated cold query.
+                    try self.lockApplySharedForPortableRuntime();
+                    defer self.core.unlockApplyShared();
+                    if (!self.artifactRepairMetadataRebuildPending() and !self.core.index_manager.graphOwnershipCleanupPending()) {
+                        const source = self.local_execution.source_vectors.load(.acquire) orelse return false;
+                        switch (source.backgroundCollectionAdmission()) {
+                            .idle => return false,
+                            .opportunistic => return true,
+                            .required => {},
+                        }
+                    }
+                }
+                // Real durable work keeps fair writer admission. All mutable
+                // state is rechecked by the maintenance operations after entry.
+                return self.runArtifactRepairMetadataMaintenanceAfterScan();
+            },
+            else => return err,
+        };
+        defer self.core.unlockApply();
+        return self.runArtifactRepairMetadataLocked();
+    }
+
+    fn runArtifactRepairMetadataLocked(self: *DB) !bool {
         var more = try self.core.index_manager.runGraphOwnershipCleanupStep();
         more = (try self.rebuildArtifactRepairSummaryIfMissing(self.alloc)) or more;
         more = (try self.rebuildArtifactRepairKindIndexIfMissing(self.alloc)) or more;
@@ -45514,6 +45544,7 @@ pub const DB = struct {
     }
 
     fn runArtifactRepairMaintenanceTurn(self: *DB) !void {
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return;
         const independent = if (self.local_execution.source_vectors.load(.acquire)) |source| source.independent_scan else false;
         const now = self.independentMaintenanceNowNs();
         if (!independent or now >= self.artifact_repair_metadata_due_ns)
@@ -45525,10 +45556,11 @@ pub const DB = struct {
             // is due. State survives scheduler yields, not a pinned thread.
             if (now >= self.artifact_repair_metadata_due_ns or !source.continueScanWithoutApply()) {
                 self.artifact_repair_metadata_due_ns = now +| artifact_repair_metadata_active_poll_ns;
-                self.artifact_repair_metadata_pending = try self.runArtifactRepairMetadataMaintenanceAfterScan();
+                self.artifact_repair_metadata_pending = try self.runScheduledArtifactRepairMetadataAfterScan();
             }
         } else {
-            self.artifact_repair_metadata_pending = try self.runArtifactRepairMetadataMaintenancePass();
+            if (self.local_execution.source_vectors.load(.acquire)) |source| try source.advanceMarkingSnapshot();
+            self.artifact_repair_metadata_pending = try self.runScheduledArtifactRepairMetadataAfterScan();
         }
     }
 
@@ -160582,6 +160614,38 @@ test "prepared owner schema permits a durable vector write and rejects stale pub
     defer hits.deinit();
     try std.testing.expectEqual(@as(usize, 1), hits.hits.len);
     try std.testing.expectEqualStrings("passage", hits.hits[0].id);
+}
+
+test "idle artifact metadata maintenance admits new readers" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("metadata-admission");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.runArtifactRepairMetadataMaintenanceUntilIdle();
+    const Turn = struct {
+        db: *DB,
+        done: std.Io.Event = .unset,
+        outcome: anyerror!bool = undefined,
+        fn run(t: *@This()) void {
+            t.outcome = t.db.runScheduledArtifactRepairMetadataAfterScan();
+            t.done.set(std.testing.io);
+        }
+    };
+    var turn: Turn = .{ .db = &db };
+    db.core.lockApplyShared();
+    var held = true;
+    defer if (held) db.core.unlockApplyShared();
+    const worker = try std.Thread.spawn(.{}, Turn.run, .{&turn});
+    defer worker.join();
+    turn.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| {
+        db.core.unlockApplyShared();
+        held = false;
+        return err;
+    };
+    try std.testing.expect(!try turn.outcome);
+    try std.testing.expect(db.core.tryLockApplyShared());
+    db.core.unlockApplyShared();
 }
 
 test "owner schema reconciliation yields group admission behind live storage locks" {

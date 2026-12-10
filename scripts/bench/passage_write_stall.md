@@ -412,3 +412,21 @@ The isolated candidate-layout prototype uses the existing eight-caller `cold map
 | Embedded, 709 candidates each | 15.875–15.885 s | 4,767–4,777 | 29,130,752 | 0.698–0.923 ms |
 
 Each arm ran twice with private cold files and zero warm device reads. The eight-caller wave finished within 1.4 ms of the slowest caller in each cold trial. Co-locating references saved sparse lookup I/O. Broad trials still needed roughly 4,770 reads for eight callers. These results support retaining the production format while investigating the actual vector payload reads. The separate WAL layout trials above used the matched VM while a release build was running on the host.
+
+### Matched corpus qualification on a17ea4db15
+
+The 4-vCPU, 8-GiB Wolfspider guest ran the release binary from the v0.3.x PR at `a17ea4db15` (SHA-256 `fa0f01d72686c5838dd9bdc74947eda2796581b99b33ed1ac61112c50c830def`). Reads followed the frozen arrival schedule with eight client slots. Quantiles describe completed requests. An arrival skipped at the slot limit has no measured latency.
+
+| Timed operation | Completed / scheduled | Skipped | Errors or timeouts | p95 | p99 | Maximum |
+|---|---:|---:|---:|---:|---:|---:|
+| Cold serving reads | 229 / 408 | 179 | 0 | 20.771 s | 41.177 s | 42.310 s |
+| Reads during writes | 105 / 105 | 0 | 0 | 1.268 s | 1.661 s | 1.791 s |
+| Durable 128-row batches | 128 / 128 | 0 | 0 | 1.409 s | 1.935 s | 2.013 s |
+
+All 16,384 writes acknowledged in 68.725 s (238.4 rows/s). Across the read checks, 33,400 hits stayed in scope and all 21 overlapping arrivals preserved their rankings. The worst write spent 1.730 s waiting for primary apply. Source and primary syncs took 76 and 48 ms respectively. No batch reached the vector WAL suffix limit.
+
+After the timed phase, 62 scoped reads succeeded while the replacement advanced in the same process. At the 32.289 s sample its applied and target sequences both reached 8689, with 1,112,064 rows indexed. The last acknowledged vector ranked first in both a broad top-100 query (13.528 s) and a targeted query (59 ms). After restart, the listener opened at 1.241 s, catalog access succeeded at 1.395 s, the replacement shard completed primary WAL replay at 1.447 s and installed its storage policy gate at 1.753 s. A serving-shard dense query succeeded at 1.534 s. The acknowledged document matched at 3.872 s and the absent ID returned 404 at 3.926 s. Each tested tenant could read its own document and received 404 for the other tenant's document. The storage policy phase was disabled in this deployment. Tenant filtering was exercised through the authenticated API.
+
+The slowest profiled cold request took 41.687 s; the 42.310 s maximum had no request profile. All 521 rerank mappings missed the row cache. Metadata took 21.418 s, vector artifact reads 5.625 s and child expansion 0.336 s. Of 285 major-fault samples across the process in that interval, 176 fell in replacement vector blocks, 56 in serving postings, 30 in serving segments, 15 in replacement postings and eight in serving vector blocks. These samples include concurrent requests and background work.
+
+A separate request waited 6.015 s for DB access. The symbolized acquisition trace identified artifact-repair metadata maintenance queued behind six readers. Writer preference held up a later query until maintenance acquired and released the lock. The exclusive work took under 1 ms. The subsequent fix lets scheduled maintenance inspect outstanding work under shared access when the exclusive lock is busy. Durable repair and aged collection audits retain fair admission. The focused regression holds one reader open through an idle maintenance turn and admits a second reader. The corpus timings above precede this follow-up.
