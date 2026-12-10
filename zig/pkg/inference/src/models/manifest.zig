@@ -678,6 +678,14 @@ pub const ModelManifest = struct {
             self.hasCapability("lightonocr3");
     }
 
+    pub fn hasLightOnOcr3GgufProjector(self: *const ModelManifest) bool {
+        return self.isLightOnOcr3() and self.usesGgufWeights() and self.gguf_projector_path != null;
+    }
+
+    pub fn hasQwen3VlGgufProjector(self: *const ModelManifest) bool {
+        return self.isQwen3VlGgufBundle() and self.usesGgufWeights() and self.gguf_projector_path != null;
+    }
+
     /// Readers whose vision and text decoder execute through generation,
     /// shared by HTTP, embedded reads and the standalone reader command.
     /// Use the same input contract for generation discovery and media adapters.

@@ -15,10 +15,50 @@
 
 const std = @import("std");
 const attention = @import("src/attention.zig");
+const bf16 = @import("src/attention_bf16.zig");
+
+fn benchmarkBf16Vision(init: std.process.Init, writer: *std.Io.Writer) !void {
+    if (!bf16.supported()) return error.UnsupportedCpu;
+    const heads = 12;
+    const dim = 64;
+    const a = init.gpa;
+    for ([_]usize{ 2051, 10904 }) |sequence| {
+        const count = heads * sequence * dim;
+        const inputs = try a.alloc(f32, count * 3);
+        defer a.free(inputs);
+        var rng = std.Random.DefaultPrng.init(40);
+        for (inputs) |*x| x.* = rng.random().float(f32) * 2 - 1;
+        const q = inputs[0..count];
+        const k = inputs[count..][0..count];
+        const v = inputs[2 * count ..];
+        for (0..4) |sample| {
+            const start = std.Io.Clock.awake.now(init.io).nanoseconds;
+            const reference = try attention.denseAttentionPortableHostWithIo(a, init.io, q, k, v, 1, sequence, heads, dim);
+            defer a.free(reference);
+            const middle = std.Io.Clock.awake.now(init.io).nanoseconds;
+            const result = try bf16.unmasked(a, init.io, q, k, v, sequence, heads);
+            defer a.free(result);
+            const end = std.Io.Clock.awake.now(init.io).nanoseconds;
+            var max_error: f32 = 0;
+            for (result, reference) |x, y| max_error = @max(max_error, @abs(x - y));
+            try writer.print("{{\"sequence\":{d},\"sample\":{d},\"f32_ns\":{d},\"bf16_ns\":{d},\"max_abs_error\":{d:.7}}}\n", .{ sequence, sample, middle - start, end - middle, max_error });
+            try writer.flush();
+        }
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
     var buffer: [8192]u8 = undefined;
     var writer = std.Io.File.stdout().writer(init.io, &buffer);
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, a);
+    defer args.deinit();
+    _ = args.skip();
+    if (args.next()) |mode| {
+        if (std.mem.eql(u8, mode, "--bf16-vision") and args.next() == null)
+            return benchmarkBf16Vision(init, &writer.interface);
+        return error.UnknownBenchmark;
+    }
     for ([_]usize{ 257, 882, 1260 }) |seq| {
         const batch = 2;
         const heads = 16;

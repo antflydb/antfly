@@ -1993,8 +1993,8 @@ pub fn isGenerativeModel(model_type: []const u8) bool {
 /// demoting a family silently disabled its tensor names too.
 pub fn ggufWeightMappingSupported(family: ModelFamily) bool {
     return switch (family) {
-        .llama, .mistral, .qwen2, .qwen3, .qwen3_vl, .gemma, .bitnet, .phi, .deepseek_v4 => true,
-        .qwen3_5, .gpt2, .gpt_neo, .gpt_neox, .gptj, .falcon, .opt, .bloom, .other => false,
+        .llama, .mistral, .qwen2, .qwen3, .qwen3_vl, .qwen3_5, .gemma, .bitnet, .phi, .deepseek_v4 => true,
+        .gpt2, .gpt_neo, .gpt_neox, .gptj, .falcon, .opt, .bloom, .other => false,
     };
 }
 
