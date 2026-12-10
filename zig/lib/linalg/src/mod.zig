@@ -396,6 +396,8 @@ fn PanelsCtx(comptime observing: bool) type {
         a: []const f32,
         b: []const u8,
         c_out: []f32,
+        /// Applied by each worker to its own columns; see `panelColumns`.
+        beta: f32 = 1,
         measurement: if (observing) struct { out: *GemmObservation, evidence: GemmObservation = .{} } else void = if (observing) undefined else {},
         pub const observe_workers = observing;
         fn collect(contexts: []const @This()) void {
@@ -416,7 +418,7 @@ fn PanelsCtx(comptime observing: bool) type {
             defer if (comptime observing) {
                 ctx.measurement.evidence.returned_workers = 1;
             };
-            const body = gemm.sgemmPanelsSelected(ctx.encoding, ctx.b_layout, ctx.n_start, ctx.n_end, ctx.m, ctx.n, ctx.k, ctx.alpha, ctx.a, ctx.b, ctx.c_out);
+            const body = gemm.sgemmPanelsSelected(ctx.encoding, ctx.b_layout, ctx.n_start, ctx.n_end, ctx.m, ctx.n, ctx.k, ctx.alpha, ctx.a, ctx.b, ctx.beta, ctx.c_out);
             if (comptime observing) ctx.measurement.evidence.successful_leaf_returns[@backingInt(body)] += 1;
         }
     };
@@ -464,9 +466,10 @@ pub fn sgemmTransBPanels(io: ?Io, encoding: PanelEncoding, m: usize, n: usize, k
     const row_bytes = encoding.rowBytes(k) orelse return error.InvalidTensorShape;
     if (a.len < m * k or b.len < n * row_bytes or c_out.len < m * n) return error.InvalidTensorShape;
     if (m == 0 or n == 0) return;
-    applyBeta(c_out[0 .. m * n], beta);
-    if (k == 0) return;
-    try dispatchPanels(io, false, panelsTemplate(false, encoding, .n_by_k, m, n, k, alpha, a, b, c_out, {}));
+    if (k == 0) return applyBeta(c_out[0 .. m * n], beta);
+    var template = panelsTemplate(false, encoding, .n_by_k, m, n, k, alpha, a, b, c_out, {});
+    template.beta = beta;
+    try dispatchPanels(io, false, template);
 }
 
 /// Column-group layout of f32 and f16 weights for `sgemmTransBPrepacked`;
@@ -482,9 +485,10 @@ pub fn sgemmTransBPrepacked(io: ?Io, encoding: PanelEncoding, m: usize, n: usize
     if (a.len < m * k or b.len < bytes or c_out.len < m * n) return error.InvalidTensorShape;
     if (@intFromPtr(b.ptr) % 64 != 0) return error.InvalidTensorShape;
     if (m == 0 or n == 0) return;
-    applyBeta(c_out[0 .. m * n], beta);
-    if (k == 0) return;
-    try dispatchPanels(io, false, panelsTemplate(false, encoding, .prepacked, m, n, k, alpha, a, b, c_out, {}));
+    if (k == 0) return applyBeta(c_out[0 .. m * n], beta);
+    var template = panelsTemplate(false, encoding, .prepacked, m, n, k, alpha, a, b, c_out, {});
+    template.beta = beta;
+    try dispatchPanels(io, false, template);
 }
 
 fn SgemmTransBF16ColsCtx(comptime observing: bool) type {
@@ -545,11 +549,13 @@ fn sgemmSyncPolicy(
     out: if (observing) *GemmObservation else void,
 ) void {
     if (m == 0 or n == 0) return;
+    if (k != 0 and transBPanelsPreferred(m, n, k)) {
+        var template = panelsTemplate(observing, .f32, .k_by_n, m, n, k, alpha, a, std.mem.sliceAsBytes(b[0 .. k * n]), c_out, out);
+        template.beta = beta;
+        return dispatchPanels(null, observing, template) catch unreachable;
+    }
     applyBeta(c_out[0 .. m * n], beta);
     if (k == 0) return;
-    if (transBPanelsPreferred(m, n, k)) {
-        return dispatchPanels(null, observing, panelsTemplate(observing, .f32, .k_by_n, m, n, k, alpha, a, std.mem.sliceAsBytes(b[0 .. k * n]), c_out, out)) catch unreachable;
-    }
     if (m < few_rows_max) return dispatchFewRows(null, observing, fewRowsTemplate(observing, m, n, k, alpha, a, b, c_out, out)) catch unreachable;
     const work = @as(u64, m) * @as(u64, n) * @as(u64, k);
     dispatchRows(null, SgemmCtx(observing), .{
@@ -615,11 +621,13 @@ fn sgemmTransBF16WeightsSyncPolicy(
     out: if (observing) *GemmObservation else void,
 ) void {
     if (m == 0 or n == 0) return;
+    if (k != 0 and transBPanelsPreferred(m, n, k)) {
+        var template = panelsTemplate(observing, .f16, .n_by_k, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out);
+        template.beta = beta;
+        return dispatchPanels(null, observing, template) catch unreachable;
+    }
     applyBeta(c_out[0 .. m * n], beta);
     if (k == 0) return;
-    if (transBPanelsPreferred(m, n, k)) {
-        return dispatchPanels(null, observing, panelsTemplate(observing, .f16, .n_by_k, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out)) catch unreachable;
-    }
     const work = @as(u64, m) * @as(u64, n) * @as(u64, k);
     if (dispatchColsTransB(null, SgemmTransBF16ColsCtx(observing), .{
         .n_start = 0,
@@ -688,11 +696,13 @@ fn sgemmTransBSyncPolicy(
     out: if (observing) *GemmObservation else void,
 ) void {
     if (m == 0 or n == 0) return;
+    if (k != 0 and transBPanelsPreferred(m, n, k)) {
+        var template = panelsTemplate(observing, .f32, .n_by_k, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out);
+        template.beta = beta;
+        return dispatchPanels(null, observing, template) catch unreachable;
+    }
     applyBeta(c_out[0 .. m * n], beta);
     if (k == 0) return;
-    if (transBPanelsPreferred(m, n, k)) {
-        return dispatchPanels(null, observing, panelsTemplate(observing, .f32, .n_by_k, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out)) catch unreachable;
-    }
     const work = @as(u64, m) * @as(u64, n) * @as(u64, k);
     if (dispatchColsTransB(null, SgemmTransBColsCtx(observing), .{
         .n_start = 0,
@@ -849,11 +859,13 @@ fn sgemmPolicy(
     out: if (observing) *GemmObservation else void,
 ) Cancelable!void {
     if (m == 0 or n == 0) return;
+    if (k != 0 and transBPanelsPreferred(m, n, k)) {
+        var template = panelsTemplate(observing, .f32, .k_by_n, m, n, k, alpha, a, std.mem.sliceAsBytes(b[0 .. k * n]), c_out, out);
+        template.beta = beta;
+        return dispatchPanels(io, observing, template);
+    }
     applyBeta(c_out[0 .. m * n], beta);
     if (k == 0) return;
-    if (transBPanelsPreferred(m, n, k)) {
-        return dispatchPanels(io, observing, panelsTemplate(observing, .f32, .k_by_n, m, n, k, alpha, a, std.mem.sliceAsBytes(b[0 .. k * n]), c_out, out));
-    }
     if (m < few_rows_max) return dispatchFewRows(io, observing, fewRowsTemplate(observing, m, n, k, alpha, a, b, c_out, out));
     const work = @as(u64, m) * @as(u64, n) * @as(u64, k);
     return dispatchRows(io, SgemmCtx(observing), .{
@@ -913,11 +925,13 @@ fn sgemmTransBPolicy(
     out: if (observing) *GemmObservation else void,
 ) Cancelable!void {
     if (m == 0 or n == 0) return;
+    if (k != 0 and transBPanelsPreferred(m, n, k)) {
+        var template = panelsTemplate(observing, .f32, .n_by_k, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out);
+        template.beta = beta;
+        return dispatchPanels(io, observing, template);
+    }
     applyBeta(c_out[0 .. m * n], beta);
     if (k == 0) return;
-    if (transBPanelsPreferred(m, n, k)) {
-        return dispatchPanels(io, observing, panelsTemplate(observing, .f32, .n_by_k, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out));
-    }
     const work = @as(u64, m) * @as(u64, n) * @as(u64, k);
     if (try dispatchColsTransB(io, SgemmTransBColsCtx(observing), .{
         .n_start = 0,
@@ -989,11 +1003,13 @@ fn sgemmTransBF16WeightsPolicy(
     out: if (observing) *GemmObservation else void,
 ) Cancelable!void {
     if (m == 0 or n == 0) return;
+    if (k != 0 and transBPanelsPreferred(m, n, k)) {
+        var template = panelsTemplate(observing, .f16, .n_by_k, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out);
+        template.beta = beta;
+        return dispatchPanels(io, observing, template);
+    }
     applyBeta(c_out[0 .. m * n], beta);
     if (k == 0) return;
-    if (transBPanelsPreferred(m, n, k)) {
-        return dispatchPanels(io, observing, panelsTemplate(observing, .f16, .n_by_k, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out));
-    }
     const work = @as(u64, m) * @as(u64, n) * @as(u64, k);
     if (try dispatchColsTransB(io, SgemmTransBF16ColsCtx(observing), .{
         .n_start = 0,
@@ -1617,14 +1633,18 @@ test "sgemm column panels and few-row columns over B[k, n] match a direct produc
         };
         const c = try allocator.alloc(f32, m * n);
         defer allocator.free(c);
-        for (0..5) |route| {
+        for (0..6) |route| {
             @memset(c, 1);
             switch (route) {
                 0 => sgemmSync(m, n, k, 2, a, b, 0.5, c),
                 1 => try sgemm(io, m, n, k, 2, a, b, 0.5, c),
-                2 => {
-                    applyBeta(c, 0.5);
-                    prepared_gemm.panelColumns(.f32, .k_by_n, 0, n, m, n, k, 2, a, std.mem.sliceAsBytes(b), c);
+                2 => prepared_gemm.panelColumns(.f32, .k_by_n, 0, n, m, n, k, 2, a, std.mem.sliceAsBytes(b), 0.5, c),
+                5 => {
+                    // beta = 0 stores without reading C: prior NaNs vanish.
+                    @memset(c, std.math.nan(f32));
+                    prepared_gemm.panelColumns(.f32, .k_by_n, 0, n / 2, m, n, k, 2, a, std.mem.sliceAsBytes(b), 0, c);
+                    prepared_gemm.panelColumns(.f32, .k_by_n, n / 2, n, m, n, k, 2, a, std.mem.sliceAsBytes(b), 0, c);
+                    for (c) |*v| v.* += 0.5;
                 },
                 3, 4 => {
                     applyBeta(c, 0.5);
@@ -1772,6 +1792,25 @@ test "transposed column panels match the original dot-product tiles through thre
             else => unreachable,
         }
         for (expected, actual) |e, v| try std.testing.expectApproxEqAbs(e, v, 1e-4);
+    }
+    // beta = 0 stores over C without reading it, for full row tiles and for
+    // fewer rows than one tile.
+    for ([_]usize{ m, 3 }) |rows| {
+        const want = expected[0 .. rows * n];
+        @memset(want, 0);
+        sgemmTransBSequential(rows, n, k, 0.5, a, dense, 0, want);
+        for (0..4) |route| {
+            const got = actual[0 .. rows * n];
+            @memset(got, std.math.nan(f32));
+            switch (route) {
+                0 => try sgemmTransB(io, rows, n, k, 0.5, a, dense, 0, got),
+                1 => try sgemmTransBPanels(null, .q4_0, rows, n, k, 0.5, a, blocks, 0, got),
+                2 => try sgemmTransBPrepacked(null, .f32, rows, n, k, 0.5, a, packed_dense, 0, got),
+                3 => try sgemmTransBPrepacked(io, .f16, rows, n, k, 0.5, a, packed_half, 0, got),
+                else => unreachable,
+            }
+            for (want, got) |e, v| try std.testing.expectApproxEqAbs(e, v, 1e-4);
+        }
     }
     try std.testing.expectError(error.InvalidTensorShape, sgemmTransBPanels(null, .q8_0, m, n, k + 1, 1, a, blocks, 0, actual));
     try std.testing.expectError(error.InvalidTensorShape, sgemmTransBPrepacked(null, .q4_0, m, n, k, 1, a, blocks, 0, actual));

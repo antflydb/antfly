@@ -159,16 +159,23 @@ pub const Layout = enum(u8) {
     k_by_n,
 };
 
-/// `C[0..m, n_start..n_end] += alpha * A * op(B)` for B stored as `layout`;
-/// `n_start` is a multiple of `prepacked_columns` for prepacked weights.
-pub fn panelColumns(encoding: Encoding, layout: Layout, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) void {
+/// `C[0..m, n_start..n_end] = alpha * A * op(B) + beta * C` for B stored as
+/// `layout`; `n_start` is a multiple of `prepacked_columns` for prepacked
+/// weights. With `beta == 0` the first block of k stores its sums, so C is
+/// neither read nor cleared beforehand; other values scale the worker's own
+/// columns first, while they are cache-warm for the accumulation.
+pub fn panelColumns(encoding: Encoding, layout: Layout, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, beta: f32, c: []f32) void {
+    const overwrite = beta == 0;
+    if (!overwrite and beta != 1) for (0..m) |i| {
+        for (c[i * n + n_start .. i * n + n_end]) |*value| value.* *= beta;
+    };
     switch (layout) {
-        .n_by_k => transBColumns(encoding, n_start, n_end, m, n, k, alpha, a, b[0 .. n * encoding.rowBytes(k).?], c),
-        .prepacked => transBPrepacked(encoding, n_start, n_end, m, n, k, alpha, a, b[0..prepackedBytes(encoding, n, k).?], c),
+        .n_by_k => transBColumns(encoding, n_start, n_end, m, n, k, alpha, a, b[0 .. n * encoding.rowBytes(k).?], overwrite, c),
+        .prepacked => transBPrepacked(encoding, n_start, n_end, m, n, k, alpha, a, b[0..prepackedBytes(encoding, n, k).?], overwrite, c),
         .k_by_n => {
             std.debug.assert(encoding == .f32);
             const values: []align(1) const f32 = std.mem.bytesAsSlice(f32, b[0 .. k * n * 4]);
-            columnsKByNTiled(panel_tile, n_start, n_end, m, n, k, alpha, a, values, c);
+            columnsKByNTiled(panel_tile, n_start, n_end, m, n, k, alpha, a, values, overwrite, c);
         },
     }
 }
@@ -176,7 +183,7 @@ pub fn panelColumns(encoding: Encoding, layout: Layout, n_start: usize, n_end: u
 /// `C[0..m, n_start..n_end] += alpha * A * B` with f32 `B[k, n]` rows. Each
 /// block of B is copied into column panels a row segment at a time (no
 /// transpose) and runs against every row tile of A, as in `transBColumns`.
-pub fn columnsKByNTiled(comptime T: type, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []align(1) const f32, c: []f32) void {
+pub fn columnsKByNTiled(comptime T: type, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []align(1) const f32, overwrite: bool, c: []f32) void {
     const NR = T.nr;
     const P = @Vector(NR, f32);
     var block: [T.depth * T.block_columns]f32 align(64) = undefined;
@@ -202,7 +209,7 @@ pub fn columnsKByNTiled(comptime T: type, n_start: usize, n_end: usize, m: usize
                     for (0..NR) |x| panel[l * NR + x] = if (x < live) b[(kb + l) * n + col + x] else 0;
                 }
             }
-            computeBlock(T, NR, &block, offsets[0..panels], m, n, k, alpha, a, c, kb, kc, jb, nc, null);
+            computeBlock(T, NR, &block, offsets[0..panels], m, n, k, alpha, a, overwrite and kb == 0, c, kb, kc, jb, nc, null);
         }
     }
 }
@@ -214,13 +221,13 @@ pub fn columnsKByNTiled(comptime T: type, n_start: usize, n_end: usize, m: usize
 /// streamed against every panel of the block with a broadcast FMA register
 /// tile. Callers split work by output columns, so each worker
 /// decodes only its own rows of B, once per call.
-pub fn transBColumns(encoding: Encoding, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) void {
+pub fn transBColumns(encoding: Encoding, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, overwrite: bool, c: []f32) void {
     switch (encoding) {
-        inline else => |e| transBColumnsTiled(e, panel_tile, n_start, n_end, m, n, k, alpha, a, b, c),
+        inline else => |e| transBColumnsTiled(e, panel_tile, n_start, n_end, m, n, k, alpha, a, b, overwrite, c),
     }
 }
 
-pub fn transBColumnsTiled(comptime encoding: Encoding, comptime T: type, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) void {
+pub fn transBColumnsTiled(comptime encoding: Encoding, comptime T: type, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, overwrite: bool, c: []f32) void {
     const NR = T.nr;
     const row_bytes = encoding.rowBytes(k).?;
     var block: [T.depth * T.block_columns]f32 align(64) = undefined;
@@ -238,7 +245,7 @@ pub fn transBColumnsTiled(comptime encoding: Encoding, comptime T: type, n_start
             // Pull the next block's weight rows toward L2 while this block
             // computes, so packing does not stall on memory.
             var ahead = Prefetch.next(encoding, T, b, row_bytes, n_start, n_end, k, kb, jb, tiles * panels);
-            computeBlock(T, NR, &block, offsets[0..panels], m, n, k, alpha, a, c, kb, kc, jb, nc, &ahead);
+            computeBlock(T, NR, &block, offsets[0..panels], m, n, k, alpha, a, overwrite and kb == 0, c, kb, kc, jb, nc, &ahead);
         }
     }
 }
@@ -291,10 +298,10 @@ pub fn prepackColumns(encoding: Encoding, n: usize, k: usize, b: []const u8, out
 /// `C[0..m, n_start..n_end] += alpha * A * B^T` over a prepacked weight;
 /// `n_start` is a multiple of `prepacked_columns`. f32 groups are read in
 /// place; f16 groups are widened a block at a time, without a transpose.
-pub fn transBPrepacked(encoding: Encoding, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) void {
+pub fn transBPrepacked(encoding: Encoding, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, overwrite: bool, c: []f32) void {
     switch (encoding) {
-        .f32 => transBPrepackedTiled(.f32, panel_tile, n_start, n_end, m, n, k, alpha, a, b, c),
-        .f16 => transBPrepackedTiled(.f16, panel_tile, n_start, n_end, m, n, k, alpha, a, b, c),
+        .f32 => transBPrepackedTiled(.f32, panel_tile, n_start, n_end, m, n, k, alpha, a, b, overwrite, c),
+        .f16 => transBPrepackedTiled(.f16, panel_tile, n_start, n_end, m, n, k, alpha, a, b, overwrite, c),
         else => unreachable,
     }
 }
@@ -314,6 +321,9 @@ fn prepackedFewRows(comptime encoding: Encoding, comptime N: usize, comptime pan
         i += group_rows;
     }
 }
+
+/// Steps of k ahead that `prepackedRowGroup` prefetches its column group.
+const prepacked_prefetch_steps = 32;
 
 fn prepackedRowGroup(comptime encoding: Encoding, comptime N: usize, comptime panel_nr: usize, comptime depth: usize, comptime R: usize, i: usize, n_start: usize, n_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) void {
     const G = prepacked_columns;
@@ -338,6 +348,9 @@ fn prepackedRowGroup(comptime encoding: Encoding, comptime N: usize, comptime pa
         };
         var l: usize = 0;
         while (l + 2 <= kc) : (l += 2) {
+            // The group is one contiguous stream per worker; pulling it 32
+            // steps of k ahead measured 1.07-1.7x at 1-8 rows (AVX-512).
+            inline for (0..2 * G * @sizeOf(E) / 64) |q| @prefetch(@as([*]const u8, @ptrCast(group.ptr)) + (l + prepacked_prefetch_steps) * G * @sizeOf(E) + q * 64, .{ .locality = 3 });
             inline for (0..2) |h| {
                 var bv: [W]V = undefined;
                 inline for (0..W) |w| {
@@ -386,12 +399,15 @@ fn prepackedRowGroup(comptime encoding: Encoding, comptime N: usize, comptime pa
     }
 }
 
-pub fn transBPrepackedTiled(comptime encoding: Encoding, comptime T: type, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) void {
+pub fn transBPrepackedTiled(comptime encoding: Encoding, comptime T: type, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, overwrite: bool, c: []f32) void {
     const G = prepacked_columns;
     const NR = T.nr;
     comptime std.debug.assert(G % NR == 0 and T.block_columns % G == 0);
     std.debug.assert(n_start % G == 0);
-    if (m < T.mr) return prepackedFewRows(encoding, T.lanes, T.nr, T.depth, n_start, n_end, m, n, k, alpha, a, b, c);
+    if (m < T.mr) {
+        if (overwrite) for (0..m) |i| @memset(c[i * n + n_start .. i * n + n_end], 0);
+        return prepackedFewRows(encoding, T.lanes, T.nr, T.depth, n_start, n_end, m, n, k, alpha, a, b, c);
+    }
     var block: if (encoding == .f32) void else [T.depth * T.block_columns]f32 align(64) = undefined;
     var offsets: [T.block_columns / NR]usize = undefined;
     var kb: usize = 0;
@@ -428,7 +444,7 @@ pub fn transBPrepackedTiled(comptime encoding: Encoding, comptime T: type, n_sta
                 }
                 break :blk &block;
             };
-            computeBlock(T, G, source, offsets[0..panels], m, n, k, alpha, a, c, kb, kc, jb, nc, null);
+            computeBlock(T, G, source, offsets[0..panels], m, n, k, alpha, a, overwrite and kb == 0, c, kb, kc, jb, nc, null);
         }
     }
 }
@@ -438,8 +454,9 @@ pub fn transBPrepackedTiled(comptime encoding: Encoding, comptime T: type, n_sta
 /// apart per step of k. A is broadcast straight from its rows, which stay
 /// in L1 across the block's panels; a short last tile repeats row `m - 1`
 /// and drops those results. Packing A into tiles instead cost 4-25% at
-/// 83-368 rows on AVX-512.
-inline fn computeBlock(comptime T: type, comptime stride: usize, source: []const f32, offsets: []const usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, c: []f32, kb: usize, kc: usize, jb: usize, nc: usize, ahead: ?*Prefetch) void {
+/// 83-368 rows on AVX-512. `first` stores the sums over whatever C holds,
+/// for `beta == 0` on the first block of k.
+inline fn computeBlock(comptime T: type, comptime stride: usize, source: []const f32, offsets: []const usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, first: bool, c: []f32, kb: usize, kc: usize, jb: usize, nc: usize, ahead: ?*Prefetch) void {
     const V = @Vector(T.lanes, f32);
     const NR = T.nr;
     var i: usize = 0;
@@ -469,12 +486,12 @@ inline fn computeBlock(comptime T: type, comptime stride: usize, source: []const
                 const row = c[(i + r) * n + j ..];
                 if (cols == NR) {
                     inline for (0..T.panel_vectors) |v| {
-                        const old: V = row[v * T.lanes ..][0..T.lanes].*;
+                        const old: V = if (first) @splat(0) else row[v * T.lanes ..][0..T.lanes].*;
                         row[v * T.lanes ..][0..T.lanes].* = primitives.mulAdd(V, acc[r][v], scale, old);
                     }
                 } else {
                     const flat: [NR]f32 = @bitCast(acc[r]);
-                    for (0..cols) |col| row[col] += alpha * flat[col];
+                    for (0..cols) |col| row[col] = (if (first) 0 else row[col]) + alpha * flat[col];
                 }
             };
         }
@@ -708,8 +725,8 @@ test "transposed panel GEMM decodes f32 f16 q4_0 q8_0 rows against a double refe
             defer a.free(y);
             @memset(y, 0.5);
             const split = (n / 2) / panel_tile.nr * panel_tile.nr;
-            transBColumns(encoding, 0, split, m, n, k, 2, x, bytes, y);
-            transBColumns(encoding, split, n, m, n, k, 2, x, bytes, y);
+            transBColumns(encoding, 0, split, m, n, k, 2, x, bytes, false, y);
+            transBColumns(encoding, split, n, m, n, k, 2, x, bytes, false, y);
             for (0..m) |i| for (0..n) |j| {
                 var expected: f64 = 0;
                 for (0..k) |l| expected += @as(f64, x[i * k + l]) * reference[j * k + l];
@@ -726,8 +743,8 @@ test "transposed panel GEMM decodes f32 f16 q4_0 q8_0 rows against a double refe
                 defer a.free(z);
                 @memset(z, 0.5);
                 const group_split = (n / 2) / prepacked_columns * prepacked_columns;
-                transBPrepacked(encoding, 0, group_split, m, n, k, 2, x, prepacked, z);
-                transBPrepacked(encoding, group_split, n, m, n, k, 2, x, prepacked, z);
+                transBPrepacked(encoding, 0, group_split, m, n, k, 2, x, prepacked, false, z);
+                transBPrepacked(encoding, group_split, n, m, n, k, 2, x, prepacked, false, z);
                 if (m >= panel_tile.mr) {
                     try std.testing.expectEqualSlices(f32, y, z);
                 } else for (y, z) |expected, actual| try std.testing.expectApproxEqAbs(expected, actual, 1e-3);

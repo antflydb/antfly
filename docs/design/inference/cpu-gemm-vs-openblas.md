@@ -41,14 +41,33 @@ row, which is how numpy routes a single-row product.
   baseline x86 keep their tiles; Neon moves from 4 × 2 to 6 × 4 sums.
 - The panel export is now `antfly_x86_sgemm_panels` /
   `antfly_x86_avx512_sgemm_panels`, taking a `Layout` instead of a
-  prepacked flag.
+  prepacked flag, and `beta`.
+- Panel GEMMs apply `beta` inside the kernel. With `beta == 0`, the first
+  block of k stores its sums, so C is neither cleared nor read. Other values
+  scale each worker's own columns. Before this, the caller cleared all of C
+  on one thread before dispatch: 1 MiB at 512³ and 4 MiB at 1024³, while
+  three workers waited. In paired runs this took 512³ from 0.77–0.88× to
+  1.09–1.17× OpenBLAS, 1024³ from 0.83–0.93× to 1.01–1.04×, and one
+  prepacked row up by 1.2×.
+- The few-row kernels prefetch in software:
+  - `sgemmFewRowsColumns` (A·B) prefetches 8 rows of B ahead, since each row
+    starts a new page: 1.14–1.29× at 1–8 rows.
+  - `transBFewRows` (A·Bᵀ) prefetches the next column tile's rows into L2
+    while the current tile computes: 1.08–1.5× at 1–8 rows on weights
+    streamed from DRAM.
+  - `prepackedRowGroup` prefetches its column group 32 steps of k ahead:
+    1.07–1.7× at 1–8 rows.
 
 ## Method
 
 - Both libraries run in one process on the same buffers and alternate per
-  trial (best of 5). Each shape cycles through enough distinct B matrices
-  for 192 MiB, which is less than this host's L3, so these are
-  cache-resident timings.
+  trial (best of 3–5). Each shape cycles through enough distinct B matrices
+  for 192 MiB, which is less than this host's L3. With the prepacked copies
+  the working set is larger than L3, so which buffer is warm depended on run
+  order: OpenBLAS ran the identical GEMV at 32 or 43 GF/s depending only on
+  which path came first. Few-row shapes are therefore also measured with a
+  1 GiB rotation (`BUDGET_MB=1024`), one process per library and path, so
+  both libraries stream B from DRAM.
 - **1 core:** the process is pinned with `taskset -c 0`, OpenBLAS is set to
   1 thread, and Zig runs without an `Io`.
 - **4 cores:** OpenBLAS worker threads keep spinning after a call and slowed
@@ -216,6 +235,18 @@ SVE-256, then AMX bf16 as an opt-in.
   alternating runs), so it was not kept.
 - Comparing the two libraries in one process on 4 cores: OpenBLAS spinning
   halved the Zig results that followed it (see Method).
+- At 512³ and 1024³ on 4 cores, paired against the kernel without them (each
+  quarter-sized job alone runs at the full single-core rate, 141 GF/s):
+  - splitting rows as well as columns across workers: 0.92–1.05×;
+  - packing each 6-row tile of A before its panels: 0.73–1.07×;
+  - prefetching the next tile of A: 0.91–1.05×;
+  - prefetching a tile's C rows before its k loop: 0.92–1.05×;
+  - pinning each spinning worker to one CPU: 0.92–1.04×.
+- One prepacked row:
+  - two column groups streamed together: 0.79–0.91×;
+  - split-k halves: 0.93×;
+  - prefetch distances of 8, 16 or 64 steps, or into L2 only: each lost at
+    some row count to 32 steps into L1.
 
 ## Validation
 
