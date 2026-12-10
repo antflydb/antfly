@@ -4585,7 +4585,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (has_lake_catalog) return metadata_topology_protocol.lake_index_catalog_version;
     const requires_v11 = switch (command) {
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
-        .admit_native_primary => metadata_topology_protocol.native_primary_readiness_version,
+        .admit_native_primary => return metadata_topology_protocol.native_primary_readiness_version,
         .apply_managed_table_file => |bytes| {
             const parsed = std.json.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -5339,6 +5339,42 @@ pub fn nativePrimaryTableReadiness(service: *MetadataService, a: std.mem.Allocat
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     return store.nativePrimaryTableReadiness(a, service.metadata_group_id, table_id);
+}
+
+/// Resume preparation from committed range status. Nothing in this round
+/// publishes the table or enables a data route.
+pub fn advanceNativePrimaryTable(service: *MetadataService, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64) !@import("native_primary_readiness.zig").TableStatus {
+    if (!input.setting_admin) return error.Forbidden;
+    const transport_mod = @import("managed_cohort_coordinator.zig");
+    const context = try transport_mod.setupDeadline(input);
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_readiness_version);
+    var status = try nativePrimaryTableReadiness(service, a, context, table_id);
+    if (status.pending_groups.len == 0) return status;
+    defer status.deinit(a);
+
+    var cut = try coherentLinearizableAdminSnapshot(MetadataService, service, context);
+    defer service.freeAdminSnapshot(&cut);
+    const incarnation = cut.status.metadata_incarnation orelse return error.InvalidNativePrimaryReadiness;
+
+    var local: ?CohortHttp = null;
+    defer if (local) |*executor| executor.deinit();
+    const transport: transport_mod.ReplicaTransport = .{
+        .executor = try managedCohortHttpExecutor(service, &local),
+        .secret = service.internal_service_secret,
+        .issuer = service.internal_service_issuer,
+    };
+    for (status.pending_groups) |group| {
+        const admission = try @import("native_primary_coordinator.zig").collectRange(a, context, transport, .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation }, &cut, table_id, group);
+        defer a.free(admission.receipts);
+        try admitNativePrimary(service, a, context, admission);
+    }
+    return nativePrimaryTableReadiness(service, a, context, table_id);
+}
+
+test "native primary preparation coordinator requires setting authority" {
+    var service: MetadataService = undefined;
+    try std.testing.expectError(error.Forbidden, advanceNativePrimaryTable(&service, std.testing.allocator, .{}, 7));
+    try std.testing.expectEqual(metadata_topology_protocol.native_primary_readiness_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .admit_native_primary = "{}" }));
 }
 
 /// Record verified native storage readiness using the normal metadata Raft

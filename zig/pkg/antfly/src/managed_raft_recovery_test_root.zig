@@ -15,12 +15,14 @@
 
 test {
     _ = @import("metadata/storage/raft_apply_store.zig");
+    _ = @import("metadata/service.zig");
     _ = @import("api/sql/catalog/managed_create.zig");
     _ = @import("api/httpx_handler.zig");
     _ = @import("api/managed_point_client.zig");
     _ = @import("storage/metadata_raft_apply_client.zig").consumer_tests;
     _ = @import("raft/host.zig");
     _ = @import("data/managed_replica.zig");
+    _ = @import("data/runtime.zig");
     _ = @import("raft/transport/managed_cohort.zig");
     _ = @import("raft/transport/managed_snapshot_peer.zig");
     _ = @import("raft/transport/managed_checkpoint_activation.zig");

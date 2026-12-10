@@ -1999,6 +1999,11 @@ pub const AntflyApiHandler = struct {
                 try server.post(table_prefix ++ route[0], httpx.Handler.bind(self, route[1]));
         }
         try server.get(routes.internal_capabilities, httpx.Handler.bind(self, internalCapabilities));
+        const prepare_limit = @import("../metadata/native_primary_readiness.zig").max_prepare_request_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_prepare, prepare_limit, httpx.Handler.bind(self, internalNativePrimaryPrepare))
+        else
+            try server.post(internal_routes.native_primary_prepare, httpx.Handler.bind(self, internalNativePrimaryPrepare));
         const offer_limit = @import("../metadata/managed_table_file.zig").max_offer_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.managed_file_offer, offer_limit, httpx.Handler.bind(self, internalManagedFileOffer))
@@ -4863,6 +4868,31 @@ pub const AntflyApiHandler = struct {
 
     fn internalManagedCohortAttest(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return self.internalManagedSetup(ctx, false);
+    }
+
+    fn internalNativePrimaryPrepare(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../metadata/native_primary_readiness.zig");
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_primary_prepare orelse return textResponse(ctx, 503, "native primary preparation unavailable");
+        @import("../request_deadline.zig").tighten(ctx, wire.prepare_timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary preparation request required");
+        if (body.len > wire.max_prepare_request_bytes) return textResponse(ctx, 413, "native primary preparation request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(wire.PrepareRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native primary preparation request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary preparation request");
+        const receipt = port.prepare(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness, error.InvalidPrimaryKeyPolicyBinding, error.StoreRootEnrollmentChanged, error.InvalidReplicaState => return textResponse(ctx, 409, @errorName(err)),
+            error.MetadataUnavailable, error.BackendRuntimeUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(receipt);
     }
 
     fn internalManagedFileOffer(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -29292,6 +29322,65 @@ test "httpx source scope retirement control refuses missing and invalid authorit
             try std.testing.expectEqual(@as(u16, 401), response.status.code);
         }
     }
+}
+
+test "native primary preparation requires an authenticated internal request" {
+    const a = std.testing.allocator;
+    const wire = @import("../metadata/native_primary_readiness.zig");
+    const Fixture = struct {
+        calls: usize = 0,
+        fn prepare(raw: *anyopaque, _: std.mem.Allocator, request: wire.PrepareRequest, context: operation_contract.RequestContext) !wire.Receipt {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const timeout = (try context.remainingTimeoutMs()).?;
+            try std.testing.expect(timeout > 0 and timeout <= wire.prepare_timeout_ms);
+            if (request.plan[0] != 7) return error.InvalidNativePrimaryReadiness;
+            return .{ .node_id = request.node_id, .pq_key_id = @splat(1), .ed25519 = @splat(2), .mldsa87 = @splat('A') };
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    const issuer = "native-prepare-test";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = issuer,
+        .internal_service_accept_legacy_unauthenticated = true,
+        .native_primary_prepare = .{ .ptr = &fixture, .prepare = Fixture.prepare },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = issuer }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+
+    const path = internal_routes.native_primary_prepare;
+    try std.testing.expect(requiresInternalServicePrincipal(path));
+    try std.testing.expectEqual(.reject, AntflyApiHandler.classifyHotStandbyMutation(.POST, path).?.disposition);
+    for ([_]u16{ 401, 200, 409, 400 }, 0..) |status, index| {
+        const input: wire.PrepareRequest = .{
+            .data_group = 33,
+            .node_id = 4,
+            .store_id = if (index == 3) 0 else 7,
+            .plan = @splat(if (index == 2) 9 else 7),
+        };
+        const body = try std.json.Stringify.valueAlloc(a, input, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ path);
+        defer request.deinit();
+        request.body = body;
+        if (index != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalNativePrimaryPrepare(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+        if (status == 200) {
+            try std.testing.expectEqualStrings("no-store", response.headers.get("Cache-Control").?);
+            const receipt = try std.json.parseFromSlice(wire.Receipt, a, response.body.?, .{});
+            defer receipt.deinit();
+            try std.testing.expectEqual(input.node_id, receipt.value.node_id);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
 }
 
 test "managed cohort attestation requires a service credential" {

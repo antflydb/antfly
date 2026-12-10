@@ -1789,6 +1789,7 @@ pub const ApiHttpServerConfig = struct {
     native_history_control: ?@import("history_control_operations.zig").Port = null,
     native_history_bootstrap_page: ?@import("history_page_operations.zig").Bootstrap.Port = null,
     native_history_page: ?@import("history_page_operations.zig").Port = null,
+    native_primary_prepare: ?@import("../metadata/native_primary_readiness.zig").PreparePort = null,
     managed_file_offer: ?@import("../metadata/managed_table_file.zig").OfferPort = null,
     managed_cohort_attest: ?@import("../metadata/managed_replica_cohort.zig").AttestationPort = null,
     managed_point_read: ?@import("managed_point_operations.zig").Port = null,

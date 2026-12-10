@@ -181,6 +181,27 @@ pub const Plan = struct {
     }
 };
 
+pub const max_prepare_request_bytes = 1024;
+pub const max_receipt_bytes = 8 * 1024;
+pub const prepare_timeout_ms = 5_000;
+
+pub const PrepareRequest = struct {
+    data_group: u64,
+    node_id: u64,
+    store_id: u64,
+    plan: Digest,
+
+    pub fn validate(self: PrepareRequest) !void {
+        if (!local.common_group_ids.isDataGroupId(self.data_group) or self.node_id == 0 or self.store_id == 0 or
+            std.mem.allEqual(u8, &self.plan, 0)) return error.InvalidNativePrimaryReadiness;
+    }
+};
+
+pub const PreparePort = struct {
+    ptr: *anyopaque,
+    prepare: *const fn (*anyopaque, std.mem.Allocator, PrepareRequest, local.api_operation.RequestContext) anyerror!Receipt,
+};
+
 pub const Receipt = struct {
     node_id: u64,
     pq_key_id: [32]u8,

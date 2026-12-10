@@ -104,7 +104,7 @@ pub const Coordinator = struct {
     }
 
     fn attest(self: Coordinator, a: A, context: Context, scope: cohort.Scope, candidate: cohort.Candidate) !cohort.Replica {
-        const reply = try self.transport.post(a, context, candidate.api_url, routes.managed_cohort_attest, scope, cohort.Replica, cohort.max_attestation_bytes);
+        const reply = try self.transport.post(a, context, candidate.api_url, routes.managed_cohort_attest, scope, cohort.Replica, cohort.max_attestation_bytes, 1100);
         try reply.requireCandidate(scope, candidate);
         return reply;
     }
@@ -153,7 +153,13 @@ pub const ReplicaTransport = struct {
     secret: ?[]const u8,
     issuer: ?[]const u8,
 
-    fn post(self: ReplicaTransport, a: A, context: Context, api_url: []const u8, path: []const u8, payload: anytype, comptime Response: type, limit: usize) !Response {
+    pub fn prepareNativePrimary(self: ReplicaTransport, a: A, context: Context, api_url: []const u8, request: @import("native_primary_readiness.zig").PrepareRequest) !@import("native_primary_readiness.zig").Receipt {
+        const wire = @import("native_primary_readiness.zig");
+        try request.validate();
+        return self.post(a, context, api_url, routes.native_primary_prepare, request, wire.Receipt, wire.max_receipt_bytes, wire.prepare_timeout_ms);
+    }
+
+    fn post(self: ReplicaTransport, a: A, context: Context, api_url: []const u8, path: []const u8, payload: anytype, comptime Response: type, limit: usize, timeout_ms: u32) !Response {
         const secret = self.secret orelse return error.SettingAuthorityUnavailable;
         const issuer = self.issuer orelse return error.SettingAuthorityUnavailable;
         if (!cohort.Candidate.validUrl(api_url)) return error.StoreRootEnrollmentChanged;
@@ -176,7 +182,7 @@ pub const ReplicaTransport = struct {
             .content_type = "application/json",
             .headers = &.{.{ .name = auth.header_name, .value = credential }},
             .body = body,
-            .timeout_ms = @min((try context.remainingTimeoutMs()).?, 1100),
+            .timeout_ms = @min((try context.remainingTimeoutMs()) orelse timeout_ms, timeout_ms),
             .max_response_bytes = limit,
             .cancellation = &cancellation,
         }) catch |err| switch (err) {
@@ -212,7 +218,7 @@ pub fn reserveFiles(a: A, context: Context, transport: ReplicaTransport, work: f
         try context.ensureActive();
         const url = destination.api_url orelse continue;
         const request: files.OfferRequest = .{ .scope = work.scope, .cohort_digest = work.cohort_digest, .slot = destination.slot };
-        const offer = transport.post(a, context, url, routes.managed_file_offer, request, files.ReservationOffer, files.max_offer_bytes) catch |err| switch (err) {
+        const offer = transport.post(a, context, url, routes.managed_file_offer, request, files.ReservationOffer, files.max_offer_bytes, 1100) catch |err| switch (err) {
             error.ReadUnavailable, error.StoreRootEnrollmentChanged => continue,
             else => return err,
         };

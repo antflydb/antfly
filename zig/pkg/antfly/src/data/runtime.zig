@@ -5229,6 +5229,16 @@ pub const ManagedRangeKeys = struct {
     }
 };
 
+test "native primary preparation rejects invalid selectors before reading the catalog" {
+    var server: DataServer = undefined;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, DataServer.nativePrimaryPrepareOperation(
+        &server,
+        std.testing.allocator,
+        .{ .data_group = 0, .node_id = 1, .store_id = 1, .plan = @splat(1) },
+        .{},
+    ));
+}
+
 test "managed range operator keys load exact bytes and reject missing files" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -6336,7 +6346,7 @@ pub const DataServerConfig = struct {
 
     /// Prepare a native replica and issue its signed readiness receipt.
     pub fn prepareControlledNativeReplica(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, authority: @import("managed_replica.zig").Authority, catalog: *const antfly.metadata_api.AdminSnapshot, group: u64) !@import("../metadata/native_primary_readiness.zig").Receipt {
-        return @import("managed_replica.zig").Replica.prepareNativeReadiness(a, io, try self.controlledReplicaNode(), authority, catalog, group);
+        return @import("managed_replica.zig").Replica.prepareNativeReadiness(a, io, try self.controlledReplicaNode(), authority, catalog, group, null);
     }
 
     fn controlledReplicaNode(self: DataServerConfig) !@import("managed_replica.zig").Node {
@@ -10655,6 +10665,22 @@ pub const DataServer = struct {
         return setup.node.attestManagedCohort(a, setup.io, setup.authority, setup.reporter, scope, .{ .ptr = self, .call = callManagedFileCatalog }, context);
     }
 
+    fn nativePrimaryPrepareOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../metadata/native_primary_readiness.zig").PrepareRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").Receipt {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try request.validate();
+        try context.ensureActive();
+        const setup = try self.managedReplicaSetup();
+        var node = setup.node;
+        if (node.node_id != request.node_id or node.store_id != request.store_id)
+            return error.InvalidNativePrimaryReadiness;
+        node.storage_context = self.storageKernelContextHandle();
+        node.snapshot_registry = self.snapshot_key_registry;
+        var cut = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
+        defer self.status_source.freeAdminSnapshot(&cut);
+        try context.ensureActive();
+        return @import("managed_replica.zig").Replica.prepareNativeReadiness(a, setup.io, node, setup.authority, &cut, request.data_group, request.plan);
+    }
+
     fn managedFileOfferOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../metadata/managed_table_file.zig").OfferRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/managed_table_file.zig").ReservationOffer {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const secret = if (self.managed_range_keys) |keys| keys.operator_secret else if (self.managed_file_provisioning) |owner|
@@ -11452,6 +11478,10 @@ pub const DataServer = struct {
         api_server_cfg.native_split_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = splitHistoryCutLocalOperation } else null;
         api_server_cfg.native_merge_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = mergeHistoryCutLocalOperation } else null;
         api_server_cfg.native_history_page = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPageOperation } else null;
+        api_server_cfg.native_primary_prepare = if (self.data_raft != null and self.primary_key_registry.directory != null)
+            .{ .ptr = self, .prepare = nativePrimaryPrepareOperation }
+        else
+            null;
         api_server_cfg.managed_file_offer = if (self.data_raft != null and (self.managed_range_keys != null or self.managed_file_provisioning != null))
             .{ .ptr = self, .offer_fn = managedFileOfferOperation }
         else

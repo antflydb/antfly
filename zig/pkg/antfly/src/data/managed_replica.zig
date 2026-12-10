@@ -1182,9 +1182,13 @@ pub const Replica = struct {
         });
     }
 
-    pub fn prepareNativeReadiness(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, catalog: *const metadata.AdminSnapshot, group: u64) !native_readiness.Receipt {
+    pub fn prepareNativeReadiness(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, catalog: *const metadata.AdminSnapshot, group: u64, expected_plan: ?native_readiness.Digest) !native_readiness.Receipt {
         var plan = try native_readiness.Plan.fromCatalog(a, authority, catalog, group);
         defer plan.deinit(a);
+        if (expected_plan) |expected| {
+            if (!std.crypto.timing_safe.eql(native_readiness.Digest, expected, plan.digest))
+                return error.InvalidNativePrimaryReadiness;
+        }
         const signing = local.storage_db_root_signing_identity;
         var root = try signing.load(a, io, node.replica_root_dir);
         defer std.crypto.secureZero(u8, &root.seed);
@@ -2469,9 +2473,9 @@ test "controlled native replica publishes the encrypted primary with WAL and app
     const physical8 = try local.storage_db_root_identity.loadOrCreate(a, io, peers[0]);
     const physical12 = try local.storage_db_root_identity.loadOrCreate(a, io, peers[1]);
     var stores = [_]tm.StoreRecord{
-        .{ .store_id = 19, .node_id = 4, .replica_root_incarnation = physical.incarnation },
-        .{ .store_id = 20, .node_id = 8, .replica_root_incarnation = physical8.incarnation },
-        .{ .store_id = 21, .node_id = 12, .replica_root_incarnation = physical12.incarnation },
+        .{ .store_id = 19, .node_id = 4, .api_url = "http://store-19", .replica_root_incarnation = physical.incarnation },
+        .{ .store_id = 20, .node_id = 8, .api_url = "http://store-20", .replica_root_incarnation = physical8.incarnation },
+        .{ .store_id = 21, .node_id = 12, .api_url = "http://store-21", .replica_root_incarnation = physical12.incarnation },
     };
     const signing = local.storage_db_root_signing_identity;
     const enrollment = @import("../metadata/store_root_enrollment.zig");
@@ -2529,6 +2533,8 @@ test "controlled native replica publishes the encrypted primary with WAL and app
         \\{"active":"k","keys":[{"id":"k","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = keyring });
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, Replica.prepareNativeReadiness(a, io, .{ .node_id = 4, .store_id = 19, .replica_root_dir = root, .registry = cfg.primary_key_registry }, authority, &cut, 31, @splat(1)));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, replica_path, .{}));
     cut.placement_intents = intents[0..2];
     try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, cfg.openControlledNativeReplica(a, io, authority, &cut, 31));
     cut.placement_intents = &intents;
@@ -2572,6 +2578,51 @@ test "controlled native replica publishes the encrypted primary with WAL and app
         try std.testing.expect(try Replica.hasEnvelope(a, io, layout.log_dir, "state-wal"));
         try std.testing.expect(try Replica.hasEnvelope(a, io, layout.root_dir, "managed-apply/data-apply-groups/group-31"));
     }
+    // Use the real bounded HTTP transport and collector against the three
+    // physical replicas. The executor supplies the recipient's catalog read
+    // in process so this storage fixture needs no listening sockets.
+    const transport_http = @import("../raft/transport/http_common.zig");
+    const Executor = struct {
+        nodes: [3]Node,
+        cut: *const metadata.AdminSnapshot,
+        authority: Authority,
+        io: std.Io,
+        calls: usize = 0,
+        fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, outgoing: transport_http.HttpRequest) !transport_http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const parsed = try std.json.parseFromSlice(native_readiness.PrepareRequest, allocator, outgoing.body, .{});
+            defer parsed.deinit();
+            const input = parsed.value;
+            const node = self.nodes[self.calls];
+            self.calls += 1;
+            try std.testing.expectEqual(node.node_id, input.node_id);
+            try std.testing.expectEqual(node.store_id, input.store_id);
+            try std.testing.expectEqual(native_readiness.max_receipt_bytes, outgoing.max_response_bytes.?);
+            try std.testing.expect(std.mem.endsWith(u8, outgoing.uri, @import("../internal/routes.zig").native_primary_prepare));
+            try std.testing.expectEqualStrings(@import("../api/internal_service_auth.zig").header_name, outgoing.headers[0].name);
+            const receipt = try Replica.prepareNativeReadiness(allocator, self.io, node, self.authority, self.cut, input.data_group, input.plan);
+            return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(allocator, receipt, .{}) };
+        }
+    };
+    var executor: Executor = .{
+        .nodes = .{
+            .{ .node_id = 4, .store_id = 19, .replica_root_dir = root, .registry = .{ .directory = root } },
+            .{ .node_id = 8, .store_id = 20, .replica_root_dir = peers[0], .registry = .{ .directory = peers[0] } },
+            .{ .node_id = 12, .store_id = 21, .replica_root_dir = peers[1], .registry = .{ .directory = peers[1] } },
+        },
+        .cut = &cut,
+        .authority = authority,
+        .io = io,
+    };
+    const gathered = try @import("../metadata/native_primary_coordinator.zig").collectRange(a, .{}, .{
+        .executor = .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } },
+        .secret = "0123456789abcdef0123456789abcdef",
+        .issuer = "native-prepare-test",
+    }, authority, &cut, tables[0].table_id, 31);
+    defer a.free(gathered.receipts);
+    try std.testing.expectEqual(@as(usize, 3), executor.calls);
+    @memcpy(&receipts, gathered.receipts);
+
     var plan = try native_readiness.Plan.fromCatalog(a, authority, &cut, 31);
     defer plan.deinit(a);
     {

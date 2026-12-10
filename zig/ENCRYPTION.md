@@ -3289,9 +3289,13 @@ verified plan digest. After restart, the coordinator can read readiness
 by table ID without retransmitting receipts. Metadata checks the table's
 durable range membership and reports which ranges still need valid
 receipts. The table plan digest is available only when every current
-range has a matching admission. The distributed table workflow still
-needs to collect receipts and recheck the table plan when it admits
-the serving route.
+range has a matching admission. The metadata coordinator can request
+preparation from each assigned data store over the authenticated
+internal service route. Each recipient checks the requested plan against
+its own linearizable catalog read before touching storage. The coordinator
+commits one complete range at a time and skips ranges whose admission is
+still current on retry. Distributed table creation still needs to invoke
+the coordinator and recheck the table plan when it admits the serving route.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

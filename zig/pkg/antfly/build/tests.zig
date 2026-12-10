@@ -3863,6 +3863,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = selectTestFilters(b, &.{
             "http host negotiates managed snapshots with enrolled peer roots",
             "managed bootstrap placement checks the local storage owner",
+            "native primary preparation requires an authenticated internal request",
+            "native primary preparation coordinator requires setting authority",
+            "native primary preparation rejects invalid selectors",
             "native primary readiness commits exact enrolled voters",
             "controlled native replica publishes the encrypted primary",
             "three voter encrypted Raft quorum",
