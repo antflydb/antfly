@@ -21,6 +21,7 @@ const buffer = @import("ops/cuda/buffer.zig");
 const CudaContext = @import("ops/cuda/context.zig").CudaContext;
 
 test {
+    _ = matching;
     _ = @import("runtime/kv/hybrid_paged.zig");
     _ = @import("runtime/kv/storage_runtime.zig");
     _ = @import("runtime/kv/writable_blocks.zig");
