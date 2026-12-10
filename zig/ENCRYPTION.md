@@ -3564,6 +3564,13 @@ local range before proposing the batch through encrypted data Raft.
 It returns a receipt only after confirming durable application of the
 exact proposal.
 
+The replay reader checks the repository ciphertext digest while it
+authenticates the encrypted frame index. After this pass, it uses the
+authenticated bundle footer to seek to an object and row offset without
+decoding earlier document blocks. The coordinator can return this
+position after each acknowledged batch. Durable cursor storage is
+pending.
+
 Resumable replay must commit the batch cursor and its row writes
 together in the destination range. Bind the cursor to the restore
 reservation, source shard digest, last archived key and batch digest.

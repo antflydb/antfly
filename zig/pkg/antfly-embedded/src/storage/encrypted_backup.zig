@@ -459,9 +459,11 @@ fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader
 /// against that pass. Group short frames by wire size to bound index growth.
 pub const IndexedFile = struct {
     pub const CachePolicy = enum { sparse, retain_small_body };
+    pub const CiphertextIdentity = struct { size_bytes: u64, sha256: [32]u8 };
     const ScanOptions = struct {
         cache: CachePolicy = .sparse,
         digest_without_manifest: bool = true,
+        expected_ciphertext: ?CiphertextIdentity = null,
     };
     const resident_limit = 2 * 1024 * 1024;
     const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -515,6 +517,16 @@ pub const IndexedFile = struct {
         return initWithCachePolicy(alloc, io, file, provider, max_wire, max_plain, cancellation, .sparse);
     }
 
+    /// Bind the authenticated index to a repository's exact ciphertext in
+    /// the same pass that verifies the encrypted frames. The caller locks
+    /// the descriptor through deinit.
+    pub fn initVerifiedCiphertextUnderSharedLock(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, expected: CiphertextIdentity, max_plain: u64, cancellation: @import("antfly_cancellation").CancellationToken) !IndexedFile {
+        return scan(alloc, io, file, provider, expected.size_bytes, max_plain, cancellation, .{
+            .digest_without_manifest = false,
+            .expected_ciphertext = expected,
+        });
+    }
+
     /// The caller holds the shared lock until deinit. Offline inspection can
     /// retain the authenticated body when its remaining wire size fits the cap.
     pub fn initWithCachePolicy(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64, cancellation: @import("antfly_cancellation").CancellationToken, policy: CachePolicy) !IndexedFile {
@@ -525,12 +537,18 @@ pub const IndexedFile = struct {
         try cancellation.check();
         const stat = try file.stat(io);
         if (stat.kind != .file) return error.InvalidBackupRequest;
+        if (options.expected_ciphertext) |expected| {
+            if (stat.size != expected.size_bytes) return error.BackupArtifactIntegrityMismatch;
+        }
         if (stat.size > max_wire) return error.BackupInputLimitExceeded;
         var io_buf: [32 * 1024]u8 = undefined;
         var reader = file.reader(io, &io_buf);
-        var header = try Header.read(alloc, provider, &reader.interface, null);
+        var hash_buf: [64]u8 = undefined;
+        var hashed = std.Io.Reader.Hashed(Sha256).init(&reader.interface, .init(.{}), &hash_buf);
+        const input = if (options.expected_ciphertext != null) &hashed.reader else &reader.interface;
+        var header = try Header.read(alloc, provider, input, null);
         errdefer header.key.deinit(alloc);
-        var manifest = try readManifest(alloc, &header, &reader.interface, null, max_plain);
+        var manifest = try readManifest(alloc, &header, input, null, max_plain);
         errdefer manifest.deinit(alloc);
         const frame_buffer = try alloc.alloc(u8, chunk_bytes);
         defer {
@@ -550,7 +568,7 @@ pub const IndexedFile = struct {
             if (self.resident) |*body| body.deinit(alloc);
         }
         var cursor: FrameCursor = .{ .remaining = max_plain - manifest.bytes.len };
-        const remaining_wire = std.math.sub(u64, stat.size, reader.logicalPos()) catch return error.SourceFileChanged;
+        const remaining_wire = std.math.sub(u64, stat.size, reader.logicalPos() - hashed.reader.bufferedLen()) catch return error.SourceFileChanged;
         if (options.cache == .retain_small_body and remaining_wire <= resident_limit)
             self.resident = .{ .bytes = try alloc.alloc(u8, @intCast(@min(remaining_wire, cursor.remaining))) };
         var body_hash: ?Sha256 = if (options.digest_without_manifest or manifest.bytes.len != 0) Sha256.init(.{}) else null;
@@ -559,11 +577,11 @@ pub const IndexedFile = struct {
         var max_group: usize = 0;
         while (!cursor.ended) {
             try cancellation.check();
-            const start = reader.logicalPos();
+            const start = reader.logicalPos() - hashed.reader.bufferedLen();
             const ordinal = cursor.index;
             var len: u32 = 0;
             var group_hash = Sha256.init(.{});
-            while (try cursor.next(&self.header, &epoch, &reader.interface, frame_buffer, .verify)) |frame| {
+            while (try cursor.next(&self.header, &epoch, input, frame_buffer, .verify)) |frame| {
                 if (self.resident) |body| {
                     const at: usize = @intCast(self.size + len);
                     if (frame.len > body.bytes.len - at) return error.SourceFileChanged;
@@ -571,8 +589,9 @@ pub const IndexedFile = struct {
                 } else group_hash.update(frame);
                 len += @intCast(frame.len);
                 if (body_hash) |*hash| hash.update(frame);
-                if (reader.logicalPos() > stat.size) return error.SourceFileChanged;
-                if (reader.logicalPos() - start >= chunk_bytes) break;
+                const position = reader.logicalPos() - hashed.reader.bufferedLen();
+                if (position > stat.size) return error.SourceFileChanged;
+                if (position - start >= chunk_bytes) break;
             }
             if (len != 0) {
                 if (self.resident == null) try self.groups.append(alloc, .{
@@ -588,6 +607,10 @@ pub const IndexedFile = struct {
         }
         if (reader.logicalPos() != stat.size) return error.SourceFileChanged;
         try self.checkUnchanged();
+        if (options.expected_ciphertext) |expected| {
+            if (!std.crypto.timing_safe.eql([32]u8, expected.sha256, hashed.hasher.finalResult()))
+                return error.BackupArtifactIntegrityMismatch;
+        }
         if (body_hash) |*hash| self.sha256 = hash.finalResult();
         if (self.resident == null) self.cache = try alloc.alloc(u8, max_group);
         return self;
@@ -710,6 +733,20 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
         }
         try std.testing.expect(try file.tryLock(io, .shared));
         defer file.unlock(io);
+        {
+            const ciphertext = try a.alloc(u8, @intCast(wire_size));
+            defer a.free(ciphertext);
+            try std.testing.expectEqual(ciphertext.len, try file.readPositionalAll(io, ciphertext, 0));
+            var identity: IndexedFile.CiphertextIdentity = .{ .size_bytes = wire_size, .sha256 = undefined };
+            IndexedFile.Sha256.hash(ciphertext, &identity.sha256, .{});
+            var verified = try IndexedFile.initVerifiedCiphertextUnderSharedLock(a, io, file, keys.provider(), identity, max_plain, .none);
+            defer verified.deinit();
+            var restored: [32]u8 = undefined;
+            try std.testing.expectEqual(restored.len, try verified.readAt(&restored, len - restored.len));
+            try std.testing.expectEqualSlices(u8, payload[len - restored.len ..], &restored);
+            identity.sha256[0] ^= 1;
+            try std.testing.expectError(error.BackupArtifactIntegrityMismatch, IndexedFile.initVerifiedCiphertextUnderSharedLock(a, io, file, keys.provider(), identity, max_plain, .none));
+        }
         var view = try IndexedFile.initWithCachePolicy(a, io, file, keys.provider(), wire_size, max_plain, .none, .retain_small_body);
         defer view.deinit();
         try std.testing.expect(view.sha256 != null);

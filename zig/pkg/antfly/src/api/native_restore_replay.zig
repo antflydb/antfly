@@ -24,10 +24,12 @@ pub const max_request_bytes = point.max_write_request_bytes + 16 * 1024;
 pub const max_rows = 256;
 pub const timeout_ms: u32 = 10_000;
 pub const Put = point.WriteRequest.Put;
+pub const Position = local.storage_portable_backup.DocumentReplayPosition;
 
 pub const Progress = struct {
     rows: u64 = 0,
     last: ?point.WriteReceipt = null,
+    next: Position = .{},
 };
 
 pub const Request = struct {

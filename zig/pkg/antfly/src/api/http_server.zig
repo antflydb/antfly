@@ -6031,7 +6031,7 @@ pub const ApiHttpServer = struct {
 
     /// Replay one verified shard into its hidden Raft range. This returns
     /// data write receipts, leaving table publication under metadata control.
-    pub fn replayNativeBackupDestinationRange(self: *ApiHttpServer, alloc: std.mem.Allocator, prepared: *const @import("native_backup_recovery.zig").Prepared, table_id: u64, ordinal: u32, shard_keyring: []const u8, request: api_operation.RequestContext) !@import("native_restore_replay.zig").Progress {
+    pub fn replayNativeBackupDestinationRange(self: *ApiHttpServer, alloc: std.mem.Allocator, prepared: *const @import("native_backup_recovery.zig").Prepared, table_id: u64, ordinal: u32, shard_keyring: []const u8, start: @import("native_restore_replay.zig").Position, request: api_operation.RequestContext) !@import("native_restore_replay.zig").Progress {
         const replay = @import("native_restore_replay.zig");
         const Client = @import("native_point_client.zig").Client;
         const birth = @import("../metadata/native_primary_birth.zig");
@@ -6051,12 +6051,13 @@ pub const ApiHttpServer = struct {
             options: Client.WriteOptions,
             route: birth.RestoreRoute,
             context: api_operation.RequestContext,
-            progress: replay.Progress = .{},
+            progress: replay.Progress,
 
-            pub fn write(state: *@This(), rows: []const replay.Put) !void {
+            pub fn write(state: *@This(), rows: []const replay.Put, next: replay.Position) !void {
                 const batch: replay.Request = .{ .expected = state.route.binding(), .rows = rows };
                 state.progress.last = try state.client.writeToOwners(state.alloc, state.route.endpoints, state.route.mounted, state.options, batch, state.context);
                 state.progress.rows += rows.len;
+                state.progress.next = next;
             }
         };
         var sink: Sink = .{
@@ -6070,8 +6071,9 @@ pub const ApiHttpServer = struct {
             },
             .route = route.value,
             .context = context,
+            .progress = .{ .next = start },
         };
-        try prepared.visitReplayBatches(alloc, ordinal, shard_keyring, context, &sink);
+        try prepared.visitReplayBatches(alloc, ordinal, shard_keyring, start, context, &sink);
         return sink.progress;
     }
 
@@ -71849,6 +71851,11 @@ test "native backup repository publishes only complete current encrypted capture
             const key = try local.storage_internal_keys.documentKeyAlloc(alloc, doc_key);
             defer alloc.free(key);
             try db.put(key, "{}");
+            if (binding.group_id == 132 and !self.wrong_range) {
+                const second = try local.storage_internal_keys.documentKeyAlloc(alloc, "02");
+                defer alloc.free(second);
+                try db.put(second, "{\"second\":true}");
+            }
             const timestamp_key = try local.storage_internal_keys.ttlKeyAlloc(alloc, doc_key);
             defer alloc.free(timestamp_key);
             var timestamp: [24]u8 = undefined;
@@ -71900,9 +71907,16 @@ test "native backup repository publishes only complete current encrypted capture
             try parsed.value.validate();
             try std.testing.expectEqual(self.restore_manifest.?, parsed.value.expected.request.source.manifest_sha256);
             try std.testing.expectEqual(@as(u64, 20), parsed.value.expected.group_id);
-            try std.testing.expectEqual(@as(usize, 1), parsed.value.rows.len);
-            try std.testing.expectEqualStrings("01", parsed.value.rows[0].key);
-            try std.testing.expectEqualStrings("{}", parsed.value.rows[0].json);
+            if (self.replay_writes == 0) {
+                try std.testing.expectEqual(@as(usize, 2), parsed.value.rows.len);
+                try std.testing.expectEqualStrings("01", parsed.value.rows[0].key);
+                try std.testing.expectEqualStrings("{}", parsed.value.rows[0].json);
+            } else {
+                try std.testing.expectEqual(@as(usize, 1), parsed.value.rows.len);
+            }
+            const last = parsed.value.rows[parsed.value.rows.len - 1];
+            try std.testing.expectEqualStrings("02", last.key);
+            try std.testing.expectEqualStrings("{\"second\":true}", last.json);
             const body = try alloc.dupe(u8, "{\"term\":2,\"index\":15}");
             errdefer alloc.free(body);
             const headers = try alloc.alloc(http.Header, 1);
@@ -72013,13 +72027,22 @@ test "native backup repository publishes only complete current encrypted capture
         var route = try server.resolveNativeBackupDestinationRange(a, &recovered, 8, 0, .{ .setting_admin = true });
         defer route.deinit();
         try std.testing.expectEqual(@as(u64, 20), route.value.range.group_id);
-        try std.testing.expectError(error.Forbidden, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{}));
-        const progress = try server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{ .setting_admin = true });
-        try std.testing.expectEqual(@as(u64, 1), progress.rows);
+        try std.testing.expectError(error.Forbidden, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{}, .{}));
+        const progress = try server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{}, .{ .setting_admin = true });
+        try std.testing.expectEqual(@as(u64, 2), progress.rows);
         try std.testing.expectEqual(@as(u64, 15), progress.last.?.index);
+        const caught_up = try server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, progress.next, .{ .setting_admin = true });
+        try std.testing.expectEqual(@as(u64, 0), caught_up.rows);
+        try std.testing.expectEqual(progress.next, caught_up.next);
+        const partial: replay.Position = .{ .object = progress.next.object - 1, .row = 1 };
+        const resumed = try server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, partial, .{ .setting_admin = true });
+        try std.testing.expectEqual(@as(u64, 1), resumed.rows);
+        try std.testing.expectEqual(progress.next, resumed.next);
+        const invalid_cursor: replay.Position = .{ .object = partial.object, .row = 3 };
+        try std.testing.expectError(error.InvalidBackupReplayPosition, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, invalid_cursor, .{ .setting_admin = true }));
         fixture.wrong_restore_bounds = true;
         try std.testing.expectError(error.CatalogGenerationChanged, server.resolveNativeBackupDestinationRange(a, &recovered, 8, 0, .{ .setting_admin = true }));
-        try std.testing.expectError(error.CatalogGenerationChanged, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{ .setting_admin = true }));
+        try std.testing.expectError(error.CatalogGenerationChanged, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{}, .{ .setting_admin = true }));
         fixture.wrong_restore_bounds = false;
         const shard = recovered.shards[0];
         {
@@ -72030,8 +72053,8 @@ test "native backup repository publishes only complete current encrypted capture
             try std.testing.expectEqual(1, try file.readPositionalAll(io, &last, end));
             try file.writePositionalAll(io, &.{last[0] ^ 1}, end);
         }
-        try std.testing.expectError(error.InvalidEncryptedBackup, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{ .setting_admin = true }));
-        try std.testing.expectEqual(@as(usize, 1), fixture.replay_writes);
+        try std.testing.expectError(error.InvalidEncryptedBackup, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{}, .{ .setting_admin = true }));
+        try std.testing.expectEqual(@as(usize, 2), fixture.replay_writes);
     }
     fixture = .{ .keyring_path = keyring_path, .wrong_range = true };
     _ = try server.publishNativeBackupToRepository("accounts", "wrong-range", &location, keyring_path, .{});
