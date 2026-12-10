@@ -426,6 +426,72 @@ pub const ResolvedSnapshot = struct {
     }
 };
 
+pub const SnapshotRetention = struct {
+    snapshot: ResolvedSnapshot,
+    lease: Lease,
+    repository_epoch: u64,
+
+    /// Frees the loaded manifest. The lease is independent of the reader
+    /// process and must be released by its durable owner.
+    pub fn deinit(self: *SnapshotRetention) void {
+        self.snapshot.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Retain the committed snapshot selected by the current ref. The ref
+/// and the retention lease must overlap as GC roots. Any intervening
+/// repository mutation prevents the caller from relying on that overlap.
+pub fn resolveRetainedSnapshot(
+    alloc: std.mem.Allocator,
+    backend: Backend,
+    backup_id: []const u8,
+    lease_id: []const u8,
+    fencing_token: u64,
+    now_unix_ns: i128,
+    expires_at_unix_ns: i128,
+) !SnapshotRetention {
+    const previous_epoch = try backend.read_stable_epoch(backend.context);
+    if (previous_epoch % 2 != 0) return error.BackupRepositoryEpochChanged;
+    const next_epoch = std.math.add(u64, previous_epoch, 2) catch return error.BackupRepositoryEpochChanged;
+    var snapshot = try resolveSnapshot(alloc, backend, backup_id);
+    errdefer snapshot.deinit();
+    const lease: Lease = .{
+        .lease_id = lease_id,
+        .manifest_sha256 = snapshot.ref.value.manifest_sha256,
+        .fencing_token = fencing_token,
+        .expires_at_unix_ns = expires_at_unix_ns,
+    };
+    const encoded = try encodeLeaseCanonicalAlloc(alloc, lease, now_unix_ns);
+    defer alloc.free(encoded);
+    const path = try leasePathAlloc(alloc, lease_id);
+    defer alloc.free(path);
+    const activated = try backend.activate_lease(backend.context, path, encoded, fencing_token);
+    // An identical existing lease leaves the epoch unchanged. If the epoch
+    // advanced beyond the lease write, retain the bounded lease until expiry.
+    // It may be a previous successful admission using this same owner.
+    if (activated != previous_epoch and activated != next_epoch)
+        return error.BackupRepositoryEpochChanged;
+    return .{ .snapshot = snapshot, .lease = lease, .repository_epoch = activated };
+}
+
+pub fn renewSnapshotRetention(alloc: std.mem.Allocator, backend: Backend, lease: *Lease, now_unix_ns: i128, expires_at_unix_ns: i128) !u64 {
+    try validateLease(lease.*, now_unix_ns);
+    if (expires_at_unix_ns < lease.expires_at_unix_ns or lease.base_manifest_sha256 != null)
+        return error.InvalidBackupLease;
+    const path = try leasePathAlloc(alloc, lease.lease_id);
+    defer alloc.free(path);
+    const epoch = try backend.renew_lease(backend.context, path, lease.fencing_token, lease.manifest_sha256, now_unix_ns, expires_at_unix_ns);
+    lease.expires_at_unix_ns = expires_at_unix_ns;
+    return epoch;
+}
+
+pub fn releaseSnapshotRetention(alloc: std.mem.Allocator, backend: Backend, lease: Lease) !u64 {
+    const path = try leasePathAlloc(alloc, lease.lease_id);
+    defer alloc.free(path);
+    return backend.release_lease(backend.context, path, lease.fencing_token);
+}
+
 /// Resolves a mutable ref once, then reads the immutable manifest it names.
 /// Callers retain that digest for the whole operation; a later ref update can
 /// never splice a different snapshot into an in-flight restore.
@@ -1483,6 +1549,7 @@ const TestFilesystemBackend = struct {
     put_blob_calls: usize = 0,
     materialize_blob_calls: usize = 0,
     contains_calls: usize = 0,
+    advance_epoch_before_activation: bool = false,
     epoch: u64 = 0,
     active_lease_fence: u64 = 0,
     require_active_lease_for_manifest: bool = false,
@@ -1615,6 +1682,10 @@ const TestFilesystemBackend = struct {
         const self: *@This() = @ptrCast(@alignCast(context));
         if (fencing_token == 0 or self.active_lease_fence != 0)
             return error.BackupRepositoryBusy;
+        if (self.advance_epoch_before_activation) {
+            self.advance_epoch_before_activation = false;
+            self.finishRootMutation(self.beginRootMutation());
+        }
         const stable_epoch = self.beginRootMutation();
         if (self.fail_next_lease_write) {
             self.fail_next_lease_write = false;
@@ -2186,6 +2257,40 @@ test "repository publishes resolves and materializes one complete deduplicated s
         defer alloc.free(restored);
         try std.testing.expectEqualStrings("same-bytes", restored);
     }
+
+    const before_retention = try backend.read_stable_epoch(backend.context);
+    var retained = try resolveRetainedSnapshot(alloc, backend, "daily", "restore-daily", 54, 3, 100);
+    defer retained.deinit();
+    try std.testing.expectEqualStrings(session.manifest_sha256, retained.lease.manifest_sha256);
+    try std.testing.expectEqual(before_retention + 2, retained.repository_epoch);
+    try std.testing.expectError(error.BackupRepositoryEpochChanged, buildReachability(alloc, backend, &.{}, &.{}, 3, before_retention));
+    var marks = try buildReachability(alloc, backend, &.{}, &.{retained.lease}, 4, retained.repository_epoch);
+    defer marks.deinit(alloc);
+    try std.testing.expect(marks.manifests.contains(session.manifest_sha256));
+    try std.testing.expect(marks.seals.contains(session.manifest_sha256));
+    try std.testing.expect(marks.blobs.contains(&digest));
+
+    var wrong_owner = retained.lease;
+    wrong_owner.fencing_token += 1;
+    try std.testing.expectError(error.BackupPublicationFenced, releaseSnapshotRetention(alloc, backend, wrong_owner));
+    const renewed_epoch = try renewSnapshotRetention(alloc, backend, &retained.lease, 5, 200);
+    try std.testing.expectEqual(@as(i128, 200), retained.lease.expires_at_unix_ns);
+    try std.testing.expectError(error.BackupRepositoryEpochChanged, sweepUnreachable(alloc, backend, &marks, &.{.{
+        .kind = .blob,
+        .sha256 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    }}, 5));
+    try std.testing.expect(try releaseSnapshotRetention(alloc, backend, retained.lease) > renewed_epoch);
+
+    filesystem.advance_epoch_before_activation = true;
+    try std.testing.expectError(error.BackupRepositoryEpochChanged, resolveRetainedSnapshot(alloc, backend, "daily", "restore-race", 55, 6, 300));
+    const raced_lease_path = try leasePathAlloc(alloc, "restore-race");
+    defer alloc.free(raced_lease_path);
+    const raced_lease_bytes = try backend.read_alloc(backend.context, alloc, raced_lease_path, 4096);
+    defer alloc.free(raced_lease_bytes);
+    const rejected_retention = try parseLeaseCanonical(alloc, raced_lease_bytes, 7);
+    defer rejected_retention.deinit();
+    try std.testing.expectEqualStrings(session.manifest_sha256, rejected_retention.value.manifest_sha256);
+    _ = try releaseSnapshotRetention(alloc, backend, rejected_retention.value);
 }
 
 test "repository epoch fences GC and active publication leases retain candidates" {
