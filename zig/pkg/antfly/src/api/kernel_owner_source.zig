@@ -595,7 +595,8 @@ test "query joins cold owner recovery and rechecks admission on wake" {
 }
 
 test "query joins cold owner recovery with bounded cancellation and a foreground handoff" {
-    const Open = ProvisionedKernelOwnerSource.ColdOwnerOpen;
+    const Source = ProvisionedKernelOwnerSource;
+    const Open = Source.ColdOwnerOpen;
     var recovery: Open = .{};
     const io = std.testing.io;
     var waiter: Open.Waiter = .{ .io = io };
@@ -603,13 +604,13 @@ test "query joins cold owner recovery with bounded cancellation and a foreground
     recovery.begin(7);
     try std.testing.expect(recovery.subscribe(&waiter, 7));
     var cancelled = std.atomic.Value(bool).init(true);
-    try std.testing.expectError(error.Cancelled, Open.wait(&waiter, .{ .cancellation = .fromAtomic(&cancelled) }));
+    try std.testing.expectError(error.Cancelled, Source.waitForColdOpen(&waiter, .{ .cancellation = .fromAtomic(&cancelled) }));
     recovery.unsubscribe(&waiter);
     try std.testing.expect(!recovery.hasPendingRechecks());
     try std.testing.expect(recovery.subscribe(&waiter, 7));
-    try std.testing.expectError(error.Timeout, Open.wait(&waiter, .{ .execution_deadline_ns = platform_time.monotonicNs() + std.time.ns_per_ms }));
+    try std.testing.expectError(error.Timeout, Source.waitForColdOpen(&waiter, .{ .execution_deadline_ns = platform_time.monotonicNs() + std.time.ns_per_ms }));
     recovery.finish();
-    try Open.wait(&waiter, .{});
+    try Source.waitForColdOpen(&waiter, .{});
     // Completion preserves foreground priority until the admission retry.
     try std.testing.expect(recovery.hasPendingRechecks());
     recovery.unsubscribe(&waiter);
@@ -5347,93 +5348,20 @@ pub const ProvisionedKernelOwnerSource = struct {
     // One cold owner recovers at a time. Its group is reserved during native I/O.
     // Query waiters subscribe under a separate, short-held mutex. Completion
     // is only a wakeup: each query rechecks its descriptor and serving fences.
-    const ColdOwnerOpen = struct {
-        mutex: std.atomic.Mutex = .unlocked,
-        active_group: ?u64 = null,
-        pending_rechecks: usize = 0,
-        waiters: std.DoublyLinkedList = .{},
+    const ColdOwnerOpen = @import("cold_owner_open.zig").ColdOwnerOpen;
 
-        const Waiter = struct {
-            node: std.DoublyLinkedList.Node = .{},
-            done: std.Io.Event = .unset,
-            io: std.Io,
-            pending: bool = false,
-            point_read: bool = false,
-        };
-
-        fn begin(self: *@This(), group: u64) void {
-            lock(&self.mutex);
-            defer self.mutex.unlock();
-            std.debug.assert(self.active_group == null);
-            self.active_group = group;
+    fn waitForColdOpen(waiter: *ColdOwnerOpen.Waiter, controls: ReadControls) !void {
+        while (true) {
+            try controls.check();
+            // The request's token is polled independently of the native
+            // I/O task. Bound cancellation latency even for a stuck open.
+            waiter.done.waitTimeout(waiter.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(10) } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                else => return err,
+            };
+            return controls.check();
         }
-
-        fn finish(self: *@This()) void {
-            lock(&self.mutex);
-            defer self.mutex.unlock();
-            self.active_group = null;
-            self.signalLocked(false);
-        }
-
-        fn primaryAvailable(self: *@This()) void {
-            lock(&self.mutex);
-            defer self.mutex.unlock();
-            self.signalLocked(true);
-        }
-
-        fn signalLocked(self: *@This(), points_only: bool) void {
-            var next = self.waiters.first;
-            while (next) |node| {
-                next = node.next;
-                const waiter: *Waiter = @fieldParentPtr("node", node);
-                if (points_only and !waiter.point_read) continue;
-                self.waiters.remove(node);
-                waiter.done.set(waiter.io);
-            }
-        }
-
-        fn subscribe(self: *@This(), waiter: *Waiter, group: u64) bool {
-            lock(&self.mutex);
-            defer self.mutex.unlock();
-            if (self.active_group != group) return false;
-            // A different foreground query may already be opening another
-            // owner. Keep one admission claim while joining its completion.
-            if (!waiter.pending) self.pending_rechecks += 1;
-            waiter.pending = true;
-            waiter.done.reset();
-            self.waiters.append(&waiter.node);
-            return true;
-        }
-
-        fn unsubscribe(self: *@This(), waiter: *Waiter) void {
-            // Only the query that owns the waiter changes its claim.
-            if (!waiter.pending) return;
-            lock(&self.mutex);
-            defer self.mutex.unlock();
-            if (!waiter.done.isSet()) self.waiters.remove(&waiter.node);
-            self.pending_rechecks -= 1;
-            waiter.pending = false;
-        }
-
-        fn hasPendingRechecks(self: *@This()) bool {
-            lock(&self.mutex);
-            defer self.mutex.unlock();
-            return self.pending_rechecks != 0;
-        }
-
-        fn wait(waiter: *Waiter, controls: ReadControls) !void {
-            while (true) {
-                try controls.check();
-                // The request's token is polled independently of the native
-                // I/O task. Bound cancellation latency even for a stuck open.
-                waiter.done.waitTimeout(waiter.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(10) } }) catch |err| switch (err) {
-                    error.Timeout => continue,
-                    else => return err,
-                };
-                return controls.check();
-            }
-        }
-    };
+    }
 
     // The opener owns this stack object until withdrawal drains every reader.
     // All admission fields are protected by the short-held registry state lock.
@@ -9316,7 +9244,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // the observed recovery wait from the ordinary contention
                 // budget. The request's own deadline runs throughout.
                 const start = platform_time.monotonicNs();
-                try ColdOwnerOpen.wait(&waiter, controls);
+                try waitForColdOpen(&waiter, controls);
                 deadline_ns +|= platform_time.monotonicNs() -| start;
             } else {
                 try wait_io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);

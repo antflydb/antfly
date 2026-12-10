@@ -577,3 +577,15 @@ A second cold wave traced eight requests through owner admission on the matched 
 On a disposable replacement table, 32 sequential batches of 32 supplied vectors committed with `sync_level=write`. Nearest-rank acknowledgement p95 was 527 ms and maximum was 751 ms. The active known-positive tenant read succeeded 330/330 times and 18 reads overlapped the write schedule. After the final acknowledgement, targeted visibility was first observed at 166.61 s and applied/target equality (8725/8725) at 173.26 s. The only broad search sampled after observing equality timed out at the 180 s deadline. Broad rank one was unverified. The active reader polled after each completion, so this trial establishes correctness for observed reads and cannot qualify the scheduled two-reads-per-second latency gate.
 
 In a separate 32-batch repeat on the same candidate, all 158 active reads were correct and 29 overlapped dispatch through final acknowledgement. The final row first appeared by ID at 72.50 s and ranked first in broad search at 73.45 s. The replacement shard logged 73 publication refusals due to other owner leases after the last write. Of those, 72 occurred while one kernel query held its owner lease from 0.05 s to 72.42 s. A second query spent 62.51 s in the kernel over the same interval. The subsequent broad query completed in 0.40 s. This establishes contention at the publication fence. The receipt cannot distinguish when the row became searchable during either outstanding lookup or attribute its entire observed latency to a declined publication.
+
+#### Single-reader and eight-reader controls
+
+On candidate `68a5102737`, frozen ordinal 0 returned the expected ordered results in 2.456 s alone and 15.634 s in an eight-reader wave. All eight cold requests succeeded in this wave, completing within 15.67 s. For ordinal 0, HBC rerank vector-load time rose from 1.49 s to 14.63 s. In the eight-reader arm, metadata lookup took 8.40 s and artifact reads took 6.24 s. Both arms used the existing immutable-file eviction procedure at startup. The previous 503 and long owner-admission wait did not recur in this pair. Both the admission delay and the concurrent rerank cost therefore need distinct controls.
+
+Run the production cold-open notification gate directly from `zig/`:
+
+```sh
+zig test --dep antfly_platform -Mroot=pkg/antfly/src/api/cold_owner_open.zig -Mantfly_platform=lib/platform/src/root.zig -lc
+```
+
+The standalone test checks one and eight registrations, group identity, early point-read wakeup, deferred dense wakeup, cancellation and release of admission claims. A cached local run took 0.17 s. Changing the primary-ready notification to wake every reader made the eight-registration test fail. This isolates a gate invariant. The linked owner test additionally runs the real physical open and checks all eight callers complete.
