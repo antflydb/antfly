@@ -174214,7 +174214,10 @@ test "privacy SQL text sessions enforce fences and release transferred owners on
     // owner/txn/schema into the session, not only during filter construction.
     try std.testing.expectError(error.IndexRebuilding, db.openDocumentReadSession(a, "", "", stale));
     const Exercise = struct {
-        fn run(alloc: Allocator, database: *DB, opts: types.ScanOptions) !void {
+        fn run(backing: Allocator, database: *DB, opts: types.ScanOptions) !void {
+            // Force moving growth so each run reaches the same allocation indices.
+            var moving = std.testing.FailingAllocator.init(backing, .{ .resize_fail_index = 0 });
+            const alloc = moving.allocator();
             const session = try database.openDocumentReadSession(alloc, "", "", opts);
             defer session.deinit();
             var page = try session.next(alloc, 1);
@@ -174297,15 +174300,18 @@ test "db document SQL sessions deliver typed timestamp cells and compare pushed 
         fn ids(database: *DB, alloc: Allocator, conditions: []const types.RelationalRowQuery.Condition) ![]const u8 {
             const session = try database.openDocumentReadSession(alloc, "", "", .{ .limit = 10, .relational_query = .{ .fields = &.{"at"}, .schema_version = 1, .conditions = conditions } });
             defer session.deinit();
-            var page = try session.next(alloc, 10);
-            defer page.deinit();
             var out: std.ArrayList(u8) = .empty;
-            for (page.rows) |row| {
-                // The row carries its native cell, not an empty JSON value.
-                const cell = try row.cell("at");
-                try std.testing.expect(cell.temporal() != null);
-                try out.appendSlice(alloc, row.id);
-                try out.append(alloc, ' ');
+            errdefer out.deinit(alloc);
+            while (true) {
+                var page = try session.next(alloc, 10);
+                defer page.deinit();
+                for (page.rows) |row| {
+                    const cell = try row.cell("at");
+                    try std.testing.expect(cell.temporal() != null);
+                    try out.appendSlice(alloc, row.id);
+                    try out.append(alloc, ' ');
+                }
+                if (page.after == null) break;
             }
             return out.toOwnedSlice(alloc);
         }
@@ -178657,7 +178663,7 @@ test "db transaction DAG authority prepare commits and exposes durable receipts"
 
     const Source = @import("dag_graph_effects.zig").PreparedSource;
     const source_id = try db.beginTransaction(300);
-    const source = try Source.init(source_id, namespace, &.{.{ .domain = domain, .replacement = replacements[0] }});
+    const source = try Source.init(source_id, namespace, &.{.{ .domain = domain, .authority_namespace = namespace, .replacement = replacements[0] }});
     {
         var manager = try db.core.initTxnManager();
         defer manager.deinit();
