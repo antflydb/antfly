@@ -5441,6 +5441,15 @@ pub fn ensureQueryPopulationCapabilityWithContext(service: anytype, context: api
     try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.sql_population_version);
 }
 
+/// An administrative PQ enrollment or renewal is a rollout opportunity.
+/// Existing PQ enrollment remains available to a mixed-version membership.
+pub fn activateNativeRestorePqWithContext(service: anytype, context: api_operation.RequestContext) !void {
+    ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_restore_mldsa87_version) catch |err| switch (err) {
+        error.TableTopologyProtocolUpgradeRequired => {},
+        else => return err,
+    };
+}
+
 fn restoreActionRequiresSourceGuard(action: @import("restore_staging.zig").Command.Action) bool {
     return switch (action) {
         .reserve, .freeze_rewrite, .begin_cutover, .begin_activation, .publish => true,

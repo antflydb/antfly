@@ -3946,7 +3946,7 @@ const LocalStandaloneMetadata = struct {
                 alloc.free(checked);
                 const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
                 defer alloc.free(bytes);
-                if (bytes.len > 8192) return error.CatalogCommandTooLarge;
+                if (bytes.len > @import("../metadata/store_root_enrollment.zig").max_command_bytes) return error.CatalogCommandTooLarge;
                 try context.ensureActive();
                 const prior_revision = self.durable_revision;
                 store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_store_root_enrollment = bytes }) catch

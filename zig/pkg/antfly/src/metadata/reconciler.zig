@@ -1487,7 +1487,7 @@ const NativeRestoreCapabilityIndex = struct {
         for (admission_groups) |group_id| {
             const group = try index.groups.getOrPut(alloc, group_id);
             if (!group.found_existing) group.value_ptr.* = .{};
-            group.value_ptr.required_version = table_manager.native_generation_restore_protocol_version;
+            group.value_ptr.required_version = table_manager.native_generation_restore_finalization_version;
         }
         for (placements) |intent| {
             const targets = index.groups.getPtr(intent.record.group_id) orelse continue;

@@ -178,6 +178,7 @@ pub const Observation = struct {
     report_digest: ?[32]u8 = null,
     attempt: ?@import("empty_target.zig").Attempt = null,
     empty_target: ?@import("empty_target.zig").Admission = null,
+    native_restore_pq_key_id: ?[32]u8 = null,
     image_attempt: ?@import("target_images.zig").Attempt = null,
     unpublished_retirement: ?@import("unpublished_retirement.zig").Proof = null,
     unpublished_retirement_committed: bool = false,
@@ -193,6 +194,7 @@ pub const Observation = struct {
         if (self.data_version_ready) |ready| return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .data_version_ready = ready });
         if (self.retired_group != null or self.native_retired_image != null or self.native_group_active) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .after = self.after, .retired_group = self.retired_group, .native_group_active = self.native_group_active, .native_retired_image = self.native_retired_image });
         if (self.unpublished_retirement != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .after = self.after, .unpublished_retirement = self.unpublished_retirement, .unpublished_retirement_committed = self.unpublished_retirement_committed });
+        if (self.native_restore_pq_key_id) |key_id| return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .after = self.after, .initialized = self.initialized, .attempt = self.attempt, .empty_target = self.empty_target, .image_attempt = self.image_attempt, .native_restore_pq_key_id = key_id });
         if (self.attempt != null or self.empty_target != null or self.image_attempt != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .after = self.after, .initialized = self.initialized, .attempt = self.attempt, .empty_target = self.empty_target, .image_attempt = self.image_attempt });
         if (self.uninitialized != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .after = self.after, .uninitialized = self.uninitialized });
         if (self.lost_generation != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .after = self.after, .lost_generation = self.lost_generation });

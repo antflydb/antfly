@@ -417,6 +417,7 @@ pub fn verifyDirectory(backing: A, reader: anytype, group: u64, rows: anytype, c
                 const receipt = try staging.OwnerReceipt.decodeNative(a, item.value);
                 const accepted = receipt.native_empty_acceptance orelse return error.InvalidSqlRelationPersistence;
                 try accepted.requireImage(next.previous_initialized.binding, .{ .number = selected.ordinal, .digest = next.previous_attempt_digest });
+                try accepted.verifyRetainedPq(a, reader, group);
             },
             .uuid => {
                 counts.images += 1;

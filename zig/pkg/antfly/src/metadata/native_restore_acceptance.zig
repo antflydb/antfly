@@ -164,6 +164,26 @@ pub const Acceptance = struct {
             return error.InvalidGenerationPublication;
     }
 
+    /// Rejoin admitted evidence with its immutable enrollment. The current
+    /// store report may refer to a successor root or another reporter.
+    pub fn verifyRetainedPq(self: *const Acceptance, a: std.mem.Allocator, reader: anytype, group: u64) !void {
+        if (self.native_restore_mldsa87 == null) return;
+        if (self.metadata_group_id != group) return error.InvalidRestoreStaging;
+        const claim = self.proof.identity;
+        var buf: [256]u8 = undefined;
+        const raw = try reader.get(try enrollment.key(&buf, group, claim.store_id, claim.root_incarnation));
+        var parsed = try std.json.parseFromSlice(enrollment.Identity, a, raw, .{});
+        defer parsed.deinit();
+        if (!parsed.value.matchesClaim(claim)) return error.InvalidRestoreStaging;
+        const key_id = parsed.value.pq_key_id orelse return error.InvalidRestoreStaging;
+        const required = try reader.get(try enrollment.nativeRestorePqRequiredKey(&buf, group, claim.store_id, claim.root_incarnation));
+        if (!std.mem.eql(u8, required, &key_id)) return error.InvalidRestoreStaging;
+        const public = try reader.get(try enrollment.pqKey(&buf, group, claim.store_id, claim.root_incarnation));
+        if (public.len != @sizeOf(signing.PqPublicKey) or !std.crypto.timing_safe.eql(Digest, key_id, signing.pqKeyId(public[0..@sizeOf(signing.PqPublicKey)])))
+            return error.InvalidRestoreStaging;
+        try self.verifyPq(public[0..@sizeOf(signing.PqPublicKey)]);
+    }
+
     /// Old receipts keep their logical completion ID. The extended form binds
     /// both signatures so a stored hybrid receipt cannot lose its extension
     /// while keeping its existing completion ID.

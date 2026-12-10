@@ -909,6 +909,7 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operat
     if (!enroll and input != .fk_initial_retirement_ack) return error.InvalidArgument;
     try context.ensureActive();
     const pq = enroll and input.store_root_enroll.mldsa87 != null;
+    if (pq) try @import("../metadata/service.zig").activateNativeRestorePqWithContext(svc, context);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (pq) protocol.pq_store_root_version else protocol.store_root_enrollment_version);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();

@@ -18982,7 +18982,7 @@ pub const DataServer = struct {
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
             var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
             defer std.crypto.secureZero(u8, &root.seed);
-            result.native_empty_acceptance = owner.attestNativeRestoreAcceptance(alloc, group_id, table_name, descriptor, input, result.native_empty_commit orelse return error.RestoreValidationPending, root, options, context) catch |err| {
+            result.native_empty_acceptance = owner.attestNativeRestoreAcceptance(alloc, io, group_id, table_name, descriptor, input, result.native_empty_commit orelse return error.RestoreValidationPending, root, options, context) catch |err| {
                 reportRestoreOwnerFailure("acceptance", group_id, input, progress.state, err);
                 return err;
             };
@@ -41940,7 +41940,10 @@ fn storeCapabilitiesForMetadata(topology_version: u16) struct { relational: u16,
     const manager = antfly.metadata.table_manager;
     if (topology_version >= topology.privacy_version) return .{
         .relational = manager.relational_topology_protocol_version,
-        .native_restore = manager.native_generation_restore_protocol_version,
+        .native_restore = if (topology_version >= topology.native_restore_mldsa87_version)
+            manager.native_generation_restore_protocol_version
+        else
+            manager.native_generation_restore_finalization_version,
         .artifact_sources = manager.artifact_sources_protocol_version,
     };
     // Released v0.3 metadata accepts coordinated integrity. Alias lifecycle
@@ -47406,6 +47409,14 @@ fn consumerTests() type {
             const instance = try owner.nativeExecutionInstance();
             try std.testing.expect(!std.mem.eql(u8, &instance, &previous.instance));
             try provider.register(scratch, signing_root, 2);
+            if (constrained) {
+                const keys = local.storage_db_root_signing_identity;
+                const enrollment_http = @import("../api/store_root_enrollment_http.zig");
+                var pq = try keys.preparePqIdentity(scratch, std.testing.io, replica_root);
+                defer std.crypto.secureZero(u8, &pq.seed);
+                const enrolled = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, try enrollment_http.encodePqEnrollmentAlloc(scratch, previous.identity, signing_root, pq), .{});
+                try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try enrolled.toDomain(), .{}) });
+            }
             const before_recovery = try store.standaloneRevisionState();
             const claimed = try provider.submit(scratch, owner, signing_root, 2, .{ .claim = .{ .node_id = 9, .instance = instance, .expected_generation = previous.generation, .expected_instance = previous.instance } });
             const after_recovery = try store.standaloneRevisionState();
@@ -47538,6 +47549,19 @@ fn consumerTests() type {
             try std.testing.expectEqualSlices(u8, &try install.digest(), &(installed.native_empty_receipt orelse return error.TestExpectedRealEmptyInstall));
             const acceptance = installed.native_empty_acceptance orelse return error.TestExpectedRealNativeAcceptance;
             try acceptance.requireLogical(43, digest, scope.digest(), install, successor, scope.target_namespace);
+            try std.testing.expectEqual(constrained, acceptance.native_restore_mldsa87 != null);
+            if (constrained) {
+                var classical = acceptance;
+                classical.native_restore_mldsa87 = null;
+                const legacy_receipt: stages.Command = .{
+                    .id = plan.id,
+                    .expected_revision = activating.revision,
+                    .action = .target_admissions_activated,
+                    .receipt = .{ .group_id = 43, .range_id = 43, .plan_digest = digest, .completion_digest = try classical.completionDigest(), .native_empty_acceptance = classical },
+                };
+                try store.applyStandaloneCommand(group, .{ .apply_restore_staging = try std.json.Stringify.valueAlloc(scratch, legacy_receipt, .{}) });
+                try std.testing.expect((try store.loadRestoreStagingReceipt(scratch, group, plan.id, .activating, 43)) == null);
+            }
             try std.testing.expectEqual(.recovering, (try Provider.boot(&provider, scratch, .{ .node = 9 }, null)).record.?.phase);
             try std.testing.expectEqualDeep(before, (try Provider.boot(&provider, scratch, .{ .node = 9, .binding_table = 7 }, null)).initialized.?);
             if (constrained) {
@@ -51020,13 +51044,19 @@ fn consumerTests() type {
 
         test "store capabilities fit each released metadata decoder" {
             const manager = antfly.metadata.table_manager;
-            const current = @import("../metadata/topology_protocol.zig").current_version;
+            const topology = @import("../metadata/topology_protocol.zig");
             for ([_][4]u16{
                 .{ 89, 2, 1, 2 },
                 .{ 91, 2, 1, 4 },
                 .{ 100, 2, 2, 4 },
                 .{
-                    current,
+                    topology.restore_single_audience_binding_version,
+                    manager.relational_topology_protocol_version,
+                    manager.native_generation_restore_finalization_version,
+                    manager.artifact_sources_protocol_version,
+                },
+                .{
+                    topology.native_restore_mldsa87_version,
                     manager.relational_topology_protocol_version,
                     manager.native_generation_restore_protocol_version,
                     manager.artifact_sources_protocol_version,

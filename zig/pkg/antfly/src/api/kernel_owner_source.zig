@@ -8154,7 +8154,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         return committed.value.response;
     }
 
-    pub fn attestNativeRestoreAcceptance(self: *ProvisionedKernelOwnerSource, a: std.mem.Allocator, group: u64, table: []const u8, descriptor: descriptor_contract.Descriptor, input: @import("restore_owner.zig").Request, expected: @import("antfly_local_sources").storage_db_native_empty_generation.Receipt, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, options: RestoreOwnerOptions, context: request_operation.RequestContext) !@import("../metadata/native_restore_acceptance.zig").Acceptance {
+    pub fn attestNativeRestoreAcceptance(self: *ProvisionedKernelOwnerSource, a: std.mem.Allocator, io: std.Io, group: u64, table: []const u8, descriptor: descriptor_contract.Descriptor, input: @import("restore_owner.zig").Request, expected: @import("antfly_local_sources").storage_db_native_empty_generation.Receipt, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, options: RestoreOwnerOptions, context: request_operation.RequestContext) !@import("../metadata/native_restore_acceptance.zig").Acceptance {
         const contract = @import("../metadata/native_restore_acceptance.zig");
         const persistence = @import("antfly_local_sources").common_topology_records.RelationPersistence;
         if (input.action != .install_native_empty or descriptor.sql_persistence == null) return error.InvalidRestoreStagingCommand;
@@ -8228,6 +8228,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         result.proof = try result.proof.sign(root, try result.digest());
         try result.requireLogical(group, input.scope.plan_digest, input.scope.digest(), input.native_empty_install.?, binding.descriptor, input.scope.target_namespace);
         try result.requireInitialized(captured.initialized, captured.boot.generation, captured.boot.instance, attempt);
+        if (captured.native_restore_pq_key_id) |key_id| {
+            const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+            var pq = (try keys.loadPqIdentity(a, io, self.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            try result.countersign(&pq, key_id);
+        }
         return result;
     }
 
@@ -8432,6 +8438,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         metadata_group_id: u64,
         attempt: ?@import("../metadata/native_restore_acceptance.zig").Attempt = null,
         empty_target: ?@import("../metadata/sql/relation_lifecycle/empty_target.zig").Admission = null,
+        native_restore_pq_key_id: ?[32]u8 = null,
     };
 
     fn initializedForDescriptor(self: *ProvisionedKernelOwnerSource, descriptor: descriptor_contract.Descriptor, controls: ReadControls) !@import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding {
@@ -8547,7 +8554,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const current = observed.attempt orelse return error.SqlRelationRecoveryIncomplete;
             break :captured .{ .number = current.number, .digest = current.digest };
         } else null;
-        return .{ .boot = boot, .initialized = signed.binding, .signing = signing, .metadata_group_id = signed.metadata_group_id, .attempt = attempt, .empty_target = if (recovering_empty) observed.empty_target else null };
+        return .{ .boot = boot, .initialized = signed.binding, .signing = signing, .metadata_group_id = signed.metadata_group_id, .attempt = attempt, .empty_target = if (recovering_empty) observed.empty_target else null, .native_restore_pq_key_id = observed.native_restore_pq_key_id };
     }
 
     /// Per-group execution selection for private metadata control. This does
