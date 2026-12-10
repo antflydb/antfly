@@ -27492,7 +27492,12 @@ pub const DB = struct {
             self.* = undefined;
         }
 
-        pub fn writeEncryptedFile(self: *OrderedPrimaryBackup, table: []const u8, backup_id: []const u8, destination: []const u8, keyring: []const u8, cancellation: types.CancellationToken) !void {
+        pub const Artifact = struct {
+            size_bytes: u64,
+            sha256: [32]u8,
+        };
+
+        pub fn writeEncryptedFile(self: *OrderedPrimaryBackup, table: []const u8, backup_id: []const u8, destination: []const u8, keyring: []const u8, cancellation: types.CancellationToken) !Artifact {
             const checkpoint: RowPolicyOutputCheckpoint = .{ .upstream = cancellation, .lease = &self.lease };
             const guarded = checkpoint.token();
             try guarded.check();
@@ -27500,8 +27505,9 @@ pub const DB = struct {
             defer staged.deinit(self.alloc, self.io);
             var buffer: [64 * 1024]u8 = undefined;
             var file = staged.file.writer(self.io, &buffer);
+            var ciphertext = std.Io.Writer.Hashed(std.crypto.hash.sha2.Sha256).initHasher(&file.interface, .init(.{}), &.{});
             var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = self.alloc, .io = self.io, .path = keyring };
-            var archive = try @import("../encrypted_backup.zig").Sealer.init(self.alloc, self.io, keys.provider(), "", &file.interface);
+            var archive = try @import("../encrypted_backup.zig").Sealer.init(self.alloc, self.io, keys.provider(), "", &ciphertext.writer);
             defer archive.deinit(self.alloc);
             const restore = @import("../lite/restore_staging.zig");
             var limited = restore.LimitedWriter.init(&archive.interface, restore.max_afb_file_bytes);
@@ -27509,9 +27515,11 @@ pub const DB = struct {
                 return if (limited.exceeded) error.BackupExpansionLimitExceeded else err;
             try guarded.check();
             try archive.finish();
+            try ciphertext.writer.flush();
             try file.end();
             try guarded.check();
             try staged.publish(self.io);
+            return .{ .size_bytes = file.logicalPos(), .sha256 = ciphertext.hasher.finalResult() };
         }
     };
 

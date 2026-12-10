@@ -3158,6 +3158,13 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.nativePrimaryBackupRouteJson(alloc, svc.metadata_group_id, request);
         },
+        .native_primary_backup_plan => |name| blk: {
+            try context.ensureActive();
+            try @import("../api/tables.zig").validateInternalTableMutationName(name);
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.nativePrimaryBackupPlanJson(alloc, svc.metadata_group_id, name);
+        },
         .native_primary_drop_target => |name| blk: {
             try context.ensureActive();
             try svc.ensureLinearizableReadWithContext(context);

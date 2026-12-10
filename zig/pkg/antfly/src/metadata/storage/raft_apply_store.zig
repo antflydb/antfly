@@ -27474,11 +27474,50 @@ pub const RaftApplyStore = struct {
         const a = arena.allocator();
         const header = (try nativePrimaryHeaderByNameTxn(a, &txn, group, request.table)) orelse return encodeNativePrimaryRoute(alloc, null);
         const publication = (try nativePrimaryPublicationTxn(&txn, group, header)) orelse return encodeNativePrimaryRoute(alloc, null);
-        if (!std.meta.eql(publication, request.publication)) return error.CatalogGenerationChanged;
+        if (!std.meta.eql(publication, request.expected.publication) or !std.meta.eql(header.authority, request.expected.authority))
+            return error.CatalogGenerationChanged;
         _ = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.native_primary_publication_version);
         if (try nativePrimaryRetirementTxn(&txn, group, publication)) return error.NativePrimaryRetired;
-        const current = try self.nativePrimaryAdmittedRouteTxn(a, &txn, group, header, publication, request.data_group);
+        const current = try self.nativePrimaryAdmittedRouteTxn(a, &txn, group, header, publication, request.expected.group_id);
+        if (!std.meta.eql(current.point.binding(), request.expected)) return error.CatalogGenerationChanged;
         return encodeNativePrimaryRoute(alloc, current.point);
+    }
+
+    /// Read the complete range inventory for one published table in a
+    /// single catalog transaction. Per-range export rechecks the binding.
+    pub fn nativePrimaryBackupPlanJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: []const u8) ![]u8 {
+        const tables = @import("../../api/tables.zig");
+        try tables.validateInternalTableMutationName(table);
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const header = (try nativePrimaryHeaderByNameTxn(a, &txn, group, table)) orelse return alloc.dupe(u8, "null");
+        const publication = (try nativePrimaryPublicationTxn(&txn, group, header)) orelse return alloc.dupe(u8, "null");
+        _ = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.native_primary_publication_version);
+        if (try nativePrimaryRetirementTxn(&txn, group, publication)) return error.NativePrimaryRetired;
+        try native_birth.validateTable(header.table);
+        const ranges = try a.alloc(native_birth.BackupPlan.Range, header.table.min_ranges);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        for (ranges, 0..) |*range, ordinal| {
+            defer _ = scratch.reset(.retain_capacity);
+            const data_group = try tables.deriveInitialRangeGroupIdForGeneration(table, @intCast(ordinal), header.table.min_ranges, header.transition_generation);
+            const mounted = try self.nativePrimaryAdmittedMountTxn(scratch.allocator(), &txn, group, header, data_group);
+            range.* = .{
+                .group_id = mounted.cut.range.group_id,
+                .range_id = mounted.cut.range.range_id,
+                .start_key = try a.dupe(u8, mounted.cut.range.start_key),
+                .end_key = if (mounted.cut.range.end_key) |end| try a.dupe(u8, end) else null,
+                .plan = mounted.plan.digest,
+            };
+        }
+        const plan: native_birth.BackupPlan = .{ .authority = header.authority, .publication = publication, .table = header.table, .ranges = ranges };
+        const bytes = try std.json.Stringify.valueAlloc(alloc, plan, .{});
+        errdefer alloc.free(bytes);
+        if (bytes.len > native_birth.BackupPlan.max_encoded_bytes) return error.CatalogCommandTooLarge;
+        return bytes;
     }
 
     fn encodeNativePrimaryRoute(alloc: std.mem.Allocator, route: ?native_birth.PointRoute) ![]u8 {
@@ -27500,6 +27539,21 @@ pub const RaftApplyStore = struct {
     }
 
     fn nativePrimaryAdmittedRouteTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, header: native_birth.Header, publication: native_birth.Publication, data_group: u64) !struct { point: native_birth.PointRoute, plan: native_readiness.Plan } {
+        const current = try self.nativePrimaryAdmittedMountTxn(a, txn, group, header, data_group);
+        const endpoints = try a.alloc(native_birth.PointRoute.Endpoint, current.cut.stores.len);
+        for (current.cut.stores, endpoints) |store, *endpoint| {
+            endpoint.* = .{
+                .target = .{ .node_id = store.node_id, .store_id = store.store_id, .root_incarnation = store.replica_root_incarnation },
+                .api_url = if (managed_cohort.Candidate.validUrl(store.api_url)) store.api_url else null,
+            };
+        }
+        return .{
+            .point = .{ .publication = publication, .authority = header.authority, .group_id = data_group, .range_id = current.cut.range.range_id, .plan = current.plan.digest, .mounted = current.mount.position, .endpoints = endpoints },
+            .plan = current.plan,
+        };
+    }
+
+    fn nativePrimaryAdmittedMountTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, header: native_birth.Header, data_group: u64) !struct { cut: native_birth.PreparationCut, plan: native_readiness.Plan, mount: native_readiness.MountRecord } {
         var key: [256]u8 = undefined;
         const admitted = (try stagingGet(txn, try native_readiness.key(&key, group, data_group))) orelse return error.StorageOwnerAdmissionPending;
         var cut = (try self.nativePrimaryBirthCutTxn(a, txn, group, data_group)) orelse return error.InvalidCatalogRecord;
@@ -27507,17 +27561,7 @@ pub const RaftApplyStore = struct {
         cut.admitted_plan = try native_readiness.decodeDigest(admitted);
         const plan = try cut.admittedPlan(a, header.authority, data_group);
         const mount = (try currentNativeMountTxn(txn, group, data_group, &plan)) orelse return error.StorageOwnerAdmissionPending;
-        const endpoints = try a.alloc(native_birth.PointRoute.Endpoint, cut.stores.len);
-        for (cut.stores, endpoints) |store, *endpoint| {
-            endpoint.* = .{
-                .target = .{ .node_id = store.node_id, .store_id = store.store_id, .root_incarnation = store.replica_root_incarnation },
-                .api_url = if (managed_cohort.Candidate.validUrl(store.api_url)) store.api_url else null,
-            };
-        }
-        return .{
-            .point = .{ .publication = publication, .authority = header.authority, .group_id = data_group, .range_id = cut.range.range_id, .plan = plan.digest, .mounted = mount.position, .endpoints = endpoints },
-            .plan = plan,
-        };
+        return .{ .cut = cut, .plan = plan, .mount = mount };
     }
 
     fn nativePrimaryBirthStatusTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, header: native_birth.Header, stage: enum { prepared, mounted }) !native_readiness.TableStatus {
@@ -68588,6 +68632,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try Apply.command(&source, a, group, 11, .{ .publish_native_primary_routes = wrong });
     try std.testing.expectEqualSlices(u8, "null", try source.nativePrimaryPointRouteJson(a, group, low));
     try std.testing.expectEqualSlices(u8, "null", try source.nativePrimaryPointRouteJson(a, group, high));
+    try std.testing.expectEqualStrings("null", try source.nativePrimaryBackupPlanJson(a, group, private_table.name));
     try source.nativePrimaryPublicationControl(group, publication, false);
     try Apply.command(&source, a, group, 12, .{ .publish_native_primary_routes = publication });
     try source.nativePrimaryPublicationControl(group, publication, true);
@@ -68614,6 +68659,17 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectEqual(@as(usize, 1), second_page.entries.len);
     try std.testing.expectEqualStrings("private-native-tail", second_page.entries[0].name);
     try std.testing.expect(second_page.next_table_id == null);
+    const backup_plan_bytes = try source.nativePrimaryBackupPlanJson(a, group, private_table.name);
+    const backup_plan = (try std.json.parseFromSliceLeaky(?native_birth.BackupPlan, a, backup_plan_bytes, .{})) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(publication, backup_plan.publication);
+    try std.testing.expectEqualStrings(private_table.schema_json, backup_plan.table.schema_json);
+    try std.testing.expectEqual(@as(usize, 2), backup_plan.ranges.len);
+    try std.testing.expectEqualStrings("", backup_plan.ranges[0].start_key);
+    try std.testing.expectEqualStrings(backup_plan.ranges[0].end_key.?, backup_plan.ranges[1].start_key);
+    try std.testing.expect(backup_plan.ranges[1].end_key == null);
+    var export_receipts: [2]native_birth.BackupReceipt = undefined;
+    var attempt: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("native-daily", &attempt, .{});
     for ([_]native_birth.PointRouteRequest{ low, high }, 0..) |request, ordinal| {
         const route_bytes = try source.nativePrimaryPointRouteJson(a, group, request);
         const route = (try std.json.parseFromSliceLeaky(?native_birth.PointRoute, a, route_bytes, .{})) orelse return error.TestUnexpectedResult;
@@ -68623,11 +68679,31 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         try std.testing.expectEqual(binding.position, route.mounted);
         try std.testing.expectEqualSlices(u8, if (expected_group == first_private_group) &private_plan.digest else &second_plan.digest, &route.plan);
         try std.testing.expectEqual(nodes.len, route.endpoints.len);
-        var backup_lookup: native_birth.BackupRouteRequest = .{ .table = private_table.name, .publication = publication, .data_group = expected_group };
+        const range = backup_plan.ranges[ordinal];
+        try std.testing.expectEqual(route.binding(), backup_plan.binding(range));
+        var backup_lookup = backup_plan.routeRequest(range);
         try std.testing.expectEqualStrings(route_bytes, try source.nativePrimaryBackupRouteJson(a, group, backup_lookup));
-        backup_lookup.publication.mount_plan[0] ^= 1;
+        backup_lookup.expected.plan[0] ^= 1;
         try std.testing.expectError(error.CatalogGenerationChanged, source.nativePrimaryBackupRouteJson(a, group, backup_lookup));
+        export_receipts[ordinal] = .{
+            .binding = route.binding(),
+            .backup_id_sha256 = attempt,
+            .barrier_term = 3,
+            .applied_index = 12,
+            .document_term = 0,
+            .document_index = 0,
+            .artifact_size_bytes = 400,
+            .artifact_sha256 = @splat(5),
+        };
     }
+    try backup_plan.requireCoverage(a, "native-daily", &export_receipts);
+    try std.testing.expectError(error.IncompleteBackupInventory, backup_plan.requireCoverage(a, "native-daily", export_receipts[0..1]));
+    try std.testing.expectError(error.CatalogGenerationChanged, backup_plan.requireCoverage(a, "other-attempt", &export_receipts));
+    try std.testing.expectError(error.CatalogGenerationChanged, backup_plan.requireCoverage(a, "native-daily", &.{ export_receipts[0], export_receipts[0] }));
+    var bad_receipt = export_receipts[1];
+    bad_receipt.document_term = 3;
+    bad_receipt.document_index = 13;
+    try std.testing.expectError(error.BackupIntegrityFailure, backup_plan.requireCoverage(a, "native-daily", &.{ export_receipts[0], bad_receipt }));
     // The ordinary catalog still cannot open or allocate a parallel owner.
     {
         var txn = try source.store.beginReadTxn();
@@ -68679,6 +68755,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectEqualStrings(status_json, try restored.listPublishedSystemCatalogTables(a, group, status_request));
     try std.testing.expectEqualStrings(try source.listPublishedSystemCatalogTables(a, group, next), try restored.listPublishedSystemCatalogTables(a, group, next));
     try std.testing.expectEqualSlices(u8, try source.nativePrimaryPointRouteJson(a, group, high), try restored.nativePrimaryPointRouteJson(a, group, high));
+    try std.testing.expectEqualStrings(backup_plan_bytes, try restored.nativePrimaryBackupPlanJson(a, group, private_table.name));
     const recovered = try restored.nativePrimaryTableReadiness(a, group, table.table_id);
     try std.testing.expectEqualDeep(complete, recovered);
     try std.testing.expectEqual(accepted_plan, recovered.plan.?);
@@ -68753,11 +68830,8 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectError(error.NativePrimaryRetired, source.nativePrimaryPublicationControl(group, publication, false));
     try std.testing.expectEqualStrings("null", try source.nativePrimaryPointRouteJson(a, group, low));
     try std.testing.expectEqualStrings("null", try source.nativePrimaryPointRouteJson(a, group, high));
-    try std.testing.expectError(error.NativePrimaryRetired, source.nativePrimaryBackupRouteJson(a, group, .{
-        .table = private_table.name,
-        .publication = publication,
-        .data_group = first_private_group,
-    }));
+    try std.testing.expectError(error.NativePrimaryRetired, source.nativePrimaryBackupPlanJson(a, group, private_table.name));
+    try std.testing.expectError(error.NativePrimaryRetired, source.nativePrimaryBackupRouteJson(a, group, backup_plan.routeRequest(backup_plan.ranges[0])));
     try std.testing.expectEqual(publication, (try source.nativePrimaryDropTarget(a, group, private_table.name)).?);
     const retiring_low = try source.nativePrimaryRetirementRouteJson(a, group, first_private_group);
     const retiring_high = try source.nativePrimaryRetirementRouteJson(a, group, second_group);

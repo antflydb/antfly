@@ -3251,6 +3251,10 @@ pub fn metadataApplyStoreProjection(
                     const route = handle.store.nativePrimaryBackupRouteJson(a, group_id, lookup) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, route);
                 },
+                .native_primary_backup_plan => |name| {
+                    const plan = handle.store.nativePrimaryBackupPlanJson(a, group_id, name) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, plan);
+                },
                 .native_primary_drop_target => |name| {
                     const target = handle.store.nativePrimaryDropTarget(a, group_id, name) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, target);
@@ -8522,7 +8526,8 @@ pub fn nativePrimaryBackupRelease(raw: ?*anyopaque) callconv(.c) void {
     pin.alloc.destroy(pin);
 }
 
-pub fn nativePrimaryBackupWriteAfe(raw: ?*anyopaque, request: *const kernel_owner_abi.NativePrimaryBackupWriteRequest) callconv(.c) kernel_owner_abi.Status {
+pub fn nativePrimaryBackupWriteAfe(raw: ?*anyopaque, request: *const kernel_owner_abi.NativePrimaryBackupWriteRequest, out: *kernel_owner_abi.NativePrimaryBackupArtifact) callconv(.c) kernel_owner_abi.Status {
+    out.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const pin: *NativePrimaryBackupHandle = @ptrCast(@alignCast(raw orelse return .invalid_argument));
     if (!borrowedBytesValid(request.backup_id)) return .invalid_argument;
@@ -8544,8 +8549,9 @@ pub fn nativePrimaryBackupWriteAfe(raw: ?*anyopaque, request: *const kernel_owne
         .cancellation = .{ .ptr = request, .is_cancelled_fn = cancellation.isCancelled },
     };
     control.ensureActive() catch |err| return storageOwnerStatusFromError(err);
-    pin.snapshot.writeEncryptedFile(pin.table, request.backup_id.slice(), request.output_path.slice(), request.wrapping_keyring_path.slice(), control.token()) catch |err|
+    const artifact = pin.snapshot.writeEncryptedFile(pin.table, request.backup_id.slice(), request.output_path.slice(), request.wrapping_keyring_path.slice(), control.token()) catch |err|
         return storageOwnerStatusFromError(err);
+    out.* = .{ .size_bytes = artifact.size_bytes, .sha256 = artifact.sha256 };
     return .ok;
 }
 

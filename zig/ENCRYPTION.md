@@ -3504,9 +3504,13 @@ The storage owner checks the shard namespace and receipt on the pinned
 transaction. The portable inventory and payload both use that view
 while new writes can continue. The scan bypasses retained block-cache
 admission and the writer publishes the completed file atomically. The
-public backup coordinator still needs to collect and retain the full
-set of range cuts, publish repository manifests, and restore the shards
-into newly admitted owners. Cross-range batches, policy-aware
+metadata owner supplies the full range inventory from one catalog read.
+Each shard receipt binds the range plan and backup attempt to the
+durable cut and the size and SHA-256 of the published ciphertext.
+Coverage requires a matching receipt for each range. The public backup
+coordinator still needs to collect the receipts and artifacts, publish
+repository manifests, and restore the shards into newly admitted
+owners. Cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 
 The writer compresses the table before encryption. Keys, values, namespace

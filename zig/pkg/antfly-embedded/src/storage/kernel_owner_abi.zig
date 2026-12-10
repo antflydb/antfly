@@ -2197,6 +2197,11 @@ pub const NativePrimaryBackupWriteRequest = extern struct {
     cancellation_fn: ?CancellationCheckFn = null,
 };
 
+pub const NativePrimaryBackupArtifact = extern struct {
+    size_bytes: u64 = 0,
+    sha256: [32]u8 = @splat(0),
+};
+
 pub const SnapshotPrepareRequest = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
@@ -2976,7 +2981,7 @@ pub extern fn antfly_storage_owner_backup_json(
 ) callconv(.c) Status;
 
 pub extern fn antfly_native_primary_backup_pin(owner: ?*anyopaque, request: *const NativePrimaryBackupPinRequest, out: *?*anyopaque) callconv(.c) Status;
-pub extern fn antfly_native_primary_backup_write_afe(pin: ?*anyopaque, request: *const NativePrimaryBackupWriteRequest) callconv(.c) Status;
+pub extern fn antfly_native_primary_backup_write_afe(pin: ?*anyopaque, request: *const NativePrimaryBackupWriteRequest, artifact: *NativePrimaryBackupArtifact) callconv(.c) Status;
 pub extern fn antfly_native_primary_backup_release(pin: ?*anyopaque) callconv(.c) void;
 
 pub extern fn antfly_storage_owner_backup_pin_control_json(

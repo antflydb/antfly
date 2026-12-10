@@ -5498,7 +5498,7 @@ test "native primary startup sweep mounts only a locally prepared admitted range
                 },
                 .native_primary_backup_route => |lookup| {
                     try std.testing.expectEqualStrings("accounts", lookup.table);
-                    try std.testing.expectEqual(@as(u64, group), lookup.data_group);
+                    try std.testing.expectEqual(@as(u64, group), lookup.expected.group_id);
                     return std.json.Stringify.valueAlloc(allocator, self.route, .{});
                 },
                 .native_primary_retirement_route => |selected| {
@@ -5746,19 +5746,17 @@ test "native primary startup sweep mounts only a locally prepared admitted range
         .path = archive,
         .wrapping_keyring_path = wrapping,
     };
-    const request_backup: native_birth.BackupRouteRequest = .{
-        .table = cut.table.name,
-        .publication = route.publication,
-        .data_group = group,
-    };
+    const request_backup: native_birth.BackupRouteRequest = .{ .table = cut.table.name, .expected = route.binding() };
     var stale_backup = request_backup;
-    stale_backup.publication.mount_plan[0] ^= 1;
+    stale_backup.expected.publication.mount_plan[0] ^= 1;
     try std.testing.expectError(error.CatalogGenerationChanged, DataServer.exportNativePrimaryBackup(&ranges, source, a, authority, stale_backup, receipt.index, destination, .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "qualified.afe", .{}));
     const backup = try DataServer.exportNativePrimaryBackup(&ranges, source, a, authority, request_backup, receipt.index, destination, .{});
-    try std.testing.expect(backup.barrier.applied_index >= receipt.index);
-    try std.testing.expectEqual(receipt.term, backup.document.?.term);
-    try std.testing.expectEqual(receipt.index, backup.document.?.index);
+    try std.testing.expect(backup.applied_index >= receipt.index);
+    try std.testing.expectEqual(receipt.term, backup.document_term);
+    try std.testing.expectEqual(receipt.index, backup.document_index);
+    try std.testing.expectEqual(route.binding(), backup.binding);
+    try std.testing.expect(backup.artifact_size_bytes != 0);
     try tmp.dir.access(io, "qualified.afe", .{});
 
     // Even a caller still holding the published route cannot serve a new
@@ -6710,7 +6708,7 @@ pub const ManagedRaftRanges = struct {
         wrapping_keyring_path: []const u8,
     };
 
-    pub const NativeBackupCut = struct {
+    const NativeBackupCut = struct {
         barrier: antfly.raft.ReadSafetyBarrier.FrozenProof,
         document: ?@import("antfly_local_sources").storage_db_types.OrderedApplyReceipt,
     };
@@ -6740,7 +6738,7 @@ pub const ManagedRaftRanges = struct {
 
     /// The caller supplies a route from the authoritative catalog and a
     /// server-local destination. The returned cut describes the exported rows.
-    pub fn exportNativeBackup(self: *ManagedRaftRanges, route: NativePointRoute, table: []const u8, minimum_index: u64, destination: NativeBackupDestination, input: antfly.public_api.operation.RequestContext) !NativeBackupCut {
+    pub fn exportNativeBackup(self: *ManagedRaftRanges, route: NativePointRoute, table: []const u8, minimum_index: u64, destination: NativeBackupDestination, input: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_birth.zig").BackupReceipt {
         const context = try input.platformDeadline();
         const timeout = @import("../api/native_point_operations.zig").timeout_ms;
         const budget = @min((try context.remainingTimeoutMs()) orelse timeout, timeout);
@@ -6759,7 +6757,7 @@ pub const ManagedRaftRanges = struct {
                         return @intFromBool(token.isCancelled());
                     }
                 };
-                try qualified.pin.write(&.{
+                const artifact = try qualified.pin.write(&.{
                     .backup_id = .fromSlice(destination.backup_id),
                     .output_path = .fromSlice(destination.path),
                     .wrapping_keyring_path = .fromSlice(destination.wrapping_keyring_path),
@@ -6767,7 +6765,19 @@ pub const ManagedRaftRanges = struct {
                     .cancellation_ctx = @ptrCast(@constCast(&context.cancellation)),
                     .cancellation_fn = Callback.cancelled,
                 });
-                return qualified.cut;
+                var attempt: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(destination.backup_id, &attempt, .{});
+                const document = qualified.cut.document;
+                return .{
+                    .binding = route.binding(),
+                    .backup_id_sha256 = attempt,
+                    .barrier_term = qualified.cut.barrier.term,
+                    .applied_index = qualified.cut.barrier.applied_index,
+                    .document_term = if (document) |position| position.term else 0,
+                    .document_index = if (document) |position| position.index else 0,
+                    .artifact_size_bytes = artifact.size_bytes,
+                    .artifact_sha256 = artifact.sha256,
+                };
             }
             try self.io.sleep(.fromMilliseconds(2), .awake);
         }
@@ -11930,14 +11940,14 @@ pub const DataServer = struct {
 
     /// Export on the data leader using an authoritative range route. Local
     /// destination paths come from the backup worker that owns the repository.
-    pub fn backupNativePrimaryRange(self: *DataServer, a: std.mem.Allocator, request: @import("../metadata/native_primary_birth.zig").BackupRouteRequest, minimum_index: u64, destination: ManagedRaftRanges.NativeBackupDestination, context: antfly.public_api.operation.RequestContext) !ManagedRaftRanges.NativeBackupCut {
+    pub fn backupNativePrimaryRange(self: *DataServer, a: std.mem.Allocator, request: @import("../metadata/native_primary_birth.zig").BackupRouteRequest, minimum_index: u64, destination: ManagedRaftRanges.NativeBackupDestination, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_birth.zig").BackupReceipt {
         if (!self.store_registration_confirmed) return error.ReadUnavailable;
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
         const identity = try self.schemaRecoveryIdentity();
         return exportNativePrimaryBackup(ranges, self.status_source, a, .{ .metadata_group_id = identity.metadata_group_id, .metadata_incarnation = identity.metadata_incarnation }, request, minimum_index, destination, context);
     }
 
-    fn exportNativePrimaryBackup(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, request: @import("../metadata/native_primary_birth.zig").BackupRouteRequest, minimum_index: u64, destination: ManagedRaftRanges.NativeBackupDestination, context: antfly.public_api.operation.RequestContext) !ManagedRaftRanges.NativeBackupCut {
+    fn exportNativePrimaryBackup(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, request: @import("../metadata/native_primary_birth.zig").BackupRouteRequest, minimum_index: u64, destination: ManagedRaftRanges.NativeBackupDestination, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_birth.zig").BackupReceipt {
         const Route = @import("../metadata/native_primary_birth.zig").PointRoute;
         try request.validate();
         try context.ensureActive();
@@ -11947,7 +11957,7 @@ pub const DataServer = struct {
         const parsed = try std.json.parseFromSlice(?Route, a, bytes, .{});
         defer parsed.deinit();
         const route = parsed.value orelse return error.ReadUnavailable;
-        if (!std.meta.eql(route.authority, authority) or !std.meta.eql(route.publication, request.publication) or route.group_id != request.data_group)
+        if (!std.meta.eql(route.authority, authority) or !std.meta.eql(route.binding(), request.expected))
             return error.CatalogGenerationChanged;
         return ranges.exportNativeBackup(route, request.table, minimum_index, destination, context);
     }

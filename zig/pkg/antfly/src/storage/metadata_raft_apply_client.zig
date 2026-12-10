@@ -1527,6 +1527,10 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_backup_route = request });
     }
 
+    pub fn nativePrimaryBackupPlanJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table: []const u8) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_backup_plan = table });
+    }
+
     pub fn nativePrimaryDropTarget(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, name: []const u8) !?@import("../metadata/native_primary_birth.zig").Publication {
         return self.catalogProjection(?@import("../metadata/native_primary_birth.zig").Publication, a, group, .{ .native_primary_drop_target = name });
     }

@@ -540,14 +540,79 @@ pub const PointRouteRequest = struct {
 
 pub const BackupRouteRequest = struct {
     table: []const u8,
-    publication: Publication,
-    data_group: u64,
+    expected: PointRoute.Binding,
 
     pub fn validate(self: BackupRouteRequest) !void {
         try tables.validateInternalTableMutationName(self.table);
-        try self.publication.validate();
-        if (self.data_group == 0) return error.InvalidNativePrimaryReadiness;
+        try self.expected.publication.validate();
+        if (self.expected.group_id == 0 or self.expected.range_id == 0 or std.mem.allEqual(u8, &self.expected.plan, 0))
+            return error.InvalidNativePrimaryReadiness;
     }
+};
+
+pub const BackupPlan = struct {
+    authority: primary_placement.Authority,
+    publication: Publication,
+    table: records.TableRecord,
+    ranges: []const Range,
+
+    pub const max_encoded_bytes = max_cut_bytes + protocol.max_initial_ranges * 512;
+
+    pub const Range = struct {
+        group_id: u64,
+        range_id: u64,
+        start_key: []const u8,
+        end_key: ?[]const u8,
+        plan: readiness.Digest,
+    };
+
+    pub fn binding(self: BackupPlan, range: Range) PointRoute.Binding {
+        return .{ .authority = self.authority, .publication = self.publication, .group_id = range.group_id, .range_id = range.range_id, .plan = range.plan };
+    }
+
+    pub fn routeRequest(self: BackupPlan, range: Range) BackupRouteRequest {
+        return .{ .table = self.table.name, .expected = self.binding(range) };
+    }
+
+    /// A concurrent collector fills receipt slots in catalog range order.
+    /// Require complete coverage of the exact plan before publication.
+    pub fn requireCoverage(self: BackupPlan, alloc: std.mem.Allocator, backup_id: []const u8, receipts: []const BackupReceipt) !void {
+        try self.publication.validate();
+        try validateTable(self.table);
+        if (self.publication.table_id != self.table.table_id or self.ranges.len != self.table.min_ranges or receipts.len != self.ranges.len)
+            return error.IncompleteBackupInventory;
+        var attempt: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(backup_id, &attempt, .{});
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(alloc);
+        try seen.ensureTotalCapacity(alloc, self.table.min_ranges);
+        var previous_end: ?[]const u8 = "";
+        for (self.ranges, receipts) |range, receipt| {
+            if (seen.getOrPutAssumeCapacity(range.group_id).found_existing or
+                !std.mem.eql(u8, previous_end orelse return error.IncompleteBackupInventory, range.start_key) or
+                (range.end_key != null and !std.mem.lessThan(u8, range.start_key, range.end_key.?)))
+                return error.IncompleteBackupInventory;
+            previous_end = range.end_key;
+            if (!std.meta.eql(self.binding(range), receipt.binding) or !std.mem.eql(u8, &attempt, &receipt.backup_id_sha256))
+                return error.CatalogGenerationChanged;
+            if (receipt.barrier_term == 0 or receipt.applied_index == 0 or receipt.document_index > receipt.applied_index or
+                receipt.document_term > receipt.barrier_term or (receipt.document_term == 0) != (receipt.document_index == 0) or
+                receipt.artifact_size_bytes == 0 or std.mem.allEqual(u8, &receipt.artifact_sha256, 0))
+                return error.BackupIntegrityFailure;
+        }
+        if (previous_end != null) return error.IncompleteBackupInventory;
+    }
+};
+
+pub const BackupReceipt = struct {
+    binding: PointRoute.Binding,
+    backup_id_sha256: [32]u8,
+    barrier_term: u64,
+    applied_index: u64,
+    document_term: u64,
+    document_index: u64,
+    artifact_size_bytes: u64,
+    artifact_sha256: [32]u8,
 };
 
 pub const PointRoute = struct {
