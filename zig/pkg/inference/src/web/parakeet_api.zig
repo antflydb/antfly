@@ -160,7 +160,7 @@ pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f
         if (piece.len < features_mod.minChunkSamples(config)) continue;
         var features = try features_mod.compute(allocator, config, piece);
         defer features.deinit(allocator);
-        var transcript = try parakeet_arch.transcribeFeatures(&cb, allocator, config, features.data, features.frames, null, null, false);
+        var transcript = try parakeet_arch.transcribeFeatures(&cb, allocator, config, features.data, features.frames, null, null, false, null);
         defer transcript.deinit(allocator);
         const ids = try allocator.alloc(u32, transcript.tokens.len);
         defer allocator.free(ids);

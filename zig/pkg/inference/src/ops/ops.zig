@@ -1091,6 +1091,41 @@ pub const EmbeddingRotarySpec = struct {
     }
 };
 pub const VisionWorkspaceSpec = struct { rows: usize, hidden: usize, intermediate: usize };
+pub const RelativeScoreSoftmax = struct {
+    probabilities: CT,
+    /// Per head and query row, log of the unnormalized probability mass.
+    log_mass: ?CT = null,
+
+    pub fn deinit(self: RelativeScoreSoftmax, cb: *const ComputeBackend) void {
+        cb.free(self.probabilities);
+        if (self.log_mass) |value| cb.free(value);
+    }
+};
+
+pub const RelativeScoreRows = struct {
+    heads: u32,
+    queries: u32,
+    keys: u32,
+    relative_width: u32,
+    rows: u32,
+
+    fn init(queries: usize, keys: usize, heads: usize) ?RelativeScoreRows {
+        const q = std.math.cast(u32, queries) orelse return null;
+        const k = std.math.cast(u32, keys) orelse return null;
+        const h = std.math.cast(u32, heads) orelse return null;
+        if (q == 0 or k == 0 or h == 0) return null;
+        const rows = std.math.mul(u32, h, q) catch return null;
+        const relative_width = std.math.add(u32, k, q - 1) catch return null;
+        _ = std.math.mul(u32, rows, relative_width) catch return null;
+        return .{ .heads = h, .queries = q, .keys = k, .relative_width = relative_width, .rows = rows };
+    }
+
+    pub fn shapeMatches(self: RelativeScoreRows, content: []const i64, relative: []const i64) bool {
+        return std.mem.eql(i64, content, &.{ self.heads, self.queries, self.keys }) and
+            std.mem.eql(i64, relative, &.{ self.heads, self.queries, self.relative_width });
+    }
+};
+
 pub const LocalRelativeAttentionArithmetic = @import("kernel_geometry.zig").LocalRelativeAttentionArithmetic;
 pub const Gemma4AudioLocalAttentionParams = struct {
     arithmetic: LocalRelativeAttentionArithmetic = .combined_f32,
@@ -3004,6 +3039,7 @@ pub const ComputeBackend = struct {
     };
 
     pub const VTable = struct {
+        relativeScoreSoftmaxF32: ?*const fn (ctx: *anyopaque, content: CT, relative: CT, rows: RelativeScoreRows, scale: f32, publish_mass: bool) anyerror!?RelativeScoreSoftmax = null,
         /// Semantic residual publication; omitted by native providers to retain
         /// their existing tuned add/scale operations.
         residual: ?*const fn (ctx: *anyopaque, request: ResidualOperation) anyerror!CT = null,
@@ -5609,6 +5645,14 @@ pub const ComputeBackend = struct {
             return f(self.ptr, Q, K, V, batch, seq_len, num_heads, head_dim);
         }
         return self.scaledDotProductAttention(Q, K, V, &.{}, null, batch, seq_len, num_heads, head_dim);
+    }
+
+    /// Softmax of two scaled F32 dot products. Relative column j of query i
+    /// is read at queries-1-i+j from the unshifted head-major position plane.
+    pub fn relativeScoreSoftmax(self: *const ComputeBackend, content: CT, relative: CT, queries: usize, keys: usize, heads: usize, scale: f32, publish_mass: bool) !?RelativeScoreSoftmax {
+        const launch = self.vtable.relativeScoreSoftmaxF32 orelse return null;
+        const rows = RelativeScoreRows.init(queries, keys, heads) orelse return null;
+        return launch(self.ptr, content, relative, rows, scale, publish_mass);
     }
 
     /// Unmasked token-major attention allowing the provider's qualified

@@ -21,19 +21,46 @@ The same code serves both. `src/models/parakeet.zig` parses `config.json`,
 computes the log-mel features (pre-emphasis, centered STFT, Slaney filterbank,
 per-bin normalization); `src/architectures/parakeet.zig` runs the encoder and
 the greedy CTC or TDT decode through `ComputeBackend` operations only, so the
-native CPU backend and the wasm backend share it. Batch norm in each
-convolution module is folded into the depthwise kernel at run time.
+native CPU, CUDA, Metal and WASM backends share it. The native CLI retains the
+folded depthwise weights for subsequent transcriptions.
 
 Self-attention runs through `ComputeBackend.relativeShiftAttention`, a
 Transformer-XL relative-position attention op. The native backend implements
 it with `linalg.relativeShiftAttentionHost`, which splits the work into
 (head, 32-query block) items. Each item runs two small GEMMs (content and
 position scores), the relative shift as an offset add, a row softmax, and a
-GEMM with `v`. Backends without the op fall back to dense attention with the
-position term as an additive bias: one `[T, dh] x [2T-1, dh]^T` product per
-head, shifted on the host. Expressing the whole attention with dot-general
-primitives instead cost 25 s of a 29.6 s encoder pass on a 29 s clip, because
-the native dot-general is a single-threaded reference path.
+GEMM with `v`. WASM uses dense attention with a host-shifted additive
+position bias. CUDA and Metal use batched device GEMMs for the content and
+position products. A shared generated row kernel reads the relative offset
+directly, scales and adds the two scores, and runs softmax. Metal uses MPS
+batched GEMMs and the existing packed QKV route when eligible. The Metal TDT
+encoder transfers its output once to the native token-by-token decoder.
+
+Short sequences use one batched attention pass. Larger sequences use
+128-query tiles and up to 512 keys per tile. Key tiles publish per-row log
+normalizers so the running context can be combined with a stable online
+softmax. The largest score allocation is proportional to
+`heads × queries_per_tile × (queries_per_tile + keys_per_tile - 1)`.
+Metal completes each key tile before encoding the next when key tiling is
+active, so a command buffer cannot retain the entire sequence's scores.
+
+## GPU execution
+
+Pass `--backend cuda` or `--backend metal` to `transcribe` with the
+corresponding backend compiled in. The default remains `native`.
+`--profile-sections` includes detailed encoder timings on GPU and introduces
+synchronization after the profiled operations. Leave it disabled when
+measuring transcription throughput. The CLI reports wall time from in-memory
+audio bytes through transcription as `timing_ms.transcription`.
+
+`zig/pkg/inference/scripts/parakeet_benchmark.py` runs Antfly or PyTorch on
+the same LibriSpeech Parquet file. Use the same checkpoint revision,
+precision and device for both runs. The script synchronizes GPU work and
+reports per-clip latency, aggregate real-time factor and WER. Its default
+PyTorch baseline uses eager generation. The optional `--compile` path uses
+fixed 30-second inputs for full-graph capture. Use `--join-seconds 60` to
+exercise long sequences with the same joined utterances, 250 ms gaps and
+reference text on both engines.
 
 ## Native CPU execution
 

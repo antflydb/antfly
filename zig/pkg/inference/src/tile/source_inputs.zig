@@ -208,6 +208,7 @@ pub const paths = [_][]const u8{
     "src/tile/families/native/metal_reduce_scan.zig",
     "src/tile/families/native/metal_rms_norm.zig",
     "src/tile/families/native/projection_helpers.zig",
+    "src/tile/families/native/relative_score_softmax.zig",
     "src/tile/families/native/row_statistics.zig",
     "src/tile/families/pooled_key_selection.zig",
     "src/tile/inventory.zig",

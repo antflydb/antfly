@@ -3342,7 +3342,7 @@ pub const WasmCompute = struct {
             // im2col + matmul path
             const rows = out_h * out_w;
             const k_dim = in_channels * kernel_h * kernel_w;
-            const cols = try self.allocator.alloc(f32, rows * k_dim);
+            const cols = try self.allocator.alloc(f32, try std.math.mul(usize, rows, k_dim));
             defer self.allocator.free(cols);
 
             for (0..batch) |b| {
@@ -3455,7 +3455,7 @@ pub const WasmCompute = struct {
         const out_per_group = out_channels / groups;
         const rows = out_h * out_w;
         const k_dim = in_per_group * kernel_h * kernel_w;
-        const cols = try self.allocator.alloc(f32, rows * k_dim);
+        const cols = try self.allocator.alloc(f32, try std.math.mul(usize, rows, k_dim));
         defer self.allocator.free(cols);
         const group_out = try self.allocator.alloc(f32, rows * out_per_group);
         defer self.allocator.free(group_out);
@@ -5712,6 +5712,27 @@ pub const WasmCompute = struct {
 test {
     _ = @import("wasm_compute_test.zig");
     _ = @import("wasm_integration_test.zig");
+}
+
+test "wasm compute conv2d releases partially allocated output on failure" {
+    const Exercise = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var compute = WasmCompute.init(allocator);
+            const cb = compute.computeBackend();
+            defer cb.deinit();
+            var input_data = [_]f32{ 1, 2, 3, 4 };
+            var weight_data = [_]f32{2};
+            var bias_data = [_]f32{1};
+            var input = WasmBuf{ .data = &input_data, .len = input_data.len, .owned = false, .allocator = allocator };
+            var weight = WasmBuf{ .data = &weight_data, .len = weight_data.len, .owned = false, .allocator = allocator };
+            var bias = WasmBuf{ .data = &bias_data, .len = bias_data.len, .owned = false, .allocator = allocator };
+            try std.testing.expectError(error.InvalidInputShape, cb.conv2d(fromBuf(&input), fromBuf(&weight), fromBuf(&bias), 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1));
+            const output = try cb.conv2d(fromBuf(&input), fromBuf(&weight), fromBuf(&bias), 1, 1, 1, 2, 2, 1, 1, 1, 1, 0, 0, 1);
+            defer cb.free(output);
+            try std.testing.expectEqualSlices(f32, &.{ 3, 5, 7, 9 }, toBuf(output).data);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Exercise.run, .{});
 }
 
 test "wasm_compute: acquired weights preserve independent identity and shared residency" {

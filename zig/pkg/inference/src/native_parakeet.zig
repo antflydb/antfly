@@ -194,6 +194,7 @@ pub const Model = struct {
     vocab: parakeet.Vocab,
     backend_owner: BackendOwner,
     compute: ops.ComputeBackend,
+    host_decoder: ?OpenedBackend = null,
     weight_bytes: usize,
     /// Relative-position projections reused across transcriptions.
     positions: parakeet_arch.PositionCache,
@@ -232,22 +233,25 @@ pub const Model = struct {
             }
         };
         try parakeet_arch.validateWeights(config, names, WeightNames.contains);
+        const host_tdt = backend == .metal and config.head == .tdt;
         const opened = switch (backend) {
-            .native => try openNative(allocator, io, &source, names),
-            .metal => try openMetal(allocator, io, &source, names),
+            .native => try openNative(allocator, io, tensor_store, &source, names, .all),
+            .metal => try openMetal(allocator, io, &source, names, host_tdt),
             .cuda => try openCuda(allocator, tensor_store, names),
         };
+        const decoder = if (host_tdt) try openNative(allocator, io, tensor_store, null, names, .tdt_decoder) else null;
+        errdefer if (decoder) |host| host.owner.deinit(allocator, host.compute);
         var model: Model = .{
             .allocator = allocator,
             .config = config,
             .vocab = vocab,
             .backend_owner = opened.owner,
             .compute = opened.compute,
-            .weight_bytes = opened.weight_bytes,
+            .host_decoder = decoder,
+            .weight_bytes = opened.weight_bytes + if (decoder) |host| host.weight_bytes else 0,
             .positions = .{ .allocator = allocator },
             .profile_sections = profile_sections,
         };
-        errdefer opened.owner.deinit(allocator, opened.compute);
         errdefer model.convolutions.deinit(&model.compute, allocator);
         errdefer model.positions.deinit();
         if (backend == .native) model.warmUp() catch {} else try model.warmUp();
@@ -256,15 +260,27 @@ pub const Model = struct {
 
     const OpenedBackend = struct { owner: BackendOwner, compute: ops.ComputeBackend, weight_bytes: usize };
 
-    fn openNative(allocator: std.mem.Allocator, io: ?std.Io, source: *?tensor_store_mod.TensorStore, names: [][]const u8) !OpenedBackend {
+    const NativeWeights = enum { all, tdt_decoder };
+
+    fn decoderWeight(name: []const u8) bool {
+        return std.mem.startsWith(u8, name, "decoder.") or std.mem.startsWith(u8, name, "joint.") or
+            std.mem.startsWith(u8, name, "encoder_projector.");
+    }
+
+    /// A decoder borrows the mapping from the Metal encoder's WeightStore.
+    /// Model closes it first, after freeing all borrowed Native weights.
+    fn openNative(allocator: std.mem.Allocator, io: ?std.Io, tensor_store: tensor_store_mod.TensorStore, source: ?*?tensor_store_mod.TensorStore, names: [][]const u8, selection: NativeWeights) !OpenedBackend {
         const store = try allocator.create(native.WeightStore);
         errdefer allocator.destroy(store);
-        const tensor_store = source.*.?;
-        store.* = .{ .allocator = allocator, .resident_weights = .empty, .lazy_weights = .empty, .tensor_store = tensor_store };
-        source.* = null;
+        store.* = .{ .allocator = allocator, .resident_weights = .empty, .lazy_weights = .empty };
+        if (source) |owner| {
+            store.tensor_store = owner.*;
+            owner.* = null;
+        }
         errdefer store.deinitOwned();
         var weight_bytes: usize = 0;
         for (names) |name| {
+            if (selection == .tdt_decoder and !decoderWeight(name)) continue;
             var ref = try tensor_store.describeTensor(allocator, name);
             defer ref.deinit(allocator);
             weight_bytes += ref.byte_len;
@@ -289,11 +305,11 @@ pub const Model = struct {
         // the file size.
         // Prepacked matrices are the only copy linears read, so their
         // checkpoint rows leave memory as each one is packed.
-        compute.prepack_release_mapping = checkpointMapping(store);
+        if (selection == .all) compute.prepack_release_mapping = checkpointMapping(store);
         return .{ .owner = .{ .native = store }, .compute = cb, .weight_bytes = weight_bytes };
     }
 
-    fn openMetal(allocator: std.mem.Allocator, io: ?std.Io, source: *?tensor_store_mod.TensorStore, names: [][]const u8) !OpenedBackend {
+    fn openMetal(allocator: std.mem.Allocator, io: ?std.Io, source: *?tensor_store_mod.TensorStore, names: [][]const u8, host_tdt: bool) !OpenedBackend {
         if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
         const store = try allocator.create(MetalWeights);
         errdefer allocator.destroy(store);
@@ -309,6 +325,7 @@ pub const Model = struct {
         errdefer compute_factory.closeMetalWeights(allocator, store);
         var weight_bytes: usize = 0;
         for (names) |name| {
+            if (host_tdt and decoderWeight(name)) continue;
             var ref = try tensor_store.describeTensor(allocator, name);
             errdefer ref.deinit(allocator);
             const key = try allocator.dupe(u8, name);
@@ -318,7 +335,7 @@ pub const Model = struct {
         }
         store.resident_weight_estimate_bytes = weight_bytes;
         try compute_factory.initializeMetalWeightPrefetch(allocator, store, false);
-        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true });
+        const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true, .prefer_vendor_batched_f32 = true });
         const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         compute.upload_f32_inputs = true;
         return .{ .owner = .{ .metal = store }, .compute = cb, .weight_bytes = weight_bytes };
@@ -367,6 +384,7 @@ pub const Model = struct {
     pub fn deinit(self: *Model) void {
         self.convolutions.deinit(&self.compute, self.allocator);
         self.positions.deinit();
+        if (self.host_decoder) |host| host.owner.deinit(self.allocator, host.compute);
         self.backend_owner.deinit(self.allocator, self.compute);
         self.vocab.deinit();
     }
@@ -401,7 +419,8 @@ pub const Model = struct {
             defer features.deinit(self.allocator);
             timing.features_ns += platform.time.monotonicNs() -| feature_start;
             const positions = if (self.backend_owner == .native) &self.positions else null;
-            var transcript = try parakeet_arch.transcribeFeatures(cb, self.allocator, self.config, features.data, features.frames, positions, &self.convolutions, self.profile_sections);
+            const decoder_cb = if (self.host_decoder) |*host| &host.compute else null;
+            var transcript = try parakeet_arch.transcribeFeatures(cb, self.allocator, self.config, features.data, features.frames, positions, &self.convolutions, self.profile_sections, decoder_cb);
             defer transcript.deinit(self.allocator);
             timing.encoder_ns += transcript.timing.encoder_ns;
             timing.decode_ns += transcript.timing.decode_ns;

@@ -25,18 +25,53 @@ import subprocess
 import time
 
 
-def samples(parquet, directory):
+def samples(parquet, directory, join_seconds=None):
+    import numpy as np
     import pyarrow.parquet as pq
     import soundfile as sf
 
     directory.mkdir(parents=True, exist_ok=True)
-    for row in pq.read_table(parquet, columns=["id", "audio", "text"]).to_pylist():
+    rows = pq.read_table(parquet, columns=["id", "audio", "text"]).to_pylist()
+
+    def write(identifier, reference, audio):
+        path = directory / f"{identifier}.wav"
+        sf.write(path, audio, 16000, subtype="PCM_16")
+        return path, reference, len(audio) / 16000
+
+    target = 0 if join_seconds is None else int(join_seconds * 16000)
+    gap = np.zeros(4000, dtype=np.float32)
+    segments = []
+    text = []
+    samples_in_group = 0
+    first = ""
+    for row in rows:
         audio, rate = sf.read(io.BytesIO(row["audio"]["bytes"]), dtype="float32")
         if rate != 16000 or audio.ndim != 1:
             raise ValueError("Expected mono audio at 16 kHz")
-        path = directory / f"{row['id']}.wav"
-        sf.write(path, audio, rate, subtype="PCM_16")
-        yield path, row["text"], len(audio) / rate
+        if not target:
+            yield write(row["id"], row["text"], audio)
+            continue
+        if segments and samples_in_group + len(gap) + len(audio) > target:
+            yield write(
+                f"joined-{join_seconds}s-{first}",
+                " ".join(text),
+                np.concatenate(segments),
+            )
+            segments.clear()
+            text.clear()
+            samples_in_group = 0
+        if segments:
+            segments.append(gap)
+            samples_in_group += len(gap)
+        else:
+            first = row["id"]
+        segments.append(audio)
+        text.append(row["text"])
+        samples_in_group += len(audio)
+    if segments:
+        yield write(
+            f"joined-{join_seconds}s-{first}", " ".join(text), np.concatenate(segments)
+        )
 
 
 def pytorch(model_dir, backend, dtype, paths, compile_generate):
@@ -158,15 +193,26 @@ def main():
         help="Use PyTorch full-graph static 30-second inputs",
     )
     parser.add_argument("--limit", type=int)
+    parser.add_argument(
+        "--join-seconds",
+        type=int,
+        help="Join consecutive utterances with 250 ms gaps, up to this duration",
+    )
     args = parser.parse_args()
     if args.engine == "antfly" and (args.cli is None or args.compile):
         parser.error("Antfly requires --cli and does not use --compile")
+    if args.join_seconds is not None and not 1 <= args.join_seconds <= 60:
+        parser.error("--join-seconds must be between 1 and 60")
+    if args.compile and (args.join_seconds or 0) > 30:
+        parser.error("--compile uses a fixed 30-second input")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
 
     from transformers.models.whisper.english_normalizer import BasicTextNormalizer
 
-    corpus = list(samples(args.parquet, args.audio_dir))[: args.limit]
+    corpus = list(samples(args.parquet, args.audio_dir, args.join_seconds))[
+        : args.limit
+    ]
     paths = [path for path, _, _ in corpus]
     if args.engine == "torch":
         rows = pytorch(args.model, args.backend, args.precision, paths, args.compile)

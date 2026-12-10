@@ -85,6 +85,47 @@ const Weights = struct {
         return self.cb.linear(activation, w, b, rows, in_dim, out_dim);
     }
 
+    fn attentionQkv(self: *Weights, input: CT, layer: usize, rows: usize, dim: usize, bias: bool) !@import("../ops/ops.zig").LinearTripleResult {
+        if (self.cb.kind() == .metal) {
+            var span = if (self.clock) |clock| try clock.start() else null;
+            const uploaded = try self.cb.ensureDeviceResident(input);
+            defer if (uploaded) |value| self.cb.free(value);
+            const activation = uploaded orelse input;
+            const prefixes = .{ "encoder.layers.{d}.self_attn.q_proj", "encoder.layers.{d}.self_attn.k_proj", "encoder.layers.{d}.self_attn.v_proj" };
+            var weights: [3]CT = undefined;
+            var loaded: usize = 0;
+            defer for (weights[0..loaded]) |weight| self.cb.free(weight);
+            inline for (prefixes, 0..) |prefix, index| {
+                weights[index] = try self.get(prefix ++ ".weight", .{layer});
+                loaded += 1;
+            }
+            const result = if (bias) blk: {
+                var biases: [3]CT = undefined;
+                var count: usize = 0;
+                defer for (biases[0..count]) |value| self.cb.free(value);
+                inline for (prefixes, 0..) |prefix, index| {
+                    biases[index] = try self.get(prefix ++ ".bias", .{layer});
+                    count += 1;
+                }
+                break :blk try self.cb.linearTriple(activation, weights[0], biases[0], weights[1], biases[1], weights[2], biases[2], rows, dim, dim);
+            } else try self.cb.linearTripleNoBias(activation, weights[0], weights[1], weights[2], rows, dim, dim);
+            errdefer {
+                self.cb.free(result.first);
+                self.cb.free(result.second);
+                self.cb.free(result.third);
+            }
+            if (span) |*value| try value.charge("linear_ns");
+            return result;
+        }
+
+        const q = try self.linear(input, rows, dim, dim, bias, "encoder.layers.{d}.self_attn.q_proj", .{layer});
+        errdefer self.cb.free(q);
+        const k = try self.linear(input, rows, dim, dim, bias, "encoder.layers.{d}.self_attn.k_proj", .{layer});
+        errdefer self.cb.free(k);
+        const v = try self.linear(input, rows, dim, dim, bias, "encoder.layers.{d}.self_attn.v_proj", .{layer});
+        return .{ .first = q, .second = k, .third = v };
+    }
+
     fn layerNorm(self: *Weights, input: CT, dim: usize, comptime fmt: []const u8, args: anytype) !CT {
         const g = try self.get(fmt ++ ".weight", args);
         defer self.cb.free(g);
@@ -202,14 +243,18 @@ fn addRowVector(cb: *const ComputeBackend, input: CT, vector: CT, rows: usize, d
 /// sin and cos interleaved per frequency.
 pub fn relativePositions(allocator: std.mem.Allocator, t: usize, dim: usize) ![]f32 {
     const positions = 2 * t - 1;
+    const frequencies = try allocator.alloc(f32, dim / 2 + dim % 2);
+    defer allocator.free(frequencies);
+    for (frequencies, 0..) |*frequency, pair| {
+        const exponent = @as(f32, @floatFromInt(pair * 2)) / @as(f32, @floatFromInt(dim));
+        frequency.* = 1.0 / std.math.pow(f32, 10000.0, exponent);
+    }
     const out = try allocator.alloc(f32, positions * dim);
     for (0..positions) |p| {
         const distance: f32 = @as(f32, @floatFromInt(t)) - 1.0 - @as(f32, @floatFromInt(p));
-        var i: usize = 0;
-        while (i < dim) : (i += 2) {
-            const exponent = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(dim));
-            const inv_freq = 1.0 / std.math.pow(f32, 10000.0, exponent);
-            const angle = distance * inv_freq;
+        for (frequencies, 0..) |frequency, pair| {
+            const i = pair * 2;
+            const angle = distance * frequency;
             out[p * dim + i] = @sin(angle);
             if (i + 1 < dim) out[p * dim + i + 1] = @cos(angle);
         }
@@ -354,8 +399,9 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     // the full encoder. The first run fills the immutable convolution cache
     // outside a frame because folding needs host readback.
     const layers_per_frame = 4;
-    const batch_commands = cb.kind() == .metal and sections == null and
+    const batch_commands = cb.kind() == .metal and t <= relative_attention_key_tile and sections == null and
         if (convolution_cache) |value| value.ready(config.num_hidden_layers) else false;
+    if (batch_commands) try positions.ensureTable(cb, allocator);
     var frame = false;
     errdefer if (frame) cb.decoderRuntimeCancelFrame() catch {};
     for (0..config.num_hidden_layers) |layer| {
@@ -387,15 +433,18 @@ const Positions = struct {
         if (self.table) |table| cb.free(table);
     }
 
+    fn ensureTable(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator) !void {
+        if (self.table != null) return;
+        const host = try relativePositions(allocator, self.t, self.dim);
+        defer allocator.free(host);
+        self.table = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(host, &shapeI32(.{ 2 * self.t - 1, self.dim })));
+    }
+
     fn projected(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator, w: *Weights, layer: usize) !CT {
         const p = 2 * self.t - 1;
         const shape = shapeI32(.{ p, self.dim });
         if (self.cache) |cache| if (cache.rows(layer, self.t, self.dim)) |values| return cb.fromFloat32Shape(values, &shape);
-        if (self.table == null) {
-            const host = try relativePositions(allocator, self.t, self.dim);
-            defer allocator.free(host);
-            self.table = try cb.fromFloat32Shape(host, &shape);
-        }
+        try self.ensureTable(cb, allocator);
         const r = try w.linear(self.table.?, p, self.dim, self.dim, false, "encoder.layers.{d}.self_attn.relative_k_proj", .{layer});
         errdefer cb.free(r);
         if (self.cache) |cache| if (cache.accepts(layer, self.t)) {
@@ -466,11 +515,12 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     const head_dim: usize = config.headDim();
     const bias = config.attention_bias;
 
-    const q = try w.linear(input, t, d, d, bias, "encoder.layers.{d}.self_attn.q_proj", .{layer});
+    const qkv = try w.attentionQkv(input, layer, t, d, bias);
+    const q = qkv.first;
+    const k = qkv.second;
+    const v = qkv.third;
     defer cb.free(q);
-    const k = try w.linear(input, t, d, d, bias, "encoder.layers.{d}.self_attn.k_proj", .{layer});
     defer cb.free(k);
-    const v = try w.linear(input, t, d, d, bias, "encoder.layers.{d}.self_attn.v_proj", .{layer});
     defer cb.free(v);
     const r = try positions.projected(cb, allocator, w, layer);
     defer cb.free(r);
@@ -499,16 +549,15 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
         if (span) |*value| try value.charge("attention_core_ns");
         return w.linear(fused, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
     }
-    const position = switch (cb.kind()) {
-        .cuda, .metal => try positionBiasDevice(cb, allocator, q_v, r, t, heads, head_dim),
-        else => try positionBias(cb, allocator, q_v, r, t, heads, head_dim),
+    const context = switch (cb.kind()) {
+        .cuda, .metal => try relativeAttentionBatched(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, if (span) |*value| value else null),
+        else => blk: {
+            const position = try positionBias(cb, allocator, q_v, r, t, heads, head_dim);
+            defer cb.free(position);
+            if (span) |*value| try value.charge("position_bias_ns");
+            break :blk try cb.scaledDotProductAttention(q_u, k, v, &.{}, position, 1, t, heads, head_dim);
+        },
     };
-    defer cb.free(position);
-    if (span) |*value| try value.charge("position_bias_ns");
-    const context = if (cb.kind() == .cuda)
-        try relativeAttentionBatched(cb, q_u, k, v, position, t, heads, head_dim)
-    else
-        try cb.scaledDotProductAttention(q_u, k, v, &.{}, position, 1, t, heads, head_dim);
     defer cb.free(context);
     if (span) |*value| try value.charge("attention_core_ns");
     return w.linear(context, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
@@ -521,64 +570,226 @@ fn headMajor(cb: *const ComputeBackend, tensor: CT, rows: usize, heads: usize, h
     return cb.primTranspose(view, &.{ 1, 0, 2 }, &shape);
 }
 
-/// Dense additive-bias attention through two batched products. The positions
-/// are already scaled and head-major, so no host materialization is needed.
-fn relativeAttentionBatched(cb: *const ComputeBackend, q: CT, k: CT, v: CT, position: CT, t: usize, heads: usize, head_dim: usize) !CT {
-    const values_shape = shapeI64(.{ heads, t, head_dim });
-    const scores_shape = shapeI64(.{ heads, t, t });
-    const probabilities = blk: {
-        const q_heads = try headMajor(cb, q, t, heads, head_dim);
-        defer cb.free(q_heads);
-        const k_heads = try headMajor(cb, k, t, heads, head_dim);
-        defer cb.free(k_heads);
-        const dot = try cb.primDotGeneral(q_heads, k_heads, &values_shape, &values_shape, &.{2}, &.{2}, &.{0}, &.{0});
-        defer cb.free(dot);
-        const content = try scale(cb, dot, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))), heads * t * t);
-        defer cb.free(content);
-        const scores = try cb.add(content, position);
-        defer cb.free(scores);
-        break :blk try cb.primSoftmax(scores, @intCast(t));
-    };
-    defer cb.free(probabilities);
-    const v_heads = try headMajor(cb, v, t, heads, head_dim);
-    defer cb.free(v_heads);
-    const context = try cb.primDotGeneral(probabilities, v_heads, &scores_shape, &values_shape, &.{2}, &.{1}, &.{0}, &.{0});
-    defer cb.free(context);
-    const rows = try cb.primTranspose(context, &.{ 1, 0, 2 }, &values_shape);
-    defer cb.free(rows);
-    return cb.primReshape(rows, &shapeI64(.{ t, heads * head_dim }));
+const relative_attention_key_tile = 512;
+
+/// Small inputs use one vendor batch. With longer sequences, bound both
+/// score dimensions and combine key tiles with an online softmax.
+fn relativeAttentionBatched(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, span: ?*Clock.Span) !CT {
+    const queries = if (t <= 384) t else 128;
+    const keys = @min(t, relative_attention_key_tile);
+    return relativeAttentionTiled(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, queries, keys, span);
 }
 
-/// Batched Q·R^T followed by the relative shift on the same backend. The
-/// padded row width is 2T. Dropping the first T values in each head and
-/// reinterpreting rows at width 2T-1 selects column T-1-i+j of the source.
-fn positionBiasDevice(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_v: CT, r: CT, t: usize, heads: usize, head_dim: usize) !CT {
-    const p = 2 * t - 1;
-    const q_heads = try headMajor(cb, q_v, t, heads, head_dim);
-    defer cb.free(q_heads);
-    const r_heads = try headMajor(cb, r, p, heads, head_dim);
-    defer cb.free(r_heads);
-    const raw = try cb.primDotGeneral(q_heads, r_heads, &shapeI64(.{ heads, t, head_dim }), &shapeI64(.{ heads, p, head_dim }), &.{2}, &.{2}, &.{0}, &.{0});
-    defer cb.free(raw);
+fn relativeAttentionTiled(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, query_tile: usize, key_tile: usize, span: ?*Clock.Span) !CT {
+    const k_heads = try headMajor(cb, k, t, heads, head_dim);
+    defer cb.free(k_heads);
+    const v_heads = try headMajor(cb, v, t, heads, head_dim);
+    defer cb.free(v_heads);
+    const output_dim = heads * head_dim;
+    var context: ?CT = null;
+    errdefer if (context) |output| cb.free(output);
+    var start: usize = 0;
+    while (start < t) {
+        const queries = @min(query_tile, t - start);
+        const rows = try relativeQueryTile(cb, allocator, q_u, q_v, k_heads, v_heads, r, t, heads, head_dim, start, queries, key_tile, span);
+        if (context) |previous| {
+            defer cb.free(rows);
+            context = try cb.concatRows2D(allocator, previous, rows, start, queries, output_dim);
+            cb.free(previous);
+        } else context = rows;
+        start += queries;
+    }
+    return context orelse error.InvalidShape;
+}
 
-    const zero_values = try allocator.alloc(f32, heads * t);
-    defer allocator.free(zero_values);
-    @memset(zero_values, 0);
-    const zero = try cb.fromFloat32Shape(zero_values, &shapeI32(.{ heads, t, 1 }));
-    defer cb.free(zero);
-    const padded = try cb.primConcatPrim(zero, raw, 2, &shapeI64(.{ heads, t, 1 }), &shapeI64(.{ heads, t, p }));
+const RelativeTile = struct {
+    context: CT,
+    log_mass: ?CT,
+
+    fn deinit(self: RelativeTile, cb: *const ComputeBackend) void {
+        cb.free(self.context);
+        if (self.log_mass) |value| cb.free(value);
+    }
+};
+
+fn relativeQueryTile(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, start: usize, queries: usize, key_tile: usize, span: ?*Clock.Span) !CT {
+    const qu = try sliceRowHeads(cb, q_u, start, queries, t, heads, head_dim);
+    defer cb.free(qu);
+    const qv = try sliceRowHeads(cb, q_v, start, queries, t, heads, head_dim);
+    defer cb.free(qv);
+    const query_shape = shapeI64(.{ heads, queries, head_dim });
+    var running: ?RelativeTile = null;
+    defer if (running) |tile| tile.deinit(cb);
+    var next_key: usize = 0;
+    while (next_key < t) {
+        // Metal commands retain their buffers until submission. Complete each
+        // key tile before accumulating the next one's score intermediates.
+        var frame = cb.kind() == .metal and key_tile < t and span == null and try cb.decoderRuntimeBeginFrame();
+        errdefer if (frame) cb.decoderRuntimeCancelFrame() catch {};
+        if (frame) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
+        const keys = @min(key_tile, t - next_key);
+        const tile = try relativeKeyTile(cb, allocator, qu, qv, k, v, r, t, heads, head_dim, start, queries, next_key, keys, key_tile < t, span);
+        if (running) |previous| {
+            defer tile.deinit(cb);
+            running = try mergeRelativeTiles(cb, previous, tile, heads, queries, head_dim);
+            previous.deinit(cb);
+        } else running = tile;
+        if (frame) {
+            try cb.decoderRuntimeSubmitAndWaitFrame();
+            frame = false;
+        }
+        next_key += keys;
+    }
+    const result = running orelse return error.InvalidShape;
+    const rows = try cb.primTranspose(result.context, &.{ 1, 0, 2 }, &query_shape);
+    defer cb.free(rows);
+    const output = try cb.primReshape(rows, &shapeI64(.{ queries, heads * head_dim }));
+    errdefer cb.free(output);
+    if (span) |value| try value.charge("attention_core_ns");
+    return output;
+}
+
+fn relativeKeyTile(cb: *const ComputeBackend, allocator: std.mem.Allocator, qu: CT, qv: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, query_start: usize, queries: usize, key_start: usize, keys: usize, publish_mass: bool, span: ?*Clock.Span) !RelativeTile {
+    const rel_count = queries + keys - 1;
+    const rel_start = t - (query_start + queries) + key_start;
+    const query_shape = shapeI64(.{ heads, queries, head_dim });
+    const key_shape = shapeI64(.{ heads, keys, head_dim });
+    const score_shape = shapeI64(.{ heads, queries, keys });
+    const softmax = blk: {
+        const raw = position: {
+            const positions = try sliceRowHeads(cb, r, rel_start, rel_count, 2 * t - 1, heads, head_dim);
+            defer cb.free(positions);
+            break :position try cb.primDotGeneral(qv, positions, &query_shape, &shapeI64(.{ heads, rel_count, head_dim }), &.{2}, &.{2}, &.{0}, &.{0});
+        };
+        defer cb.free(raw);
+        if (span) |value| try value.charge("position_bias_ns");
+
+        const key_rows = try sliceAttentionKeys(cb, k, key_start, keys, t, heads, head_dim);
+        defer if (key_rows) |value| cb.free(value);
+        const dot = try cb.primDotGeneral(qu, key_rows orelse k, &query_shape, &key_shape, &.{2}, &.{2}, &.{0}, &.{0});
+        defer cb.free(dot);
+        const factor = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        if (try cb.relativeScoreSoftmax(dot, raw, queries, keys, heads, factor, publish_mass)) |fused| break :blk fused;
+        const zero = try positionPadding(cb, allocator, queries, heads);
+        defer cb.free(zero);
+        const bias = try shiftPositionBias(cb, raw, zero, queries, keys, heads, factor);
+        defer cb.free(bias);
+        const content = try scale(cb, dot, factor, heads * queries * keys);
+        defer cb.free(content);
+        const scores = try cb.add(content, bias);
+        defer cb.free(scores);
+        const probabilities = try cb.primSoftmax(scores, @intCast(keys));
+        errdefer cb.free(probabilities);
+        break :blk @import("../ops/ops.zig").RelativeScoreSoftmax{
+            .probabilities = probabilities,
+            .log_mass = if (publish_mass) try scoreLogMass(cb, scores, heads, queries, keys) else null,
+        };
+    };
+    errdefer softmax.deinit(cb);
+    const value_rows = try sliceAttentionKeys(cb, v, key_start, keys, t, heads, head_dim);
+    defer if (value_rows) |value| cb.free(value);
+    const context = try cb.primDotGeneral(softmax.probabilities, value_rows orelse v, &score_shape, &key_shape, &.{2}, &.{1}, &.{0}, &.{0});
+    errdefer cb.free(context);
+    if (span) |value| try value.charge("attention_core_ns");
+    cb.free(softmax.probabilities);
+    return .{ .context = context, .log_mass = softmax.log_mass };
+}
+
+fn sliceAttentionKeys(cb: *const ComputeBackend, input: CT, start: usize, keys: usize, t: usize, heads: usize, dim: usize) !?CT {
+    if (start == 0 and keys == t) return null;
+    return try cb.primSlice(input, &shapeI64(.{ 0, start, 0 }), &shapeI64(.{ heads, start + keys, dim }), &.{ 1, 1, 1 }, &shapeI64(.{ heads, t, dim }));
+}
+
+fn scoreLogMass(cb: *const ComputeBackend, scores: CT, heads: usize, queries: usize, keys: usize) !CT {
+    const shape = shapeI64(.{ heads, queries, keys });
+    const maximum = try cb.primReduceMax(scores, &.{2}, &shape);
+    defer cb.free(maximum);
+    const wide = try cb.primBroadcastInDim(maximum, &shape, &.{ 0, 1 }, &shapeI64(.{ heads, queries }));
+    defer cb.free(wide);
+    const diff = try cb.primSubtract(scores, wide);
+    defer cb.free(diff);
+    const exp = try cb.primExp(diff);
+    defer cb.free(exp);
+    const sum = try cb.primReduceSum(exp, &.{2}, &shape);
+    defer cb.free(sum);
+    const log = try cb.primLog(sum);
+    defer cb.free(log);
+    return cb.add(maximum, log);
+}
+
+/// Online softmax over key tiles. Each tile's context is normalized locally.
+/// Scale both contexts by their mass relative to the largest log-mass, then
+/// normalize their sum. This bounds state to one mass and one value per row.
+fn mergeRelativeTiles(cb: *const ComputeBackend, previous: RelativeTile, tile: RelativeTile, heads: usize, queries: usize, dim: usize) !RelativeTile {
+    const a = previous.log_mass orelse return error.InvalidShape;
+    const b = tile.log_mass orelse return error.InvalidShape;
+    const choose_b = try cb.primLessThan(a, b);
+    defer cb.free(choose_b);
+    const maximum = try cb.primWhereSelect(choose_b, b, a);
+    defer cb.free(maximum);
+    const diff_a = try cb.primSubtract(a, maximum);
+    defer cb.free(diff_a);
+    const diff_b = try cb.primSubtract(b, maximum);
+    defer cb.free(diff_b);
+    const weight_a = try cb.primExp(diff_a);
+    defer cb.free(weight_a);
+    const weight_b = try cb.primExp(diff_b);
+    defer cb.free(weight_b);
+    const sum = try cb.add(weight_a, weight_b);
+    defer cb.free(sum);
+    const log = try cb.primLog(sum);
+    defer cb.free(log);
+    const mass = try cb.add(maximum, log);
+    errdefer cb.free(mass);
+    const scale_a = try cb.primDivide(weight_a, sum);
+    defer cb.free(scale_a);
+    const scale_b = try cb.primDivide(weight_b, sum);
+    defer cb.free(scale_b);
+    const scaled_a = try scaleAttentionRows(cb, previous.context, scale_a, heads, queries, dim);
+    defer cb.free(scaled_a);
+    const scaled_b = try scaleAttentionRows(cb, tile.context, scale_b, heads, queries, dim);
+    defer cb.free(scaled_b);
+    return .{ .context = try cb.add(scaled_a, scaled_b), .log_mass = mass };
+}
+
+fn scaleAttentionRows(cb: *const ComputeBackend, context: CT, weights: CT, heads: usize, queries: usize, dim: usize) !CT {
+    const broadcast = try cb.primBroadcastInDim(weights, &shapeI64(.{ heads, queries, dim }), &.{ 0, 1 }, &shapeI64(.{ heads, queries }));
+    defer cb.free(broadcast);
+    return cb.multiply(context, broadcast);
+}
+
+fn sliceRowHeads(cb: *const ComputeBackend, input: CT, start: usize, rows: usize, total: usize, heads: usize, head_dim: usize) !CT {
+    if (start == 0 and rows == total) return headMajor(cb, input, total, heads, head_dim);
+    const width = heads * head_dim;
+    const sliced = try cb.primSlice(input, &shapeI64(.{ start, 0 }), &shapeI64(.{ start + rows, width }), &.{ 1, 1 }, &shapeI64(.{ total, width }));
+    defer cb.free(sliced);
+    return headMajor(cb, sliced, rows, heads, head_dim);
+}
+
+/// Padding to width R+1 and dropping the first Q values selects column
+/// Q-1-i+j from unshifted query row i, with R=Q+K-1.
+fn shiftPositionBias(cb: *const ComputeBackend, raw: CT, zero: CT, queries: usize, keys: usize, heads: usize, factor: f32) !CT {
+    const p = queries + keys - 1;
+    const padded = try cb.primConcatPrim(zero, raw, 2, &shapeI64(.{ heads, queries, 1 }), &shapeI64(.{ heads, queries, p }));
     defer cb.free(padded);
-    const wide = shapeI64(.{ heads, p + 1, t });
+    const wide = shapeI64(.{ heads, p + 1, queries });
     const padded_rows = try cb.primReshape(padded, &wide);
     defer cb.free(padded_rows);
     const shifted = try cb.primSlice(padded_rows, &.{ 0, 1, 0 }, &wide, &.{ 1, 1, 1 }, &wide);
     defer cb.free(shifted);
-    const shifted_shape = shapeI64(.{ heads, t, p });
+    const shifted_shape = shapeI64(.{ heads, queries, p });
     const shifted_rows = try cb.primReshape(shifted, &shifted_shape);
     defer cb.free(shifted_rows);
-    const bias = try cb.primSlice(shifted_rows, &.{ 0, 0, 0 }, &shapeI64(.{ heads, t, t }), &.{ 1, 1, 1 }, &shifted_shape);
+    const bias = try cb.primSlice(shifted_rows, &.{ 0, 0, 0 }, &shapeI64(.{ heads, queries, keys }), &.{ 1, 1, 1 }, &shifted_shape);
     defer cb.free(bias);
-    return scale(cb, bias, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))), heads * t * t);
+    return scale(cb, bias, factor, heads * queries * keys);
+}
+
+fn positionPadding(cb: *const ComputeBackend, allocator: std.mem.Allocator, t: usize, heads: usize) !CT {
+    const zero = try allocator.alloc(f32, heads * t);
+    defer allocator.free(zero);
+    @memset(zero, 0);
+    return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(zero, &shapeI32(.{ heads, t, 1 })));
 }
 
 /// Scaled relative-position scores `[H, T, T]` with
@@ -636,7 +847,12 @@ fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, co
     var span = if (w.clock) |clock| try clock.start() else null;
     const folded = if (cache) |owner| try owner.get(cb, allocator, config, w, layer) else try prepareDepthwise(cb, allocator, config, w, layer);
     defer if (cache == null) folded.deinit(cb);
-    const activated = (try depthwiseTimeMajor(cb, allocator, folded, glu, t, d)) orelse try depthwiseChannelMajor(cb, folded, glu, t, d);
+    const padding = if (folded.time_major == null or folded.kernel == 1) null else if (cache) |owner|
+        try owner.getPadding(cb, allocator, folded.kernel, d)
+    else
+        try depthwisePadding(cb, allocator, folded.kernel, d);
+    defer if (cache == null) if (padding) |value| cb.free(value);
+    const activated = (try depthwiseTimeMajor(cb, allocator, folded, glu, padding, t, d)) orelse try depthwiseChannelMajor(cb, folded, glu, t, d);
     defer cb.free(activated);
     if (span) |*value| try value.charge("depthwise_ns");
     return w.linear(activated, t, d, d, bias, "encoder.layers.{d}.conv.pointwise_conv2", .{layer});
@@ -646,18 +862,11 @@ fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, co
 /// backend's causal depthwise conv: with `pad = (kernel - 1) / 2` trailing
 /// zero rows appended, causal output row `i + pad` is the centered output
 /// for row `i`.
-fn depthwiseTimeMajor(cb: *const ComputeBackend, allocator: std.mem.Allocator, folded: PreparedDepthwise, glu: CT, t: usize, d: usize) !?CT {
+fn depthwiseTimeMajor(cb: *const ComputeBackend, allocator: std.mem.Allocator, folded: PreparedDepthwise, glu: CT, padding: ?CT, t: usize, d: usize) !?CT {
     const weight = folded.time_major orelse return null;
     const kernel = folded.kernel;
     const pad = (kernel - 1) / 2;
-    const padded = if (pad == 0) null else blk: {
-        const zeros = try allocator.alloc(f32, pad * d);
-        defer allocator.free(zeros);
-        @memset(zeros, 0);
-        const tail = try cb.fromFloat32Shape(zeros, &shapeI32(.{ pad, d }));
-        defer cb.free(tail);
-        break :blk try cb.concatRows2D(allocator, glu, tail, t, pad, d);
-    };
+    const padded = if (padding) |tail| try cb.concatRows2D(allocator, glu, tail, t, pad, d) else null;
     defer if (padded) |value| cb.free(value);
     const conv = (try cb.depthwiseCausalConv1d(padded orelse glu, weight, t + pad, d, kernel)) orelse return null;
     defer cb.free(conv);
@@ -727,6 +936,7 @@ const PreparedDepthwise = struct {
 /// Retain their folded values on the same backend between transcriptions.
 pub const ConvolutionCache = struct {
     layers: []?PreparedDepthwise = &.{},
+    padding: ?CT = null,
 
     fn ready(self: *const ConvolutionCache, count: usize) bool {
         if (self.layers.len != count) return false;
@@ -745,21 +955,35 @@ pub const ConvolutionCache = struct {
         return prepared;
     }
 
+    fn getPadding(self: *ConvolutionCache, cb: *const ComputeBackend, allocator: std.mem.Allocator, kernel: usize, dim: usize) !CT {
+        if (self.padding == null) self.padding = try depthwisePadding(cb, allocator, kernel, dim);
+        return self.padding.?;
+    }
+
     pub fn deinit(self: *ConvolutionCache, cb: *const ComputeBackend, allocator: std.mem.Allocator) void {
         for (self.layers) |entry| if (entry) |value| value.deinit(cb);
         allocator.free(self.layers);
-        self.layers = &.{};
+        if (self.padding) |value| cb.free(value);
+        self.* = .{};
     }
 };
+
+fn depthwisePadding(cb: *const ComputeBackend, allocator: std.mem.Allocator, kernel: usize, dim: usize) !CT {
+    const pad = (kernel - 1) / 2;
+    const zeros = try allocator.alloc(f32, pad * dim);
+    defer allocator.free(zeros);
+    @memset(zeros, 0);
+    return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(zeros, &shapeI32(.{ pad, dim })));
+}
 
 fn prepareDepthwise(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, weights: *Weights, layer: usize) !PreparedDepthwise {
     const d = config.hidden_size;
     var folded = try foldedDepthwise(allocator, config, weights, layer);
     defer folded.deinit(allocator);
     const kernel = folded.kernel;
-    const bias = try cb.fromFloat32Shape(folded.bias, &shapeI32(.{d}));
+    const bias = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(folded.bias, &shapeI32(.{d})));
     errdefer cb.free(bias);
-    const channel_major = try cb.fromFloat32Shape(folded.weight, &shapeI32(.{ d, 1, kernel, 1 }));
+    const channel_major = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(folded.weight, &shapeI32(.{ d, 1, kernel, 1 })));
     errdefer cb.free(channel_major);
     const time_major = if (cb.vtable.depthwiseCausalConv1d == null) null else blk: {
         const taps = try allocator.alloc(f32, kernel * d);
@@ -767,7 +991,7 @@ fn prepareDepthwise(cb: *const ComputeBackend, allocator: std.mem.Allocator, con
         for (0..d) |c| for (0..kernel) |j| {
             taps[j * d + c] = folded.weight[c * kernel + j];
         };
-        break :blk try cb.fromFloat32Shape(taps, &shapeI32(.{ kernel, d }));
+        break :blk try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(taps, &shapeI32(.{ kernel, d })));
     };
     return .{ .time_major = time_major, .channel_major = channel_major, .bias = bias, .kernel = kernel };
 }
@@ -1099,7 +1323,7 @@ pub const Transcript = struct {
 };
 
 /// Encoder plus head decode over precomputed features.
-pub fn transcribeFeatures(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, profile_sections: bool) !Transcript {
+pub fn transcribeFeatures(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, profile_sections: bool, host_decoder: ?*const ComputeBackend) !Transcript {
     const platform = @import("antfly_platform");
     var timing = Timing{};
     const start = platform.time.monotonicNs();
@@ -1112,7 +1336,17 @@ pub fn transcribeFeatures(cb: *const ComputeBackend, allocator: std.mem.Allocato
     timing.encoder_frames = t;
     const tokens = switch (config.head) {
         .ctc => try ctcGreedy(cb, allocator, config, encoded, t),
-        .tdt => try tdtGreedy(cb, allocator, config, encoded, t, &timing),
+        .tdt => blk: {
+            // Transfer the encoder result once for the sequential Metal TDT
+            // predictor. Its small GEMVs otherwise require a device round trip
+            // for every token and duration decision.
+            const decoder = host_decoder orelse break :blk try tdtGreedy(cb, allocator, config, encoded, t, &timing);
+            const host = try cb.toFloat32(encoded, allocator);
+            defer allocator.free(host);
+            const copied = try decoder.fromFloat32Shape(host, &shapeI32(.{ t, config.hidden_size }));
+            defer decoder.free(copied);
+            break :blk try tdtGreedy(decoder, allocator, config, copied, t, &timing);
+        },
     };
     timing.decode_ns = platform.time.monotonicNs() -| encoded_ns;
     if (config.head == .ctc) timing.decode_steps = t;
@@ -1156,24 +1390,18 @@ test "parakeet batched relative shift matches per-head reference" {
         defer cb.free(r);
         const oracle = try positionBias(&cb, a, q, r, t, heads, width);
         defer cb.free(oracle);
-        const actual = try positionBiasDevice(&cb, a, q, r, t, heads, width);
-        defer cb.free(actual);
-        const expected_values = try cb.toFloat32(oracle, a);
-        defer a.free(expected_values);
-        const actual_values = try cb.toFloat32(actual, a);
-        defer a.free(actual_values);
-        try std.testing.expectEqual(expected_values.len, actual_values.len);
-        for (expected_values, actual_values) |expected, value| try std.testing.expectApproxEqAbs(expected, value, 1e-6);
         const want = try cb.scaledDotProductAttention(q, q, q, &.{}, oracle, 1, t, heads, width);
         defer cb.free(want);
-        const got = try relativeAttentionBatched(&cb, q, q, q, actual, t, heads, width);
-        defer cb.free(got);
         const want_values = try cb.toFloat32(want, a);
         defer a.free(want_values);
-        const got_values = try cb.toFloat32(got, a);
-        defer a.free(got_values);
-        try std.testing.expectEqual(want_values.len, got_values.len);
-        for (want_values, got_values) |expected, value| try std.testing.expectApproxEqAbs(expected, value, 1e-6);
+        for ([_][2]usize{ .{ t, t }, .{ 3, t }, .{ 3, 4 } }) |tile| {
+            const got = try relativeAttentionTiled(&cb, a, q, q, q, q, r, t, heads, width, tile[0], tile[1], null);
+            defer cb.free(got);
+            const got_values = try cb.toFloat32(got, a);
+            defer a.free(got_values);
+            try std.testing.expectEqual(want_values.len, got_values.len);
+            for (want_values, got_values) |expected, value| try std.testing.expectApproxEqAbs(expected, value, 1e-6);
+        }
     }
 }
 

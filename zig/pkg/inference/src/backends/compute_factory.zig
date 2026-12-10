@@ -85,6 +85,7 @@ pub fn createNative(allocator: std.mem.Allocator, weights: *native.WeightStore, 
 /// Historical backend field/native-symbol names are implementation adapters.
 pub const MetalPolicy = struct {
     require_f32_linears: bool = false,
+    prefer_vendor_batched_f32: bool = false,
     encoder_rms_norm: bool = false,
     deferred_attention: bool = false,
     projection_fusions: bool = false,
@@ -131,6 +132,7 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
     try compute.initInPlaceWithKernelJitOptions(allocator, weights, budget, io, jit);
     errdefer compute.deinit();
     compute.require_f32_linears = policy.require_f32_linears;
+    compute.prefer_vendor_batched_f32 = policy.prefer_vendor_batched_f32;
     compute.qwen35_ocr_deferred_attention = policy.deferred_attention;
     compute.lightonocr3_projections = policy.projection_fusions;
     // Engine callers carry this explicit provider-operation capability through

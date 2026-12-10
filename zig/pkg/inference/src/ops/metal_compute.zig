@@ -1868,6 +1868,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     allocator: std.mem.Allocator,
     require_f32_linears: bool = false,
+    prefer_vendor_batched_f32: bool = false,
     prefer_lossless_f16_linears: bool = false,
     require_prepared_vision: bool = false,
     require_qwen_vision_resident: bool = false,
@@ -19602,6 +19603,24 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.hostFallbackSdpa(q_ct, k_ct, v_ct, &.{}, null, batch, seq_len, num_heads, head_dim);
     }
 
+    fn relativeScoreSoftmaxF32Op(ctx: *anyopaque, content_ct: CT, relative_ct: CT, geometry: ops.RelativeScoreRows, scale: f32, publish_mass: bool) anyerror!?ops.RelativeScoreSoftmax {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const content = denseDeviceF32(content_ct) orelse return null;
+        const relative = denseDeviceF32(relative_ct) orelse return null;
+        const content_shape = toBuf(content_ct).logical_shape orelse return error.InvalidShape;
+        const relative_shape = toBuf(relative_ct).logical_shape orelse return error.InvalidShape;
+        if (!geometry.shapeMatches(content_shape, relative_shape)) return error.InvalidShape;
+        const scope = self.beginActivePlannedComputeScopeIfPossible(.tail, .tail);
+        defer self.endActivePlannedComputeScope(scope);
+        var output = (try metal_runtime.decoderRuntimeRelativeScoreSoftmaxF32(self.provider_impl, content, relative, geometry, scale, publish_mass)) orelse return null;
+        const probabilities = self.takeTensor(output.probabilities) catch |err| {
+            if (output.log_mass) |*value| self.retireTemporaryWorkspaceValue(value);
+            return err;
+        };
+        errdefer freeOp(ctx, probabilities);
+        return .{ .probabilities = probabilities, .log_mass = if (output.log_mass) |value| try self.takeTensor(value) else null };
+    }
+
     fn scaledDotProductAttentionFullOp(
         ctx: *anyopaque,
         q_ct: CT,
@@ -20747,6 +20766,23 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (!lhs_mt.isDevice() or !rhs_mt.isDevice()) return null;
         const scope = self.beginActivePlannedComputeScopeIfPossible(.tail, .tail);
         defer self.endActivePlannedComputeScope(scope);
+        if (self.prefer_vendor_batched_f32 and lhs_mt.dtype == .f32 and rhs_mt.dtype == .f32) {
+            const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+            const count = try std.math.mul(usize, geometry.batch_count, try std.math.mul(usize, geometry.m, geometry.n));
+            const bytes = try std.math.mul(usize, count, @sizeOf(f32));
+            var output = try MetalTensor.deviceAllocate(runtime, bytes, .private, output_shape_buf[0..rank]);
+            if (metal_runtime.decoderRuntimeGemmF32Device(self.provider_impl, lhs_mt, rhs_mt, output, .{
+                .batch = geometry.batch_count,
+                .m = geometry.m,
+                .n = geometry.n,
+                .k = geometry.k,
+                .transpose_right = geometry.rhs_contract_last,
+            }) catch |err| {
+                self.retireTemporaryWorkspaceValue(&output);
+                return err;
+            }) return try self.takeTensor(output);
+            self.retireTemporaryWorkspaceValue(&output);
+        }
         if (try metal_runtime.decoderRuntimeDotGeneralBatchedF32Device(
             self.provider_impl,
             lhs_mt,
@@ -40969,6 +41005,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.maskedMeanRows = maskedMeanRowsOp;
         vt.maskedMeanNormalizedRows = maskedMeanNormalizedRowsOp;
         vt.regions.vision.splitRotaryQkv = splitRotaryQkvOp;
+        vt.relativeScoreSoftmaxF32 = relativeScoreSoftmaxF32Op;
         vt.regions.vision.unmaskedTensorCore = scaledDotProductAttentionQwen3VlVisionOp;
         vt.regions.vision.setWorkspace = setVisionWorkspaceOp;
         vt.regions.vision.requireWorkspace = requireVisionWorkspaceOp;

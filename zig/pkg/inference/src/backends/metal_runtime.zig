@@ -6896,6 +6896,41 @@ fn decoderRuntimeApplyPrimitiveUnaryImpl(self: anytype, input: MetalTensor, acti
     return output.finish(rc);
 }
 
+pub const RelativeSoftmaxOutput = struct { probabilities: MetalTensor, log_mass: ?MetalTensor };
+
+pub fn decoderRuntimeRelativeScoreSoftmaxF32(self: anytype, content: MetalTensor, relative: MetalTensor, geometry: ops.RelativeScoreRows, scale: f32, publish_mass: bool) !?RelativeSoftmaxOutput {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (content.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime)) or
+        relative.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
+    const count = @as(usize, geometry.rows) * geometry.keys;
+    var output = try MetalTensor.deviceAllocate(runtime, count * @sizeOf(f32), .private, content.shape());
+    errdefer output.deinit();
+    var mass = if (publish_mass) try MetalTensor.deviceAllocate(runtime, @as(usize, geometry.rows) * @sizeOf(f32), .private, &.{ @intCast(geometry.heads), @intCast(geometry.queries) }) else null;
+    errdefer if (mass) |*tensor| tensor.deinit();
+    const status = antfly_metal_decode_runtime_relative_score_softmax_f32(
+        runtime,
+        output.deviceHandle(),
+        output.deviceByteOffset(),
+        content.deviceHandle(),
+        content.deviceByteOffset(),
+        relative.deviceHandle(),
+        relative.deviceByteOffset(),
+        geometry.rows,
+        geometry.queries,
+        geometry.keys,
+        scale,
+        if (mass) |tensor| tensor.deviceHandle() else null,
+        if (mass) |tensor| tensor.deviceByteOffset() else 0,
+    );
+    if (status == -2) {
+        output.deinit();
+        if (mass) |*tensor| tensor.deinit();
+        return null;
+    }
+    if (status != 0) return error.MetalRelativeScoreSoftmaxFailed;
+    return .{ .probabilities = output, .log_mass = mass };
+}
+
 pub fn decoderRuntimeApplySoftmaxDeviceInto(self: anytype, input: MetalTensor, rows: usize, dim: usize, log_softmax: bool, output: MetalTensor) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
@@ -23144,6 +23179,21 @@ pub extern fn antfly_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
     gelu_output_offset: usize,
     output_handle: ?*anyopaque,
     output_offset: usize,
+) c_int;
+extern fn antfly_metal_decode_runtime_relative_score_softmax_f32(
+    runtime: ?*RawMetalDecodeRuntime,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+    content_handle: ?*anyopaque,
+    content_offset: usize,
+    relative_handle: ?*anyopaque,
+    relative_offset: usize,
+    rows: u32,
+    queries: u32,
+    keys: u32,
+    scale: f32,
+    mass_handle: ?*anyopaque,
+    mass_offset: usize,
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_softmax_device(
     runtime: ?*RawMetalDecodeRuntime,
