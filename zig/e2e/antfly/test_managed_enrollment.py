@@ -1446,7 +1446,7 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
                 return None
             if proof.status_code == 503:
                 return None
-            proof.raise_for_status()
+            assert proof.status_code == 200, (proof.text, cluster.debug_logs())
             position = proof.json()["position"]
             if (
                 position["index"] >= replay_receipt["index"]

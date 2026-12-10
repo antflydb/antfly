@@ -4958,7 +4958,7 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary mount request");
-        const receipt = port.attest(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+        const receipt = port.attest(ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
             error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
             error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
@@ -30678,6 +30678,7 @@ test "native primary mount proof requires a service credential and a challenge" 
         fn attest(ptr: *anyopaque, _: std.mem.Allocator, request: wire.MountRequest, _: operation_contract.RequestContext) !wire.MountReceipt {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
+            if (request.nonce[0] == 8) return error.ReadUnavailable;
             return .{
                 .position = .{ .leader_id = request.placement.node_id, .term = 1, .index = 1 },
                 .proof = .{ .node_id = request.placement.node_id, .pq_key_id = @splat(1), .ed25519 = @splat(2), .mldsa87 = @splat('A') },
@@ -30701,7 +30702,7 @@ test "native primary mount proof requires a service credential and a challenge" 
         .internal_service_secret = secret,
         .internal_service_issuer = issuer,
         .internal_service_accept_legacy_unauthenticated = true,
-        .native_primary_mount = .{ .ptr = &fixture, .attest = Fixture.attest },
+        .native_primary_mount = .{ .ptr = &fixture, .attest_fn = Fixture.attest },
         .native_primary_retirement_support = .{ .ptr = &fixture, .attest = Fixture.attestRetirement },
         .native_primary_retirement_applied = .{ .ptr = &fixture, .attest = Fixture.attestApplied },
     }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
@@ -30716,10 +30717,11 @@ test "native primary mount proof requires a service credential and a challenge" 
     }) |route| {
         const path, const Request, const operation = route;
         try std.testing.expect(requiresInternalServicePrincipal(path));
-        for ([_]u16{ 401, 400, 200 }, 0..) |status, index| {
+        for ([_]u16{ 401, 400, 200, 503 }, 0..) |status, index| {
+            if (index == 3 and Request != wire.MountRequest) continue;
             var challenge: Request = undefined;
             challenge.placement = .{ .data_group = 33, .node_id = 4, .store_id = 7, .plan = @splat(9) };
-            const nonce: [32]u8 = @splat(if (index == 1) 0 else 7);
+            const nonce: [32]u8 = @splat(if (index == 1) 0 else if (index == 3) 8 else 7);
             if (Request == wire.RetirementAppliedRequest) {
                 challenge.binding = .{ .fence = .{ .term = 4, .index = 6, .intent = @splat(5) }, .nonce = nonce };
             } else {
@@ -30739,7 +30741,7 @@ test "native primary mount proof requires a service credential and a challenge" 
             try std.testing.expectEqual(status, result.status.code);
         }
     }
-    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 4), fixture.calls);
 }
 
 test "native backup transfer requires service authentication and verifies its stream" {

@@ -3581,6 +3581,12 @@ local range before proposing the batch through encrypted data Raft.
 It returns a receipt only after confirming durable application of the
 exact proposal.
 
+The packaged cluster test replayed an archived document into a hidden
+encrypted range, checked the destination files for the plaintext marker,
+and cold-restarted all three data voters. Each voter then proved a
+durable mount position at or beyond the committed replay receipt.
+[Packaged cluster test](e2e/antfly/test_managed_enrollment.py)
+
 Resumable replay must commit the batch cursor and its row writes
 together in the destination range. Bind the cursor to the restore
 reservation, source shard digest, last archived key and batch digest.
