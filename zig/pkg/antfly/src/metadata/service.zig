@@ -3841,7 +3841,10 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command
     else
         0;
     const audience_version = switch (command) {
-        .apply_restore_staging => |bytes| restoreAudienceBindingsDecoderVersion(bytes),
+        .apply_restore_staging => |bytes| if (wire.requiresNativeRestoreMldsa87(bytes))
+            metadata_topology_protocol.native_restore_mldsa87_version
+        else
+            restoreAudienceBindingsDecoderVersion(bytes),
         .create_restore_job_with_staging => |request| restoreAudienceBindingsDecoderVersion(request.plan_json),
         else => 0,
     };
@@ -27463,6 +27466,9 @@ test "metadata service restore audience bindings gate before reservation outcome
     try std.testing.expectEqual(single_floor, try restoreReservationDecoderVersion(a, .{ .apply_restore_staging = single }, true));
     try std.testing.expectEqual(single_floor, try transitionRequiredCoordinatedDecoderVersion(a, .{ .create_restore_job_with_staging = .{ .key = "job", .value = "{}", .plan_json = single } }));
     try std.testing.expectEqual(metadata_topology_protocol.source_restore_guard_version, try restoreReservationDecoderVersion(a, .{ .apply_restore_staging = legacy }, true));
+
+    const native_payload = "{\"receipt\":{\"native_empty_acceptance\":{\"native_restore_mldsa87\":{\"signature\":\"AA\"}}}}";
+    try std.testing.expectEqual(metadata_topology_protocol.native_restore_mldsa87_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_restore_staging = native_payload }));
 }
 
 test "SQL TRUNCATE preparation metadata177 precedes ordinary restore selectors" {

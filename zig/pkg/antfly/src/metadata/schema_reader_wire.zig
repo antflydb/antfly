@@ -76,6 +76,10 @@ pub fn requiresRestoreSingleAudienceBinding(bytes: []const u8) bool {
     return requiresMarkerProjection(bytes, "audience_bindings", .single_item_array);
 }
 
+pub fn requiresNativeRestoreMldsa87(bytes: []const u8) bool {
+    return requiresMarker(bytes, "native_restore_mldsa87");
+}
+
 test "restore staging metadata selector finds singleton audience bindings" {
     for ([_][]const u8{
         "{}",

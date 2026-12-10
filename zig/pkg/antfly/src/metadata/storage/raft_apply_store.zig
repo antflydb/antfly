@@ -23924,6 +23924,15 @@ pub const RaftApplyStore = struct {
         return true;
     }
 
+    fn requireNativeRestoreRootEvidenceTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, accepted: *const @import("../native_restore_acceptance.zig").Acceptance) !void {
+        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, accepted.proof.identity)) orelse return error.StoreRootEnrollmentChanged;
+        const public = try self.storeRootPqKeyTxn(txn, group, enrolled);
+        if (accepted.native_restore_mldsa87 != null) {
+            _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_restore_mldsa87_version);
+            try accepted.verifyPq(public orelse return error.StoreRootEnrollmentChanged);
+        }
+    }
+
     fn storeRootEnrollmentTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, identity: store_root_enrollment.Identity) !?store_root_enrollment.Identity {
         try identity.validate();
         var key_buf: [256]u8 = undefined;
@@ -24029,7 +24038,7 @@ pub const RaftApplyStore = struct {
         if (proof.reporter_incarnation != initialized.reporter_incarnation or proof.authority != .native or
             !std.mem.eql(u8, &try proof.identity.digest(), &try initialized.identity.digest()) or
             !std.mem.eql(u8, &proof.authority.native, &try @import("../sql/relation_lifecycle/attestation.zig").nativeAuthorityDigest(initialized.identity, proof.native_pin.?))) return error.InvalidGenerationPublication;
-        try self.requireStoreRootEnrollmentTxn(txn, group, proof.identity);
+        try self.requireNativeRestoreRootEvidenceTxn(txn, group, &accepted);
     }
 
     fn requireNativeRestorePublicationTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, record: metadata.TableRecord, scope: @import("../sql/relation_lifecycle/attestation.zig").CreationScope) !@import("../sql/relation_lifecycle/attestation.zig").SignedBinding {
@@ -45818,7 +45827,7 @@ pub const RaftApplyStore = struct {
         if (proof.reporter_incarnation != initialized.reporter_incarnation or proof.authority != .native or
             !std.mem.eql(u8, &try proof.identity.digest(), &try initialized.identity.digest()) or
             !std.mem.eql(u8, &proof.authority.native, &try @import("../sql/relation_lifecycle/attestation.zig").nativeAuthorityDigest(initialized.identity, proof.native_pin.?))) return error.InvalidGenerationPublication;
-        try self.requireStoreRootEnrollmentTxn(txn, group, proof.identity);
+        try self.requireNativeRestoreRootEvidenceTxn(txn, group, &accepted);
     }
 
     const RestoreFenceOwner = struct {

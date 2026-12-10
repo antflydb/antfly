@@ -47554,7 +47554,7 @@ fn consumerTests() type {
                     .id = plan.id,
                     .expected_revision = current.revision,
                     .action = action,
-                    .receipt = if (action == .publish) null else .{ .group_id = 43, .range_id = 43, .plan_digest = digest, .completion_digest = try acceptance.digest(), .native_empty_acceptance = acceptance },
+                    .receipt = if (action == .publish) null else .{ .group_id = 43, .range_id = 43, .plan_digest = digest, .completion_digest = try acceptance.completionDigest(), .native_empty_acceptance = acceptance },
                 }, .{}) });
             }
             try std.testing.expectEqual(.published, (try store.loadRestoreStagingProgress(scratch, group, plan.id)).?.state);

@@ -2246,6 +2246,9 @@ pub const PopulationProgress = struct {
     }
 };
 
+const max_legacy_native_receipt_bytes: usize = 8192;
+const max_native_receipt_bytes: usize = 16 * 1024;
+
 pub const OwnerReceipt = struct {
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
         return (std.mem.eql(u8, name, "population") and self.population == null) or
@@ -2278,11 +2281,12 @@ pub const OwnerReceipt = struct {
         } else if (self.population != null) return error.InvalidRestoreStaging;
     }
     pub fn encodeDurable(self: @This(), a: std.mem.Allocator) ![]u8 {
-        if (self.native_empty_acceptance != null) {
+        if (self.native_empty_acceptance) |accepted| {
             try self.validateNative();
             const bytes = try std.json.Stringify.valueAlloc(a, self, .{});
             errdefer a.free(bytes);
-            if (bytes.len > 8192) return error.InvalidRestoreStaging;
+            const max_bytes = if (accepted.native_restore_mldsa87 != null) max_native_receipt_bytes else max_legacy_native_receipt_bytes;
+            if (bytes.len > max_bytes) return error.InvalidRestoreStaging;
             return bytes;
         }
         return a.dupe(u8, &self.completion_digest);
@@ -2291,15 +2295,17 @@ pub const OwnerReceipt = struct {
         const accepted = self.native_empty_acceptance orelse return error.InvalidRestoreStaging;
         if (self.population != null or self.frozen_population != null or accepted.group_id != self.group_id or accepted.range_id != self.range_id or
             !std.mem.eql(u8, &accepted.plan_digest, &self.plan_digest) or
-            !std.mem.eql(u8, &try accepted.digest(), &self.completion_digest)) return error.InvalidRestoreStaging;
+            !std.mem.eql(u8, &try accepted.completionDigest(), &self.completion_digest)) return error.InvalidRestoreStaging;
         try accepted.verify();
     }
     pub fn decodeNative(a: std.mem.Allocator, bytes: []const u8) !@This() {
-        if (bytes.len <= 32 or bytes.len > 8192) return error.InvalidRestoreStaging;
+        if (bytes.len <= 32 or bytes.len > max_native_receipt_bytes) return error.InvalidRestoreStaging;
         var parsed = try std.json.parseFromSlice(@This(), a, bytes, .{});
         defer parsed.deinit();
         const value = parsed.value;
         try value.validateNative();
+        if (value.native_empty_acceptance.?.native_restore_mldsa87 == null and bytes.len > max_legacy_native_receipt_bytes)
+            return error.InvalidRestoreStaging;
         const canonical = try std.json.Stringify.valueAlloc(a, value, .{});
         defer a.free(canonical);
         if (!std.mem.eql(u8, bytes, canonical)) return error.InvalidRestoreStaging;
@@ -2528,10 +2534,10 @@ pub const ReceiptRecord = struct {
 
     pub fn decode(bytes: []const u8) !ReceiptRecord {
         if (bytes.len == @sizeOf(Digest)) return .{ .payload = bytes };
-        if (bytes.len > @sizeOf(Digest) and bytes[0] == '{' and bytes.len <= 8192) return .{ .payload = bytes };
+        if (bytes.len > @sizeOf(Digest) and bytes[0] == '{' and bytes.len <= max_native_receipt_bytes) return .{ .payload = bytes };
         if (!std.mem.startsWith(u8, bytes, magic) or bytes.len < header + @sizeOf(Digest)) return error.InvalidRestoreStaging;
         const payload = bytes[header..];
-        if (payload.len != @sizeOf(Digest) and (payload[0] != '{' or payload.len > 8192)) return error.InvalidRestoreStaging;
+        if (payload.len != @sizeOf(Digest) and (payload[0] != '{' or payload.len > max_native_receipt_bytes)) return error.InvalidRestoreStaging;
         return .{ .identity = bytes[magic.len..header][0..@sizeOf(Digest)].*, .payload = payload };
     }
 };
