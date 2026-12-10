@@ -4585,6 +4585,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (has_lake_catalog) return metadata_topology_protocol.lake_index_catalog_version;
     const requires_v11 = switch (command) {
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
+        .admit_native_primary => metadata_topology_protocol.native_primary_readiness_version,
         .apply_managed_table_file => |bytes| {
             const parsed = std.json.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -5331,6 +5332,27 @@ pub fn reserveManagedCohortFiles(service: anytype, a: std.mem.Allocator, input: 
         .issuer = service.internal_service_issuer,
     }, work.value, .{ .ptr = service, .reserve = Writer.reserve });
     return std.json.Stringify.valueAlloc(a, progress, .{});
+}
+
+/// Record verified native storage readiness using the normal metadata Raft
+/// path. Serving and table publication consume a separate admission decision.
+pub fn admitNativePrimary(service: *MetadataService, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("native_primary_readiness.zig").Admission) !void {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    const bytes = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(bytes);
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_readiness_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const receipt = blk: {
+        service.lockCatalogMutation();
+        defer service.unlockCatalogMutation();
+        try store.nativePrimaryReadinessControl(service.metadata_group_id, bytes, false);
+        break :blk try proposeCatalogWithContext(service, context, .{ .admit_native_primary = bytes });
+    };
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    return store.nativePrimaryReadinessControl(service.metadata_group_id, bytes, true) catch error.MetadataMutationOutcomeUnknown;
 }
 
 pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, command: @import("managed_table_file.zig").Command) ![]u8 {

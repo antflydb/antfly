@@ -449,7 +449,9 @@ pub const restore_single_audience_binding_version: u16 = 287;
 pub const native_restore_mldsa87_version: u16 = 288;
 /// Logical subscription bootstrap and page proofs can require ML-DSA-87.
 pub const replication_bootstrap_mldsa87_version: u16 = 289;
-pub const current_version: u16 = replication_bootstrap_mldsa87_version;
+/// Raft can durably admit the signed readiness of an encrypted native primary.
+pub const native_primary_readiness_version: u16 = 290;
+pub const current_version: u16 = native_primary_readiness_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

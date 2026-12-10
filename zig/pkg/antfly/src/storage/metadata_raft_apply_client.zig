@@ -1460,6 +1460,11 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
+    pub fn nativePrimaryReadinessControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_readiness_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
     pub fn managedTableFileControlJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/managed_table_file.zig").Control) ![]u8 {
         return self.catalogProjection([]u8, alloc, group_id, .{ .managed_table_file = request });
     }
@@ -2263,6 +2268,7 @@ fn consumerTests() type {
             }
             var reopened = try RaftApplyStore.init(a, .{ .root_dir = path });
             defer reopened.deinit();
+            try std.testing.expectError(error.InvalidArgument, reopened.nativePrimaryReadinessControl(group, "{}", false));
             for ([_]@FieldType(@import("../metadata/api.zig").RaftSnapshotPolicy, "format"){ .ordinary, .unassigned }, 27..) |format, target| {
                 const policy = try reopened.raftSnapshotPolicy(a, group, target);
                 try policy.validate(target);

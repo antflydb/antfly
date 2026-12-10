@@ -3281,8 +3281,13 @@ can sign a readiness receipt with the store root's Ed25519 and
 ML-DSA-87 keys. Verification requires both enrolled signatures from every
 assigned voter over the same policy, range, schema and placement versions.
 Changing any assignment invalidates the old set of receipts.
-Ordinary distributed table creation still needs to collect these receipts
-and commit their verification before enabling writes.
+Metadata decoder 290 can commit the verified plan through Raft. At
+application it reads the current range, table, voter assignments and
+enrollments from the same transaction. A stale or incomplete submission
+leaves the recorded readiness unchanged. Metadata snapshots retain the
+verified plan digest. The distributed table workflow still needs to
+collect receipts and use the recorded readiness to admit its serving
+route before enabling writes.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

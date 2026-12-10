@@ -162,13 +162,13 @@ pub const Plan = struct {
             else => return err,
         };
         if (public.len != @sizeOf(signing.PqPublicKey)) return error.InvalidNativePrimaryReadiness;
-        const key = public[0..@sizeOf(signing.PqPublicKey)];
-        if (!std.crypto.timing_safe.eql([32]u8, receipt.pq_key_id, signing.pqKeyId(key))) return error.InvalidNativePrimaryReadiness;
+        const verifier = public[0..@sizeOf(signing.PqPublicKey)];
+        if (!std.crypto.timing_safe.eql([32]u8, receipt.pq_key_id, signing.pqKeyId(verifier))) return error.InvalidNativePrimaryReadiness;
         var signature: signing.PqSignature = undefined;
         Base64.Decoder.decode(&signature, &receipt.mldsa87) catch return error.InvalidNativePrimaryReadiness;
         const msg = self.message(receipt.node_id, receipt.pq_key_id);
         signing.verify(member.public_key, &msg, receipt.ed25519) catch return error.InvalidNativePrimaryReadiness;
-        signing.verifyPq(key, &msg, proof_context, &signature) catch return error.InvalidNativePrimaryReadiness;
+        signing.verifyPq(verifier, &msg, proof_context, &signature) catch return error.InvalidNativePrimaryReadiness;
     }
 
     fn message(self: *const Plan, node_id: u64, pq_key_id: [32]u8) Digest {
@@ -187,6 +187,44 @@ pub const Receipt = struct {
     ed25519: [64]u8,
     mldsa87: [Base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8,
 };
+
+// Match the managed replica cohort's roster bound. The wire budget includes
+// the fixed Base64 signatures and worst-case JSON encoding of the short fields.
+pub const max_receipts = 255;
+pub const max_command_bytes = max_receipts * 7 * 1024 + 1024;
+
+pub const Admission = struct {
+    data_group: u64,
+    plan: Digest,
+    receipts: []const Receipt,
+
+    pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Admission) {
+        if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidNativePrimaryReadiness;
+        const parsed = std.json.parseFromSlice(Admission, a, bytes, .{}) catch |err|
+            return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
+        errdefer parsed.deinit();
+        if (!local.common_group_ids.isDataGroupId(parsed.value.data_group) or
+            std.mem.allEqual(u8, &parsed.value.plan, 0) or
+            parsed.value.receipts.len == 0 or parsed.value.receipts.len > max_receipts)
+            return error.InvalidNativePrimaryReadiness;
+        return parsed;
+    }
+};
+
+pub fn prefix(buf: []u8, metadata_group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_readiness:{d}:", .{metadata_group});
+}
+
+pub fn key(buf: []u8, metadata_group: u64, data_group: u64) ![]const u8 {
+    const head = try prefix(buf, metadata_group);
+    const suffix = try std.fmt.bufPrint(buf[head.len..], "{d}", .{data_group});
+    return buf[0 .. head.len + suffix.len];
+}
+
+pub fn decodeDigest(raw: []const u8) !Digest {
+    if (raw.len != @sizeOf(Digest) or std.mem.allEqual(u8, raw, 0)) return error.InvalidCatalogRecord;
+    return raw[0..@sizeOf(Digest)].*;
+}
 
 fn hashInt(hash: *Sha384, comptime T: type, value: T) void {
     var encoded: [@sizeOf(T)]u8 = undefined;
