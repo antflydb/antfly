@@ -593,12 +593,7 @@ pub const BackupPlan = struct {
                 (range.end_key != null and !std.mem.lessThan(u8, range.start_key, range.end_key.?)))
                 return error.IncompleteBackupInventory;
             previous_end = range.end_key;
-            if (!std.meta.eql(self.binding(range), receipt.binding) or !std.mem.eql(u8, &attempt, &receipt.backup_id_sha256))
-                return error.CatalogGenerationChanged;
-            if (receipt.barrier_term == 0 or receipt.applied_index == 0 or receipt.document_index > receipt.applied_index or
-                receipt.document_term > receipt.barrier_term or (receipt.document_term == 0) != (receipt.document_index == 0) or
-                receipt.artifact_size_bytes == 0 or std.mem.allEqual(u8, &receipt.artifact_sha256, 0))
-                return error.BackupIntegrityFailure;
+            try receipt.validate(self.binding(range), attempt, 0);
         }
         if (previous_end != null) return error.IncompleteBackupInventory;
     }
@@ -613,6 +608,16 @@ pub const BackupReceipt = struct {
     document_index: u64,
     artifact_size_bytes: u64,
     artifact_sha256: [32]u8,
+
+    pub fn validate(self: BackupReceipt, expected: PointRoute.Binding, backup_id_sha256: [32]u8, minimum_index: u64) !void {
+        if (!std.meta.eql(expected, self.binding) or !std.mem.eql(u8, &backup_id_sha256, &self.backup_id_sha256))
+            return error.CatalogGenerationChanged;
+        if (self.barrier_term == 0 or self.applied_index == 0 or self.applied_index < minimum_index or
+            self.document_index > self.applied_index or self.document_term > self.barrier_term or
+            (self.document_term == 0) != (self.document_index == 0) or
+            self.artifact_size_bytes == 0 or std.mem.allEqual(u8, &self.artifact_sha256, 0))
+            return error.BackupIntegrityFailure;
+    }
 };
 
 pub const PointRoute = struct {

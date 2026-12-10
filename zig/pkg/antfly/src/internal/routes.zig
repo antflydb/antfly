@@ -25,6 +25,7 @@ pub const native_primary_retirement_applied = base ++ "/native-primary/retiremen
 pub const native_primary_retirement_drain = base ++ "/native-primary/retirement-drain-v2";
 pub const native_primary_point_read = base ++ "/native-primary/point-read-v1";
 pub const native_primary_point_write = base ++ "/native-primary/point-write-v1";
+pub const native_primary_backup = base ++ "/native-primary/backup-shard-v1";
 pub const managed_file_offer = base ++ "/managed/file-offer-v1";
 pub const managed_cohort_attest = base ++ "/managed/cohort-attest-v1";
 pub const managed_point_read = base ++ "/managed/point-read-v1";

@@ -876,6 +876,7 @@ const CliConfig = struct {
     replica_root_dir: ?[]const u8 = null,
     replica_catalog_path: ?[]const u8 = null,
     snapshot_root_dir: ?[]const u8 = null,
+    native_backup_keyring_file: ?[]const u8 = null,
     extension_package_store_dir: ?[]const u8 = null,
     secret_store_paths: std.ArrayListUnmanaged([]const u8) = .empty,
     help: bool = false,
@@ -7403,6 +7404,7 @@ pub const DataServerConfig = struct {
     snapshot_root_dir: ?[]const u8 = null,
     primary_key_registry: @import("antfly_local_sources").common_config.primary_key_policy.Registry = .{},
     snapshot_key_registry: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotRegistry = .{},
+    native_backup_keyring_file: ?[]const u8 = null,
     store_registration: ?StoreRegistrationConfig = null,
     /// Borrowed node-local keys and exact managed runtime owner selection.
     managed_file_provisioning: ?@import("managed_replica.zig").ManagedFileProvisioning = null,
@@ -8714,6 +8716,7 @@ pub const DataServer = struct {
     metadata_local_providers_registered: bool = false,
     primary_key_registry: @import("antfly_local_sources").common_config.primary_key_policy.Registry = .{},
     snapshot_key_registry: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotRegistry = .{},
+    native_backup_keyring_file: ?[]const u8 = null,
     store_registration: ?StoreRegistrationConfig = null,
     store_registration_confirmed: bool = false,
     store_root_registration_active: std.atomic.Value(bool) = .init(false),
@@ -9364,6 +9367,7 @@ pub const DataServer = struct {
             .alloc = alloc,
             .primary_key_registry = cfg.primary_key_registry,
             .snapshot_key_registry = cfg.snapshot_key_registry,
+            .native_backup_keyring_file = cfg.native_backup_keyring_file,
             .store_registration = cfg.store_registration,
             .managed_file_provisioning = cfg.managed_file_provisioning,
             .managed_range_keys = cfg.managed_range_keys,
@@ -9413,6 +9417,7 @@ pub const DataServer = struct {
             .metadata_service = svc,
             .primary_key_registry = cfg.primary_key_registry,
             .snapshot_key_registry = cfg.snapshot_key_registry,
+            .native_backup_keyring_file = cfg.native_backup_keyring_file,
             .store_registration = cfg.store_registration,
             .managed_file_provisioning = cfg.managed_file_provisioning,
             .managed_range_keys = cfg.managed_range_keys,
@@ -9462,6 +9467,7 @@ pub const DataServer = struct {
             .metadata_http_service = svc,
             .primary_key_registry = cfg.primary_key_registry,
             .snapshot_key_registry = cfg.snapshot_key_registry,
+            .native_backup_keyring_file = cfg.native_backup_keyring_file,
             .store_registration = cfg.store_registration,
             .managed_file_provisioning = cfg.managed_file_provisioning,
             .managed_range_keys = cfg.managed_range_keys,
@@ -11947,6 +11953,27 @@ pub const DataServer = struct {
         return exportNativePrimaryBackup(ranges, self.status_source, a, .{ .metadata_group_id = identity.metadata_group_id, .metadata_incarnation = identity.metadata_incarnation }, request, minimum_index, destination, context);
     }
 
+    fn captureNativePrimaryBackup(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/native_backup_transfer.zig").Request, context: antfly.public_api.operation.RequestContext) !@import("../api/native_backup_transfer.zig").Capture {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const transfer = @import("../api/native_backup_transfer.zig");
+        try request.validate();
+        try context.ensureActive();
+        const keyring = self.native_backup_keyring_file orelse return error.ReadUnavailable;
+        const io = (try self.ensureBackendRuntime()).filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
+        const directory = try transfer.createScratch(a, io, self.write_source.replica_root_dir);
+        errdefer a.free(directory);
+        errdefer transfer.removeScratch(io, directory);
+        const path = try std.fs.path.join(a, &.{ directory, "shard.afe" });
+        defer a.free(path);
+        const receipt = try self.backupNativePrimaryRange(a, request.route, request.minimum_index, .{
+            .backup_id = request.backup_id,
+            .path = path,
+            .wrapping_keyring_path = keyring,
+        }, context);
+        const file = try std.Io.Dir.openFileAbsolute(io, path, .{ .follow_symlinks = false });
+        return .{ .alloc = a, .io = io, .directory = directory, .file = file, .receipt = receipt };
+    }
+
     fn exportNativePrimaryBackup(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, request: @import("../metadata/native_primary_birth.zig").BackupRouteRequest, minimum_index: u64, destination: ManagedRaftRanges.NativeBackupDestination, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_birth.zig").BackupReceipt {
         const Route = @import("../metadata/native_primary_birth.zig").PointRoute;
         try request.validate();
@@ -12809,6 +12836,10 @@ pub const DataServer = struct {
             null;
         api_server_cfg.native_point_write = if (self.data_raft != null and self.primary_key_registry.directory != null)
             .{ .ptr = self, .write = nativePointWriteOperation }
+        else
+            null;
+        api_server_cfg.native_backup = if (self.data_raft != null and self.primary_key_registry.directory != null and self.native_backup_keyring_file != null)
+            .{ .ptr = self, .capture = captureNativePrimaryBackup }
         else
             null;
         api_server_cfg.managed_point_read = if (self.data_raft != null) .{ .ptr = self, .read_fn = managedPointReadOperation } else null;
@@ -36901,6 +36932,7 @@ pub const DataServer = struct {
             .data_raft_apply = data_raft_apply,
             .primary_key_registry = cfg.primary_key_registry,
             .snapshot_key_registry = cfg.snapshot_key_registry,
+            .native_backup_keyring_file = cfg.native_backup_keyring_file,
             .store_registration = cfg.store_registration,
             .managed_file_provisioning = cfg.managed_file_provisioning,
             .managed_range_keys = cfg.managed_range_keys,
@@ -45138,6 +45170,7 @@ pub fn runFromIterator(
     antfly.common.listener_security.warnIfUnauthenticated("data", cli.bind_host orelse "127.0.0.1", cli.bind_port orelse 0, effective_auth_enabled);
     var data_server = try DataServer.initFromMetadataApiUrls(alloc, .{
         .primary_key_registry = if (loaded_config) |*cfg| cfg.storage.primaryKeyRegistry() else .{},
+        .native_backup_keyring_file = cli.native_backup_keyring_file,
         .snapshot_key_registry = if (loaded_config) |*cfg| cfg.storage.snapshotKeyRegistry() else .{},
         .managed_range_keys = managed_range_keys,
         .bind_host = cli.bind_host orelse "127.0.0.1",
@@ -45479,6 +45512,12 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
             cfg.snapshot_root_dir = args.next() orelse return error.InvalidArguments;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--native-backup-keyring")) {
+            const keyring = args.next() orelse return error.InvalidArguments;
+            if (!std.fs.path.isAbsolute(keyring)) return error.InvalidArguments;
+            cfg.native_backup_keyring_file = keyring;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--extension-package-store")) {
             cfg.extension_package_store_dir = args.next() orelse return error.InvalidArguments;
             continue;
@@ -45773,6 +45812,7 @@ fn printUsage(argv0: []const u8) void {
         \\  --replica-root-dir <path>      Replica root directory
         \\  --replica-catalog-path <path>  Replica catalog file path
         \\  --snapshot-root-dir <path>     Data raft snapshot root directory
+        \\  --native-backup-keyring <path>  Node-local wrapping keyring for native backup export
         \\  --extension-package-store <path> Extension package store directory
         \\  --secret-store-path <path>     Antfly secrets.json file path; repeat for fallback layers
         \\  -h, --help                     Show this help

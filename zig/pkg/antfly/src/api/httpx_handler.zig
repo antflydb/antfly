@@ -1999,6 +1999,11 @@ pub const AntflyApiHandler = struct {
                 try server.post(table_prefix ++ route[0], httpx.Handler.bind(self, route[1]));
         }
         try server.get(routes.internal_capabilities, httpx.Handler.bind(self, internalCapabilities));
+        const backup_limit = @import("native_backup_transfer.zig").max_request_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_backup, backup_limit, httpx.Handler.bind(self, internalNativeBackup))
+        else
+            try server.post(internal_routes.native_primary_backup, httpx.Handler.bind(self, internalNativeBackup));
         const prepare_limit = @import("../metadata/native_primary_readiness.zig").max_prepare_request_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.native_primary_prepare, prepare_limit, httpx.Handler.bind(self, internalNativePrimaryPrepare))
@@ -5072,6 +5077,53 @@ pub const AntflyApiHandler = struct {
             else => return managedPointFailure(ctx, err),
         };
         return ctx.json(response);
+    }
+
+    fn internalNativeBackup(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const transfer = @import("native_backup_transfer.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_backup orelse return textResponse(ctx, 503, "native backup unavailable");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native backup request required");
+        if (body.len > transfer.max_request_bytes) return textResponse(ctx, 413, "native backup request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(transfer.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native backup request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native backup request");
+        @import("../request_deadline.zig").tighten(ctx, parsed.value.timeout_ms);
+        const context = operationContext(ctx, null);
+        const capture = port.capture(port.ptr, ctx.allocator, parsed.value, context) catch |err| switch (err) {
+            error.UnsupportedOperation => return textResponse(ctx, 409, @errorName(err)),
+            error.StorageOwnerAdmissionPending, error.MetadataUnavailable => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        defer capture.deinit();
+        try transfer.validateReceipt(parsed.value, capture.receipt);
+        const stat = try capture.file.stat(capture.io);
+        if (stat.kind != .file or stat.size != capture.receipt.artifact_size_bytes) return error.BackupIntegrityFailure;
+        const receipt = try std.json.Stringify.valueAlloc(ctx.allocator, capture.receipt, .{});
+        defer ctx.allocator.free(receipt);
+        if (receipt.len > transfer.max_receipt_bytes) return error.BackupIntegrityFailure;
+        try ctx.setHeader(transfer.receipt_header, receipt);
+        try ctx.setHeader("Cache-Control", "no-store");
+        try context.ensureActive();
+        var writer = try ctx.streamResponseWithContentType(200, transfer.content_type);
+        var buffer: [64 * 1024]u8 = undefined;
+        var offset: u64 = 0;
+        while (offset < stat.size) {
+            try context.ensureActive();
+            const wanted: usize = @intCast(@min(stat.size - offset, buffer.len));
+            const read = try capture.file.readPositionalAll(capture.io, buffer[0..wanted], offset);
+            if (read != wanted) return error.BackupIntegrityFailure;
+            try writer.write(buffer[0..read]);
+            offset += read;
+        }
+        try writer.close();
+        return ctx.response.build();
     }
 
     fn internalNativePointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -30636,6 +30688,160 @@ test "native primary mount proof requires a service credential and a challenge" 
             defer result.deinit();
             try std.testing.expectEqual(status, result.status.code);
         }
+    }
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+}
+
+test "native backup transfer requires service authentication and verifies its stream" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const backup = @import("native_backup_transfer.zig");
+    const http = @import("../raft/transport/http_common.zig");
+    const wire = "opaque-archive-bytes";
+    const Fixture = struct {
+        root: []const u8,
+        calls: usize = 0,
+
+        fn capture(ptr: *anyopaque, alloc: std.mem.Allocator, request: backup.Request, _: operation_contract.RequestContext) !backup.Capture {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            const directory = try backup.createScratch(alloc, io, self.root);
+            errdefer alloc.free(directory);
+            errdefer backup.removeScratch(io, directory);
+            var scratch = try std.Io.Dir.openDirAbsolute(io, directory, .{});
+            defer scratch.close(io);
+            try scratch.writeFile(io, .{ .sub_path = "shard.afe", .data = wire });
+            const file = try scratch.openFile(io, "shard.afe", .{});
+            var receipt: @import("../metadata/native_primary_birth.zig").BackupReceipt = .{
+                .binding = request.route.expected,
+                .backup_id_sha256 = undefined,
+                .barrier_term = 2,
+                .applied_index = 16,
+                .document_term = 2,
+                .document_index = 15,
+                .artifact_size_bytes = wire.len,
+                .artifact_sha256 = undefined,
+            };
+            const Sha256 = std.crypto.hash.sha2.Sha256;
+            Sha256.hash(request.backup_id, &receipt.backup_id_sha256, .{});
+            Sha256.hash(wire, &receipt.artifact_sha256, .{});
+            return .{ .alloc = alloc, .io = io, .directory = directory, .file = file, .receipt = receipt };
+        }
+    };
+    const Fault = enum { none, truncated, corrupt };
+    const Transport = struct {
+        handler: *AntflyApiHandler,
+        fault: Fault = .none,
+
+        const Bridge = struct {
+            alloc: std.mem.Allocator,
+            writer: http.StreamWriter,
+            fault: Fault,
+
+            fn start(ptr: ?*anyopaque, status: u16, content: []const u8, headers: *const httpx.Headers) !void {
+                const self: *Bridge = @ptrCast(@alignCast(ptr.?));
+                try std.testing.expectEqualStrings("no-store", headers.get("Cache-Control").?);
+                try self.writer.start(self.alloc, .{
+                    .status = status,
+                    .content_type = content,
+                    .headers = &.{.{ .name = backup.receipt_header, .value = headers.get(backup.receipt_header).? }},
+                });
+            }
+            fn write(ptr: ?*anyopaque, bytes: []const u8) !void {
+                const self: *Bridge = @ptrCast(@alignCast(ptr.?));
+                switch (self.fault) {
+                    .none => try self.writer.writeAll(bytes),
+                    .truncated => try self.writer.writeAll(bytes[0 .. bytes.len - 1]),
+                    .corrupt => {
+                        try self.writer.writeAll("!");
+                        try self.writer.writeAll(bytes[1..]);
+                    },
+                }
+            }
+            fn close(ptr: ?*anyopaque) !void {
+                const self: *Bridge = @ptrCast(@alignCast(ptr.?));
+                try self.writer.flush();
+            }
+        };
+
+        fn stream(ptr: *anyopaque, alloc: std.mem.Allocator, outgoing: http.HttpRequest, writer: http.StreamWriter) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("https://store.test" ++ backup.path, outgoing.uri);
+            var request = try httpx.Request.init(alloc, .POST, outgoing.uri);
+            defer request.deinit();
+            request.body = outgoing.body;
+            for (outgoing.headers) |header| try request.headers.set(header.name, header.value);
+            var ctx = httpx.Context.init(alloc, io, &request);
+            defer ctx.deinit();
+            var bridge: Bridge = .{ .alloc = alloc, .writer = writer, .fault = self.fault };
+            ctx.stream_delegate = .{ .ptr = &bridge, .start = Bridge.start, .write = Bridge.write, .close = Bridge.close };
+            var reply = try self.handler.internalNativeBackup(&ctx);
+            defer reply.deinit();
+            return true;
+        }
+
+        fn buffered(_: *anyopaque, _: std.mem.Allocator, _: http.HttpRequest) !http.HttpResponse {
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var fixture: Fixture = .{ .root = root };
+    const secret = "0123456789abcdef0123456789abcdef";
+    const issuer = "native-backup-test";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = issuer,
+        .internal_service_accept_legacy_unauthenticated = true,
+        .native_backup = .{ .ptr = &fixture, .capture = Fixture.capture },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    {
+        var request = try httpx.Request.init(a, .POST, "https://store.test" ++ backup.path);
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, io, &request);
+        defer ctx.deinit();
+        var reply = try handler.internalNativeBackup(&ctx);
+        defer reply.deinit();
+        try std.testing.expectEqual(@as(u16, 401), reply.status.code);
+        try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    }
+    var transport: Transport = .{ .handler = &handler };
+    const client: backup.Client = .{
+        .executor = .{ .ptr = &transport, .vtable = &.{ .execute = Transport.buffered, .execute_stream = Transport.stream } },
+        .secret = secret,
+        .issuer = issuer,
+    };
+    const request: backup.Request = .{
+        .route = .{ .table = "accounts", .expected = .{
+            .publication = .{ .table_id = 7, .transition_generation = 0, .reservation = @splat(1), .mount_plan = @splat(2) },
+            .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+            .group_id = 31,
+            .range_id = 9,
+            .plan = @splat(10),
+        } },
+        .backup_id = "nightly",
+        .minimum_index = 16,
+        .timeout_ms = 1_000,
+    };
+    for ([_]Fault{ .none, .truncated, .corrupt }) |fault| {
+        transport.fault = fault;
+        var sink = std.Io.Writer.Allocating.init(a);
+        defer sink.deinit();
+        const result = client.fetch(a, "https://store.test", request, 1024, &sink.writer, .{});
+        if (fault == .none) {
+            const receipt = try result;
+            try std.testing.expectEqual(@as(u64, wire.len), receipt.artifact_size_bytes);
+            try std.testing.expectEqualStrings(wire, sink.written());
+        } else {
+            try std.testing.expectError(error.BackupIntegrityFailure, result);
+        }
+        var entries = tmp.dir.iterate();
+        try std.testing.expect((try entries.next(io)) == null);
     }
     try std.testing.expectEqual(@as(usize, 3), fixture.calls);
 }

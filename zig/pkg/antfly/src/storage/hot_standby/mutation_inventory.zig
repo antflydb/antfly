@@ -283,6 +283,7 @@ pub fn classify(method: http_common.Method, path: []const u8) ?Classification {
         std.mem.eql(u8, path, @import("../../internal/routes.zig").native_primary_retirement_fence) or
         std.mem.eql(u8, path, @import("../../internal/routes.zig").native_primary_retirement_applied) or
         std.mem.eql(u8, path, @import("../../internal/routes.zig").native_primary_retirement_drain) or
+        std.mem.eql(u8, path, @import("../../internal/routes.zig").native_primary_backup) or
         std.mem.eql(u8, path, @import("../../internal/routes.zig").native_primary_point_write) or
         std.mem.eql(u8, path, @import("../../internal/routes.zig").managed_point_write))
         return rejected(.internal_mutation);

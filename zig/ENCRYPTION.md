@@ -3508,9 +3508,15 @@ metadata owner supplies the full range inventory from one catalog read.
 Each shard receipt binds the range plan and backup attempt to the
 durable cut and the size and SHA-256 of the published ciphertext.
 Coverage requires a matching receipt for each range. The public backup
-coordinator still needs to collect the receipts and artifacts, publish
-repository manifests, and restore the shards into newly admitted
-owners. Cross-range batches, policy-aware
+coordinator can use the authenticated internal shard transfer with a
+fresh range binding. Configure participating data processes with
+`--native-backup-keyring <absolute-path>`. Each data process stages
+only the ciphertext under its replica root, streams it with the receipt,
+and removes the staging files when the request finishes. The receiver
+checks the binding, size, and SHA-256 before returning the receipt to
+its caller for publication. Public orchestration, repository manifest
+publication, and restore into newly admitted owners remain open.
+Cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 
 The writer compresses the table before encryption. Keys, values, namespace
