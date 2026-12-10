@@ -64,26 +64,40 @@ fn gcmKey(key: record.DataKey, index: u64) record.DataKey {
     return derived;
 }
 
-fn encryptFrame(cipher: Cipher, output: []u8, tag: *[tag_length]u8, message: []const u8, prefix: *const Prefix, index: u64, key: record.DataKey) void {
+/// A stream owner retains only the derived key for the current epoch.
+/// Positional readers can revisit an earlier epoch after replacing the key.
+const GcmEpoch = struct {
+    number: ?u64 = null,
+    key: record.DataKey = @splat(0),
+
+    fn keyFor(self: *GcmEpoch, stream_key: record.DataKey, index: u64) *const record.DataKey {
+        const number = index / frames_per_gcm_key;
+        if (self.number != number) {
+            self.clear();
+            self.key = gcmKey(stream_key, index);
+            self.number = number;
+        }
+        return &self.key;
+    }
+
+    fn clear(self: *GcmEpoch) void {
+        std.crypto.secureZero(u8, &self.key);
+        self.number = null;
+    }
+};
+
+fn encryptFrame(cipher: Cipher, epoch: *GcmEpoch, output: []u8, tag: *[tag_length]u8, message: []const u8, prefix: *const Prefix, index: u64, key: record.DataKey) void {
     switch (cipher) {
         .xchacha20_poly1305 => ChaCha.encrypt(output, tag, message, prefix, frameNonce(ChaCha.nonce_length, 0, index), key),
-        .aes256_gcm => {
-            var epoch_key = gcmKey(key, index);
-            defer std.crypto.secureZero(u8, &epoch_key);
-            Gcm.encrypt(output, tag, message, prefix, frameNonce(Gcm.nonce_length, 4, index), epoch_key);
-        },
+        .aes256_gcm => Gcm.encrypt(output, tag, message, prefix, frameNonce(Gcm.nonce_length, 4, index), epoch.keyFor(key, index).*),
     }
 }
 
-fn decryptFrame(header: *const Header, bytes: []u8, tag: [tag_length]u8, index: u64) !void {
+fn decryptFrame(header: *const Header, epoch: *GcmEpoch, bytes: []u8, tag: [tag_length]u8, index: u64) !void {
     const key = header.key.bytes[0..@sizeOf(record.DataKey)].*;
     const result = switch (header.cipher) {
         .xchacha20_poly1305 => ChaCha.decrypt(bytes, bytes, tag, &header.prefix, frameNonce(ChaCha.nonce_length, 0, index), key),
-        .aes256_gcm => blk: {
-            var epoch_key = gcmKey(key, index);
-            defer std.crypto.secureZero(u8, &epoch_key);
-            break :blk Gcm.decrypt(bytes, bytes, tag, &header.prefix, frameNonce(Gcm.nonce_length, 4, index), epoch_key);
-        },
+        .aes256_gcm => Gcm.decrypt(bytes, bytes, tag, &header.prefix, frameNonce(Gcm.nonce_length, 4, index), epoch.keyFor(key, index).*),
     };
     result catch return error.InvalidEncryptedBackup;
 }
@@ -134,6 +148,7 @@ pub const Sealer = struct {
     prefix: Prefix,
     cipher: Cipher,
     key: record.DataKey,
+    epoch: GcmEpoch = .{},
     next_frame: u64 = 1,
     framed_bytes: u64 = 0,
     closed: bool = false,
@@ -174,7 +189,9 @@ pub const Sealer = struct {
         const encrypted_manifest = try alloc.alloc(u8, manifest.len);
         defer alloc.free(encrypted_manifest);
         std.mem.writeInt(u32, first[0..4], @intCast(manifest.len), .little);
-        encryptFrame(cipher, encrypted_manifest, first[4..], manifest, &prefix, 0, key);
+        var manifest_epoch: GcmEpoch = .{};
+        defer manifest_epoch.clear();
+        encryptFrame(cipher, &manifest_epoch, encrypted_manifest, first[4..], manifest, &prefix, 0, key);
         try out.writeAll(&first);
         try out.writeAll(encrypted_manifest);
         return .{ .interface = .{ .buffer = buffer, .vtable = &.{ .drain = drain } }, .output = out, .prefix = prefix, .cipher = cipher, .key = key };
@@ -182,6 +199,7 @@ pub const Sealer = struct {
 
     pub fn deinit(self: *Sealer, alloc: Allocator) void {
         std.crypto.secureZero(u8, &self.key);
+        self.epoch.clear();
         std.crypto.secureZero(u8, self.interface.buffer);
         alloc.free(self.interface.buffer);
         self.* = undefined;
@@ -196,7 +214,7 @@ pub const Sealer = struct {
         std.mem.writeInt(u32, frame[0..4], @intCast(bytes.len), .little);
         const index = self.next_frame;
         self.next_frame = std.math.add(u64, index, 1) catch return error.WriteFailed;
-        encryptFrame(self.cipher, bytes, frame[4..], bytes, &self.prefix, index, self.key);
+        encryptFrame(self.cipher, &self.epoch, bytes, frame[4..], bytes, &self.prefix, index, self.key);
         try self.output.writeAll(&frame);
         try self.output.writeAll(bytes);
         self.interface.end = 0;
@@ -336,7 +354,9 @@ fn readManifest(alloc: Allocator, header: *const Header, input: *std.Io.Reader, 
         try writer.writeAll(&first);
         try writer.writeAll(manifest.bytes);
     }
-    try decryptFrame(header, manifest.bytes, first[4..].*, 0);
+    var manifest_epoch: GcmEpoch = .{};
+    defer manifest_epoch.clear();
+    try decryptFrame(header, &manifest_epoch, manifest.bytes, first[4..].*, 0);
     return manifest;
 }
 
@@ -348,6 +368,7 @@ pub const Opener = struct {
     manifest: record.SecretBytes,
     buffer: []u8,
     frame: FrameCursor,
+    epoch: GcmEpoch = .{},
     failure: ?anyerror = null,
 
     pub fn init(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, max_plaintext_bytes: u64) !Opener {
@@ -374,6 +395,7 @@ pub const Opener = struct {
 
     pub fn deinit(self: *Opener, alloc: Allocator) void {
         self.header.key.deinit(alloc);
+        self.epoch.clear();
         self.manifest.deinit(alloc);
         std.crypto.secureZero(u8, self.buffer);
         alloc.free(self.buffer);
@@ -382,7 +404,7 @@ pub const Opener = struct {
 
     pub fn nextFrame(self: *Opener) !?[]const u8 {
         if (self.failure) |err| return err;
-        return self.frame.next(&self.header, self.input, self.buffer, .verify) catch |err| {
+        return self.frame.next(&self.header, &self.epoch, self.input, self.buffer, .verify) catch |err| {
             self.failure = err;
             return err;
         };
@@ -394,7 +416,7 @@ const FrameCursor = struct {
     index: u64 = 1,
     ended: bool = false,
 
-    fn next(self: *FrameCursor, header: *const Header, input: *std.Io.Reader, buffer: []u8, output: Output) !?[]const u8 {
+    fn next(self: *FrameCursor, header: *const Header, epoch: *GcmEpoch, input: *std.Io.Reader, buffer: []u8, output: Output) !?[]const u8 {
         if (self.ended) return null;
         var frame: [4 + tag_length]u8 = undefined;
         try input.readSliceAll(&frame);
@@ -404,7 +426,7 @@ const FrameCursor = struct {
         const bytes = buffer[0..n];
         try input.readSliceAll(bytes);
         try output.retainFrame(&frame, bytes);
-        try decryptFrame(header, bytes, frame[4..].*, self.index);
+        try decryptFrame(header, epoch, bytes, frame[4..].*, self.index);
         if (n == 0) {
             if (try input.readSliceShort(buffer[0..1]) != 0) return error.InvalidEncryptedBackup;
             self.ended = true;
@@ -423,7 +445,9 @@ fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader
         alloc.free(buffer);
     }
     var cursor: FrameCursor = .{ .remaining = max_payload_bytes };
-    while (try cursor.next(header, input, buffer, output)) |bytes| {
+    var epoch: GcmEpoch = .{};
+    defer epoch.clear();
+    while (try cursor.next(header, &epoch, input, buffer, output)) |bytes| {
         if (output == .open) try output.open.writeAll(bytes);
     }
     return max_payload_bytes - cursor.remaining;
@@ -461,6 +485,7 @@ pub const IndexedFile = struct {
     groups: std.ArrayList(Group) = .empty,
     cache: []u8 = &.{},
     cached_group: ?usize = null,
+    epoch: GcmEpoch = .{},
     resident: ?record.SecretBytes = null,
 
     pub fn init(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64) !IndexedFile {
@@ -529,6 +554,8 @@ pub const IndexedFile = struct {
         if (options.cache == .retain_small_body and remaining_wire <= resident_limit)
             self.resident = .{ .bytes = try alloc.alloc(u8, @intCast(@min(remaining_wire, cursor.remaining))) };
         var body_hash: ?Sha256 = if (options.digest_without_manifest or manifest.bytes.len != 0) Sha256.init(.{}) else null;
+        var epoch: GcmEpoch = .{};
+        defer epoch.clear();
         var max_group: usize = 0;
         while (!cursor.ended) {
             try cancellation.check();
@@ -536,7 +563,7 @@ pub const IndexedFile = struct {
             const ordinal = cursor.index;
             var len: u32 = 0;
             var group_hash = Sha256.init(.{});
-            while (try cursor.next(&self.header, &reader.interface, frame_buffer, .verify)) |frame| {
+            while (try cursor.next(&self.header, &epoch, &reader.interface, frame_buffer, .verify)) |frame| {
                 if (self.resident) |body| {
                     const at: usize = @intCast(self.size + len);
                     if (frame.len > body.bytes.len - at) return error.SourceFileChanged;
@@ -569,6 +596,7 @@ pub const IndexedFile = struct {
     pub fn deinit(self: *IndexedFile) void {
         if (self.owns_lock) self.file.unlock(self.io);
         self.header.key.deinit(self.alloc);
+        self.epoch.clear();
         self.manifest.deinit(self.alloc);
         if (self.resident) |*body| body.deinit(self.alloc);
         std.crypto.secureZero(u8, self.cache);
@@ -596,7 +624,7 @@ pub const IndexedFile = struct {
         while (cursor.remaining > 0) {
             const at: usize = @intCast(group.len - cursor.remaining);
             const capacity: usize = @intCast(@min(cursor.remaining, chunk_bytes));
-            const frame = (try cursor.next(&self.header, &reader.interface, self.cache[at..][0..capacity], .verify)) orelse return error.SourceFileChanged;
+            const frame = (try cursor.next(&self.header, &self.epoch, &reader.interface, self.cache[at..][0..capacity], .verify)) orelse return error.SourceFileChanged;
             hash.update(frame);
         }
         if (!std.mem.eql(u8, &group.digest, &hash.finalResult())) return error.SourceFileChanged;
@@ -778,4 +806,24 @@ test "encrypted backup stream derives distinct AES keys at the epoch boundary" {
     try std.testing.expectEqualStrings("dfc9a3476c892b11cc85a8f788966b09a928d874b1fce3eca5c219734e43512b", &std.fmt.bytesToHex(initial, .lower));
     try std.testing.expectEqual(initial, final_in_epoch);
     try std.testing.expectEqualStrings("6827cfbc6269325bdc721aa7033e78f58d145f33a865e136e5d321f7a0ff0135", &std.fmt.bytesToHex(first_in_next, .lower));
+
+    var epoch: GcmEpoch = .{};
+    defer epoch.clear();
+    const prefix: Prefix = @splat(0x82);
+    const message = "portable archive frame";
+    // Exercise sequential reuse, epoch rollover and a backward seek with
+    // ciphertext and tags generated by the original stateless derivation.
+    for ([_]u64{ frames_per_gcm_key - 2, frames_per_gcm_key - 1, frames_per_gcm_key, frames_per_gcm_key + 1, 31 }) |index| {
+        var expected: [message.len]u8 = undefined;
+        var expected_tag: [tag_length]u8 = undefined;
+        Gcm.encrypt(&expected, &expected_tag, message, &prefix, frameNonce(Gcm.nonce_length, 4, index), gcmKey(key, index));
+        var actual: [message.len]u8 = undefined;
+        var actual_tag: [tag_length]u8 = undefined;
+        encryptFrame(.aes256_gcm, &epoch, &actual, &actual_tag, message, &prefix, index, key);
+        try std.testing.expectEqual(expected, actual);
+        try std.testing.expectEqual(expected_tag, actual_tag);
+    }
+    epoch.clear();
+    try std.testing.expectEqual(@as(?u64, null), epoch.number);
+    try std.testing.expect(std.mem.allEqual(u8, &epoch.key, 0));
 }
