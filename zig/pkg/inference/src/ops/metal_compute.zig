@@ -64834,7 +64834,7 @@ test "Qwen3-VL Metal projector linear slots survive request teardown" {
         retained = try MetalCompute.uploadSessionProjectorMatrix(&setup, &values, .{ width, width });
     }
     defer retained.deinitWithCleanup(.{ .outside_execution = true });
-    var first_slot: ?metal_native_provider_mod.MetalNativeProvider.ProjectorSlot = null;
+    var first_slot: ?MetalCompute.MetalNativeProvider.ProjectorSlot = null;
     for (0..2) |_| {
         var cb = try factory.createMetal(a, &store, null, std.testing.io, .{}, .{});
         defer cb.deinitWithCleanup(.{ .outside_execution = true });
