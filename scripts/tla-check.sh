@@ -164,12 +164,26 @@ listed_names() { # $1 = cfg, $2 = INVARIANT|PROPERTY
 # --- results -----------------------------------------------------------------------
 
 SESSION=""
+# Every check result lives in the session directory; without one no check can
+# be recorded, so a session that cannot be created ends the run.
 new_session() {
     [ -n "$SESSION" ] && return 0
-    mkdir -p "$GEN_DIR"
-    SESSION="$(cd "$(mktemp -d "${GEN_DIR}/session.XXXXXX")" && pwd)"
-    mkdir -p "$SESSION/results"
-    export TLA_SESSION="$SESSION"
+    local dir=""
+    if mkdir -p "$GEN_DIR" && dir="$(mktemp -d "${GEN_DIR}/session.XXXXXX")" && mkdir -p "${dir}/results" \
+        && [ -w "${dir}/results" ]; then
+        SESSION="$(cd "$dir" && pwd)"
+        export TLA_SESSION="$SESSION"
+        return 0
+    fi
+    echo "tla-check: cannot create a writable session directory under ${ZIG_DIR}/${GEN_DIR}; no checks were run" >&2
+    exit 1
+}
+
+# Checks the run selected; summary requires a passing result for each.
+plan() { # $@ = check ids
+    new_session
+    printf '%s\n' "$@" >> "${SESSION}/planned" || {
+        echo "tla-check: cannot write ${SESSION}/planned" >&2; exit 1; }
 }
 
 finish_session() {
@@ -211,7 +225,7 @@ run_check() {
     local spec dir cfg log cex expected start end wall status=0
     spec="$(find_module "$C_SPEC")"
     [ -n "$spec" ] || { record_error "$id" "spec module ${C_SPEC}.tla not found"; return 1; }
-    dir="$(mktemp -d "${SESSION}/${id}.XXXXXX")"
+    dir="$(mktemp -d "${SESSION}/${id}.XXXXXX")" || { record_error "$id" "cannot create a check directory"; return 1; }
     cfg="${dir}/${id}.cfg"; log="${dir}/tlc.log"; cex="${dir}/counterexample.json"
     extract_section "$C_CFGS" "$C_SECTION" "$cfg" || { record_error "$id" "section ${C_SECTION} missing"; return 1; }
     expected=pass; [ "$C_KIND" = mutant ] && expected=violation
@@ -271,7 +285,10 @@ run_check() {
             "$(json_val "$violated")" "$(json_val "$generated")" "$(json_val "$distinct")" "$(json_val "$depth")"
         printf '"wall_seconds":%s,"tlc_exit":%s,"workers":%s,"log":%s,"counterexample":%s}\n' \
             "$wall" "$status" "$(json_str "$workers")" "$(json_val "$keep_log")" "$(json_val "$keep_cex")"
-    } > "${SESSION}/results/${id}.json"
+    } > "${SESSION}/results/${id}.json" || {
+        printf 'FAIL  %-9s %-58s could not write its result record\n' "$C_TIER" "$id"
+        return 1
+    }
 
     local detail="${distinct:-?} distinct states, depth ${depth:-?}, ${wall}s"
     if [ "$ok" = true ]; then
@@ -322,20 +339,25 @@ report_failures() {
 run_batch() {
     local workers="$1"; shift
     [ $# -gt 0 ] || return 0
-    new_session
+    plan "$@"
     local before=0; [ -f "${SESSION}/failed" ] && before="$(wc -l < "${SESSION}/failed")"
+    local id status=0
     if [ "$workers" = auto ] || [ "$JOBS" -le 1 ] || [ $# -eq 1 ]; then
-        local id; for id in "$@"; do run_check "$id" "$workers"; done
+        for id in "$@"; do run_check "$id" "$workers" || status=1; done
     else
         printf '%s\n' "$@" | TLA_SESSION="$SESSION" TLA_JOBS="$JOBS" TLA_VERBOSE=0 TLA_ARTIFACTS="$ARTIFACTS" \
             xargs -P "$JOBS" -I{} bash "${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")" __one {} "$workers"
-        # A worker that could not start writes no result, so count it here.
-        local id; for id in "$@"; do
-            [ -e "${SESSION}/results/${id}.json" ] || echo "${id}: no result (worker did not run)" >> "${SESSION}/failed"
-        done
     fi
+    # A check that wrote no result record (a worker that could not start, or
+    # a record that could not be written) did not pass.
+    for id in "$@"; do
+        [ -s "${SESSION}/results/${id}.json" ] || {
+            echo "${id}: no result (check did not run or its result was not written)" >> "${SESSION}/failed"
+            status=1
+        }
+    done
     local after=0; [ -f "${SESSION}/failed" ] && after="$(wc -l < "${SESSION}/failed")"
-    [ "$after" -eq "$before" ]
+    [ "$status" -eq 0 ] && [ "$after" -eq "$before" ]
 }
 
 ids_where() { # awk condition over (id model section tier kind ...) columns
@@ -345,7 +367,7 @@ ids_where() { # awk condition over (id model section tier kind ...) columns
 run_tier() {
     case " $TIERS " in *" $1 "*) ;; *) echo "tla-check: unknown tier '$1' ($TIERS)" >&2; return 1 ;; esac
     local ids; ids="$(ids_where "\$4 == \"$1\"")"
-    [ -n "$ids" ] || { echo "tla-check: no checks in tier '$1'" >&2; return 0; }
+    [ -n "$ids" ] || { echo "tla-check: no checks in tier '$1'" >&2; return 1; }
     echo "== tier ${1}"
     # shellcheck disable=SC2086
     if [ "$1" = fast ]; then run_batch 1 $ids; else run_batch auto $ids; fi
@@ -353,6 +375,7 @@ run_tier() {
 
 run_negative() {
     local ids; ids="$(ids_where '$5 == "mutant" && $4 == "negative"')"
+    [ -n "$ids" ] || { echo "tla-check: no mutants found" >&2; return 1; }
     echo "== mutants (each must fail on a named invariant or property)"
     # shellcheck disable=SC2086
     run_batch 1 $ids
@@ -514,13 +537,28 @@ run_clean() {
 
 # --- commands ------------------------------------------------------------------------
 
-summary() { # $1 = label; prints a one-line verdict for the session
-    local total=0 failed=0
-    total="$(ls "${SESSION}/results" 2>/dev/null | wc -l | tr -d ' ')"
-    [ -f "${SESSION}/failed" ] && failed="$(wc -l < "${SESSION}/failed" | tr -d ' ')"
+# summary <label> [status]: one-line verdict for the session. OK needs at least
+# one planned check, a result record with "ok":true for every planned check,
+# and a zero status from the steps that selected them.
+summary() {
+    local total=0 id line bad=()
     report_failures
-    if [ "$failed" -eq 0 ]; then echo "== $1: OK (${total} checks)"; return 0; fi
-    echo "== $1: FAILED (${failed} of ${total} checks):"; sed 's/^/   /' "${SESSION}/failed"
+    if [ -n "$SESSION" ] && [ -f "${SESSION}/planned" ]; then
+        while IFS= read -r id; do
+            total=$((total + 1))
+            grep -q '"ok":true' "${SESSION}/results/${id}.json" 2>/dev/null || bad+=("$id")
+        done < <(sort -u "${SESSION}/planned")
+    fi
+    if [ "$total" -eq 0 ]; then echo "== $1: FAILED (no checks were run)"; return 1; fi
+    if [ "${#bad[@]}" -eq 0 ]; then
+        if [ "${2:-0}" -eq 0 ]; then echo "== $1: OK (${total} checks)"; return 0; fi
+        echo "== $1: FAILED (${total} checks passed, but a selection step failed; see above)"; return 1
+    fi
+    echo "== $1: FAILED (${#bad[@]} of ${total} checks):"
+    for id in "${bad[@]}"; do
+        line="$(grep -E "^${id}(:|\$)" "${SESSION}/failed" 2>/dev/null | head -1)"
+        echo "   ${line:-${id}: no passing result record}"
+    done
     return 1
 }
 
@@ -529,27 +567,30 @@ gate)
     run_audit || exit 1
     run_smoke || exit 1
     new_session
-    run_tier core; run_tier fast; run_negative; run_tier heavy
-    summary "tla-check gate"
+    rc=0
+    run_tier core || rc=1; run_tier fast || rc=1; run_negative || rc=1; run_tier heavy || rc=1
+    summary "tla-check gate" "$rc"
     ;;
 quick)
     run_audit || exit 1
     run_smoke || exit 1
     new_session
-    run_tier core; run_tier fast; run_negative
-    summary "tla-check quick"
+    rc=0
+    run_tier core || rc=1; run_tier fast || rc=1; run_negative || rc=1
+    summary "tla-check quick" "$rc"
     ;;
 tier)
-    run_tier "${ARGS[0]:?usage: tla-check.sh tier <core|fast|heavy|manual>}"
-    summary "tier ${ARGS[0]}"
+    rc=0
+    run_tier "${ARGS[0]:?usage: tla-check.sh tier <core|fast|heavy|manual>}" || rc=1
+    summary "tier ${ARGS[0]}" "$rc"
     ;;
 run)
     [ "${#ARGS[@]}" -gt 0 ] || { echo "usage: tla-check.sh run <check-id>..." >&2; exit 2; }
-    new_session
-    for id in "${ARGS[@]}"; do run_check "$id" auto; done
-    summary "run"
+    rc=0
+    run_batch auto "${ARGS[@]}" || rc=1
+    summary "run" "$rc"
     ;;
-negative) run_negative; summary "mutants" ;;
+negative) rc=0; run_negative || rc=1; summary "mutants" "$rc" ;;
 smoke)    run_smoke ;;
 audit)    run_audit ;;
 list)

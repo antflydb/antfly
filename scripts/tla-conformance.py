@@ -18,14 +18,20 @@
 
 For each history index i (seed = --seed-base + i) this records one history with
 `vopr run`, exports it with `vopr tla --domain <domain>`, and runs TLC on the
-Trace module's `witness` section. Identical exports are checked once.
+Trace module's `positive` section (every invariant and property on every
+reachable state, then TraceAccepted), and, if that passes, on its `witness`
+section for the labeled steps. Identical exports are checked once.
 
-  pass      some behavior of the model explains the whole log; the shortest one
-            (TLC's counterexample to TraceNotFinished) is kept as the witness,
-            with each step labeled by the model action that produced it
+  pass      the positive section passed, and the witness section stopped on
+            TraceNotFinished alone: TLC's counterexample to it is the shortest
+            behavior that explains the whole log, kept as the witness, with
+            each step labeled by the model action that produced it
   rejected  no behavior explains it; TLC's postcondition prints the first event
             (1-based index into the exported log) that no behavior could match
-  error     record, export, or TLC failed for another reason
+  violation the positive section reached a state that violates an invariant
+            or property (`violated` names it)
+  error     record, export, or TLC failed for another reason, the input had no
+            trace events, or the two sections disagreed
 
 Outputs, under --out:
   results.jsonl   one JSON object per history (kind "trace", close to the
@@ -64,6 +70,9 @@ ZIG_DIR = SCRIPT_DIR.parent / "zig"
 UNMATCHED_RE = re.compile(r'^<<"TraceUnmatched", (\d+), "([^"]*)", "([^"]*)">>', re.M)
 COUNTS_RE = re.compile(r"^(\d+) states generated, (\d+) distinct states found", re.M)
 DEPTH_RE = re.compile(r"^The depth of the complete state graph search is (\d+)", re.M)
+VIOLATED_RE = re.compile(
+    r"^Error: (?:Invariant|Action property|Temporal property) ([A-Za-z0-9_!]+) (?:is |was )?violated", re.M)
+TEMPORAL_RE = re.compile(r"^Error: Temporal properties were violated", re.M)
 WITNESS_MAX_BYTES = 4 << 20
 
 
@@ -103,13 +112,39 @@ def segment_raft(nd: Path, outdir: Path):
     return [str(f) for f in segs], skipped
 
 
-def tlc(spec: Path, cfg: Path, trace: Path, workdir: Path, java, jars):
+def positive_counterpart(section):
+    """The section that checks a witness section's trace to completion."""
+    if section == "witness":
+        return "positive"
+    if section.endswith("-witness"):
+        return section[: -len("-witness")]
+    return None
+
+
+def check_id(model, section):
+    return model if section == "positive" else f"{model}-{section}"
+
+
+def tlc(spec: Path, cfg: Path, trace: Path, workdir: Path, java, jars, witness_mode=True):
+    """Run TLC on one trace.
+
+    witness_mode=False runs the positive section: every reachable state must
+    satisfy its invariants and properties, and TraceAccepted must hold at the
+    end. Only that run checks the whole trace, so a witness counts as a pass
+    only after it (see validate).
+
+    witness_mode=True runs the witness section, which stops at the first state
+    that violates any listed invariant. It passes only when TraceNotFinished
+    is the single violation TLC reports; any other violation, whatever the
+    order of INVARIANTS in the section, is not a pass.
+    """
     workdir.mkdir(parents=True, exist_ok=True)
     witness = workdir / "witness.json"
     witness.unlink(missing_ok=True)
     cmd = [java, "-XX:+UseParallelGC", "-cp", jars, "tlc2.TLC", "-config", str(cfg), str(spec),
-           "-workers", "1", "-metadir", str(workdir / "states"), "-noGenerateSpecTE",
-           "-nowarning", "-dumpTrace", "json", str(witness)]
+           "-workers", "1", "-metadir", str(workdir / "states"), "-noGenerateSpecTE", "-nowarning"]
+    if witness_mode:
+        cmd += ["-dumpTrace", "json", str(witness)]
     start = time.monotonic()
     proc = run(cmd, env={**os.environ, "JSON": str(trace)}, cwd=workdir)
     wall = round(time.monotonic() - start, 3)
@@ -122,7 +157,21 @@ def tlc(spec: Path, cfg: Path, trace: Path, workdir: Path, java, jars):
     res["states_generated"], res["distinct_states"] = (int(m[1]), int(m[2])) if m else (None, None)
     d = DEPTH_RE.search(log)
     res["depth"] = int(d[1]) if d else None
-    if "Invariant TraceNotFinished is violated" in log and witness.exists():
+    violated = list(dict.fromkeys(VIOLATED_RE.findall(log)))
+    if TEMPORAL_RE.search(log):
+        violated.append("(temporal)")
+    other_violations = [v for v in violated if v != "TraceNotFinished"]
+    unmatched = UNMATCHED_RE.search(log)
+    label = "witness section" if witness_mode else "positive section"
+    if not witness_mode and proc.returncode == 0 and "No error has been found" in log and not violated:
+        res["outcome"] = "pass"
+    elif not witness_mode and violated:
+        # An invariant that fails mid-trace also leaves the trace unfinished,
+        # so TLC prints TraceUnmatched too. The violation is the verdict.
+        res["outcome"] = "violation"
+        res["violated"] = violated[0]
+        res["message"] = f"{label}: {violated[0]} violated"
+    elif witness_mode and violated == ["TraceNotFinished"] and witness.exists():
         res["outcome"] = "pass"
         res["witness"] = str(witness)
         steps = json.loads(witness.read_text())["counterexample"]["action"]
@@ -141,13 +190,38 @@ def tlc(spec: Path, cfg: Path, trace: Path, workdir: Path, java, jars):
             lines = log.splitlines()
             (workdir / "tlc.log").write_text("\n".join(
                 lines[:40] + ["... (counterexample state dump omitted) ..."] + lines[-12:]) + "\n")
-    elif (u := UNMATCHED_RE.search(log)) and "Postcondition TraceAccepted" in log:
+    elif unmatched and "Postcondition TraceAccepted" in log:
         res["outcome"] = "rejected"
-        res["first_unmatched"] = {"index": int(u[1]), "name": u[2], "shardId": u[3]}
+        res["first_unmatched"] = {"index": int(unmatched[1]), "name": unmatched[2], "shardId": unmatched[3]}
+    elif other_violations:
+        res["outcome"] = "violation"
+        res["violated"] = other_violations[0]
+        res["message"] = f"{label}: {other_violations[0]} violated"
     else:
         res["outcome"] = "error"
         err = re.search(r"^Error: .*$", log, re.M)
-        res["message"] = err[0] if err else f"TLC exit {proc.returncode} without a verdict"
+        res["message"] = f"{label}: " + (err[0] if err else f"TLC exit {proc.returncode} without a verdict")
+    return res
+
+
+def validate(spec, pos_cfg, wit_cfg, trace: Path, workdir: Path, java, jars):
+    """Positive section first (the complete check), then the witness for labels."""
+    pos = tlc(spec, pos_cfg, trace, workdir / "positive", java, jars, witness_mode=False)
+    if pos["outcome"] != "pass":
+        pos["positive_log"] = pos["log"]
+        return pos
+    res = tlc(spec, wit_cfg, trace, workdir, java, jars)
+    res["positive_log"] = pos["log"]
+    if res["outcome"] == "pass":
+        # Report the complete run's state counts, not the witness's prefix.
+        res.update({k: pos[k] for k in ("states_generated", "distinct_states", "depth")})
+        res["wall_seconds"] = round(pos["wall_seconds"] + res["wall_seconds"], 3)
+    elif res["outcome"] != "error":
+        # The positive run accepted the trace, so the witness run disagreeing
+        # means the two sections differ, not that the trace is wrong.
+        res["message"] = (res.get("message") or "witness section: rejected") + \
+            " although the positive section passed (do the sections check the same things?)"
+        res["outcome"] = "error"
     return res
 
 
@@ -172,7 +246,15 @@ def main():
                     help="extra argument for `vopr run` (repeatable)")
     ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
                     help="kill a record or export step after this long and report the history as an error")
+    ap.add_argument("--positive-section",
+                    help="section that checks the whole trace before a witness counts "
+                         "(default: positive for witness, X for X-witness)")
     args = ap.parse_args()
+    if not args.validate and args.histories < 1:
+        ap.error(f"--histories must be at least 1 (got {args.histories}); a run that checks nothing does not pass")
+    pos_section = args.positive_section or positive_counterpart(args.section)
+    if pos_section is None:
+        ap.error(f"cannot derive the positive section for --section {args.section}; pass --positive-section")
     args.scenario = {"distributed-transaction-lifecycle": "distributed-transaction",
                      "transaction-occ-recovery": "transaction-occ",
                      "metadata-vopr": "metadata"}.get(args.scenario, args.scenario)
@@ -187,7 +269,12 @@ def main():
     for sub in ("histories", "ndjson", "tlc"):
         (out / sub).mkdir(parents=True, exist_ok=True)
     tla_check = ["bash", str(SCRIPT_DIR / "tla-check.sh")]
-    cfg = Path(run(tla_check + ["config", f"{args.trace_model}-{args.section}"], cwd=ZIG_DIR, check=True).stdout.strip())
+    def section_cfg(section):
+        return Path(run(tla_check + ["config", check_id(args.trace_model, section)],
+                        cwd=ZIG_DIR, check=True).stdout.strip())
+
+    wit_cfg = section_cfg(args.section)
+    pos_cfg = section_cfg(pos_section)
     spec = next((ZIG_DIR / "specs" / "tla").rglob(f"{args.trace_model}.tla"))
     actions = module_actions(spec)
 
@@ -228,14 +315,24 @@ def main():
         if "error" in it:
             continue
         trace = Path(it["trace_file"])
-        it["trace_hash"] = file_hash(trace)
-        events = read_events(trace, tag)
+        try:
+            events = read_events(trace, tag)
+            it["trace_hash"] = file_hash(trace)
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            it["error"] = f"read {trace}: {type(err).__name__}: {err}"
+            continue
         it["events"] = len(events)
+        if not events:
+            # An empty trace is accepted by every Trace module; it checks nothing.
+            it["error"] = f"no events tagged {tag!r} in {trace}"
+            continue
         for e in events:
             event_names[e["name"]] = event_names.get(e["name"], 0) + 1
         if segmented:
             try:
-                segs, skipped = segment_raft(trace, out / "segments" / trace.stem)
+                # One directory per history: inputs from different directories
+                # can share a file name, and TLC runs only after all are split.
+                segs, skipped = segment_raft(trace, out / "segments" / f"h{it['history']:05d}-{trace.stem}")
             except RuntimeError as err:
                 it["error"] = str(err)
                 continue
@@ -249,12 +346,13 @@ def main():
             it["segment_hashes"].append(h)
             by_hash.setdefault(h, f)
     with cf.ThreadPoolExecutor(args.jobs) as pool:
-        futs = {h: pool.submit(tlc, spec, cfg, Path(f), out / "tlc" / h, java, jars) for h, f in by_hash.items()}
+        futs = {h: pool.submit(validate, spec, pos_cfg, wit_cfg, Path(f), out / "tlc" / h, java, jars)
+                for h, f in by_hash.items()}
         verdicts = {h: f.result() for h, f in futs.items()}
 
     # 3. Per-history results and coverage.
     cover = {a: {"observed": 0, "silent": 0, "histories": 0} for a in actions}
-    counts = {"pass": 0, "rejected": 0, "error": 0}
+    counts = {"pass": 0, "rejected": 0, "violation": 0, "error": 0}
     first_of_hash = set()
     with open(out / "results.jsonl", "w") as fh:
         for it in items:
@@ -277,7 +375,8 @@ def main():
                                               "distinct_states", "depth", "wall_seconds", "tlc_exit",
                                               "log", "witness")})
                 rec.update(ok=v["outcome"] == "pass", events=it["events"], trace_hash=it["trace_hash"],
-                           tlc_cached=it["trace_hash"] in first_of_hash, message=v.get("message"))
+                           tlc_cached=it["trace_hash"] in first_of_hash, message=v.get("message"),
+                           violated=v.get("violated"), positive_log=v.get("positive_log"))
                 if segmented:
                     failing = next((by_hash[h] for h, x in zip(hashes, vs) if x["outcome"] != "pass"), None)
                     rec.update(segments=len(hashes), skipped_segments=it.get("skipped_segments", []),
@@ -312,7 +411,8 @@ def main():
     print(f"tla-conformance: {len(items)} histories, {distinct} distinct exports"
           + (f" ({len(by_hash)} distinct segments checked, {skipped_segments} skipped)" if segmented else "")
           + ": "
-          f"{counts['pass']} pass, {counts['rejected']} rejected, {counts['error']} error")
+          f"{counts['pass']} pass, {counts['rejected']} rejected, {counts['violation']} violation, "
+          f"{counts['error']} error")
     for it in items:
         if "error" in it:
             print(f"  ERROR h{it['history']:05d} seed={it['seed']}: {it['error']}")
@@ -323,6 +423,9 @@ def main():
             print(f"  {v['outcome'].upper()} {by_hash[h]}: {where}")
     print(f"  never matched an event: {', '.join(summary['never_matched']) or '-'}")
     print(f"  results: {out / 'results.jsonl'}\n  coverage: {out / 'coverage.json'}")
+    if not items:
+        print("  FAIL: no histories were checked")
+        return 1
     return 0 if counts["pass"] == len(items) else 1
 
 
