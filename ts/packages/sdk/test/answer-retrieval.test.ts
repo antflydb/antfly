@@ -2,6 +2,15 @@ import { describe, expect, it } from "vitest";
 import { answerRetrieval } from "../src/answer-retrieval.js";
 
 describe("answerRetrieval", () => {
+  it("keeps dotted index names distinct from escaped retriever labels", () => {
+    const indexes = ["body.v2", "body%2Ev2"];
+    const request = answerRetrieval("docs", "needle", { semanticIndexes: indexes }).queries?.[0];
+    expect(request?.retrievers).toEqual({
+      "body%2Ev2": { semantic: { index: "body.v2", text: "needle" } },
+      "body%252Ev2": { semantic: { index: "body%2Ev2", text: "needle" } },
+    });
+  });
+
   it("ranks semantic retrieval with one retriever per index and filters with query", () => {
     const request = answerRetrieval("docs", "How do I configure OAuth?", {
       semanticIndexes: ["body", "title"],

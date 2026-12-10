@@ -38,7 +38,12 @@ export function answerRetrieval(
       : undefined;
   const retrievers =
     mode === "semantic" && indexes
-      ? Object.fromEntries(indexes.map((index) => [index, { semantic: { index, text } }]))
+      ? Object.fromEntries(
+          indexes.map((index) => [
+            index.replaceAll("%", "%25").replaceAll(".", "%2E"),
+            { semantic: { index, text } },
+          ])
+        )
       : undefined;
   return {
     queries: [

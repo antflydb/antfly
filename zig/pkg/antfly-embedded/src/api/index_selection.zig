@@ -25,8 +25,8 @@ const A = std.mem.Allocator;
 const V = std.json.Value;
 
 /// Lowering's index name for a semantic retriever without one. Index names
-/// cannot start with `$`, so it never collides with a real index.
-pub const auto_index = "$auto";
+/// cannot contain `/`, so it never collides with a real index.
+pub const auto_index = "$auto/index";
 
 pub const Need = struct {
     /// Query text the index must embed at query time.
@@ -203,9 +203,10 @@ test "api query contract semantic index selection binds the only eligible index"
     try std.testing.expectEqual(@as(usize, 2), ambiguous.ambiguous.len);
 
     var body = try std.json.parseFromSliceLeaky(V, a,
-        \\{"indexes":["$auto"],"semantic_search":"$auto","embeddings":{"$auto":[1,0]},"graph_queries":{"g":{"traverse":{"start":{"result_ref":"$aknn_results.$auto"}}}}}
+        \\{"indexes":["$auto/index"],"semantic_search":"$auto","embeddings":{"$auto/index":[1,0]},"graph_queries":{"g":{"traverse":{"start":{"result_ref":"$aknn_results.$auto/index"}}}}}
     , .{});
     try std.testing.expect(!try mentionsAuto(a, "{\"fields\":[\"$auto\"]}"));
+    try std.testing.expect(!try mentionsAuto(a, "{\"indexes\":[\"$auto\"]}"));
     try body.object.put(a, "table", .{ .string = "logs.$auto" });
     try bindAuto(a, &body, "body_emb");
     try std.testing.expectEqualStrings("body_emb", body.object.get("indexes").?.array.items[0].string);
