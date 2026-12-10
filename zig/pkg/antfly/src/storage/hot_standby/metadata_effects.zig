@@ -16,6 +16,7 @@
 //! Incremental metadata KV effects and bounded full-authority checkpoints.
 const std = @import("std");
 const capture_mod = @import("antfly_local_sources").storage_txn_mutation_capture;
+const root_enrollment = @import("../../metadata/store_root_enrollment.zig");
 pub const prefix = "\x00\x00__metadata__:standalone_ha:";
 pub const source_key = prefix ++ "source";
 pub const sequence_key = prefix ++ "sequence";
@@ -24,8 +25,22 @@ pub const replay_key = prefix ++ "replay";
 pub const digest_key = prefix ++ "digest";
 pub const max_effect_bytes = 256 * 1024 * 1024;
 pub const max_row_bytes = 128 * 1024 * 1024;
-pub const Header = struct { source: [16]u8, sequence: u64, group_id: u64, count: u32 };
+pub const legacy_magic = "AFMH";
+pub const native_restore_pq_magic = "AFMP";
+pub const Header = struct { source: [16]u8, sequence: u64, group_id: u64, count: u32, native_restore_pq: bool = false };
 pub const Row = struct { key: []const u8, value: ?[]const u8 };
+
+pub fn decodeHeader(bytes: *const [40]u8) !Header {
+    const pq = std.mem.eql(u8, bytes[0..4], native_restore_pq_magic);
+    if (!pq and !std.mem.eql(u8, bytes[0..4], legacy_magic)) return error.InvalidMetadataHAEffect;
+    return .{
+        .source = bytes[4..20].*,
+        .sequence = std.mem.readInt(u64, bytes[20..28], .little),
+        .group_id = std.mem.readInt(u64, bytes[28..36], .little),
+        .count = std.mem.readInt(u32, bytes[36..40], .little),
+        .native_restore_pq = pq,
+    };
+}
 
 fn appendInt(alloc: std.mem.Allocator, out: *std.ArrayList(u8), comptime T: type, value: T) !void {
     var bytes: [@sizeOf(T)]u8 = undefined;
@@ -38,8 +53,10 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
     defer alloc.free(keys);
     var iterator = capture.keys.keyIterator();
     var index: usize = 0;
+    var native_restore_pq = false;
     while (iterator.next()) |key| {
         if (@import("../../metadata/managed_table_file.zig").isWorkKey(key.*)) continue;
+        native_restore_pq = native_restore_pq or root_enrollment.nativeRestorePqRequiredParent(header.group_id, key.*) != null;
         keys[index] = key.*;
         index += 1;
     }
@@ -51,7 +68,7 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
     }.less);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    try out.appendSlice(alloc, "AFMH");
+    try out.appendSlice(alloc, if (native_restore_pq) native_restore_pq_magic else legacy_magic);
     try out.appendSlice(alloc, &header.source);
     try appendInt(alloc, &out, u64, header.sequence);
     try appendInt(alloc, &out, u64, header.group_id);
@@ -85,11 +102,11 @@ pub const Decoder = struct {
     remaining: u32,
     previous: ?[]const u8 = null,
     pub fn init(bytes: []const u8) !Decoder {
-        if (bytes.len < 72 or bytes.len > max_effect_bytes or !std.mem.eql(u8, bytes[0..4], "AFMH")) return error.InvalidMetadataHAEffect;
+        if (bytes.len < 72 or bytes.len > max_effect_bytes) return error.InvalidMetadataHAEffect;
+        const header = try decodeHeader(bytes[0..40]);
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(bytes[0 .. bytes.len - 32], &digest, .{});
         if (!std.mem.eql(u8, &digest, bytes[bytes.len - 32 ..])) return error.InvalidMetadataHAEffect;
-        const header: Header = .{ .source = bytes[4..20].*, .sequence = std.mem.readInt(u64, bytes[20..28], .little), .group_id = std.mem.readInt(u64, bytes[28..36], .little), .count = std.mem.readInt(u32, bytes[36..40], .little) };
         if (header.sequence == 0 or header.group_id == 0 or std.mem.allEqual(u8, &header.source, 0)) return error.InvalidMetadataHAEffect;
         return .{ .bytes = bytes[0 .. bytes.len - 32], .header = header, .remaining = header.count };
     }

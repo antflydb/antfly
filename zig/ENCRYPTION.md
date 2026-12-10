@@ -877,6 +877,9 @@ enrollment to request the native restore receipt decoder on hosted Raft.
 Metadata advances the decoder only when its protected membership supports
 it. Confirm decoder 288 and native restore owner capability 4 before
 qualifying an empty-target restore with that verifier.
+Upgrade standalone standby receivers before the first hybrid restore
+receipt. The metadata effect that pins the verifier and any later seed
+containing that pin require a receiver that understands the new policy.
 
 Once all voters are enrolled, a cluster administrator can request
 activation for a managed data group. Use the target metadata incarnation,

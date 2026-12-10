@@ -5752,12 +5752,39 @@ test "store root PQ migration pins authority across snapshot restore and refuses
     try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.native_restore_mldsa87_version, .incarnation = cluster, .member_count = 1, .membership_fingerprint = @splat(7) }, .{}) });
     const before_required = try source.snapshotBuilder().buildSnapshot(a, group);
     const required_key = try store_root_enrollment.nativeRestorePqRequiredKey(&key_buf, group, identity.store_id, identity.root_incarnation);
-    {
+    const effect = effect: {
+        var capture = @import("antfly_local_sources").storage_txn_mutation_capture.Capture.init(a);
+        defer capture.deinit();
         var write = try source.store.beginWriteTxn();
         errdefer write.abort();
+        write.mutation_capture = &capture;
         try write.put(required_key, &pq.key_id);
+        const encoded = try RaftApplyStore.metadata_hot_standby.encode(a, &capture, &write, .{ .source = @splat(1), .sequence = 1, .group_id = group, .count = 0 });
+        write.mutation_capture = null;
         try write.commit();
+        break :effect encoded;
+    };
+    try std.testing.expect((try RaftApplyStore.metadata_hot_standby.Decoder.init(effect)).header.native_restore_pq);
+    try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 3, before_required));
+    const downgraded_effect = try a.dupe(u8, effect);
+    @memcpy(downgraded_effect[0..4], RaftApplyStore.metadata_hot_standby.legacy_magic);
+    std.crypto.hash.Blake3.hash(downgraded_effect[0 .. downgraded_effect.len - 32], downgraded_effect[downgraded_effect.len - 32 ..][0..32], .{});
+    for ([_][]const u8{ downgraded_effect, effect }, 0..) |payload, index| {
+        const descriptor = try RaftApplyStore.metadata_chunks.Descriptor.fromEffect(payload);
+        const frame = try RaftApplyStore.metadata_chunks.encodeFrame(a, descriptor, 0, payload);
+        const record: @import("antfly_local_sources").storage_db_replication_record.RecordView = .{ .kind = .metadata_mutation, .payload_codec = .binary, .cluster_id = 7, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = frame };
+        if (index == 0) {
+            try std.testing.expectError(error.InvalidMetadataHAEffect, target.applyHotStandbyRecord(record));
+        } else try target.applyHotStandbyRecord(record);
     }
+    try std.testing.expectEqualSlices(u8, &pq.key_id, try target.store.get(a, required_key));
+    const checkpoint_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pq-required-checkpoint", .{tmp.sub_path});
+    const checkpoint = try source.exportHotStandbyCheckpoint(std.testing.io, checkpoint_path);
+    var seeded = try RaftApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pq-standby", .{tmp.sub_path}) });
+    defer seeded.deinit();
+    try seeded.importHotStandbyCheckpoint(std.testing.io, checkpoint_path, checkpoint.size_bytes);
+    try std.testing.expectEqualSlices(u8, &pq.key_id, try seeded.store.get(a, required_key));
+
     const required_snapshot = try source.snapshotBuilder().buildSnapshot(a, group);
     try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 4, required_snapshot));
     try std.testing.expectEqualSlices(u8, &pq.key_id, try target.store.get(a, required_key));
@@ -19875,8 +19902,18 @@ pub const RaftApplyStore = struct {
         const protected_file_prefix = try managed_file.prefix(&file_key, descriptor.group_id);
         var publication_buf: [128]u8 = undefined;
         const publication_prefix = try managed_birth.Publication.prefix(&publication_buf, descriptor.group_id);
+        var native_restore_pq = false;
         while (try decoder.next()) |row| {
             if (managed_file.isWorkKey(row.key) or managed_birth.EnrollmentWork.isKey(row.key)) return error.InvalidMetadataHAEffect;
+            if (store_root_enrollment.nativeRestorePqRequiredParent(descriptor.group_id, row.key)) |parent| {
+                if (!decoder.header.native_restore_pq) return error.InvalidMetadataHAEffect;
+                const marker = row.value orelse return error.InvalidMetadataHAEffect;
+                if (try stagingGet(&txn, row.key)) |previous| {
+                    if (!std.mem.eql(u8, previous, marker)) return error.InvalidMetadataHAEffect;
+                }
+                try self.verifyNativeRestorePqMarkerTxn(&txn, descriptor.group_id, parent, marker);
+                native_restore_pq = true;
+            }
             if (!relation_journal.attached and (try managed_birth.rangeFromKey(row.key, descriptor.group_id) != null or
                 std.mem.startsWith(u8, row.key, try managed_cohort.prefix(&cohort_key, descriptor.group_id)) or
                 std.mem.startsWith(u8, row.key, protected_file_prefix) or
@@ -19893,6 +19930,7 @@ pub const RaftApplyStore = struct {
                 else => return err,
             };
         }
+        if (native_restore_pq != decoder.header.native_restore_pq) return error.InvalidMetadataHAEffect;
         if (!relation_writer and try relationWriterEnabledTxn(&txn, descriptor.group_id) and publication == null)
             return error.InvalidCatalogRecord;
         if (relation_writer) {
@@ -19964,7 +20002,7 @@ pub const RaftApplyStore = struct {
         var txn = try self.pinHotStandbyCheckpoint(io);
         defer txn.abort();
         try verifyRelationCheckpointTxn(self.alloc, &txn);
-        return writeHotStandbyCheckpointTxn(io, path, &txn);
+        return self.writeHotStandbyCheckpointTxn(io, path, &txn);
     }
 
     /// One pinned cut supplies both the native artifact and its logical
@@ -19974,7 +20012,7 @@ pub const RaftApplyStore = struct {
         var txn = try self.pinHotStandbyCheckpoint(io);
         defer txn.abort();
         try verifyRelationCheckpointTxn(self.alloc, &txn);
-        const checkpoint = try writeHotStandbyCheckpointTxn(io, path, &txn);
+        const checkpoint = try self.writeHotStandbyCheckpointTxn(io, path, &txn);
         return .{ .checkpoint = checkpoint, .catalog_json = try self.exportSystemCatalogTxn(alloc, &txn, group_id, checkpoint) };
     }
 
@@ -19987,11 +20025,30 @@ pub const RaftApplyStore = struct {
         return txn;
     }
 
-    fn writeHotStandbyCheckpointTxn(io: std.Io, path: []const u8, txn: *docstore.DocStore.Txn) !metadata_hot_standby.CheckpointArtifact {
+    fn validateHotStandbyNativeRestorePqPins(self: *RaftApplyStore, txn: *docstore.DocStore.Txn) !bool {
+        const group = group_ids.main_metadata_group_id;
+        var buf: [96]u8 = undefined;
+        const prefix = try store_root_enrollment.prefix(&buf, group);
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var has_pin = false;
+        var entry = try cursor.seekAtOrAfter(prefix);
+        while (entry) |row| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, row.key, prefix)) break;
+            if (store_root_enrollment.nativeRestorePqRequiredParent(group, row.key)) |parent| {
+                try self.verifyNativeRestorePqMarkerTxn(txn, group, parent, row.value);
+                has_pin = true;
+            }
+        }
+        return has_pin;
+    }
+
+    fn writeHotStandbyCheckpointTxn(self: *RaftApplyStore, io: std.Io, path: []const u8, txn: *docstore.DocStore.Txn) !metadata_hot_standby.CheckpointArtifact {
+        const native_restore_pq = try self.validateHotStandbyNativeRestorePqPins(txn);
         var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
         defer file.close(io);
         var writer: metadata_hot_standby.CheckpointWriter = .{ .file = file, .io = io };
-        try writer.write("AFMCHK01");
+        try writer.write(if (native_restore_pq) "AFMCHK02" else "AFMCHK01");
         var cursor = try txn.openCursor();
         defer cursor.close();
         var entry = try cursor.first();
@@ -20022,7 +20079,9 @@ pub const RaftApplyStore = struct {
         var file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
         var magic: [8]u8 = undefined;
-        if (try file.readPositionalAll(io, &magic, 0) != 8 or !std.mem.eql(u8, &magic, "AFMCHK01")) return error.InvalidMetadataHACheckpoint;
+        if (try file.readPositionalAll(io, &magic, 0) != 8) return error.InvalidMetadataHACheckpoint;
+        const native_restore_pq = std.mem.eql(u8, &magic, "AFMCHK02");
+        if (!native_restore_pq and !std.mem.eql(u8, &magic, "AFMCHK01")) return error.InvalidMetadataHACheckpoint;
         var offset: u64 = 8;
         var previous: ?[]u8 = null;
         defer if (previous) |key| self.alloc.free(key);
@@ -20044,6 +20103,8 @@ pub const RaftApplyStore = struct {
                 defer self.alloc.free(bytes);
                 if (try file.readPositionalAll(io, bytes, offset) != bytes.len) return error.InvalidMetadataHACheckpoint;
                 const key = bytes[0..key_len];
+                if (!native_restore_pq and store_root_enrollment.nativeRestorePqRequiredParent(group_ids.main_metadata_group_id, key) != null)
+                    return error.InvalidMetadataHACheckpoint;
                 if (std.mem.eql(u8, key, metadata_hot_standby.outbox_key)) return error.MetadataHAOutboxPending;
                 if (previous) |before| if (!std.mem.lessThan(u8, before, key)) return error.InvalidMetadataHACheckpoint;
                 const next_key = try self.alloc.dupe(u8, key);
@@ -20062,6 +20123,7 @@ pub const RaftApplyStore = struct {
             var read = try self.store.beginReadTxn();
             defer read.abort();
             try verifyRelationCheckpointTxn(self.alloc, &read);
+            if (try self.validateHotStandbyNativeRestorePqPins(&read) != native_restore_pq) return error.InvalidMetadataHACheckpoint;
         }
         try self.store.sync(true);
     }
@@ -23935,6 +23997,20 @@ pub const RaftApplyStore = struct {
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group_id, identity)) orelse return false;
         _ = try self.storeRootPqKeyTxn(txn, group_id, enrolled);
         return true;
+    }
+
+    fn verifyNativeRestorePqMarkerTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, parent: []const u8, marker: []const u8) !void {
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_restore_mldsa87_version);
+        const raw = (try stagingGet(txn, parent)) orelse return error.StoreRootEnrollmentChanged;
+        var parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, self.alloc, raw, .{});
+        defer parsed.deinit();
+        const enrolled = parsed.value;
+        try enrolled.validate();
+        var buf: [256]u8 = undefined;
+        if (!std.mem.eql(u8, parent, try store_root_enrollment.key(&buf, group, enrolled.store_id, enrolled.root_incarnation)) or
+            !std.mem.eql(u8, marker, &(enrolled.pq_key_id orelse return error.StoreRootEnrollmentChanged)))
+            return error.StoreRootEnrollmentChanged;
+        _ = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.StoreRootEnrollmentChanged;
     }
 
     fn requireNativeRestoreRootEvidenceTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, accepted: *const @import("../native_restore_acceptance.zig").Acceptance) !void {

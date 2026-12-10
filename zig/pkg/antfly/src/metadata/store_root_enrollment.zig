@@ -217,6 +217,14 @@ pub fn nativeRestorePqRequiredKey(buf: []u8, group_id: u64, store_id: u64, root:
     return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:{x:0>16}:{x:0>32}" ++ native_restore_pq_required_suffix, .{ group_id, store_id, root });
 }
 
+pub fn nativeRestorePqRequiredParent(group: u64, candidate: []const u8) ?[]const u8 {
+    if (!std.mem.endsWith(u8, candidate, native_restore_pq_required_suffix)) return null;
+    var buf: [96]u8 = undefined;
+    const head = prefix(&buf, group) catch unreachable;
+    if (!std.mem.startsWith(u8, candidate, head)) return null;
+    return candidate[0 .. candidate.len - native_restore_pq_required_suffix.len];
+}
+
 pub fn prefix(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:", .{group_id});
 }
