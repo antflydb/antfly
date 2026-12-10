@@ -1091,6 +1091,47 @@ pub const EmbeddingRotarySpec = struct {
     }
 };
 pub const VisionWorkspaceSpec = struct { rows: usize, hidden: usize, intermediate: usize };
+pub const RelativeScoreSoftmax = struct {
+    probabilities: CT,
+    /// Per head and query row, log of the unnormalized probability mass.
+    log_mass: ?CT = null,
+
+    pub fn deinit(self: RelativeScoreSoftmax, cb: *const ComputeBackend) void {
+        cb.free(self.probabilities);
+        if (self.log_mass) |value| cb.free(value);
+    }
+};
+
+pub const RelativeAttentionState = struct {
+    context: CT,
+    log_mass: CT,
+};
+
+pub const RelativeScoreRows = struct {
+    heads: u32,
+    queries: u32,
+    keys: u32,
+    relative_width: u32,
+    rows: u32,
+
+    fn init(queries: usize, keys: usize, heads: usize) ?RelativeScoreRows {
+        const q = std.math.cast(u32, queries) orelse return null;
+        const k = std.math.cast(u32, keys) orelse return null;
+        const h = std.math.cast(u32, heads) orelse return null;
+        if (q == 0 or k == 0 or h == 0 or k > std.math.maxInt(u32) - 31) return null;
+        const rows = std.math.mul(u32, h, q) catch return null;
+        if (rows > std.math.maxInt(u32) / 32) return null;
+        const relative_width = std.math.add(u32, k, q - 1) catch return null;
+        _ = std.math.mul(u32, rows, relative_width) catch return null;
+        return .{ .heads = h, .queries = q, .keys = k, .relative_width = relative_width, .rows = rows };
+    }
+
+    pub fn shapeMatches(self: RelativeScoreRows, content: []const i64, relative: []const i64) bool {
+        return std.mem.eql(i64, content, &.{ self.heads, self.queries, self.keys }) and
+            std.mem.eql(i64, relative, &.{ self.heads, self.queries, self.relative_width });
+    }
+};
+
 pub const LocalRelativeAttentionArithmetic = @import("kernel_geometry.zig").LocalRelativeAttentionArithmetic;
 pub const Gemma4AudioLocalAttentionParams = struct {
     arithmetic: LocalRelativeAttentionArithmetic = .combined_f32,
@@ -3005,6 +3046,8 @@ pub const ComputeBackend = struct {
     };
 
     pub const VTable = struct {
+        mergeRelativeAttentionF32: ?*const fn (ctx: *anyopaque, previous: RelativeAttentionState, next: RelativeAttentionState, heads: u32, queries: u32, dim: u32) anyerror!?RelativeAttentionState = null,
+        relativeScoreSoftmaxF32: ?*const fn (ctx: *anyopaque, content: CT, relative: CT, rows: RelativeScoreRows, scale: f32, publish_mass: bool) anyerror!?RelativeScoreSoftmax = null,
         /// Semantic residual publication; omitted by native providers to retain
         /// their existing tuned add/scale operations.
         residual: ?*const fn (ctx: *anyopaque, request: ResidualOperation) anyerror!CT = null,
@@ -3628,6 +3671,9 @@ pub const ComputeBackend = struct {
         /// to scaledDotProductAttention with an all-ones mask, but lets
         /// backends avoid a host mask allocation/upload.
         scaledDotProductAttentionFull: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, attn_bias: ?CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!?CT = null,
+        /// Transformer-XL relative-position attention over one sequence; see
+        /// `ComputeBackend.relativeShiftAttention`. Null declines.
+        relativeShiftAttention: ?*const fn (ctx: *anyopaque, q_content: CT, q_position: CT, K: CT, V: CT, positions: CT, seq_len: usize, num_heads: usize, head_dim: usize, scale: f32) anyerror!?CT = null,
         /// Segment-masked attention for tree-packed sequences; see
         /// `SegmentAttention`. Null declines to the host implementation.
         segmentAttention: ?*const fn (ctx: *anyopaque, Q: CT, K: CT, V: CT, request: *const SegmentAttention) anyerror!?CT = null,
@@ -5609,6 +5655,23 @@ pub const ComputeBackend = struct {
         return self.scaledDotProductAttention(Q, K, V, &.{}, null, batch, seq_len, num_heads, head_dim);
     }
 
+    /// Softmax of two scaled F32 dot products. Relative column j of query i
+    /// is read at queries-1-i+j from the unshifted head-major position plane.
+    pub fn relativeScoreSoftmax(self: *const ComputeBackend, content: CT, relative: CT, queries: usize, keys: usize, heads: usize, scale: f32, publish_mass: bool) !?RelativeScoreSoftmax {
+        const launch = self.vtable.relativeScoreSoftmaxF32 orelse return null;
+        const rows = RelativeScoreRows.init(queries, keys, heads) orelse return null;
+        return launch(self.ptr, content, relative, rows, scale, publish_mass);
+    }
+
+    pub fn mergeRelativeAttention(self: *const ComputeBackend, previous: RelativeAttentionState, next: RelativeAttentionState, heads: usize, queries: usize, dim: usize) !?RelativeAttentionState {
+        const launch = self.vtable.mergeRelativeAttentionF32 orelse return null;
+        const geometry = RelativeScoreRows.init(queries, 1, heads) orelse return null;
+        const width = std.math.cast(u32, dim) orelse return null;
+        if (width == 0 or width > std.math.maxInt(u32) - 31) return null;
+        _ = std.math.mul(u32, geometry.rows, width) catch return null;
+        return launch(self.ptr, previous, next, geometry.heads, geometry.queries, width);
+    }
+
     /// Unmasked token-major attention allowing the provider's qualified
     /// reduced-storage tensor-core schedule; output storage remains F32.
     pub fn scaledDotProductAttentionUnmaskedTensorCore(self: *const ComputeBackend, Q: CT, K: CT, V: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !CT {
@@ -5678,6 +5741,17 @@ pub const ComputeBackend = struct {
         const out = try @import("inference_linalg").segmentAttentionHost(allocator, q, k, v, request.ranges, request.query_positions, request.key_positions, request.window, request.queries, request.keys, request.num_heads, request.head_dim);
         defer allocator.free(out);
         return self.fromFloat32Shape(out, &.{ @intCast(request.queries), @intCast(request.num_heads * request.head_dim) });
+    }
+
+    /// Relative-position attention with the Transformer-XL shift. Inputs
+    /// are `[seq_len, heads * head_dim]`; `positions` is
+    /// `[2 * seq_len - 1, heads * head_dim]`, row `seq_len - 1 - i + j`
+    /// pairing query `i` with key `j`. Per head,
+    /// `softmax_j(scale * (q_content[i].K[j] + q_position[i].positions[seq_len-1-i+j])) V`.
+    /// Null when the backend has no fused kernel.
+    pub fn relativeShiftAttention(self: *const ComputeBackend, q_content: CT, q_position: CT, K: CT, V: CT, positions: CT, seq_len: usize, num_heads: usize, head_dim: usize, scale: f32) !?CT {
+        if (self.vtable.relativeShiftAttention) |f| return f(self.ptr, q_content, q_position, K, V, positions, seq_len, num_heads, head_dim, scale);
+        return null;
     }
 
     pub fn scaledDotProductAttentionFull(self: *const ComputeBackend, Q: CT, K: CT, V: CT, attn_bias: ?CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !?CT {
