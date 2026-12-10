@@ -17875,7 +17875,9 @@ pub const HBCIndex = struct {
                         p.rerank_artifact_distance_ns += elapsed;
                         p.rerank_distance_ns += elapsed;
                     }
-                    continue;
+                    // Non-finite distances are unresolved slots throughout
+                    // the batch. Include them in the external loader inputs.
+                    if (std.math.isFinite(distances[slot])) continue;
                 }
             }
             vector_id_storage[miss_count] = vector_id;
@@ -24228,11 +24230,15 @@ test "hbc external rerank completes saved locations before metadata fallback" {
     var idx = try HBCIndex.open(alloc, path, .{
         .dims = 2,
         .metric = .l2_squared,
-        .max_cached_vectors = 0,
+        .max_cached_vectors = 8,
     });
     defer idx.close();
     try idx.insertWithMetadata(1, &.{ 1, 0 }, "doc:located");
     try idx.insertWithMetadata(2, &.{ 0, 1 }, "doc:fallback");
+
+    idx.setRetainedVectorCacheEnabled(true);
+    _ = try idx.cacheVector(1, &.{ 1, 0 });
+    idx.invalidateVectorCache(2);
 
     const Loader = struct {
         located_calls: usize = 0,
@@ -24304,7 +24310,8 @@ test "hbc external rerank completes saved locations before metadata fallback" {
         &txn,
         &ranked,
         &.{ 0, 1 },
-        &.{ 1, 0 },
+        // Squaring the finite query coordinate overflows f32 on the cache hit.
+        &.{ 2e19, 0 },
         1,
         &distances,
         &vector_ids,
@@ -24318,6 +24325,7 @@ test "hbc external rerank completes saved locations before metadata fallback" {
         &miss_distances,
         &profile,
     ));
+    try std.testing.expectEqual(@as(u64, 1), profile.vector_cache_hits);
     try std.testing.expectEqual(@as(usize, 1), loader.located_calls);
     try std.testing.expectEqual(@as(usize, 1), loader.fallback_calls);
     try std.testing.expectEqual(@as(f32, 3), distances[0]);
