@@ -22,11 +22,15 @@ let ids = [out(), out()]
 let weights = [out(), out()]
 var seed: UInt32 = 0x1280_0008
 var total = 0
-for test in 0..<128 {
+let scales: [Float] = [1, -0.875, 0, Float.leastNormalMagnitude,
+                       Float.greatestFiniteMagnitude, Float.infinity, -Float.infinity, Float.nan]
+let cases = 192
+for test in 0..<cases {
+  let scale: Float = test < 128 ? 0.875 : scales[(test - 128) % scales.count]
   let values = x.contents().assumingMemoryBound(to: Float.self)
   for j in 0..<128 {
     seed = 1_664_525 &* seed &+ 1_013_904_223
-    switch test % 8 {
+    switch test < 128 ? test % 8 : 7 {
     case 0: values[j] = 0
     case 1: values[j] = Float((j + test) % 13 - 6)
     case 2: values[j] = (j < 8 ? 0.99999994 : 1)
@@ -43,7 +47,7 @@ for test in 0..<128 {
     let e = cb.makeComputeCommandEncoder()!
     e.setComputePipelineState(pipelines[i])
     for (j, b) in [x, ids[i], weights[i]].enumerated() { e.setBuffer(b, offset: 0, index: j) }
-    [UInt32(1), 128, 8, Float(0.875).bitPattern].withUnsafeBytes {
+    [UInt32(1), 128, 8, scale.bitPattern].withUnsafeBytes {
       e.setBytes($0.baseAddress!, length: $0.count, index: 3)
     }
     e.dispatchThreadgroups(
@@ -62,14 +66,14 @@ for test in 0..<128 {
   }
   let actualIDs = ids[1].contents().assumingMemoryBound(to: UInt32.self)
   let actualWeights = weights[1].contents().assumingMemoryBound(to: Float.self)
-  if test % 8 == 0 || test % 8 == 1 {
+  if test < 128 && (test % 8 == 0 || test % 8 == 1) {
     let expectedIDs = (0..<128).filter { test % 8 == 0 || ($0 + test) % 13 == 12 }
     for i in 0..<8 {
       precondition(actualIDs[i] == expectedIDs[i])
       precondition(abs(actualWeights[i] - 0.125) < 1e-6)
     }
   }
-  if test % 8 == 3 {
+  if test < 128 && test % 8 == 3 {
     let expectedIDs = [80, 0, 1, 2, 3, 4, 5, 6]
     for i in 0..<8 {
       precondition(actualIDs[i] == expectedIDs[i])
@@ -77,4 +81,4 @@ for test in 0..<128 {
     }
   }
 }
-print("matched \(total) output words across 128 cases")
+print("matched \(total) output words across \(cases) cases")
