@@ -26311,24 +26311,121 @@ pub const RaftApplyStore = struct {
         };
     }
 
+    pub fn nativePrimaryCreatePlanJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: metadata.TableRecord) ![]u8 {
+        try native_birth.validateTable(table);
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        const activation = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.native_primary_birth_version);
+        const authority: NativePrimaryAuthority = .{ .metadata_group_id = group, .metadata_incarnation = activation.incarnation };
+
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var key: [catalog_name_key_buffer_bytes]u8 = undefined;
+        if (try stagingGet(&txn, try native_birth.nameKey(&key, group, table.name))) |owner| {
+            if (owner.len != 8) return error.InvalidCatalogRecord;
+            const table_id = std.mem.readInt(u64, owner[0..8], .big);
+            const sealed = (try stagingGet(&txn, try native_birth.tableKey(&key, group, table_id))) orelse return error.InvalidCatalogRecord;
+            const header = try std.json.parseFromSliceLeaky(native_birth.Header, a, sealed, .{});
+            if (!std.meta.eql(header.authority, authority) or header.table.table_id != table_id)
+                return error.InvalidCatalogRecord;
+            const reserved = try std.json.Stringify.valueAlloc(a, header.table, .{});
+            const requested = try std.json.Stringify.valueAlloc(a, table, .{});
+            if (!std.mem.eql(u8, reserved, requested)) return error.CatalogAlreadyExists;
+            return std.json.Stringify.valueAlloc(alloc, native_birth.CreatePlan{ .reserved = table_id }, .{});
+        }
+        if (try stagingGet(&txn, try tableNameIndexKey(&key, group, table.name)) != null or
+            try stagingGet(&txn, try tableKeyForGroup(&key, group, table.table_id)) != null)
+            return error.CatalogAlreadyExists;
+        const fence = try self.loadTableTransitionFenceTxn(&txn, group, table.table_id);
+        if (fence.active() or fence.range_membership.count != 0 or
+            try stagingGet(&txn, try reallocationRequestKeyForGroup(&key, group)) != null)
+            return error.CatalogGenerationChanged;
+
+        var candidates: std.ArrayList(native_birth.Candidate) = .empty;
+        var nodes: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var roots: std.AutoHashMapUnmanaged(u128, void) = .empty;
+        {
+            const prefix = try listingStorePrefix(a, group);
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            var row = try cursor.seekAtOrAfter(prefix);
+            while (row) |entry| : (row = try cursor.next()) {
+                if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+                const store = try decodeStoredHeader(alloc, entry.value);
+                defer metadata_table_manager.freeStore(alloc, store);
+                const health = @import("../store_observer.zig").classifyStore(store);
+                if (health.tag == .excluded or !std.mem.eql(u8, store.role, table.placement_role) or
+                    !managed_cohort.Candidate.validUrl(store.api_url) or nodes.contains(store.node_id) or
+                    roots.contains(store.replica_root_incarnation)) continue;
+                self.requireNativeBirthRoot(&txn, authority, store) catch |err| switch (err) {
+                    error.StoreRootEnrollmentChanged => continue,
+                    else => return err,
+                };
+                try nodes.put(a, store.node_id, {});
+                try roots.put(a, store.replica_root_incarnation, {});
+                try candidates.append(a, .{
+                    .target = .{ .node_id = store.node_id, .store_id = store.store_id, .root_incarnation = store.replica_root_incarnation },
+                    .domain = .{
+                        .node_id = store.node_id,
+                        .store_id = store.store_id,
+                        .role = table.placement_role,
+                        .failure_domain = try a.dupe(u8, store.failure_domain),
+                        .priority = health.priority,
+                        .status_tag = health.tag,
+                        .available_bytes = store.available_bytes,
+                        .lease_pressure = store.lease_pressure,
+                        .read_load = store.read_load,
+                        .write_load = store.write_load,
+                    },
+                });
+            }
+        }
+        std.mem.sort(native_birth.Candidate, candidates.items, {}, struct {
+            fn lessThan(_: void, lhs: native_birth.Candidate, rhs: native_birth.Candidate) bool {
+                return lhs.target.node_id < rhs.target.node_id;
+            }
+        }.lessThan);
+        const voters = try native_birth.chooseVoters(a, table, fence.generation, candidates.items);
+        const bytes = try std.json.Stringify.valueAlloc(alloc, native_birth.CreatePlan{ .reserve = .{
+            .authority = authority,
+            .table = table,
+            .transition_generation = fence.generation,
+            .voters = voters,
+        } }, .{});
+        errdefer alloc.free(bytes);
+        if (bytes.len > native_birth.max_command_bytes) return error.CatalogCommandTooLarge;
+        return bytes;
+    }
+
+    fn requireNativeBirthRoot(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, authority: NativePrimaryAuthority, store: metadata.StoreRecord) !void {
+        const group = authority.metadata_group_id;
+        if (!store.live or store.drain_requested or store.node_id == 0 or store.store_id == 0 or
+            store.replica_root_incarnation == 0 or std.mem.allEqual(u8, &store.replica_root_public_key, 0))
+            return error.StoreRootEnrollmentChanged;
+        const enrolled = (self.storeRootEnrollmentTxn(txn, group, .{
+            .metadata_incarnation = authority.metadata_incarnation,
+            .node_id = store.node_id,
+            .store_id = store.store_id,
+            .root_incarnation = store.replica_root_incarnation,
+            .public_key = store.replica_root_public_key,
+        }) catch |err| switch (err) {
+            error.InvalidStoreRootEnrollment => return error.StoreRootEnrollmentChanged,
+            else => return err,
+        }) orelse return error.StoreRootEnrollmentChanged;
+        _ = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.StoreRootEnrollmentChanged;
+    }
+
     fn nativeBirthTargetTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, authority: NativePrimaryAuthority, target: native_birth.Target) !metadata.StoreRecord {
         const group = authority.metadata_group_id;
         var buf: [256]u8 = undefined;
         const raw = (try stagingGet(txn, try storeKeyForGroup(&buf, group, target.store_id))) orelse
             return error.StoreRootEnrollmentChanged;
         const store = try decodeStoredHeader(a, raw);
-        if (!store.live or store.drain_requested or !std.mem.eql(u8, store.role, "data") or
-            store.store_id != target.store_id or store.node_id != target.node_id or
-            store.replica_root_incarnation != target.root_incarnation)
+        if (!std.mem.eql(u8, store.role, "data") or store.store_id != target.store_id or
+            store.node_id != target.node_id or store.replica_root_incarnation != target.root_incarnation)
             return error.StoreRootEnrollmentChanged;
-        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, .{
-            .metadata_incarnation = authority.metadata_incarnation,
-            .node_id = target.node_id,
-            .store_id = target.store_id,
-            .root_incarnation = target.root_incarnation,
-            .public_key = store.replica_root_public_key,
-        })) orelse return error.StoreRootEnrollmentChanged;
-        _ = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.StoreRootEnrollmentChanged;
+        try self.requireNativeBirthRoot(txn, authority, store);
         return store;
     }
 
@@ -67017,6 +67114,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
             .replica_root_incarnation = root.root_incarnation,
             .replica_root_public_key = root.public_key,
             .role = "data",
+            .api_url = try std.fmt.allocPrint(a, "http://store-{d}.test", .{store_id}),
         } });
         const classical = try store_root_enrollment.Request.sign(identity, root.seed);
         try source.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, classical, .{}) });
@@ -67124,6 +67222,17 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectEqual(@as(usize, 0), complete.pending_groups.len);
     const accepted_plan = complete.plan orelse return error.TestUnexpectedResult;
 
+    const unenrolled = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(99));
+    try source.applyStandaloneCommand(group, .{ .register_store = .{
+        .store_id = 1,
+        .node_id = 1,
+        .reporter_incarnation = 1,
+        .replica_root_incarnation = 321,
+        .replica_root_public_key = unenrolled.public_key.toBytes(),
+        .role = "data",
+        .api_url = "http://untrusted-store.test",
+    } });
+
     var private_table = table;
     private_table.table_id = 71;
     private_table.name = "private-native";
@@ -67141,10 +67250,23 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.nativePrimaryBirthControl(group, reserve_wire, false));
     upgraded.version = topology_protocol.native_primary_birth_version;
     try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+    const create_plan_bytes = try source.nativePrimaryCreatePlanJson(a, group, private_table);
+    const create_plan = try std.json.parseFromSliceLeaky(native_birth.CreatePlan, a, create_plan_bytes, .{});
+    try std.testing.expectEqualDeep(reserve, create_plan.reserve);
+    var insufficient = private_table;
+    insufficient.desired_replica_count = 4;
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, source.nativePrimaryCreatePlanJson(a, group, insufficient));
     try source.nativePrimaryBirthControl(group, reserve_wire, false);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.nativePrimaryBirthControl(group, reserve_wire, true));
     try Apply.command(&source, a, group, 5, .{ .reserve_native_primary_table = reserve_wire });
     try source.nativePrimaryBirthControl(group, reserve_wire, true);
+    const retry_plan_bytes = try source.nativePrimaryCreatePlanJson(a, group, private_table);
+    const retry_plan = try std.json.parseFromSliceLeaky(native_birth.CreatePlan, a, retry_plan_bytes, .{});
+    try std.testing.expectEqual(private_table.table_id, retry_plan.reserved);
+    var conflict = private_table;
+    conflict.storage.primary_key_policy_id = .{ .bytes = @splat(97) };
+    try std.testing.expectError(error.CatalogAlreadyExists, source.nativePrimaryCreatePlanJson(a, group, conflict));
+
     const private_pending = try source.nativePrimaryTableReadiness(a, group, private_table.table_id);
     try std.testing.expectEqual(@as(usize, 2), private_pending.pending_groups.len);
     try std.testing.expect(private_pending.plan == null);

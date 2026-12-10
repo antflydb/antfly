@@ -1470,6 +1470,10 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
+    pub fn nativePrimaryCreatePlanJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table: @import("../metadata/table_manager.zig").TableRecord) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_create_plan = table });
+    }
+
     pub fn nativePrimaryPreparationCutJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_preparation_cut = data_group });
     }

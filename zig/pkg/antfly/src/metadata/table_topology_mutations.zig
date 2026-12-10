@@ -113,6 +113,36 @@ test "restore preserves implicit source document identity across a new physical 
     try std.testing.expectEqual(source[0].range_id, destination[0].doc_identity_range_id);
 }
 
+/// Normalize the distributed encrypted CREATE definition before any durable
+/// reservation. The returned definition owns its normalized index JSON.
+pub fn prepareNativePrimaryDefinition(alloc: std.mem.Allocator, input: @import("native_primary_birth.zig").CreateRequest) !metadata_table_manager.TableRecord {
+    if (input.definition.tablespace_name != null or input.definition.sql_native_indexes_json != null)
+        return error.InvalidCreateTableRequest;
+    const schema_json = tables_api.effectiveSchemaJson(input.definition.schema_json);
+    if (input.definition.sql_persistence != null or
+        try @import("fk_generation_publication.zig").schemaHasForeignKeys(alloc, schema_json))
+        return error.ForeignKeyGenerationPublicationRequired;
+    var table = tables_api.deriveTableRecord(input.name, input.definition);
+    try @import("native_primary_birth.zig").validateTable(table);
+    var parsed = try tables_api.parseValidatedTableSchema(alloc, schema_json);
+    defer parsed.deinit(alloc);
+    table.indexes_json = try normalizeCreateIndexes(alloc, input.name, input.definition);
+    return table;
+}
+
+fn normalizeCreateIndexes(alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) ![]u8 {
+    const indexes_json = try tables_api.expandSchemaDerivedAlgebraicIndexesAlloc(
+        alloc,
+        table_name,
+        req.indexes_json orelse tables_api.default_indexes_json,
+        tables_api.effectiveSchemaJson(req.schema_json),
+    );
+    errdefer alloc.free(indexes_json);
+    try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes_json);
+    try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, indexes_json);
+    return indexes_json;
+}
+
 pub fn create(
     svc: anytype,
     alloc: std.mem.Allocator,
@@ -134,16 +164,9 @@ pub fn create(
         if (storage.dense_embeddings == .vector_store)
             return error.VectorStoreRequiresLocalSingleShardTable;
     }
-    const expanded_indexes_json = try tables_api.expandSchemaDerivedAlgebraicIndexesAlloc(
-        alloc,
-        table_name,
-        req.indexes_json orelse tables_api.default_indexes_json,
-        tables_api.effectiveSchemaJson(req.schema_json),
-    );
+    const expanded_indexes_json = try normalizeCreateIndexes(alloc, table_name, req);
     defer alloc.free(expanded_indexes_json);
     normalized_req.indexes_json = expanded_indexes_json;
-    try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, expanded_indexes_json);
-    try managed_embedder.validateEmbeddingProducerOwnershipJson(alloc, expanded_indexes_json);
 
     // Decoder capability probes perform remote I/O. Complete them before
     // entering the catalog lane, then revalidate their term/membership token

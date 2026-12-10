@@ -5335,14 +5335,41 @@ pub fn reserveManagedCohortFiles(service: anytype, a: std.mem.Allocator, input: 
     return std.json.Stringify.valueAlloc(a, progress, .{});
 }
 
-pub fn nativePrimaryTableReadiness(service: *MetadataService, a: std.mem.Allocator, context: api_operation.RequestContext, table_id: u64) !@import("native_primary_readiness.zig").TableStatus {
+pub fn nativePrimaryTableReadiness(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, table_id: u64) !@import("native_primary_readiness.zig").TableStatus {
     if (!context.setting_admin) return error.Forbidden;
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     return store.nativePrimaryTableReadiness(a, service.metadata_group_id, table_id);
 }
 
-pub fn reserveNativePrimaryTable(service: *MetadataService, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("native_primary_birth.zig").Reserve) !void {
+/// Run the private reservation and encrypted preparation for a CREATE
+/// definition. Retries after partial admission resume the committed roster.
+pub fn prepareNativePrimaryCreate(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, request: @import("native_primary_birth.zig").CreateRequest) ![]u8 {
+    if (!input.setting_admin) return error.Forbidden;
+    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
+    var table = try @import("table_topology_mutations.zig").prepareNativePrimaryDefinition(a, request);
+    defer a.free(table.indexes_json);
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_birth_version);
+    try service.ensureLinearizableReadWithContext(context);
+    table.table_id = try service.resolveTableCreateIdentity(table.table_id);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const bytes = try store.nativePrimaryCreatePlanJson(a, service.metadata_group_id, table);
+    defer a.free(bytes);
+    var plan = try std.json.parseFromSlice(@import("native_primary_birth.zig").CreatePlan, a, bytes, .{});
+    defer plan.deinit();
+    const table_id = switch (plan.value) {
+        .reserve => |reservation| blk: {
+            try reserveNativePrimaryTable(service, a, context, reservation);
+            break :blk reservation.table.table_id;
+        },
+        .reserved => |table_id| table_id,
+    };
+    var status = try advanceNativePrimaryTable(service, a, context, table_id);
+    defer status.deinit(a);
+    return std.json.Stringify.valueAlloc(a, status, .{});
+}
+
+pub fn reserveNativePrimaryTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("native_primary_birth.zig").Reserve) !void {
     if (!context.setting_admin) return error.Forbidden;
     try context.ensureActive();
     const bytes = try std.json.Stringify.valueAlloc(a, request, .{});
@@ -5363,7 +5390,7 @@ pub fn reserveNativePrimaryTable(service: *MetadataService, a: std.mem.Allocator
 
 /// Resume preparation from committed range status. Nothing in this round
 /// publishes the table or enables a data route.
-pub fn advanceNativePrimaryTable(service: *MetadataService, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64) !@import("native_primary_readiness.zig").TableStatus {
+pub fn advanceNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64) !@import("native_primary_readiness.zig").TableStatus {
     if (!input.setting_admin) return error.Forbidden;
     const transport_mod = @import("managed_cohort_coordinator.zig");
     const context = try transport_mod.setupDeadline(input);
@@ -5394,7 +5421,7 @@ pub fn advanceNativePrimaryTable(service: *MetadataService, a: std.mem.Allocator
             const cut = preparation.snapshot();
             break :blk try collector.collectRange(a, context, transport, preparation.authority, &cut, table_id, group);
         } else blk: {
-            if (legacy_cut == null) legacy_cut = try coherentLinearizableAdminSnapshot(MetadataService, service, context);
+            if (legacy_cut == null) legacy_cut = try coherentLinearizableAdminSnapshot(@TypeOf(service.*), service, context);
             const cut = &legacy_cut.?;
             const incarnation = cut.status.metadata_incarnation orelse return error.InvalidNativePrimaryReadiness;
             break :blk try collector.collectRange(a, context, transport, .{ .metadata_group_id = service.metadata_group_id, .metadata_incarnation = incarnation }, cut, table_id, group);
@@ -5410,12 +5437,25 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expectError(error.Forbidden, advanceNativePrimaryTable(&service, std.testing.allocator, .{}, 7));
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_readiness_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .admit_native_primary = "{}" }));
     try std.testing.expectError(error.Forbidden, reserveNativePrimaryTable(&service, std.testing.allocator, .{}, undefined));
+    try std.testing.expectError(error.Forbidden, prepareNativePrimaryCreate(&service, std.testing.allocator, .{}, undefined));
+    const request: @import("native_primary_birth.zig").CreateRequest = .{
+        .name = "encrypted-docs",
+        .definition = .{ .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(41) } }, .num_shards = 2 },
+    };
+    const a = std.testing.allocator;
+    const table = try @import("table_topology_mutations.zig").prepareNativePrimaryDefinition(a, request);
+    defer a.free(table.indexes_json);
+    try std.testing.expectEqual(request.definition.storage.?.primary_key_policy_id, table.storage.primary_key_policy_id);
+    try std.testing.expectEqual(@as(u32, 2), table.min_ranges);
+    const call: @import("../system_catalog/server_call.zig").Call = .{ .prepare_native_primary_create = request };
+    try std.testing.expect(call.requiresAdministrativeGrant() and call.isMutation());
+
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_birth_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .reserve_native_primary_table = "{}" }));
 }
 
 /// Record verified native storage readiness using the normal metadata Raft
 /// path. Serving and table publication consume a separate admission decision.
-pub fn admitNativePrimary(service: *MetadataService, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("native_primary_readiness.zig").Admission) !void {
+pub fn admitNativePrimary(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("native_primary_readiness.zig").Admission) !void {
     if (!context.setting_admin) return error.Forbidden;
     try context.ensureActive();
     const bytes = try std.json.Stringify.valueAlloc(a, request, .{});

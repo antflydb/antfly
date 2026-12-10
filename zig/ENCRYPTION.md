@@ -3329,9 +3329,13 @@ placement readers cannot see these records. The coordinator and each
 recipient can read a bounded preparation cut for the requested group.
 Snapshot recovery verifies that the table name, all range claims and the
 reserved voter rosters agree with the committed reservation digest.
-Distributed table creation still needs to invoke reservation and
-preparation and atomically admit the prepared storage to the serving
-route.
+An authenticated internal catalog operation with setting authority
+normalizes a CREATE definition, selects enrolled data roots using the
+placement planner, and advances preparation. A retry of the same
+definition resumes the durable voter roster. If too few eligible stores
+have both verifier keys, the coordinator leaves the name unreserved.
+Public CREATE still needs to consume the resulting proof and atomically
+admit the prepared storage to the serving route.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

@@ -17,7 +17,7 @@
 const std = @import("std");
 const metadata = @import("api.zig");
 const records = @import("table_manager.zig");
-const placement = @import("managed_primary_placement.zig");
+const primary_placement = @import("managed_primary_placement.zig");
 const reconciler = @import("../raft/reconciler.zig");
 const protocol = @import("topology_protocol.zig");
 const readiness = @import("native_primary_readiness.zig");
@@ -34,7 +34,7 @@ pub const Target = struct {
 };
 
 pub const Reserve = struct {
-    authority: placement.Authority,
+    authority: primary_placement.Authority,
     table: records.TableRecord,
     transition_generation: u64,
     /// The ith roster owns the ith initial shard.
@@ -62,8 +62,79 @@ pub const Reserve = struct {
     }
 };
 
+pub const CreateRequest = struct {
+    name: []const u8,
+    definition: tables.CreateTableRequest,
+};
+
+pub const CreatePlan = union(enum) {
+    reserve: Reserve,
+    reserved: u64,
+};
+
+pub const Candidate = struct {
+    target: Target,
+    domain: @import("placement_planner.zig").CandidateDomain,
+};
+
+/// The placement planner operates on an isolated view of just the new groups.
+/// Keep the key policy in the durable table definition returned to Raft.
+pub fn chooseVoters(a: std.mem.Allocator, table: records.TableRecord, generation: u64, candidates: []const Candidate) ![]const []const Target {
+    if (candidates.len < table.desired_replica_count) return error.StorageOwnerAdmissionPending;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    const node_ids = try temp.alloc(u64, candidates.len);
+    const domains = try temp.alloc(@import("placement_planner.zig").CandidateDomain, candidates.len);
+    var by_node: std.AutoHashMapUnmanaged(u64, Target) = .empty;
+    for (candidates, node_ids, domains) |candidate, *node_id, *domain| {
+        try by_node.putNoClobber(temp, candidate.target.node_id, candidate.target);
+        node_id.* = candidate.target.node_id;
+        domain.* = candidate.domain;
+    }
+
+    const ranges = try tables.deriveInitialRangesForGeneration(temp, table, generation);
+    var by_group: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+    for (ranges, 0..) |range, ordinal| try by_group.putNoClobber(temp, range.group_id, ordinal);
+    var planning_table = table;
+    planning_table.storage.primary_key_policy_id = null;
+    var manager = records.TableManager.init(temp);
+    defer manager.deinit();
+    const planner = @import("placement_planner.zig").PlacementPlanner.init(temp);
+    const placements = try planner.planAllIntentsWithPrivate(&manager, node_ids, &.{}, domains, &.{}, &.{}, &.{planning_table}, ranges);
+    const counts = try temp.alloc(usize, ranges.len);
+    @memset(counts, 0);
+    const slots = try temp.alloc([]Target, ranges.len);
+    for (slots) |*roster| roster.* = try temp.alloc(Target, table.desired_replica_count);
+    for (placements) |placement| {
+        const ordinal = by_group.get(placement.record.group_id) orelse return error.InvalidCatalogRecord;
+        const target = by_node.get(placement.record.local_node_id) orelse return error.InvalidCatalogRecord;
+        if (target.store_id != placement.store_id or counts[ordinal] == slots[ordinal].len)
+            return error.InvalidCatalogRecord;
+        slots[ordinal][counts[ordinal]] = target;
+        counts[ordinal] += 1;
+    }
+
+    const voters = try a.alloc([]const Target, ranges.len);
+    errdefer a.free(voters);
+    var completed: usize = 0;
+    errdefer for (voters[0..completed]) |roster| a.free(roster);
+    for (slots, counts, voters) |roster, count, *target| {
+        if (count != roster.len) return error.StorageOwnerAdmissionPending;
+        std.mem.sort(Target, roster, {}, struct {
+            fn lessThan(_: void, lhs: Target, rhs: Target) bool {
+                return lhs.node_id < rhs.node_id;
+            }
+        }.lessThan);
+        try validateTargets(roster, table.desired_replica_count);
+        target.* = try a.dupe(Target, roster);
+        completed += 1;
+    }
+    return voters;
+}
+
 pub const Header = struct {
-    authority: placement.Authority,
+    authority: primary_placement.Authority,
     table: records.TableRecord,
     transition_generation: u64,
     reservation: readiness.Digest,
@@ -77,7 +148,7 @@ pub const Shard = struct {
 
 /// Bounded, authoritative input that a recipient fetches independently.
 pub const PreparationCut = struct {
-    authority: placement.Authority,
+    authority: primary_placement.Authority,
     epoch: u64,
     table: records.TableRecord,
     range: records.RangeRecord,
