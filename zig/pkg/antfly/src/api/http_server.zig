@@ -69686,14 +69686,15 @@ test "trusted principal replication grants are explicit scoped and round trip th
 test "index alias admission requires a current response from every routed owner" {
     const Fake = struct {
         calls: usize = 0,
-        table: metadata_table_manager.TableRecord = .{ .table_id = 1, .name = "docs", .indexes_json = "{\"text\":{\"type\":\"full_text\"}}" },
+        second: enum { missing, behind, caught_up } = .missing,
+        tables: [1]metadata_table_manager.TableRecord = .{.{ .table_id = 1, .name = "docs", .indexes_json = "{\"text\":{\"type\":\"full_text\"}}" }},
         ranges: [2]metadata_table_manager.RangeRecord = .{
             .{ .group_id = 11, .table_id = 1, .start_key = "", .end_key = "m" },
             .{ .group_id = 12, .table_id = 1, .start_key = "m", .end_key = null },
         },
         fn snapshot(ptr: *anyopaque, _: api_operation.RequestContext) !?metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return .{ .status = .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 0 }, .tables = @as(*[1]metadata_table_manager.TableRecord, @ptrCast(&self.table)), .ranges = &self.ranges, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
+            return .{ .status = .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 0 }, .tables = &self.tables, .ranges = &self.ranges, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
         }
         fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -69706,8 +69707,24 @@ test "index alias admission requires a current response from every routed owner"
             const target = control.value.object.get("alias_target").?.object;
             try std.testing.expectEqualStrings("text", target.get("name").?.string);
             try std.testing.expectEqual(@as(i64, @intCast(range.group_id)), target.get("namespace").?.object.get("shard_id").?.integer);
-            if (self.calls == 2) return null;
-            return .{ .json = try alloc.dupe(u8, "{\"indexes\":[{\"name\":\"text\",\"kind\":\"full_text\"}]}"), .version = 0 };
+            if (self.calls == 2 and self.second == .missing) return null;
+            const behind = self.calls == 2 and self.second == .behind;
+            var config = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"full_text\"}", .{});
+            defer config.deinit();
+            const identity = (try indexes_api.indexRuntimeIdentity(alloc, "text", config.value)).?;
+            const item: db_mod.types.DBIndexStats = .{
+                .name = "text",
+                .kind = .full_text,
+                .doc_count = 1,
+                .coverage_identity_ready = true,
+                .coverage_generation = identity.incarnation,
+                .coverage_config_hash = identity.config_hash,
+                .replay_applied_sequence = if (behind) 1 else 2,
+                .replay_target_sequence = 2,
+                .replay_catch_up_required = behind,
+                .backfill_active = behind,
+            };
+            return .{ .json = try std.json.Stringify.valueAlloc(alloc, .{ .source_doc_count = @as(u64, 1), .indexes = &[_]db_mod.types.DBIndexStats{item} }, .{}), .version = 0 };
         }
     };
     var fake: Fake = .{};
@@ -69716,8 +69733,18 @@ test "index alias admission requires a current response from every routed owner"
         .vtable = &.{ .status = undefined, .linearizable_snapshot = Fake.snapshot },
     }, .{ .ptr = &fake, .vtable = &.{ .lookup = Fake.lookup, .scan = undefined, .query = undefined } }, null);
     defer server.deinit();
-    try std.testing.expectError(error.IndexAliasTargetNotReady, server.indexAliasTargetResource(std.testing.allocator, fake.table, "text", .{}));
+    try std.testing.expectError(error.IndexAliasTargetNotReady, server.indexAliasTargetResource(std.testing.allocator, fake.tables[0], "text", .{}));
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    for ([_]@TypeOf(fake.second){ .behind, .caught_up }) |state| {
+        fake.calls = 0;
+        fake.second = state;
+        const resource = try server.indexAliasTargetResource(std.testing.allocator, fake.tables[0], "text", .{});
+        defer std.testing.allocator.free(resource);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, resource, .{});
+        defer parsed.deinit();
+        const milestones = parsed.value.object.get("status").?.object.get("milestones").?;
+        try std.testing.expectEqual(state == .caught_up, milestones.object.get("complete").?.object.get("reached").?.bool);
+    }
 }
 
 test "index alias admission accepts empty object fleets and fences incompatible live data stores" {

@@ -3093,7 +3093,6 @@ pub fn appendOperationEffects(
                 try validateSplitIdentity(split_state.?, start.transition_id, start.attempt_epoch, start.new_shard_id, start.split_key);
 
                 split_state.?.phase = .splitting;
-                source_delta_sequence = 0;
 
                 const original_start = try alloc.dupe(u8, byte_range.start);
                 errdefer alloc.free(original_start);
