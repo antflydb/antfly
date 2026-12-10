@@ -896,6 +896,7 @@ pub const WeightStore = struct {
     prefetch: PrefetchQueue = undefined,
     prefetch_initialized: bool = false,
     tensor_store: ?tensor_store_mod.TensorStore = null,
+    shared_qwen35_projector: ?@import("../architectures/qwen3vl_projector.zig").SharedGgufWeights = null,
     moe_num_experts: usize = 0,
     residency: ?moe_residency.SharedResidency = null,
     tier_cache: ?tier_cache_mod.SharedCache = null,
@@ -955,12 +956,19 @@ pub const WeightStore = struct {
             self.allocator.free(entry.key_ptr.*);
         }
         self.lazy_weights.deinit(self.allocator);
+        if (self.shared_qwen35_projector) |*projector| projector.deinit();
         if (self.residency) |*residency| residency.deinit();
         if (self.tensor_store) |tensor_store| tensor_store.deinit();
         if (self.tier_cache) |*tier_cache| try tier_cache.deinitAdmissionWithCleanup(current);
         self.* = undefined;
     }
 };
+
+pub fn sharedQwen35Projector(cb: *const ComputeBackend) ?*const @import("../architectures/qwen3vl_projector.zig").SharedGgufWeights {
+    if (cb.vtable != &vtable_impl) return null;
+    const compute: *const NativeCompute = @ptrCast(@alignCast(cb.ptr));
+    return if (compute.data.shared_qwen35_projector) |*projector| projector else null;
+}
 
 /// Internal wrapper: an owned or borrowed f32 slice.
 /// One dense payload owner, independent of any tensor wrapper or compute

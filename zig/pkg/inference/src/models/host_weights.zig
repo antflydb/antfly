@@ -2191,11 +2191,16 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
         }
     };
 
+    const shared_qwen35_projector = if (preparation.intent == .execute and !preparation.include_auxiliary_tensors and arch_config == .gpt and mf.hasLightOnOcr3GgufProjector())
+        try @import("../architectures/qwen3vl_projector.zig").SharedGgufWeights.load(allocator, mf.gguf_projector_path.?, &arch_config.gpt)
+    else
+        null;
     const native_data: NativeData = .{
         .allocator = allocator,
         .resident_weights = resident_weights,
         .lazy_weights = lazy_weights,
         .tensor_store = resident_store,
+        .shared_qwen35_projector = shared_qwen35_projector,
         .moe_num_experts = @intCast(moe_num_experts),
         .residency = residency,
         .tier_cache = tier_cache,

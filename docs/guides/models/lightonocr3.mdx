@@ -134,8 +134,10 @@ curl -fL "$base/mmproj-LightOnOCR-3-0.8B-F16.gguf" -o "$Q4/mmproj.gguf"
 antfly inference read "$Q4" page.png --backend native
 ```
 
-The decoder and projector together occupy 734 MB. From the repository root,
-compare Q4_K_M and BF16 on the same OCR pages with the qualification runner.
+The decoder and projector together occupy 734 MB on disk. The CPU runtime
+decodes the projector weights once per loaded model and shares them across
+requests. From the repository root, use Python 3.11 or later to compare
+Q4_K_M and BF16 on the same OCR pages with the qualification runner.
 It verifies the weights and tokenizer, then writes per-page quality and timing
 measurements to the specified directory.
 

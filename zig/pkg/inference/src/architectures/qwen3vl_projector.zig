@@ -628,9 +628,169 @@ const Config = struct {
 /// tensor for the whole multi-image request makes those identities unique,
 /// then retires transient slots before their wrappers die. Integrated Metal
 /// slots may instead retain their provider-cache-owned backing for the epoch.
+/// Immutable CPU weights owned by the loaded decoder session. Request
+/// tensors borrow these buffers for the lifetime of their session lease.
+pub const SharedGgufWeights = struct {
+    const Native = @import("../ops/native_compute.zig");
+    const Entry = struct {
+        allocator: std.mem.Allocator,
+        storage: Native.RetainedHostF32,
+        values: []f32,
+        shape: [2]i64,
+        rank: usize,
+
+        fn destroy(storage: *Native.RetainedHostF32, _: Cleanup) void {
+            const entry: *Entry = @fieldParentPtr("storage", storage);
+            entry.allocator.free(entry.values);
+            entry.allocator.destroy(entry);
+        }
+    };
+
+    allocator: std.mem.Allocator,
+    config: Config,
+    weights: std.StringHashMapUnmanaged(*Entry) = .empty,
+
+    pub fn load(allocator: std.mem.Allocator, path: []const u8, decoder: *const gpt_config.Config) !SharedGgufWeights {
+        const store = try tensor_store_mod.GgufStore.initAbsolute(allocator, path);
+        defer store.tensorStore().deinit();
+        var result = SharedGgufWeights{ .allocator = allocator, .config = try parseClipConfig(&store.parsed, decoder) };
+        errdefer result.deinit();
+        for (store.parsed.tensors) |tensor| {
+            const shape = result.shapeFor(tensor.name) orelse continue;
+            var loaded = try projector_common.loadTensorF32(store, tensor.name);
+            defer loaded.deinit();
+            const values = try allocator.alloc(f32, loaded.data.len);
+            errdefer allocator.free(values);
+            if (shape.linear and loaded.shape[0] != shape.rows) {
+                const rows: usize = @intCast(shape.rows);
+                const columns: usize = @intCast(shape.columns);
+                for (0..rows) |row| for (0..columns) |column| {
+                    values[row * columns + column] = loaded.data[column * rows + row];
+                };
+            } else {
+                @memcpy(values, loaded.data);
+            }
+            const key = try allocator.dupe(u8, tensor.name);
+            errdefer allocator.free(key);
+            const entry = try allocator.create(Entry);
+            errdefer allocator.destroy(entry);
+            entry.* = .{
+                .allocator = allocator,
+                .storage = undefined,
+                .values = values,
+                .shape = .{ shape.rows, shape.columns },
+                .rank = if (shape.columns == 0) 1 else 2,
+            };
+            try entry.storage.init(allocator, values, entry.shape[0..entry.rank], Entry.destroy);
+            const slot = try result.weights.getOrPut(allocator, key);
+            if (slot.found_existing) return error.InvalidProjectorContract;
+            slot.value_ptr.* = entry;
+        }
+        return result;
+    }
+
+    const Shape = struct { rows: i32, columns: i32 = 0, linear: bool = false };
+
+    fn shapeFor(self: *const SharedGgufWeights, name: []const u8) ?Shape {
+        const cfg = self.config;
+        const hidden: i32 = @intCast(cfg.vision_hidden);
+        const intermediate: i32 = @intCast(cfg.intermediate);
+        const merged: i32 = @intCast(cfg.mergedHidden());
+        const text: i32 = @intCast(cfg.text_hidden);
+        if (std.mem.eql(u8, name, "v.patch_embd.weight") or std.mem.eql(u8, name, "v.patch_embd.weight.1"))
+            return .{ .rows = hidden, .columns = @intCast(3 * cfg.patch_size * cfg.patch_size) };
+        if (std.mem.eql(u8, name, "v.position_embd.weight"))
+            return .{ .rows = @intCast((cfg.image_size / cfg.patch_size) * (cfg.image_size / cfg.patch_size)), .columns = hidden };
+        if (std.mem.eql(u8, name, "v.patch_embd.bias") or std.mem.eql(u8, name, "v.post_ln.weight") or std.mem.eql(u8, name, "v.post_ln.bias"))
+            return .{ .rows = hidden };
+        if (std.mem.eql(u8, name, "mm.0.weight")) return .{ .rows = merged, .columns = merged, .linear = true };
+        if (std.mem.eql(u8, name, "mm.2.weight")) return .{ .rows = text, .columns = merged, .linear = true };
+        if (std.mem.eql(u8, name, "mm.0.bias")) return .{ .rows = merged };
+        if (std.mem.eql(u8, name, "mm.2.bias")) return .{ .rows = text };
+        if (!std.mem.startsWith(u8, name, "v.blk.")) return null;
+        const layer_name = name["v.blk.".len..];
+        const dot = std.mem.indexOfScalar(u8, layer_name, '.') orelse return null;
+        const layer = std.fmt.parseInt(usize, layer_name[0..dot], 10) catch return null;
+        if (layer >= cfg.block_count) return null;
+        const component = layer_name[dot + 1 ..];
+        const specs = .{
+            .{ "ln1.weight", Shape{ .rows = hidden } },
+            .{ "ln1.bias", Shape{ .rows = hidden } },
+            .{ "ln2.weight", Shape{ .rows = hidden } },
+            .{ "ln2.bias", Shape{ .rows = hidden } },
+            .{ "attn_qkv.weight", Shape{ .rows = 3 * hidden, .columns = hidden, .linear = true } },
+            .{ "attn_qkv.bias", Shape{ .rows = 3 * hidden } },
+            .{ "attn_out.weight", Shape{ .rows = hidden, .columns = hidden, .linear = true } },
+            .{ "attn_out.bias", Shape{ .rows = hidden } },
+            .{ "ffn_up.weight", Shape{ .rows = intermediate, .columns = hidden, .linear = true } },
+            .{ "ffn_up.bias", Shape{ .rows = intermediate } },
+            .{ "ffn_down.weight", Shape{ .rows = hidden, .columns = intermediate, .linear = true } },
+            .{ "ffn_down.bias", Shape{ .rows = hidden } },
+        };
+        inline for (specs) |spec| if (std.mem.eql(u8, component, spec[0])) return spec[1];
+        return null;
+    }
+
+    pub fn deinit(self: *SharedGgufWeights) void {
+        var entries = self.weights.iterator();
+        while (entries.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.*.storage.release(.{ .outside_execution = true });
+        }
+        self.weights.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    fn bind(self: *const SharedGgufWeights, cb: *const ComputeBackend, name: []const u8) !CT {
+        const entry = self.weights.get(name) orelse return error.MissingWeight;
+        return entry.storage.bind(cb, entry.shape[0..entry.rank]);
+    }
+
+    pub fn encode(self: *const SharedGgufWeights, cb: *const ComputeBackend, allocator: std.mem.Allocator, images: []const []const u8, limits: Limits, collect_preprocess_evidence: bool) !ProjectedImages {
+        var weights = WeightCache{ .allocator = allocator, .cb = cb, .source = .{ .shared_gguf = self } };
+        defer weights.deinit();
+        return encodeProjectedImagesFromWeightsQualified(cb, allocator, &weights, self.config, images, limits, collect_preprocess_evidence);
+    }
+};
+
+test "LightOnOCR3 shared GGUF projector reuses immutable weights and preserves vision output" {
+    const dir = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_GGUF_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Native = @import("../ops/native_compute.zig");
+    const config = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
+    const path = try std.fs.path.join(a, &.{ dir, "mmproj.gguf" });
+    defer a.free(path);
+    var shared = try SharedGgufWeights.load(a, path, &config);
+    defer shared.deinit();
+    var store = Native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    var first_compute = Native.NativeCompute.init(a, &store, null);
+    defer first_compute.deinit();
+    var second_compute = Native.NativeCompute.init(a, &store, null);
+    defer second_compute.deinit();
+    const first = first_compute.computeBackend();
+    const second = second_compute.computeBackend();
+    {
+        const left = try shared.bind(&first, "v.blk.0.attn_qkv.weight");
+        defer first.free(left);
+        const right = try shared.bind(&second, "v.blk.0.attn_qkv.weight");
+        defer second.free(right);
+        try std.testing.expectEqual(left, right);
+        try std.testing.expect((try second.hostFloat32Write(right)) == null);
+    }
+    const images: []const []const u8 = &.{@embedFile("../models/testdata/lightonocr3/invoice.png")};
+    const limits = Limits{ .min_merged_tokens = 4, .max_merged_tokens = 16 };
+    var legacy = try encodeProjectedImagesQualified(&first, a, path, images, limits, false, &config);
+    defer legacy.deinit();
+    var projected = try shared.encode(&second, a, images, limits, false);
+    defer projected.deinit();
+    try std.testing.expectEqualSlices(usize, legacy.tokens_per_image, projected.tokens_per_image);
+    try std.testing.expectEqualSlices(f32, legacy.embeddings, projected.embeddings);
+}
+
 const WeightCache = struct {
     const Source = union(enum) {
         gguf: *tensor_store_mod.GgufStore,
+        shared_gguf: *const SharedGgufWeights,
         resident: Config,
     };
 
@@ -683,6 +843,7 @@ const WeightCache = struct {
         if (self.tensors.get(key)) |tensor| return tensor;
         const tensor = switch (self.source) {
             .gguf => |store| try projector_common.loadWeightCt(self.cb, self.allocator, store, name),
+            .shared_gguf => |shared| try shared.bind(self.cb, name),
             .resident => |cfg| blk: {
                 const resident_name = try residentWeightNameAlloc(self.allocator, cfg, name);
                 defer self.allocator.free(resident_name);
@@ -694,6 +855,7 @@ const WeightCache = struct {
     }
 
     fn linear(self: *WeightCache, name: []const u8, in_dim: usize, out_dim: usize) !CT {
+        if (self.source == .shared_gguf) return self.weight(name);
         try self.cb.checkExecutionControl();
         const key = try std.fmt.allocPrint(self.allocator, "linear:{d}:{d}:{s}", .{ in_dim, out_dim, name });
         defer self.allocator.free(key);
@@ -707,10 +869,11 @@ const WeightCache = struct {
                 return self.insert(key, tensor);
             },
             .gguf => {},
+            .shared_gguf => unreachable,
         }
         const store = switch (self.source) {
             .gguf => |value| value,
-            .resident => unreachable,
+            .resident, .shared_gguf => unreachable,
         };
         if (self.cb.kind() == .metal) {
             var tensor_ref = try store.tensorStore().describeTensor(self.allocator, name);
@@ -752,6 +915,7 @@ const WeightCache = struct {
     }
 
     fn patch(self: *WeightCache, name: []const u8, cfg: Config) !CT {
+        if (self.source == .shared_gguf) return self.weight(name);
         const key = try std.fmt.allocPrint(self.allocator, "patch:{s}", .{name});
         defer self.allocator.free(key);
         if (self.tensors.get(key)) |tensor| return tensor;
@@ -788,10 +952,11 @@ const WeightCache = struct {
                 return self.insert(key, tensor);
             },
             .gguf => {},
+            .shared_gguf => unreachable,
         }
         const store = switch (self.source) {
             .gguf => |value| value,
-            .resident => unreachable,
+            .resident, .shared_gguf => unreachable,
         };
         const tensor = try loadPatchWeight(self.cb, store, name, cfg);
         errdefer self.cb.free(tensor);
@@ -806,7 +971,7 @@ const WeightCache = struct {
     /// dense projections.
     fn fullResidentPatch(self: *WeightCache) !?CT {
         switch (self.source) {
-            .gguf => return null,
+            .gguf, .shared_gguf => return null,
             .resident => {},
         }
         const key = "patch:resident-full-bf16";
@@ -817,6 +982,10 @@ const WeightCache = struct {
     }
 
     fn positionValues(self: *WeightCache, cfg: Config) ![]const f32 {
+        if (self.source == .shared_gguf) {
+            const entry = self.source.shared_gguf.weights.get("v.position_embd.weight") orelse return error.MissingWeight;
+            return entry.values;
+        }
         if (self.position_f32) |values| return values;
         const values = switch (self.source) {
             .gguf => |store| blk: {
@@ -828,6 +997,7 @@ const WeightCache = struct {
                 const tensor = try self.weight("v.position_embd.weight");
                 break :blk try self.cb.toFloat32(tensor, self.allocator);
             },
+            .shared_gguf => unreachable,
         };
         const side = cfg.image_size / cfg.patch_size;
         const expected = try std.math.mul(usize, try std.math.mul(usize, side, side), cfg.vision_hidden);
