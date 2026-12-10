@@ -1492,7 +1492,7 @@ pub const MetadataHttpClient = struct {
             // Older peers reject an unknown private Call tag before dispatch.
             // Only this exact response permits the authoritative legacy read;
             // permission, identity and ordinary validation failures stay errors.
-            400 => if ((input == .lake_source_owner_read or input == .policy_definition_read or input == .managed_checkpoint_authority or input == .native_primary_point_route or input == .native_primary_drop_target or input == .native_primary_retirement_route or input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .verify_native_primary_retirement_support or input == .published_table_listing or (input == .sql_lock_read and input.sql_lock_read.retired_connection != null) or (input == .resolve_many and input.resolve_many.include_source_epoch)) and std.mem.eql(u8, response.body, "invalid catalog request"))
+            400 => if ((input == .lake_source_owner_read or input == .policy_definition_read or input == .managed_checkpoint_authority or input == .native_primary_point_route or input == .native_primary_backup_route or input == .native_primary_drop_target or input == .native_primary_retirement_route or input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .verify_native_primary_retirement_support or input == .published_table_listing or (input == .sql_lock_read and input.sql_lock_read.retired_connection != null) or (input == .resolve_many and input.resolve_many.include_source_epoch)) and std.mem.eql(u8, response.body, "invalid catalog request"))
                 error.UnsupportedOperation
             else if ((input == .fk_generation_publication_status or input == .fk_generation_publication_decision or
                 input == .relational_index_owner_decision or
@@ -1504,7 +1504,7 @@ pub const MetadataHttpClient = struct {
                 error.InvalidCatalogName,
             404 => error.CatalogNotFound,
             403 => error.Forbidden,
-            409 => if ((input == .native_primary_preparation_cut or input == .native_primary_writer_cut) and std.mem.eql(u8, response.body, "NativePrimaryRetired"))
+            409 => if ((input == .native_primary_preparation_cut or input == .native_primary_writer_cut or input == .native_primary_backup_route) and std.mem.eql(u8, response.body, "NativePrimaryRetired"))
                 error.NativePrimaryRetired
             else if ((input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .store_root_enrollment_status or input == .store_root_pq_pins or input == .managed_checkpoint_authority or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
@@ -1528,7 +1528,7 @@ pub const MetadataHttpClient = struct {
                 error.CatalogGenerationChanged,
             413 => error.CatalogCommandTooLarge,
             426 => error.TableTopologyProtocolUpgradeRequired,
-            503 => if (input == .native_primary_drain_scope and std.mem.eql(u8, response.body, "StorageOwnerAdmissionPending"))
+            503 => if ((input == .native_primary_drain_scope or input == .native_primary_backup_route) and std.mem.eql(u8, response.body, "StorageOwnerAdmissionPending"))
                 error.StorageOwnerAdmissionPending
             else if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending")) error.CatalogPublicationProofPending else error.NotLeader,
             else => error.RemoteUnavailable,
@@ -5933,7 +5933,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .drain_native_primary_table => @import("native_primary_birth.zig").Retirement.DrainProgress.max_encoded_bytes,
         .native_primary_retirement_route => @import("native_primary_birth.zig").Retirement.Route.max_encoded_bytes,
         .native_primary_drain_scope => @import("native_primary_birth.zig").Retirement.DrainScope.max_encoded_bytes,
-        .native_primary_point_route => @import("native_primary_birth.zig").PointRoute.max_encoded_bytes,
+        .native_primary_point_route, .native_primary_backup_route => @import("native_primary_birth.zig").PointRoute.max_encoded_bytes,
         .managed_file_provision_ticket => @import("managed_table_file.zig").max_ticket_bytes,
         .managed_raft_bootstrap_ticket => @import("managed_table_file.zig").max_bootstrap_ticket_bytes,
         .start_managed_checkpoint_policy => @import("managed_checkpoint_rollout.zig").StartResult.max_wire_bytes,

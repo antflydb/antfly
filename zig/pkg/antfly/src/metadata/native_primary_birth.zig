@@ -538,6 +538,18 @@ pub const PointRouteRequest = struct {
     }
 };
 
+pub const BackupRouteRequest = struct {
+    table: []const u8,
+    publication: Publication,
+    data_group: u64,
+
+    pub fn validate(self: BackupRouteRequest) !void {
+        try tables.validateInternalTableMutationName(self.table);
+        try self.publication.validate();
+        if (self.data_group == 0) return error.InvalidNativePrimaryReadiness;
+    }
+};
+
 pub const PointRoute = struct {
     publication: Publication,
     authority: primary_placement.Authority,

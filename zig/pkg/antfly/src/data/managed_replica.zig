@@ -1098,6 +1098,7 @@ pub const Replica = struct {
         bounds: ByteRange,
         schema: local.api_local_tables.ParsedTableSchema,
         retirement: ?NativeRetirement = null,
+        document_position: ?OrderedApplyReceipt = null,
 
         const frame = "AFNW1";
         const frame_bytes = frame.len + @sizeOf(native_readiness.Digest);
@@ -1352,6 +1353,7 @@ pub const Replica = struct {
         if (!std.mem.eql(u64, conf.voters, voters) or conf.learners.len != 0 or conf.learners_next.len != 0 or
             conf.voters_outgoing.len != 0 or conf.auto_leave) return error.InvalidNativePrimaryReadiness;
         const retirement = try replica.recoverNativeRetirement(a, group, plan.digest);
+        const document_position = if (retirement == null) try replica.recoverNativeDocumentPosition(a, group, plan.digest) else null;
         replica.native_writer = .{
             .alloc = a,
             .handle = owner,
@@ -1361,6 +1363,7 @@ pub const Replica = struct {
             .bounds = .{ .start = start, .end = end },
             .schema = schema,
             .retirement = retirement,
+            .document_position = document_position,
         };
         return replica;
     }
@@ -1409,6 +1412,28 @@ pub const Replica = struct {
         if (command != .retirement or !std.meta.eql(command.retirement, receipt.intent)) return error.InvalidManagedApplyIdentity;
     }
 
+    /// Recover the last effective document position from the published apply
+    /// prefix. Only the trailing no-ops need to be walked on an active owner.
+    fn recoverNativeDocumentPosition(self: *Replica, a: std.mem.Allocator, group: u64, plan: native_readiness.Digest) !?OrderedApplyReceipt {
+        const projected = (try self.projection.latestBatch(group)) orelse return null;
+        const entries = self.wal.store.entries_state.items;
+        if (projected.commit_index > entries.len) return error.InvalidManagedApplyIdentity;
+        var index = projected.commit_index;
+        while (index != 0) : (index -= 1) {
+            const entry = entries[@intCast(index - 1)];
+            if (entry.index != index or entry.term == 0 or entry.entry_type != .normal)
+                return error.InvalidManagedApplyIdentity;
+            if (entry.data.len == 0) continue;
+            _ = try NativeWriter.batchPayload(entry.data, plan);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(entry.data, &digest, .{});
+            var marker = NativeWriter.digest_frame[0..NativeWriter.digest_frame.len].* ++ digest;
+            try self.verifyNativeProjection(a, group, .{ .term = entry.term, .index = index, .data = &marker });
+            return .{ .term = entry.term, .index = index };
+        }
+        return null;
+    }
+
     /// Call while the owning Raft worker is serialized. A caller returning a
     /// retirement receipt must also observe the exact durable apply position.
     pub fn nativeRetirement(self: *const Replica) ?NativeRetirement {
@@ -1432,7 +1457,7 @@ pub const Replica = struct {
 
     pub const NativeDocument = @import("../api/native_point_operations.zig").Row;
 
-    pub fn requireNativeDocumentPoint(self: *const Replica, route: native_birth.PointRoute, table: []const u8, key: []const u8) !void {
+    pub fn requireNativeDocumentRange(self: *const Replica, route: native_birth.PointRoute, table: []const u8) !void {
         const writer = if (self.native_writer) |*value| value else return error.StorageOwnerAdmissionPending;
         const placement = self.placement;
         if (!std.meta.eql(placement.authority, route.authority) or placement.namespace.table_id != route.publication.table_id or
@@ -1440,7 +1465,29 @@ pub const Replica = struct {
             !std.mem.eql(u8, writer.table, table) or !std.crypto.timing_safe.eql(native_readiness.Digest, writer.plan.digest, route.plan))
             return error.CatalogGenerationChanged;
         if (writer.schema.storage_mode != .document) return error.UnsupportedOperation;
+    }
+
+    pub fn requireNativeDocumentPoint(self: *const Replica, route: native_birth.PointRoute, table: []const u8, key: []const u8) !void {
+        try self.requireNativeDocumentRange(route, table);
+        const writer = &self.native_writer.?;
         if (!writer.bounds.contains(key) or !std.unicode.utf8ValidateSlice(key)) return error.InvalidCatalogMutation;
+    }
+
+    /// The Raft host calls under its progress lock after certifying the cut.
+    pub fn nativeBackupDocumentPosition(self: *const Replica, applied_index: u64) !?OrderedApplyReceipt {
+        const writer = if (self.native_writer) |*value| value else return error.StorageOwnerAdmissionPending;
+        if (writer.retirement != null) return error.NativePrimaryRetired;
+        if (writer.document_position) |position| {
+            if (position.index > applied_index) return error.InvalidManagedApplyIdentity;
+        }
+        return writer.document_position;
+    }
+
+    /// Keep the mount borrowed while the kernel checks the selected receipt
+    /// and exports the pinned transaction without the Raft progress lock.
+    pub fn exportNativeArchive(self: *const Replica, args: *const kernel_abi.NativePrimaryBackupRequest) !void {
+        const writer = if (self.native_writer) |*value| value else return error.StorageOwnerAdmissionPending;
+        try kernel_errors.statusToError(kernel_abi.antfly_native_primary_backup_afe(writer.handle, args));
     }
 
     pub fn validateNativeDocumentBatch(self: *const Replica, a: std.mem.Allocator, route: native_birth.PointRoute, table: []const u8, request: local.storage_db_types.BatchRequest) !void {
@@ -2988,17 +3035,18 @@ pub const Replica = struct {
         // A committed fence must stop admissions even if applying the
         // preceding data or publishing the projection needs a retry.
         writer.retirement = retirement;
-        var wrote = false;
+        var document_position: ?OrderedApplyReceipt = null;
         for (entries) |entry| {
             if (retirement) |receipt| if (entry.index >= receipt.index) break;
             if (entry.data.len == 0 or entry.index <= applied) continue;
             try writer.apply(try writer.payload(entry.data), entry.term, entry.index);
-            wrote = true;
+            document_position = .{ .term = entry.term, .index = entry.index };
         }
         // The primary persists each row and its ordered receipt atomically.
         // Publish the apply watermark only after the primary is durable.
-        if (wrote) try writer.sync();
+        if (document_position != null) try writer.sync();
         try self.applyProjection(.{ .group_id = batch.group_id, .commit_index = batch.commit_index, .entries_bytes = projection_bytes });
+        if (document_position) |position| writer.document_position = position;
     }
 
     fn verifyNativeProjection(self: *Replica, a: std.mem.Allocator, group: u64, entry: raft.Entry) !void {
@@ -3423,6 +3471,7 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
             .storage_context = context,
         }, authority, &cut);
         defer interrupted.deinit();
+        try std.testing.expectEqual(OrderedApplyReceipt{ .term = term, .index = index }, (try interrupted.nativeBackupDocumentPosition(index)).?);
         const body = try interrupted.encodeNativeProposal(a, .{ .transforms = &.{.{
             .key = doc_key,
             .operations = &.{.{ .op = .inc, .path = "counter", .value_json = "1" }},
@@ -3448,6 +3497,7 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
             if ((try host.replica.projection.latestBatch(31)).?.commit_index == next_index) break;
         }
         try std.testing.expectEqual(next_index, (try host.replica.projection.latestBatch(31)).?.commit_index);
+        try std.testing.expectEqual(OrderedApplyReceipt{ .term = term, .index = next_index }, (try host.replica.nativeBackupDocumentPosition(next_index)).?);
         const body = try host.replica.encodeNativeProposal(a, req);
         defer a.free(body);
         const entries = try state_machine.encodeCommittedEntries(a, &.{.{ .index = index, .term = term, .entry_type = .normal, .data = body }});

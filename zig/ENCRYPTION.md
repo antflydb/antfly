@@ -3496,17 +3496,19 @@ runs passed with the same server binary.
 [Packaged lifecycle test](e2e/antfly/test_managed_enrollment.py)
 
 The native storage owner can export one shard directly to an authenticated
-AFE file under a supplied wrapping keyring. The export checks the shard
-namespace and exact document apply receipt in the same pinned read
-transaction used for the portable inventory and payload. The archive
-writer publishes the completed file atomically. The Raft recovery test
-reopens an archive after apply replay and verifies the recovered row.
-Stale receipts and expired requests leave the destination unpublished.
-The public backup
-coordinator still needs to qualify and retain range cuts, record their
-coverage in the repository manifest, and restore them into newly
-admitted owners. Cross-range batches, policy-aware mutations, search,
-and typed relational serving remain open.
+AFE file under a supplied wrapping keyring. The data server resolves the
+exact table publication and group from a linearizable metadata read.
+The local data leader waits for a quorum-confirmed, durable applied
+prefix and selects its last document receipt. The export checks the
+shard namespace and that receipt in the same pinned read transaction
+used for the portable inventory and payload. If a newer document write
+lands before that transaction opens, the attempt fails without
+publishing the destination. Once pinned, the export streams outside the
+Raft progress lock and publishes the completed file atomically. The
+public backup coordinator still needs to collect and retain the full
+set of range cuts, publish repository manifests, and restore the shards
+into newly admitted owners. Cross-range batches, policy-aware
+mutations, search, and typed relational serving remain open.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

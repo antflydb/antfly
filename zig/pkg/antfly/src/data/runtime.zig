@@ -5496,6 +5496,11 @@ test "native primary startup sweep mounts only a locally prepared admitted range
                     try std.testing.expectEqualStrings("accounts", lookup.table);
                     return std.json.Stringify.valueAlloc(allocator, self.route, .{});
                 },
+                .native_primary_backup_route => |lookup| {
+                    try std.testing.expectEqualStrings("accounts", lookup.table);
+                    try std.testing.expectEqual(@as(u64, group), lookup.data_group);
+                    return std.json.Stringify.valueAlloc(allocator, self.route, .{});
+                },
                 .native_primary_retirement_route => |selected| {
                     try std.testing.expectEqual(@as(u64, group), selected);
                     return std.json.Stringify.valueAlloc(allocator, self.retirement_route, .{});
@@ -5729,6 +5734,33 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     defer replaced.deinit();
     try std.testing.expectEqual(@as(u64, 200), replaced.value.balance);
 
+    try tmp.dir.writeFile(io, .{ .sub_path = "archive-keyring.json", .data =
+        \\{"active":"archive","keys":[{"id":"archive","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const wrapping = try std.fs.path.join(a, &.{ root, "archive-keyring.json" });
+    defer a.free(wrapping);
+    const archive = try std.fs.path.join(a, &.{ root, "qualified.afe" });
+    defer a.free(archive);
+    const destination: ManagedRaftRanges.NativeBackupDestination = .{
+        .backup_id = "qualified-native-shard",
+        .path = archive,
+        .wrapping_keyring_path = wrapping,
+    };
+    const request_backup: native_birth.BackupRouteRequest = .{
+        .table = cut.table.name,
+        .publication = route.publication,
+        .data_group = group,
+    };
+    var stale_backup = request_backup;
+    stale_backup.publication.mount_plan[0] ^= 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, DataServer.exportNativePrimaryBackup(&ranges, source, a, authority, stale_backup, receipt.index, destination, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "qualified.afe", .{}));
+    const backup = try DataServer.exportNativePrimaryBackup(&ranges, source, a, authority, request_backup, receipt.index, destination, .{});
+    try std.testing.expect(backup.barrier.applied_index >= receipt.index);
+    try std.testing.expectEqual(receipt.term, backup.document.?.term);
+    try std.testing.expectEqual(receipt.index, backup.document.?.index);
+    try tmp.dir.access(io, "qualified.afe", .{});
+
     // Even a caller still holding the published route cannot serve a new
     // read, complete an older barrier, or submit writes after retirement.
     var stale_read = try ranges.beginNativePointRead(route, cut.table.name, "new", receipt.index);
@@ -5763,6 +5795,7 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     try std.testing.expectEqual(fenced, applied_proof.binding.fence);
     try std.testing.expect(!std.mem.eql(u8, &support.receipts[0].ed25519, &applied_proof.receipts[0].ed25519));
     try std.testing.expectError(error.NativePrimaryRetired, ranges.qualifyNativePointRead(route, cut.table.name, "new", &stale_read));
+    try std.testing.expectError(error.NativePrimaryRetired, DataServer.exportNativePrimaryBackup(&ranges, source, a, authority, request_backup, receipt.index, destination, .{}));
     try std.testing.expectError(error.NativePrimaryRetired, DataServer.readNativePrimaryPoint(&ranges, source, a, authority, lookup, .{}));
     try std.testing.expectError(error.NativePrimaryRetired, DataServer.writeNativePrimaryPoint(&ranges, source, a, authority, mutation, .{}));
     request.placement.plan[0] ^= 1;
@@ -6560,11 +6593,18 @@ pub const ManagedRaftRanges = struct {
     const NativePointRoute = @import("../metadata/native_primary_birth.zig").PointRoute;
 
     fn beginNativePointRead(self: *ManagedRaftRanges, route: NativePointRoute, table: []const u8, key: []const u8, minimum_index: u64) !ReadRequest {
+        return self.beginNativeRead(route, table, key, minimum_index);
+    }
+
+    fn beginNativeRead(self: *ManagedRaftRanges, route: NativePointRoute, table: []const u8, key: ?[]const u8, minimum_index: u64) !ReadRequest {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.native_mounts.get(route.group_id) orelse return error.ReadUnavailable;
         if (mount.host.replica.nativeRetirement() != null) return error.NativePrimaryRetired;
-        try mount.host.replica.requireNativeDocumentPoint(route, table, key);
+        if (key) |point|
+            try mount.host.replica.requireNativeDocumentPoint(route, table, point)
+        else
+            try mount.host.replica.requireNativeDocumentRange(route, table);
         if (!mount.host.raft.host.isLocalLeader(route.group_id)) return error.NotLeader;
         return self.beginHostRead(mount.host, route.group_id, mount.owner_epoch, @max(minimum_index, route.mounted.index));
     }
@@ -6658,6 +6698,77 @@ pub const ManagedRaftRanges = struct {
             if (try self.qualifyNativePointRead(route, table, key, &pending)) |mount| {
                 defer self.releaseNativeMount(mount);
                 return mount.host.replica.lookupNativeDocument(a, key);
+            }
+            try self.io.sleep(.fromMilliseconds(2), .awake);
+        }
+        return error.ReadUnavailable;
+    }
+
+    pub const NativeBackupDestination = struct {
+        backup_id: []const u8,
+        path: []const u8,
+        wrapping_keyring_path: []const u8,
+    };
+
+    pub const NativeBackupCut = struct {
+        barrier: antfly.raft.ReadSafetyBarrier.FrozenProof,
+        document: ?@import("antfly_local_sources").storage_db_types.OrderedApplyReceipt,
+    };
+
+    const QualifiedNativeBackup = struct {
+        mount: *NativeRaftMount,
+        cut: NativeBackupCut,
+    };
+
+    fn qualifyNativeBackup(self: *ManagedRaftRanges, route: NativePointRoute, table: []const u8, pending: *ReadRequest) !?QualifiedNativeBackup {
+        if (pending.completed or pending.token.group_id != route.group_id) return error.ReadUnavailable;
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.native_mounts.get(route.group_id) orelse return error.NotLeader;
+        const replica = &mount.host.replica;
+        if (replica.nativeRetirement() != null) return error.NativePrimaryRetired;
+        try replica.requireNativeDocumentRange(route, table);
+        const barrier = (try self.qualifyHostRead(mount.host, mount.owner_epoch, pending)) orelse return null;
+        if (!try replica.wal.ensureDurablyAppliedThrough(barrier.term, barrier.applied_index)) return null;
+        const document = try replica.nativeBackupDocumentPosition(barrier.applied_index);
+        pending.completed = true;
+        mount.borrowers += 1;
+        return .{ .mount = mount, .cut = .{ .barrier = barrier, .document = document } };
+    }
+
+    /// The caller supplies a route from the authoritative catalog and a
+    /// server-local destination. The returned cut describes the exported rows.
+    pub fn exportNativeBackup(self: *ManagedRaftRanges, route: NativePointRoute, table: []const u8, minimum_index: u64, destination: NativeBackupDestination, input: antfly.public_api.operation.RequestContext) !NativeBackupCut {
+        const context = try input.platformDeadline();
+        const timeout = @import("../api/native_point_operations.zig").timeout_ms;
+        const budget = @min((try context.remainingTimeoutMs()) orelse timeout, timeout);
+        const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, budget) * std.time.ns_per_ms;
+        var pending = try self.beginNativeRead(route, table, null, minimum_index);
+        defer self.cancelRead(pending);
+        while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
+            try context.ensureActive();
+            if (try self.qualifyNativeBackup(route, table, &pending)) |qualified| {
+                defer self.releaseNativeMount(qualified.mount);
+                try context.ensureActive();
+                const Callback = struct {
+                    fn cancelled(ptr: ?*anyopaque) callconv(.c) u8 {
+                        const token: *const @import("antfly_cancellation").CancellationToken = @ptrCast(@alignCast(ptr.?));
+                        return @intFromBool(token.isCancelled());
+                    }
+                };
+                const document = qualified.cut.document;
+                try qualified.mount.host.replica.exportNativeArchive(&.{
+                    .table_name = .fromSlice(table),
+                    .backup_id = .fromSlice(destination.backup_id),
+                    .output_path = .fromSlice(destination.path),
+                    .wrapping_keyring_path = .fromSlice(destination.wrapping_keyring_path),
+                    .document_term = if (document) |receipt| receipt.term else 0,
+                    .document_index = if (document) |receipt| receipt.index else 0,
+                    .execution_deadline_ns = context.deadline_ns orelse std.math.maxInt(u64),
+                    .cancellation_ctx = @ptrCast(@constCast(&context.cancellation)),
+                    .cancellation_fn = Callback.cancelled,
+                });
+                return qualified.cut;
             }
             try self.io.sleep(.fromMilliseconds(2), .awake);
         }
@@ -11816,6 +11927,30 @@ pub const DataServer = struct {
         const parsed = try resolveNativePrimaryPoint(source, a, authority, request.lookup, request.expected, context);
         defer parsed.deinit();
         return ranges.readNativePoint(a, parsed.value.?, request.lookup.table, key, request.minimum_index, context);
+    }
+
+    /// Export on the data leader using an authoritative range route. Local
+    /// destination paths come from the backup worker that owns the repository.
+    pub fn backupNativePrimaryRange(self: *DataServer, a: std.mem.Allocator, request: @import("../metadata/native_primary_birth.zig").BackupRouteRequest, minimum_index: u64, destination: ManagedRaftRanges.NativeBackupDestination, context: antfly.public_api.operation.RequestContext) !ManagedRaftRanges.NativeBackupCut {
+        if (!self.store_registration_confirmed) return error.ReadUnavailable;
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        const identity = try self.schemaRecoveryIdentity();
+        return exportNativePrimaryBackup(ranges, self.status_source, a, .{ .metadata_group_id = identity.metadata_group_id, .metadata_incarnation = identity.metadata_incarnation }, request, minimum_index, destination, context);
+    }
+
+    fn exportNativePrimaryBackup(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, request: @import("../metadata/native_primary_birth.zig").BackupRouteRequest, minimum_index: u64, destination: ManagedRaftRanges.NativeBackupDestination, context: antfly.public_api.operation.RequestContext) !ManagedRaftRanges.NativeBackupCut {
+        const Route = @import("../metadata/native_primary_birth.zig").PointRoute;
+        try request.validate();
+        try context.ensureActive();
+        const bytes = try source.systemCatalog(a, context, .{ .native_primary_backup_route = request });
+        defer a.free(bytes);
+        if (bytes.len > Route.max_encoded_bytes) return error.CatalogCommandTooLarge;
+        const parsed = try std.json.parseFromSlice(?Route, a, bytes, .{});
+        defer parsed.deinit();
+        const route = parsed.value orelse return error.ReadUnavailable;
+        if (!std.meta.eql(route.authority, authority) or !std.meta.eql(route.publication, request.publication) or route.group_id != request.data_group)
+            return error.CatalogGenerationChanged;
+        return ranges.exportNativeBackup(route, request.table, minimum_index, destination, context);
     }
 
     fn nativePointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/native_point_operations.zig").WriteRequest, context: antfly.public_api.operation.RequestContext) !@import("../api/native_point_operations.zig").WriteReceipt {

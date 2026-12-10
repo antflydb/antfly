@@ -27462,6 +27462,26 @@ pub const RaftApplyStore = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const route = try self.nativePrimaryPointRouteTxn(arena.allocator(), &txn, group, request.table, row_key);
+        return encodeNativePrimaryRoute(alloc, route);
+    }
+
+    pub fn nativePrimaryBackupRouteJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: native_birth.BackupRouteRequest) ![]u8 {
+        try request.validate();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const header = (try nativePrimaryHeaderByNameTxn(a, &txn, group, request.table)) orelse return encodeNativePrimaryRoute(alloc, null);
+        const publication = (try nativePrimaryPublicationTxn(&txn, group, header)) orelse return encodeNativePrimaryRoute(alloc, null);
+        if (!std.meta.eql(publication, request.publication)) return error.CatalogGenerationChanged;
+        _ = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.native_primary_publication_version);
+        if (try nativePrimaryRetirementTxn(&txn, group, publication)) return error.NativePrimaryRetired;
+        const current = try self.nativePrimaryAdmittedRouteTxn(a, &txn, group, header, publication, request.data_group);
+        return encodeNativePrimaryRoute(alloc, current.point);
+    }
+
+    fn encodeNativePrimaryRoute(alloc: std.mem.Allocator, route: ?native_birth.PointRoute) ![]u8 {
         const bytes = try std.json.Stringify.valueAlloc(alloc, route, .{});
         errdefer alloc.free(bytes);
         if (bytes.len > native_birth.PointRoute.max_encoded_bytes) return error.CatalogCommandTooLarge;
@@ -68603,6 +68623,10 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         try std.testing.expectEqual(binding.position, route.mounted);
         try std.testing.expectEqualSlices(u8, if (expected_group == first_private_group) &private_plan.digest else &second_plan.digest, &route.plan);
         try std.testing.expectEqual(nodes.len, route.endpoints.len);
+        var backup_lookup: native_birth.BackupRouteRequest = .{ .table = private_table.name, .publication = publication, .data_group = expected_group };
+        try std.testing.expectEqualStrings(route_bytes, try source.nativePrimaryBackupRouteJson(a, group, backup_lookup));
+        backup_lookup.publication.mount_plan[0] ^= 1;
+        try std.testing.expectError(error.CatalogGenerationChanged, source.nativePrimaryBackupRouteJson(a, group, backup_lookup));
     }
     // The ordinary catalog still cannot open or allocate a parallel owner.
     {
@@ -68729,6 +68753,11 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectError(error.NativePrimaryRetired, source.nativePrimaryPublicationControl(group, publication, false));
     try std.testing.expectEqualStrings("null", try source.nativePrimaryPointRouteJson(a, group, low));
     try std.testing.expectEqualStrings("null", try source.nativePrimaryPointRouteJson(a, group, high));
+    try std.testing.expectError(error.NativePrimaryRetired, source.nativePrimaryBackupRouteJson(a, group, .{
+        .table = private_table.name,
+        .publication = publication,
+        .data_group = first_private_group,
+    }));
     try std.testing.expectEqual(publication, (try source.nativePrimaryDropTarget(a, group, private_table.name)).?);
     const retiring_low = try source.nativePrimaryRetirementRouteJson(a, group, first_private_group);
     const retiring_high = try source.nativePrimaryRetirementRouteJson(a, group, second_group);
