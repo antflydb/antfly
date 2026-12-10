@@ -442,7 +442,10 @@ could alter the remaining milliseconds sent on the metadata HTTP request
 during exact replay. The maintenance lookup now takes its budget from the
 shared API executor. Group-source, graph cleanup, context maintenance,
 and LEANN reads carry the Raft executor clock through admission. Context
-route lookups start their deadlines on the catalog clock.
+route lookups start their deadlines on the catalog clock. Context maintenance
+uses the background clock to expire its cached declaration check. Replicated
+split and merge integrity transfers use the Raft clock for their bounded work
+slices.
 
 The policy callback now receives the original routing budget and converts
 once at the catalog boundary. When request and catalog share a clock, the

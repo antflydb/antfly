@@ -8724,7 +8724,7 @@ pub const DataServer = struct {
         // every group's topology (clearing dependents a removal or a restart
         // left behind) and drains what they staged.
         if (!self.context_sweep_needed) {
-            const any = self.context_host.?.anyContextSources(self.alloc, platform_time.monotonicNs(), std.time.ns_per_s) catch true;
+            const any = self.context_host.?.anyContextSources(self.alloc, self.backgroundMonotonicNs(), std.time.ns_per_s) catch true;
             if (!any) return;
             self.context_sweep_needed = true;
         }
@@ -8740,7 +8740,7 @@ pub const DataServer = struct {
                 return;
             };
             if (self.context_maintenance_sweep.cursor == 1) {
-                self.context_idle_sweep = !(self.context_host.?.anyContextSources(self.alloc, platform_time.monotonicNs(), std.time.ns_per_s) catch true);
+                self.context_idle_sweep = !(self.context_host.?.anyContextSources(self.alloc, self.backgroundMonotonicNs(), std.time.ns_per_s) catch true);
             }
             if (self.data_raft) |raft| {
                 lockAtomic(&self.data_raft_mutex);
@@ -22647,9 +22647,9 @@ pub const DataServer = struct {
         // begin checkpoint is idempotent, and makes a later completion marker
         // impossible to apply without the corresponding bootstrap identity.
         if (integrity_manifest) |manifest| {
-            const deadline = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms;
+            const deadline = self.dataRaftMonotonicNs() +| 250 * std.time.ns_per_ms;
             for (0..32) |slice| {
-                if (slice != 0 and platform_time.monotonicNs() >= deadline) return error.TransitionOperationBusy;
+                if (slice != 0 and self.dataRaftMonotonicNs() >= deadline) return error.TransitionOperationBusy;
                 try self.requireReplicatedTransitionActionActive(source_group_id);
                 phase = "destination integrity transfer progress";
                 var progress = try self.readRelationalTopologyValue(IntegrityHandoff.Progress, work_alloc, destination_group_id, table_contract.table_name, transition_id, attempt_epoch, "handoff_progress");
@@ -22827,9 +22827,9 @@ pub const DataServer = struct {
         defer receipt.deinit();
         const fence = receipt.value orelse return error.IntegrityTopologyFenceMissing;
         if (fence.role != .split_source or fence.transition_id != transition_id or fence.attempt != attempt or fence.peer_group_id != destination_id) return error.IntegrityTopologyChanged;
-        const deadline = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms;
+        const deadline = self.dataRaftMonotonicNs() +| 250 * std.time.ns_per_ms;
         for (0..32) |slice| {
-            if (slice != 0 and platform_time.monotonicNs() >= deadline) return error.TransitionOperationBusy;
+            if (slice != 0 and self.dataRaftMonotonicNs() >= deadline) return error.TransitionOperationBusy;
             try self.requireReplicatedTransitionActionActive(source_id);
             var progress = try self.readRelationalTopologyValue(?IntegrityHandoff.PruneProgress, self.alloc, source_id, contract.table_name, transition_id, attempt, "prune_progress");
             defer progress.deinit();
@@ -24343,9 +24343,9 @@ pub const DataServer = struct {
             try self.proposeRaftBatchGroup(self.alloc, receiver_group_id, contract.table_name, .{ .relational_topology = .{ .action = .transfer, .fence = destination_fence, .transfer = .{ .begin = value } } }, .{ .discovery = .cached });
             break :blk value;
         };
-        const deadline = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms;
+        const deadline = self.dataRaftMonotonicNs() +| 250 * std.time.ns_per_ms;
         for (0..32) |slice| {
-            if (slice != 0 and platform_time.monotonicNs() >= deadline) return error.TransitionOperationBusy;
+            if (slice != 0 and self.dataRaftMonotonicNs() >= deadline) return error.TransitionOperationBusy;
             try self.requireReplicatedTransitionActionActive(donor_group_id);
             var progress = try self.readRelationalTopologyValue(IntegrityHandoff.Progress, self.alloc, receiver_group_id, contract.table_name, transition_id, 1, "handoff_progress");
             defer progress.deinit();
@@ -24409,9 +24409,9 @@ pub const DataServer = struct {
                     var manifest = try self.readRelationalTopologyValue(?IntegrityHandoff.Manifest, self.alloc, owner, contract.table_name, transition, 1, "handoff_manifest");
                     defer manifest.deinit();
                     if (manifest.value != null) {
-                        const deadline = platform_time.monotonicNs() +| 250 * std.time.ns_per_ms;
+                        const deadline = self.dataRaftMonotonicNs() +| 250 * std.time.ns_per_ms;
                         for (0..32) |slice| {
-                            if (slice != 0 and platform_time.monotonicNs() >= deadline) return error.TransitionOperationBusy;
+                            if (slice != 0 and self.dataRaftMonotonicNs() >= deadline) return error.TransitionOperationBusy;
                             var progress = try self.readRelationalTopologyValue(?IntegrityHandoff.PruneProgress, self.alloc, owner, contract.table_name, transition, 1, "prune_progress");
                             defer progress.deinit();
                             if (progress.value) |value| if (value.complete and value.fence.eql(fence)) break;
