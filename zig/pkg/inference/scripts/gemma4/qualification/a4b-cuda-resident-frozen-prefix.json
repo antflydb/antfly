@@ -386,5 +386,208 @@
       ],
       "input_relative_l2": 0.00626165761
     }
+  },
+  "selective_package": {
+    "sha256": "3c4cef55b19bfd320fa5604690257e3172a9c640581642e0813b6aae9f64f8b2",
+    "recipe_870_512": {
+      "options": {
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "1392",
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+        "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+        "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+        "ANTFLY_INFERENCE_CUDA_F32_ROUTER_PREFILL": "1",
+        "ANTFLY_INFERENCE_CUDA_Q4_0_TC_HMMA_PREFILL": "0",
+        "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "tc-shapes",
+        "ANTFLY_INFERENCE_CUDA_PACKED_DENSE_Q4_MIRROR_UPLOAD": "1",
+        "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "global"
+      },
+      "arguments": [
+        "--backend",
+        "cuda",
+        "--raw-prompt",
+        "--ignore-eos",
+        "--cache-dtype",
+        "f16",
+        "--temperature",
+        "0",
+        "--print-prompt-token-ids",
+        "--print-token-ids",
+        "--print-timing",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "36864",
+        "--host-budget-mb",
+        "32768",
+        "--a4b-scratch-reserve-mb",
+        "512",
+        "--a4b-load-workers",
+        "8",
+        "--a4b-load-staging-mb",
+        "128",
+        "--prefill-chunk-size",
+        "1024"
+      ]
+    },
+    "capacity_rule": "Round prompt length plus requested output up to a multiple of 16.",
+    "screen": [
+      {
+        "name": "selective",
+        "cap": 32,
+        "prefix": 32,
+        "prefill_ms": 480,
+        "decode_ms": 498,
+        "fresh_s": 10.330613445024937
+      },
+      {
+        "name": "selective-flash",
+        "cap": 32,
+        "prefix": 32,
+        "prefill_ms": 467,
+        "decode_ms": 495,
+        "fresh_s": 3.7923460262827575
+      },
+      {
+        "name": "selective-flash-warp",
+        "cap": 32,
+        "prefix": 32,
+        "prefill_ms": 462,
+        "decode_ms": 502,
+        "fresh_s": 3.83207632182166
+      },
+      {
+        "name": "control",
+        "cap": 32,
+        "prefix": 32,
+        "prefill_ms": 488,
+        "decode_ms": 570,
+        "fresh_s": 3.870250920765102
+      },
+      {
+        "name": "selective-flash-repeat",
+        "cap": 32,
+        "prefix": 32,
+        "prefill_ms": 461,
+        "decode_ms": 498,
+        "fresh_s": 3.819726051297039
+      },
+      {
+        "name": "selective-flash",
+        "cap": 128,
+        "prefix": 128,
+        "prefill_ms": 463,
+        "decode_ms": 1724,
+        "fresh_s": 4.955612036865205
+      },
+      {
+        "name": "selective-flash",
+        "cap": 512,
+        "prefix": 512,
+        "prefill_ms": 514,
+        "decode_ms": 6976,
+        "fresh_s": 11.023627413902432
+      }
+    ],
+    "layer0_without_global_flash": {
+      "ff0-0": {
+        "selective_sha256": "acd30a1fe9a03117979ed96df62eea18a95b401c55234c9574df6e15e618cf3a",
+        "matches_ordinary": true
+      },
+      "ff1-0": {
+        "selective_sha256": "cb962e0f893d34334a2c37277100f7d1b92f21e5b1589f247ca7fecf155f0720",
+        "matches_ordinary": true
+      },
+      "ff1-1": {
+        "selective_sha256": "699c1558b17ea2edf1b9611fdc2b28e93d007877495e1e87a26e871dfec1968e",
+        "matches_ordinary": true
+      },
+      "ff2-0": {
+        "selective_sha256": "292edb48ff6200c72cb20c213055dc32e4b04df50aa48d380d64f6dea4069d4c",
+        "matches_ordinary": true
+      },
+      "ff3-0": {
+        "selective_sha256": "e490e175f91e9fc76cf91850dc3761fe946a02c427f68f0422d1da1078dc5b3b",
+        "matches_ordinary": true
+      },
+      "ff3-1": {
+        "selective_sha256": "f6517f118ca89b939095a41d0bf1ca6c0d5c7087995d9c5d5aa5e0fef13e2213",
+        "matches_ordinary": true
+      },
+      "norm0": {
+        "selective_sha256": "c3a829596bcabde7648597a40ee3d70f1f9c40b540802da1b52b9fddf06f1faa",
+        "matches_ordinary": true
+      },
+      "norm1": {
+        "selective_sha256": "977b1cb22903fe394c21e120e534bcbdb7fd3e48ac584ae4f363d2e10101d553",
+        "matches_ordinary": true
+      },
+      "rope0": {
+        "selective_sha256": "b22b327c8c73bc02bea59d27e10538151bf60862e5e52571e36247753813a7a0",
+        "matches_ordinary": true
+      },
+      "rope1": {
+        "selective_sha256": "bd29deae5a4bfb9542820334e28e857bbc58e91fc17a63c24e58a6ef699fbd40",
+        "matches_ordinary": true
+      }
+    },
+    "fixed_history_pairs": [
+      {
+        "arm": "native",
+        "cap": 512,
+        "prefill_ms": 467,
+        "decode_ms": 7065,
+        "fresh_s": 10.469862723723054,
+        "competing_pids": [],
+        "exact_history": true
+      },
+      {
+        "arm": "pinned",
+        "cap": 512,
+        "prefill_ms": 561.3,
+        "decode_ms": 6856.01,
+        "fresh_s": 10.98700922774151,
+        "competing_pids": [],
+        "exact_history": true
+      },
+      {
+        "arm": "native",
+        "cap": 128,
+        "prefill_ms": 469,
+        "decode_ms": 1748,
+        "fresh_s": 5.198930345941335,
+        "competing_pids": [],
+        "exact_history": true
+      },
+      {
+        "arm": "pinned",
+        "cap": 128,
+        "prefill_ms": 455.09,
+        "decode_ms": 1681.37,
+        "fresh_s": 5.03393075382337,
+        "competing_pids": [],
+        "exact_history": true
+      },
+      {
+        "arm": "native",
+        "cap": 16,
+        "prefill_ms": 468,
+        "decode_ms": 219,
+        "fresh_s": 3.5072440677322447,
+        "competing_pids": [],
+        "exact_history": true
+      },
+      {
+        "arm": "pinned",
+        "cap": 16,
+        "prefill_ms": 439.7,
+        "decode_ms": 211.9,
+        "fresh_s": 4.176099143922329,
+        "competing_pids": [],
+        "exact_history": true
+      }
+    ],
+    "timing_scope": "One fresh-process pair per cap on a warm file cache. GPU process list monitored. Other host CPU activity uncontrolled."
   }
 }
