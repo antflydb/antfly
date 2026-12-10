@@ -4640,6 +4640,29 @@ test "namespace reassignment initializes an empty owner's live directory atomica
     try validateStoreAlloc(alloc, &store);
 }
 
+test "identity namespace reassignment upgrades the legacy header at the same identity" {
+    const alloc = std.testing.allocator;
+    var backend = @import("../mem_backend.zig").Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{}));
+    defer store.close();
+    const namespace: Namespace = .{ .table_id = 11, .shard_id = 22 };
+    var encoded: [24]u8 = undefined;
+    encodeNamespace(&encoded, namespace);
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(&internal_keys.identity_namespace_key, encoded[0..16]);
+        try txn.put(&internal_keys.identity_live_directory_manifest_key, internal_keys.identity_live_directory_manifest_value);
+        try txn.commit();
+    }
+    try std.testing.expectEqualDeep(namespace, (try loadNamespaceFromStore(&store)).?);
+    try reassignNamespaceAlloc(alloc, &store, namespace);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    try std.testing.expectEqualSlices(u8, &encoded, try probe.get(&internal_keys.identity_namespace_key));
+}
+
 test "controlled live primary scans cancel within each phase and recover without leaks" {
     const mem_backend = @import("../mem_backend.zig");
     var checked_allocator = try @import("antfly_platform").allocator.CheckedTestAllocator.init();
