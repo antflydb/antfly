@@ -6342,8 +6342,14 @@ pub const IndexManager = struct {
     /// gate after rebuild. No-op when there are no algebraic indexes, no schema,
     /// or the capability fingerprint is unchanged.
     pub fn reloadAlgebraicSchemaConfigs(self: *IndexManager, schema_json: []const u8) !void {
+        return self.reloadAlgebraicSchemaConfigsMode(schema_json, false);
+    }
+
+    pub fn reloadAlgebraicSchemaConfigsMode(self: *IndexManager, schema_json: []const u8, try_catalog: bool) !void {
         if (schema_json.len == 0) return;
-        self.catalog_mutex.lockExclusive();
+        if (try_catalog) {
+            if (!self.catalog_mutex.tryLockExclusive()) return error.WriterLocked;
+        } else self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
         var changed = false;
         for (self.algebraic_indexes.items) |*entry| {

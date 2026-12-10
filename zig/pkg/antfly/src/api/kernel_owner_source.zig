@@ -4175,7 +4175,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             return err;
         };
         if (configured == null) self.noteWholeCatalogReconciled(lease.entry, target_index_name, result.state);
-        const advance_repair = advance_index_repair and result.restore_repair_pending == 0;
+        const advance_repair = advance_index_repair and result.state != .busy and result.restore_repair_pending == 0;
         if (advance_repair and configured == null) {
             const owned_target = if (target_index_name) |target| try self.alloc.dupe(u8, target) else null;
             lock(&self.mutex.state);
