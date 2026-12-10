@@ -1,0 +1,98 @@
+{
+  "wolfspider": {
+    "workload": "3750 prompt tokens, 128 generated tokens, resident Q4_0, F16 KV, chunk 896. All runs matched all 128 frozen IDs for their prompt.",
+    "variants": {
+      "off": "ordinary split attention",
+      "fixed": "fixed HD512 / 32 split stage",
+      "combo": "fixed stage and four-SIMD-group Q4 FFN down"
+    },
+    "decode_ms": {
+      "entry-alternate-combo-a.json": 1456,
+      "entry-alternate-combo-b.json": 1482,
+      "entry-alternate-off-a.json": 1502,
+      "entry-alternate-off-b.json": 1497,
+      "entry-original-combo-a.json": 1513,
+      "entry-original-combo-b.json": 1512,
+      "entry-original-fixed-a.json": 1510,
+      "entry-original-fixed-b.json": 1470,
+      "entry-original-off-a.json": 1527,
+      "entry-original-off-b.json": 1465
+    },
+    "dispatch_check": "A separate four-output-token frozen CLI run recorded 15 dispatches of antfly_paged_gqa_f16_hd512_split32 across three decode steps."
+  },
+  "stinkbug": {
+    "workload": "870 prompt tokens, 32 output tokens. Filenames encode run index and requested chunk size. Zero uses the default. routes runs explicitly enable long-prefill and GPU routing.",
+    "prefill_ms": {
+      "0-0.json": 922,
+      "1-448.json": 2653,
+      "2-768.json": 2610,
+      "3-864.json": 2365,
+      "4-0.json": 923,
+      "routes-0-0.json": 920,
+      "routes-1-448.json": 1810,
+      "routes-2-768.json": 1859,
+      "routes-3-864.json": 1781,
+      "routes-4-870.json": 921,
+      "routes-5-896.json": 955,
+      "routes-6-0.json": 925
+    },
+    "history": "The default, 870 and 896 preserved the 32 frozen IDs. Each 448, 768 and 864 trial diverged."
+  },
+  "relay": {
+    "scope": "Transport calibration with 16 activation frames and three runs per coordinator. Each frame checked byte for byte. Stinkbug coordinator excluded because tailnet SSH policy rejected its worker connection.",
+    "decode_seconds": {
+      "ordinary": [
+        {
+          "coordinator": "caller",
+          "seconds": 0.45609695800000005
+        },
+        {
+          "coordinator": "spiderbeetle",
+          "seconds": 0.197539042
+        },
+        {
+          "coordinator": "spiderbeetle",
+          "seconds": 0.277834334
+        },
+        {
+          "coordinator": "caller",
+          "seconds": 0.425463917
+        },
+        {
+          "coordinator": "caller",
+          "seconds": 0.46495495899999995
+        },
+        {
+          "coordinator": "spiderbeetle",
+          "seconds": 0.502529041
+        }
+      ],
+      "coalesced": [
+        {
+          "coordinator": "caller",
+          "seconds": 0.364493958
+        },
+        {
+          "coordinator": "spiderbeetle",
+          "seconds": 0.30555066599999997
+        },
+        {
+          "coordinator": "spiderbeetle",
+          "seconds": 0.21617750000000002
+        },
+        {
+          "coordinator": "caller",
+          "seconds": 0.4149117499999999
+        },
+        {
+          "coordinator": "caller",
+          "seconds": 0.451498083
+        },
+        {
+          "coordinator": "spiderbeetle",
+          "seconds": 0.29808633400000006
+        }
+      ]
+    }
+  }
+}
