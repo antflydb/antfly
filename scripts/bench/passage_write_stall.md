@@ -291,3 +291,30 @@ Serving query 1976 (arrival 200) in the `ccbac02b20` replay spent 7.881 s acquir
 The predecessor binary was stripped. Matching instruction windows around its return addresses to function sections in the corresponding storage archive identified `PlatformSparseCompactionRuntime.runOnce` at offset 56 and `PlatformTextMergeRuntime.runOnceTask` at offset 148. The trial used the ordinary shared-apply path for filtered dense queries. Its controller did not enable `ANTFLY_EXPERIMENT_QUERY_SNAPSHOT`.
 
 The regression in `antfly-cold-split-test` holds one foreground reader, runs idle sparse maintenance, and requires a second reader to enter without releasing the first. A companion test builds a real sparse index up to the background compaction threshold and checks that discovery admits a task at the threshold. Background discovery borrows shared admission and counts at most one candidate cohort per root type per index. A positive result is rechecked during exclusive task capture. Publication and mandatory retirement retain their existing fences.
+
+### Replacement convergence with a foreground reader
+
+Two 128-row diagnostics used the retained VM corpus and ReleaseFast revision `4d95aa999b` (SHA-256 `df7bb0bf916a74f1cfbebac6be7d687b4441620913fc36d0808e1b5c593cb1da`). The full schedule on that revision stopped after preflight because the harness lacked its frozen eligibility file. Both diagnostics used the same disposable copy. The server acknowledged each batch once with HTTP 201 and `sync_level=write`.
+
+After the first batch and a restart, the last acknowledged document matched its page, tenant and body. The 10.834-second sample from the start of the verification probe reported 1,095,808 indexed rows and applied and target sequences of 8561. A tenant-filtered dense search using that row's embedding exceeded its 60-second client deadline.
+
+For the second batch, one client continuously queried the replacement index. The batch acknowledged in 559 ms. The first status sample 45 ms later still showed the old target. At 10.100 s after acknowledgment, the target had advanced to 8562 and the applied sequence was still 8561. At 20.213 s, while the reader was active, both sequences were 8562 and the indexed count had increased by exactly 128 to 1,095,936. The reader recorded 30 requests, two failures, and zero tenant-scope violations. After it drained, a tenant-filtered top-100 search returned the last acknowledged vector at rank one in 20.151 s.
+
+The three longest completed server-side dense searches in the second diagnostic spent 41.109, 33.003 and 20.106 s between kernel query entry and return. Each went from the initial read gate to kernel entry in under 0.2 ms. This isolates the delay to the database query path in those searches. One other search entered the kernel without a recorded return. The trace also recorded 93 publication attempts declined for outstanding owner leases on the queried group. The applied sequence nevertheless caught up during the trial.
+
+On a further restart, dense queries filtered by tenant and document ID found the previously indexed control and both batches' final passages. The unwritten control returned no hits. This establishes visibility of those acknowledged vectors. The broad-query timeout and the 20.151-second success remain part of the latency evidence. These short diagnostics test convergence for two batches; the 128-batch schedule exercises sustained ingestion.
+
+### Matched replay after sparse maintenance admission and concurrent checkpoint fixes
+
+ReleaseFast v0.3.x commit `b853ec9614` (SHA-256 `abc380d982546efe5df82a01e534f5c5bb7ff361af7db61e375f7c948be5a9d9`) ran on the 4-vCPU, 8-GiB VM after compilation finished. The acknowledged control returned 200 and all 256 absent-document probes returned 404.
+
+| Phase | Scheduled | Successful | Skipped at eight in flight | Timeouts | Successful p95 / p99 / max |
+|---|---:|---:|---:|---:|---|
+| Serving only from cold start | 408 | 214 | 194 | 0 | 25.803 / 47.727 / 50.063 s |
+| During writes after the serving phase | 88 | 88 | 0 | 0 | 1.107 / 1.395 / 1.395 s |
+
+The 128 batches acknowledged 16,384 rows in 58.209 s (281.47 rows/s). The first batch took 189 ms and write p95/p99/max were 0.994/1.702/1.863 s. All 30,200 returned hits passed the scope check. All 15 common successful arrivals across phases had identical order. Against `ccbac02b20`, order matched for all 48 common successes in serving only and all 45 during writes. The write phase starts with a warmed serving index and its duration varies with write throughput.
+
+After restart, the listener opened at 1.073 s. The first correct catalog, filtered dense and last acknowledged document responses arrived at 1.791, 1.857 and 1.971 s. A subsequent missing-ID probe returned 404 at 2.021 s. At the 15.144 s observation of the post-restart quiet probe, replacement applied and target sequences were both 8688, with 1,112,064 indexed rows and no pending publication. The last acknowledged vector ranked first in a tenant-filtered top-100 search (1.685 s) and in a tenant-and-ID search (52 ms). Two tenant credentials each retrieved the expected owned document. A cross-tenant lookup and an absent lookup both returned 404.
+
+The 50.063 s cold request spent 16.541 s resolving reranking metadata, 9.726 s expanding children, 7.383 s loading reranking artifacts and 4.468 s projecting hits. Its DB admission wait rounded to zero. A separate 23.943 s cold request waited 6.131 s for DB access and spent 15.154 s loading reranking artifacts. Device-wide mean read service plus queue time was 36.11 ms in serving only and 3.26 ms during writes. Those measurements include concurrent recovery. This replay resolves the earlier sustained-write and catch-up failures on this corpus. The cold tail and skipped arrivals remain material, and the comparison cannot assign the end-to-end improvement to any single change.
