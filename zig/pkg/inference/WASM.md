@@ -514,6 +514,17 @@ Client-side speech-to-text.
 
 **Tests:** `web/test-whisper-wasm.mjs` checks real encoder and multi-row decoder output and buffer capacity. The browser test in `ts/packages/web/test/browser/whisper-runtime.test.mjs` checks real speech on both backends.
 
+### Parakeet Transcription
+Client-side speech-to-text with NVIDIA Parakeet (FastConformer encoder with a CTC or TDT head), sharing `src/architectures/parakeet.zig` with the native CLI.
+
+**WASM exports:** `parakeet_abi_version` (1), `parakeet_create` (config, processor and tokenizer JSON), `parakeet_register_tensor` (one tensor: name, outer-first int64 shape, GGML type id, bytes), `parakeet_finalize`, `parakeet_transcribe` (mono f32 PCM at any sample rate into a UTF-8 buffer), `parakeet_last_stats` (encoder frames, tokens, audio seconds) and `parakeet_unload`. Registration accepts F32, F16, BF16, Q8_0, Q4_0 and Q4_K.
+
+**Weights:** `model.safetensors` (F32) or a `model.<FORMAT>.gguf` variant written by `antfly-inference-dev quantize <dir> --target gguf --format f16|q8_0|q4_0|q4_k`. Variants keep the Hugging Face tensor names, so one loader serves every precision.
+
+**JS API:** `web/runtime/parakeet-session.js` parses either header, streams one tensor at a time through a byte-range reader (`blobReader(file)` in the browser), then `transcribeParakeet()` returns text and stats. Peak memory is the model plus one tensor. While a model loads, `src/web/weight_pool.zig` packs weight payloads into 64 MiB blocks, because the wasm allocator rounds each large allocation plus its header up to a power of two and the encoder's power-of-two matrices would otherwise take twice their size. The TDT 0.6B v3 model runs in about 470 MB of wasm32 memory as Q4_0 and 1.5 GB as F16; F32 (2.5 GB of weights) exceeds the 2 GiB wasm32 limit and needs the wasm64 module (3.4 GB, Node 24). The module has no host clock, so callers time `parakeet_transcribe` themselves.
+
+**Tests:** `PARAKEET_MODEL=<hf-dir> [PARAKEET_MEMORY_MODEL=wasm64] node web/test-parakeet-wasm.mjs [--weights model.Q4_0.gguf] [--json] audio.wav...`.
+
 ### CLAP Audio Embeddings
 Audio+text multimodal search in the browser.
 
@@ -859,6 +870,7 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `web/test-rerank-wasm.mjs` | E2E test: BERT tokenization + reranking |
 | `web/test-clip-wasm.mjs` | E2E test: CLIP text/image embedding + cosine similarity |
 | `web/test-whisper-wasm.mjs` | Real-weight Whisper encoder, decoder capacity, and cached-logit parity |
+| `web/test-parakeet-wasm.mjs` | Real-weight Parakeet streaming load and transcription of WAV files |
 | `web/test-clap-wasm.mjs` | E2E test: CLAP text/audio embedding + cosine similarity |
 | `web/test-florence-wasm.mjs` | E2E test: Florence-2 encoder + decoder + greedy decode loop |
 | `web/test-gpt-wasm.mjs` | E2E test: GPT-2 model load + forward pass + multi-step greedy generation |
@@ -910,6 +922,8 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `whisper_decode` | Whisper decoder (hidden + token IDs → logits for all decoder rows), with output capacity |
 | `audio_whisper_mel_interleaved` | Interleaved PCM → Whisper log-mel spectrogram |
 | `audio_whisper_mel_size` | Max mel output buffer size |
+| `parakeet_create` / `parakeet_register_tensor` / `parakeet_finalize` | Create a Parakeet model and stream its tensors in |
+| `parakeet_transcribe` | Mono PCM → UTF-8 transcript |
 | `load_model_clap` | Load CLAP model from SafeTensors |
 | `clap_embed_text` | CLAP text encoder → text embeddings |
 | `clap_embed_audio` | CLAP audio encoder → audio embeddings |

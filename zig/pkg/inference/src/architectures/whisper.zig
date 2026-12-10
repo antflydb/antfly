@@ -293,9 +293,8 @@ fn encoderForwardOutput(
             cb.free(proj.v);
         }
         profile.mark(cb, "qkv");
-        // Non-causal attention over all encoder rows; the vision variant
-        // selects the flash kernel for head_dim 64 on Metal.
-        const attn_out = try cb.scaledDotProductAttentionQwen3VlVision(proj.q, proj.k, proj.v, batch, enc_time, num_heads, head_dim);
+        // The shared unmasked route can use Metal flash for 64-wide heads.
+        const attn_out = try cb.scaledDotProductAttentionUnmaskedTensorCore(proj.q, proj.k, proj.v, batch, enc_time, num_heads, head_dim);
         defer cb.free(attn_out);
         profile.mark(cb, "attention");
         const projected = try w.o.apply(cb, attn_out, total, d_model, d_model);
