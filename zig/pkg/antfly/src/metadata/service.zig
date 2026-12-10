@@ -4590,6 +4590,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         .publish_native_primary_routes => return metadata_topology_protocol.native_primary_publication_version,
         .begin_native_primary_retirement => return metadata_topology_protocol.native_primary_retirement_version,
         .confirm_native_primary_fenced_range => return metadata_topology_protocol.native_primary_fenced_range_version,
+        .confirm_native_primary_drained_store => return metadata_topology_protocol.native_primary_drain_receipt_version,
         .reserve_native_primary_table => return metadata_topology_protocol.native_primary_birth_version,
         .apply_managed_table_file => |bytes| {
             const parsed = std.json.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
@@ -5679,9 +5680,8 @@ pub fn advanceNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, in
     return store.nativePrimaryRetirementProgressJson(a, group, publication) catch return error.MetadataMutationOutcomeUnknown;
 }
 
-/// Ask every physical owner to close the exact assignment selected by
-/// metadata. Return unresolved roots so the caller can retry independently
-/// of range fencing. A drain reply counts only after enrollment verification.
+/// Ask only unresolved physical roots to close the exact assignment.
+/// Return a fresh read of stores still missing a committed acknowledgement.
 pub fn drainNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) ![]u8 {
     if (!input.setting_admin) return error.Forbidden;
     const birth = @import("native_primary_birth.zig");
@@ -5696,7 +5696,9 @@ pub fn drainNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: ap
     if (bytes.len > birth.max_cut_bytes) return error.CatalogCommandTooLarge;
     const endpoints = try std.json.parseFromSlice([]const birth.PointRoute.Endpoint, a, bytes, .{});
     defer endpoints.deinit();
-    if (endpoints.value.len == 0) return error.InvalidCatalogRecord;
+    if (endpoints.value.len == 0)
+        return std.json.Stringify.valueAlloc(a, birth.Retirement.DrainProgress{ .publication = publication, .pending_targets = &.{} }, .{});
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_drain_receipt_version);
 
     var local: ?CohortHttp = null;
     defer if (local) |*executor| executor.deinit();
@@ -5707,26 +5709,47 @@ pub fn drainNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: ap
     };
     var nonce: [32]u8 = undefined;
     try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
-    const pending = try a.alloc(birth.Target, endpoints.value.len);
-    defer a.free(pending);
-    var remaining: usize = 0;
     for (endpoints.value) |endpoint| {
-        const verified = verified: {
-            const uri = endpoint.api_url orelse break :verified false;
-            context.ensureActive() catch break :verified false;
-            const request: birth.Retirement.DrainRequest = .{ .publication = publication, .target = endpoint.target, .nonce = nonce };
-            context.markSQLSubmission();
-            const receipt = transport.drainNativePrimary(a, context, uri, request) catch break :verified false;
-            service.ensureLinearizableReadWithContext(context) catch break :verified false;
-            store.verifyNativePrimaryDrainProof(a, group, .{ .request = request, .receipt = receipt }) catch break :verified false;
-            break :verified true;
-        };
-        if (!verified) {
-            pending[remaining] = endpoint.target;
-            remaining += 1;
-        }
+        const uri = endpoint.api_url orelse continue;
+        context.ensureActive() catch break;
+        const request: birth.Retirement.DrainRequest = .{ .publication = publication, .target = endpoint.target, .nonce = nonce };
+        context.markSQLSubmission();
+        const receipt = transport.drainNativePrimary(a, context, uri, request) catch continue;
+        const encoded = try std.json.Stringify.valueAlloc(a, birth.Retirement.DrainProof{ .request = request, .receipt = receipt }, .{});
+        defer a.free(encoded);
+        confirmNativePrimaryDrainedStore(service, context, encoded) catch continue;
     }
-    return std.json.Stringify.valueAlloc(a, birth.Retirement.DrainProgress{ .publication = publication, .pending_targets = pending[0..remaining] }, .{});
+
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    const remaining = store.nativePrimaryDrainEndpointsJson(a, group, publication) catch return error.MetadataMutationOutcomeUnknown;
+    defer a.free(remaining);
+    const unresolved = try std.json.parseFromSlice([]const birth.PointRoute.Endpoint, a, remaining, .{});
+    defer unresolved.deinit();
+    const pending = try a.alloc(birth.Target, unresolved.value.len);
+    defer a.free(pending);
+    for (pending, unresolved.value) |*target, endpoint| target.* = endpoint.target;
+    return std.json.Stringify.valueAlloc(a, birth.Retirement.DrainProgress{ .publication = publication, .pending_targets = pending }, .{});
+}
+
+fn confirmNativePrimaryDrainedStore(service: anytype, context: api_operation.RequestContext, encoded: []const u8) !void {
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const group = service.metadata_group_id;
+    const proposal = blk: {
+        service.lockCatalogMutation();
+        defer service.unlockCatalogMutation();
+        if (store.nativePrimaryDrainedStoreControl(group, encoded, true)) |_| {
+            return;
+        } else |err| switch (err) {
+            error.MetadataMutationOutcomeUnknown => {},
+            else => return err,
+        }
+        try store.nativePrimaryDrainedStoreControl(group, encoded, false);
+        break :blk try proposeCatalogWithContext(service, context, .{ .confirm_native_primary_drained_store = encoded });
+    };
+    try service.waitForTransitionAppliedWithContext(proposal, context);
+    try service.ensureLinearizableReadWithContext(context);
+    try store.nativePrimaryDrainedStoreControl(group, encoded, true);
 }
 
 test "native primary preparation coordinator requires setting authority" {

@@ -3202,8 +3202,11 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.nativePrimaryDrainEndpointsJson(a, group_id, serving) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
-                .verify_native_primary_drain_proof => |proof| {
-                    handle.store.verifyNativePrimaryDrainProof(a, group_id, proof) catch |err| break :blk storageOwnerStatusFromError(err);
+                .native_primary_drained_store_control => |control| {
+                    handle.store.nativePrimaryDrainedStoreControl(group_id, control.bytes, control.observe) catch |err| {
+                        if (err == error.MetadataMutationOutcomeUnknown) break :blk metadataProjectionJson(alloc, out_json, false);
+                        break :blk storageOwnerStatusFromError(err);
+                    };
                     break :blk metadataProjectionJson(alloc, out_json, true);
                 },
                 .native_primary_drain_scope => |drain| {

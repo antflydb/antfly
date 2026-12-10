@@ -291,12 +291,101 @@ pub const Retirement = struct {
         }
     };
 
+    /// Independent of request challenges and key generations so an exact
+    /// store acknowledgement can be observed across retries and rotation.
+    pub const DrainCoverage = struct {
+        hash: Sha384,
+        count: u32 = 0,
+
+        pub fn init(authority: primary_placement.Authority, publication: Publication, target: Target) DrainCoverage {
+            var hash = Sha384.init(.{});
+            hash.update("antfly/native-primary-retirement/drain-coverage/v1\x00");
+            hash.update(&Retirement.intent(authority, publication));
+            var identity: [32]u8 = undefined;
+            std.mem.writeInt(u64, identity[0..8], target.node_id, .big);
+            std.mem.writeInt(u64, identity[8..16], target.store_id, .big);
+            std.mem.writeInt(u128, identity[16..32], target.root_incarnation, .big);
+            hash.update(&identity);
+            return .{ .hash = hash };
+        }
+
+        pub fn add(self: *DrainCoverage, record: FencedRange) void {
+            self.hash.update(&record.encode());
+            self.count += 1;
+        }
+
+        pub fn digest(self: DrainCoverage) readiness.Digest {
+            var hash = self.hash;
+            var count: [4]u8 = undefined;
+            std.mem.writeInt(u32, &count, self.count, .big);
+            hash.update(&count);
+            return hash.finalResult();
+        }
+    };
+
+    pub const DrainedStore = struct {
+        table_id: u64,
+        target: Target,
+        intent: [32]u8,
+        coverage: readiness.Digest,
+
+        pub const encoded_size = 120;
+
+        pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+            return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_drained_store:{d}:", .{group});
+        }
+
+        pub fn key(buf: []u8, group: u64, table_id: u64, store_id: u64) ![]const u8 {
+            return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_drained_store:{d}:{d}:{d}", .{ group, table_id, store_id });
+        }
+
+        pub fn encode(self: DrainedStore) [encoded_size]u8 {
+            var bytes: [encoded_size]u8 = undefined;
+            std.mem.writeInt(u64, bytes[0..8], self.table_id, .big);
+            std.mem.writeInt(u64, bytes[8..16], self.target.node_id, .big);
+            std.mem.writeInt(u64, bytes[16..24], self.target.store_id, .big);
+            std.mem.writeInt(u128, bytes[24..40], self.target.root_incarnation, .big);
+            bytes[40..72].* = self.intent;
+            bytes[72..120].* = self.coverage;
+            return bytes;
+        }
+
+        pub fn decode(bytes: []const u8) !DrainedStore {
+            if (bytes.len != encoded_size) return error.InvalidCatalogRecord;
+            const record: DrainedStore = .{
+                .table_id = std.mem.readInt(u64, bytes[0..8], .big),
+                .target = .{
+                    .node_id = std.mem.readInt(u64, bytes[8..16], .big),
+                    .store_id = std.mem.readInt(u64, bytes[16..24], .big),
+                    .root_incarnation = std.mem.readInt(u128, bytes[24..40], .big),
+                },
+                .intent = bytes[40..72].*,
+                .coverage = bytes[72..120].*,
+            };
+            validateTargets(&.{record.target}, 1) catch return error.InvalidCatalogRecord;
+            if (record.table_id == 0 or std.mem.allEqual(u8, &record.intent, 0) or std.mem.allEqual(u8, &record.coverage, 0))
+                return error.InvalidCatalogRecord;
+            return record;
+        }
+    };
+
     pub const DrainScope = struct {
         authority: primary_placement.Authority,
         request: DrainRequest,
         ranges: []const FencedRange,
 
         pub const max_encoded_bytes = 1536 + 640 * protocol.max_initial_ranges;
+
+        pub fn drainedStore(self: DrainScope) DrainedStore {
+            var coverage = DrainCoverage.init(self.authority, self.request.publication, self.request.target);
+            for (self.ranges) |record| coverage.add(record);
+            return .{
+                .table_id = self.request.publication.table_id,
+                .target = self.request.target,
+                .intent = Retirement.intent(self.authority, self.request.publication),
+                .coverage = coverage.digest(),
+            };
+        }
 
         /// Bind the receipt to this physical root and the exact ordered set
         /// of durable fence records selected by metadata for that root.
@@ -321,6 +410,18 @@ pub const Retirement = struct {
     pub const DrainProof = struct {
         request: DrainRequest,
         receipt: readiness.Receipt,
+
+        pub const max_encoded_bytes = DrainRequest.max_encoded_bytes + readiness.max_receipt_bytes + 128;
+
+        pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(DrainProof) {
+            if (bytes.len == 0 or bytes.len > max_encoded_bytes) return error.CatalogCommandTooLarge;
+            const parsed = std.json.parseFromSlice(DrainProof, a, bytes, .{}) catch |err|
+                return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
+            errdefer parsed.deinit();
+            try parsed.value.request.validate();
+            if (parsed.value.request.target.node_id != parsed.value.receipt.node_id) return error.InvalidNativePrimaryReadiness;
+            return parsed;
+        }
     };
 
     pub const DrainProgress = struct {

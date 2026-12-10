@@ -3459,10 +3459,11 @@ cuts once a range has a durable fence record, so startup cannot remount
 its retained files. The private table coordinator sends one request per
 physical store root. A store signs the exact fence records it drained
 and the request challenge with Ed25519 and ML-DSA-87. Metadata verifies
-both signatures against the current enrollment and reports stores still
-pending. This operation observes drain acknowledgements for the current
-request. Public DROP still needs durable drain completion, name release
-and storage reclamation.
+both signatures against the current enrollment during metadata Raft apply
+at protocol floor 298. It records the store root and its exact coverage
+in a compact entry that survives snapshots. Retries send requests only
+to stores without a committed acknowledgement. Public DROP still needs
+to release the name and reclaim storage after every store is recorded.
 Public backup and restore integration, cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 

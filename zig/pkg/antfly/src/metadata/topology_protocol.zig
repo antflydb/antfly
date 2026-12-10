@@ -465,7 +465,9 @@ pub const native_primary_retirement_version: u16 = 295;
 pub const native_primary_fenced_range_version: u16 = 296;
 /// Every metadata responder suppresses these native owners after fencing.
 pub const native_primary_drain_version: u16 = 297;
-pub const current_version: u16 = native_primary_drain_version;
+/// Metadata Raft stores verified acknowledgements for closed native owners.
+pub const native_primary_drain_receipt_version: u16 = 298;
+pub const current_version: u16 = native_primary_drain_receipt_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});
