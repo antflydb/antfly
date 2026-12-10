@@ -708,7 +708,13 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
 }
 
 fn shortA4bReplayShape(prompt: usize, output: usize) bool {
-    return output == 512 and gemma4RequestReplayCapacity(prompt, output) == 544;
+    const capacity: usize = switch (output) {
+        16 => 48,
+        128 => 160,
+        512 => 544,
+        else => return false,
+    };
+    return gemma4RequestReplayCapacity(prompt, output) == capacity;
 }
 
 fn shortA4bReplayEligible(self: *const CudaCompute, prompt: usize, output: usize) bool {
@@ -721,13 +727,15 @@ fn shortA4bReplayEligible(self: *const CudaCompute, prompt: usize, output: usize
         self.kernels.value_contiguous_f16_cols4_prefetch32_warp_prefix != null;
 }
 
-test "short A4B request replay only admits the qualified 544-position page envelope" {
-    try std.testing.expect(shortA4bReplayShape(17, 512));
-    try std.testing.expect(shortA4bReplayShape(29, 512));
-    try std.testing.expect(shortA4bReplayShape(32, 512));
-    try std.testing.expect(!shortA4bReplayShape(16, 512));
-    try std.testing.expect(!shortA4bReplayShape(33, 512));
-    try std.testing.expect(!shortA4bReplayShape(29, 16));
+test "short A4B request replay admits only qualified output caps and prompt pages" {
+    for ([_]usize{ 16, 128, 512 }) |output| {
+        try std.testing.expect(!shortA4bReplayShape(16, output));
+        try std.testing.expect(shortA4bReplayShape(17, output));
+        try std.testing.expect(shortA4bReplayShape(29, output));
+        try std.testing.expect(shortA4bReplayShape(32, output));
+        try std.testing.expect(!shortA4bReplayShape(33, output));
+    }
+    try std.testing.expect(!shortA4bReplayShape(29, 127));
     try std.testing.expect(!shortA4bReplayShape(3750, 512));
 }
 
