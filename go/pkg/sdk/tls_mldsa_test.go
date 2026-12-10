@@ -64,7 +64,9 @@ func TestMLKEM1024MLDSA87TLSHTTPClient(t *testing.T) {
 		{name: "classical chain", ca: classical, leaf: classical},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			certificate, roots := tlsTestServerIdentity(t, test.ca, test.leaf)
+			certificate, root := tlsTestServerIdentity(t, test.ca, test.leaf)
+			roots := x509.NewCertPool()
+			roots.AddCert(root)
 			var requests atomic.Int32
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.TLS.CurveID != tls.SecP384r1MLKEM1024 {
@@ -116,7 +118,71 @@ func TestMLKEM1024MLDSA87TLSHTTPClient(t *testing.T) {
 	}
 }
 
-func tlsTestServerIdentity(t *testing.T, issuer, leaf crypto.Signer) (tls.Certificate, *x509.CertPool) {
+func TestMLKEM1024MLDSA87TLSHTTPClientIssuerRollover(t *testing.T) {
+	newIdentity := func() (tls.Certificate, *x509.Certificate) {
+		issuer, err := mldsa.GenerateKey(mldsa.MLDSA87())
+		require.NoError(t, err)
+		leaf, err := mldsa.GenerateKey(mldsa.MLDSA87())
+		require.NoError(t, err)
+		return tlsTestServerIdentity(t, issuer, leaf)
+	}
+	oldCertificate, oldIssuer := newIdentity()
+	newCertificate, newIssuer := newIdentity()
+	var activeCertificate atomic.Pointer[tls.Certificate]
+	activeCertificate.Store(&oldCertificate)
+	var requests atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS.CurveID != tls.SecP384r1MLKEM1024 {
+			t.Error("expected hybrid ML-KEM-1024")
+		}
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.TLS = &tls.Config{
+		Certificates: []tls.Certificate{oldCertificate},
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			return &tls.Config{
+				CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
+				Certificates:     []tls.Certificate{*activeCertificate.Load()},
+			}, nil
+		},
+	}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	newClient := func(issuers ...*x509.Certificate) *http.Client {
+		roots := x509.NewCertPool()
+		for _, issuer := range issuers {
+			roots.AddCert(issuer)
+		}
+		client := sdk.NewMLKEM1024MLDSA87TLSHTTPClient(roots)
+		t.Cleanup(client.CloseIdleConnections)
+		return client
+	}
+	checkRequest := func(client *http.Client) {
+		// Test a fresh handshake at every stage of the rollover.
+		client.CloseIdleConnections()
+		response, err := client.Get(server.URL)
+		require.NoError(t, err)
+		require.NoError(t, response.Body.Close())
+		require.Equal(t, http.StatusNoContent, response.StatusCode)
+	}
+	overlap := newClient(oldIssuer, newIssuer)
+	checkRequest(overlap)
+	activeCertificate.Store(&newCertificate)
+	checkRequest(overlap)
+
+	replacementOnly := newClient(newIssuer)
+	checkRequest(replacementOnly)
+	replacementOnly.CloseIdleConnections()
+	activeCertificate.Store(&oldCertificate)
+	_, err := replacementOnly.Get(server.URL)
+	var unknownIssuer x509.UnknownAuthorityError
+	require.ErrorAs(t, err, &unknownIssuer)
+	require.EqualValues(t, 3, requests.Load())
+}
+
+func tlsTestServerIdentity(t *testing.T, issuer, leaf crypto.Signer) (tls.Certificate, *x509.Certificate) {
 	t.Helper()
 	now := time.Now()
 	ca := &x509.Certificate{
@@ -143,7 +209,5 @@ func tlsTestServerIdentity(t *testing.T, issuer, leaf crypto.Signer) (tls.Certif
 	}
 	der, err := x509.CreateCertificate(rand.Reader, server, root, leaf.Public(), issuer)
 	require.NoError(t, err)
-	roots := x509.NewCertPool()
-	roots.AddCert(root)
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: leaf}, roots
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: leaf}, root
 }

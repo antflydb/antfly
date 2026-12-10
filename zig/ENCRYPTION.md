@@ -510,8 +510,8 @@ supports the U.S. government's call to accelerate adoption of NIST's
 post-quantum standards. NIST IR 8547 prioritizes migrating key
 establishment for data that needs long-term confidentiality and sets
 a transition schedule for quantum-vulnerable public-key algorithms
-under NIST standards. NSA separately calls for immediate acceleration by National Security Systems owners,
-operators and vendors.
+under NIST standards. NSA separately calls for immediate acceleration
+by National Security Systems owners, operators and vendors.
 [Industry joint statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography) · [U.S. government joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/) · [NSA transition advisory](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/NSA-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) · [NIST transition guidance](https://csrc.nist.gov/pubs/ir/8547/final)
 
 Qualify a deployment for post-quantum operation as a whole. Record the
@@ -791,7 +791,12 @@ chain for that SDK client. Pass the same HTTP client to
 `admin.NewStandbyClient` for the standby administration API. Tests on Go
 1.27.4 verified database table listings and standby replication slot
 listings over ML-DSA-87. Classical, mixed and ML-DSA-65 chains failed before
-either API received a request. For affected OpenSSL 3.5
+either API received a request. The Go SDK rollover test also verifies fresh
+connections before and after replacing an ML-DSA-87 issuer. Enroll both
+issuers during the transition. After the server switches certificates,
+deploy a client with the replacement trust bundle and recycle connections
+using the previous bundle. A fresh connection then rejects the retired
+issuer before sending an API request. For affected OpenSSL 3.5
 deployments, Go 1.27.5 and later also provide the process-wide
 `GODEBUG=tlsauth=pq` interoperability option.
 [Go SDK deployment notes](../go/pkg/sdk/README.md#require-hybrid-post-quantum-tls) · [Go SDK TLS tests](../go/pkg/sdk/tls_mldsa_test.go) · [Go TLS authentication policy](https://go.dev/doc/godebug#go-128)
