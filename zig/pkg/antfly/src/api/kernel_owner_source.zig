@@ -361,6 +361,16 @@ test "query joins cold owner recovery and reads its acknowledged document before
         defer writer.deinit();
         _ = (try writer.writeSource().batchGroupLocal(a, 2, "docs", .{ .writes = &.{ .{ .key = "last", .value = "{\"tenant\":\"east\",\"title\":\"ack\"}" }, .{ .key = "other", .value = "{\"tenant\":\"west\"}" } }, .sync_level = .write })) orelse return error.MissingTable;
     }
+    {
+        var bounded = std.Io.Threaded.init(a, .{ .concurrent_limit = .limited(1) });
+        defer bounded.deinit();
+        var reader = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
+        defer reader.deinit();
+        try reader.startApplyControl(bounded.io());
+        var doc = (try Source.lookupGroupLocal(&reader, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
+        defer doc.deinit(a);
+        try std.testing.expectEqualStrings("{\"tenant\":\"east\",\"title\":\"ack\"}", doc.json);
+    }
     var reader = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
     defer reader.deinit();
     try reader.startApplyControl(io);
@@ -9822,13 +9832,17 @@ pub const ProvisionedKernelOwnerSource = struct {
                 self.point_open_future = null;
                 self.point_open_finished.store(false, .release);
             }
-            if (self.point_open_future == null) {
-                const owned_table = try self.alloc.dupe(u8, table_name);
-                errdefer self.alloc.free(owned_table);
-                self.point_open_future = try self.apply_control_io.?.concurrent(openForPointRead, .{ self, group_id, owned_table });
+            if (self.point_open_future != null) return error.StorageKernelOwnerTransitionRequired;
+            const owned_table = try self.alloc.dupe(u8, table_name);
+            if (self.apply_control_io.?.concurrent(openForPointRead, .{ self, group_id, owned_table })) |future| {
+                self.point_open_future = future;
                 point.scheduled_open = true;
+                return error.StorageKernelOwnerTransitionRequired;
+            } else |_| {
+                // A bounded executor may have only its apply worker. The
+                // initiating lookup can still open the owner synchronously.
+                self.alloc.free(owned_table);
             }
-            return error.StorageKernelOwnerTransitionRequired;
         };
         try self.entries.ensureUnusedCapacity(self.alloc, 1);
         const owned_table_name = try self.alloc.dupe(u8, table_name);
