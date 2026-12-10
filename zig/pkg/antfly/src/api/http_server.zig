@@ -43749,6 +43749,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     {
         var parameterized = req;
         parameterized.parameters = &.{.{ .integer = 3 }};
+        parameterized.parameter_types = &.{.integer};
         const live = (try pg_backend.vtable.open_stream.?(pg_backend.context, ra, login, parameterized)).?;
         defer live.close(live.context);
         var page = try live.next(live.context, ra, parameterized, 1);
