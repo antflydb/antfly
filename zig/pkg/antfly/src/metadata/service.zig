@@ -5575,7 +5575,8 @@ pub fn fenceNativePrimaryRange(service: anytype, a: std.mem.Allocator, input: ap
     };
     var nonce: [32]u8 = undefined;
     try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
-    const proof = try @import("native_primary_coordinator.zig").collectRetirementSupport(a, context, transport, scope, nonce);
+    const native = @import("native_primary_coordinator.zig");
+    const proof = try native.collectRetirementSupport(a, context, transport, scope, nonce);
     defer a.free(proof.receipts);
     try service.ensureLinearizableReadWithContext(context);
     try store.verifyNativePrimaryRetirementSupport(a, service.metadata_group_id, proof);
@@ -5587,8 +5588,18 @@ pub fn fenceNativePrimaryRange(service: anytype, a: std.mem.Allocator, input: ap
         context.markSQLSubmission();
         const receipt = (transport.submitNativeRetirementFence(a, context, uri, proof) catch return error.MetadataMutationOutcomeUnknown) orelse
             return error.MetadataMutationOutcomeUnknown;
-        if (receipt.term == 0 or receipt.index == 0 or !std.crypto.timing_safe.eql([32]u8, receipt.intent, scope.intent))
-            return error.MetadataMutationOutcomeUnknown;
+        receipt.validate() catch return error.MetadataMutationOutcomeUnknown;
+        // Use another challenge so the apply receipts can only be collected
+        // for this observation, after the leader returned the fence position.
+        var applied_nonce: [32]u8 = undefined;
+        std.Io.Threaded.global_single_threaded.io().randomSecure(&applied_nonce) catch return error.MetadataMutationOutcomeUnknown;
+        const applied = native.collectRetirementApplied(a, context, transport, scope, .{
+            .fence = receipt,
+            .nonce = applied_nonce,
+        }) catch return error.MetadataMutationOutcomeUnknown;
+        defer a.free(applied.receipts);
+        service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+        store.verifyNativePrimaryRetirementApplied(a, service.metadata_group_id, applied) catch return error.MetadataMutationOutcomeUnknown;
         return std.json.Stringify.valueAlloc(a, receipt, .{});
     }
     return error.StoreRootEnrollmentChanged;

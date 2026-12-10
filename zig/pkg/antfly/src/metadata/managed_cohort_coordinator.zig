@@ -171,6 +171,12 @@ pub const ReplicaTransport = struct {
         return self.post(a, context, api_url, routes.native_primary_retirement_support, request, wire.MountReceipt, wire.max_receipt_bytes, wire.prepare_timeout_ms);
     }
 
+    pub fn attestNativeRetirementApplied(self: ReplicaTransport, a: A, context: Context, api_url: []const u8, request: @import("native_primary_readiness.zig").RetirementAppliedRequest) !@import("native_primary_readiness.zig").Receipt {
+        const wire = @import("native_primary_readiness.zig");
+        try request.validate();
+        return self.post(a, context, api_url, routes.native_primary_retirement_applied, request, wire.Receipt, wire.max_receipt_bytes, wire.prepare_timeout_ms);
+    }
+
     pub fn submitNativeRetirementFence(self: ReplicaTransport, a: A, context: Context, api_url: []const u8, proof: @import("native_primary_readiness.zig").RetirementSupport) !?@import("native_primary_readiness.zig").RetirementFenceReceipt {
         const wire = @import("native_primary_readiness.zig");
         return self.post(a, context, api_url, routes.native_primary_retirement_fence, proof, ?wire.RetirementFenceReceipt, 1024, wire.prepare_timeout_ms);

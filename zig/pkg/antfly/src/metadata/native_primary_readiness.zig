@@ -26,17 +26,20 @@ const Base64 = std.base64.standard_no_pad;
 const proof_context = "antfly/native-primary-readiness/receipt/v1";
 const mount_context = "antfly/native-primary-readiness/mount/v1";
 const retirement_support_context = "antfly/native-primary-retirement/support/v1";
+const retirement_applied_context = "antfly/native-primary-retirement/applied/v1";
 
 const Purpose = union(enum) {
     prepare,
     mount: MountBinding,
     retirement_support: RetirementSupportBinding,
+    retirement_applied: RetirementAppliedBinding,
 
     fn signatureContext(self: Purpose) []const u8 {
         return switch (self) {
             .prepare => proof_context,
             .mount => mount_context,
             .retirement_support => retirement_support_context,
+            .retirement_applied => retirement_applied_context,
         };
     }
 };
@@ -135,6 +138,11 @@ pub const Plan = struct {
         return self.signProof(node_id, store_id, root, pq, .{ .retirement_support = binding });
     }
 
+    pub fn signRetirementApplied(self: *const Plan, node_id: u64, store_id: u64, root: signing.State, pq: *const signing.PqIdentity, binding: RetirementAppliedBinding) !Receipt {
+        try binding.validate();
+        return self.signProof(node_id, store_id, root, pq, .{ .retirement_applied = binding });
+    }
+
     fn signProof(self: *const Plan, node_id: u64, store_id: u64, root: signing.State, pq: *const signing.PqIdentity, purpose: Purpose) !Receipt {
         const member = self.memberForNode(node_id) orelse return error.InvalidNativePrimaryReadiness;
         if (store_id != member.store_id or root.root_incarnation != member.root_incarnation or pq.root_incarnation != member.root_incarnation or
@@ -170,6 +178,12 @@ pub const Plan = struct {
         if (!std.crypto.timing_safe.eql(Digest, self.digest, proof.plan)) return error.InvalidNativePrimaryReadiness;
         try self.validateMount(proof.binding.mount);
         _ = try self.verifyRoster(a, reader, proof.receipts, .{ .retirement_support = proof.binding });
+    }
+
+    pub fn verifyRetirementApplied(self: *const Plan, a: std.mem.Allocator, reader: anytype, proof: RetirementApplied) !void {
+        try proof.validate();
+        if (!std.crypto.timing_safe.eql(Digest, self.digest, proof.plan)) return error.InvalidNativePrimaryReadiness;
+        _ = try self.verifyRoster(a, reader, proof.receipts, .{ .retirement_applied = proof.binding });
     }
 
     /// The plan binds every classical root. This digest additionally binds
@@ -257,6 +271,13 @@ pub const Plan = struct {
             .retirement_support => |binding| blk: {
                 hash.update(&binding.intent);
                 break :blk binding.mount;
+            },
+            .retirement_applied => |binding| blk: {
+                hash.update(&binding.fence.intent);
+                hash.update(&binding.nonce);
+                hashInt(&hash, u64, binding.fence.term);
+                hashInt(&hash, u64, binding.fence.index);
+                break :blk null;
             },
         };
         if (mount) |binding| {
@@ -377,6 +398,52 @@ pub const RetirementFenceReceipt = struct {
     term: u64,
     index: u64,
     intent: [32]u8,
+
+    pub fn validate(self: RetirementFenceReceipt) !void {
+        if (self.term == 0 or self.index == 0 or std.mem.allEqual(u8, &self.intent, 0))
+            return error.InvalidNativePrimaryReadiness;
+    }
+};
+
+pub const RetirementAppliedBinding = struct {
+    fence: RetirementFenceReceipt,
+    nonce: [32]u8,
+
+    fn validate(self: RetirementAppliedBinding) !void {
+        try self.fence.validate();
+        if (std.mem.allEqual(u8, &self.nonce, 0)) return error.InvalidNativePrimaryReadiness;
+    }
+};
+
+pub const RetirementAppliedRequest = struct {
+    placement: PrepareRequest,
+    binding: RetirementAppliedBinding,
+
+    pub const max_encoded_bytes = 1536;
+
+    pub fn validate(self: RetirementAppliedRequest) !void {
+        try self.placement.validate();
+        try self.binding.validate();
+    }
+};
+
+pub const RetirementApplied = struct {
+    data_group: u64,
+    plan: Digest,
+    binding: RetirementAppliedBinding,
+    receipts: []const Receipt,
+
+    pub fn validate(self: RetirementApplied) !void {
+        try self.binding.validate();
+        if (!local.common_group_ids.isDataGroupId(self.data_group) or std.mem.allEqual(u8, &self.plan, 0) or
+            self.receipts.len == 0 or self.receipts.len > max_receipts)
+            return error.InvalidNativePrimaryReadiness;
+    }
+};
+
+pub const RetirementAppliedPort = struct {
+    ptr: *anyopaque,
+    attest: *const fn (*anyopaque, std.mem.Allocator, RetirementAppliedRequest, local.api_operation.RequestContext) anyerror!Receipt,
 };
 
 pub const RetirementFencePort = struct {

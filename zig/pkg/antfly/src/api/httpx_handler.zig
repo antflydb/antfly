@@ -2014,6 +2014,11 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(internal_routes.native_primary_retirement_support, retirement_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementSupport))
         else
             try server.post(internal_routes.native_primary_retirement_support, httpx.Handler.bind(self, internalNativePrimaryRetirementSupport));
+        const retirement_applied_limit = @import("../metadata/native_primary_readiness.zig").RetirementAppliedRequest.max_encoded_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_retirement_applied, retirement_applied_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementApplied))
+        else
+            try server.post(internal_routes.native_primary_retirement_applied, httpx.Handler.bind(self, internalNativePrimaryRetirementApplied));
         const retirement_fence_limit = @import("../metadata/native_primary_readiness.zig").max_mount_command_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.native_primary_retirement_fence, retirement_fence_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementFence))
@@ -4946,16 +4951,25 @@ pub const AntflyApiHandler = struct {
 
     fn internalNativePrimaryRetirementSupport(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         const wire = @import("../metadata/native_primary_readiness.zig");
+        return self.internalNativePrimaryRetirementAttest(ctx, wire.RetirementSupportRequest, self.api_server.cfg.native_primary_retirement_support);
+    }
+
+    fn internalNativePrimaryRetirementApplied(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../metadata/native_primary_readiness.zig");
+        return self.internalNativePrimaryRetirementAttest(ctx, wire.RetirementAppliedRequest, self.api_server.cfg.native_primary_retirement_applied);
+    }
+
+    fn internalNativePrimaryRetirementAttest(self: *AntflyApiHandler, ctx: *httpx.Context, comptime Request: type, configured: anytype) !httpx.Response {
         const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
         var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
         defer identity.deinit(self.api_server.alloc);
         if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
-        const port = self.api_server.cfg.native_primary_retirement_support orelse return textResponse(ctx, 503, "native primary retirement support unavailable");
-        @import("../request_deadline.zig").tighten(ctx, wire.prepare_timeout_ms);
+        const port = configured orelse return textResponse(ctx, 503, "native primary retirement attestation unavailable");
+        @import("../request_deadline.zig").tighten(ctx, @import("../metadata/native_primary_readiness.zig").prepare_timeout_ms);
         try ctx.setHeader("Cache-Control", "no-store");
         const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary retirement challenge required");
-        if (body.len > wire.RetirementSupportRequest.max_encoded_bytes) return textResponse(ctx, 413, "native primary retirement challenge exceeds byte limit");
-        const parsed = std.json.parseFromSlice(wire.RetirementSupportRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+        if (body.len > Request.max_encoded_bytes) return textResponse(ctx, 413, "native primary retirement challenge exceeds byte limit");
+        const parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 400, "invalid native primary retirement challenge"),
         };
@@ -30403,6 +30417,11 @@ test "native primary mount proof requires a service credential and a challenge" 
             try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(5)), &request.intent);
             return attest(ptr, allocator, .{ .placement = request.placement, .nonce = request.nonce }, context);
         }
+        fn attestApplied(ptr: *anyopaque, allocator: std.mem.Allocator, request: wire.RetirementAppliedRequest, context: operation_contract.RequestContext) !wire.Receipt {
+            try std.testing.expectEqual(@as(u64, 6), request.binding.fence.index);
+            const mounted = try attest(ptr, allocator, .{ .placement = request.placement, .nonce = request.binding.nonce }, context);
+            return mounted.proof;
+        }
     };
     var fixture: Fixture = .{};
     const secret = "0123456789abcdef0123456789abcdef";
@@ -30413,6 +30432,7 @@ test "native primary mount proof requires a service credential and a challenge" 
         .internal_service_accept_legacy_unauthenticated = true,
         .native_primary_mount = .{ .ptr = &fixture, .attest = Fixture.attest },
         .native_primary_retirement_support = .{ .ptr = &fixture, .attest = Fixture.attestRetirement },
+        .native_primary_retirement_applied = .{ .ptr = &fixture, .attest = Fixture.attestApplied },
     }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
     defer api.deinit();
     var handler: AntflyApiHandler = .{ .api_server = &api };
@@ -30421,14 +30441,20 @@ test "native primary mount proof requires a service credential and a challenge" 
     inline for (.{
         .{ internal_routes.native_primary_mount, wire.MountRequest, AntflyApiHandler.internalNativePrimaryMount },
         .{ internal_routes.native_primary_retirement_support, wire.RetirementSupportRequest, AntflyApiHandler.internalNativePrimaryRetirementSupport },
+        .{ internal_routes.native_primary_retirement_applied, wire.RetirementAppliedRequest, AntflyApiHandler.internalNativePrimaryRetirementApplied },
     }) |route| {
         const path, const Request, const operation = route;
         try std.testing.expect(requiresInternalServicePrincipal(path));
         for ([_]u16{ 401, 400, 200 }, 0..) |status, index| {
             var challenge: Request = undefined;
             challenge.placement = .{ .data_group = 33, .node_id = 4, .store_id = 7, .plan = @splat(9) };
-            challenge.nonce = @splat(if (index == 1) 0 else 7);
-            if (@hasField(Request, "intent")) challenge.intent = @splat(5);
+            const nonce: [32]u8 = @splat(if (index == 1) 0 else 7);
+            if (Request == wire.RetirementAppliedRequest) {
+                challenge.binding = .{ .fence = .{ .term = 4, .index = 6, .intent = @splat(5) }, .nonce = nonce };
+            } else {
+                challenge.nonce = nonce;
+                if (@hasField(Request, "intent")) challenge.intent = @splat(5);
+            }
             const body = try std.json.Stringify.valueAlloc(a, challenge, .{});
             defer a.free(body);
             var request = try httpx.Request.init(a, .POST, "http://localhost" ++ path);
@@ -30442,7 +30468,7 @@ test "native primary mount proof requires a service credential and a challenge" 
             try std.testing.expectEqual(status, result.status.code);
         }
     }
-    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
 }
 
 test "native primary point read requires a service credential and returns the stored version" {

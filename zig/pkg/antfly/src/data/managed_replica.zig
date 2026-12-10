@@ -1391,17 +1391,22 @@ pub const Replica = struct {
             .index = std.mem.readInt(u64, record.value[8..16], .big),
             .intent = record.value[16..][0..@sizeOf(NativeRetirement.Intent)].*,
         };
+        if (receipt.index > index) return error.InvalidManagedApplyIdentity;
+        try self.verifyNativeRetirementEntry(plan, receipt);
+        var projected_entry: [NativeWriter.max_projection_bytes]u8 = undefined;
+        try self.verifyNativeProjection(a, group, .{ .term = receipt.term, .index = receipt.index, .data = receipt.encodeProjection(&projected_entry) });
+        return receipt;
+    }
+
+    fn verifyNativeRetirementEntry(self: *const Replica, plan: native_readiness.Digest, receipt: NativeRetirement) !void {
         const entries = self.wal.store.entries_state.items;
-        if (receipt.term == 0 or receipt.index == 0 or receipt.index > index or receipt.index > entries.len)
+        if (receipt.term == 0 or receipt.index == 0 or receipt.index > entries.len)
             return error.InvalidManagedApplyIdentity;
         const raw = entries[@intCast(receipt.index - 1)];
         if (raw.term != receipt.term or raw.index != receipt.index or raw.entry_type != .normal)
             return error.InvalidManagedApplyIdentity;
         const command = try NativeWriter.decodeCommand(raw.data, plan);
         if (command != .retirement or !std.meta.eql(command.retirement, receipt.intent)) return error.InvalidManagedApplyIdentity;
-        var projected_entry: [NativeWriter.max_projection_bytes]u8 = undefined;
-        try self.verifyNativeProjection(a, group, .{ .term = receipt.term, .index = receipt.index, .data = receipt.encodeProjection(&projected_entry) });
-        return receipt;
     }
 
     /// Call while the owning Raft worker is serialized. A caller returning a
@@ -1415,6 +1420,8 @@ pub const Replica = struct {
         const current = self.nativeRetirement() orelse return error.ReadUnavailable;
         if (!std.meta.eql(current, receipt)) return error.CatalogGenerationChanged;
         if (self.wal.durableCompletedAppliedIndex() < receipt.index) return error.ReadUnavailable;
+        const plan = self.nativePlanDigest() orelse return error.InvalidNativePrimaryReadiness;
+        try self.verifyNativeRetirementEntry(plan, receipt);
         var projected_entry: [NativeWriter.max_projection_bytes]u8 = undefined;
         try self.verifyNativeProjection(a, self.placement.record.group_id, .{ .term = receipt.term, .index = receipt.index, .data = receipt.encodeProjection(&projected_entry) });
     }
@@ -1592,6 +1599,13 @@ pub const Replica = struct {
                 .mount = .{ .nonce = request.nonce, .position = position },
             }),
         };
+    }
+
+    pub fn signNativeRetirementApplied(self: *const Replica, a: std.mem.Allocator, io: std.Io, node: Node, request: native_readiness.RetirementAppliedRequest) !native_readiness.Receipt {
+        const plan = try self.nativeProofPlan(node, request.placement);
+        var signer = try NativeReadinessSigner.load(a, io, node);
+        defer signer.deinit();
+        return plan.signRetirementApplied(node.node_id, node.store_id, signer.root, &signer.pq, request.binding);
     }
 
     pub fn signNativeMount(self: *const Replica, a: std.mem.Allocator, io: std.Io, node: Node, request: native_readiness.MountRequest, position: native_readiness.MountPosition) !native_readiness.MountReceipt {

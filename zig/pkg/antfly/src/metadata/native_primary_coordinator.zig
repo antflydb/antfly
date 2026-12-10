@@ -116,3 +116,29 @@ pub fn collectRetirementSupport(a: std.mem.Allocator, context: Context, transpor
         .receipts = receipts,
     };
 }
+
+/// A fence qualifies only when every current voter confirms that exact log
+/// entry and its local durable projection. The proof survives leader changes.
+pub fn collectRetirementApplied(a: std.mem.Allocator, context: Context, transport: transport_mod.ReplicaTransport, scope: @import("native_primary_birth.zig").Retirement.Route, binding: wire.RetirementAppliedBinding) !wire.RetirementApplied {
+    const route = scope.point;
+    if (route.endpoints.len == 0 or route.endpoints.len > wire.max_receipts)
+        return error.InvalidNativePrimaryReadiness;
+    if (!std.crypto.timing_safe.eql([32]u8, scope.intent, binding.fence.intent))
+        return error.CatalogGenerationChanged;
+    const receipts = try a.alloc(wire.Receipt, route.endpoints.len);
+    errdefer a.free(receipts);
+    for (route.endpoints, receipts) |endpoint, *receipt| {
+        try context.ensureActive();
+        receipt.* = try transport.attestNativeRetirementApplied(a, context, endpoint.api_url orelse return error.StoreRootEnrollmentChanged, .{
+            .placement = .{
+                .data_group = route.group_id,
+                .node_id = endpoint.target.node_id,
+                .store_id = endpoint.target.store_id,
+                .plan = route.plan,
+            },
+            .binding = binding,
+        });
+        if (receipt.node_id != endpoint.target.node_id) return error.StoreRootEnrollmentChanged;
+    }
+    return .{ .data_group = route.group_id, .plan = route.plan, .binding = binding, .receipts = receipts };
+}

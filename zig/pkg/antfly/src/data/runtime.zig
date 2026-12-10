@@ -5535,6 +5535,12 @@ test "native primary startup sweep mounts only a locally prepared admitted range
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expect(outgoing.header(@import("../api/internal_service_auth.zig").header_name) != null);
             const routes = @import("../internal/routes.zig");
+            if (std.mem.eql(u8, "https://store.test" ++ routes.native_primary_retirement_applied, outgoing.uri)) {
+                const parsed = try std.json.parseFromSlice(readiness.RetirementAppliedRequest, allocator, outgoing.body, .{});
+                defer parsed.deinit();
+                const proof = try DataServer.attestNativeRetirementApplied(self.ranges, self.source, allocator, self.node, authority, parsed.value, .{});
+                return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(allocator, proof, .{}) };
+            }
             if (std.mem.eql(u8, "https://store.test" ++ routes.native_primary_retirement_fence, outgoing.uri)) {
                 const parsed = try std.json.parseFromSlice(readiness.RetirementSupport, allocator, outgoing.body, .{});
                 defer parsed.deinit();
@@ -5595,6 +5601,14 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     try std.testing.expectEqual(support_request.nonce, support.binding.mount.nonce);
     try std.testing.expectEqual(observation.position, support.binding.mount.position);
     try std.testing.expectEqual(node.node_id, support.receipts[0].node_id);
+    var applied_request: readiness.RetirementAppliedRequest = .{
+        .placement = request.placement,
+        .binding = .{
+            .fence = .{ .term = observation.position.term, .index = observation.position.index + 1, .intent = retirement_intent },
+            .nonce = @splat(0x7c),
+        },
+    };
+    try std.testing.expectError(error.ReadUnavailable, DataServer.attestNativeRetirementApplied(&ranges, source, a, node, authority, applied_request, .{}));
     const key = "account";
     try std.testing.expectError(error.InvalidBatchRequest, ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{.{ .key = key, .value = "{\"_artifacts\":{}}" }} }, .{}));
     try std.testing.expectError(error.InvalidCatalogMutation, ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{ .{ .key = key, .value = "{}" }, .{ .key = "z", .value = "{}" } } }, .{}));
@@ -5642,7 +5656,10 @@ test "native primary startup sweep mounts only a locally prepared admitted range
         }
     };
     var driver = try io.concurrent(Drive.run, .{&ranges});
-    defer _ = driver.cancel(io) catch {};
+    var driver_running = true;
+    defer if (driver_running) {
+        _ = driver.cancel(io) catch {};
+    };
     const reply = (try DataServer.readNativePrimaryPoint(&ranges, source, a, authority, lookup, .{})) orelse return error.TestUnexpectedResult;
     defer a.free(reply.json);
     try std.testing.expectEqualStrings(stored.json, reply.json);
@@ -5692,6 +5709,17 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     try std.testing.expectEqual(retirement_intent, fenced.intent);
     const durable = (try transport.submitNativeRetirementFence(a, .{}, stores[0].api_url, support)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(fenced, durable);
+    driver_running = false;
+    _ = driver.cancel(io) catch {};
+    applied_request.binding.fence = fenced;
+    applied_request.binding.fence.index += 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, DataServer.attestNativeRetirementApplied(&ranges, source, a, node, authority, applied_request, .{}));
+    applied_request.binding.fence = fenced;
+    const applied_proof = try coordinator.collectRetirementApplied(a, .{}, transport, retirement_scope, applied_request.binding);
+    defer a.free(applied_proof.receipts);
+    try std.testing.expectEqual(node.node_id, applied_proof.receipts[0].node_id);
+    try std.testing.expectEqual(fenced, applied_proof.binding.fence);
+    try std.testing.expect(!std.mem.eql(u8, &support.receipts[0].ed25519, &applied_proof.receipts[0].ed25519));
     try std.testing.expectError(error.NativePrimaryRetired, ranges.qualifyNativePointRead(route, cut.table.name, "new", &stale_read));
     try std.testing.expectError(error.NativePrimaryRetired, DataServer.readNativePrimaryPoint(&ranges, source, a, authority, lookup, .{}));
     try std.testing.expectError(error.NativePrimaryRetired, DataServer.writeNativePrimaryPoint(&ranges, source, a, authority, mutation, .{}));
@@ -5910,6 +5938,19 @@ pub const ManagedRaftRanges = struct {
         const wal = &mount.host.replica.wal;
         if (!try wal.ensureDurablyAppliedThrough(position.term, position.index) or try wal.store.storage().term(position.index) != position.term)
             return error.ReadUnavailable;
+    }
+
+    fn sampleNativeRetirementApplied(self: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, authority: @import("managed_replica.zig").Authority, request: @import("../metadata/native_primary_readiness.zig").RetirementAppliedRequest) !*const @import("managed_replica.zig").Replica {
+        const placement = request.placement;
+        if (placement.node_id != node.node_id or placement.store_id != node.store_id)
+            return error.InvalidNativePrimaryReadiness;
+        if (!self.mutex.tryLock()) return error.ReadUnavailable;
+        defer self.mutex.unlock(self.io);
+        const mount = try self.nativeProofMountLocked(placement.data_group, authority, placement.plan);
+        const expected = request.binding.fence;
+        const applied = (try mount.host.durableNativeRetirement(expected.intent)) orelse return error.ReadUnavailable;
+        if (applied.term != expected.term or applied.index != expected.index) return error.CatalogGenerationChanged;
+        return &mount.host.replica;
     }
 
     /// Caller verified this exact proof with the metadata authority.
@@ -11430,25 +11471,45 @@ pub const DataServer = struct {
     }
 
     fn attestNativeRetirementSupport(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, node: @import("managed_replica.zig").Node, authority: @import("managed_replica.zig").Authority, request: @import("../metadata/native_primary_readiness.zig").RetirementSupportRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").MountReceipt {
+        try request.validate();
+        const floor = try requireNativeRetirementRoute(source, a, authority, request.placement, request.intent, context);
+        const sample = try ranges.sampleNativeMount(node, authority, request.placement);
+        if (sample.position.term < floor.term or sample.position.index < floor.index)
+            return error.ReadUnavailable;
+        try context.ensureActive();
+        return sample.owner.signNativeRetirementSupport(a, ranges.io, node, request, sample.position);
+    }
+
+    fn nativePrimaryRetirementAppliedOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../metadata/native_primary_readiness.zig").RetirementAppliedRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").Receipt {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        const setup = try self.managedReplicaSetup();
+        return attestNativeRetirementApplied(ranges, self.status_source, a, setup.node, setup.authority, request, context);
+    }
+
+    fn attestNativeRetirementApplied(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, node: @import("managed_replica.zig").Node, authority: @import("managed_replica.zig").Authority, request: @import("../metadata/native_primary_readiness.zig").RetirementAppliedRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").Receipt {
+        try request.validate();
+        _ = try requireNativeRetirementRoute(source, a, authority, request.placement, request.binding.fence.intent, context);
+        const owner = try ranges.sampleNativeRetirementApplied(node, authority, request);
+        try context.ensureActive();
+        return owner.signNativeRetirementApplied(a, ranges.io, node, request);
+    }
+
+    fn requireNativeRetirementRoute(source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, placement: @import("../metadata/native_primary_readiness.zig").PrepareRequest, intent: [32]u8, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").MountPosition {
         const birth = @import("../metadata/native_primary_birth.zig");
         const readiness = @import("../metadata/native_primary_readiness.zig");
-        try request.validate();
         try context.ensureActive();
-        const bytes = try source.systemCatalog(a, context, .{ .native_primary_retirement_route = request.placement.data_group });
+        const bytes = try source.systemCatalog(a, context, .{ .native_primary_retirement_route = placement.data_group });
         defer a.free(bytes);
         if (bytes.len > birth.Retirement.Route.max_encoded_bytes) return error.CatalogCommandTooLarge;
         const parsed = try std.json.parseFromSlice(?birth.Retirement.Route, a, bytes, .{});
         defer parsed.deinit();
         const scope = parsed.value orelse return error.CatalogGenerationChanged;
-        if (scope.point.group_id != request.placement.data_group or !std.meta.eql(authority, scope.point.authority) or
-            !std.crypto.timing_safe.eql(readiness.Digest, scope.point.plan, request.placement.plan) or
-            !std.crypto.timing_safe.eql([32]u8, scope.intent, request.intent))
+        if (scope.point.group_id != placement.data_group or !std.meta.eql(authority, scope.point.authority) or
+            !std.crypto.timing_safe.eql(readiness.Digest, scope.point.plan, placement.plan) or
+            !std.crypto.timing_safe.eql([32]u8, scope.intent, intent))
             return error.CatalogGenerationChanged;
-        const sample = try ranges.sampleNativeMount(node, authority, request.placement);
-        if (sample.position.term < scope.point.mounted.term or sample.position.index < scope.point.mounted.index)
-            return error.ReadUnavailable;
-        try context.ensureActive();
-        return sample.owner.signNativeRetirementSupport(a, ranges.io, node, request, sample.position);
+        return scope.point.mounted;
     }
 
     fn nativePrimaryRetirementFenceOperation(ptr: *anyopaque, a: std.mem.Allocator, proof: @import("../metadata/native_primary_readiness.zig").RetirementSupport, context: antfly.public_api.operation.RequestContext) !?@import("../metadata/native_primary_readiness.zig").RetirementFenceReceipt {
@@ -12368,6 +12429,10 @@ pub const DataServer = struct {
             null;
         api_server_cfg.native_primary_retirement_fence = if (self.data_raft != null and self.primary_key_registry.directory != null)
             .{ .ptr = self, .submit = nativePrimaryRetirementFenceOperation }
+        else
+            null;
+        api_server_cfg.native_primary_retirement_applied = if (self.data_raft != null and self.primary_key_registry.directory != null)
+            .{ .ptr = self, .attest = nativePrimaryRetirementAppliedOperation }
         else
             null;
         api_server_cfg.native_primary_retirement_support = if (self.data_raft != null and self.primary_key_registry.directory != null)

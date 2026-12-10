@@ -26969,6 +26969,18 @@ pub const RaftApplyStore = struct {
         try scope.plan.verifyRetirementSupport(a, &txn, proof);
     }
 
+    pub fn verifyNativePrimaryRetirementApplied(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, proof: native_readiness.RetirementApplied) !void {
+        try proof.validate();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scope = (try self.nativePrimaryRetirementScopeTxn(arena.allocator(), &txn, group, proof.data_group)) orelse return error.CatalogGenerationChanged;
+        if (!std.crypto.timing_safe.eql([32]u8, scope.route.intent, proof.binding.fence.intent))
+            return error.CatalogGenerationChanged;
+        try scope.plan.verifyRetirementApplied(a, &txn, proof);
+    }
+
     fn publishNativePrimaryRoutesTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, publication: native_birth.Publication, mode: NativePrimaryAdmissionMode) !void {
         try publication.validate();
         _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_primary_publication_version);
@@ -68190,6 +68202,34 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     altered.receipts = &duplicate;
     try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementSupport(a, group, altered));
 
+    const applied_binding: native_readiness.RetirementAppliedBinding = .{
+        .fence = .{ .term = binding.position.term, .index = binding.position.index + 1, .intent = retirement_scope.intent },
+        .nonce = @splat(0xa8),
+    };
+    var applied_receipts: [nodes.len]native_readiness.Receipt = undefined;
+    for (private_plan.members, &applied_receipts) |member, *receipt| {
+        const ordinal = std.mem.indexOfScalar(u64, &nodes, member.node_id).?;
+        receipt.* = try private_plan.signRetirementApplied(member.node_id, member.store_id, roots[ordinal], &pq_roots[ordinal], applied_binding);
+    }
+    const applied: native_readiness.RetirementApplied = .{
+        .data_group = first_private_group,
+        .plan = private_plan.digest,
+        .binding = applied_binding,
+        .receipts = &applied_receipts,
+    };
+    try source.verifyNativePrimaryRetirementApplied(a, group, applied);
+    var invalid_applied = applied;
+    invalid_applied.receipts = applied_receipts[0 .. nodes.len - 1];
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementApplied(a, group, invalid_applied));
+    invalid_applied.receipts = &support_receipts;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementApplied(a, group, invalid_applied));
+    invalid_applied = applied;
+    invalid_applied.binding.fence.index += 1;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementApplied(a, group, invalid_applied));
+    invalid_applied = applied;
+    invalid_applied.binding.nonce[0] ^= 1;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementApplied(a, group, invalid_applied));
+
     const retirement_image = try source.snapshotBuilder().buildSnapshot(a, group);
     {
         const rows = try decodeMetadataSnapshotAlloc(a, retirement_image);
@@ -68212,6 +68252,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expect(try retiring_store.snapshotBuilder().installSnapshot(a, group, 15, retirement_image));
     try retiring_store.nativePrimaryRetirementControl(group, publication, true);
     try retiring_store.verifyNativePrimaryRetirementSupport(a, group, support);
+    try retiring_store.verifyNativePrimaryRetirementApplied(a, group, applied);
     try std.testing.expectEqualStrings("null", try retiring_store.nativePrimaryPointRouteJson(a, group, low));
     try std.testing.expectEqualStrings(retiring_low, try retiring_store.nativePrimaryRetirementRouteJson(a, group, first_private_group));
     try std.testing.expectEqualStrings(retiring_high, try retiring_store.nativePrimaryRetirementRouteJson(a, group, second_group));

@@ -1478,6 +1478,11 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
+    pub fn verifyNativePrimaryRetirementApplied(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, proof: @import("../metadata/native_primary_readiness.zig").RetirementApplied) !void {
+        const ok = try self.catalogProjection(bool, a, group, .{ .native_primary_verify_retirement_applied = proof });
+        if (!ok) return error.InvalidNativePrimaryReadiness;
+    }
+
     pub fn verifyNativePrimaryRetirementSupport(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, proof: @import("../metadata/native_primary_readiness.zig").RetirementSupport) !void {
         const ok = try self.catalogProjection(bool, a, group, .{ .native_primary_verify_retirement_support = proof });
         if (!ok) return error.InvalidNativePrimaryReadiness;

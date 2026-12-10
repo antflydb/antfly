@@ -3442,9 +3442,12 @@ voter against the current plan and the durable intent. The private
 coordinator sends the proof to the observed leader. The leader verifies
 it with metadata and checks the live term and roster under the same lock
 it uses to submit the fence. An accepted proposal can be retried for its
-durable range receipt. Public DROP still needs to coordinate every range,
-confirm the required applied receipts, drain owners and release the name
-before reclaiming storage.
+durable range receipt. The coordinator then challenges every admitted
+voter to confirm the exact fence term and index in its durable WAL and
+encrypted apply projection. Metadata verifies both signatures on every
+receipt against the current enrollment before the range is reported
+fenced. Public DROP still needs to coordinate every range, drain owners
+and release the name before reclaiming storage.
 Public backup and restore integration, cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 
