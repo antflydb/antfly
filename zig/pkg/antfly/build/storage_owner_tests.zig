@@ -86,6 +86,10 @@ pub fn add(
                     &.{b.fmt("storage.{s}.", .{std.fs.path.stem(test_sources[index])})},
                 .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
             });
+            // This fixture opens a dense owner directly on the executable's main
+            // thread. Match the Debug runtime-open worker's stack on macOS.
+            if (index == 1 and optimize == .debug and target.result.os.tag == .macos)
+                tests.executable.stack_size = 32 * 1024 * 1024;
             tests.executable.root_module.addObject(test_metadata.object);
             runs[index] = tests.run(b);
             if (index == 2) {
