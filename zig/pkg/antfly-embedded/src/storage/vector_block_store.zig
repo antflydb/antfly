@@ -4080,6 +4080,8 @@ pub const Opened = struct {
     fn adviseColdExactReads(self: *const Opened, requests: []const ExactReadRequest) void {
         if (comptime builtin.os.tag != .linux) return;
         const page_size = std.heap.pageSize();
+        var pending: ?ExactAdviceExtent = null;
+        defer if (pending) |extent| extent.submit();
         for (requests) |*request| {
             if (!self.exactMappedEnabled(request.located)) continue;
             const block = request.located.block;
@@ -4089,7 +4091,12 @@ pub const Opened = struct {
             if (retained.shared.payload != .mapped) continue;
             const mapping = retained.shared.payload.mapped.bytes;
             const range = exactReadAdviceRange(mapping.len, block.location.vector_offset, block.location.vector_len, page_size) orelse continue;
-            std.posix.madvise(@alignCast(mapping.ptr + range.start), range.end - range.start, std.posix.MADV.WILLNEED) catch {};
+            const next: ExactAdviceExtent = .{ .base = mapping.ptr, .start = range.start, .end = @min(mapping.len, std.mem.alignForward(usize, range.end, page_size)) };
+            if (pending) |*extent| {
+                if (extent.merge(next)) continue;
+                extent.submit();
+            }
+            pending = next;
         }
     }
 
@@ -4269,6 +4276,36 @@ fn runPositionalReadBatch(
 
 // Limit speculative I/O to the requested float32 payload and at most two
 // OS pages per candidate. All bounds and checksums are rechecked by viewExact.
+// Coalesce only pages already requested within the dispatched 16-vector
+// wave. In particular, never bridge a sparse gap or a mapping boundary.
+const ExactAdviceExtent = struct {
+    base: [*]const u8,
+    start: usize,
+    end: usize,
+
+    fn merge(self: *@This(), next: @This()) bool {
+        if (self.base != next.base or next.start > self.end or next.end < self.start) return false;
+        self.start = @min(self.start, next.start);
+        self.end = @max(self.end, next.end);
+        return true;
+    }
+
+    fn submit(self: @This()) void {
+        std.posix.madvise(@alignCast(@constCast(self.base + self.start)), self.end - self.start, std.posix.MADV.WILLNEED) catch {};
+    }
+};
+
+test "cold exact advice merges adjacent pages without reading gaps or crossing files" {
+    const base = "first".ptr;
+    var extent: ExactAdviceExtent = .{ .base = base, .start = 4096, .end = 8192 };
+    try std.testing.expect(extent.merge(.{ .base = base, .start = 8192, .end = 12288 }));
+    try std.testing.expect(extent.merge(.{ .base = base, .start = 0, .end = 8192 }));
+    try std.testing.expect(!extent.merge(.{ .base = base, .start = 16384, .end = 20480 }));
+    try std.testing.expect(!extent.merge(.{ .base = "second".ptr, .start = 4096, .end = 8192 }));
+    try std.testing.expectEqual(@as(usize, 0), extent.start);
+    try std.testing.expectEqual(@as(usize, 12288), extent.end);
+}
+
 fn exactReadAdviceRange(bytes: usize, offset: usize, len: usize, page_size: usize) ?struct { start: usize, end: usize } {
     if (len == 0 or offset > bytes or len > bytes - offset) return null;
     const start = std.mem.alignBackward(usize, offset, page_size);
@@ -4293,6 +4330,17 @@ test "cold mapped exact candidate latency benchmark" {
     var disk = try lsm_backend.NativeStorage.init(a, .threaded);
     defer disk.deinit();
     const rows = 16384;
+    const Directory = @import("vector_member_directory.zig").Directory;
+    const locality = if (std.c.getenv("ANTFLY_BENCH_DENSE_LOCALITY")) |name| std.mem.span(name) else "";
+    const posting_order = std.mem.eql(u8, locality, "posting");
+    if (locality.len != 0 and !posting_order and !std.mem.eql(u8, locality, "member")) return error.InvalidBenchmarkLayout;
+    const Layout = struct {
+        // 128 lists of 128 members. Transposition is its own inverse.
+        fn transpose(row: usize) usize {
+            return row % 128 * 128 + row / 128;
+        }
+    };
+    const build_start = readWindowClock({});
     {
         var store = try Store.open(a, disk.storage(), path);
         defer store.deinit();
@@ -4300,14 +4348,17 @@ test "cold mapped exact candidate latency benchmark" {
         defer writer.deinit();
         var coords: [768]f32 = undefined;
         for (0..rows) |i| {
-            for (&coords, 0..) |*v, j| v.* = @floatFromInt(i + j);
-            try writer.appendVector("candidate", i + 1, i + 1, &coords);
+            const member = if (posting_order) Layout.transpose(i) else i;
+            for (&coords, 0..) |*v, j| v.* = @floatFromInt(member + j);
+            try writer.appendVector("candidate", i + 1, member + 1, &coords);
         }
         const bytes = try writer.build();
         defer a.free(bytes);
         store.covered_source_sequence = rows;
         try store.publishGeneration(1, rows, &.{.{ .shard_id = 0, .bytes = bytes }}, true);
     }
+    const build_ns = readWindowClock({}) - build_start;
+    const open_start = readWindowClock({});
     var manager = resource_manager_mod.ResourceManager.init(.{});
     defer manager.deinit(a);
     manager.dense_exact_mapped = true;
@@ -4320,6 +4371,7 @@ test "cold mapped exact candidate latency benchmark" {
     defer a.free(file_path);
     const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
     defer file.close(io);
+    const open_ns = readWindowClock({}) - open_start;
     const concurrent = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COLD_CONCURRENT");
     const clients: usize = if (concurrent) 8 else 1;
     // Fixture-only comparison of persisted member references in the candidate
@@ -4344,12 +4396,12 @@ test "cold mapped exact candidate latency benchmark" {
             std.posix.munmap(self.map);
             self.file.close(std.testing.io);
         }
-        fn record(row: usize) [24]u8 {
+        fn record(row: usize, physical: usize) [24]u8 {
             var r: [24]u8 = undefined;
             std.mem.writeInt(u64, r[0..8], row + 1, .little);
             std.mem.writeInt(u64, r[8..16], 1, .little);
             std.mem.writeInt(u32, r[16..20], 0, .little);
-            std.mem.writeInt(u32, r[20..24], @intCast(row), .little);
+            std.mem.writeInt(u32, r[20..24], @intCast(physical), .little);
             return r;
         }
     };
@@ -4357,6 +4409,7 @@ test "cold mapped exact candidate latency benchmark" {
         requests: [709]ExactReadRequest,
         candidate_bytes: []const u8 = &.{},
         separate: ?*vectorindex.hbc_vector_directory.Reader = null,
+        compact: ?Directory = null,
         count: usize = 709,
         elapsed_ns: u64 = 0,
         failure: ?anyerror = null,
@@ -4404,14 +4457,20 @@ test "cold mapped exact candidate latency benchmark" {
                         for (order[0..n], values[0..n]) |row, value| restored[row.slot] = value;
                     }
                     for (self.requests[count..end], count..) |*request, i| {
-                        const stride: usize = if (self.separate == null) 24 else 8;
+                        const stride: usize = if (self.separate == null and self.compact == null) 24 else 8;
                         const candidate = self.candidate_bytes[i * stride ..][0..stride];
                         const member = std.mem.readInt(u64, candidate[0..8], .little);
-                        const ref = if (self.separate != null) restored[i - count] orelse return error.MissingCandidate else candidate;
-                        if (ref.len != 24 or std.mem.readInt(u64, ref[0..8], .little) != member or
-                            std.mem.readInt(u64, ref[8..16], .little) != snapshot.readers[0].generation or
-                            std.mem.readInt(u32, ref[16..20], .little) != snapshot.readers[0].shard_id) return error.StaleCandidateReference;
-                        const row = std.mem.readInt(u32, ref[20..24], .little);
+                        const row = if (self.compact) |plane| compact: {
+                            const loc = plane.lookup(1, snapshot.readers[0].generation, member) orelse return error.MissingCandidate;
+                            if (loc.reader != 0) return error.StaleCandidateReference;
+                            break :compact loc.row;
+                        } else ref_row: {
+                            const ref = if (self.separate != null) restored[i - count] orelse return error.MissingCandidate else candidate;
+                            if (ref.len != 24 or std.mem.readInt(u64, ref[0..8], .little) != member or
+                                std.mem.readInt(u64, ref[8..16], .little) != snapshot.readers[0].generation or
+                                std.mem.readInt(u32, ref[16..20], .little) != snapshot.readers[0].shard_id) return error.StaleCandidateReference;
+                            break :ref_row std.mem.readInt(u32, ref[20..24], .little);
+                        };
                         const found = try snapshot.readers[0].locationAt(row);
                         if (found != .vector or found.vector.revision != member) return error.WrongCandidateReference;
                         request.* = .{ .located = .{ .block = .{ .reader_index = 0, .reader_generation = snapshot.readers[0].generation, .reader_shard_id = snapshot.readers[0].shard_id, .location = found.vector } }, .result_position = member - 1, .scratch = &.{} };
@@ -4432,11 +4491,13 @@ test "cold mapped exact candidate latency benchmark" {
     defer a.free(resident);
     var wal_index: usize = 0;
     var rng: u32 = 41295;
-    for (queries) |*query| {
+    for (queries, 0..) |*query, client| {
         query.* = .{ .requests = undefined };
         for (&query.requests, 0..) |*request, i| {
             rng = rng *% 1664525 +% 1013904223;
-            const row = (rng >> 8) % rows;
+            // Six nearby lists per caller, with overlap between neighboring callers.
+            const row = if (locality.len == 0) (rng >> 8) % rows else Layout.transpose((client * 512 + i) % rows);
+            const physical = if (posting_order) Layout.transpose(row) else row;
             if (mixed and i % wal_stride == 0) {
                 const components = &resident[wal_index];
                 wal_index += 1;
@@ -4453,7 +4514,7 @@ test "cold mapped exact candidate latency benchmark" {
                 .reader_index = 0,
                 .reader_generation = 1,
                 .reader_shard_id = 0,
-                .location = (try opened.readers[0].locationAt(row)).vector,
+                .location = (try opened.readers[0].locationAt(physical)).vector,
             } }, .result_position = row, .scratch = &.{} };
         }
         if (mixed) {
@@ -4470,17 +4531,40 @@ test "cold mapped exact candidate latency benchmark" {
     defer if (directory) |f| f.close();
     var metadata: ?vectorindex.hbc_vector_directory.Reader = null;
     defer if (metadata) |*m| m.deinit();
+    const compact = std.mem.eql(u8, reference_mode, "compact");
+    const plane = try a.alloc(Directory.Location, if (compact) rows else 0);
+    defer a.free(plane);
+    var locator_open_ns: u64 = 0;
+    const directory_start = readWindowClock({});
     if (reference_mode.len != 0) {
-        if (mixed or (!embedded and !std.mem.eql(u8, reference_mode, "separate"))) return error.InvalidBenchmarkLayout;
-        if (!embedded) {
+        if (mixed or (!embedded and !compact and !std.mem.eql(u8, reference_mode, "separate"))) return error.InvalidBenchmarkLayout;
+        if (!embedded and !compact) {
             var writer = try vectorindex.hbc_vector_directory.Writer.init(a);
             defer writer.deinit();
-            for (0..rows) |i| try writer.appendRow(i + 1, null, &ReferenceFile.record(i));
+            for (0..rows) |i| try writer.appendRow(i + 1, null, &ReferenceFile.record(i, if (posting_order) Layout.transpose(i) else i));
             const bytes = try writer.build();
             defer a.free(bytes);
             directory = try ReferenceFile.create(tmp.dir, "metadata", bytes);
             metadata = try vectorindex.hbc_vector_directory.Reader.init(a, directory.?.map);
             metadata.?.mapped_checksum_reads = true;
+        }
+        if (compact) {
+            // The publisher emits the member-to-row directory as it assigns
+            // physical rows. Charge cold reading and verifying those bytes to
+            // opening, before measuring the first query.
+            for (0..rows) |physical| {
+                const member = if (posting_order) Layout.transpose(physical) else physical;
+                plane[member] = .{ .reader = 0, .row = @intCast(physical) };
+            }
+            const data = std.mem.sliceAsBytes(plane);
+            const expected = std.hash.Wyhash.hash(1, data);
+            const persisted = try ReferenceFile.create(tmp.dir, "locator", data);
+            defer persisted.close();
+            try persisted.evict();
+            const restore_start = readWindowClock({});
+            @memcpy(data, persisted.map);
+            if (std.hash.Wyhash.hash(1, data) != expected) return error.InvalidLocatorDirectory;
+            locator_open_ns = readWindowClock({}) - restore_start;
         }
         const stride: usize = if (embedded) 24 else 8;
         var records: std.ArrayList(u8) = .empty;
@@ -4488,15 +4572,17 @@ test "cold mapped exact candidate latency benchmark" {
         const sparse = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_REFERENCE_SPARSE");
         for (queries) |*query| {
             if (sparse) query.count = 1;
-            for (query.requests[0..query.count]) |request| try records.appendSlice(a, ReferenceFile.record(request.result_position)[0..stride]);
+            for (query.requests[0..query.count]) |request| try records.appendSlice(a, ReferenceFile.record(request.result_position, if (posting_order) Layout.transpose(request.result_position) else request.result_position)[0..stride]);
         }
         candidates = try ReferenceFile.create(tmp.dir, "candidates", records.items);
         for (queries, 0..) |*query, i| {
             const length = query.count * stride;
             query.candidate_bytes = candidates.?.map[i * length ..][0..length];
+            if (compact) query.compact = Directory.init(1, 1, 1, plane, 128 * 1024) orelse return error.DirectoryBudgetExceeded;
             query.separate = if (metadata) |*m| m else null;
         }
     }
+    std.debug.print("DENSE_LAYOUT locality={s} references={s} vector_file_bytes={d} build_ns={d} open_ns={d} locator_and_candidate_build_ns={d} resident_locator_bytes={d} cold_locator_open_ns={d} metadata_file_bytes={d}\n", .{ locality, reference_mode, opened.blocks[0].shared.payload.mapped.bytes.len, build_ns, open_ns, readWindowClock({}) - directory_start, plane.len * @sizeOf(Directory.Location), locator_open_ns, if (directory) |f| f.map.len else plane.len * @sizeOf(Directory.Location) });
     // Separate query callers share the same production helper budget, as
     // concurrent requests to one index do. Only the fixture's mapping is evicted.
     var callers = std.Io.Threaded.init(a, .{ .concurrent_limit = .limited(clients) });

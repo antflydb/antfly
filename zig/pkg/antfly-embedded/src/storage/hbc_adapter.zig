@@ -17116,14 +17116,17 @@ pub const HBCIndex = struct {
                     source_sequence,
                     profile,
                 );
-                for (location_ids, location_distances) |vector_id, distance| {
-                    if (!std.math.isFinite(distance)) continue;
-                    for (rerank_positions, 0..) |index, slot| {
-                        if (ranked_items[index].vector_id != vector_id) continue;
-                        distances[slot] = distance;
-                        break;
-                    }
+                // The located batch is in the same order as the unscored
+                // slots. Preserve duplicate candidates and avoid an ID scan
+                // for every hit when most of a large rerank wave is resident.
+                var next: usize = 0;
+                for (distances[0..rerank_positions.len]) |*slot| {
+                    if (std.math.isFinite(slot.*)) continue;
+                    const measured = location_distances[next];
+                    next += 1;
+                    if (std.math.isFinite(measured)) slot.* = measured;
                 }
+                std.debug.assert(next == location_distances.len);
                 miss_count = 0;
                 for (rerank_positions, 0..) |index, slot| {
                     if (std.math.isFinite(distances[slot])) continue;
@@ -18882,6 +18885,20 @@ pub const HBCIndex = struct {
         source_sequence: u64,
         previous: ?*@This() = null,
         active: bool = false,
+
+        pub fn retainedFileBytes(self: *const @This()) u64 {
+            var total = self.generation.wal_committed_bytes.load(.acquire);
+            if (experimentalPostingRootState(self.generation)) |root| {
+                for (root.retained_segments) |segment| total +|= segment.bytes().len;
+            }
+            return total;
+        }
+
+        pub fn memberMatches(self: *const @This(), alloc: Allocator, id: u64, document: []const u8) !bool {
+            var metadata = (try self.generation.resolveValueAlloc(alloc, id, .vector_metadata)) orelse return false;
+            defer metadata.deinit(alloc);
+            return std.mem.eql(u8, metadata.bytes, document);
+        }
 
         pub fn sourceSequence(self: *const @This()) u64 {
             return self.source_sequence;

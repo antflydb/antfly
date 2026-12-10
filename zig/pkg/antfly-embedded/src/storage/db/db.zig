@@ -49876,11 +49876,11 @@ pub const DB = struct {
         if (req.document_authority_mode == .hydrate or (req.document_authority_mode == .candidates and req.document_authority_group == 0)) return false;
         if (req.include_stored or (req.query != .dense_knn and !db_query_search.isDefaultMatchAll(req.query))) return false;
         // Default-deny future request fields. This first snapshot path handles
-        // plain document-member score pages; filters, hydration, grouping and
+        // document-member score pages with explicit ID constraints; hydration, grouping and
         // composed queries keep their existing synchronization.
         var remaining = req;
         const defaults: types.SearchRequest = .{};
-        inline for (.{ "index_alias_fences", "query", "dense", "index_name", "primary_text_index_name", "profile", "limit", "offset", "include_stored", "include_all_fields", "defer_stored_projection", "search_effort", "identity_read_generation", "execution_deadline_ns", "cancellation", "document_authority_mode", "document_authority_group" }) |field| {
+        inline for (.{ "filter_query_json", "exclusion_query_json", "doc_filter_bindings", "filter_ids", "exclude_ids", "filter_doc_ids", "filter_doc_ids_positive", "exclude_doc_ids", "index_alias_fences", "query", "dense", "index_name", "primary_text_index_name", "profile", "limit", "offset", "include_stored", "include_all_fields", "defer_stored_projection", "search_effort", "identity_read_generation", "execution_deadline_ns", "cancellation", "document_authority_mode", "document_authority_group" }) |field| {
             @field(remaining, field) = @field(defaults, field);
         }
         // Empty slices from a decoded wire envelope need not share the
@@ -49913,8 +49913,11 @@ pub const DB = struct {
         fn key(ctx: ?*anyopaque, _: []const u8, id: u64) anyerror!?[]u8 {
             return from(ctx).snapshot.lookupDocKey(id);
         }
-        fn vectorId(_: ?*anyopaque, _: []const u8, _: []const u8) anyerror!?u64 {
-            return error.UnsupportedQueryRequest;
+        fn vectorId(ctx: ?*anyopaque, _: []const u8, document: []const u8) anyerror!?u64 {
+            return from(ctx).snapshot.lookupScopedVectorId(document);
+        }
+        fn ordinalIds(ctx: ?*anyopaque, alloc: Allocator, _: []const u8, ordinals: []const u32) anyerror![]u64 {
+            return from(ctx).snapshot.lookupOrdinalMembers(alloc, ordinals);
         }
         fn allVisible(ctx: ?*anyopaque, generation: ?u64) anyerror!bool {
             return generation == from(ctx).identity_generation;
@@ -49950,10 +49953,15 @@ pub const DB = struct {
                 .load_stored = stored,
             });
         }
+        fn exact(ctx: ?*anyopaque, entry: *index_manager_mod.IndexManager.DenseIndex, req: vectorindex_mod.SearchRequest) anyerror!dense_exact.SearchOutcome {
+            return from(ctx).snapshot.source.context.manager.exactScoreDenseEntryWithRequest(entry, req);
+        }
         fn executor(self: *@This()) db_query_search.DenseSearchExecutor {
-            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .hbc_search = @This().search, .hbc_search_profiled = profiled, .postprocess = postprocess };
+            return .{ .filter_candidate_presence = true, .ctx = self, .text_index_entry = text, .dense_index = index, .lookup_doc_key = key, .lookup_vector_id = vectorId, .lookup_vector_ids_for_ordinals = ordinalIds, .all_docs_visible_fast = allVisible, .load_projected_document = projected, .hbc_search = @This().search, .hbc_search_profiled = profiled, .exact_dense_search = exact, .postprocess = postprocess };
         }
     };
+
+    pub threadlocal var test_snapshot_before_scoring: ?struct { ctx: *anyopaque, pause: *const fn (*anyopaque) void } = null;
 
     fn declineDenseSnapshot(reason: []const u8) ?SearchWithDenseProfileResult {
         if (benchQueryProfileEnabled()) std.log.info("antfly_bench_db_snapshot declined={s}", .{reason});
@@ -49992,15 +50000,29 @@ pub const DB = struct {
         const snapshot_req = try self.searchRequestAtCurrentIdentityGeneration(req);
         const summary = self.core.identity_visibility.summary orelse return declineDenseSnapshot("identity_summary");
         if (!doc_identity.allVisibleFromSummary(summary, snapshot_req.identity_read_generation)) return declineDenseSnapshot("visibility");
-        try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, false);
+        // Resolve indexed policy/field predicates against this catalog and
+        // primary cut. Only fully lowered, owned operands may cross unlock.
+        var scope: AlgebraicDocFilterRequest = .{ .req = snapshot_req };
+        defer scope.deinit();
+        if (req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.doc_filter_bindings.len != 0) {
+            const algebraic = self.core.index_manager.algebraicIndex(null) orelse return declineDenseSnapshot("filter_index");
+            if (algebraic.index.hasErrors() or !algebraic.index.plannerLifecycleReady()) return declineDenseSnapshot("filter_lifecycle");
+            scope = (try self.searchRequestWithDirectAlgebraicDocFilterAlloc(snapshot_req, algebraic.index)) orelse return declineDenseSnapshot("filter_residual");
+            if (scope.resolved_doc_filter == null or scope.resolved_doc_filter.?.hasLegacy() or
+                scope.req.filter_query_json.len != 0 or scope.req.exclusion_query_json.len != 0 or scope.req.doc_filter_bindings.len != 0)
+                return declineDenseSnapshot("filter_residual");
+        }
+        try self.proveVectorSearchAccessPath(req.index_name, .dense_vector, hasNativeDocIdConstraints(scope.req));
         var schema_view = if (req.document_authority_mode != .none) self.core.acquireSchemaView() else null;
         defer if (schema_view) |*view| view.release();
-        var captured = (try self.core.index_manager.captureDenseReadSnapshotWithPrimary(entry, self.core.nextDerivedSequence(), req.document_authority_mode != .none)) orelse return declineDenseSnapshot("generation_bundle");
+        const pin_primary = scope.resolved_doc_filter != null or req.document_authority_mode != .none or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0;
+        var captured = (try self.core.index_manager.captureDenseReadSnapshotWithPrimary(entry, self.core.nextDerivedSequence(), pin_primary)) orelse return declineDenseSnapshot("generation_bundle");
         defer captured.deinit();
         // Every mutable input is now captured; index lifetime remains protected
         // by the catalog lease until result metadata is fully materialized.
         self.core.unlockApplyShared();
         apply_held = false;
+        if (builtin.is_test) if (test_snapshot_before_scoring) |hook| hook.pause(hook.ctx);
         captured.activate();
         defer captured.deactivate();
         var context: DenseSnapshotExecutor = .{ .snapshot = &captured, .identity_generation = snapshot_req.identity_read_generation.? };
@@ -50009,10 +50031,11 @@ pub const DB = struct {
         const started = platform_time.monotonicNs();
         errdefer observeSearchFailureMetric(metric_name, .vector, platform_time.monotonicNs() -| started);
         if (include_profile) {
-            var result = db_query_search.searchDenseProfiled(alloc, snapshot_req, dense, context.executor()) catch |err| switch (err) {
+            var result = db_query_search.searchDenseProfiled(alloc, scope.req, dense, context.executor()) catch |err| switch (err) {
                 // Release the immutable bundle before retrying through the DB
                 // path that owns durable repair and current-generation checks.
-                error.IncompletePublishedSnapshot, error.DenseSnapshotNeedsPrimary => return null,
+                error.IncompletePublishedSnapshot => return declineDenseSnapshot("incomplete_generation"),
+                error.DenseSnapshotNeedsPrimary => return declineDenseSnapshot("primary_mapping"),
                 else => return err,
             };
             errdefer result.result.deinit();
@@ -50029,8 +50052,9 @@ pub const DB = struct {
             result.profile.search_route = if (captured.source.snapshot_native_only) "hbc_snapshot_native" else "hbc_snapshot";
             return .{ .request = snapshot_req, .result = result.result, .dense_profile = result.profile };
         }
-        var result = db_query_search.searchDense(alloc, snapshot_req, dense, context.executor()) catch |err| switch (err) {
-            error.IncompletePublishedSnapshot, error.DenseSnapshotNeedsPrimary => return null,
+        var result = db_query_search.searchDense(alloc, scope.req, dense, context.executor()) catch |err| switch (err) {
+            error.IncompletePublishedSnapshot => return declineDenseSnapshot("incomplete_generation"),
+            error.DenseSnapshotNeedsPrimary => return declineDenseSnapshot("primary_mapping"),
             else => return err,
         };
         errdefer result.deinit();
@@ -146412,10 +146436,10 @@ test "query snapshot eligibility declines residual and future request features" 
     try std.testing.expect(!DB.snapshotDenseRequestEligible(changed));
     changed = req;
     changed.filter_doc_ids = &.{"doc:a"};
-    try std.testing.expect(!DB.snapshotDenseRequestEligible(changed));
+    try std.testing.expect(DB.snapshotDenseRequestEligible(changed));
     changed = req;
     changed.filter_query_json = "{\"match_all\":{}}";
-    try std.testing.expect(!DB.snapshotDenseRequestEligible(changed));
+    try std.testing.expect(DB.snapshotDenseRequestEligible(changed));
 }
 
 test "db prepared posting refresh rejects index replacement and releases capture ownership" {
