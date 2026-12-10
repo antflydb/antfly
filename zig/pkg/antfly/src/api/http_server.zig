@@ -19760,7 +19760,10 @@ pub const ApiHttpServer = struct {
                 else => return err,
             }) |resource| return resource;
         }
-        return getIndexResourceWithExpected(self, alloc, table.name, index, request, table);
+        return getIndexResourceWithExpected(self, alloc, table.name, index, request, table) catch |err| switch (err) {
+            error.Unavailable => error.IndexAliasTargetNotReady,
+            else => err,
+        };
     }
 
     fn executePublicTableGetIndex(
@@ -19783,16 +19786,16 @@ pub const ApiHttpServer = struct {
     ) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         try ensureTableOperationActive(request);
-        var snapshot = (self.statusAdminSnapshot() catch return error.InternalFailure) orelse return error.NotFound;
+        var snapshot = ((if (expected != null) self.source.adminSnapshot() else self.statusAdminSnapshot()) catch return error.InternalFailure) orelse return error.NotFound;
         defer self.source.freeAdminSnapshot(&snapshot);
         const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.NotFound;
         if (expected) |record| if (!metadata_table_manager.tableDefinitionsEqual(record, table.*)) return error.Conflict;
-        const body = try self.renderPublicTableGetIndex(alloc, table_name, index_name, request, &snapshot, table);
+        const body = try self.renderPublicTableGetIndex(alloc, table_name, index_name, request, &snapshot, table, expected != null);
         errdefer alloc.free(body);
         return self.withIndexAnnotations(alloc, table.*, index_name, request, body);
     }
 
-    fn renderPublicTableGetIndex(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, request: api_operation.RequestContext, snapshot: *const metadata_api.AdminSnapshot, table: *const metadata_table_manager.TableRecord) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
+    fn renderPublicTableGetIndex(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, request: api_operation.RequestContext, snapshot: *const metadata_api.AdminSnapshot, table: *const metadata_table_manager.TableRecord, alias_admission: bool) public_table_http.TableApi.ExecuteGetIndexError![]u8 {
         if (table.storage.engine == .object) {
             if (try self.nativeObjectIndexResource(alloc, table.*, .{ .get = index_name }, request)) |resource| return resource;
         }
@@ -19827,8 +19830,15 @@ pub const ApiHttpServer = struct {
             .name = index_name,
             .identity = indexes_api.indexRuntimeIdentity(alloc, index_name, lookup.config) catch return error.InternalFailure,
         };
-        var local_statuses = self.indexTableRuntimeStatusesWithSnapshot(table_name, target, snapshot) catch return error.InternalFailure;
-        defer if (local_statuses) |*status| status.deinit(self.alloc);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        var local_statuses = if (alias_admission)
+            self.readAliasIndexStatuses(scratch.allocator(), table.*, index_name, snapshot, request) catch |err| return mapDagStatusError(err)
+        else
+            self.indexTableRuntimeStatusesWithSnapshot(table_name, target, snapshot) catch return error.InternalFailure;
+        defer if (!alias_admission) {
+            if (local_statuses) |*status| status.deinit(self.alloc);
+        };
         const body = indexes_api.encodeSingleIndexLookupForTable(
             alloc,
             snapshot,
@@ -19852,6 +19862,35 @@ pub const ApiHttpServer = struct {
         const updated = std.json.Stringify.valueAlloc(alloc, resource, .{}) catch return error.InternalFailure;
         alloc.free(body);
         return updated;
+    }
+
+    fn readAliasIndexStatuses(self: *ApiHttpServer, arena: std.mem.Allocator, table: metadata_table_manager.TableRecord, index: []const u8, snapshot: *const metadata_api.AdminSnapshot, request: api_operation.RequestContext) !runtime_status.LocalTableRuntimeStatuses {
+        const reads = self.table_reads orelse return error.Unavailable;
+        var items: std.ArrayList(runtime_status.LocalTableRuntimeStatus) = .empty;
+        for (snapshot.ranges) |range| {
+            if (range.table_id != table.table_id) continue;
+            try request.ensureActive();
+            const control = try std.json.Stringify.valueAlloc(arena, .{
+                .mode = "alias_index_status",
+                .alias_target = .{ .name = index, .namespace = .{
+                    .table_id = table.table_id,
+                    .shard_id = metadata_table_manager.rangeDocIdentityShardId(range),
+                    .range_id = metadata_table_manager.rangeDocIdentityRangeId(range),
+                } },
+            }, .{});
+            var result = (try reads.lookup(arena, table.name, range.start_key, .{
+                .relational_topology_json = control,
+                .execution_deadline_ns = request.deadline_ns,
+                .execution_io = request.deadline_io,
+                .cancellation = request.cancellation,
+            }, .read_index)) orelse return error.Unavailable;
+            defer result.deinit(arena);
+            const stats = try std.json.parseFromSliceLeaky(db_mod.types.DBStats, arena, result.json, .{ .allocate = .alloc_always });
+            if (stats.indexes.len != 1 or !std.mem.eql(u8, stats.indexes[0].name, index)) return error.Unavailable;
+            try items.append(arena, .{ .group_id = range.group_id, .metadata = .{ .source = .live_writer_publish, .freshness = .fresh }, .stats = stats });
+        }
+        if (items.items.len == 0) return error.Unavailable;
+        return .{ .items = items.items };
     }
 
     const DagStatusContract = @import("antfly_local_sources").storage_db_dag_activation_contract;

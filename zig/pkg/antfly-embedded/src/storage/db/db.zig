@@ -35592,8 +35592,9 @@ pub const DB = struct {
 
     fn lookupRelationalTopology(self: *DB, alloc: Allocator, request_json: []const u8, opts: types.LookupOptions) !?types.LookupResult {
         var request = try std.json.parseFromSlice(struct {
-            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_accepted_votes, dag_prepared_source, dag_staged_publication_preview, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
+            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, alias_index_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_accepted_votes, dag_prepared_source, dag_staged_publication_preview, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
             scope: ?@import("online_source_contract.zig").Scope = null,
+            alias_target: ?struct { namespace: doc_identity.Namespace, name: []const u8 } = null,
             dag_index: ?@import("dag_activation_contract.zig").IndexStatusRequest = null,
             dag_indexes: ?[]const @import("dag_activation_contract.zig").IndexStatusRequest = null,
             dag_candidate: ?@import("dag_activation_contract.zig").CandidateRequest = null,
@@ -35618,6 +35619,7 @@ pub const DB = struct {
         }, alloc, request_json, .{});
         defer request.deinit();
         if ((request.value.mode == .online_source_status) != (request.value.scope != null)) return error.InvalidOnlineSourceCommand;
+        if ((request.value.mode == .alias_index_status) != (request.value.alias_target != null)) return error.InvalidBatchRequest;
         if (request.value.dag_index != null and request.value.dag_indexes != null) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_activation_index_status) != (request.value.dag_index != null or request.value.dag_indexes != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_activation_candidate) != (request.value.dag_candidate != null)) return error.InvalidBatchRequest;
@@ -35791,6 +35793,29 @@ pub const DB = struct {
                 try @import("relational/integrity/json.zig").write(state, &stream);
             },
             .online_source_status => try @import("relational/integrity/json.zig").write(try self.onlineSourceStatus(request.value.scope.?), &stream),
+            .alias_index_status => {
+                const target = request.value.alias_target.?;
+                if (!self.open_mode.allowsIndexWorkers() or !self.core.tryLockApplyShared())
+                    return error.StorageReadTemporarilyUnavailable;
+                var stats_value = blk: {
+                    defer self.core.unlockApplyShared();
+                    if (!self.core.identity_namespace.eql(target.namespace)) return error.StorageReadTemporarilyUnavailable;
+                    const config = self.core.index_manager.get(target.name) orelse return error.StorageReadTemporarilyUnavailable;
+                    break :blk try self.statsForConfigsLocked(alloc, &.{config.*});
+                };
+                defer types.freeDBStats(alloc, stats_value);
+                self.overlayRuntimeStatusRuntimeBestEffort(&stats_value);
+                try stream.write(.{
+                    .indexes = stats_value.indexes,
+                    .source_doc_count = stats_value.source_doc_count,
+                    .async_indexing = stats_value.async_indexing,
+                    .enrichment = stats_value.enrichment,
+                    .graph_metric_runtime = stats_value.graph_metric_runtime,
+                    .resolution = stats_value.resolution,
+                    .promotion = stats_value.promotion,
+                    .resolver_replay = stats_value.resolver_replay,
+                });
+            },
             .dag_activation_index_status => {
                 var read = try self.core.store.beginReadTxn();
                 defer read.abort();
@@ -51770,6 +51795,12 @@ pub const DB = struct {
     }
 
     fn statsLocked(self: *DB, alloc: Allocator) !types.DBStats {
+        const configs = try self.core.listIndexes(alloc);
+        defer types.freeIndexConfigs(alloc, configs);
+        return self.statsForConfigsLocked(alloc, configs);
+    }
+
+    fn statsForConfigsLocked(self: *DB, alloc: Allocator, configs: []const types.IndexConfig) !types.DBStats {
         // Serialize owner captures, not HTTP reads. A stamp orders the whole
         // coherent capture; concurrent captures cannot assign a newer revision
         // to an older payload. Individual index snapshots retain their own
@@ -51777,8 +51808,6 @@ pub const DB = struct {
         lockAtomic(&self.status_publication_mutex);
         defer self.status_publication_mutex.unlock();
         self.status_publication_revision += 1;
-        const configs = try self.core.listIndexes(alloc);
-        defer types.freeIndexConfigs(alloc, configs);
         var durable_index_repairs = try self.loadIndexRepairStateForStats(alloc);
         defer if (durable_index_repairs) |*state| state.deinit(alloc);
         const async_indexing = self.snapshotAsyncIndexingStats();
