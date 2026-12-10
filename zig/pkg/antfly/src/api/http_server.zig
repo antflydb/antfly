@@ -1795,6 +1795,7 @@ pub const ApiHttpServerConfig = struct {
     managed_cohort_attest: ?@import("../metadata/managed_replica_cohort.zig").AttestationPort = null,
     managed_point_read: ?@import("managed_point_operations.zig").Port = null,
     native_point_read: ?@import("native_point_operations.zig").Port = null,
+    native_point_write: ?@import("native_point_operations.zig").WritePort = null,
     managed_point_write: ?@import("managed_point_operations.zig").WritePort = null,
     native_history_grant: ?@import("history_grant_operations.zig").Port = null,
     native_history_resolution: ?@import("history_resolution_operations.zig").Port = null,

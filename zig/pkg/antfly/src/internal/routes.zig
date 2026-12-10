@@ -20,6 +20,7 @@ pub const base = "/internal/v1";
 pub const native_primary_prepare = base ++ "/native-primary/prepare-v1";
 pub const native_primary_mount = base ++ "/native-primary/mount-proof-v1";
 pub const native_primary_point_read = base ++ "/native-primary/point-read-v1";
+pub const native_primary_point_write = base ++ "/native-primary/point-write-v1";
 pub const managed_file_offer = base ++ "/managed/file-offer-v1";
 pub const managed_cohort_attest = base ++ "/managed/cohort-attest-v1";
 pub const managed_point_read = base ++ "/managed/point-read-v1";

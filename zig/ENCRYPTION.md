@@ -582,6 +582,19 @@ enabling a public-key recipient profile. Keep algorithm negotiation at
 connection and key-envelope boundaries so these evaluations carry no
 per-page or per-row public-key cost. [FrodoKEM specification draft](https://datatracker.ietf.org/doc/html/draft-longa-cfrg-frodokem-04) · [NIST HQC selection](https://www.nist.gov/news-events/news/2025/03/nist-selects-hqc-fifth-algorithm-post-quantum-encryption)
 
+Inventory retained archives by wrapping suite and key generation, and
+record which copies of each archive can be replaced. For routine suite
+migration, publish and cold-restore a successor envelope before
+retiring the old recipient. If an old wrap may already expose its data
+key, re-encrypt retained data with a fresh key. Copies already captured
+with the old wrap remain exposed. Qualify both cases and include
+immutable copies and their retention windows in the retirement record.
+
+Use stateless signers for the offline manifest profile. A replicated or
+restored signer can reuse the signing state required by LMS or XMSS
+unless that state is protected independently of the database lifecycle.
+[Soghoian's analysis](https://soghoian.net/blog/internet-needs-new-locks/)
+
 #### Deployment qualification
 
 Use the native S3 and KMS policies to require ML-KEM on backup traffic.
@@ -3374,8 +3387,13 @@ and namespace uses these published routes for native tables. It checks
 table permissions and caller row filters, retries admitted voters when
 a leader hint is stale, and returns the usual document and version header.
 Derived fields and catalog row policies need separate serving support.
-Public create, batch writes, search, and typed relational reads still
-need to use the native owners.
+The private write endpoint supports unconditional document puts and
+deletes within one published range. It checks route, range bounds, and
+schema before proposing. A successful response confirms the exact
+term, index, and payload digest after durable apply. Errors after
+proposal without that confirmation report an unknown outcome.
+Public create, public batch writes, search, and typed relational reads
+still need to use the native owners.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

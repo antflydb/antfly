@@ -4812,7 +4812,7 @@ pub const ControlledRaftHost = struct {
 
     /// The serialized host caller has already authorized this batch against
     /// the current route and schema. Raft owns acknowledgment after apply.
-    pub fn proposeNativeBatch(self: *ControlledRaftHost, request: antfly.db.types.BatchRequest, accepted_index: *?u64) !void {
+    pub fn proposeNativeBatch(self: *ControlledRaftHost, request: antfly.db.types.BatchRequest, accepted_index: *?u64, out_digest: ?*[32]u8) !void {
         const data = try self.replica.encodeNativeProposal(self.alloc, request);
         defer {
             std.crypto.secureZero(u8, data);
@@ -4822,6 +4822,7 @@ pub const ControlledRaftHost = struct {
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(data, &digest, .{});
         self.replica.admitted_native_digest = digest;
+        if (out_digest) |out| out.* = digest;
         defer self.replica.admitted_native_digest = null;
         try self.raft.host.proposeWithReceipt(self.replica.placement.record.group_id, data, accepted_index);
     }
@@ -5398,7 +5399,7 @@ test "native primary startup sweep mounts only a locally prepared admitted range
             .storage = .{ .primary_key_policy_id = try @import("antfly_local_sources").common_config.primary_key_policy.PolicyId.parse("00112233445566778899aabbccddeeff") },
             .desired_replica_count = 1,
         },
-        .range = .{ .group_id = group, .range_id = 9, .table_id = 7, .start_key = "", .end_key = null, .doc_identity_shard_id = group, .doc_identity_range_id = 9 },
+        .range = .{ .group_id = group, .range_id = 9, .table_id = 7, .start_key = "", .end_key = "z", .doc_identity_shard_id = group, .doc_identity_range_id = 9 },
         .stores = &stores,
         .placements = &placements,
     };
@@ -5522,9 +5523,11 @@ test "native primary startup sweep mounts only a locally prepared admitted range
         .endpoints = &.{},
     };
     const key = "account";
-    var index: ?u64 = null;
-    try host.proposeNativeBatch(.{ .writes = &.{.{ .key = key, .value = "{\"balance\":100}" }} }, &index);
-    const required = index orelse return error.TestUnexpectedResult;
+    try std.testing.expectError(error.InvalidBatchRequest, ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{.{ .key = key, .value = "{\"_artifacts\":{}}" }} }, .{}));
+    try std.testing.expectError(error.InvalidCatalogMutation, ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{ .{ .key = key, .value = "{}" }, .{ .key = "z", .value = "{}" } } }, .{}));
+    const write = try ranges.beginNativePointWrite(a, route, cut.table.name, key, .{ .writes = &.{.{ .key = key, .value = "{\"balance\":100}" }} }, .{});
+    const required = write.receipt.index;
+    try std.testing.expect(!try ranges.pollNativePointWrite(write));
     var pending = try ranges.beginNativePointRead(route, cut.table.name, key, required);
     defer ranges.cancelRead(pending);
     try std.testing.expect((try ranges.qualifyNativePointRead(route, cut.table.name, key, &pending)) == null);
@@ -5535,6 +5538,10 @@ test "native primary startup sweep mounts only a locally prepared admitted range
         }
         return error.TestUnexpectedResult;
     };
+    try std.testing.expect(try ranges.pollNativePointWrite(write));
+    var tampered = write;
+    tampered.digest[0] ^= 1;
+    try std.testing.expectError(error.ConflictingDataApplyBatch, ranges.pollNativePointWrite(tampered));
     const stored = (try owner.lookupNativeDocument(a, key)) orelse return error.TestUnexpectedResult;
     defer a.free(stored.json);
     const decoded = try std.json.parseFromSlice(struct { balance: u64 }, a, stored.json, .{ .ignore_unknown_fields = true });
@@ -5569,6 +5576,26 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     try std.testing.expectEqual(stored.version, reply.version);
     lookup.lookup.key_hex = "6d697373696e67";
     try std.testing.expect((try DataServer.readNativePrimaryPoint(&ranges, source, a, authority, lookup, .{})) == null);
+    var mutation: point.WriteRequest = .{
+        .lookup = .{ .table = cut.table.name, .key_hex = "6e6577" },
+        .expected = route.binding(),
+        .writes = &.{.{ .key = "new", .json = "{\"balance\":200}" }},
+        .deletes = &.{"account"},
+    };
+    mutation.expected.plan[0] ^= 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, DataServer.writeNativePrimaryPoint(&ranges, source, a, authority, mutation, .{}));
+    mutation.expected.plan = route.plan;
+    const receipt = try DataServer.writeNativePrimaryPoint(&ranges, source, a, authority, mutation, .{});
+    try std.testing.expect(receipt.index > required);
+    lookup.minimum_index = receipt.index;
+    lookup.lookup.key_hex = "6163636f756e74";
+    try std.testing.expect((try DataServer.readNativePrimaryPoint(&ranges, source, a, authority, lookup, .{})) == null);
+    lookup.lookup.key_hex = mutation.lookup.key_hex;
+    const replacement = (try DataServer.readNativePrimaryPoint(&ranges, source, a, authority, lookup, .{})) orelse return error.TestUnexpectedResult;
+    defer a.free(replacement.json);
+    const replaced = try std.json.parseFromSlice(struct { balance: u64 }, a, replacement.json, .{ .ignore_unknown_fields = true });
+    defer replaced.deinit();
+    try std.testing.expectEqual(@as(u64, 200), replaced.value.balance);
     request.placement.plan[0] ^= 1;
     try std.testing.expectError(error.InvalidNativePrimaryReadiness, ranges.attestNativeMount(node, authority, a, request));
 }
@@ -6220,6 +6247,69 @@ pub const ManagedRaftRanges = struct {
         try mount.host.replica.requireNativeDocumentPoint(route, table, key);
         if (!mount.host.raft.host.isLocalLeader(route.group_id)) return error.NotLeader;
         return self.beginHostRead(mount.host, route.group_id, mount.owner_epoch, @max(minimum_index, route.mounted.index));
+    }
+
+    const PendingNativeWrite = struct {
+        group: u64,
+        owner_epoch: u64,
+        receipt: @import("../api/native_point_operations.zig").WriteReceipt,
+        digest: [32]u8,
+    };
+
+    fn beginNativePointWrite(self: *ManagedRaftRanges, a: std.mem.Allocator, route: NativePointRoute, table: []const u8, anchor: []const u8, batch: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext) !PendingNativeWrite {
+        const mount = current: {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const mounted = self.native_mounts.get(route.group_id) orelse return error.ReadUnavailable;
+            try mounted.host.replica.requireNativeDocumentPoint(route, table, anchor);
+            break :current mounted;
+        };
+        try mount.host.replica.validateNativeDocumentBatch(a, route, table, batch);
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        try context.ensureActive();
+        if (self.native_mounts.get(route.group_id) != mount or !mount.host.raft.host.isLocalLeader(route.group_id))
+            return error.NotLeader;
+        const status = mount.host.raft.host.raftStatus(route.group_id) orelse return error.NotLeader;
+        if (status.hard.current_term < route.mounted.term) return error.ReadUnavailable;
+        var index: ?u64 = null;
+        var digest: [32]u8 = undefined;
+        mount.host.proposeNativeBatch(batch, &index, &digest) catch |err| {
+            // Once accepted, only the apply receipt or an unknown outcome
+            // is safe to return. The write may outlive the leader or caller.
+            if (index == null) return err;
+        };
+        return .{
+            .group = route.group_id,
+            .owner_epoch = mount.owner_epoch,
+            .receipt = .{ .term = status.hard.current_term, .index = index orelse return error.RaftBatchWriteOutcomeUnknown },
+            .digest = digest,
+        };
+    }
+
+    fn pollNativePointWrite(self: *ManagedRaftRanges, pending: PendingNativeWrite) !bool {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.native_mounts.get(pending.group) orelse return error.RaftBatchWriteOutcomeUnknown;
+        if (mount.owner_epoch != pending.owner_epoch) return error.RaftBatchWriteOutcomeUnknown;
+        const replica = &mount.host.replica;
+        const wal = &replica.wal;
+        if (wal.completedAppliedIndex() < pending.receipt.index) return false;
+        try replica.verifyCommittedNativeBatch(self.alloc, pending.receipt.term, pending.receipt.index, pending.digest);
+        if (wal.durableCompletedAppliedIndex() >= pending.receipt.index) return true;
+        return wal.ensureDurablyAppliedThrough(wal.durable_hard_state.current_term, pending.receipt.index);
+    }
+
+    fn waitNativePointWrite(self: *ManagedRaftRanges, pending: PendingNativeWrite, context: antfly.public_api.operation.RequestContext) !@import("../api/native_point_operations.zig").WriteReceipt {
+        const remaining = context.remainingTimeoutMs() catch return error.RaftBatchWriteOutcomeUnknown;
+        const budget = @min(remaining orelse 1000, 1000);
+        const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, budget) * std.time.ns_per_ms;
+        while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
+            context.ensureActive() catch return error.RaftBatchWriteOutcomeUnknown;
+            if (self.pollNativePointWrite(pending) catch return error.RaftBatchWriteOutcomeUnknown) return pending.receipt;
+            self.io.sleep(.fromMilliseconds(2), .awake) catch return error.RaftBatchWriteOutcomeUnknown;
+        }
+        return error.RaftBatchWriteOutcomeUnknown;
     }
 
     fn qualifyNativePointRead(self: *ManagedRaftRanges, route: NativePointRoute, table: []const u8, key: []const u8, pending: *ReadRequest) !?*const @import("managed_replica.zig").Replica {
@@ -11237,20 +11327,48 @@ pub const DataServer = struct {
         return readNativePrimaryPoint(ranges, self.status_source, a, .{ .metadata_group_id = identity.metadata_group_id, .metadata_incarnation = identity.metadata_incarnation }, request, context);
     }
 
-    fn readNativePrimaryPoint(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, request: @import("../api/native_point_operations.zig").Request, context: antfly.public_api.operation.RequestContext) !?@import("../api/native_point_operations.zig").Row {
-        const birth = @import("../metadata/native_primary_birth.zig");
+    fn resolveNativePrimaryPoint(source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, lookup: @import("../metadata/native_primary_birth.zig").PointRouteRequest, expected: @import("../metadata/native_primary_birth.zig").PointRoute.Binding, context: antfly.public_api.operation.RequestContext) !std.json.Parsed(?@import("../metadata/native_primary_birth.zig").PointRoute) {
+        const Route = @import("../metadata/native_primary_birth.zig").PointRoute;
         try context.ensureActive();
-        var key_buf: [birth.PointRouteRequest.max_key_bytes]u8 = undefined;
-        const key = try request.lookup.key(&key_buf);
-        if (!std.meta.eql(authority, request.expected.authority)) return error.CatalogGenerationChanged;
-        const bytes = try source.systemCatalog(a, context, .{ .native_primary_point_route = request.lookup });
+        if (!std.meta.eql(authority, expected.authority)) return error.CatalogGenerationChanged;
+        const bytes = try source.systemCatalog(a, context, .{ .native_primary_point_route = lookup });
         defer a.free(bytes);
-        if (bytes.len > birth.PointRoute.max_encoded_bytes) return error.InvalidCatalogMutation;
-        const parsed = try std.json.parseFromSlice(?birth.PointRoute, a, bytes, .{});
-        defer parsed.deinit();
+        if (bytes.len > Route.max_encoded_bytes) return error.InvalidCatalogMutation;
+        const parsed = try std.json.parseFromSlice(?Route, a, bytes, .{ .allocate = .alloc_always });
+        errdefer parsed.deinit();
         const route = parsed.value orelse return error.ReadUnavailable;
-        if (!std.meta.eql(route.binding(), request.expected)) return error.CatalogGenerationChanged;
-        return ranges.readNativePoint(a, route, request.lookup.table, key, request.minimum_index, context);
+        if (!std.meta.eql(route.binding(), expected)) return error.CatalogGenerationChanged;
+        return parsed;
+    }
+
+    fn readNativePrimaryPoint(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, request: @import("../api/native_point_operations.zig").Request, context: antfly.public_api.operation.RequestContext) !?@import("../api/native_point_operations.zig").Row {
+        var key_buf: [@import("../metadata/native_primary_birth.zig").PointRouteRequest.max_key_bytes]u8 = undefined;
+        const key = try request.lookup.key(&key_buf);
+        const parsed = try resolveNativePrimaryPoint(source, a, authority, request.lookup, request.expected, context);
+        defer parsed.deinit();
+        return ranges.readNativePoint(a, parsed.value.?, request.lookup.table, key, request.minimum_index, context);
+    }
+
+    fn nativePointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/native_point_operations.zig").WriteRequest, context: antfly.public_api.operation.RequestContext) !@import("../api/native_point_operations.zig").WriteReceipt {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (!self.store_registration_confirmed) return error.ReadUnavailable;
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        const identity = try self.schemaRecoveryIdentity();
+        return writeNativePrimaryPoint(ranges, self.status_source, a, .{ .metadata_group_id = identity.metadata_group_id, .metadata_incarnation = identity.metadata_incarnation }, request, context);
+    }
+
+    fn writeNativePrimaryPoint(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, request: @import("../api/native_point_operations.zig").WriteRequest, context: antfly.public_api.operation.RequestContext) !@import("../api/native_point_operations.zig").WriteReceipt {
+        var key_buf: [@import("../metadata/native_primary_birth.zig").PointRouteRequest.max_key_bytes]u8 = undefined;
+        const anchor = try request.lookup.key(&key_buf);
+        const first = if (request.writes.len != 0) request.writes[0].key else if (request.deletes.len != 0) request.deletes[0] else return error.InvalidBatchRequest;
+        if (!std.mem.eql(u8, first, anchor)) return error.InvalidBatchRequest;
+        const parsed = try resolveNativePrimaryPoint(source, a, authority, request.lookup, request.expected, context);
+        defer parsed.deinit();
+        const writes = try a.alloc(antfly.db.types.BatchWrite, request.writes.len);
+        defer a.free(writes);
+        for (writes, request.writes) |*write, input| write.* = .{ .key = input.key, .value = input.json };
+        const pending = try ranges.beginNativePointWrite(a, parsed.value.?, request.lookup.table, anchor, .{ .writes = writes, .deletes = request.deletes }, context);
+        return ranges.waitNativePointWrite(pending, context);
     }
 
     fn managedPointReadOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").Request, context: antfly.public_api.operation.RequestContext) !?[]u8 {
@@ -12058,6 +12176,10 @@ pub const DataServer = struct {
             null;
         api_server_cfg.native_point_read = if (self.data_raft != null and self.primary_key_registry.directory != null)
             .{ .ptr = self, .read = nativePointReadOperation }
+        else
+            null;
+        api_server_cfg.native_point_write = if (self.data_raft != null and self.primary_key_registry.directory != null)
+            .{ .ptr = self, .write = nativePointWriteOperation }
         else
             null;
         api_server_cfg.managed_point_read = if (self.data_raft != null) .{ .ptr = self, .read_fn = managedPointReadOperation } else null;

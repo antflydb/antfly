@@ -1096,7 +1096,7 @@ pub const Replica = struct {
         voters: []u64,
 
         bounds: ByteRange,
-        document_mode: bool,
+        schema: local.api_local_tables.ParsedTableSchema,
 
         const frame = "AFNW1";
         const frame_bytes = frame.len + @sizeOf(native_readiness.Digest);
@@ -1136,6 +1136,7 @@ pub const Replica = struct {
             self.alloc.free(self.table);
             self.alloc.free(self.voters);
             self.bounds.deinit(self.alloc);
+            self.schema.deinit(self.alloc);
         }
     };
 
@@ -1271,7 +1272,7 @@ pub const Replica = struct {
         const end = if (mapped.range.end.len == 0) "" else try a.dupe(u8, mapped.range.end);
         errdefer if (end.len != 0) a.free(end);
         var schema = try local.api_local_tables.parseValidatedTableSchema(a, mapped.schema_json);
-        defer schema.deinit(a);
+        errdefer schema.deinit(a);
         const voters = try a.alloc(u64, plan.members.len);
         errdefer a.free(voters);
         for (voters, plan.members) |*voter, member| voter.* = member.node_id;
@@ -1309,7 +1310,7 @@ pub const Replica = struct {
             .plan = plan,
             .voters = voters,
             .bounds = .{ .start = start, .end = end },
-            .document_mode = schema.storage_mode == .document,
+            .schema = schema,
         };
         return replica;
     }
@@ -1327,8 +1328,46 @@ pub const Replica = struct {
             placement.record.group_id != route.group_id or placement.namespace.range_id != route.range_id or
             !std.mem.eql(u8, writer.table, table) or !std.crypto.timing_safe.eql(native_readiness.Digest, writer.plan.digest, route.plan))
             return error.CatalogGenerationChanged;
-        if (!writer.document_mode) return error.UnsupportedOperation;
+        if (writer.schema.storage_mode != .document) return error.UnsupportedOperation;
         if (!writer.bounds.contains(key) or !std.unicode.utf8ValidateSlice(key)) return error.InvalidCatalogMutation;
+    }
+
+    pub fn validateNativeDocumentBatch(self: *const Replica, a: std.mem.Allocator, route: native_birth.PointRoute, table: []const u8, request: local.storage_db_types.BatchRequest) !void {
+        const writer = if (self.native_writer) |*value| value else return error.StorageOwnerAdmissionPending;
+        for (request.writes) |write| {
+            try self.requireNativeDocumentPoint(route, table, write.key);
+            try validateNativeWriteKey(write.key);
+            // Raw derived values have their own admission and publication
+            // controls. Unconditional row writes cannot populate them.
+            const value = std.json.parseFromSlice(std.json.Value, a, write.value, .{ .parse_numbers = false }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidBatchRequest,
+            };
+            defer value.deinit();
+            if (value.value != .object) return error.InvalidBatchRequest;
+            for ([_][]const u8{ "_artifacts", "_chunks", "_embeddings", "_seed_conflict" }) |reserved| {
+                if (value.value.object.contains(reserved)) return error.InvalidBatchRequest;
+            }
+        }
+        for (request.deletes) |key| {
+            try self.requireNativeDocumentPoint(route, table, key);
+            try validateNativeWriteKey(key);
+        }
+        local.api_local_tables.validateWritesAgainstTableSchema(a, writer.schema, request.writes) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidBatchRequest,
+        };
+    }
+
+    fn validateNativeWriteKey(key: []const u8) !void {
+        if (key.len == 0 or key.len > native_birth.PointRouteRequest.max_key_bytes or key[0] == 0)
+            return error.InvalidBatchRequest;
+    }
+
+    pub fn verifyCommittedNativeBatch(self: *Replica, a: std.mem.Allocator, term: u64, index: u64, digest: [32]u8) !void {
+        if (self.native_writer == null) return error.StorageOwnerAdmissionPending;
+        var marker = NativeWriter.digest_frame[0..NativeWriter.digest_frame.len].* ++ digest;
+        try self.verifyNativeProjection(a, self.placement.record.group_id, .{ .term = term, .index = index, .data = &marker });
     }
 
     pub fn lookupNativeDocument(self: *const Replica, a: std.mem.Allocator, key: []const u8) !?NativeDocument {
@@ -3114,7 +3153,7 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         defer a.free(untrusted);
         try std.testing.expectError(error.Forbidden, host.raft.host.propose(31, untrusted));
         var accepted: ?u64 = null;
-        try host.proposeNativeBatch(req, &accepted);
+        try host.proposeNativeBatch(req, &accepted, null);
         index = accepted orelse return error.TestUnexpectedResult;
         for (0..32) |_| {
             _ = try host.raft.runRound(1, 8);

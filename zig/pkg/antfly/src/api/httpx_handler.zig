@@ -2014,6 +2014,10 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(native_point.read_path, native_point.max_request_bytes, httpx.Handler.bind(self, internalNativePointRead))
         else
             try server.post(native_point.read_path, httpx.Handler.bind(self, internalNativePointRead));
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(native_point.write_path, native_point.max_write_request_bytes, httpx.Handler.bind(self, internalNativePointWrite))
+        else
+            try server.post(native_point.write_path, httpx.Handler.bind(self, internalNativePointWrite));
         const offer_limit = @import("../metadata/managed_table_file.zig").max_offer_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.managed_file_offer, offer_limit, httpx.Handler.bind(self, internalManagedFileOffer))
@@ -5001,6 +5005,40 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("Content-Type", "application/json");
         _ = ctx.response.bodyOwned(ctx.allocator, document.json);
         return ctx.response.build();
+    }
+
+    fn internalNativePointWrite(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const point = @import("native_point_operations.zig");
+        const wire = metadata_http_routes.Routes;
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+        const port = self.api_server.cfg.native_point_write orelse return textResponse(ctx, 503, "native point write unavailable");
+        @import("../request_deadline.zig").tighten(ctx, point.timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native point write request required");
+        if (body.len > point.max_write_request_bytes) return textResponse(ctx, 413, "native point write request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(point.WriteRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native point write request"),
+        };
+        defer parsed.deinit();
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
+        const receipt = port.write(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| {
+            if (err == error.RaftBatchWriteOutcomeUnknown) return textResponse(ctx, 504, @errorName(err));
+            try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+            return switch (err) {
+                error.UnsupportedOperation => textResponse(ctx, 409, @errorName(err)),
+                error.StorageOwnerAdmissionPending, error.MetadataUnavailable => textResponse(ctx, 503, @errorName(err)),
+                else => managedPointFailure(ctx, err),
+            };
+        };
+        var reply = try ctx.json(receipt);
+        errdefer reply.deinit();
+        try reply.headers.set(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_committed);
+        return reply;
     }
 
     fn internalManagedPointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -29831,6 +29869,75 @@ test "native primary point read requires a service credential and returns the st
         }
     }
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+}
+
+test "native primary point write separates preproposal failure from ambiguous and committed outcomes" {
+    const a = std.testing.allocator;
+    const point = @import("native_point_operations.zig");
+    const wire = metadata_http_routes.Routes;
+    const Fixture = struct {
+        calls: usize = 0,
+        fn write(ptr: *anyopaque, _: std.mem.Allocator, request: point.WriteRequest, _: operation_contract.RequestContext) !point.WriteReceipt {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return switch (request.writes[0].json[0]) {
+                'n' => error.NotLeader,
+                'u' => error.RaftBatchWriteOutcomeUnknown,
+                else => .{ .term = 2, .index = 6 },
+            };
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    const issuer = "native-point-write-test";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = issuer,
+        .internal_service_accept_legacy_unauthenticated = true,
+        .native_point_write = .{ .ptr = &fixture, .write = Fixture.write },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = issuer }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+    const scenarios = [_]struct { doc: []const u8, code: u16, outcome: ?[]const u8 }{
+        .{ .doc = "{}", .code = 401, .outcome = null },
+        .{ .doc = "not_leader", .code = 503, .outcome = wire.raft_mutation_outcome_not_proposed },
+        .{ .doc = "unknown", .code = 504, .outcome = wire.raft_mutation_outcome_unknown },
+        .{ .doc = "{}", .code = 200, .outcome = wire.raft_mutation_outcome_committed },
+    };
+    for (scenarios, 0..) |scenario, index| {
+        const body = try std.json.Stringify.valueAlloc(a, point.WriteRequest{
+            .lookup = .{ .table = "accounts", .key_hex = "61" },
+            .expected = .{
+                .publication = .{ .table_id = 7, .transition_generation = 0, .reservation = @splat(1), .mount_plan = @splat(2) },
+                .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+                .group_id = 31,
+                .range_id = 9,
+                .plan = @splat(10),
+            },
+            .writes = &.{.{ .key = "a", .json = scenario.doc }},
+        }, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ point.write_path);
+        defer request.deinit();
+        request.body = body;
+        if (index != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var reply = try handler.internalNativePointWrite(&ctx);
+        defer reply.deinit();
+        try std.testing.expectEqual(scenario.code, reply.status.code);
+        if (scenario.outcome) |expected| {
+            try std.testing.expectEqualStrings(expected, reply.headers.get(wire.raft_mutation_outcome_header).?);
+        } else try std.testing.expect(reply.headers.get(wire.raft_mutation_outcome_header) == null);
+        if (scenario.code == 200) {
+            const receipt = try std.json.parseFromSlice(point.WriteReceipt, a, reply.body.?, .{});
+            defer receipt.deinit();
+            try std.testing.expectEqual(point.WriteReceipt{ .term = 2, .index = 6 }, receipt.value);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
 }
 
 test "managed cohort attestation requires a service credential" {

@@ -279,6 +279,7 @@ pub fn classify(method: http_common.Method, path: []const u8) ?Classification {
         std.mem.startsWith(u8, path, routes.Routes.internal_tables_prefix) or
         std.mem.eql(u8, path, @import("../../internal/routes.zig").native_primary_prepare) or
         std.mem.eql(u8, path, @import("../../internal/routes.zig").native_primary_mount) or
+        std.mem.eql(u8, path, @import("../../internal/routes.zig").native_primary_point_write) or
         std.mem.eql(u8, path, @import("../../internal/routes.zig").managed_point_write))
         return rejected(.internal_mutation);
     return rejected(.unclassified_non_get);

@@ -3866,6 +3866,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "native primary preparation requires an authenticated internal request",
             "native primary mount proof requires a service credential",
             "native primary point read requires a service credential",
+            "native primary point write separates preproposal failure",
             "native primary preparation coordinator requires setting authority",
             "native primary preparation rejects invalid selectors",
             "native primary readiness commits exact enrolled voters",
