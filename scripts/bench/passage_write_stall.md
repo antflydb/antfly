@@ -132,3 +132,29 @@ ANTFLY_BENCH_DENSE_COLD_READS=1 zig-out/bin/source-vector-checkpoint-bench \
 ```
 
 On the matched Linux VM, the two cold passes without advice took 15.24 and 15.92 ms with 1,201 major faults each. The two cold passes with advice took 5.15 and 5.34 ms with 148 and 161 major faults. Warm passes across both settings took 0.24–0.31 ms. The measurement covers the vector read and checksum path in six batches. The full query also performs routing, filter evaluation, metadata lookup and result projection.
+
+### Eight concurrent cold reranks without the server
+
+The retained replay of `1f319b71c9` recorded a successful filtered request with 701 mapped float32 vectors (2,153,472 bytes). Its external rerank spent 60.398 s reading those vectors. During the serving-only phase, a kernel sample found 16 Antfly threads waiting for file-backed pages. Eight initial requests timed out. Use the storage-only benchmark to isolate the mapped read path independently of query parsing, filtering, and owner recovery.
+
+From `zig/` on Linux, build just the benchmark. To cross-compile on Apple Silicon for the Linux ARM64 container below, append `-Dtarget=aarch64-linux-musl` to the build command.
+
+```sh
+zig build install-source-vector-checkpoint-bench --release=fast -Dstrip=true
+ANTFLY_BENCH_DENSE_COLD_READS=1 ANTFLY_BENCH_DENSE_COLD_CONCURRENT=1 \
+  zig-out/bin/source-vector-checkpoint-bench --suite-filter 'cold mapped exact candidate latency benchmark'
+```
+
+The fixture creates one approximately 50 MiB file. Eight callers start together, each with 709 deterministic scattered reads in batches of up to 128. They share the production dispatcher and its helper budget. The benchmark discards the fixture file’s cached pages before the cold wave, repeats the same requests warm, and checks every returned vector against its requested row. `ns` and `fastest_ns` give the slowest and fastest caller durations. `major_faults` and `input_blocks` (512 bytes each) cover the process during that wave.
+
+For a repeatable I/O-bound run, use a Linux Docker engine with the cgroup I/O controller. Set `READ_DEVICE` to the Docker data filesystem’s backing device as seen by the daemon. The local ARM64 Linux VM used `/dev/vda`. Keep the fixture on disk in the disposable container’s writable layer. This example limits reads for that container to 300 IOPS.
+
+```sh
+READ_DEVICE=/dev/vda
+docker run --rm --cpus=4 --memory=512m --workdir /tmp \
+  --device-read-iops "$READ_DEVICE:300" -v "$PWD/zig-out/bin:/bench:ro" \
+  -e ANTFLY_BENCH_DENSE_COLD_READS=1 -e ANTFLY_BENCH_DENSE_COLD_CONCURRENT=1 \
+  alpine:3.22 sh -ec 'cat /sys/fs/cgroup/io.max; /bench/source-vector-checkpoint-bench --suite-filter "cold mapped exact candidate latency benchmark"; cat /sys/fs/cgroup/io.stat'
+```
+
+Set `ANTFLY_BENCH_DENSE_COMPARE_ADVICE=1` in the benchmark environment to compare advice off/on/on/off in the same process. Local eight-caller cold maxima at 300 IOPS were 22.41 and 22.38 s without advice, and 14.67 and 14.69 s with it. Warm maxima ranged from 0.63 to 1.34 ms. All four cold waves read 53,808 input blocks. The IOPS limit is an experimental control. The retained system also has metadata lookups, serving queues, and concurrent maintenance.

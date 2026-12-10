@@ -4245,41 +4245,95 @@ test "cold mapped exact candidate latency benchmark" {
     defer a.free(file_path);
     const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
     defer file.close(io);
-    var requests: [709]ExactReadRequest = undefined;
+    const concurrent = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COLD_CONCURRENT");
+    const clients: usize = if (concurrent) 8 else 1;
+    const Query = struct {
+        requests: [709]ExactReadRequest,
+        elapsed_ns: u64 = 0,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This(), snapshot: *const Opened, read_io: std.Io, gate: *std.Io.Event, ready: *std.atomic.Value(usize), dispatch_io: std.Io) void {
+            _ = ready.fetchAdd(1, .release);
+            gate.waitUncancelable(dispatch_io);
+            const start = readWindowClock({});
+            self.read(snapshot, read_io) catch |err| {
+                self.failure = err;
+            };
+            self.elapsed_ns = readWindowClock({}) - start;
+        }
+
+        fn read(self: *@This(), snapshot: *const Opened, read_io: std.Io) !void {
+            var count: usize = 0;
+            while (count < self.requests.len) {
+                const end = @min(count + 128, self.requests.len);
+                _ = try snapshot.readExactIntoBatch(read_io, self.requests[count..end]);
+                count = end;
+            }
+        }
+    };
+    const queries = try a.alloc(Query, clients);
+    defer a.free(queries);
     var rng: u32 = 41295;
-    for (&requests) |*request| {
-        rng = rng *% 1664525 +% 1013904223;
-        const row = (rng >> 8) % rows;
-        request.* = .{ .located = .{ .block = .{
-            .reader_index = 0,
-            .reader_generation = 1,
-            .reader_shard_id = 0,
-            .location = (try opened.readers[0].locationAt(row)).vector,
-        } }, .result_position = row, .scratch = &.{} };
+    for (queries) |*query| {
+        query.* = .{ .requests = undefined };
+        for (&query.requests) |*request| {
+            rng = rng *% 1664525 +% 1013904223;
+            const row = (rng >> 8) % rows;
+            request.* = .{ .located = .{ .block = .{
+                .reader_index = 0,
+                .reader_generation = 1,
+                .reader_shard_id = 0,
+                .location = (try opened.readers[0].locationAt(row)).vector,
+            } }, .result_position = row, .scratch = &.{} };
+        }
     }
+    // Separate query callers share the same production helper budget, as
+    // concurrent requests to one index do. Only the fixture's mapping is evicted.
+    var callers = std.Io.Threaded.init(a, .{ .concurrent_limit = .limited(clients) });
+    defer callers.deinit();
+    const dispatch_io = callers.io();
     const mapping = opened.blocks[0].shared.payload.mapped.bytes;
-    for ([_]bool{ false, true, true, false }) |advice| {
+    const compare = !concurrent or @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COMPARE_ADVICE");
+    const modes: []const bool = if (compare) &.{ false, true, true, false } else &.{true};
+    for (modes) |advice| {
         manager.dense_read_cold_advice = advice;
         try std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.DONTNEED);
         try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
         for ([_]bool{ false, true }) |warm| {
-            const before = std.posix.getrusage(std.posix.rusage.SELF);
-            const start = @import("antfly_platform").time.monotonicNs();
-            var count: usize = 0;
-            while (count < requests.len) {
-                const end = @min(count + 128, requests.len);
-                _ = try opened.readExactIntoBatch(runtime.io(), requests[count..end]);
-                count = end;
+            var ready = std.atomic.Value(usize).init(0);
+            var gate: std.Io.Event = .unset;
+            var threads: [8]std.Io.Future(void) = undefined;
+            var started: usize = 0;
+            {
+                defer {
+                    gate.set(dispatch_io);
+                    for (threads[0..started]) |*task| task.await(dispatch_io);
+                }
+                for (queries) |*query| {
+                    threads[started] = try dispatch_io.concurrent(Query.run, .{ query, &opened, runtime.io(), &gate, &ready, dispatch_io });
+                    started += 1;
+                }
+                while (ready.load(.acquire) != clients) try dispatch_io.sleep(.fromMilliseconds(1), .awake);
+                const before = std.posix.getrusage(std.posix.rusage.SELF);
+                gate.set(dispatch_io);
+                for (threads[0..started]) |*task| task.await(dispatch_io);
+                started = 0;
+                const after = std.posix.getrusage(std.posix.rusage.SELF);
+                var fastest: u64 = std.math.maxInt(u64);
+                var slowest: u64 = 0;
+                for (queries) |*query| {
+                    if (query.failure) |err| return err;
+                    fastest = @min(fastest, query.elapsed_ns);
+                    slowest = @max(slowest, query.elapsed_ns);
+                    for (&query.requests) |*request| {
+                        if (request.err) |err| return err;
+                        const vector = request.value.?.vectorView().?;
+                        try std.testing.expectEqual(@as(f32, @floatFromInt(request.result_position)), vector[0]);
+                        try std.testing.expectEqual(@as(f32, @floatFromInt(request.result_position + 767)), vector[767]);
+                    }
+                }
+                std.debug.print("DENSE_RESULT advice={} warm={} candidates={d} ns={d} major_faults={d} clients={d} fastest_ns={d} input_blocks={d}\n", .{ advice, warm, queries[0].requests.len, slowest, after.majflt - before.majflt, clients, fastest, after.inblock - before.inblock });
             }
-            const ns = @import("antfly_platform").time.monotonicNs() - start;
-            const after = std.posix.getrusage(std.posix.rusage.SELF);
-            for (&requests) |*request| {
-                if (request.err) |err| return err;
-                const vector = request.value.?.vectorView().?;
-                try std.testing.expectEqual(@as(f32, @floatFromInt(request.result_position)), vector[0]);
-                try std.testing.expectEqual(@as(f32, @floatFromInt(request.result_position + 767)), vector[767]);
-            }
-            std.debug.print("DENSE_RESULT advice={} warm={} candidates={d} ns={d} major_faults={d}\n", .{ advice, warm, requests.len, ns, after.majflt - before.majflt });
         }
     }
 }
