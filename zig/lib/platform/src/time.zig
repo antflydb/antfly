@@ -82,33 +82,13 @@ pub fn awakeNs(io: std.Io) u64 {
     return @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
 }
 
-/// A deterministic simulation's monotonic clock for the calling thread.
-/// Production never installs one. A simulator that runs product code on one
-/// OS thread installs it so that deadlines taken with `monotonicNs` or
-/// `authorityNs` follow simulated time instead of how busy the host is.
-pub const MonotonicOverride = struct {
-    ctx: *anyopaque,
-    now_ns: *const fn (*anyopaque) u64,
-};
-const monotonic_override = if (is_hostless) struct {
-    var current: ?MonotonicOverride = null;
-} else struct {
-    threadlocal var current: ?MonotonicOverride = null;
-};
+pub fn monotonicNs() u64 {
+    if (comptime is_hostless) {
+        if (host_clocks) |clocks| return clocks.monotonic_ns();
+        freestanding_counter +%= 1;
+        return freestanding_counter;
+    }
 
-/// Installs or clears the calling thread's override and returns the previous
-/// one, so nested owners can restore it. Other threads keep the host clock.
-pub fn swapMonotonicOverride(next: ?MonotonicOverride) ?MonotonicOverride {
-    if (comptime is_hostless) @compileError("hostless targets install HostClocks instead");
-    const previous = monotonic_override.current;
-    monotonic_override.current = next;
-    return previous;
-}
-
-/// The host's monotonic clock even while an override is installed. Only for
-/// code that must bound real elapsed time, such as a simulator's own watchdog.
-pub fn hostMonotonicNs() u64 {
-    if (comptime is_hostless) return monotonicNs();
     var ts: std.posix.timespec = undefined;
     switch (std.posix.errno(std.posix.system.clock_gettime(.MONOTONIC, &ts))) {
         .SUCCESS => return @intCast(@as(i128, ts.sec) * std.time.ns_per_s + ts.nsec),
@@ -116,23 +96,11 @@ pub fn hostMonotonicNs() u64 {
     }
 }
 
-pub fn monotonicNs() u64 {
-    if (comptime is_hostless) {
-        if (host_clocks) |clocks| return clocks.monotonic_ns();
-        freestanding_counter +%= 1;
-        return freestanding_counter;
-    }
-    if (monotonic_override.current) |override| return override.now_ns(override.ctx);
-    return hostMonotonicNs();
-}
-
 /// Suspend-inclusive authority clock for fail-closed lease deadlines. Linux
 /// CLOCK_BOOTTIME advances while a VM/node is suspended; MONOTONIC does not.
 /// Other supported platforms fall back to their monotonic clock.
 pub fn authorityNs() u64 {
-    if (comptime is_hostless) {
-        if (host_clocks) |clocks| return clocks.authority_ns();
-    } else if (monotonic_override.current) |override| return override.now_ns(override.ctx);
+    if (comptime is_hostless) if (host_clocks) |clocks| return clocks.authority_ns();
     if (comptime builtin.os.tag == .linux) {
         var ts: std.posix.timespec = undefined;
         switch (std.posix.errno(std.posix.system.clock_gettime(.BOOTTIME, &ts))) {
@@ -173,42 +141,6 @@ pub fn threadCpuNs() ?u64 {
         .SUCCESS => return std.math.cast(u64, @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec),
         else => return null,
     }
-}
-
-test "monotonic override replaces the calling thread's clock until cleared" {
-    if (comptime is_hostless) return;
-    const Sim = struct {
-        now: u64,
-        fn read(ctx: *anyopaque) u64 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.now;
-        }
-    };
-    var sim: Sim = .{ .now = 42 };
-    const previous = swapMonotonicOverride(.{ .ctx = &sim, .now_ns = Sim.read });
-    try std.testing.expect(previous == null);
-    try std.testing.expectEqual(@as(u64, 42), monotonicNs());
-    try std.testing.expectEqual(@as(u64, 42), authorityNs());
-    try std.testing.expectEqual(@as(u64, 0), nowSeconds());
-    sim.now = 3 * std.time.ns_per_s;
-    try std.testing.expectEqual(@as(u64, 3), nowSeconds());
-    try std.testing.expect(hostMonotonicNs() != 3 * std.time.ns_per_s);
-
-    const Other = struct {
-        fn run(seen: *u64) void {
-            seen.* = monotonicNs();
-        }
-    };
-    var seen: u64 = 0;
-    const thread = try std.Thread.spawn(.{}, Other.run, .{&seen});
-    thread.join();
-    try std.testing.expect(seen != sim.now);
-
-    const installed = swapMonotonicOverride(previous);
-    try std.testing.expect(installed != null);
-    const before = monotonicNs();
-    try std.testing.expect(before != sim.now);
-    try std.testing.expect(monotonicNs() >= before);
 }
 
 test "thread CPU clock is monotonic where supported" {

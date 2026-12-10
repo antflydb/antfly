@@ -28,7 +28,6 @@ const metadata_vopr = @import("../metadata/vopr_harness.zig");
 const production_cluster = @import("production_cluster.zig");
 const replication_backfill_vopr = @import("replication_backfill.zig");
 const serverless_workflow = @import("serverless_workflow.zig");
-const sim_clock = @import("sim_clock.zig");
 const serverless_runtime = @import("../serverless/runtime/manager.zig");
 const FixtureAllocator = std.heap.SafeAllocator;
 
@@ -878,9 +877,6 @@ pub const Scenario = struct {
         owner_alloc: std.mem.Allocator,
         fixture_allocator: FixtureAllocator,
         sim: vopr.vopr_io.VoprIo,
-        /// Product deadlines taken from the platform monotonic clock follow
-        /// `sim` for as long as this State owns the simulation thread.
-        sim_clock: sim_clock.Scope,
         service_rate_model: vopr.service_rate.Model,
         data_service_rate_adapters: [3]DataServiceRateAdapter,
         graph_service_rate_adapters: [3]GraphServiceRateAdapter,
@@ -952,7 +948,6 @@ pub const Scenario = struct {
                 .owner_alloc = alloc,
                 .fixture_allocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 }),
                 .sim = undefined,
-                .sim_clock = undefined,
                 .service_rate_model = undefined,
                 .data_service_rate_adapters = undefined,
                 .graph_service_rate_adapters = undefined,
@@ -981,8 +976,6 @@ pub const Scenario = struct {
                 .instrumentation = .{ .enabled = false, .map_digest = 0x4655_4c4c },
             });
             errdefer self.sim.deinit();
-            self.sim_clock = .install(&self.sim);
-            errdefer self.sim_clock.restore();
             self.service_rate_model = try vopr.service_rate.Model.init(
                 fixture_alloc,
                 &service_nodes,
@@ -1093,7 +1086,6 @@ pub const Scenario = struct {
 
         pub fn deinit(self: *State) void {
             self.releaseRuntime();
-            self.sim_clock.restore();
             self.sim.deinit();
             std.debug.assert(self.fixture_allocator.deinit() == 0);
             self.owner_alloc.destroy(self);

@@ -6022,7 +6022,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const production_cluster_baseline_vopr_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = full_cluster_vopr_consumer_mod,
-        .filters = &.{ "full cluster production data plane baseline exact replay", "platform monotonic clock follows the installed VoprIo" },
+        .filters = &.{"full cluster production data plane baseline exact replay"},
         .max_rss = full_cluster_vopr_max_rss,
     });
     const run_production_cluster_baseline_vopr_tests = b.addRunArtifact(production_cluster_baseline_vopr_tests);

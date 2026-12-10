@@ -431,44 +431,16 @@ and its true root is a separate, still-open investigation — see the
 coordinator report for where that stands. `full-cluster-vopr-test` 25/25
 twice is not yet reached.
 
-## Platform monotonic clock: a per-thread simulation override
+## Public point-read privacy deadlines
 
-The earlier sections each closed one real-time leak by threading a clock to
-the call site. The full-cluster active-split history exposed another one on
-the public read path, and that path has too many sites to convert one by one:
-read deadlines are taken from `antfly_platform`'s `time.monotonicNs()` (for
-example `native_deadline` in `table_reads.zig`), and
-`RoutingBudget.deadlineFrom` then converts them to the VoprIo `.awake` clock
-by sampling both clocks. The host sample differs between the record pass and
-the replay pass, so the `X-Antfly-Routing-Remaining-Ms` value sent to the
-metadata service differs by a few milliseconds and the replay reports
-`exact replay selected transition diverged`.
+The point-read retry loop carries its absolute deadline with the request
+executor's clock. The privacy-policy check used to convert that deadline to
+native monotonic time, then convert it again for the catalog. Host time could
+elapse between those conversions and alter the remaining milliseconds sent
+on the metadata HTTP request during exact replay.
 
-`time.zig` now has `swapMonotonicOverride`, a thread-local replacement for
-`monotonicNs()` and `authorityNs()`. Production never installs one. The
-full-cluster fixture installs one through `vopr/sim_clock.zig` right after it
-creates its VoprIo and removes it before the VoprIo is torn down, so every
-direct platform clock read made by product code on the simulation thread
-returns the VoprIo `.awake` time. Native threads the product starts are
-unaffected and keep the host clock. `hostMonotonicNs()` remains for harness
-code that has to bound real elapsed time.
-
-A known limit: product code that polls `monotonicNs()` against a deadline
-while sleeping on the host (for example `CatalogProjectionReader.lockUntil`)
-relied on host time passing to reach its timeout. Under the override such a
-loop no longer times out, because simulated time does not advance while the
-thread sleeps. None is reached by the two histories below, but one that is
-reached would show up as a stalled run, and the fix is to give that wait a
-borrowed `std.Io`.
-
-Verification, on macOS arm64. On `main` the full-cluster production
-data-plane histories do not get as far as a public read on this machine, with
-or without the override, because of separate harness problems (the metadata
-quorum is ticked while another task owns the serialized network drain, and
-the simulated metadata service lacks the privacy-policy binding and
-policy-publication-status routes). With local fixes for those applied and not
-included here, `production-cluster-baseline-vopr-test` and
-`production-cluster-vopr-deep-test` pass with the override. Running the
-active-split test binary eight times under twelve busy-loop processes,
-alternating the override off and on: all four runs without it diverged at
-`choice=30403`, and all four with it passed.
+The policy callback now receives the original routing budget and converts
+once at the catalog boundary. When request and catalog share a clock, the
+catalog sees the original deadline. The production-cluster baseline and active
+split histories exercise the callback through the metadata HTTP facade. The
+lookup transport and catalog tests also cover clock propagation and expiry.

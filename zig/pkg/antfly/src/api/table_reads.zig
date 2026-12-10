@@ -4648,9 +4648,9 @@ pub const ProvisionedTableReadSource = struct {
         return factory.Statement.create(alloc, input, plans.items, if (self.io_impl) |io| io.io() else null, if (self.io_impl) |io| ioAsyncLimitCap(io) else 1);
     }
 
-    fn privacyPolicyVersion(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, deadline: ?u64) ![64]u8 {
+    fn privacyPolicyVersion(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, budget: table_catalog.RoutingBudget) ![64]u8 {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        return capturePrivacyPolicyVersion(alloc, self.catalog, table, deadline);
+        return capturePrivacyPolicyVersion(alloc, self.catalog, table, budget);
     }
 
     pub fn source(self: *ProvisionedTableReadSource) TableReadSource {
@@ -7713,9 +7713,9 @@ pub const HostedProvisionedTableReadSource = struct {
         return try graphEdgesGroupLocal(&routed, alloc, group_id, table_name, req, consistency);
     }
 
-    fn privacyPolicyVersion(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, deadline: ?u64) ![64]u8 {
+    fn privacyPolicyVersion(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, budget: table_catalog.RoutingBudget) ![64]u8 {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        return capturePrivacyPolicyVersion(alloc, self.catalog, table, deadline);
+        return capturePrivacyPolicyVersion(alloc, self.catalog, table, budget);
     }
 
     pub fn source(self: *HostedProvisionedTableReadSource) TableReadSource {
@@ -17220,7 +17220,7 @@ fn collectProvisionedHostedLocalTextStats(
     var owner = try provisionedLocalQueryDbOwner(resident_db, cache, replica_root_dir, catalog, alloc, group_id, lsm_root_generation, backend_runtime, table_name, read_activity_held);
     defer owner.deinit();
     if (catalog.vtable.privacy_policy_binding != null or catalog.vtable.linearizable_table_routing_snapshot != null) {
-        const version = try capturePrivacyPolicyVersion(alloc, catalog, table_name, null);
+        const version = try capturePrivacyPolicyVersion(alloc, catalog, table_name, .{});
         if (!std.mem.allEqual(u8, &version, 0)) {
             var summary = try owner.db().collectPlanningStats(alloc, .{ .privacy_policy_version = version }, 1);
             summary.deinit(alloc);
@@ -17256,7 +17256,7 @@ fn collectProvisionedHostedLocalAlgebraicPartials(
     var owner = try provisionedLocalQueryDbOwner(resident_db, cache, replica_root_dir, catalog, alloc, group_id, lsm_root_generation, backend_runtime, table_name, read_activity_held);
     defer owner.deinit();
     if (catalog.vtable.privacy_policy_binding != null or catalog.vtable.linearizable_table_routing_snapshot != null) {
-        const version = try capturePrivacyPolicyVersion(alloc, catalog, table_name, null);
+        const version = try capturePrivacyPolicyVersion(alloc, catalog, table_name, .{});
         if (!std.mem.allEqual(u8, &version, 0)) {
             var summary = try owner.db().collectPlanningStats(alloc, .{ .privacy_policy_version = version }, 1);
             summary.deinit(alloc);
@@ -19354,11 +19354,15 @@ fn consumerTests() type {
             const version = try source.privacyPolicyVersion(std.testing.allocator, "docs", deadline);
             try std.testing.expectEqual(@as([64]u8, @splat('a')), version);
             try std.testing.expect(fixture.last.? > fixture.now);
+            const simulated_deadline = fixture.now + 5 * ns;
+            _ = try source.privacyPolicyVersionWithBudget(std.testing.allocator, "docs", .{ .deadline_ns = simulated_deadline, .io = catalog.io });
+            try std.testing.expectEqual(@as(?u64, simulated_deadline), fixture.last);
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.privacyPolicyVersionWithBudget(std.testing.allocator, "docs", .{ .deadline_ns = fixture.now, .io = catalog.io }));
             try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.privacyPolicyVersion(std.testing.allocator, "docs", 0));
             _ = try source.privacyPolicyVersion(std.testing.allocator, "docs", null);
             try std.testing.expect(fixture.last == null);
             const compatibility: table_catalog.CatalogSource = .{ .ptr = &fixture, .io = catalog.io, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined, .linearizable_table_routing_snapshot = Fixture.snapshot, .free_routing_snapshot = Fixture.free } };
-            _ = try capturePrivacyPolicyVersion(std.testing.allocator, compatibility, "docs", deadline);
+            _ = try capturePrivacyPolicyVersion(std.testing.allocator, compatibility, "docs", .init(deadline));
             try std.testing.expect(fixture.last.? > fixture.now);
         }
 
@@ -38777,10 +38781,9 @@ test "SQL relation lifetime restore staging reads bind owner group independently
     try std.testing.expectError(error.RestoreStagingScopeChanged, requireRestoreStagingFence(namespace, 72, fence));
 }
 
-fn capturePrivacyPolicyVersion(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, deadline: ?u64) ![64]u8 {
-    // TableReadSource controls use native MONOTONIC; catalog callbacks may use
-    // a borrowed executor's awake clock. Preserve remaining time at the edge.
-    const routing_deadline = catalog.deadlineFrom(.{ .deadline_ns = deadline });
+fn capturePrivacyPolicyVersion(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, budget: table_catalog.RoutingBudget) ![64]u8 {
+    // Translate directly between the request and catalog clocks.
+    const routing_deadline = catalog.deadlineFrom(budget);
     if (catalog.vtable.privacy_policy_binding) |capture| {
         const binding = try capture(catalog.ptr, table_name, routing_deadline);
         try binding.validate();
