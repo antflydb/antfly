@@ -2028,19 +2028,28 @@ pub fn reconcileStorageKernelOwnerDbStaged(
         if (target_index_name != null or advance_index_repair or schema_json.len == 0) return error.InvalidArgument;
         report(reconcile_id, db, "schema_prepare");
         staged = db.prepareSchemaRehydration(schema_json) catch |err| switch (err) {
-            error.PreparedGenerationChanged => return .{ .state = .busy },
+            error.PreparedGenerationChanged => {
+                report(reconcile_id, db, "schema_prepare_generation_changed");
+                return .{ .state = .busy };
+            },
             else => return err,
         };
         report(reconcile_id, db, "schema_publication_admission");
         if (!try fence.current()) return .{ .state = .busy };
     }
     report(reconcile_id, db, "child_fences");
-    if (try db.ownerReconcileMustDefer(schema_json)) return .{ .state = .busy };
+    if (try db.ownerReconcileMustDefer(schema_json)) {
+        report(reconcile_id, db, "child_fence_deferred");
+        return .{ .state = .busy };
+    }
     report(reconcile_id, db, "schema");
     if (target_index_name == null and schema_json.len > 0) {
         applyLocalTableSchemaJsonMode(alloc, db, schema_json, true, if (staged) |*candidate| candidate else null, reconcile_id) catch |err| switch (err) {
             // Retry from a fresh descriptor if publication raced a catalog change.
-            error.WriterLocked, error.PreparedGenerationChanged => return .{ .state = .busy },
+            error.WriterLocked, error.PreparedGenerationChanged => {
+                report(reconcile_id, db, if (err == error.WriterLocked) "schema_writer_busy" else "schema_publish_generation_changed");
+                return .{ .state = .busy };
+            },
             else => return err,
         };
     }

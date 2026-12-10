@@ -3080,6 +3080,7 @@ const ThreadedNativeStorage = struct {
 
     fn appendFileAbsoluteImpl(ptr: *anyopaque, path: []const u8, contents: []const u8, sync: bool, may_have_appended: ?*bool) !void {
         const state: *NativeStorageState = @ptrCast(@alignCast(ptr));
+        @import("../db/write_stall_trace.zig").sourcePhase("lsm_append_descriptor_queue");
         var permit = try state.acquireFdPermits(createPathDescriptorCount(path));
         defer permit.release();
         permit.state.invalidatePath(path);
@@ -3234,6 +3235,8 @@ fn listNamesWithIo(allocator: Allocator, io: anytype, path: []const u8, kind: st
 }
 
 fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8, sync: bool, may_have_appended: ?*bool) !void {
+    const trace = @import("../db/write_stall_trace.zig");
+    trace.sourcePhase("lsm_append_open");
     var file = openFilePathForWriteWithIo(io, path, .{ .truncate = false }) catch |err| {
         std.log.err("lsm appendFileAbsolute create failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(err) });
         return err;
@@ -3248,6 +3251,7 @@ fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8,
         std.log.err("lsm appendFileAbsolute seek failed path={s} offset={} err={s}", .{ path, size, @errorName(actual) });
         return actual;
     };
+    trace.sourcePhase("lsm_append_write");
     if (may_have_appended) |outcome| outcome.* = true;
     writer.interface.writeAll(contents) catch |err| {
         const actual = if (err == error.WriteFailed) writer.err orelse err else err;
@@ -3259,10 +3263,15 @@ fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8,
         std.log.err("lsm appendFileAbsolute finish failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(actual) });
         return actual;
     };
-    if (sync) file.sync(io) catch |err| {
-        std.log.err("lsm appendFileAbsolute sync failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(err) });
-        return err;
-    };
+    trace.sourcePhase("lsm_append_written");
+    if (sync) {
+        trace.sourcePhase("lsm_append_fsync");
+        file.sync(io) catch |err| {
+            std.log.err("lsm appendFileAbsolute sync failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(err) });
+            return err;
+        };
+        trace.sourcePhase("lsm_append_fsynced");
+    }
 }
 
 fn syncFileContentsPathWithIo(io: anytype, path: []const u8) !void {

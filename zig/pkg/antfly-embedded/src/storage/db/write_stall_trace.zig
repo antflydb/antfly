@@ -68,7 +68,7 @@ pub fn enter(id: ?u64) ?u64 {
 }
 
 pub fn phase(id: ?u64, comptime name: []const u8) void {
-    if (id) |value| std.log.info("antfly_stall_phase batch={d} phase={s}", .{ value, name });
+    if (id) |value| std.log.info("antfly_stall_phase batch={d} phase={s} at_ns={d}", .{ value, name, platform.time.monotonicNs() });
 }
 
 pub fn sourcePhase(comptime name: []const u8) void {

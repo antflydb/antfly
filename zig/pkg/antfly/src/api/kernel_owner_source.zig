@@ -193,7 +193,19 @@ fn exerciseStagedColdOwnerBatch() !void {
             }, false)) orelse return error.MissingTable;
             defer result.deinit(a);
             if (f.failure) |err| return err;
-            if (change) try std.testing.expectEqual(.busy, result.result.state) else try std.testing.expect(result.result.state != .busy);
+            if (change) {
+                try std.testing.expectEqual(.busy, result.result.state);
+            } else {
+                try std.testing.expect(result.result.state != .busy);
+                var binding = try owner.loadDescriptorWithDeadline(a, 2, "docs", null);
+                defer binding.deinit(a);
+                var held = owner.tryPinStartupOwner(2, "docs", binding.view()) orelse return error.MissingReaderPin;
+                defer held.deinit();
+                try expectDenseCatchUp(&owner);
+                var old_read = try held.owner().lookupJson("docs", "{\"key\":\"last\",\"include_all_fields\":true}");
+                defer old_read.deinit();
+                try std.testing.expect(std.mem.indexOf(u8, old_read.bytes(), "\"ack\"") != null);
+            }
         }
         try std.testing.expect(f.observed_abandoned_close);
         try std.testing.expectEqual(@as(usize, 3), f.calls);
@@ -205,12 +217,17 @@ fn exerciseStagedColdOwnerBatch() !void {
     var doc = (try Source.lookupGroupLocal(&reopened, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
     defer doc.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, doc.json, "\"ack\"") != null);
-    const src = reopened.pairedWriteSource();
+    try expectDenseCatchUp(&reopened);
+}
+
+fn expectDenseCatchUp(owner: *ProvisionedKernelOwnerSource) !void {
+    const a = std.testing.allocator;
+    const src = owner.pairedWriteSource();
     var reached_target = false;
     for (0..16) |_| {
         // Interleave foreground lookups with the same incremental repair call
         // used by startup. The write above has already drained.
-        var read = (try Source.lookupGroupLocal(&reopened, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
+        var read = (try ProvisionedKernelOwnerSource.lookupGroupLocal(owner, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
         read.deinit(a);
         var observation = (try src.reconcileTableGroupLocalObserved(a, 2, "docs", "dense", true, .{}, false)) orelse return error.MissingTable;
         defer observation.deinit(a);
@@ -223,7 +240,7 @@ fn exerciseStagedColdOwnerBatch() !void {
         if (reached_target) break;
     }
     try std.testing.expect(reached_target);
-    var ranked = (try Source.searchResultGroupLocal(&reopened, a, 2, "docs", .{
+    var ranked = (try ProvisionedKernelOwnerSource.searchResultGroupLocal(owner, a, 2, "docs", .{
         .index_name = "dense",
         .dense = .{ .vector = &.{ 0, 1 }, .k = 1 },
         .limit = 1,
@@ -267,7 +284,7 @@ test "query joins cold owner recovery and reads its acknowledged document before
     {
         var writer = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
         defer writer.deinit();
-        _ = (try writer.writeSource().batchGroupLocal(a, 2, "docs", .{ .writes = &.{.{ .key = "last", .value = "{\"title\":\"ack\"}" }}, .sync_level = .write })) orelse return error.MissingTable;
+        _ = (try writer.writeSource().batchGroupLocal(a, 2, "docs", .{ .writes = &.{ .{ .key = "last", .value = "{\"tenant\":\"east\",\"title\":\"ack\"}" }, .{ .key = "other", .value = "{\"tenant\":\"west\"}" } }, .sync_level = .write })) orelse return error.MissingTable;
     }
     var reader = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
     defer reader.deinit();
@@ -282,8 +299,18 @@ test "query joins cold owner recovery and reads its acknowledged document before
         defer unexpected.deinit(a);
         return error.UnexpectedDocument;
     }
+    const Route = struct {
+        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, key: []const u8, opts: db_types.LookupOptions, consistency: read_gate.ReadConsistency) !?table_read_source.LookupResponse {
+            return Source.lookupGroupLocal(ptr, alloc, 2, table, key, opts, consistency);
+        }
+    };
+    var reads = reader.readSource();
+    var routes = reads.vtable.*;
+    routes.lookup = Route.lookup;
+    reads.vtable = &routes;
+    try @import("httpx_handler.zig").expectRecoveryDocumentIsolation(reads);
     try std.testing.expect(!f.expired.load(.acquire));
-    try std.testing.expectEqualStrings("{\"title\":\"ack\"}", doc.json);
+    try std.testing.expectEqualStrings("{\"tenant\":\"east\",\"title\":\"ack\"}", doc.json);
 }
 
 test "query joins cold owner recovery while a warm shard serves and releases" {
@@ -962,6 +989,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Shared repair steps may reuse it until a structural follow-up is due.
         repair_target: ?[]u8 = null,
         repair_configuration: ?abi.ReconcileResult = null,
+        repair_catalog: ?metadata_api.CatalogRoutingChangeToken = null,
         active_users: usize = 0,
         /// A source/dual FK fence permits exact topology control to reopen the
         /// durable owner, but forbids public reads until a whole-table catalog
@@ -3032,8 +3060,9 @@ pub const ProvisionedKernelOwnerSource = struct {
                     else => return err,
                 };
                 defer current.deinit(source.alloc);
-                if (current.catalog_observation == null or !std.meta.eql(before, current.catalog_observation.?) or
-                    current.generation != d.generation or !current.identity.eql(d.identity)) return self.declined("catalog_changed");
+                if (current.generation != d.generation) return self.declined("root_generation_changed");
+                if (!current.identity.eql(d.identity)) return self.declined("range_identity_changed");
+                if (current.catalog_observation == null or !std.meta.eql(before, current.catalog_observation.?)) return self.declined("catalog_changed");
             } else {
                 std.debug.assert(self.lease == null);
                 var fresh = try source.loadDescriptorWithDeadline(source.alloc, self.group, self.table, deadline);
@@ -3064,6 +3093,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (e.exclusive_active or e.exclusive_pending) return "exclusive_owner";
             if (e.retired or e.closing or e.transient_retirement_pending) return "retiring_owner";
             if (!exactApplyDescriptor(e, self.descriptor.view())) return "owner_descriptor";
+            e.repair_configuration = null;
             e.exclusive_active = true;
             pin.exclusive = true;
             return null;
@@ -3156,7 +3186,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
         report(trace_id, group_id, "acquire");
         const configured = if (advance_index_repair)
-            self.tryAcquireConfiguredRepair(group_id, table_name, descriptor.view(), target_index_name)
+            self.tryAcquireConfiguredRepair(group_id, table_name, descriptor.view(), target_index_name, descriptor.catalog_observation)
         else
             null;
         var lease = if (shared) |pin| take: {
@@ -3192,12 +3222,17 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
         if (configured == null) self.noteWholeCatalogReconciled(lease.entry, target_index_name, result.state);
         const advance_repair = advance_index_repair and result.state != .busy and result.restore_repair_pending == 0;
-        if (advance_repair and configured == null) {
+        // A successful whole-table inspection already provisioned every named
+        // index. The first bounded repair may share that owner with queries.
+        const whole_configured = target_index_name == null and result.indexes_pending == 0 and
+            result.restore_repair_pending == 0 and (result.state == .complete or result.state == .repair_pending);
+        if ((advance_repair or whole_configured) and configured == null) {
             const owned_target = if (target_index_name) |target| try self.alloc.dupe(u8, target) else null;
             lock(&self.mutex.state);
             if (lease.entry.repair_target) |old| self.alloc.free(old);
             lease.entry.repair_target = owned_target;
             lease.entry.repair_configuration = result;
+            lease.entry.repair_catalog = descriptor.catalog_observation;
             self.mutex.unlock();
         }
         // Configuration and its admission flags are published. Keep the pin
@@ -3250,6 +3285,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             status.metadata.source = .live_writer_publish;
             status.metadata.freshness = .fresh;
             status.metadata.lsm_root_generation = lease.entry.generation;
+            if (trace_id) |id| for (status.stats.indexes) |index| {
+                if (index.replay_target_sequence == 0) continue;
+                std.log.info("antfly_stall_owner_progress id={d} group={d} generation={d} index={s} applied={d} target={d} at_ns={d}", .{
+                    id, group_id, lease.entry.generation, index.name, index.replay_applied_sequence, index.replay_target_sequence, platform_time.monotonicNs(),
+                });
+            };
             break :observed status;
         } else null;
         errdefer if (observed) |*status| status.deinit(alloc);
@@ -3276,19 +3317,24 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     const ConfiguredRepair = struct { lease: Lease, result: abi.ReconcileResult };
 
-    fn tryAcquireConfiguredRepair(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor, target: ?[]const u8) ?ConfiguredRepair {
+    fn tryAcquireConfiguredRepair(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8, descriptor: descriptor_contract.Descriptor, target: ?[]const u8, catalog: ?metadata_api.CatalogRoutingChangeToken) ?ConfiguredRepair {
         if (!self.mutex.tryLock()) return null;
         defer self.mutex.unlock();
         for (self.entries.items) |entry| {
             if (entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
-            if (entry.closing or entry.retired or entry.generation != descriptor.lsm_root_generation or
-                !entry.identity.eql(descriptor.identity) or !std.mem.eql(u8, entry.schema_json, descriptor.schema_json) or
-                !std.mem.eql(u8, entry.indexes_json, descriptor.indexes_json) or !std.meta.eql(entry.table_storage, descriptor.table_storage)) return null;
+            if (entry.closing or entry.retired or entry.transient_retirement_pending or entry.catalog_deferred or
+                entry.opened_for_historical_apply or !exactApplyDescriptor(entry, descriptor) or
+                !std.meta.eql(entry.repair_catalog, catalog)) return null;
             const result = entry.repair_configuration orelse return null;
-            if ((target == null) != (entry.repair_target == null)) return null;
-            if (target) |name| if (!std.mem.eql(u8, entry.repair_target.?, name)) return null;
+            if (target) |name| {
+                if (name.len == 0 or @import("antfly_local_sources").api_local_indexes.isReservedIndexMetadataEntry(name)) return null;
+            }
+            if (entry.repair_target) |name| {
+                if (target == null or !std.mem.eql(u8, target.?, name)) return null;
+            } else if (target != null and (result.indexes_pending != 0 or result.restore_repair_pending != 0 or
+                (result.state != .complete and result.state != .repair_pending))) return null;
             if (!tryReserveEntryLeaseLocked(entry, .shared)) return null;
-            return .{ .lease = .{ .source = self, .entry = entry }, .result = result };
+            return .{ .lease = .{ .source = self, .entry = entry }, .result = if (target != null and entry.repair_target == null) .{} else result };
         }
         return null;
     }
@@ -5073,6 +5119,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         entry.active_users += 1;
         if (exclusive) {
             entry.exclusive_pending = false;
+            entry.repair_configuration = null;
             entry.exclusive_active = true;
         }
         return true;
@@ -9586,21 +9633,30 @@ test "scheduled repair admission yields to readers and reuses exact configured g
     entry.active_users -= 1;
     entry.repair_target = @constCast("text");
     entry.repair_configuration = .{ .state = .busy, .repair_remaining = 1 };
-    var repair = source.tryAcquireConfiguredRepair(1, "docs", descriptor, "text").?;
+    var repair = source.tryAcquireConfiguredRepair(1, "docs", descriptor, "text", null).?;
     try std.testing.expect(!repair.lease.exclusive);
     try std.testing.expectEqual(@as(usize, 2), entry.active_users);
     repair.lease.deinit();
-    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", descriptor, "other") == null);
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", descriptor, "other", null) == null);
     var changed = descriptor;
     changed.schema_json = "new schema";
-    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, "text") == null);
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, "text", null) == null);
     entry.repair_target = null;
-    var ordinary = source.tryAcquireConfiguredRepair(1, "docs", descriptor, null).?;
+    var ordinary = source.tryAcquireConfiguredRepair(1, "docs", descriptor, null, null).?;
     try std.testing.expect(!ordinary.lease.exclusive);
     ordinary.lease.deinit();
     changed = descriptor;
     changed.lsm_root_generation += 1;
-    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, null) == null);
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, null, null) == null);
+    changed = descriptor;
+    changed.restore_cancel_recovery = true;
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", changed, null, null) == null);
+    entry.repair_configuration = .{ .state = .complete };
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", descriptor, "text", .{ .revision = 14 }) == null);
+    try std.testing.expect(source.tryAcquireConfiguredRepair(1, "docs", descriptor, "", null) == null);
+    var named = source.tryAcquireConfiguredRepair(1, "docs", descriptor, "text", null).?;
+    try std.testing.expectEqual(@as(usize, 2), entry.active_users);
+    named.lease.deinit();
 }
 
 // The fake clock controls only the publication wait. Owners below use the real

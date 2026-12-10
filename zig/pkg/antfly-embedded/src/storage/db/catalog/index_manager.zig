@@ -6109,6 +6109,22 @@ pub const IndexManager = struct {
     pub fn reloadAlgebraicSchemaConfigsMode(self: *IndexManager, schema_json: []const u8, try_catalog: bool) !void {
         if (schema_json.len == 0) return;
         if (try_catalog) {
+            // Recovery only needs exclusive access to replace a live config.
+            // A query can keep its catalog read guard through an unchanged pass.
+            if (!self.catalog_mutex.tryLockShared()) return error.WriterLocked;
+            const empty = self.algebraic_indexes.items.len == 0;
+            self.catalog_mutex.unlockShared();
+            if (empty) return;
+            const fingerprint = try algebraic_mod.schema_capability.schemaFingerprintAlloc(self.alloc, schema_json);
+            defer self.alloc.free(fingerprint);
+            {
+                if (!self.catalog_mutex.tryLockShared()) return error.WriterLocked;
+                defer self.catalog_mutex.unlockShared();
+                for (self.algebraic_indexes.items) |entry| {
+                    if (!std.mem.eql(u8, entry.index.config().capability_fingerprint, fingerprint)) break;
+                } else return;
+            }
+            // Recheck live configs under exclusive ownership after the handoff.
             if (!self.catalog_mutex.tryLockExclusive()) return error.WriterLocked;
         } else self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
@@ -47787,6 +47803,41 @@ test "removeInMemory drops algebraic rollback index load state" {
     manager.removeInMemory("alg_v1");
     try std.testing.expect(manager.algebraicIndex("alg_v1") == null);
     try std.testing.expectEqual(@as(usize, 0), manager.index_load_states.count());
+}
+
+test "cold algebraic schema reconciliation shares unchanged catalog and fences changes" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "algebraic-schema-reader");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, std.mem.span(path));
+    defer manager.deinit();
+    const schema =
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"tenant":{"type":"keyword"}}}}}}
+    ;
+    {
+        manager.catalog_mutex.lockShared();
+        defer manager.catalog_mutex.unlockShared();
+        try manager.reloadAlgebraicSchemaConfigsMode(schema, true);
+    }
+    const config = try algebraic_mod.schema_capability.configJsonFromSchemaJsonAlloc(alloc, "docs", schema);
+    defer alloc.free(config);
+    try manager.openConfiguredIndex(&store, .{ .name = "algebra", .kind = .algebraic, .config_json = config }, false, false);
+    const changed =
+        \\{"version":2,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"amount":{"type":"numeric"}}}}}}
+    ;
+    {
+        manager.catalog_mutex.lockShared();
+        defer manager.catalog_mutex.unlockShared();
+        try manager.reloadAlgebraicSchemaConfigsMode(schema, true);
+        try std.testing.expectError(error.WriterLocked, manager.reloadAlgebraicSchemaConfigsMode(changed, true));
+    }
+    try manager.reloadAlgebraicSchemaConfigsMode(changed, true);
+    const expected = try algebraic_mod.schema_capability.schemaFingerprintAlloc(alloc, changed);
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, manager.algebraicIndex("algebra").?.index.config().capability_fingerprint);
 }
 
 test "managed algebraic indexes remain pointer-stable as the catalog grows" {

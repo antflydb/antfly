@@ -34,8 +34,45 @@ from passage_write_stall import (
     await_ack,
     check_budgets,
     probe_restart,
+    verify_replacement,
     write_trace,
 )
+
+
+class ReplacementTest(unittest.TestCase):
+    def test_requires_last_vector_and_a_live_replacement_reader(self):
+        seed = {"label": "seed", "_embeddings": {"build_vec": [1, 0]}}
+        last = {"label": "last", "_embeddings": {"build_vec": [0, 1]}}
+
+        for expected in ("last", "wrong"):
+
+            def request(path, body=None, *, timeout):
+                self.assertGreater(timeout, 0)
+                if body is None:
+                    return {
+                        "status": {
+                            "dense_replay_applied_sequence": 9,
+                            "dense_replay_target_sequence": 9,
+                            "total_indexed": 2,
+                        }
+                    }
+                key = "seed" if "filter_query" in json.loads(body) else expected
+                return {"hits": {"hits": [{"_id": key}]}}
+
+            server = SimpleNamespace(
+                args=SimpleNamespace(timeout=2),
+                process=SimpleNamespace(pid=10, poll=lambda: None),
+                request=request,
+            )
+            receipt = {}
+            if expected == "last":
+                verify_replacement(server, seed, last, 8, 2, receipt)
+                self.assertEqual(receipt["last_ack_rank"], 1)
+                self.assertGreater(receipt["reads"], 0)
+            else:
+                with self.assertRaisesRegex(RuntimeError, "expected top hit"):
+                    verify_replacement(server, seed, last, 8, 2, receipt)
+                self.assertNotIn("last_ack_rank", receipt)
 
 
 class LatencyBudgetTest(unittest.TestCase):
