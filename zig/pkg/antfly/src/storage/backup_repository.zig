@@ -439,6 +439,80 @@ pub const SnapshotRetention = struct {
     }
 };
 
+/// Serializable owner identity for the retention lease of a durable restore.
+/// The repository remains authoritative for the current expiration time.
+pub const SnapshotRetentionOwner = struct {
+    id: [16]u8,
+    fence: u64,
+
+    pub fn issue(io: std.Io) !SnapshotRetentionOwner {
+        var entropy: [24]u8 = undefined;
+        try io.randomSecure(&entropy);
+        const result: SnapshotRetentionOwner = .{
+            .id = entropy[0..16].*,
+            .fence = std.mem.readInt(u64, entropy[16..24], .big),
+        };
+        if (!result.valid()) return error.InvalidBackupLease;
+        return result;
+    }
+
+    pub fn valid(self: SnapshotRetentionOwner) bool {
+        return self.fence != 0 and !std.mem.allEqual(u8, &self.id, 0);
+    }
+
+    fn leaseId(self: SnapshotRetentionOwner) [40]u8 {
+        const prefix = "restore-";
+        var name: [40]u8 = undefined;
+        name[0..prefix.len].* = prefix.*;
+        name[prefix.len..].* = std.fmt.bytesToHex(self.id, .lower);
+        return name;
+    }
+
+    pub fn retain(self: SnapshotRetentionOwner, alloc: std.mem.Allocator, backend: Backend, backup_id: []const u8, now_unix_ns: i128, expires_at_unix_ns: i128) !SnapshotRetention {
+        if (!self.valid()) return error.InvalidBackupLease;
+        const name = self.leaseId();
+        return resolveRetainedSnapshot(alloc, backend, backup_id, &name, self.fence, now_unix_ns, expires_at_unix_ns);
+    }
+
+    pub fn read(self: SnapshotRetentionOwner, alloc: std.mem.Allocator, backend: Backend, digest: []const u8, now_unix_ns: i128) !?std.json.Parsed(Lease) {
+        if (!self.valid()) return error.InvalidBackupLease;
+        try bundle.validateSha256(digest);
+        const name = self.leaseId();
+        const path = try leasePathAlloc(alloc, &name);
+        defer alloc.free(path);
+        const encoded = backend.read_alloc(backend.context, alloc, path, 64 * 1024) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer alloc.free(encoded);
+        const parsed = try parseLeaseCanonical(alloc, encoded, now_unix_ns);
+        errdefer parsed.deinit();
+        if (parsed.value.fencing_token != self.fence or parsed.value.base_manifest_sha256 != null or
+            !std.mem.eql(u8, parsed.value.lease_id, &name) or !std.mem.eql(u8, parsed.value.manifest_sha256, digest))
+            return error.BackupPublicationFenced;
+        return parsed;
+    }
+
+    /// Ensures that this exact snapshot remains protected at least until the
+    /// requested time. An expired or missing lease cannot restore GC coverage.
+    pub fn ensureUntil(self: SnapshotRetentionOwner, alloc: std.mem.Allocator, backend: Backend, digest: []const u8, now_unix_ns: i128, expires_at_unix_ns: i128) !void {
+        if (expires_at_unix_ns <= now_unix_ns) return error.InvalidBackupLease;
+        var stored = (try self.read(alloc, backend, digest, now_unix_ns)) orelse
+            return error.BackupPublicationFenced;
+        defer stored.deinit();
+        if (stored.value.expires_at_unix_ns < expires_at_unix_ns)
+            _ = try renewSnapshotRetention(alloc, backend, &stored.value, now_unix_ns, expires_at_unix_ns);
+    }
+
+    pub fn release(self: SnapshotRetentionOwner, alloc: std.mem.Allocator, backend: Backend, digest: []const u8) !void {
+        // An expired lease still names the same fenced owner and can be
+        // removed without waiting for the repository sweeper.
+        const stored = (try self.read(alloc, backend, digest, 0)) orelse return;
+        defer stored.deinit();
+        _ = try releaseSnapshotRetention(alloc, backend, stored.value);
+    }
+};
+
 /// Retain the committed snapshot selected by the current ref. The ref
 /// and the retention lease must overlap as GC roots. Any intervening
 /// repository mutation prevents the caller from relying on that overlap.
@@ -457,7 +531,7 @@ pub fn resolveRetainedSnapshot(
     var snapshot = try resolveSnapshot(alloc, backend, backup_id);
     errdefer snapshot.deinit();
     const lease: Lease = .{
-        .lease_id = lease_id,
+        .lease_id = try snapshot.ref.arena.allocator().dupe(u8, lease_id),
         .manifest_sha256 = snapshot.ref.value.manifest_sha256,
         .fencing_token = fencing_token,
         .expires_at_unix_ns = expires_at_unix_ns,
@@ -2291,6 +2365,30 @@ test "repository publishes resolves and materializes one complete deduplicated s
     defer rejected_retention.deinit();
     try std.testing.expectEqualStrings(session.manifest_sha256, rejected_retention.value.manifest_sha256);
     _ = try releaseSnapshotRetention(alloc, backend, rejected_retention.value);
+
+    const durable_owner: SnapshotRetentionOwner = .{ .id = @splat(7), .fence = 56 };
+    var protected = try durable_owner.retain(alloc, backend, "daily", 8, 400);
+    const persisted_owner = try std.json.Stringify.valueAlloc(alloc, durable_owner, .{});
+    defer alloc.free(persisted_owner);
+    try std.testing.expectEqualStrings("restore-07070707070707070707070707070707", protected.lease.lease_id);
+    protected.deinit();
+
+    const reopened_owner = try std.json.parseFromSlice(SnapshotRetentionOwner, alloc, persisted_owner, .{});
+    defer reopened_owner.deinit();
+    const active = (try reopened_owner.value.read(alloc, backend, session.manifest_sha256, 25)).?;
+    defer active.deinit();
+    try std.testing.expectEqual(@as(i128, 400), active.value.expires_at_unix_ns);
+    try std.testing.expectError(error.BackupPublicationFenced, reopened_owner.value.release(alloc, backend, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"));
+    try reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 25, 800);
+    try reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 26, 600);
+    const extended = (try reopened_owner.value.read(alloc, backend, session.manifest_sha256, 700)).?;
+    defer extended.deinit();
+    try std.testing.expectEqual(@as(i128, 800), extended.value.expires_at_unix_ns);
+    try std.testing.expectError(error.InvalidBackupLease, reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 801, 900));
+    try reopened_owner.value.release(alloc, backend, session.manifest_sha256);
+    try reopened_owner.value.release(alloc, backend, session.manifest_sha256);
+    try std.testing.expect((try reopened_owner.value.read(alloc, backend, session.manifest_sha256, 30)) == null);
+    try std.testing.expectError(error.BackupPublicationFenced, reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 30, 800));
 }
 
 test "repository epoch fences GC and active publication leases retain candidates" {
