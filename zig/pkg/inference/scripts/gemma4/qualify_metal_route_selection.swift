@@ -10,6 +10,7 @@ guard let dev = MTLCreateSystemDefaultDevice(), let queue = dev.makeCommandQueue
 let source = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
 let pipelines = try [false, true].map { enabled in
   let opts = MTLCompileOptions()
+  opts.mathMode = .safe
   if enabled { opts.preprocessorMacros = ["ANTFLY_ORDERED_TOP8_128": NSNumber(value: 1)] }
   let lib = try dev.makeLibrary(source: source, options: opts)
   return try dev.makeComputePipelineState(

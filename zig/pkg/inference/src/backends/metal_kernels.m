@@ -14909,8 +14909,8 @@ static NSString *antfly_metal_shader_source(void) {
            "        if (simd_all(exponent != 0x7f800000u)) {\n"
            "            row_max = simd_max(row_max);\n"
            "            for (uint i = 0; i < 4u; ++i) {\n"
-           "                // Match the ordinary Metal kernel's contracted scale and subtraction.\n"
-           "                probability[i] = antfly_exp_approx(fma(logits[32u * i + lane], p.logit_scale, -row_max));\n"
+           "                // Use the same scale and subtraction expression as the precise control.\n"
+           "                probability[i] = antfly_exp_approx(logits[32u * i + lane] * p.logit_scale - row_max);\n"
            "                expert_exps[32u * i + lane] = probability[i];\n"
            "            }\n"
            "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -27803,7 +27803,8 @@ static id<MTLLibrary> antfly_metal_make_library(id<MTLDevice> device, BOOL preci
         if (options.mathMode != MTLMathModeSafe) return nil;
     }
     NSMutableDictionary<NSString *, NSObject *> *macros = [NSMutableDictionary dictionary];
-    if (!precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_ORDERED_TOP8_128",
+    // The route selector is created from precise_library in the pipeline catalog.
+    if (precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_ORDERED_TOP8_128",
         [device.name isEqualToString:@"Apple M4 Max"])) {
         macros[@"ANTFLY_ORDERED_TOP8_128"] = @1;
     }
