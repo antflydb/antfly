@@ -197,6 +197,18 @@ Two cold waves per mode on each branch gave these ranges. Device counters are lo
 | Sparse | Bounded checksum read-ahead | 101–104 ms | 27 | 307,200 |
 | Sparse | Linux default | 396–606 ms | 116–178 | 34,500,608–39,743,488 |
 
+Set `ANTFLY_BENCH_POSTING_MIXED=1` for four broad and four sparse callers in the same wave. Each caller retains its deterministic request list and validates every returned leaf code and document ID. `POSTING_MIXED` reports the slowest caller in each group. I/O counters cover all eight callers.
+
+On a local Linux Docker VM with four container CPUs, 512 MiB and a 300-read-IOPS cap, two cold mixed waves per policy produced:
+
+| Policy | Slowest broad caller | Slowest sparse caller | Device reads | Device bytes |
+|---|---:|---:|---:|---:|
+| Random | 18.00–18.10 s | 204–296 ms | 5,425 | 22,220,800 |
+| Bounded checksum read-ahead | 7.89–7.91 s | 1–104 ms | 2,374 | 22,220,800 |
+| Linux default | 0.500–0.501 s | 300–400 ms | 129–164 | 39,174,144 |
+
+All six warm waves issued zero device reads. Linux default accelerated the broad callers while increasing device bytes by 76% and slowing the sparse callers. These numbers measure posting and metadata retrieval on synthetic data. The fixture does not execute final ranking or establish an end-to-end policy for a production query.
+
 The bounded policy hints up to 256 KiB of a contiguous span when first verifying mapped checksummed data. Projection planes with separate verification and already verified blocks keep their original access paths. This measures the storage traversal in isolation. End-to-end latency requires a separate serving trial.
 
 ### Matched recovery and serving trial
