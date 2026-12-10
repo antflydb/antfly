@@ -860,6 +860,12 @@ hybrid proof against its enrolled verifier, and rejects classical proofs
 after replaying the requirement and installing a Raft snapshot. An older
 snapshot cannot remove the requirement. [Metadata recovery test](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
+The mounted PostgreSQL 18.7 subscription test enrolled the data owner's
+ML-DSA-87 verifier, copied the initial data through the hybrid bootstrap
+and page paths, and observed decoder 289 before and after a cold restart.
+It also resumed logical streaming and copied a second subscription after
+recovery. [Connected subscription test](pkg/antfly/src/api/sql/testing/lifecycle/sql_replication_catalog_integration_test.zig)
+
 Include off-site backups and key-recovery copies in the same inventory.
 For each retained backup, identify its data-encryption algorithm, wrapping
 provider and key version, and the channel used to send the backup and its
