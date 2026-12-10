@@ -573,7 +573,22 @@ pub fn reassignNamespaceWithMetadataAlloc(
         defer read.abort();
         try @import("artifact_reconcile_intent.zig").requireAbsent(&read);
     }
-    try validateStoreAlloc(alloc, store);
+    const canonical_complete = try validateStoreCanonicalCoverageAlloc(alloc, store);
+    if (canonical_complete and metadata.len == 0) {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try @import("artifact_reconcile_intent.zig").requireAbsent(&read);
+        var encoded: [24]u8 = undefined;
+        encodeNamespace(&encoded, namespace);
+        const current = read.get(&internal_keys.identity_namespace_key) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        // Leave the validated mappings and pages in place on an identity-
+        // preserving import. Legacy encodings and missing canonical mappings
+        // still use the normal repair transaction.
+        if (current) |raw| if (std.mem.eql(u8, raw, &encoded)) return;
+    }
 
     var ordinal_rows = OrdinalDocRows{};
     defer ordinal_rows.deinit(alloc);
@@ -1318,9 +1333,13 @@ pub fn fullStatsFromStore(store: *docstore_mod.DocStore) !Stats {
 }
 
 pub fn validateStoreAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void {
+    _ = try validateStoreCanonicalCoverageAlloc(alloc, store);
+}
+
+fn validateStoreCanonicalCoverageAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !bool {
     const namespace = (try loadNamespaceFromStore(store)) orelse {
         if (try hasIdentityRows(store)) return error.InvalidDocIdentity;
-        return;
+        return false;
     };
 
     var txn = try store.beginProbeTxn();
@@ -1332,6 +1351,7 @@ pub fn validateStoreAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void
     try collectDocOrdinalRowsAlloc(alloc, store, &doc_rows);
 
     var max_ordinal: DocOrdinal = 0;
+    var canonical_complete = true;
     for (doc_rows.items.items) |row| {
         if (row.ordinal == 0 or row.ordinal >= next_ordinal) return error.InvalidDocIdentity;
         max_ordinal = @max(max_ordinal, row.ordinal);
@@ -1346,7 +1366,7 @@ pub fn validateStoreAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void
         const expected_canonical = canonicalDocIdForNamespace(namespace, row.doc_id);
         if (try lookupCanonicalOrdinalTxn(&txn, expected_canonical)) |mapped_ordinal| {
             if (mapped_ordinal != row.ordinal) return error.InvalidDocIdentity;
-        }
+        } else canonical_complete = false;
     }
 
     var ordinal_rows = OrdinalDocRows{};
@@ -1396,6 +1416,7 @@ pub fn validateStoreAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void
     try validateLiveDirectoryAlloc(alloc, store, &txn);
 
     if (max_ordinal > 0 and next_ordinal <= max_ordinal) return error.InvalidDocIdentity;
+    return canonical_complete;
 }
 
 /// Validate that every authoritative base row has one live identity and that
@@ -3190,6 +3211,29 @@ test "identity namespace reassignment rewrites canonical states" {
     );
     try store.putBatchWithReplay(null, identity_writes.items, live_deletes_identity_writes.items, null);
     try validateStoreAlloc(alloc, &store);
+
+    const canonical_a = canonicalDocIdForNamespace(old_namespace, "doc:a");
+    {
+        var pinned = try store.beginProbeTxn();
+        defer pinned.abort();
+        const snapshot = backend.state;
+        try reassignNamespaceAlloc(alloc, &store, old_namespace);
+        try std.testing.expectEqual(snapshot, backend.state);
+        try std.testing.expect(try lookupCanonicalOrdinalTxn(&pinned, canonical_a) != null);
+    }
+    {
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        try deleteCanonicalOrdinalMappingTxn(&write, canonical_a);
+        try write.commit();
+    }
+    try reassignNamespaceAlloc(alloc, &store, old_namespace);
+    {
+        var read = try store.beginProbeTxn();
+        defer read.abort();
+        const ordinal = (try lookupOrdinalTxn(alloc, &read, "doc:a")).?;
+        try std.testing.expectEqual(@as(?DocOrdinal, ordinal), try lookupCanonicalOrdinalTxn(&read, canonical_a));
+    }
 
     const new_namespace = Namespace{ .table_id = 7, .shard_id = 72, .range_id = 702 };
     try reassignNamespaceAlloc(alloc, &store, new_namespace);
