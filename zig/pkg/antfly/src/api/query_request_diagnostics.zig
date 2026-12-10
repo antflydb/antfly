@@ -23,23 +23,41 @@ const reranking = @import("antfly_reranking");
 /// Storage lives on the request stack so reused worker threads and nested
 /// internal queries cannot leak details between requests.
 pub const Context = struct {
+    candidate_names: []const []const u8 = &.{},
+    candidate_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     missing_index: ?struct { alloc: std.mem.Allocator, name: []u8 } = null,
 
     validation: query_contract.ValidationDiagnosticStorage = .{},
     graph: graph.Context = .{},
     reranker_candidate_limit: reranking.CandidateLimitDiagnosticStorage = .{},
 
-    fn clearMissingIndex(self: *Context) void {
+    fn clearIndexes(self: *Context) void {
         if (self.missing_index) |index| index.alloc.free(index.name);
         self.missing_index = null;
+        self.candidate_names = &.{};
+        _ = self.candidate_arena.reset(.free_all);
     }
 };
 
 threadlocal var active_context: ?*Context = null;
 
+pub fn recordIndexCandidates(names: []const []const u8) !void {
+    const context = active_context orelse return;
+    context.clearIndexes();
+    const scratch = context.candidate_arena.allocator();
+    const owned = try scratch.alloc([]const u8, names.len);
+    for (owned, names) |*slot, name| slot.* = try scratch.dupe(u8, name);
+    context.candidate_names = owned;
+}
+
+pub fn indexCandidates() []const []const u8 {
+    const context = active_context orelse return &.{};
+    return context.candidate_names;
+}
+
 pub fn recordMissingIndex(alloc: std.mem.Allocator, name: []const u8) !void {
     const context = active_context orelse return;
-    context.clearMissingIndex();
+    context.clearIndexes();
     context.missing_index = .{ .alloc = alloc, .name = try alloc.dupe(u8, name) };
 }
 
@@ -68,7 +86,7 @@ pub const Scope = struct {
     }
 
     pub fn deinit(self: Scope) void {
-        active_context.?.clearMissingIndex();
+        active_context.?.clearIndexes();
         active_context = self.previous;
         self.reranker_candidate_limit.deinit();
         self.graph.deinit();
@@ -77,7 +95,7 @@ pub const Scope = struct {
 };
 
 pub fn reset() void {
-    if (active_context) |context| context.clearMissingIndex();
+    if (active_context) |context| context.clearIndexes();
     query_contract.resetValidationDiagnostic();
     graph.reset();
     reranking.resetCandidateLimitDiagnostic();
@@ -224,4 +242,20 @@ test "missing index diagnostics retain full names and restore the enclosing quer
         try std.testing.expect(missingIndex() == null);
     }
     try std.testing.expectEqualStrings(&name, missingIndex().?);
+}
+
+test "index candidates preserve all names within their query scope" {
+    var context: Context = .{};
+    const scope = Scope.init(&context);
+    defer scope.deinit();
+    const long: [1024]u8 = @splat('a');
+    try recordIndexCandidates(&.{ &long, "with,comma" });
+    {
+        var inner: Context = .{};
+        const nested = Scope.init(&inner);
+        defer nested.deinit();
+        try std.testing.expectEqual(@as(usize, 0), indexCandidates().len);
+    }
+    try std.testing.expectEqualStrings(&long, indexCandidates()[0]);
+    try std.testing.expectEqualStrings("with,comma", indexCandidates()[1]);
 }

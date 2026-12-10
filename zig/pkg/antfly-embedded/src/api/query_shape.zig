@@ -68,6 +68,8 @@ pub const list_filters_field = "_list_filters";
 pub const relation_aggregations_field = "_relation_aggregations";
 
 const stage_markers = [_][]const u8{
+    "\"text\"",
+    "\"vector\"",
     "\"retrievers\"",
     "\"fusion\"",
     "\"rerank\"",
@@ -151,6 +153,7 @@ const Lowering = struct {
         try self.takeAggregationSources();
         try self.lowerExpressionAggregations();
         try self.finishEvaluate();
+        try self.lowerShorthand();
         try self.lowerRetrievers();
         try self.lowerFusion();
         try self.lowerGraph();
@@ -320,6 +323,14 @@ const Lowering = struct {
             order[count] = kind;
             count += 1;
         }
+        if (self.evaluate) |*evaluation| {
+            const scope = evaluation.get("scope");
+            if (scope != null and scope.? == .string and std.mem.eql(u8, scope.?.string, "candidates") and
+                !evaluation.contains("graph_query") and !evaluation.contains("candidate_count"))
+            {
+                try evaluation.put(self.arena, "candidate_count", .{ .integer = try self.evaluationWindow(stages.array.items) });
+            }
+        }
         const default_order = [_][]const u8{ "graph_metric", "model", "evaluate" };
         var expected: usize = 0;
         const in_default = for (order[0..count]) |kind| {
@@ -328,6 +339,34 @@ const Lowering = struct {
             expected += 1;
         } else true;
         if (!in_default) try self.put(rerank_order_field, .{ .string = try std.mem.join(self.arena, ",", order[0..count]) });
+    }
+
+    fn unsignedOption(value: ?Value, default: u32) Error!u32 {
+        const number = value orelse return default;
+        return switch (number) {
+            .integer => std.math.cast(u32, number.integer) orelse error.InvalidQueryRequest,
+            .number_string => std.fmt.parseInt(u32, number.number_string, 10) catch error.InvalidQueryRequest,
+            else => error.InvalidQueryRequest,
+        };
+    }
+
+    fn evaluationWindow(self: *Lowering, stages: []const Value) Error!u32 {
+        const types = @import("../storage/db/types.zig");
+        const offset = try unsignedOption(self.root.get("offset"), 0);
+        const limit = try unsignedOption(self.root.get("limit"), (types.SearchRequest{}).limit);
+        var specs: [3]types.RerankOrder.Window = undefined;
+        var eval_index: usize = 0;
+        for (stages, 0..) |stage, i| {
+            const name = stage.object.keys()[0];
+            const config = stage.object.values()[0].object;
+            if (std.mem.eql(u8, name, "evaluate")) eval_index = i;
+            specs[i] = .{
+                .explicit = if (config.get("candidate_count")) |count| try unsignedOption(count, 0) else null,
+                .fallback = if (std.mem.eql(u8, name, "graph_metric")) types.defaultGraphMetricWindow(offset, limit) else offset +| limit,
+            };
+        }
+        var out: [3]u32 = undefined;
+        return types.RerankOrder.resolveWindows(specs[0..stages.len], &out)[eval_index];
     }
 
     fn lowerComputed(self: *Lowering) Error!void {
@@ -510,6 +549,42 @@ const Lowering = struct {
 
     // -- retrievers ----------------------------------------------------------
 
+    /// `"text": "..."` and `"vector": [...]` are one-line retrievers named
+    /// `text` (a match over every text field, `_all`) and `vector` (the
+    /// table's only eligible embedding index, bound from the catalog).
+    /// Together they fuse like any two retrievers. Anything more specific -
+    /// a field, an index, `k`, a filter - uses the `retrievers` form.
+    fn lowerShorthand(self: *Lowering) Error!void {
+        const text = self.take("text");
+        const vector = self.take("vector");
+        if (text == null and vector == null) return;
+        if (self.has("retrievers")) return error.InvalidQueryRequest;
+        var retrievers = ObjectMap.empty;
+        if (text) |value| {
+            if (value != .string or value.string.len == 0) return error.InvalidQueryRequest;
+            var match = ObjectMap.empty;
+            try match.put(self.arena, "field", .{ .string = "_all" });
+            try match.put(self.arena, "text", value);
+            var query = ObjectMap.empty;
+            try query.put(self.arena, "match", .{ .object = match });
+            var config = ObjectMap.empty;
+            try config.put(self.arena, "query", .{ .object = query });
+            var spec = ObjectMap.empty;
+            try spec.put(self.arena, "text", .{ .object = config });
+            try retrievers.put(self.arena, "text", .{ .object = spec });
+        }
+        if (vector) |value| {
+            if (value != .array or value.array.items.len == 0) return error.InvalidQueryRequest;
+            var config = ObjectMap.empty;
+            try config.put(self.arena, "index", .{ .string = @import("index_selection.zig").auto_index });
+            try config.put(self.arena, "vector", value);
+            var spec = ObjectMap.empty;
+            try spec.put(self.arena, "semantic", .{ .object = config });
+            try retrievers.put(self.arena, "vector", .{ .object = spec });
+        }
+        try self.put("retrievers", .{ .object = retrievers });
+    }
+
     fn lowerRetrievers(self: *Lowering) Error!void {
         const retrievers = self.take("retrievers") orelse return;
         try self.rejectLegacy(&.{
@@ -552,7 +627,9 @@ const Lowering = struct {
                 try text_lists.append(.{ .object = list });
                 try self.retrievers.append(self.arena, .{ .name = name, .kind = .text, .list_name = name, .result_set = null, .filter = filter });
             } else if (std.mem.eql(u8, kind_name, "semantic")) {
-                const index = config.object.get("index") orelse return error.InvalidQueryRequest;
+                // Without an index, the catalog binds the only eligible one
+                // (`index_selection.zig`) before the request is parsed.
+                const index = config.object.get("index") orelse Value{ .string = @import("index_selection.zig").auto_index };
                 if (index != .string or index.string.len == 0) return error.InvalidQueryRequest;
                 for (indexes.items) |seen| if (std.mem.eql(u8, seen.string, index.string)) return error.InvalidQueryRequest;
                 try indexes.append(index);
@@ -673,6 +750,8 @@ const Lowering = struct {
         var config_it = config.object.iterator();
         while (config_it.next()) |field| {
             if (std.mem.eql(u8, field.key_ptr.*, "index")) continue;
+            // `score` ranks the list; the traversal itself never sees it.
+            if (std.mem.eql(u8, field.key_ptr.*, "score")) continue;
             if (std.mem.eql(u8, field.key_ptr.*, "start")) {
                 var selector = ObjectMap.empty;
                 var start_it = start.object.iterator();
@@ -685,6 +764,7 @@ const Lowering = struct {
         try spec.put(self.arena, "index", index);
         try spec.put(self.arena, "traverse", .{ .object = traverse });
         try spec.put(self.arena, "start_set", .{ .string = start_set });
+        if (config.object.get("score")) |score| try spec.put(self.arena, "score", score);
         try lowered.put(self.arena, name, .{ .object = spec });
     }
 
@@ -738,11 +818,17 @@ const Lowering = struct {
         try self.rejectLegacy(&.{"merge_config"});
         if (fusion != .object) return error.InvalidQueryRequest;
         var merge = ObjectMap.empty;
+        // Across-source fusion belongs to a composed `source` request, which
+        // reads it after lowering; each source fuses its own lists below.
+        var sources: ?Value = null;
         var it = fusion.object.iterator();
         while (it.next()) |entry| {
             const key = entry.key_ptr.*;
             const value = entry.value_ptr.*;
-            if (std.mem.eql(u8, key, "method")) {
+            if (std.mem.eql(u8, key, "sources")) {
+                if (!self.has("source")) return error.InvalidQueryRequest;
+                sources = value;
+            } else if (std.mem.eql(u8, key, "method")) {
                 try merge.put(self.arena, "strategy", value);
             } else if (std.mem.eql(u8, key, "k")) {
                 try merge.put(self.arena, "rank_constant", value);
@@ -764,7 +850,12 @@ const Lowering = struct {
                 try merge.put(self.arena, "weights", .{ .object = weights });
             } else return error.InvalidQueryRequest;
         }
-        try self.put("merge_config", .{ .object = merge });
+        if (sources) |value| {
+            var kept = ObjectMap.empty;
+            try kept.put(self.arena, "sources", value);
+            try self.put("fusion", .{ .object = kept });
+        }
+        if (merge.count() > 0 or sources == null) try self.put("merge_config", .{ .object = merge });
     }
 
     // -- graph -----------------------------------------------------------------
@@ -1052,6 +1143,11 @@ fn jsonEqual(a: Value, b: Value) bool {
     };
 }
 
+test {
+    _ = @import("traverse_score.zig");
+    _ = @import("index_selection.zig");
+}
+
 fn expectLowered(input: []const u8, expected: []const u8) !void {
     const alloc = std.testing.allocator;
     const lowered = (try lowerAlloc(alloc, input)) orelse return error.TestExpectedLowering;
@@ -1305,6 +1401,53 @@ test "api query contract shape lowers key prefix predicates" {
     );
 }
 
+test "api query contract rerank stage windows cascade in list order" {
+    const contract = @import("query_contract.zig");
+    const alloc = std.testing.allocator;
+    const computed =
+        \\"text":"raft","computed":{"rel":{"call":"ai_decide","input":{"field":"body"},"decider":"d","questions":[{"id":"q"}]}},"limit":10
+    ;
+    const Case = struct { rerank: []const u8, windows: []const u32 };
+    for ([_]Case{
+        // A model without a count orders every evaluated candidate.
+        .{ .rerank = "[{\"model\":{\"provider\":\"antfly\",\"field\":\"body\"}},{\"evaluate\":{\"scope\":\"candidates\",\"candidate_count\":50}}]", .windows = &.{ 50, 50 } },
+        .{ .rerank = "[{\"model\":{\"provider\":\"antfly\",\"field\":\"body\",\"candidate_count\":37}},{\"evaluate\":{\"scope\":\"candidates\"}}]", .windows = &.{ 37, 37 } },
+        // An explicit cascade: evaluate 50, then the model reranks the top 20.
+        .{ .rerank = "[{\"evaluate\":{\"scope\":\"candidates\",\"candidate_count\":50}},{\"model\":{\"provider\":\"antfly\",\"field\":\"body\",\"candidate_count\":20}}]", .windows = &.{ 50, 20 } },
+        // A later stage without a count inherits its predecessor's window.
+        .{ .rerank = "[{\"evaluate\":{\"scope\":\"candidates\",\"candidate_count\":30}},{\"model\":{\"provider\":\"antfly\",\"field\":\"body\"}}]", .windows = &.{ 30, 30 } },
+    }) |case| {
+        const body = try std.fmt.allocPrint(alloc, "{{\"rerank\":{s},{s}}}", .{ case.rerank, computed });
+        defer alloc.free(body);
+        var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", body);
+        defer parsed.deinit(alloc);
+        var buf: [3]u32 = undefined;
+        try std.testing.expectEqualSlices(u32, case.windows, parsed.req.rerank_order.windows(parsed.req, &buf));
+    }
+    // A later stage cannot rerank candidates an earlier one dropped.
+    const widening = try std.fmt.allocPrint(alloc, "{{\"rerank\":[{{\"evaluate\":{{\"scope\":\"candidates\",\"candidate_count\":20}}}},{{\"model\":{{\"provider\":\"antfly\",\"field\":\"body\",\"candidate_count\":50}}}}],{s}}}", .{computed});
+    defer alloc.free(widening);
+    try std.testing.expectError(error.InvalidQueryRequest, contract.parsePublicQueryRequest(alloc, null, "docs", widening));
+}
+
+test "api query contract text shorthand parses end to end" {
+    const contract = @import("query_contract.zig");
+    const alloc = std.testing.allocator;
+    var parsed = try contract.parsePublicQueryRequest(alloc, null, "docs", "{\"text\":\"raft snapshots\",\"limit\":3}");
+    defer parsed.deinit(alloc);
+    try std.testing.expectEqual(@as(u32, 3), parsed.req.limit);
+    try std.testing.expect(parsed.req.full_text != null or parsed.req.full_text_queries.len == 1);
+}
+
+test "api query contract shape keeps across-source fusion for composed sources only" {
+    try expectLowered(
+        \\{"source":{"union":[{"table":"a"},{"table":"b"}]},"fusion":{"sources":{"weights":{"a":2}},"k":30}}
+    ,
+        \\{"source":{"union":[{"table":"a"},{"table":"b"}]},"fusion":{"sources":{"weights":{"a":2}}},"merge_config":{"rank_constant":30}}
+    );
+    try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(std.testing.allocator, "{\"fusion\":{\"sources\":{\"weights\":{\"a\":2}}}}"));
+}
+
 test "api query contract shape lowers coordinator rerank stages in either order" {
     try expectLowered(
         \\{"rerank":[{"evaluate":{"scope":"candidates","candidate_count":5}},{"model":{"provider":"antfly","field":"body"}}],"computed":{"rel":{"call":"ai_decide","input":{"field":"body"},"decider":"d","questions":[{"id":"q"}]}}}
@@ -1326,6 +1469,35 @@ test "api query contract shape lowers coordinator rerank stages in either order"
     try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(alloc,
         \\{"rerank":[{"model":{"provider":"antfly","field":"body"}},{"model":{"provider":"antfly","field":"title"}}]}
     ));
+}
+
+test "api query contract shape lowers text and vector shorthands to named retrievers" {
+    const a = std.testing.allocator;
+    const Case = struct { short: []const u8, long: []const u8 };
+    for ([_]Case{
+        .{
+            .short = "{\"text\":\"raft snapshots\",\"limit\":5}",
+            .long = "{\"retrievers\":{\"text\":{\"text\":{\"query\":{\"match\":{\"text\":\"raft snapshots\",\"field\":\"_all\"}}}}},\"limit\":5}",
+        },
+        .{
+            .short = "{\"text\":\"raft\",\"vector\":[1,0]}",
+            .long = "{\"retrievers\":{\"text\":{\"text\":{\"query\":{\"match\":{\"text\":\"raft\",\"field\":\"_all\"}}}},\"vector\":{\"semantic\":{\"index\":\"$auto\",\"vector\":[1,0]}}}}",
+        },
+    }) |case| {
+        const short = (try lowerAlloc(a, case.short)).?;
+        defer a.free(short);
+        try expectLowered(case.long, short);
+    }
+    // `$retrievers.text` names the shorthand's list.
+    const graph = (try lowerAlloc(a, "{\"text\":\"raft\",\"graph\":{\"g\":{\"index\":\"g\",\"traverse\":{\"start\":{\"result_ref\":\"$retrievers.text\"}}}}}")).?;
+    defer a.free(graph);
+    try std.testing.expect(std.mem.indexOf(u8, graph, "\"$full_text_results\"") != null);
+    for ([_][]const u8{
+        "{\"text\":\"raft\",\"retrievers\":{\"t\":{\"text\":{\"query\":{\"match_all\":{}}}}}}",
+        "{\"text\":\"\"}",
+        "{\"text\":3}",
+        "{\"vector\":[]}",
+    }) |body| try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(a, body));
 }
 
 test "api query contract shape rejects mixed and unsupported stages" {

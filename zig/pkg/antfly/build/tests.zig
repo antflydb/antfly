@@ -9358,6 +9358,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         },
         &.{
             "storage.db.aggregations.",
+            "storage.db.aggregation_doc_values.",
             "storage.db.aggregations_contract.",
             "storage.db.core.",
             "storage.db.apply_rw_lock.",
