@@ -20,6 +20,7 @@ const opus_silk = @import("opus_silk.zig");
 const builtin = @import("builtin");
 const VEC_LEN = if (builtin.cpu.arch == .wasm32) 4 else 8;
 const F32xN = @Vector(VEC_LEN, f32);
+const max_frames_per_packet = 48;
 
 const tone_opus_bytes = @embedFile("../testdata/codec-corpus/tone-stereo.opus");
 const tone_opus_ogg_bytes = @embedFile("../testdata/codec-corpus/tone-stereo-opus.ogg");
@@ -926,7 +927,10 @@ pub fn packetSamples(packet: []const u8, sample_rate: u32) !u16 {
         return error.UnsupportedAudioFormat;
     }
 
-    var split = try splitFramesAlloc(std.heap.page_allocator, packet);
+    // The splitter allocates only the frame descriptors, never packet data.
+    var descriptors: [max_frames_per_packet][]const u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(std.mem.asBytes(&descriptors));
+    var split = try splitFramesAlloc(scratch.allocator(), packet);
     defer split.deinit();
 
     const frame_samples = @as(u32, split.toc.frame_duration_us) * sample_rate / 1_000_000;
@@ -1031,28 +1035,36 @@ fn parseCode2FrameLength(payload: []const u8) !struct { usize, usize } {
     return .{ @as(usize, b0) + 4 * @as(usize, payload[1]), 2 };
 }
 
+fn nextVbrLength(data: []const u8, remaining: *usize) !struct { usize, usize } {
+    // Earlier frames own the trailing bytes. They cannot supply length bytes.
+    const length, const header = try parseCode2FrameLength(data[0..remaining.*]);
+    if (length > remaining.* - header) return error.UnsupportedAudioFormat;
+    remaining.* -= header + length;
+    return .{ length, header };
+}
+
 fn parseCode3FramesAlloc(allocator: std.mem.Allocator, toc: Toc, payload: []const u8) !FramePacket {
     if (payload.len < 1) return error.UnsupportedAudioFormat;
     const frame_count = payload[0] & 0x3f;
     const has_padding = (payload[0] & 0x40) != 0;
     const is_vbr = (payload[0] & 0x80) != 0;
-    if (frame_count == 0 or frame_count > 48) return error.UnsupportedAudioFormat;
+    if (frame_count == 0 or frame_count > max_frames_per_packet) return error.UnsupportedAudioFormat;
 
     var cursor: usize = 1;
-    var padding: usize = 0;
+    var packet_end = payload.len;
     if (has_padding) {
         while (true) {
-            if (cursor >= payload.len) return error.UnsupportedAudioFormat;
+            if (cursor >= packet_end) return error.UnsupportedAudioFormat;
             const padding_byte = payload[cursor];
             cursor += 1;
             // RFC 6716 3.2.5: a 255 byte adds 254 padding bytes and the
             // count continues in the next byte.
-            padding += if (padding_byte == 255) @as(usize, 254) else padding_byte;
+            const padding: usize = if (padding_byte == 255) 254 else padding_byte;
+            if (padding > packet_end - cursor) return error.UnsupportedAudioFormat;
+            packet_end -= padding;
             if (padding_byte != 255) break;
         }
     }
-    if (cursor + padding > payload.len) return error.UnsupportedAudioFormat;
-    const packet_end = payload.len - padding;
     const frames = try allocator.alloc([]const u8, frame_count);
     errdefer allocator.free(frames);
 
@@ -1066,15 +1078,12 @@ fn parseCode3FramesAlloc(allocator: std.mem.Allocator, toc: Toc, payload: []cons
         return .{ .toc = toc, .frames = frames, .allocator = allocator };
     }
 
-    var frame_lengths = @as([48]usize, @splat(0));
+    var frame_lengths: [max_frames_per_packet]usize = undefined;
     var bytes_remaining = packet_end - cursor;
     for (0..frame_count - 1) |i| {
-        const frame_len, const header_len = try parseCode2FrameLength(payload[cursor..packet_end]);
+        const frame_len, const header_len = try nextVbrLength(payload[cursor..packet_end], &bytes_remaining);
         cursor += header_len;
-        bytes_remaining -= header_len;
-        if (frame_len > bytes_remaining) return error.UnsupportedAudioFormat;
         frame_lengths[i] = frame_len;
-        bytes_remaining -= frame_len;
     }
     frame_lengths[frame_count - 1] = bytes_remaining;
     for (0..frame_count) |i| {
@@ -1085,6 +1094,26 @@ fn parseCode3FramesAlloc(allocator: std.mem.Allocator, toc: Toc, payload: []cons
     }
     if (cursor != packet_end) return error.UnsupportedAudioFormat;
     return .{ .toc = toc, .frames = frames, .allocator = allocator };
+}
+
+test "Opus packet duration supports the maximum frame count without heap scratch" {
+    // 48 CBR frames of 2.5 ms with one payload byte each.
+    const packet = [_]u8{ (16 << 3) | 3, max_frames_per_packet } ++ @as([max_frames_per_packet]u8, @splat(0));
+    try std.testing.expectEqual(@as(u16, 5760), try packetSamples(&packet, 48_000));
+}
+
+test "Opus VBR lengths cannot read beyond the unclaimed byte budget" {
+    const encoded = [_]u8{ 252, 0 };
+    for (0..encoded.len) |available| {
+        var remaining = available;
+        try std.testing.expectError(error.UnsupportedAudioFormat, nextVbrLength(&encoded, &remaining));
+    }
+    const data = encoded ++ @as([252]u8, @splat(0));
+    var remaining: usize = data.len;
+    const length, const consumed = try nextVbrLength(&data, &remaining);
+    try std.testing.expectEqual(@as(usize, 0), remaining);
+    try std.testing.expectEqual(@as(usize, 252), length);
+    try std.testing.expectEqual(encoded.len, consumed);
 }
 
 fn readBeU32(bytes: []const u8) u32 {
