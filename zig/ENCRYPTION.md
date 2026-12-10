@@ -24,9 +24,12 @@ validation reuse in `b08a904199` and with the borrowed batch payloads
 in `fc4aff6211`. Lite recovered with independent credentials after
 removal of the writer and archive keys. The directory case checked the
 retained envelope against its enrolled owner. Server restore recovered
-the table with scratch unavailable. A separate run on `fc4aff6211`
-rejected a wrong key, a modified terminator and a truncated terminator
-before creating the destination table or repository.
+the table with scratch unavailable. Runs on `fc4aff6211` and
+`9bf522a534` rejected a wrong key, a modified terminator and a truncated
+terminator before creating the destination table or repository. The
+`9bf522a534` package includes the AES-GCM epoch-key reuse change. It also
+rekeyed the retained AFB2 fixture from XChaCha20-Poly1305 to AES-256-GCM
+and verified the same inspection result with no writable staging directory.
 [Portable recovery cases](e2e/antfly/test_encrypted_volume_recovery.py)
 
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
