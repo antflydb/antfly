@@ -215,6 +215,18 @@ pub const PointRoute = struct {
     mounted: readiness.MountPosition,
     endpoints: []const Endpoint,
 
+    pub const Binding = struct {
+        publication: Publication,
+        authority: primary_placement.Authority,
+        group_id: u64,
+        range_id: u64,
+        plan: readiness.Digest,
+    };
+
+    pub fn binding(self: PointRoute) Binding {
+        return .{ .publication = self.publication, .authority = self.authority, .group_id = self.group_id, .range_id = self.range_id, .plan = self.plan };
+    }
+
     pub const max_encoded_bytes = 256 * 1024;
 
     pub const Endpoint = struct {

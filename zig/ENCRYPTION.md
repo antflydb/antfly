@@ -3366,9 +3366,12 @@ range and survives metadata snapshot recovery. A private metadata Raft
 command rechecks that readiness and publishes a single marker for the
 table's initial routes. Authenticated point-route lookup then selects
 the admitted range by key and returns its plan and voters. The
-certified leader is a routing hint, and the data node must still check
-live Raft authority. The public create, write, and query entry points
-still need to use these routes and reach the mounted writers.
+certified leader is a routing hint. The authenticated data service
+rechecks the publication and range binding, then waits for a live Raft
+ReadIndex and the mounted writer's apply completion before reading a
+document and its version. Public create and query entry points still
+need to call this routing path. Native batch writes and typed relational
+reads still need serving entry points.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

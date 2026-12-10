@@ -1095,6 +1095,9 @@ pub const Replica = struct {
         plan: native_readiness.Plan,
         voters: []u64,
 
+        bounds: ByteRange,
+        document_mode: bool,
+
         const frame = "AFNW1";
         const frame_bytes = frame.len + @sizeOf(native_readiness.Digest);
         const max_payload = 8 * 1024 * 1024;
@@ -1132,6 +1135,7 @@ pub const Replica = struct {
             self.plan.deinit(self.alloc);
             self.alloc.free(self.table);
             self.alloc.free(self.voters);
+            self.bounds.deinit(self.alloc);
         }
     };
 
@@ -1262,6 +1266,12 @@ pub const Replica = struct {
 
         const table = try a.dupe(u8, cut.table.name);
         errdefer a.free(table);
+        const start = if (mapped.range.start.len == 0) "" else try a.dupe(u8, mapped.range.start);
+        errdefer if (start.len != 0) a.free(start);
+        const end = if (mapped.range.end.len == 0) "" else try a.dupe(u8, mapped.range.end);
+        errdefer if (end.len != 0) a.free(end);
+        var schema = try local.api_local_tables.parseValidatedTableSchema(a, mapped.schema_json);
+        defer schema.deinit(a);
         const voters = try a.alloc(u64, plan.members.len);
         errdefer a.free(voters);
         for (voters, plan.members) |*voter, member| voter.* = member.node_id;
@@ -1292,12 +1302,54 @@ pub const Replica = struct {
         const conf = replica.wal.store.conf_state;
         if (!std.mem.eql(u64, conf.voters, voters) or conf.learners.len != 0 or conf.learners_next.len != 0 or
             conf.voters_outgoing.len != 0 or conf.auto_leave) return error.InvalidNativePrimaryReadiness;
-        replica.native_writer = .{ .alloc = a, .handle = owner, .table = table, .plan = plan, .voters = voters };
+        replica.native_writer = .{
+            .alloc = a,
+            .handle = owner,
+            .table = table,
+            .plan = plan,
+            .voters = voters,
+            .bounds = .{ .start = start, .end = end },
+            .document_mode = schema.storage_mode == .document,
+        };
         return replica;
     }
 
     pub fn nativePlanDigest(self: *const Replica) ?native_readiness.Digest {
         return if (self.native_writer) |*writer| writer.plan.digest else null;
+    }
+
+    pub const NativeDocument = @import("../api/native_point_operations.zig").Row;
+
+    pub fn requireNativeDocumentPoint(self: *const Replica, route: native_birth.PointRoute, table: []const u8, key: []const u8) !void {
+        const writer = if (self.native_writer) |*value| value else return error.StorageOwnerAdmissionPending;
+        const placement = self.placement;
+        if (!std.meta.eql(placement.authority, route.authority) or placement.namespace.table_id != route.publication.table_id or
+            placement.record.group_id != route.group_id or placement.namespace.range_id != route.range_id or
+            !std.mem.eql(u8, writer.table, table) or !std.crypto.timing_safe.eql(native_readiness.Digest, writer.plan.digest, route.plan))
+            return error.CatalogGenerationChanged;
+        if (!writer.document_mode) return error.UnsupportedOperation;
+        if (!writer.bounds.contains(key) or !std.unicode.utf8ValidateSlice(key)) return error.InvalidCatalogMutation;
+    }
+
+    pub fn lookupNativeDocument(self: *const Replica, a: std.mem.Allocator, key: []const u8) !?NativeDocument {
+        const writer = if (self.native_writer) |*value| value else return error.StorageOwnerAdmissionPending;
+        const request = try std.json.Stringify.valueAlloc(a, .{ .key = key }, .{});
+        defer {
+            std.crypto.secureZero(u8, request);
+            a.free(request);
+        }
+        var response: kernel_abi.VersionedOwnedBytes = .{};
+        defer {
+            std.crypto.secureZero(u8, @constCast(response.buffer.slice()));
+            NativeWriter.destroyBuffer(&response.buffer);
+        }
+        const status = kernel_abi.antfly_storage_owner_lookup_json(writer.handle, &.{
+            .table_name = .fromSlice(writer.table),
+            .request_json = .fromSlice(request),
+        }, &response);
+        if (status == .not_found) return null;
+        try kernel_errors.statusToError(status);
+        return .{ .json = try a.dupe(u8, response.buffer.slice()), .version = response.version };
     }
 
     /// Only a fully published local replica is a discovery hint. The writer
@@ -3052,7 +3104,7 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
     var index: u64 = 0;
     var term: u64 = 0;
     {
-        const mount = try runtime.NativeRaftMount.open(a, io, cfg, authority, &cut, &router, undefined, 16 * 1024 * 1024);
+        const mount = try runtime.NativeRaftMount.open(a, io, cfg, authority, &cut, &router, undefined, 16 * 1024 * 1024, null);
         defer mount.deinit();
         const host = mount.host;
         try std.testing.expectEqualSlices(u64, &.{4}, host.replica.voterIds().?);
@@ -3104,7 +3156,7 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         try std.testing.expectEqual(index, (try interrupted.projection.latestBatch(31)).?.commit_index);
     }
     {
-        const mount = try runtime.NativeRaftMount.open(a, io, cfg, authority, &cut, &router, undefined, 16 * 1024 * 1024);
+        const mount = try runtime.NativeRaftMount.open(a, io, cfg, authority, &cut, &router, undefined, 16 * 1024 * 1024, null);
         defer mount.deinit();
         const host = mount.host;
         for (0..32) |_| {

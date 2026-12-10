@@ -2009,6 +2009,11 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(internal_routes.native_primary_mount, mount_limit, httpx.Handler.bind(self, internalNativePrimaryMount))
         else
             try server.post(internal_routes.native_primary_mount, httpx.Handler.bind(self, internalNativePrimaryMount));
+        const native_point = @import("native_point_operations.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(native_point.read_path, native_point.max_request_bytes, httpx.Handler.bind(self, internalNativePointRead))
+        else
+            try server.post(native_point.read_path, httpx.Handler.bind(self, internalNativePointRead));
         const offer_limit = @import("../metadata/managed_table_file.zig").max_offer_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.managed_file_offer, offer_limit, httpx.Handler.bind(self, internalManagedFileOffer))
@@ -4959,6 +4964,38 @@ pub const AntflyApiHandler = struct {
             else => return managedPointFailure(ctx, err),
         };
         return ctx.json(response);
+    }
+
+    fn internalNativePointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const point = @import("native_point_operations.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_point_read orelse return textResponse(ctx, 503, "native point read unavailable");
+        @import("../request_deadline.zig").tighten(ctx, point.timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native point read request required");
+        if (body.len > point.max_request_bytes) return textResponse(ctx, 413, "native point read request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(point.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native point read request"),
+        };
+        defer parsed.deinit();
+        const document = (port.read(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.UnsupportedOperation => return textResponse(ctx, 409, @errorName(err)),
+            error.StorageOwnerAdmissionPending, error.MetadataUnavailable => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        }) orelse return textResponse(ctx, 404, "row not found");
+        errdefer {
+            std.crypto.secureZero(u8, document.json);
+            ctx.allocator.free(document.json);
+        }
+        var version_buffer: [32]u8 = undefined;
+        try ctx.setHeader("X-Antfly-Version", try std.fmt.bufPrint(&version_buffer, "{d}", .{document.version}));
+        try ctx.setHeader("Content-Type", "application/json");
+        _ = ctx.response.bodyOwned(ctx.allocator, document.json);
+        return ctx.response.build();
     }
 
     fn internalManagedPointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -29457,6 +29494,62 @@ test "native primary mount proof requires a service credential and a challenge" 
         var result = try handler.internalNativePrimaryMount(&ctx);
         defer result.deinit();
         try std.testing.expectEqual(status, result.status.code);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+}
+
+test "native primary point read requires a service credential and returns the stored version" {
+    const a = std.testing.allocator;
+    const point = @import("native_point_operations.zig");
+    const Fixture = struct {
+        calls: usize = 0,
+
+        fn read(ptr: *anyopaque, allocator: std.mem.Allocator, request: point.Request, _: operation_contract.RequestContext) !?point.Row {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expectEqualStrings("accounts", request.lookup.table);
+            try std.testing.expectEqual(@as(u64, 31), request.expected.group_id);
+            return .{ .json = try allocator.dupe(u8, "{\"value\":1}"), .version = 42 };
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    const issuer = "native-point-test";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = issuer,
+        .internal_service_accept_legacy_unauthenticated = true,
+        .native_point_read = .{ .ptr = &fixture, .read = Fixture.read },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = issuer }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+    const body = try std.json.Stringify.valueAlloc(a, point.Request{
+        .lookup = .{ .table = "accounts", .key_hex = "61" },
+        .expected = .{
+            .publication = .{ .table_id = 7, .transition_generation = 0, .reservation = @splat(1), .mount_plan = @splat(2) },
+            .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+            .group_id = 31,
+            .range_id = 9,
+            .plan = @splat(10),
+        },
+    }, .{});
+    defer a.free(body);
+    for ([_]u16{ 401, 200 }, 0..) |expected_status, index| {
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ point.read_path);
+        defer request.deinit();
+        request.body = body;
+        if (index != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var reply = try handler.internalNativePointRead(&ctx);
+        defer reply.deinit();
+        try std.testing.expectEqual(expected_status, reply.status.code);
+        if (expected_status == 200) {
+            try std.testing.expectEqualStrings("42", reply.headers.get("X-Antfly-Version").?);
+            try std.testing.expectEqualStrings("{\"value\":1}", reply.body.?);
+        }
     }
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }
