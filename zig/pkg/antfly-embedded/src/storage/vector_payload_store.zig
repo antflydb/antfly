@@ -8273,7 +8273,9 @@ test "durable passage writes during vector reads benchmark" {
     const seed = try keys.embeddingArtifactKeyForDocumentAlloc(a, "seed", "model");
     defer a.free(seed);
     var elapsed: [32]u64 = undefined;
+    const inline_wal = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_PASSAGE_INLINE_WAL");
     for ([_]bool{ false, true }) |recover| {
+        const opening = time.monotonicNs();
         var options = @import("db/config.zig").primary_lsm_options_default;
         options.storage = disk.storage();
         options.wal_sync_on_commit = true;
@@ -8285,9 +8287,13 @@ test "durable passage writes during vector reads benchmark" {
         defer vectors.deinit();
         var store = try DocStore.openRuntime(a, &raw);
         defer store.close();
-        store.payload_store = vectors.interface();
+        if (!inline_wal) store.payload_store = vectors.interface();
+        const open_ns = time.monotonicNs() - opening;
+        if (recover) std.debug.print("PASSAGE_WAL_RECOVERY inline_wal={} open_ns={d}\n", .{ inline_wal, open_ns });
         if (!recover) try store.put(seed, artifact);
         var probe = Probe{ .db = &store, .key = seed, .expected = artifact };
+        const primary_before = backend.snapshotWriteStats().wal_append_bytes;
+        const source_before = vectors.statsSnapshot().wal_bytes_written;
         const thread = if (!recover) try std.Thread.spawn(.{}, Probe.serve, .{&probe}) else null;
         {
             defer if (thread) |t| {
@@ -8295,6 +8301,7 @@ test "durable passage writes during vector reads benchmark" {
                 t.join();
             };
             if (thread != null) probe.ready.waitUncancelable(std.testing.io);
+            const wave_start = time.monotonicNs();
             for (&elapsed, 0..) |*duration, batch_id| {
                 const prior = trace.enter(if (trace.enabled() and !recover) batch_id + 1 else null);
                 defer _ = trace.enter(prior);
@@ -8324,6 +8331,10 @@ test "durable passage writes during vector reads benchmark" {
                     duration.* = time.monotonicNs() - start;
                 }
             }
+            if (!recover) std.debug.print("PASSAGE_WAL_WRITE inline_wal={} elapsed_ns={d} primary_bytes={d} source_bytes={d}\n", .{
+                inline_wal,                                                     time.monotonicNs() - wave_start,
+                backend.snapshotWriteStats().wal_append_bytes - primary_before, vectors.statsSnapshot().wal_bytes_written - source_before,
+            });
         }
         if (probe.failure) |err| return err;
         if (!recover) {

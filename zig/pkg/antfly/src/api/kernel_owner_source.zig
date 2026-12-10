@@ -196,7 +196,7 @@ fn exerciseStagedColdOwnerBatch() !void {
             if (change) {
                 try std.testing.expectEqual(.busy, result.result.state);
             } else {
-                try std.testing.expect(result.result.state != .busy);
+                if (result.result.state == .busy) return error.UncontendedSchemaPublicationDeclined;
                 var binding = try owner.loadDescriptorWithDeadline(a, 2, "docs", null);
                 defer binding.deinit(a);
                 var held = owner.tryPinStartupOwner(2, "docs", binding.view()) orelse return error.MissingReaderPin;
@@ -207,7 +207,7 @@ fn exerciseStagedColdOwnerBatch() !void {
                 try std.testing.expect(std.mem.indexOf(u8, old_read.bytes(), "\"ack\"") != null);
             }
         }
-        try std.testing.expect(f.observed_abandoned_close);
+        if (!f.observed_abandoned_close) return error.MissingStaleCandidateRetirement;
         try std.testing.expectEqual(@as(usize, 3), f.calls);
         try std.testing.expectEqual(@as(usize, 2), f.cold_opens);
         try std.testing.expectEqual(@as(usize, 2), f.abandoned);
@@ -224,7 +224,8 @@ fn expectDenseCatchUp(owner: *ProvisionedKernelOwnerSource) !void {
     const a = std.testing.allocator;
     const src = owner.pairedWriteSource();
     var reached_target = false;
-    for (0..16) |_| {
+    const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+    while (platform_time.monotonicNs() < deadline) {
         // Interleave foreground lookups with the same incremental repair call
         // used by startup. The write above has already drained.
         var read = (try ProvisionedKernelOwnerSource.lookupGroupLocal(owner, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
@@ -233,13 +234,14 @@ fn expectDenseCatchUp(owner: *ProvisionedKernelOwnerSource) !void {
         defer observation.deinit(a);
         if (observation.runtime_status) |status| {
             for (status.stats.indexes) |index| {
-                if (std.mem.eql(u8, index.name, "dense") and index.replay_target_sequence > 0 and
+                if (std.mem.eql(u8, index.name, "dense") and index.replay_target_sequence >= 2 and
                     index.replay_applied_sequence >= index.replay_target_sequence) reached_target = true;
             }
         }
         if (reached_target) break;
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
     }
-    try std.testing.expect(reached_target);
+    if (!reached_target) return error.ReplacementDidNotCoverAcknowledgedSequence;
     var ranked = (try ProvisionedKernelOwnerSource.searchResultGroupLocal(owner, a, 2, "docs", .{
         .index_name = "dense",
         .dense = .{ .vector = &.{ 0, 1 }, .k = 1 },
