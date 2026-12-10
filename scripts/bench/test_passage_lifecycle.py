@@ -236,6 +236,39 @@ class ProbeTest(unittest.TestCase):
             self.assertEqual(result["scope_violations"], 1)
             self.assertIsNotNone(result["first_broad_rank_one_s"])
 
+    def test_status_retry_closes_the_http_error_response(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        body = BytesIO(b"busy")
+        status = Mock(
+            side_effect=[
+                HTTPError("http://localhost", 503, "busy", {}, body),
+                *[
+                    {
+                        "dense_replay_applied_sequence": 1,
+                        "dense_replay_target_sequence": 1,
+                    }
+                ]
+                * 3,
+            ]
+        )
+        with TemporaryDirectory() as td:
+            qualify(
+                LifecycleProbes(Path(td) / "events", interval=0.001),
+                active_query=lambda: response(row),
+                active_row=row,
+                replacement_row=row,
+                replacement_targeted=Mock(
+                    side_effect=[response(), response(row), response(row)]
+                ),
+                replacement_broad=lambda: response(row),
+                index_status=status,
+                write=lambda: None,
+                timeout=1,
+            )
+        self.assertTrue(body.closed)
+
     def test_failed_write_has_no_freshness_milestone(self):
         with TemporaryDirectory() as td:
             receipt = Path(td) / "events"

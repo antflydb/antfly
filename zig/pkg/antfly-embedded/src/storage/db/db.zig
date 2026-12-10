@@ -89858,7 +89858,9 @@ test "db commit requirements prepared command replays binary artifacts without i
             defer plan.release();
             const producer = plan.plan().generated_templates[0];
             const binding = (try @import("artifact_producer_input.zig").authorizeTemplate(a, &read, producer, plan.plan())).?;
-            var closure = (try @import("prepared_producer_acceptance.zig").read(a, &read, db.root_incarnation, "doc", binding.requirement.id, "binary")).?;
+            // Force arena growth to allocate a new chunk for the receipt.
+            var moving = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+            var closure = (try @import("prepared_producer_acceptance.zig").read(moving.allocator(), &read, db.root_incarnation, "doc", binding.requirement.id, "binary")).?;
             defer closure.deinit();
             try closure.requireCurrent(&read, db.root_incarnation);
             try db.applyOrderedCommittedMutation(.{ .deletes = &.{"doc"}, .commit_requires = .none }, .{ .term = 1, .index = 4 }, true);

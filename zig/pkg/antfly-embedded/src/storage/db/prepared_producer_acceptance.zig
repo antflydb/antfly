@@ -185,7 +185,9 @@ pub fn read(a: std.mem.Allocator, txn: anytype, root: u128, document: []const u8
         arena.deinit();
         return null;
     };
-    return .{ .arena = arena, .root = root, .requirement = requirement, .observation = observation, .document = try owned.dupe(u8, document), .receipt_key = key, .receipt = try owned.dupe(u8, raw) };
+    const document_copy = try owned.dupe(u8, document);
+    const receipt = try owned.dupe(u8, raw);
+    return .{ .arena = arena, .root = root, .requirement = requirement, .observation = observation, .document = document_copy, .receipt_key = key, .receipt = receipt };
 }
 
 const SourceImage = struct { bytes: []const u8, digest: [32]u8, ttl: []const u8, index: ?usize = null };
@@ -292,7 +294,9 @@ pub const Prepared = struct {
                 } });
             }
         }
-        return .{ .arena = arena, .root = root, .sequence = sequence, .records = try records.toOwnedSlice(owned), .documents = try documents.toOwnedSlice(owned), .other = other };
+        const record_slice = try records.toOwnedSlice(owned);
+        const document_slice = try documents.toOwnedSlice(owned);
+        return .{ .arena = arena, .root = root, .sequence = sequence, .records = record_slice, .documents = document_slice, .other = other };
     }
 
     pub fn participant(self: *@This()) commit_hooks.Participant {
