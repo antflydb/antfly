@@ -4606,7 +4606,7 @@ test "source vector payloads retain online consolidation output for serving" {
         source.requestConsolidation();
         try std.testing.expectError(error.CapacityUnavailable, source.runRequestedConsolidation(&stopping));
         try std.testing.expect(source.consolidation_requested.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 0), Probe.cached);
+        try std.testing.expectEqual(@as(usize, if (warm_all) 0 else 1), Probe.cached);
         const prior = try Store.resolve(&source, alloc, "model", ref);
         defer alloc.free(prior);
         try std.testing.expectEqualSlices(u8, artifact, prior);
@@ -4629,8 +4629,8 @@ test "source vector payloads retain online consolidation output for serving" {
             try std.testing.expectEqual(@as(usize, shards) + 1, Probe.normal);
             try std.testing.expectEqual(@as(usize, 0), Probe.cold + Probe.cached);
         } else {
-            try std.testing.expectEqual(@as(usize, shards), Probe.cached);
-            try std.testing.expectEqual(@as(usize, 1), Probe.cold); // Initial intent for the WAL delta.
+            try std.testing.expectEqual(@as(usize, shards) + 1, Probe.cached);
+            try std.testing.expectEqual(@as(usize, 0), Probe.cold);
         }
         const resolved = try Store.resolve(&source, alloc, "model", ref);
         defer alloc.free(resolved);

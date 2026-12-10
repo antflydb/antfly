@@ -3163,12 +3163,16 @@ pub const Opened = struct {
             defer merge.deinit();
             if (merge.heap.count() == 0) continue;
 
-            var output = try self.store.beginStreamingBlock(
+            // The verifier immediately reads every output byte from the new
+            // inode. Keep clean pages reusable while retaining bounded dirty
+            // writeback, including for tier merges over an established base.
+            var output = try self.store.beginStreamingBlockWithCacheIntent(
                 generation,
                 self.store.covered_source_sequence,
                 @intCast(shard),
                 manifest.shard_count,
                 encoding,
+                .cached_sequential,
             );
             if (!compact_existing and warmVectorWritePolicy("wal")) output.sink.setCacheIntent(.normal);
             defer output.deinit();
