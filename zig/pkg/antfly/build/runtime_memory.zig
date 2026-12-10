@@ -58,9 +58,9 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
         profile.optimize == .fast and profile.strip and !profile.sanitize_thread and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0"))
     {
-        // The matched ARM64 musl cross-build peaked at 14,279,737,344 bytes
-        // on Wolfspider. Reserve 16 GiB for this API compilation.
-        return 16 * 1024 * 1024 * 1024;
+        // Wolfspider peaked at 17,295,294,464 bytes compiling this unit at
+        // ccbac02b20. Allow 10% headroom, rounded up to the next GiB.
+        return 18 * 1024 * 1024 * 1024;
     }
     if (profile.linux_macos_sdk26_release and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
