@@ -15,6 +15,7 @@
 
 //! Private metadata for a native encrypted table before serving admission.
 const std = @import("std");
+const local = @import("antfly_local_sources");
 const metadata = @import("api.zig");
 const records = @import("table_manager.zig");
 const primary_placement = @import("managed_primary_placement.zig");
@@ -37,16 +38,73 @@ pub const Target = struct {
 pub const RestoreSource = struct {
     manifest_sha256: [32]u8,
     table_id: u64,
+    job_id: ?u64 = null,
 
     pub fn validate(self: RestoreSource) !void {
-        if (self.table_id == 0 or std.mem.allEqual(u8, &self.manifest_sha256, 0))
+        if (self.table_id == 0 or self.job_id == 0 or std.mem.allEqual(u8, &self.manifest_sha256, 0))
             return error.InvalidNativePrimaryReadiness;
+    }
+
+    pub fn jsonStringify(self: RestoreSource, writer: anytype) !void {
+        try writer.beginObject();
+        try writer.objectField("manifest_sha256");
+        try writer.write(self.manifest_sha256);
+        try writer.objectField("table_id");
+        try writer.write(self.table_id);
+        if (self.job_id) |id| {
+            try writer.objectField("job_id");
+            try writer.write(id);
+        }
+        try writer.endObject();
     }
 };
 
 pub const RestorePlanRequest = struct {
     table: records.TableRecord,
     source: RestoreSource,
+};
+
+pub const RestorePublicationRequest = struct {
+    table_id: u64,
+    source: RestoreSource,
+};
+
+pub const RestorePublicationLookup = struct {
+    name: []const u8,
+    source: RestoreSource,
+    destination_policy_id: [16]u8,
+};
+
+/// The proposer supplies the completion time so every metadata voter
+/// persists the same terminal job record when it publishes the table.
+pub const RestorePublish = struct {
+    publication: Publication,
+    completed_at_ms: u64,
+
+    const encoded_size = Publication.encoded_size + 8;
+
+    pub fn validate(self: RestorePublish) !void {
+        try self.publication.validate();
+        if (self.completed_at_ms == 0 or self.completed_at_ms > std.math.maxInt(i64))
+            return error.InvalidNativePrimaryReadiness;
+    }
+
+    pub fn encode(self: RestorePublish) [encoded_size]u8 {
+        var bytes: [encoded_size]u8 = undefined;
+        bytes[0..Publication.encoded_size].* = self.publication.encode();
+        std.mem.writeInt(u64, bytes[Publication.encoded_size..][0..8], self.completed_at_ms, .big);
+        return bytes;
+    }
+
+    pub fn decode(bytes: []const u8) !RestorePublish {
+        if (bytes.len != encoded_size) return error.InvalidNativePrimaryReadiness;
+        const command: RestorePublish = .{
+            .publication = try Publication.decode(bytes[0..Publication.encoded_size]),
+            .completed_at_ms = std.mem.readInt(u64, bytes[Publication.encoded_size..][0..8], .big),
+        };
+        try command.validate();
+        return command;
+    }
 };
 
 pub const RestoreRouteRequest = struct {
@@ -98,6 +156,147 @@ pub const RestoreRoute = struct {
     }
 };
 
+pub const RestoreArchiveShard = struct {
+    source_group_id: u64,
+    source_range_id: u64,
+    ciphertext_sha256: [32]u8,
+    row_count: u64,
+    version_floor: u64,
+    logical_digest: [32]u8,
+
+    pub fn scope(self: RestoreArchiveShard, binding: RestoreRoute.Binding, schema_digest: [32]u8) local.storage_db_restore_staging_contract.Scope {
+        var plan = std.crypto.hash.sha2.Sha256.init(.{});
+        plan.update("antfly/native-restore-range-plan/v1");
+        plan.update(&binding.reservation);
+        plan.update(&binding.plan);
+        const plan_digest = plan.finalResult();
+        var source = std.crypto.hash.sha2.Sha256.init(.{});
+        source.update("antfly/native-restore-range-source/v1");
+        source.update(&binding.request.source.manifest_sha256);
+        source.update(&self.ciphertext_sha256);
+        source.update(&self.logical_digest);
+        for ([_]u64{ binding.request.ordinal, self.row_count, self.version_floor }) |value| {
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, value, .big);
+            source.update(&bytes);
+        }
+        return .{
+            .plan_id = plan_digest[0..16].*,
+            .plan_digest = plan_digest,
+            .source_artifact_digest = self.ciphertext_sha256,
+            .source_descriptor_digest = source.finalResult(),
+            .source_namespace = .{ .table_id = binding.request.source.table_id, .shard_id = self.source_group_id, .range_id = self.source_range_id },
+            .target_namespace = .{ .table_id = binding.request.table_id, .shard_id = binding.group_id, .range_id = binding.range_id },
+            .target_schema_digest = schema_digest,
+        };
+    }
+
+    pub fn matchesReceipt(self: RestoreArchiveShard, binding: RestoreRoute.Binding, receipt: readiness.RestoreCompletionBinding) bool {
+        return std.mem.eql(u8, &receipt.reservation, &binding.reservation) and
+            std.mem.eql(u8, &receipt.manifest_sha256, &binding.request.source.manifest_sha256) and
+            std.mem.eql(u8, &receipt.shard_sha256, &self.ciphertext_sha256) and
+            std.mem.eql(u8, &receipt.logical_digest, &self.logical_digest) and
+            receipt.rows == self.row_count and receipt.version_floor == self.version_floor;
+    }
+};
+
+pub fn restoreSchemaDigest(a: std.mem.Allocator, parsed: local.schema_mod.ParsedTableSchema) ![32]u8 {
+    const schema = try local.schema_mod.deriveRuntimeTableSchema(a, parsed);
+    defer local.storage_schema.freeSchema(a, schema);
+    const encoded = try local.storage_schema.serializeSchema(a, schema);
+    defer a.free(encoded);
+    return local.storage_db_restore_staging_contract.digest(encoded);
+}
+
+/// One command per range bounds Raft entry size independently of the
+/// number of shards. The caller supplies the current authoritative plan,
+/// schema digest and enrollment reader from the same metadata transaction.
+pub const RestoreRangeCompletion = struct {
+    expected: RestoreRoute.Binding,
+    archive: RestoreArchiveShard,
+    binding: readiness.RestoreCompletionBinding,
+    receipts: []const readiness.Receipt,
+
+    pub const max_encoded_bytes = readiness.max_mount_command_bytes + 1024;
+
+    pub fn deinit(self: *RestoreRangeCompletion, a: std.mem.Allocator) void {
+        a.free(self.receipts);
+        self.* = undefined;
+    }
+
+    pub fn validate(self: RestoreRangeCompletion) !void {
+        try self.expected.request.validate();
+        try self.binding.validate();
+        if (!local.common_group_ids.isDataGroupId(self.expected.group_id) or self.expected.range_id == 0 or
+            !local.common_group_ids.isDataGroupId(self.archive.source_group_id) or self.archive.source_range_id == 0 or
+            self.receipts.len == 0 or self.receipts.len > readiness.max_receipts or
+            !self.archive.matchesReceipt(self.expected, self.binding))
+            return error.InvalidNativePrimaryReadiness;
+    }
+
+    pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(RestoreRangeCompletion) {
+        if (bytes.len == 0 or bytes.len > max_encoded_bytes) return error.InvalidNativePrimaryReadiness;
+        const parsed = std.json.parseFromSlice(RestoreRangeCompletion, a, bytes, .{}) catch |err|
+            return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
+        errdefer parsed.deinit();
+        try parsed.value.validate();
+        return parsed;
+    }
+
+    pub fn verify(self: RestoreRangeCompletion, a: std.mem.Allocator, reader: anytype, current: RestoreRoute.Binding, schema_digest: [32]u8, plan: *const readiness.Plan) !void {
+        try self.validate();
+        if (!std.meta.eql(self.expected, current) or !std.mem.eql(u8, &current.plan, &plan.digest))
+            return error.CatalogGenerationChanged;
+        const scope = self.archive.scope(current, schema_digest).digest();
+        if (!std.mem.eql(u8, &self.binding.scope, &scope)) return error.InvalidNativePrimaryReadiness;
+        try plan.verifyRestoreCompletion(a, reader, self.binding, self.receipts);
+    }
+};
+
+/// A compact record of a proof accepted by metadata Raft. Enrollment is
+/// retained so publication can detect rotations without replaying signatures.
+pub const VerifiedRestoreRange = struct {
+    expected: RestoreRoute.Binding,
+    archive: RestoreArchiveShard,
+    binding: readiness.RestoreCompletionBinding,
+    enrollment: readiness.Digest,
+
+    pub fn parse(a: std.mem.Allocator, bytes: []const u8) !VerifiedRestoreRange {
+        if (bytes.len == 0 or bytes.len > 4096) return error.InvalidNativePrimaryReadiness;
+        const parsed = try std.json.parseFromSlice(VerifiedRestoreRange, a, bytes, .{});
+        defer parsed.deinit();
+        const value = parsed.value;
+        try value.expected.request.validate();
+        try value.binding.validate();
+        if (std.mem.allEqual(u8, &value.enrollment, 0) or !value.archive.matchesReceipt(value.expected, value.binding))
+            return error.InvalidNativePrimaryReadiness;
+        return value;
+    }
+
+    pub fn publicationDigest(self: VerifiedRestoreRange, mount: readiness.MountRecord) readiness.Digest {
+        var hash = Sha384.init(.{});
+        hash.update("antfly/native-restore-published-range/v1\x00");
+        hash.update(&mount.digest());
+        hash.update(&self.binding.scope);
+        for ([_]u64{ self.binding.term, self.binding.index }) |position| {
+            var encoded: [8]u8 = undefined;
+            std.mem.writeInt(u64, &encoded, position, .big);
+            hash.update(&encoded);
+        }
+        return hash.finalResult();
+    }
+
+    pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_restore_verified:{d}:", .{group});
+    }
+
+    pub fn key(buf: []u8, group: u64, table_id: u64, ordinal: u32) ![]const u8 {
+        const head = try VerifiedRestoreRange.prefix(buf, group);
+        const suffix = try std.fmt.bufPrint(buf[head.len..], "{d}:{d}", .{ table_id, ordinal });
+        return buf[0 .. head.len + suffix.len];
+    }
+};
+
 pub const Reserve = struct {
     authority: primary_placement.Authority,
     table: records.TableRecord,
@@ -107,7 +306,8 @@ pub const Reserve = struct {
     restore_source: ?RestoreSource = null,
 
     pub fn requiredVersion(self: Reserve) u16 {
-        return if (self.restore_source != null) protocol.native_primary_restore_reservation_version else protocol.native_primary_birth_version;
+        const source = self.restore_source orelse return protocol.native_primary_birth_version;
+        return if (source.job_id != null) protocol.native_primary_restore_verification_version else protocol.native_primary_restore_reservation_version;
     }
 
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Reserve) {

@@ -2007,10 +2007,15 @@ pub const AntflyApiHandler = struct {
         else
             try server.post(internal_routes.native_primary_backup, httpx.Handler.bind(self, internalNativeBackup));
         const replay = @import("native_restore_replay.zig");
-        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
-            try server.postWithBodyLimit(replay.path, replay.max_request_bytes, httpx.Handler.bind(self, internalNativeRestoreReplay))
-        else
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit")) {
+            try server.postWithBodyLimit(replay.path, replay.max_request_bytes, httpx.Handler.bind(self, internalNativeRestoreReplay));
+            try server.postWithBodyLimit(replay.completion_path, replay.max_completion_request_bytes, httpx.Handler.bind(self, internalNativeRestoreCompletion));
+            try server.postWithBodyLimit(replay.progress_path, replay.max_completion_request_bytes, httpx.Handler.bind(self, internalNativeRestoreProgress));
+        } else {
             try server.post(replay.path, httpx.Handler.bind(self, internalNativeRestoreReplay));
+            try server.post(replay.completion_path, httpx.Handler.bind(self, internalNativeRestoreCompletion));
+            try server.post(replay.progress_path, httpx.Handler.bind(self, internalNativeRestoreProgress));
+        }
         const prepare_limit = @import("../metadata/native_primary_readiness.zig").max_prepare_request_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.native_primary_prepare, prepare_limit, httpx.Handler.bind(self, internalNativePrimaryPrepare))
@@ -5170,6 +5175,50 @@ pub const AntflyApiHandler = struct {
         return reply;
     }
 
+    fn internalNativeRestoreCompletion(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalNativeRestoreRead(ctx, false);
+    }
+
+    fn internalNativeRestoreProgress(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalNativeRestoreRead(ctx, true);
+    }
+
+    fn internalNativeRestoreRead(self: *AntflyApiHandler, ctx: *httpx.Context, comptime progress_only: bool) !httpx.Response {
+        const replay = @import("native_restore_replay.zig");
+        const authority = @import("../system_catalog/setting_authority.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        try ctx.setHeader("Cache-Control", "no-store");
+        @import("../request_deadline.zig").tighten(ctx, replay.timeout_ms);
+        const port = (if (progress_only) self.api_server.cfg.native_restore_progress else self.api_server.cfg.native_restore_completion) orelse
+            return textResponse(ctx, 503, "native restore status unavailable");
+        const keys = self.api_server.cfg.effectiveSettingAuthority() orelse return textResponse(ctx, 403, "restore authority unavailable");
+        const grant = ctx.header(authority.header_name) orelse return textResponse(ctx, 403, "restore authority grant required");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native restore status request required");
+        if (body.len > replay.max_completion_request_bytes) return textResponse(ctx, 413, "native restore status request exceeds byte limit");
+        authority.verify(keys.secret, keys.issuer, .admin, body, @intCast(@divFloor(self.api_server.internalAuthRealtimeNs(), std.time.ns_per_s)), grant) catch
+            return textResponse(ctx, 403, "invalid restore authority grant");
+        const Request = if (progress_only) replay.ProgressRequest else replay.CompletionRequest;
+        var parsed = std.json.parseFromSlice(Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native restore status request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native restore status request");
+        const context = operationContext(ctx, null);
+        const result = (if (progress_only)
+            port.read(ctx.allocator, parsed.value, context)
+        else
+            port.attest(ctx.allocator, parsed.value, context)) catch |err| switch (err) {
+            error.StorageOwnerAdmissionPending, error.RuntimeBoundaryFailure, error.MetadataUnavailable => return textResponse(ctx, 503, "native restore status unavailable"),
+            error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(result);
+    }
+
     fn internalNativePointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         const point = @import("native_point_operations.zig");
         const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
@@ -5295,7 +5344,7 @@ pub const AntflyApiHandler = struct {
             error.InvalidCatalogMutation, error.InvalidCatalogName, error.InvalidManagedRowCommand, error.InvalidProtectedRow, error.InvalidProtectedDocumentKey, error.ProtectedFieldRequired, error.UnsupportedProtectedDocument, error.InvalidBatchRequest => 400,
             error.ProtectedFieldTooLarge, error.ManagedPrivateValueTooLarge => 413,
             error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.CatalogRoutingUnavailable, error.CatalogPublicationProofPending, error.ManagedPrimaryKeyPolicyUnavailable => 503,
-            error.NativePrimaryRetired, error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged, error.VersionConflict, error.UniqueConstraintViolation, error.TableTopologyProtocolUpgradeRequired, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired => 409,
+            error.NativePrimaryRetired, error.RestoreJobFenced, error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged, error.VersionConflict, error.UniqueConstraintViolation, error.TableTopologyProtocolUpgradeRequired, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired => 409,
             error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.ManagedWriteOutcomeUnknown => 504,
             else => return err,
         };
@@ -13008,12 +13057,26 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
-        const decoded_table_name = (try self.resolveRestoreTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.text("invalid path parameter");
-        defer ctx.allocator.free(decoded_table_name);
         const body_data = (try ctx.body()) orelse "";
-        var resp = try self.api_server.handlePublicTableRestore(
+        const parsed = backups_api.parseRestoreRequest(ctx.allocator, body_data) catch return jsonErrorResponse(ctx, 400, "invalid restore request");
+        defer parsed.deinit();
+        const decoded_table_name = if (parsed.value.destination_primary_key_policy_id != null) native_name: {
+            const name = (try decodePathParamOrBadRequest(ctx, table_name)) orelse return ctx.text("invalid path parameter");
+            var keep_name = false;
+            defer if (!keep_name) ctx.allocator.free(name);
+            const route = try system_catalog_routes.parseAlloc(ctx.allocator, http_server_mod.stripApiPrefix(ctx.request.uri.path));
+            defer if (route) |value| value.deinit(ctx.allocator);
+            const target = if (route) |value| try value.target() else try system_catalog.Target.literal(name);
+            if (!target.isDefault()) {
+                return jsonErrorResponse(ctx, 400, "encrypted document restore requires the default database and public namespace");
+            }
+            keep_name = true;
+            break :native_name name;
+        } else (try self.resolveRestoreTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.text("invalid path parameter");
+        defer ctx.allocator.free(decoded_table_name);
+        var resp = try self.api_server.handleParsedPublicTableRestore(
             decoded_table_name,
-            body_data,
+            parsed.value,
             ctx.header("idempotency-key"),
             authenticated_identity,
         );

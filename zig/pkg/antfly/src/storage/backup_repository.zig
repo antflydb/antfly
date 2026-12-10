@@ -592,7 +592,22 @@ pub fn resolveSnapshot(
     var parsed_ref = try parseRefCanonical(alloc, encoded_ref);
     errdefer parsed_ref.deinit();
     if (!std.mem.eql(u8, parsed_ref.value.backup_id, backup_id)) return error.InvalidBackupRef;
-    const manifest_path = try manifestPathAlloc(alloc, parsed_ref.value.manifest_sha256);
+    return .{
+        .ref = parsed_ref,
+        .manifest = try resolvePinnedManifest(alloc, backend, backup_id, parsed_ref.value.manifest_sha256),
+    };
+}
+
+/// Reopen a committed immutable generation without consulting a moving ref.
+/// The caller supplies the digest that its restore job recorded at admission.
+pub fn resolvePinnedManifest(
+    alloc: std.mem.Allocator,
+    backend: Backend,
+    backup_id: []const u8,
+    manifest_sha256: []const u8,
+) !ParsedManifest {
+    try validateBackupId(backup_id);
+    const manifest_path = try manifestPathAlloc(alloc, manifest_sha256);
     defer alloc.free(manifest_path);
     const encoded_manifest = try backend.read_alloc(
         backend.context,
@@ -607,19 +622,19 @@ pub fn resolveSnapshot(
         return error.InvalidBackupRef;
     const actual_digest = try manifestDigestHexAlloc(alloc, encoded_manifest);
     defer alloc.free(actual_digest);
-    if (!std.mem.eql(u8, actual_digest, parsed_ref.value.manifest_sha256))
+    if (!std.mem.eql(u8, actual_digest, manifest_sha256))
         return error.BackupArtifactIntegrityMismatch;
-    const seal_path = try completionSealPathAlloc(alloc, parsed_ref.value.manifest_sha256);
+    const seal_path = try completionSealPathAlloc(alloc, manifest_sha256);
     defer alloc.free(seal_path);
     const encoded_seal = try backend.read_alloc(backend.context, alloc, seal_path, 64 * 1024);
     defer alloc.free(encoded_seal);
     var seal = try parseCompletionSealCanonical(alloc, encoded_seal);
     defer seal.deinit();
-    if (!std.mem.eql(u8, seal.value.manifest_sha256, parsed_ref.value.manifest_sha256) or
+    if (!std.mem.eql(u8, seal.value.manifest_sha256, manifest_sha256) or
         seal.value.blob_count != parsed_manifest.value.blobs.len or
         seal.value.representation != parsed_manifest.value.representation)
         return error.BackupArtifactIntegrityMismatch;
-    return .{ .ref = parsed_ref, .manifest = parsed_manifest };
+    return parsed_manifest;
 }
 
 fn validateManifestEncodedSize(encoded_len: usize) !void {
@@ -2406,6 +2421,15 @@ test "repository publishes resolves and materializes one complete deduplicated s
     try reopened_owner.value.release(alloc, backend, session.manifest_sha256);
     try std.testing.expect((try reopened_owner.value.read(alloc, backend, session.manifest_sha256, 30)) == null);
     try std.testing.expectError(error.BackupPublicationFenced, reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 30, 800));
+
+    const ref_on_disk = try std.fs.path.join(alloc, &.{ repository_root, ref_path });
+    defer alloc.free(ref_on_disk);
+    try std.Io.Dir.cwd().deleteFile(io, ref_on_disk);
+    try std.testing.expectError(error.FileNotFound, resolveSnapshot(alloc, backend, "daily"));
+    const pinned = try resolvePinnedManifest(alloc, backend, "daily", session.manifest_sha256);
+    defer pinned.deinit();
+    try std.testing.expectEqualDeep(resolved.manifest.value, pinned.value);
+    try std.testing.expectError(error.InvalidBackupRef, resolvePinnedManifest(alloc, backend, "unrelated", session.manifest_sha256));
 }
 
 test "repository epoch fences GC and active publication leases retain candidates" {

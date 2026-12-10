@@ -81,12 +81,12 @@ def _setting_admin_headers(body: bytes) -> dict[str, str]:
     }
 
 
-def _write_keyring(path: Path) -> None:
+def _write_keyring(path: Path, key_id: str = "test") -> None:
     pending = path.with_suffix(".tmp")
     pending.touch(mode=0o600, exist_ok=False)
     pending.write_text(
         json.dumps(
-            {"active": "test", "keys": [{"id": "test", "key": secrets.token_hex(32)}]}
+            {"active": key_id, "keys": [{"id": key_id, "key": secrets.token_hex(32)}]}
         ),
         encoding="utf-8",
     )
@@ -121,8 +121,15 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         if self.native_backup:
             self.backup_catalog_keyring = self.root / "backup-catalog.json"
             self.backup_shard_keyring = self.root / "backup-shards.json"
-            _write_keyring(self.backup_catalog_keyring)
-            _write_keyring(self.backup_shard_keyring)
+            self.backup_restore_keyring = self.root / "backup-recovery.json"
+            _write_keyring(self.backup_catalog_keyring, "catalog")
+            _write_keyring(self.backup_shard_keyring, "shards")
+            recovery_ring = json.loads(self.backup_catalog_keyring.read_bytes())
+            recovery_ring["keys"].extend(
+                json.loads(self.backup_shard_keyring.read_bytes())["keys"]
+            )
+            self.backup_restore_keyring.touch(mode=0o600, exist_ok=False)
+            self.backup_restore_keyring.write_text(json.dumps(recovery_ring))
         operator_secret = self.root / "managed-operator.secret"
         grant_secret = self.root / "managed-grant.secret"
         for path in (operator_secret, grant_secret):
@@ -173,7 +180,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         command[command.index("--config") + 1] = str(self.metadata_configs[node_id - 1])
         if self.native_backup:
             command.extend(
-                ("--native-backup-keyring", str(self.backup_catalog_keyring.resolve()))
+                (
+                    "--native-backup-keyring",
+                    str(self.backup_catalog_keyring.resolve()),
+                    "--native-restore-keyring",
+                    str(self.backup_restore_keyring.resolve()),
+                )
             )
         return command
 
@@ -1322,6 +1334,51 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
             "table_id": int(original["table_id"]),
             "manifest_sha256": list(bytes.fromhex(data_ref["manifest_sha256"])),
         }
+        source_route = wait_until(
+            lambda: cluster.catalog_read(
+                {
+                    "native_primary_point_route": {
+                        "table": name,
+                        "key_hex": "account".encode().hex(),
+                    }
+                }
+            ),
+            timeout_s=30,
+        )
+        assert source_route is not None, cluster.debug_logs()
+        source_row = session.get(document, timeout=8)
+        source_row.raise_for_status()
+        source_version = int(source_row.headers["X-Antfly-Version"])
+        archive_manifest = json.loads(
+            (repository / "manifests" / data_ref["manifest_sha256"]).read_bytes()
+        )
+        archive_shard = next(
+            artifact
+            for artifact in archive_manifest["objects"]
+            if artifact["role"] == "encrypted_shard"
+        )
+        replay_json = json.dumps({"secret": private_value})
+        source_leaf = hashlib.sha256(b"antfly/native-restore-row/v1")
+        for field in (b"account", replay_json.encode()):
+            source_leaf.update(struct.pack(">Q", len(field)))
+            source_leaf.update(field)
+        source_leaf.update(struct.pack(">Q", source_version) + bytes(17))
+        source_digest = hashlib.sha256(
+            b"antfly/native-restore-range-rows/v1" + bytes(32) + source_leaf.digest()
+        ).digest()
+        archive_claim = {
+            "source_group_id": source_route["group_id"],
+            "source_range_id": source_route["range_id"],
+            "ciphertext_sha256": list(bytes.fromhex(archive_shard["content_sha256"])),
+            "row_count": 1,
+            "version_floor": source_version,
+            "logical_digest": list(source_digest),
+        }
+        archive_page = {
+            **archive_claim,
+            "start": {"object": 0, "row": 0},
+            "next": {"object": 1, "row": 0},
+        }
 
         def prepare_restore():
             status = cluster.catalog_read(
@@ -1356,8 +1413,8 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
         assert len(route["endpoints"]) == 3
         assert all(owner["api_url"] for owner in route["endpoints"])
 
-        def send_replay(route, *, grant=True, stale=False):
-            expected = {
+        def restore_binding(route, *, stale=False):
+            return {
                 "request": route["request"],
                 "authority": route["authority"],
                 "reservation": route["reservation"],
@@ -1366,55 +1423,133 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
                 "range_id": int(route["range"]["range_id"]) + int(stale),
                 "plan": route["range"]["plan"],
             }
+
+        def send_replay(
+            route,
+            *,
+            grant=True,
+            stale=False,
+            changed=False,
+            recover=False,
+            complete=False,
+        ):
             body = json.dumps(
                 {
-                    "expected": expected,
-                    "rows": [
+                    "expected": restore_binding(route, stale=stale),
+                    "archive": (
+                        {
+                            **archive_page,
+                            "start": archive_page["next"],
+                            "complete": True,
+                        }
+                        if complete
+                        else archive_page
+                    ),
+                    "rows": []
+                    if complete
+                    else [
                         {
                             "key": "account",
-                            "json": json.dumps({"secret": private_value}),
+                            "json": json.dumps({"secret": "changed"})
+                            if changed
+                            else replay_json,
+                            "version": source_version,
                         }
                     ],
                 }
             ).encode()
             leader = route["mounted"]["leader_id"]
-            endpoint = next(
-                item["api_url"]
-                for item in route["endpoints"]
-                if item["target"]["node_id"] == leader and item["api_url"]
+            owners = sorted(
+                route["endpoints"], key=lambda item: item["target"]["node_id"] != leader
             )
             headers = _setting_admin_headers(body)
             if not grant:
                 del headers["x-antfly-setting-grant"]
-            return requests.post(
-                endpoint.rstrip("/") + "/internal/v1/native-primary/restore-replay-v1",
-                data=body,
-                headers=headers,
-                timeout=12,
-            )
+            for owner in owners:
+                response = requests.post(
+                    owner["api_url"].rstrip("/")
+                    + "/internal/v1/native-primary/restore-replay-v1",
+                    data=body,
+                    headers=headers,
+                    timeout=12,
+                )
+                if (
+                    not recover
+                    or response.status_code != 503
+                    or response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+                    != "not-proposed-v1"
+                ):
+                    return response
+            return None
 
         assert send_replay(route, grant=False).status_code == 403
         stale = send_replay(route, stale=True)
         assert stale.status_code == 409, stale.text
         assert stale.headers["X-Antfly-Raft-Mutation-Outcome"] == "not-proposed-v1"
 
-        def replay_once():
+        def replay_once(*, recover=False, complete=False):
             current = cluster.catalog_read({"native_primary_restore_route": lookup})
             if current is None:
                 return None
-            response = send_replay(current)
+            response = send_replay(current, recover=recover, complete=complete)
+            if response is None:
+                return None
             outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
             if response.status_code == 503 and outcome == "not-proposed-v1":
                 return None
             assert response.status_code == 200, (response.text, cluster.debug_logs())
             assert outcome == "committed-v1"
             receipt = response.json()
-            assert receipt["term"] >= current["mounted"]["term"]
-            assert receipt["index"] > current["mounted"]["index"]
+            if not recover:
+                assert receipt["term"] >= current["mounted"]["term"]
+                assert receipt["index"] > current["mounted"]["index"]
             return receipt
+
+        def replay_checkpoint():
+            current = cluster.catalog_read({"native_primary_restore_route": lookup})
+            if current is None:
+                return None
+            body = json.dumps(
+                {"expected": restore_binding(current), "archive": archive_claim}
+            ).encode()
+            leader = current["mounted"]["leader_id"]
+            owners = sorted(
+                current["endpoints"],
+                key=lambda item: item["target"]["node_id"] != leader,
+            )
+            for owner in owners:
+                try:
+                    response = requests.post(
+                        owner["api_url"].rstrip("/")
+                        + "/internal/v1/native-primary/restore-progress-v1",
+                        data=body,
+                        headers=_setting_admin_headers(body),
+                        timeout=12,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    continue
+                if response.status_code == 503:
+                    continue
+                assert response.status_code == 200, (
+                    response.text,
+                    cluster.debug_logs(),
+                )
+                return response.json()
+            return None
+
+        initial_checkpoint = wait_until(replay_checkpoint, timeout_s=40)
+        assert initial_checkpoint is not None, cluster.debug_logs()
+        assert initial_checkpoint["rows"] == 0
+        assert initial_checkpoint["next"] == archive_page["start"]
+        assert initial_checkpoint.get("last") is None
+        assert initial_checkpoint.get("completion") is None
 
         replay_receipt = wait_until(replay_once, timeout_s=40)
         assert replay_receipt is not None, cluster.debug_logs()
+        assert wait_until(replay_once, timeout_s=40) == replay_receipt
+        changed = send_replay(route, changed=True)
+        assert changed.status_code == 409, changed.text
+        assert changed.headers["X-Antfly-Raft-Mutation-Outcome"] == "not-proposed-v1"
         restore_url = table.removesuffix(name) + restore_name
         response = session.get(restore_url + "/documents/account", timeout=8)
         assert response.status_code == 404, response.text
@@ -1446,11 +1581,11 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
                 return None
             if proof.status_code == 503:
                 return None
-            proof.raise_for_status()
+            assert proof.status_code == 200, (proof.text, cluster.debug_logs())
             position = proof.json()["position"]
             if (
                 position["index"] >= replay_receipt["index"]
-                and position["term"] >= replay_receipt["term"]
+                and position["term"] > replay_receipt["term"]
             ):
                 return position
             return None
@@ -1461,6 +1596,211 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
                 replay_receipt,
                 cluster.debug_logs(),
             )
+
+        recovered_checkpoint = wait_until(replay_checkpoint, timeout_s=40)
+        assert recovered_checkpoint is not None, cluster.debug_logs()
+        assert recovered_checkpoint["rows"] == 1
+        assert recovered_checkpoint["next"] == archive_page["next"]
+        assert recovered_checkpoint["last"] == replay_receipt
+        assert recovered_checkpoint.get("completion") is None
+        assert wait_until(lambda: replay_once(recover=True), timeout_s=40) == (
+            replay_receipt
+        ), cluster.debug_logs()
+        completion = wait_until(
+            lambda: replay_once(recover=True, complete=True), timeout_s=40
+        )
+        assert completion is not None, cluster.debug_logs()
+        assert completion["index"] > replay_receipt["index"]
+        assert (
+            wait_until(lambda: replay_once(recover=True, complete=True), timeout_s=40)
+            == completion
+        ), cluster.debug_logs()
+        completed_checkpoint = wait_until(replay_checkpoint, timeout_s=40)
+        assert completed_checkpoint is not None, cluster.debug_logs()
+        assert completed_checkpoint["completion"] == completion
+        assert completed_checkpoint["next"] == archive_page["next"]
+        assert completed_checkpoint.get("last") is None
+
+        def signed_completion(owner, *, grant=True):
+            target = owner["target"]
+            body = json.dumps(
+                {
+                    "expected": restore_binding(route),
+                    "archive": {
+                        **archive_page,
+                        "start": archive_page["next"],
+                        "complete": True,
+                    },
+                    "node_id": target["node_id"],
+                    "store_id": target["store_id"],
+                }
+            ).encode()
+            headers = _setting_admin_headers(body)
+            if not grant:
+                del headers["x-antfly-setting-grant"]
+            try:
+                response = requests.post(
+                    owner["api_url"].rstrip("/")
+                    + "/internal/v1/native-primary/restore-completion-v1",
+                    data=body,
+                    headers=headers,
+                    timeout=12,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+            if not grant:
+                assert response.status_code == 403, response.text
+                return True
+            if response.status_code == 503:
+                return None
+            assert response.status_code == 200, (response.text, cluster.debug_logs())
+            return response.json()
+
+        assert signed_completion(route["endpoints"][0], grant=False)
+        common_binding = None
+        proofs = {}
+        for owner in route["endpoints"]:
+            receipt = wait_until(lambda: signed_completion(owner), timeout_s=40)
+            assert receipt is not None, (owner["target"], cluster.debug_logs())
+            binding = receipt["binding"]
+            assert binding["term"] == completion["term"]
+            assert binding["index"] == completion["index"]
+            assert binding["logical_digest"] == archive_page["logical_digest"]
+            assert binding["shard_sha256"] == archive_page["ciphertext_sha256"]
+            assert binding["rows"] == archive_page["row_count"]
+            assert binding["version_floor"] == archive_page["version_floor"]
+            if common_binding is None:
+                common_binding = binding
+            assert common_binding == binding
+            proof = receipt["proof"]
+            assert proof["node_id"] == owner["target"]["node_id"]
+            assert proof["mldsa87"]
+            assert proof["ed25519"]
+            proofs[proof["node_id"]] = proof
+        assert len(proofs) == len(route["endpoints"])
+        confirmation = {
+            "confirm_native_restore_range": {
+                "expected": restore_binding(route),
+                "archive": archive_claim,
+                "binding": common_binding,
+                "receipts": list(proofs.values()),
+            }
+        }
+        assert wait_until(
+            lambda: cluster.catalog_read(confirmation) is not None, timeout_s=40
+        ), cluster.debug_logs()
+        assert wait_until(
+            lambda: cluster.catalog_read(confirmation) is not None, timeout_s=40
+        ), cluster.debug_logs()
+        response = session.get(restore_url + "/documents/account", timeout=8)
+        assert response.status_code == 404, response.text
+        publish_restore = {
+            "publish_native_restore_table": {
+                "table_id": route["request"]["table_id"],
+                "source": route["request"]["source"],
+            }
+        }
+        restored_publication = wait_until(
+            lambda: cluster.catalog_read(publish_restore), timeout_s=45
+        )
+        assert restored_publication is not None, cluster.debug_logs()
+        assert (
+            wait_until(lambda: cluster.catalog_read(publish_restore), timeout_s=40)
+            == restored_publication
+        ), cluster.debug_logs()
+        assert cluster.catalog_read({"native_primary_restore_route": lookup}) is None
+
+        def read_restored():
+            response = session.get(restore_url + "/documents/account", timeout=8)
+            if response.status_code in (404, 503):
+                return None
+            response.raise_for_status()
+            assert int(response.headers["X-Antfly-Version"]) == source_version
+            return response.json()
+
+        assert wait_until(read_restored, timeout_s=40) == {"secret": private_value}, (
+            cluster.debug_logs()
+        )
+
+        public_restore_name = name + "_job_restored"
+        public_policy = secrets.token_hex(16)
+        _write_keyring(cluster.primary_keyrings / f"{public_policy}.json")
+        public_request = {
+            "backup_id": "metadata",
+            "location": repository.as_uri(),
+            "connection": BACKUP_CONNECTION,
+            "destination_primary_key_policy_id": public_policy,
+        }
+        public_headers = {"Idempotency-Key": "encrypted-document-restore"}
+
+        def admit_public_restore():
+            leader = cluster.metadata_leader_id_once(request_timeout_s=2)
+            if leader is None:
+                return None
+            base_url = cluster.metadata_public_urls[leader - 1]
+            response = session.post(
+                base_url
+                + f"/databases/default/namespaces/public/tables/{public_restore_name}/restore",
+                json=public_request,
+                headers=public_headers,
+                timeout=18,
+            )
+            if response.status_code == 503:
+                return None
+            assert response.status_code == 202, (response.text, cluster.debug_logs())
+            return response.json()
+
+        accepted_job = wait_until(admit_public_restore, timeout_s=65)
+        assert accepted_job is not None, cluster.debug_logs()
+
+        def observe_public_restore():
+            leader = cluster.metadata_leader_id_once(request_timeout_s=2)
+            if leader is None:
+                return None
+            response = session.get(
+                cluster.metadata_public_urls[leader - 1]
+                + f"/restore/jobs/{accepted_job['job_id']}",
+                timeout=8,
+            )
+            if response.status_code in (404, 503):
+                return None
+            response.raise_for_status()
+            job = response.json()
+            assert job["phase"] not in ("failed", "cancelled"), (
+                job,
+                cluster.debug_logs(),
+            )
+            return job if job["phase"] == "succeeded" else None
+
+        completed_job = wait_until(observe_public_restore, timeout_s=100)
+        assert completed_job is not None, cluster.debug_logs()
+        assert completed_job["result"] == {
+            "restore": "committed",
+            "durability": "durable",
+        }
+        assert completed_job["completed_table_count"] == 1
+        assert wait_until(
+            lambda: not list((repository / "leases").glob("restore-*")),
+            timeout_s=15,
+        ), cluster.debug_logs()
+        public_document = (
+            table.removesuffix(name) + public_restore_name + "/documents/account"
+        )
+        public_response = session.get(public_document, timeout=10)
+        public_response.raise_for_status()
+        assert public_response.json() == {"secret": private_value}
+        assert int(public_response.headers["X-Antfly-Version"]) == source_version
+
+        backup_ref = repository / "refs" / "metadata"
+        displaced_ref = repository / "stored-metadata-ref"
+        backup_ref.rename(displaced_ref)
+        try:
+            retried_job = wait_until(admit_public_restore, timeout_s=40)
+            assert retried_job is not None, cluster.debug_logs()
+            assert retried_job["job_id"] == accepted_job["job_id"]
+            assert retried_job["phase"] == "succeeded"
+        finally:
+            displaced_ref.rename(backup_ref)
 
         assert wait_until(read, timeout_s=45) == {"secret": private_value}, (
             last_read,

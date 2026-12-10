@@ -3084,6 +3084,26 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
                 break :blk services.publishNativePrimaryRoutes(svc, alloc, context, table_id);
             return error.UnsupportedOperation;
         },
+        .confirm_native_restore_range => |evidence| blk: {
+            const services = @import("../metadata/service.zig");
+            const Service = @TypeOf(svc.*);
+            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
+                break :blk services.confirmNativeRestoreRange(svc, alloc, context, evidence);
+            return error.UnsupportedOperation;
+        },
+        .publish_native_restore_table => |request| blk: {
+            const services = @import("../metadata/service.zig");
+            const Service = @TypeOf(svc.*);
+            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
+                break :blk services.publishNativeRestoreTable(svc, alloc, context, request);
+            return error.UnsupportedOperation;
+        },
+        .observe_native_restore_publication => |request| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk std.json.Stringify.valueAlloc(alloc, try store.observeNativeRestorePublication(svc.metadata_group_id, request), .{});
+        },
         .begin_native_primary_retirement => |publication| blk: {
             const services = @import("../metadata/service.zig");
             const Service = @TypeOf(svc.*);

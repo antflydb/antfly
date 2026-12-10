@@ -1802,7 +1802,18 @@ pub const HASeedOperation = enum(u32) {
 /// Private owner discovery is physical metadata, not public catalog routing.
 pub const HiddenRestoreRequest = extern struct {
     version: u32 = abi_version,
-    operation: enum(u32) { read_bootstrap = 0, capture_snapshot = 1, capture_public_snapshot = 2, read_initial_child = 3, cancel_initial_child_retirement = 4, inspect_native_root = 5, replace_native_empty = 6 },
+    operation: enum(u32) {
+        read_bootstrap = 0,
+        capture_snapshot = 1,
+        capture_public_snapshot = 2,
+        read_initial_child = 3,
+        cancel_initial_child_retirement = 4,
+        inspect_native_root = 5,
+        replace_native_empty = 6,
+        /// Returns the exact stored restore cursor bytes for a live encrypted
+        /// native primary, or an empty buffer before admission.
+        read_native_progress = 7,
+    },
     context: ?*anyopaque = null,
     path: BorrowedBytes = .{},
     table_name: BorrowedBytes = .{},

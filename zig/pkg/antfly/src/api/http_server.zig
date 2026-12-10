@@ -1801,6 +1801,8 @@ pub const ApiHttpServerConfig = struct {
     native_point_read: ?@import("native_point_operations.zig").Port = null,
     native_point_write: ?@import("native_point_operations.zig").WritePort = null,
     native_restore_replay: ?@import("native_restore_replay.zig").Port = null,
+    native_restore_completion: ?@import("native_restore_replay.zig").CompletionPort = null,
+    native_restore_progress: ?@import("native_restore_replay.zig").ProgressPort = null,
     native_backup: ?@import("native_backup_transfer.zig").Port = null,
     managed_point_write: ?@import("managed_point_operations.zig").WritePort = null,
     native_history_grant: ?@import("history_grant_operations.zig").Port = null,
@@ -1941,6 +1943,7 @@ pub const ApiHttpServerConfig = struct {
     /// configured local storage root (or Lite file directory) is used.
     backup_staging_root: ?[]const u8 = null,
     native_backup_catalog_keyring_file: ?[]const u8 = null,
+    native_restore_keyring_file: ?[]const u8 = null,
     session_ttl_ns: ?u64 = null,
     session_cleanup_interval_ns: ?u64 = null,
     session_owner_lease_ttl_ns: ?u64 = null,
@@ -5996,11 +5999,19 @@ pub const ApiHttpServer = struct {
 
     /// Authenticate the complete source backup before opening destination owners.
     pub fn prepareNativeBackupRecovery(self: *ApiHttpServer, location: *backups_api.BackupLocation, backup_id: []const u8, keyrings: @import("native_backup_recovery.zig").Keyrings, request: api_operation.RequestContext) !@import("native_backup_recovery.zig").Prepared {
+        return self.prepareNativeBackupSource(location, backup_id, null, keyrings, request);
+    }
+
+    fn prepareNativeBackupSource(self: *ApiHttpServer, location: *backups_api.BackupLocation, backup_id: []const u8, pinned: ?@import("../metadata/native_primary_birth.zig").RestoreSource, keyrings: @import("native_backup_recovery.zig").Keyrings, request: api_operation.RequestContext) !@import("native_backup_recovery.zig").Prepared {
+        const recovery = @import("native_backup_recovery.zig");
         const io = self.sharedApiFilesystemIo() orelse return error.BackupStorageUnavailable;
         const repository_io = self.backupLocationIo(location) orelse return error.BackupStorageUnavailable;
         const staging_root = self.cfg.backup_staging_root orelse return error.BackupStagingUnavailable;
+        const context = try self.boundedBackupRequest(request);
         var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location };
-        return @import("native_backup_recovery.zig").prepare(self.alloc, io, adapter.backend(), staging_root, backup_id, keyrings, try self.boundedBackupRequest(request));
+        if (pinned) |source|
+            return recovery.preparePinned(self.alloc, io, adapter.backend(), staging_root, backup_id, source, keyrings, context);
+        return recovery.prepare(self.alloc, io, adapter.backend(), staging_root, backup_id, keyrings, context);
     }
 
     /// Admit a hidden destination bound to a verified backup and an explicit
@@ -6032,6 +6043,14 @@ pub const ApiHttpServer = struct {
     /// Replay one verified shard into its hidden Raft range. This returns
     /// data write receipts, leaving table publication under metadata control.
     pub fn replayNativeBackupDestinationRange(self: *ApiHttpServer, alloc: std.mem.Allocator, prepared: *const @import("native_backup_recovery.zig").Prepared, table_id: u64, ordinal: u32, shard_keyring: []const u8, start: @import("native_restore_replay.zig").Position, request: api_operation.RequestContext) !@import("native_restore_replay.zig").Progress {
+        return self.replayNativeBackupFrom(alloc, prepared, table_id, ordinal, shard_keyring, start, request);
+    }
+
+    pub fn resumeNativeBackupDestinationRange(self: *ApiHttpServer, alloc: std.mem.Allocator, prepared: *const @import("native_backup_recovery.zig").Prepared, table_id: u64, ordinal: u32, shard_keyring: []const u8, request: api_operation.RequestContext) !@import("native_restore_replay.zig").Progress {
+        return self.replayNativeBackupFrom(alloc, prepared, table_id, ordinal, shard_keyring, null, request);
+    }
+
+    fn replayNativeBackupFrom(self: *ApiHttpServer, alloc: std.mem.Allocator, prepared: *const @import("native_backup_recovery.zig").Prepared, table_id: u64, ordinal: u32, shard_keyring: []const u8, start: ?@import("native_restore_replay.zig").Position, request: api_operation.RequestContext) !@import("native_restore_replay.zig").Progress {
         const replay = @import("native_restore_replay.zig");
         const Client = @import("native_point_client.zig").Client;
         const birth = @import("../metadata/native_primary_birth.zig");
@@ -6045,17 +6064,33 @@ pub const ApiHttpServer = struct {
         };
         var route = try self.resolveNativeBackupDestinationRange(alloc, prepared, table_id, ordinal, context);
         defer route.deinit();
+        const shard = prepared.shards[ordinal];
+        const keys: Client.Authority = .{ .secret = authority.secret, .issuer = authority.issuer };
+        const progress: replay.Progress = if (start) |position|
+            .{ .next = position }
+        else
+            try client.restoreProgress(alloc, route.value, keys, shard.archivePage(.{}, .{}, true).shard(), context);
+        if (progress.completion != null) return progress;
         const Sink = struct {
             alloc: std.mem.Allocator,
             client: Client,
             options: Client.WriteOptions,
             route: birth.RestoreRoute,
+            shard: @import("native_backup_recovery.zig").Shard,
             context: api_operation.RequestContext,
             progress: replay.Progress,
 
+            fn send(state: *@This(), rows: []const replay.Put, next: replay.Position, complete: bool) !@import("native_point_operations.zig").WriteReceipt {
+                const batch: replay.Request = .{
+                    .expected = state.route.binding(),
+                    .rows = rows,
+                    .archive = state.shard.archivePage(state.progress.next, next, complete),
+                };
+                return state.client.writeToOwners(state.alloc, state.route.endpoints, state.route.mounted, state.options, batch, state.context);
+            }
+
             pub fn write(state: *@This(), rows: []const replay.Put, next: replay.Position) !void {
-                const batch: replay.Request = .{ .expected = state.route.binding(), .rows = rows };
-                state.progress.last = try state.client.writeToOwners(state.alloc, state.route.endpoints, state.route.mounted, state.options, batch, state.context);
+                state.progress.last = try state.send(rows, next, false);
                 state.progress.rows += rows.len;
                 state.progress.next = next;
             }
@@ -6067,14 +6102,123 @@ pub const ApiHttpServer = struct {
                 .path = replay.path,
                 .max_bytes = replay.max_request_bytes,
                 .timeout_ms = replay.timeout_ms,
-                .authority = .{ .secret = authority.secret, .issuer = authority.issuer },
+                .authority = keys,
+                .allow_historical_receipt = true,
             },
             .route = route.value,
+            .shard = shard,
             .context = context,
-            .progress = .{ .next = start },
+            .progress = progress,
         };
-        try prepared.visitReplayBatches(alloc, ordinal, shard_keyring, start, context, &sink);
+        try prepared.visitReplayBatches(alloc, ordinal, shard_keyring, progress.next, context, &sink);
+        sink.progress.completion = try sink.send(&.{}, sink.progress.next, true);
         return sink.progress;
+    }
+
+    /// Collect the exact completion claim from every current owner. The
+    /// metadata owner verifies the signatures against its current enrollments
+    /// when deciding whether to publish the destination.
+    pub fn collectNativeBackupRestoreCompletion(self: *ApiHttpServer, alloc: std.mem.Allocator, prepared: *const @import("native_backup_recovery.zig").Prepared, table_id: u64, ordinal: u32, progress: @import("native_restore_replay.zig").Progress, request: api_operation.RequestContext) !@import("../metadata/native_primary_birth.zig").RestoreRangeCompletion {
+        const Client = @import("native_point_client.zig").Client;
+        const readiness = @import("../metadata/native_primary_readiness.zig");
+        if (!request.setting_admin) return error.Forbidden;
+        const completion = progress.completion orelse return error.InvalidBackupRequest;
+        const context = try self.boundedBackupRequest(request);
+        const authority = self.cfg.effectiveSettingAuthority() orelse return error.SettingAuthorityUnavailable;
+        const client: Client = .{
+            .executor = self.cfg.session_executor orelse return error.HttpExecutorUnavailable,
+            .secret = self.cfg.internal_service_secret orelse return error.SettingAuthorityUnavailable,
+            .issuer = self.cfg.internal_service_issuer orelse return error.SettingAuthorityUnavailable,
+        };
+        var route = try self.resolveNativeBackupDestinationRange(alloc, prepared, table_id, ordinal, context);
+        defer route.deinit();
+        const expected = route.value.binding();
+        if (route.value.endpoints.len == 0 or route.value.endpoints.len > readiness.max_receipts) return error.ReadUnavailable;
+        const archive = prepared.shards[ordinal].archivePage(progress.next, progress.next, true);
+        const receipts = try alloc.alloc(readiness.Receipt, route.value.endpoints.len);
+        errdefer alloc.free(receipts);
+        var binding: ?readiness.RestoreCompletionBinding = null;
+        for (route.value.endpoints, receipts, 0..) |endpoint, *proof, index| {
+            const reply = try client.restoreCompletion(alloc, endpoint, .{ .secret = authority.secret, .issuer = authority.issuer }, .{
+                .expected = expected,
+                .archive = archive,
+                .node_id = endpoint.target.node_id,
+                .store_id = endpoint.target.store_id,
+            }, context);
+            const claim = reply.binding;
+            if (!archive.shard().matchesReceipt(expected, claim) or
+                claim.term != completion.term or claim.index != completion.index)
+                return error.CatalogGenerationChanged;
+            if (binding) |first| {
+                if (!std.meta.eql(first, claim)) return error.CatalogGenerationChanged;
+            } else binding = claim;
+            for (receipts[0..index]) |previous| {
+                if (previous.node_id == reply.proof.node_id) return error.CatalogGenerationChanged;
+            }
+            proof.* = reply.proof;
+        }
+        return .{ .expected = expected, .archive = archive.shard(), .binding = binding.?, .receipts = receipts };
+    }
+
+    pub fn confirmNativeBackupRestoreCompletion(self: *ApiHttpServer, a: std.mem.Allocator, evidence: @import("../metadata/native_primary_birth.zig").RestoreRangeCompletion, request: api_operation.RequestContext) !void {
+        if (!request.setting_admin) return error.Forbidden;
+        const bytes = try self.source.systemCatalog(a, try self.boundedBackupRequest(request), .{ .confirm_native_restore_range = evidence });
+        a.free(bytes);
+    }
+
+    pub fn publishNativeBackupRestore(self: *ApiHttpServer, a: std.mem.Allocator, prepared: *const @import("native_backup_recovery.zig").Prepared, table_id: u64, request: api_operation.RequestContext) !@import("../metadata/native_primary_birth.zig").Publication {
+        const birth = @import("../metadata/native_primary_birth.zig");
+        if (!request.setting_admin) return error.Forbidden;
+        const bytes = try self.source.systemCatalog(a, try self.boundedBackupRequest(request), .{ .publish_native_restore_table = .{
+            .table_id = table_id,
+            .source = try prepared.restoreSource(),
+        } });
+        defer a.free(bytes);
+        const parsed = std.json.parseFromSlice(birth.Publication, a, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        defer parsed.deinit();
+        parsed.value.validate() catch return error.MetadataMutationOutcomeUnknown;
+        if (parsed.value.table_id != table_id) return error.MetadataMutationOutcomeUnknown;
+        return parsed.value;
+    }
+
+    /// Advance a verified archive using the existing hidden reservation,
+    /// mounted owners, and durable progress after an interrupted attempt.
+    pub fn restorePreparedNativeBackup(self: *ApiHttpServer, a: std.mem.Allocator, prepared: *const @import("native_backup_recovery.zig").Prepared, name: []const u8, policy: @import("antfly_local_sources").common_table_storage.PrimaryKeyPolicyId, shard_keyring: []const u8, request: api_operation.RequestContext) !@import("../metadata/native_primary_birth.zig").Publication {
+        const readiness = @import("../metadata/native_primary_readiness.zig");
+        if (!request.setting_admin) return error.Forbidden;
+        const context = try self.boundedBackupRequest(request);
+        const reserved_bytes = try self.reserveNativeBackupDestination(prepared, name, policy, context);
+        defer self.alloc.free(reserved_bytes);
+        const reserved = try std.json.parseFromSlice(readiness.TableStatus, a, reserved_bytes, .{});
+        defer reserved.deinit();
+        const status = reserved.value;
+        if (status.table_id == 0 or status.range_count != prepared.shards.len) return error.InvalidCatalogRecord;
+        if (status.plan == null or status.pending_groups.len != 0) return error.StorageOwnerAdmissionPending;
+
+        if (self.publishNativeBackupRestore(a, prepared, status.table_id, context)) |published| {
+            return published;
+        } else |err| switch (err) {
+            error.StorageOwnerAdmissionPending => {},
+            else => return err,
+        }
+
+        const mounted_bytes = try self.source.systemCatalog(a, context, .{ .prepare_native_primary_mounts = status.table_id });
+        defer a.free(mounted_bytes);
+        const mounted = try std.json.parseFromSlice(readiness.TableStatus, a, mounted_bytes, .{});
+        defer mounted.deinit();
+        if (mounted.value.table_id != status.table_id or mounted.value.range_count != status.range_count or
+            mounted.value.transition_generation != status.transition_generation)
+            return error.CatalogGenerationChanged;
+        if (mounted.value.plan == null or mounted.value.pending_groups.len != 0)
+            return error.StorageOwnerAdmissionPending;
+        for (0..prepared.shards.len) |shard_ordinal| {
+            const ordinal: u32 = @intCast(shard_ordinal);
+            const progress = try self.resumeNativeBackupDestinationRange(a, prepared, status.table_id, ordinal, shard_keyring, context);
+            var proof = try self.collectNativeBackupRestoreCompletion(a, prepared, status.table_id, ordinal, progress, context);
+            defer proof.deinit(a);
+            try self.confirmNativeBackupRestoreCompletion(a, proof, context);
+        }
+        return self.publishNativeBackupRestore(a, prepared, status.table_id, context);
     }
 
     pub fn joinContext(self: *ApiHttpServer) distributed_join.JoinContext {
@@ -30339,13 +30483,25 @@ pub const ApiHttpServer = struct {
         idempotency_key: ?[]const u8,
         authenticated_identity: ?AuthenticatedIdentity,
     ) !contextual_operations.OwnedResponse {
-        if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.restoreExecutionPermitted())
-            return try contextualJsonErrorResponse(self.alloc, 503, "hot-standby restore authority is not ready");
         const parsed = backups_api.parseRestoreRequest(self.alloc, body) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid restore request");
         defer parsed.deinit();
-        backups_api.validateBackupId(parsed.value.backup_id) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid backup id");
-        const connection = parsed.value.connection;
-        var location = backups_api.openBackupLocationWithOptions(self.alloc, parsed.value.location, .{
+        return self.handleParsedPublicTableRestore(table_name, parsed.value, idempotency_key, authenticated_identity);
+    }
+
+    pub fn handleParsedPublicTableRestore(
+        self: *ApiHttpServer,
+        table_name: []const u8,
+        restore_request: backups_api.RestoreRequest,
+        idempotency_key: ?[]const u8,
+        authenticated_identity: ?AuthenticatedIdentity,
+    ) !contextual_operations.OwnedResponse {
+        if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.restoreExecutionPermitted())
+            return try contextualJsonErrorResponse(self.alloc, 503, "hot-standby restore authority is not ready");
+        if (restore_request.destination_primary_key_policy_id != null)
+            return self.handlePublicNativeBackupRestore(table_name, restore_request, idempotency_key, authenticated_identity);
+        backups_api.validateBackupId(restore_request.backup_id) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid backup id");
+        const connection = restore_request.connection;
+        var location = backups_api.openBackupLocationWithOptions(self.alloc, restore_request.location, .{
             .secret_store = self.cfg.secret_store,
             .node_config = self.cfg.node_config,
             .connection = connection,
@@ -30359,13 +30515,13 @@ pub const ApiHttpServer = struct {
         var admitted_digest: ?[64]u8 = null;
         var admitted_ordinal: [1]u16 = undefined;
         var manifest = manifest: {
-            var independent = backups_api.readManifestFromLocationWithArtifactBackupId(self.alloc, &location, parsed.value.backup_id, parsed.value.backup_id) catch |err| switch (err) {
+            var independent = backups_api.readManifestFromLocationWithArtifactBackupId(self.alloc, &location, restore_request.backup_id, restore_request.backup_id) catch |err| switch (err) {
                 error.FileNotFound => null,
                 else => return try contextualJsonErrorResponse(self.alloc, 400, "invalid backup manifest"),
             };
             var independent_owned = independent != null;
             defer if (independent_owned) independent.?.deinit(self.alloc);
-            var aggregate_source = backups_api.readClusterManifestFromLocation(self.alloc, &location, parsed.value.backup_id) catch |err| switch (err) {
+            var aggregate_source = backups_api.readClusterManifestFromLocation(self.alloc, &location, restore_request.backup_id) catch |err| switch (err) {
                 error.FileNotFound => {
                     independent_owned = false;
                     break :manifest independent orelse return try contextualJsonErrorResponse(self.alloc, 400, "invalid backup manifest");
@@ -30379,7 +30535,7 @@ pub const ApiHttpServer = struct {
                 // existing independent table snapshot. Only the explicit
                 // one-table adapter's matching entry upgrades its source kind.
                 if (backups_api.findClusterTableByStorageName(&aggregate_source, value.table_name)) |selected| {
-                    if (aggregate_source.cohort_json.len != 0 and std.mem.eql(u8, selected.table_backup_id, parsed.value.backup_id)) {
+                    if (aggregate_source.cohort_json.len != 0 and std.mem.eql(u8, selected.table_backup_id, restore_request.backup_id)) {
                         source_kind = .cluster_cohort;
                         admitted_digest = aggregate_source.persisted_sha256.?;
                         admitted_ordinal[0] = backups_api.clusterTableOrdinal(&aggregate_source, selected);
@@ -30484,10 +30640,10 @@ pub const ApiHttpServer = struct {
             .cluster_binding = if (admitted_digest) |*digest| .{ .manifest_sha256 = digest, .selected_ordinals = &admitted_ordinal, .recovery_manifests_json = admitted_children } else null,
             .restore_mode = if (source_kind == .cluster_cohort) "overwrite" else "fail_if_exists",
             .table_name = table_name,
-            .routine_mappings = parsed.value.routine_mappings,
+            .routine_mappings = restore_request.routine_mappings,
             .routine_actor = trigger_actor,
-            .backup_id = parsed.value.backup_id,
-            .location = parsed.value.location,
+            .backup_id = restore_request.backup_id,
+            .location = restore_request.location,
             .connection = connection,
             .idempotency_namespace = idempotency_namespace,
             .idempotency_key = idempotency_key,
@@ -30507,6 +30663,128 @@ pub const ApiHttpServer = struct {
         if (!restore_jobs.isTerminal(state.value.phase)) self.schedulePendingRestoreJobs() catch |err|
             std.log.err("accepted table restore job scheduling deferred job_id={d} err={s}", .{ state.value.job_id, @errorName(err) });
         return try self.restoreJobResponse(202, encoded);
+    }
+
+    fn handlePublicNativeBackupRestore(
+        self: *ApiHttpServer,
+        table_name: []const u8,
+        request: backups_api.RestoreRequest,
+        idempotency_key: ?[]const u8,
+        identity: ?AuthenticatedIdentity,
+    ) !contextual_operations.OwnedResponse {
+        if ((self.cfg.auth_enabled and identity == null) or !try tablePermissionCurrentlyAllowed(identity, table_name, .admin))
+            return try contextualJsonErrorResponse(self.alloc, 403, "forbidden");
+        tables_api.validateInternalTableMutationName(table_name) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid destination table name");
+        backups_api.validateBackupId(request.backup_id) catch return try contextualJsonErrorResponse(self.alloc, 400, "invalid backup id");
+        const policy = @import("antfly_local_sources").common_table_storage.PrimaryKeyPolicyId.parse(request.destination_primary_key_policy_id.?) catch
+            return try contextualJsonErrorResponse(self.alloc, 400, "invalid destination primary key policy");
+        if (std.mem.allEqual(u8, &policy.bytes, 0) or (request.routine_mappings orelse &.{}).len != 0)
+            return try contextualJsonErrorResponse(self.alloc, 400, "encrypted document restore requires a destination key policy and supports no routine mappings");
+        const namespace = try restoreIdempotencyNamespaceAlloc(self.alloc, transactionPrincipal(identity), .table, table_name);
+        defer self.alloc.free(namespace);
+        var admission: restore_jobs.StartRequest = .{
+            .scope = .table,
+            .source_kind = .native_encrypted_table,
+            .table_name = table_name,
+            .backup_id = request.backup_id,
+            .location = request.location,
+            .connection = request.connection,
+            .idempotency_namespace = namespace,
+            .idempotency_key = idempotency_key,
+            .destination_authorization_principal = storedDestinationPrincipal(identity),
+        };
+        if (self.restore_job_store.existingNativeBackupAdmission(self.alloc, admission, policy.bytes) catch |err|
+            return try restoreJobStartErrorResponse(self.alloc, err)) |existing|
+        {
+            defer self.alloc.free(existing);
+            return self.restoreJobResponse(202, existing);
+        }
+        if (self.cfg.deployment_mode.isStandalone() or self.hotStandbyMutationPolicy().failover_safe_mutations_only or
+            (self.cfg.native_restore_keyring_file == null and self.cfg.native_backup_catalog_keyring_file == null) or
+            self.cfg.backup_staging_root == null or self.source.vtable.system_catalog == null or
+            self.cfg.session_executor == null or self.cfg.internal_service_secret == null or self.cfg.internal_service_issuer == null or
+            self.cfg.effectiveSettingAuthority() == null)
+            return try contextualRetryableJsonErrorResponse(self.alloc, 503, "encrypted document restore requires a configured cluster recovery worker");
+        var location = backups_api.openBackupLocationWithOptions(self.alloc, request.location, .{
+            .secret_store = self.cfg.secret_store,
+            .node_config = self.cfg.node_config,
+            .connection = request.connection,
+            .required_capability = "restore.read",
+            .network_io = self.sharedApiNetworkIo(),
+            .filesystem_io = self.sharedApiFilesystemIo(),
+        }) catch |err| return try contextualJsonErrorResponse(self.alloc, 400, backups_api.backupLocationErrorMessage(err) orelse "invalid restore location");
+        defer location.deinit(self.alloc);
+        const io = self.backupLocationIo(&location) orelse return try contextualRetryableJsonErrorResponse(self.alloc, 503, "backup repository unavailable");
+        self.ensureAsyncRestoreWorker() catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
+        var repository: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = io, .location = &location };
+        const backup_repository = @import("../storage/backup_repository.zig");
+        const recovery = @import("native_backup_recovery.zig");
+        const backend = repository.backend();
+        var owner: ?backup_repository.SnapshotRetentionOwner = null;
+        var retained_digest: ?[64]u8 = null;
+        var may_be_admitted = false;
+        defer if (!may_be_admitted) {
+            if (owner) |lease_owner| if (retained_digest) |digest| {
+                lease_owner.release(self.alloc, backend, &digest) catch |err|
+                    std.log.warn("unused encrypted restore lease release deferred class={s}", .{@errorName(err)});
+            };
+        };
+
+        const pin = source: {
+            if (backend.garbage_collector == null) {
+                break :source recovery.pinSource(self.alloc, backend, request.backup_id);
+            }
+            const lease_owner = try backup_repository.SnapshotRetentionOwner.issue(io);
+            const now = std.Io.Timestamp.now(io, .real).toNanoseconds();
+            var retained = lease_owner.retain(self.alloc, backend, request.backup_id, now, self.nativeRestoreRetentionDeadline(now)) catch |err|
+                break :source err;
+            defer retained.deinit();
+            owner = lease_owner;
+            retained_digest = retained.lease.manifest_sha256[0..64].*;
+            break :source recovery.pinResolvedSnapshot(retained.snapshot);
+        } catch |err| return switch (err) {
+            error.FileNotFound => try contextualJsonErrorResponse(self.alloc, 404, "published backup generation not found"),
+            error.UnsupportedBackupFormat => try contextualJsonErrorResponse(self.alloc, 400, "destination primary key policy requires an encrypted native document backup"),
+            error.InvalidBackupRef, error.InvalidBackupManifest, error.InvalidBackupCompletionSeal, error.BackupArtifactIntegrityMismatch => try contextualJsonErrorResponse(self.alloc, 400, "backup generation failed verification"),
+            error.OutOfMemory => return err,
+            else => try contextualRetryableJsonErrorResponse(self.alloc, 503, "backup repository unavailable"),
+        };
+        admission.native_backup = .{ .source = pin, .destination_policy_id = policy.bytes, .retention_owner = owner };
+        const result = self.restore_job_store.startRecoverableObserved(self.alloc, admission, true, &may_be_admitted) catch |err| {
+            if (err == error.IdempotencyConflict) {
+                // A concurrent identical admission may have pinned the ref
+                // before it moved. Recover that first job using the request.
+                var unbound = admission;
+                unbound.native_backup = null;
+                if (self.restore_job_store.existingNativeBackupAdmission(self.alloc, unbound, policy.bytes) catch |lookup_err|
+                    return try restoreJobStartErrorResponse(self.alloc, lookup_err)) |existing|
+                {
+                    defer self.alloc.free(existing);
+                    return self.restoreJobResponse(202, existing);
+                }
+            }
+            return try restoreJobStartErrorResponse(self.alloc, err);
+        };
+        const encoded = switch (result) {
+            .accepted => |value| value,
+            .unknown => |value| {
+                defer self.alloc.free(value);
+                return restoreJobAdmissionUnknownResponse(self.alloc, value);
+            },
+        };
+        defer self.alloc.free(encoded);
+        if (owner != null) {
+            // A concurrent identical request may return an existing job
+            // with its own lease. Release only the candidate we acquired.
+            const admitted = std.json.parseFromSlice(struct { native_backup: restore_jobs.NativeBackupBinding }, self.alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| {
+                may_be_admitted = true;
+                return err;
+            };
+            defer admitted.deinit();
+            may_be_admitted = std.meta.eql(owner, admitted.value.native_backup.retention_owner);
+        }
+        self.schedulePendingRestoreJobs() catch |err| std.log.err("accepted encrypted table restore scheduling deferred class={s}", .{@errorName(err)});
+        return self.restoreJobResponse(202, encoded);
     }
 
     fn clusterRestoreAdmissionManifestErrorResponse(alloc: std.mem.Allocator, err: anyerror) !contextual_operations.OwnedResponse {
@@ -30934,6 +31212,92 @@ pub const ApiHttpServer = struct {
         self.alloc.free(failed);
     }
 
+    fn observeStoredNativeBackupRestore(self: *ApiHttpServer, table_name: []const u8, job_id: u64, pin: restore_jobs.NativeBackupBinding) !?@import("../metadata/native_primary_birth.zig").Publication {
+        const birth = @import("../metadata/native_primary_birth.zig");
+        const context = try self.boundedBackupRequest(.{ .setting_admin = true });
+        var source = pin.source;
+        source.job_id = job_id;
+        const bytes = try self.source.systemCatalog(self.alloc, context, .{ .observe_native_restore_publication = .{
+            .name = table_name,
+            .source = source,
+            .destination_policy_id = pin.destination_policy_id,
+        } });
+        defer self.alloc.free(bytes);
+        const parsed = try std.json.parseFromSlice(?birth.Publication, self.alloc, bytes, .{});
+        defer parsed.deinit();
+        if (parsed.value) |publication| try publication.validate();
+        return parsed.value;
+    }
+
+    fn nativeRestoreRetentionDeadline(self: *const ApiHttpServer, now_unix_ns: i128) i128 {
+        const queued_grace = 24 * std.time.ns_per_hour;
+        const attempt_with_grace = @as(i128, self.cfg.backup_operation_timeout_ms) * std.time.ns_per_ms + std.time.ns_per_hour;
+        return now_unix_ns + @max(queued_grace, attempt_with_grace);
+    }
+
+    fn openStoredNativeBackupLocation(self: *ApiHttpServer, state: restore_jobs.JobState) !backups_api.BackupLocation {
+        return backups_api.openBackupLocationWithOptions(self.alloc, state.location, .{
+            .secret_store = self.cfg.secret_store,
+            .node_config = self.cfg.node_config,
+            .connection = state.connection,
+            .required_capability = "restore.read",
+            .network_io = self.sharedApiNetworkIo(),
+            .filesystem_io = self.sharedApiFilesystemIo(),
+        });
+    }
+
+    fn releaseStoredNativeRestoreRetention(self: *ApiHttpServer, state: restore_jobs.JobState) void {
+        const pin = state.native_backup orelse return;
+        const owner = pin.retention_owner orelse return;
+        var location = self.openStoredNativeBackupLocation(state) catch |err| {
+            std.log.warn("encrypted restore lease release deferred job_id={d} class={s}", .{ state.job_id, @errorName(err) });
+            return;
+        };
+        defer location.deinit(self.alloc);
+        const io = self.backupLocationIo(&location) orelse return;
+        var repository: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = io, .location = &location };
+        const backend = repository.backend();
+        if (backend.garbage_collector == null) return;
+        const digest = std.fmt.bytesToHex(pin.source.manifest_sha256, .lower);
+        owner.release(self.alloc, backend, &digest) catch |err|
+            std.log.warn("encrypted restore lease release deferred job_id={d} class={s}", .{ state.job_id, @errorName(err) });
+    }
+
+    fn executeStoredNativeBackupRestore(self: *ApiHttpServer, state: restore_jobs.JobState, pin: restore_jobs.NativeBackupBinding) !void {
+        const table_name = state.table_name orelse return error.CorruptRestoreJobStore;
+        if (try self.observeStoredNativeBackupRestore(table_name, state.job_id, pin) != null) return;
+        const cancellation: RestoreRepairCancellation = .{
+            .server = self,
+            .restore = .{ .job_id = state.job_id, .attempt_id = state.attempt_id },
+        };
+        const context = try self.boundedBackupRequest(.{ .setting_admin = true, .cancellation = cancellation.token() });
+        try context.ensureActive();
+        const keyring = self.cfg.native_restore_keyring_file orelse self.cfg.native_backup_catalog_keyring_file orelse
+            return error.NativeBackupRestoreKeyringUnavailable;
+        var location = try self.openStoredNativeBackupLocation(state);
+        defer location.deinit(self.alloc);
+        if (pin.retention_owner) |owner| {
+            const io = self.backupLocationIo(&location) orelse return error.RestoreStagingWait;
+            var repository: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = io, .location = &location };
+            const backend = repository.backend();
+            if (backend.garbage_collector == null) return error.BackupPublicationFenced;
+            const now = std.Io.Timestamp.now(io, .real).toNanoseconds();
+            const digest = std.fmt.bytesToHex(pin.source.manifest_sha256, .lower);
+            try owner.ensureUntil(self.alloc, backend, &digest, now, self.nativeRestoreRetentionDeadline(now));
+        }
+        var prepared = try self.prepareNativeBackupSource(&location, state.backup_id, pin.source, .{ .catalog = keyring, .shards = keyring }, context);
+        defer prepared.deinit();
+        prepared.restore_job_id = state.job_id;
+        _ = self.restorePreparedNativeBackup(self.alloc, &prepared, table_name, .{ .bytes = pin.destination_policy_id }, keyring, context) catch |err| switch (err) {
+            error.Canceled, error.Cancelled => {
+                if (!self.restoreExecutionPermitted()) return error.RestoreJobFenced;
+                if (try self.observeStoredNativeBackupRestore(table_name, state.job_id, pin) != null) return;
+                return err;
+            },
+            else => return err,
+        };
+    }
+
     fn runRestoreJob(
         self: *ApiHttpServer,
         job_id: u64,
@@ -30967,6 +31331,28 @@ pub const ApiHttpServer = struct {
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and state.scope != .cluster and state.source_kind != .cluster_cohort) {
             const failed = try self.restore_job_store.fail(self.alloc, state, "hot-standby restore requires a dependency-complete native cluster cohort");
             self.alloc.free(failed);
+            return;
+        }
+        if (state.native_backup) |pin| {
+            self.executeStoredNativeBackupRestore(state, pin) catch |err| {
+                if (err == error.Canceled or err == error.Cancelled) {
+                    if (!self.restoreExecutionPermitted() or
+                        (self.restore_job_store.attemptState(self.alloc, state.job_id, state.attempt_id) catch .fenced) != .cancelled)
+                        return error.RestoreJobFenced;
+                }
+                const failure = switch (err) {
+                    error.StorageOwnerAdmissionPending, error.ReadUnavailable, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired, error.RaftBatchWriteOutcomeUnknown, error.DeadlineExceeded, error.CatalogGenerationChanged, error.NativeBackupRestoreKeyringUnavailable, error.BackupRepositoryEpochChanged => error.RestoreStagingWait,
+                    else => err,
+                };
+                try self.handleRestoreExecutionFailure(state, failure);
+                if (!restoreJobErrorIsRetryable(failure)) self.releaseStoredNativeRestoreRetention(state);
+                return;
+            };
+            const completed = (try self.restore_job_store.loadRecord(self.alloc, state.job_id)) orelse return error.RestoreJobFenced;
+            defer self.alloc.free(completed);
+            if (!try @import("restore_job_inputs.zig").isCompletedNativeBackup(self.alloc, completed))
+                return error.RestoreJobFenced;
+            self.releaseStoredNativeRestoreRetention(state);
             return;
         }
         if (state.staging_attempt_id != 0) {
@@ -31245,9 +31631,20 @@ pub const ApiHttpServer = struct {
 
     pub fn handlePublicRestoreJob(self: *ApiHttpServer, job_id: u64, cancel: bool) !contextual_operations.OwnedResponse {
         const encoded = if (cancel) blk: {
-            const cancelled = (try self.restore_job_store.cancel(self.alloc, job_id)) orelse
+            const cancelled = (self.restore_job_store.cancel(self.alloc, job_id) catch |err| settled: {
+                if (err != error.RestoreJobFenced and err != error.RestoreJobCommitNotApplied and err != error.RestoreJobPersistenceUnavailable)
+                    return err;
+                const current = (try self.restore_job_store.loadRecord(self.alloc, job_id)) orelse return err;
+                errdefer self.alloc.free(current);
+                if (!try @import("restore_job_inputs.zig").isCompletedNativeBackup(self.alloc, current)) return err;
+                break :settled current;
+            }) orelse
                 return try contextualJsonErrorResponse(self.alloc, 404, "not found");
             self.signalRestoreRetryWakeup();
+            if (std.json.parseFromSlice(restore_jobs.JobState, self.alloc, cancelled, .{ .ignore_unknown_fields = true })) |state| {
+                defer state.deinit();
+                if (restore_jobs.isTerminal(state.value.phase)) self.releaseStoredNativeRestoreRetention(state.value);
+            } else |_| {}
             break :blk cancelled;
         } else (try self.restore_job_store.loadRecord(self.alloc, job_id)) orelse return try contextualJsonErrorResponse(self.alloc, 404, "not found");
         defer self.alloc.free(encoded);
@@ -71752,7 +72149,11 @@ test "native backup repository publishes only complete current encrypted capture
         plan_reads: usize = 0,
         streams: usize = 0,
         replay_writes: usize = 0,
+        replay_finishes: usize = 0,
         restore_manifest: ?[32]u8 = null,
+        wrong_completion_index: bool = false,
+        restore_checkpoint: ?replay.Progress = null,
+        restore_published: bool = false,
         wrong_restore_bounds: bool = false,
         change: bool = false,
         truncate: bool = false,
@@ -71782,7 +72183,41 @@ test "native backup repository publishes only complete current encrypted capture
                     try std.testing.expectEqualStrings(plan.table.description, request.definition.description.?);
                     try std.testing.expectEqualStrings(plan.table.schema_json, request.definition.schema_json.?);
                     try std.testing.expectEqual(@as([16]u8, @splat(7)), request.definition.storage.?.primary_key_policy_id.?.bytes);
+                    if (self.restore_published) {
+                        const readiness = @import("../metadata/native_primary_readiness.zig");
+                        return std.json.Stringify.valueAlloc(alloc, readiness.TableStatus{
+                            .table_id = 8,
+                            .transition_generation = 1,
+                            .range_count = 2,
+                            .pending_groups = &.{},
+                            .plan = @splat(3),
+                        }, .{});
+                    }
                     return alloc.dupe(u8, "{}");
+                },
+                .publish_native_restore_table => |request| {
+                    try std.testing.expect(self.restore_published);
+                    try std.testing.expectEqual(@as(u64, 8), request.table_id);
+                    try std.testing.expectEqual(self.restore_manifest.?, request.source.manifest_sha256);
+                    return std.json.Stringify.valueAlloc(alloc, birth.Publication{
+                        .table_id = request.table_id,
+                        .transition_generation = 1,
+                        .reservation = @splat(7),
+                        .mount_plan = @splat(3),
+                    }, .{});
+                },
+                .observe_native_restore_publication => |request| {
+                    try std.testing.expect(self.restore_published);
+                    try std.testing.expectEqualStrings("accounts-restored", request.name);
+                    try std.testing.expectEqual(self.restore_manifest.?, request.source.manifest_sha256);
+                    try std.testing.expectEqual(@as(?u64, 15), request.source.job_id);
+                    try std.testing.expectEqual(@as([16]u8, @splat(7)), request.destination_policy_id);
+                    return std.json.Stringify.valueAlloc(alloc, birth.Publication{
+                        .table_id = 8,
+                        .transition_generation = 1,
+                        .reservation = @splat(7),
+                        .mount_plan = @splat(3),
+                    }, .{});
                 },
                 .native_primary_restore_route => |request| {
                     try std.testing.expectEqual(self.restore_manifest.?, request.source.manifest_sha256);
@@ -71862,6 +72297,9 @@ test "native backup repository publishes only complete current encrypted capture
             std.mem.writeInt(u64, timestamp[0..8], 4, .little);
             std.mem.writeInt(i128, timestamp[8..24], 5, .little);
             try db.put(timestamp_key, &timestamp);
+            var version_floor: [8]u8 = undefined;
+            std.mem.writeInt(u64, &version_floor, 17, .little);
+            try db.put(local.storage_ttl.document_version_watermark_key, &version_floor);
             var output = std.Io.Writer.Allocating.init(alloc);
             defer output.deinit();
             var ring: local.common_secret_keyring.Keyring = .{ .alloc = alloc, .io = io, .path = self.keyring_path };
@@ -71897,34 +72335,75 @@ test "native backup repository publishes only complete current encrypted capture
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const wire = @import("../metadata/http_routes.zig").Routes;
             try std.testing.expectEqual(.POST, request.method);
-            try std.testing.expectEqualStrings("https://store.test" ++ replay.path, request.uri);
             try std.testing.expect(request.header(@import("internal_service_auth.zig").header_name) != null);
             const grant = request.header(setting_authority.header_name) orelse return error.TestUnexpectedResult;
             const now = std.Io.Clock.real.now(io).nanoseconds;
             try setting_authority.verify(grant_secret, grant_issuer, .admin, request.body, @intCast(@divFloor(now, std.time.ns_per_s)), grant);
+            if (std.mem.eql(u8, request.uri, "https://store.test" ++ replay.progress_path)) {
+                const parsed = try std.json.parseFromSlice(replay.ProgressRequest, alloc, request.body, .{});
+                defer parsed.deinit();
+                try parsed.value.validate();
+                try std.testing.expectEqual(self.restore_manifest.?, parsed.value.expected.request.source.manifest_sha256);
+                try std.testing.expectEqual(@as(u64, 2), parsed.value.archive.row_count);
+                const body = try std.json.Stringify.valueAlloc(alloc, self.restore_checkpoint orelse return error.TestUnexpectedResult, .{});
+                return .{ .status = 200, .headers = &.{}, .body = body };
+            }
+            if (std.mem.eql(u8, request.uri, "https://store.test" ++ replay.completion_path)) {
+                const parsed = try std.json.parseFromSlice(replay.CompletionRequest, alloc, request.body, .{});
+                defer parsed.deinit();
+                const proof = parsed.value;
+                try proof.validate();
+                try std.testing.expectEqual(@as(u64, 4), proof.node_id);
+                try std.testing.expectEqual(@as(u64, 2), proof.store_id);
+                try std.testing.expectEqual(@as(u64, 2), proof.archive.row_count);
+                const body = try std.json.Stringify.valueAlloc(alloc, @import("../metadata/native_primary_readiness.zig").RestoreCompletionReceipt{
+                    .binding = .{
+                        .reservation = proof.expected.reservation,
+                        .manifest_sha256 = proof.expected.request.source.manifest_sha256,
+                        .shard_sha256 = proof.archive.ciphertext_sha256,
+                        .scope = @splat(9),
+                        .logical_digest = proof.archive.logical_digest,
+                        .rows = proof.archive.row_count,
+                        .version_floor = proof.archive.version_floor,
+                        .term = 2,
+                        .index = if (self.wrong_completion_index) 17 else 16,
+                    },
+                    .proof = .{ .node_id = proof.node_id, .pq_key_id = @splat(8), .ed25519 = @splat(7), .mldsa87 = @splat('A') },
+                }, .{});
+                errdefer alloc.free(body);
+                try std.testing.expect(body.len <= request.max_response_bytes.?);
+                return .{ .status = 200, .headers = &.{}, .body = body };
+            }
+            try std.testing.expectEqualStrings("https://store.test" ++ replay.path, request.uri);
             const parsed = try std.json.parseFromSlice(replay.Request, alloc, request.body, .{});
             defer parsed.deinit();
             try parsed.value.validate();
             try std.testing.expectEqual(self.restore_manifest.?, parsed.value.expected.request.source.manifest_sha256);
             try std.testing.expectEqual(@as(u64, 20), parsed.value.expected.group_id);
-            if (self.replay_writes == 0) {
-                try std.testing.expectEqual(@as(usize, 2), parsed.value.rows.len);
-                try std.testing.expectEqualStrings("01", parsed.value.rows[0].key);
-                try std.testing.expectEqualStrings("{}", parsed.value.rows[0].json);
+            const completing = parsed.value.archive.?.complete;
+            if (completing) {
+                try std.testing.expectEqual(@as(usize, 0), parsed.value.rows.len);
+                self.replay_finishes += 1;
             } else {
-                try std.testing.expectEqual(@as(usize, 1), parsed.value.rows.len);
+                if (self.replay_writes == 0) {
+                    try std.testing.expectEqual(@as(usize, 2), parsed.value.rows.len);
+                    try std.testing.expectEqualStrings("01", parsed.value.rows[0].key);
+                    try std.testing.expectEqualStrings("{}", parsed.value.rows[0].json);
+                } else {
+                    try std.testing.expectEqual(@as(usize, 1), parsed.value.rows.len);
+                }
+                const last = parsed.value.rows[parsed.value.rows.len - 1];
+                try std.testing.expectEqualStrings("02", last.key);
+                try std.testing.expectEqualStrings("{\"second\":true}", last.json);
+                self.replay_writes += 1;
             }
-            const last = parsed.value.rows[parsed.value.rows.len - 1];
-            try std.testing.expectEqualStrings("02", last.key);
-            try std.testing.expectEqualStrings("{\"second\":true}", last.json);
-            const body = try alloc.dupe(u8, "{\"term\":2,\"index\":15}");
+            const body = try alloc.dupe(u8, if (completing) "{\"term\":2,\"index\":16}" else "{\"term\":2,\"index\":15}");
             errdefer alloc.free(body);
             const headers = try alloc.alloc(http.Header, 1);
             errdefer alloc.free(headers);
             const name = try alloc.dupe(u8, wire.raft_mutation_outcome_header);
             errdefer alloc.free(name);
             headers[0] = .{ .name = name, .value = try alloc.dupe(u8, wire.raft_mutation_outcome_committed) };
-            self.replay_writes += 1;
             return .{ .status = 200, .headers = headers, .body = body };
         }
         fn publicBackup(server: *ApiHttpServer, uri: []const u8, body: []const u8) !u16 {
@@ -72015,9 +72494,19 @@ test "native backup repository publishes only complete current encrypted capture
         try std.testing.expectEqual(@as(usize, 2), recovered.shards.len);
         try std.testing.expectEqual(@as(u64, 132), recovered.shards[0].range.group_id);
         try std.testing.expectEqual(@as(u64, 31), recovered.shards[1].range.group_id);
+        try std.testing.expectEqual(@as(u64, 2), recovered.shards[0].verified.count);
+        try std.testing.expectEqual(@as(u64, 17), recovered.shards[0].verified.version_floor);
         var manifest_digest: [32]u8 = undefined;
         _ = try std.fmt.hexToBytes(&manifest_digest, &digest);
         fixture.restore_manifest = manifest_digest;
+        const pinned_source = try @import("native_backup_recovery.zig").pinSource(a, backend, "daily");
+        try std.testing.expectEqual(try recovered.restoreSource(), pinned_source);
+        var prepared_again = try server.prepareNativeBackupSource(&location, "daily", pinned_source, assigned_keys, .{ .setting_admin = true });
+        defer prepared_again.deinit();
+        try std.testing.expectEqual(pinned_source, try prepared_again.restoreSource());
+        var substituted_source = pinned_source;
+        substituted_source.table_id += 1;
+        try std.testing.expectError(error.BackupIntegrityFailure, server.prepareNativeBackupSource(&location, "daily", substituted_source, assigned_keys, .{ .setting_admin = true }));
         try std.testing.expectError(error.Forbidden, server.reserveNativeBackupDestination(&recovered, "accounts-restored", .{ .bytes = @splat(7) }, .{}));
         const admission = try server.reserveNativeBackupDestination(&recovered, "accounts-restored", .{ .bytes = @splat(7) }, .{ .setting_admin = true });
         defer a.free(admission);
@@ -72031,13 +72520,49 @@ test "native backup repository publishes only complete current encrypted capture
         const progress = try server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{}, .{ .setting_admin = true });
         try std.testing.expectEqual(@as(u64, 2), progress.rows);
         try std.testing.expectEqual(@as(u64, 15), progress.last.?.index);
+        try std.testing.expectEqual(@as(u64, 16), progress.completion.?.index);
+        try std.testing.expectError(error.Forbidden, server.collectNativeBackupRestoreCompletion(a, &recovered, 8, 0, progress, .{}));
+        var proof = try server.collectNativeBackupRestoreCompletion(a, &recovered, 8, 0, progress, .{ .setting_admin = true });
+        defer proof.deinit(a);
+        try std.testing.expectEqual(@as(u64, 16), proof.binding.index);
+        try std.testing.expectEqual(@as(u64, 4), proof.receipts[0].node_id);
+        fixture.wrong_completion_index = true;
+        try std.testing.expectError(error.CatalogGenerationChanged, server.collectNativeBackupRestoreCompletion(a, &recovered, 8, 0, progress, .{ .setting_admin = true }));
         const caught_up = try server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, progress.next, .{ .setting_admin = true });
         try std.testing.expectEqual(@as(u64, 0), caught_up.rows);
         try std.testing.expectEqual(progress.next, caught_up.next);
+        try std.testing.expectEqual(progress.completion, caught_up.completion);
         const partial: replay.Position = .{ .object = progress.next.object - 1, .row = 1 };
-        const resumed = try server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, partial, .{ .setting_admin = true });
-        try std.testing.expectEqual(@as(u64, 1), resumed.rows);
+        fixture.restore_checkpoint = .{ .next = partial, .rows = 1, .last = .{ .term = 2, .index = 15 } };
+        const resumed = try server.resumeNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{ .setting_admin = true });
+        try std.testing.expectEqual(@as(u64, 2), resumed.rows);
         try std.testing.expectEqual(progress.next, resumed.next);
+        fixture.restore_checkpoint = .{ .next = progress.next, .rows = 2, .completion = progress.completion };
+        const complete = try server.resumeNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{ .setting_admin = true });
+        try std.testing.expectEqual(progress.completion, complete.completion);
+        fixture.restore_published = true;
+        const already_published = try server.restorePreparedNativeBackup(a, &recovered, "accounts-restored", .{ .bytes = @splat(7) }, keyring_path, .{ .setting_admin = true });
+        try std.testing.expectEqual(@as(u64, 8), already_published.table_id);
+        const completed_job: restore_jobs.JobState = .{
+            .format_version = @import("restore_job_inputs.zig").native_backup_job_version,
+            .scope = .table,
+            .source_kind = .native_encrypted_table,
+            .job_id = 15,
+            .enqueue_sequence = 1,
+            .dispatch_sequence = 1,
+            .attempt_id = 2,
+            .table_name = "accounts-restored",
+            .backup_id = "daily",
+            .connection = "unavailable",
+            .location = "file:///unavailable",
+            .idempotency_namespace = "admin",
+            .idempotency_key = "retry-daily",
+            .request_fingerprint = "",
+            .created_at_ms = 1,
+            .updated_at_ms = 1,
+            .expires_at_ms = 2,
+        };
+        try server.executeStoredNativeBackupRestore(completed_job, .{ .source = pinned_source, .destination_policy_id = @splat(7) });
         const invalid_cursor: replay.Position = .{ .object = partial.object, .row = 3 };
         try std.testing.expectError(error.InvalidBackupReplayPosition, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, invalid_cursor, .{ .setting_admin = true }));
         fixture.wrong_restore_bounds = true;
@@ -72055,6 +72580,7 @@ test "native backup repository publishes only complete current encrypted capture
         }
         try std.testing.expectError(error.InvalidEncryptedBackup, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{}, .{ .setting_admin = true }));
         try std.testing.expectEqual(@as(usize, 2), fixture.replay_writes);
+        try std.testing.expectEqual(@as(usize, 3), fixture.replay_finishes);
     }
     fixture = .{ .keyring_path = keyring_path, .wrong_range = true };
     _ = try server.publishNativeBackupToRepository("accounts", "wrong-range", &location, keyring_path, .{});

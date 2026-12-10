@@ -16,6 +16,8 @@
 const std = @import("std");
 const point = @import("native_point_operations.zig");
 const birth = @import("../metadata/native_primary_birth.zig");
+const readiness = @import("../metadata/native_primary_readiness.zig");
+const replay = @import("native_restore_replay.zig");
 const http = @import("../raft/transport/http_common.zig");
 const auth = @import("internal_service_auth.zig");
 const time = @import("antfly_platform").time;
@@ -38,11 +40,14 @@ pub const Client = struct {
     secret: []const u8,
     issuer: []const u8,
 
+    pub const Authority = struct { secret: []const u8, issuer: []const u8 };
+
     pub const WriteOptions = struct {
         path: []const u8,
         max_bytes: usize,
         timeout_ms: u32 = point.timeout_ms,
-        authority: ?struct { secret: []const u8, issuer: []const u8 } = null,
+        authority: ?Authority = null,
+        allow_historical_receipt: bool = false,
     };
 
     pub fn write(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: point.WriteRequest, input: Context) !point.WriteReceipt {
@@ -111,7 +116,8 @@ pub const Client = struct {
                 if (response.status == 200 and std.mem.eql(u8, outcome, wire.raft_mutation_outcome_committed)) {
                     const parsed = std.json.parseFromSlice(point.WriteReceipt, a, response.body, .{}) catch return error.RaftBatchWriteOutcomeUnknown;
                     defer parsed.deinit();
-                    if (parsed.value.term < mounted.term or parsed.value.index <= mounted.index)
+                    if (parsed.value.term == 0 or parsed.value.index == 0 or
+                        (!options.allow_historical_receipt and (parsed.value.term < mounted.term or parsed.value.index <= mounted.index)))
                         return error.RaftBatchWriteOutcomeUnknown;
                     return parsed.value;
                 }
@@ -121,6 +127,7 @@ pub const Client = struct {
                     403 => return error.Forbidden,
                     409 => {
                         if (std.mem.eql(u8, response.body, "UnsupportedOperation")) return error.UnsupportedOperation;
+                        if (std.mem.eql(u8, response.body, "RestoreJobFenced")) return error.RestoreJobFenced;
                         return error.CatalogGenerationChanged;
                     },
                     413 => return error.DocumentTooLarge,
@@ -131,6 +138,90 @@ pub const Client = struct {
         }
         try context.ensureActive();
         return error.ReadUnavailable;
+    }
+
+    pub fn restoreCompletion(self: Client, a: std.mem.Allocator, endpoint: birth.PointRoute.Endpoint, keys: Authority, request: replay.CompletionRequest, input: Context) !readiness.RestoreCompletionReceipt {
+        try request.validate();
+        if (endpoint.target.node_id != request.node_id or endpoint.target.store_id != request.store_id)
+            return error.CatalogGenerationChanged;
+        const receipt = try self.restoreRead(readiness.RestoreCompletionReceipt, a, endpoint, keys, replay.completion_path, request, input);
+        try receipt.binding.validate();
+        if (receipt.proof.node_id != request.node_id) return error.InvalidResponse;
+        return receipt;
+    }
+
+    pub fn restoreProgress(self: Client, a: std.mem.Allocator, route: birth.RestoreRoute, keys: Authority, archive: birth.RestoreArchiveShard, input: Context) !replay.Progress {
+        const request: replay.ProgressRequest = .{ .expected = route.binding(), .archive = archive };
+        try request.validate();
+        for ([_]bool{ true, false }) |use_hint| {
+            for (route.endpoints) |endpoint| {
+                if ((endpoint.target.node_id == route.mounted.leader_id) != use_hint) continue;
+                const progress = self.restoreRead(replay.Progress, a, endpoint, keys, replay.progress_path, request, input) catch |err| switch (err) {
+                    error.ReadUnavailable => continue,
+                    else => return err,
+                };
+                try progress.validateCheckpoint(archive);
+                return progress;
+            }
+        }
+        return error.ReadUnavailable;
+    }
+
+    fn restoreRead(self: Client, comptime Response: type, a: std.mem.Allocator, endpoint: birth.PointRoute.Endpoint, keys: Authority, path: []const u8, request: anytype, input: Context) !Response {
+        var context = try input.platformDeadline();
+        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), time.monotonicNs() +| @as(u64, replay.timeout_ms + 100) * std.time.ns_per_ms);
+        context.deadline_io = null;
+        try context.ensureActive();
+        const base = endpoint.api_url orelse return error.ReadUnavailable;
+        if (!@import("../metadata/managed_replica_cohort.zig").Candidate.validUrl(base)) return error.ReadUnavailable;
+        const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, base, "/"), path });
+        defer a.free(uri);
+        const body = try std.json.Stringify.valueAlloc(a, request, .{});
+        defer a.free(body);
+        if (body.len > replay.max_completion_request_bytes) return error.InvalidBatchRequest;
+        const now = self.executor.realtimeNs() orelse time.realtimeNs();
+        const seconds: i64 = @intCast(@divFloor(now, std.time.ns_per_s));
+        const token = try auth.tokenAlloc(a, .{ .secret = self.secret, .issuer = self.issuer }, seconds);
+        defer {
+            std.crypto.secureZero(u8, token);
+            a.free(token);
+        }
+        const authority = @import("../system_catalog/setting_authority.zig");
+        const grant = try authority.sign(a, keys.secret, keys.issuer, .admin, body, seconds);
+        defer {
+            std.crypto.secureZero(u8, grant);
+            a.free(grant);
+        }
+        const headers = [_]http.RequestHeader{
+            .{ .name = auth.header_name, .value = token },
+            .{ .name = authority.header_name, .value = grant },
+        };
+        const cancellation = http.RequestCancellation.fromToken(context.cancellation);
+        var response = self.executor.execute(a, .{
+            .method = .POST,
+            .uri = uri,
+            .content_type = "application/json",
+            .headers = &headers,
+            .body = body,
+            .timeout_ms = (try context.remainingTimeoutMs()).?,
+            .max_response_bytes = if (Response == replay.Progress) 1024 else readiness.max_receipt_bytes,
+            .cancellation = &cancellation,
+        }) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded => return err,
+            else => return error.ReadUnavailable,
+        };
+        defer response.deinit(a);
+        switch (response.status) {
+            200 => {},
+            401, 403 => return error.Forbidden,
+            409 => return if (std.mem.eql(u8, response.body, "RestoreJobFenced")) error.RestoreJobFenced else error.CatalogGenerationChanged,
+            503, 504 => return error.ReadUnavailable,
+            else => return error.InvalidResponse,
+        }
+        const parsed = std.json.parseFromSlice(Response, a, response.body, .{}) catch |err|
+            return if (err == error.OutOfMemory) err else error.InvalidResponse;
+        defer parsed.deinit();
+        return parsed.value;
     }
 
     pub fn read(self: Client, a: std.mem.Allocator, route: birth.PointRoute, lookup: birth.PointRouteRequest, input: Context) !?OwnedRow {

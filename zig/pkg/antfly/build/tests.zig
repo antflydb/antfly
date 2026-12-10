@@ -1711,6 +1711,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "failed destination authorization refresh reuses the idempotent restore job",
             "delayed replicated restore refresh cannot regress a running job",
             "restore job store is idempotent and fenced",
+            "native encrypted restore jobs retain immutable archive",
             "restore admission recovers generated identity",
             "restore admission missing row",
             "restore expiry preserves durable ownership",

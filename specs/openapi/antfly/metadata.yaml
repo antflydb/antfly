@@ -8335,6 +8335,14 @@ components:
         - location
         - connection
       properties:
+        destination_primary_key_policy_id:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: >-
+            Restore an encrypted native document backup into a new table in
+            default.public using this operator-configured destination key
+            policy. The job pins the published backup generation and rejects
+            a destination already reserved for a different restore.
         routine_mappings:
           type: array
           maxItems: 256
@@ -17659,6 +17667,10 @@ paths:
                 $ref: "#/components/schemas/RestoreJob"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Destination table administration permission required
+        "404":
+          $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
         "422":
@@ -20785,6 +20797,14 @@ paths:
                 $ref: "#/components/schemas/RestoreJob"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Destination table administration permission required
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          $ref: "#/components/responses/RestoreAdmissionUnavailable"
         "500":
           $ref: "#/components/responses/InternalServerError"
 

@@ -162,6 +162,7 @@ const CliConfig = struct {
     replica_catalog_path: ?[]const u8 = null,
     snapshot_root_dir: ?[]const u8 = null,
     native_backup_keyring_file: ?[]const u8 = null,
+    native_restore_keyring_file: ?[]const u8 = null,
     extension_package_store_dir: ?[]const u8 = null,
     secret_store_paths: std.ArrayListUnmanaged([]const u8) = .empty,
     auth_enabled: ?bool = null,
@@ -1275,9 +1276,11 @@ pub fn runFromIterator(
     var sql_configuration = std.heap.ArenaAllocator.init(alloc);
     defer sql_configuration.deinit();
     const sql_config = try @import("../serverless/sql/deployment.zig").Config.fromEnv(sql_configuration.allocator(), init.environ_map, if (secret_store_initialized) &secret_store else null);
-    if (cli.native_backup_keyring_file) |path| {
-        var keyring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = alloc, .io = setup_io.io(), .path = path };
-        try keyring.validate();
+    for ([_]?[]const u8{ cli.native_backup_keyring_file, cli.native_restore_keyring_file }) |keyring_path| {
+        if (keyring_path) |path| {
+            var keyring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = alloc, .io = setup_io.io(), .path = path };
+            try keyring.validate();
+        }
     }
     var server = try Server.init(alloc, .{
         .online_merge_enabled = cli.online_merge_enabled,
@@ -1297,6 +1300,7 @@ pub fn runFromIterator(
             .sql_deployment = sql_config,
             .backup_staging_root = resolved.snapshot_root_dir,
             .native_backup_catalog_keyring_file = cli.native_backup_keyring_file,
+            .native_restore_keyring_file = cli.native_restore_keyring_file,
             .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
             .require_replication_bootstrap_mldsa87 = if (init.environ_map.get("ANTFLY_REQUIRE_PQ_REPLICATION_BOOTSTRAP")) |value|
                 if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidConfig
@@ -1536,6 +1540,12 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
             const keyring = args.next() orelse return error.InvalidArguments;
             if (!std.fs.path.isAbsolute(keyring)) return error.InvalidArguments;
             cfg.native_backup_keyring_file = keyring;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--native-restore-keyring")) {
+            const keyring = args.next() orelse return error.InvalidArguments;
+            if (!std.fs.path.isAbsolute(keyring)) return error.InvalidArguments;
+            cfg.native_restore_keyring_file = keyring;
             continue;
         }
         if (std.mem.eql(u8, arg, "--extension-package-store")) {
@@ -1967,6 +1977,7 @@ fn printUsage(argv0: []const u8) void {
         \\                                 False stops new admission, but completes in-flight online merges
         \\  --data-dir <path>              Local storage root for metadata data
         \\  --native-backup-keyring <path> Absolute path to the encrypted backup catalog keyring
+        \\  --native-restore-keyring <path> Absolute path to the encrypted backup recovery keyring
         \\  --replica-root-dir <path>      Replica root directory
         \\  --replica-catalog-path <path>  Replica catalog file path
         \\  --snapshot-root-dir <path>     Snapshot root directory

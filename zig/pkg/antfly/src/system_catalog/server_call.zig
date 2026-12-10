@@ -250,6 +250,9 @@ pub const Call = union(enum) {
     native_primary_reclaim_cut: @import("../metadata/native_primary_birth.zig").Retirement.ReclaimRequest,
     prepare_native_primary_mounts: u64,
     publish_native_primary_routes: u64,
+    confirm_native_restore_range: @import("../metadata/native_primary_birth.zig").RestoreRangeCompletion,
+    publish_native_restore_table: @import("../metadata/native_primary_birth.zig").RestorePublicationRequest,
+    observe_native_restore_publication: @import("../metadata/native_primary_birth.zig").RestorePublicationLookup,
     native_primary_point_route: @import("../metadata/native_primary_birth.zig").PointRouteRequest,
     native_primary_backup_route: @import("../metadata/native_primary_birth.zig").BackupRouteRequest,
     native_primary_backup_plan: []const u8,
@@ -464,9 +467,9 @@ pub const Call = union(enum) {
     pub fn requiresAdministrativeGrant(self: @This()) bool {
         return switch (self) {
             .managed_table_file => |command| command == .reserve,
-            .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
+            .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
             .reserve_managed_table, .admit_managed_replica_cohort, .assemble_managed_replica_cohort, .reserve_managed_cohort_files, .advance_managed_table, .managed_table_readiness, .managed_table_enrollment_status, .seal_managed_table, .managed_table_point_route, .advance_managed_table_grants, .publish_managed_table => true,
-            .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .native_primary_restore_route => true,
+            .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .native_primary_restore_route, .observe_native_restore_publication => true,
             .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => true,
             .sql_publication_advance, .sql_publication_collection_ack, .sql_publication_slot_control, .sql_publication_capture_work, .sql_graph_preparation_read, .sql_graph_preparation_admit, .sql_graph_preparation_outcome => true,
             .store_report_basis, .sql_relation_boot_read, .sql_relation_lifetime_page, .sql_relation_boot_submit => true,
@@ -550,7 +553,7 @@ pub const Call = union(enum) {
     pub fn tracksSQLSubmission(self: @This()) bool {
         return switch (self) {
             .restore_coordinator_apply, .restore_coordinator_ack, .backup_cohort_write, .sql_graph_preparation_admit => true,
-            .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
+            .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .confirm_native_restore_range, .publish_native_restore_table, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table, .release_native_primary_name, .drop_native_primary_table => true,
             .managed_table_file => |command| command == .acknowledge,
             .query_population_job => true,
             .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => true,
@@ -562,8 +565,8 @@ pub const Call = union(enum) {
     pub fn isMutation(self: @This()) bool {
         if (self == .store_root_pq_pins or self == .managed_checkpoint_authority) return false;
         if (self == .backup_cohort_read or self == .backup_cohort_first) return false;
-        if (self == .backup_cohort_write or self == .restore_coordinator_apply or self == .restore_coordinator_ack) return true;
-        if (self == .restore_coordinator_read or self == .restore_coordinator_progress or self == .restore_coordinator_receipt or self == .native_primary_restore_route) return false;
+        if (self == .backup_cohort_write or self == .restore_coordinator_apply or self == .restore_coordinator_ack or self == .confirm_native_restore_range or self == .publish_native_restore_table) return true;
+        if (self == .restore_coordinator_read or self == .restore_coordinator_progress or self == .restore_coordinator_receipt or self == .native_primary_restore_route or self == .observe_native_restore_publication) return false;
         if (self == .sql_publication_capture_work or self == .sql_graph_preparation_read or self == .sql_graph_preparation_outcome or self == .sql_extension_snapshot or self == .sql_extension_outcome) return false;
         if (self == .sql_publication_advance or self == .sql_publication_collection_ack or self == .sql_publication_slot_control or self == .sql_graph_preparation_admit) return true;
         // The owner narrows visibility and requires a body-bound read grant;

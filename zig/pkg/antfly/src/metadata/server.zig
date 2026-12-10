@@ -1321,13 +1321,24 @@ fn metadataRestoreJobPut(ptr: *anyopaque, key: []const u8, value: []const u8, le
     const committed = (try store.getRestoreJobRecord(svc.alloc, svc.metadata_group_id, key)) orelse
         return error.RestoreJobCommitNotApplied;
     defer svc.alloc.free(committed);
-    if (!std.mem.eql(u8, committed, value)) return error.RestoreJobCommitNotApplied;
+    if (!std.mem.eql(u8, committed, value)) {
+        if (try @import("../api/restore_job_inputs.zig").isCompletedNativeBackup(svc.alloc, committed))
+            return error.RestoreJobFenced;
+        return error.RestoreJobCommitNotApplied;
+    }
 }
 
 fn metadataRestoreJobCreate(ptr: *anyopaque, alloc: std.mem.Allocator, key: []const u8, value: []const u8, leadership_term: u64) ![]u8 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
     const protocol = @import("topology_protocol.zig");
-    const required_version = if (try restore_jobs.requiresPinnedRestoreWorker(alloc, value)) protocol.pinned_restore_job_version else protocol.restore_job_admission_version;
+    const native = try @import("../api/restore_job_inputs.zig").requiresNativeBackupVersion(alloc, value);
+    const required_version = if (native)
+        protocol.native_primary_restore_verification_version
+    else if (try restore_jobs.requiresPinnedRestoreWorker(alloc, value))
+        protocol.pinned_restore_job_version
+    else
+        protocol.restore_job_admission_version;
+    if (native) try service.ensureDurableDecoderActivation(svc, .{}, required_version);
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(.{}, required_version);
     svc.lockCatalogMutation();
     defer svc.unlockCatalogMutation();

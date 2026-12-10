@@ -25,6 +25,7 @@ pub const internal_lookup_control_max_body_bytes: usize = 16 << 20;
 pub fn publicPostBodyLimit(path: []const u8) ?usize {
     const replay = @import("native_restore_replay.zig");
     if (std.mem.eql(u8, path, replay.path)) return replay.max_request_bytes;
+    if (std.mem.eql(u8, path, replay.completion_path) or std.mem.eql(u8, path, replay.progress_path)) return replay.max_completion_request_bytes;
     if (isInternalSourcePlanPath(path)) return 2 * 1024 * 1024;
     if (isInternalHistoryControlPath(path) or isInternalHistoryPagePath(path) or isInternalHistoryBootstrapPagePath(path) or isInternalHistoryGrantPath(path) or isInternalHistoryResolutionPath(path) or isInternalHistoryPublicationPath(path) or isInternalHistoryArtifactPath(path) or isInternalHistoryOwnerPath(path) or isInternalHistoryDecisionPath(path)) return 4096;
     if (isInternalDocumentReadPath(path)) return @import("antfly_public_limits").max_document_read_body_bytes;

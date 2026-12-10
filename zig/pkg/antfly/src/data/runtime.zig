@@ -6632,7 +6632,56 @@ pub const ManagedRaftRanges = struct {
         return self.proposeNativeWriteLocked(mount, route.group_id, route.mounted.term, batch);
     }
 
-    fn beginNativeRestoreWrite(self: *ManagedRaftRanges, a: std.mem.Allocator, route: @import("../metadata/native_primary_birth.zig").RestoreRoute, batch: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext) !PendingNativeWrite {
+    const NativeRestoreWrite = union(enum) {
+        pending: struct { write: PendingNativeWrite, initialized: bool },
+        repeated: @import("../api/native_point_operations.zig").WriteReceipt,
+    };
+
+    fn readNativeRestoreCheckpoint(self: *ManagedRaftRanges, a: std.mem.Allocator, route: @import("../metadata/native_primary_birth.zig").RestoreRoute, archive: @import("../metadata/native_primary_birth.zig").RestoreArchiveShard, context: antfly.public_api.operation.RequestContext) !@import("../api/native_restore_replay.zig").Progress {
+        const replay = @import("../api/native_restore_replay.zig");
+        const group = route.range.group_id;
+        const budget = @min((try context.remainingTimeoutMs()) orelse replay.timeout_ms, replay.timeout_ms);
+        const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, budget) * std.time.ns_per_ms;
+        var pending = request: {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            const mount = self.native_mounts.get(group) orelse return error.ReadUnavailable;
+            try mount.host.replica.requireNativeRestoreRange(route);
+            if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
+            break :request try self.beginHostRead(mount.host, group, mount.owner_epoch, route.mounted.index);
+        };
+        defer self.cancelRead(pending);
+        while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
+            try context.ensureActive();
+            {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                const mount = self.native_mounts.get(group) orelse return error.NotLeader;
+                const replica = &mount.host.replica;
+                try replica.requireNativeRestoreRange(route);
+                if (try self.qualifyHostRead(mount.host, mount.owner_epoch, &pending)) |barrier| {
+                    if (try replica.wal.ensureDurablyAppliedThrough(barrier.term, barrier.applied_index)) {
+                        const scope = archive.scope(route.binding(), try replica.nativeRestoreSchemaDigest(a));
+                        try scope.validate();
+                        const bytes = (try replica.readNativeRestoreProgress(a, route, scope.digest())) orelse return .{};
+                        defer a.free(bytes);
+                        const decoded = try @import("antfly_local_sources").storage_db_restore_staging_contract.Progress.decode(a, bytes);
+                        defer decoded.deinit();
+                        const progress = try replay.Progress.fromCheckpoint(decoded.value, archive);
+                        if (progress.completion orelse progress.last) |receipt| {
+                            if (receipt.term > barrier.term or receipt.index > replica.wal.durableCompletedAppliedIndex())
+                                return error.ReadUnavailable;
+                        }
+                        return progress;
+                    }
+                }
+            }
+            try self.io.sleep(.fromMilliseconds(2), .awake);
+        }
+        return error.ReadUnavailable;
+    }
+
+    fn beginNativeRestoreWrite(self: *ManagedRaftRanges, a: std.mem.Allocator, route: @import("../metadata/native_primary_birth.zig").RestoreRoute, request: @import("../api/native_restore_replay.zig").Request, batch: antfly.db.types.BatchRequest, context: antfly.public_api.operation.RequestContext) !NativeRestoreWrite {
         const group = route.range.group_id;
         const mount = current: {
             try self.mutex.lock(self.io);
@@ -6647,7 +6696,44 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         try context.ensureActive();
-        return self.proposeNativeWriteLocked(mount, group, route.mounted.term, batch);
+        if (self.native_mounts.get(group) != mount or !mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
+        const status = mount.host.raft.host.raftStatus(group) orelse return error.NotLeader;
+        // A second page must not derive its CAS from the same cursor while
+        // an earlier page is still in the Raft log or pending durable apply.
+        if (status.applied_index != status.last_index or
+            mount.host.replica.wal.durableCompletedAppliedIndex() < status.last_index)
+            return error.ReadUnavailable;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const owned = scratch.allocator();
+        const archive = request.archive orelse {
+            if (try mount.host.replica.readNativeRestoreProgress(owned, route, @splat(0xff)) != null)
+                return error.CatalogGenerationChanged;
+            return .{ .pending = .{ .write = try self.proposeNativeWriteLocked(mount, group, route.mounted.term, batch), .initialized = true } };
+        };
+        const scope = archive.scope(route.binding(), try mount.host.replica.nativeRestoreSchemaDigest(owned));
+        try scope.validate();
+        if (try mount.host.replica.readNativeRestoreProgress(owned, route, scope.digest())) |current| {
+            const receipt: @import("../api/native_point_operations.zig").WriteReceipt = .{
+                .term = status.hard.current_term,
+                .index = try std.math.add(u64, status.last_index, 1),
+            };
+            switch (try request.admitPage(owned, current, scope, batch.writes, receipt)) {
+                .repeated => |prior| {
+                    if (prior.term > status.hard.current_term or prior.index > status.applied_index)
+                        return error.CatalogGenerationChanged;
+                    return .{ .repeated = prior };
+                },
+                .batch => |page| {
+                    const pending = try self.proposeNativeWriteLocked(mount, group, route.mounted.term, page);
+                    if (!std.meta.eql(pending.receipt, receipt)) return error.RaftBatchWriteOutcomeUnknown;
+                    return .{ .pending = .{ .write = pending, .initialized = true } };
+                },
+            }
+        }
+        if (!std.meta.eql(archive.start, @import("../api/native_restore_replay.zig").Position{}))
+            return error.CatalogGenerationChanged;
+        return .{ .pending = .{ .write = try self.proposeNativeWriteLocked(mount, group, route.mounted.term, .{ .restore_staging = .{ .begin = scope } }), .initialized = false } };
     }
 
     fn proposeNativeWriteLocked(self: *ManagedRaftRanges, mount: *NativeRaftMount, group: u64, mounted_term: u64, batch: antfly.db.types.BatchRequest) !PendingNativeWrite {
@@ -12015,31 +12101,85 @@ pub const DataServer = struct {
     }
 
     fn nativeRestoreReplayOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/native_restore_replay.zig").Request, context: antfly.public_api.operation.RequestContext) !@import("../api/native_point_operations.zig").WriteReceipt {
-        const birth = @import("../metadata/native_primary_birth.zig");
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try request.validate();
         try context.ensureActive();
         if (!self.store_registration_confirmed) return error.ReadUnavailable;
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
-        const identity = try self.schemaRecoveryIdentity();
+        const route = try self.resolveNativeRestoreOwnerRoute(a, request.expected, context);
+        defer route.deinit();
+        const writes = try a.alloc(antfly.db.types.BatchWrite, request.rows.len);
+        defer a.free(writes);
+        for (writes, request.rows) |*write, row| write.* = .{ .key = row.key, .value = row.json };
+        const replay = @import("../api/native_restore_replay.zig");
+        for (0..2) |_| {
+            switch (try ranges.beginNativeRestoreWrite(a, route.value, request, .{ .writes = writes }, context)) {
+                .repeated => |receipt| return receipt,
+                .pending => |pending| {
+                    const receipt = try ranges.waitNativeWrite(pending.write, context, replay.timeout_ms);
+                    if (pending.initialized) return receipt;
+                },
+            }
+        }
+        return error.RaftBatchWriteOutcomeUnknown;
+    }
+
+    fn resolveNativeRestoreOwnerRoute(self: *DataServer, a: std.mem.Allocator, expected: @import("../metadata/native_primary_birth.zig").RestoreRoute.Binding, context: antfly.public_api.operation.RequestContext) !std.json.Parsed(@import("../metadata/native_primary_birth.zig").RestoreRoute) {
+        const birth = @import("../metadata/native_primary_birth.zig");
+        const identity = self.schemaRecoveryIdentity() catch |err| switch (err) {
+            error.MetadataUnavailable => return error.ReadUnavailable,
+            else => return err,
+        };
         const authority: @import("managed_replica.zig").Authority = .{
             .metadata_group_id = identity.metadata_group_id,
             .metadata_incarnation = identity.metadata_incarnation,
         };
-        if (!std.meta.eql(authority, request.expected.authority)) return error.CatalogGenerationChanged;
+        if (!std.meta.eql(authority, expected.authority)) return error.CatalogGenerationChanged;
         var lookup_context = context;
         lookup_context.setting_admin = true;
-        const bytes = try self.status_source.systemCatalog(a, lookup_context, .{ .native_primary_restore_route = request.expected.request });
+        const bytes = try self.status_source.systemCatalog(a, lookup_context, .{ .native_primary_restore_route = expected.request });
         defer a.free(bytes);
         if (bytes.len > birth.RestoreRoute.max_encoded_bytes) return error.CatalogCommandTooLarge;
         const parsed = try std.json.parseFromSlice(birth.RestoreRoute, a, bytes, .{});
-        defer parsed.deinit();
-        if (!std.meta.eql(parsed.value.binding(), request.expected)) return error.CatalogGenerationChanged;
-        const writes = try a.alloc(antfly.db.types.BatchWrite, request.rows.len);
-        defer a.free(writes);
-        for (writes, request.rows) |*write, row| write.* = .{ .key = row.key, .value = row.json };
-        const pending = try ranges.beginNativeRestoreWrite(a, parsed.value, .{ .writes = writes }, context);
-        return ranges.waitNativeWrite(pending, context, @import("../api/native_restore_replay.zig").timeout_ms);
+        errdefer parsed.deinit();
+        if (!std.meta.eql(parsed.value.binding(), expected)) return error.CatalogGenerationChanged;
+        return parsed;
+    }
+
+    fn nativeRestoreCompletionOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/native_restore_replay.zig").CompletionRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").RestoreCompletionReceipt {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try request.validate();
+        try context.ensureActive();
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        const setup = self.managedReplicaSetup() catch |err| switch (err) {
+            error.MetadataUnavailable => return error.ReadUnavailable,
+            else => return err,
+        };
+        if (setup.node.node_id != request.node_id or setup.node.store_id != request.store_id)
+            return error.CatalogGenerationChanged;
+        const route = try self.resolveNativeRestoreOwnerRoute(a, request.expected, context);
+        defer route.deinit();
+        const sampled = snapshot: {
+            try ranges.mutex.lock(ranges.io);
+            defer ranges.mutex.unlock(ranges.io);
+            const mount = ranges.native_mounts.get(route.value.range.group_id) orelse return error.ReadUnavailable;
+            const binding = try mount.host.replica.nativeRestoreCompletionBinding(a, route.value, request.archive);
+            mount.borrowers += 1;
+            break :snapshot .{ .mount = mount, .binding = binding };
+        };
+        defer ranges.releaseNativeMount(sampled.mount);
+        const receipt = try sampled.mount.host.replica.signNativeRestoreCompletion(a, ranges.io, setup.node, route.value, sampled.binding);
+        try context.ensureActive();
+        return receipt;
+    }
+
+    fn nativeRestoreProgressOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/native_restore_replay.zig").ProgressRequest, context: antfly.public_api.operation.RequestContext) !@import("../api/native_restore_replay.zig").Progress {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try request.validate();
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        const route = try self.resolveNativeRestoreOwnerRoute(a, request.expected, context);
+        defer route.deinit();
+        return ranges.readNativeRestoreCheckpoint(a, route.value, request.archive, context);
     }
 
     fn nativePointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/native_point_operations.zig").WriteRequest, context: antfly.public_api.operation.RequestContext) !@import("../api/native_point_operations.zig").WriteReceipt {
@@ -12893,6 +13033,14 @@ pub const DataServer = struct {
             null;
         api_server_cfg.native_restore_replay = if (self.data_raft != null and self.primary_key_registry.directory != null)
             .{ .ptr = self, .apply_fn = nativeRestoreReplayOperation }
+        else
+            null;
+        api_server_cfg.native_restore_completion = if (self.data_raft != null and self.primary_key_registry.directory != null)
+            .{ .ptr = self, .attest_fn = nativeRestoreCompletionOperation }
+        else
+            null;
+        api_server_cfg.native_restore_progress = if (self.data_raft != null and self.primary_key_registry.directory != null)
+            .{ .ptr = self, .read_fn = nativeRestoreProgressOperation }
         else
             null;
         api_server_cfg.native_backup = if (self.data_raft != null and self.primary_key_registry.directory != null and self.native_backup_keyring_file != null)

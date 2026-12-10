@@ -3557,8 +3557,7 @@ authenticated archive shard at the same ordinal.
 The private document replay path reads the verified ciphertext
 generation in bounded batches without staging plaintext. Each batch
 requires internal service authentication and a setting-admin grant
-bound to its request body. The restored documents receive new row
-versions under the fresh destination namespace. The receiving owner
+bound to its request body. The receiving owner
 rechecks the hidden reservation with metadata and validates the admitted
 local range before proposing the batch through encrypted data Raft.
 It returns a receipt only after confirming durable application of the
@@ -3568,36 +3567,99 @@ The replay reader checks the repository ciphertext digest while it
 authenticates the encrypted frame index. After this pass, it uses the
 authenticated bundle footer to seek to an object and row offset without
 decoding earlier document blocks. The coordinator can return this
-position after each acknowledged batch. Durable cursor storage is
-pending.
+position after each acknowledged batch.
+
+Preflight records the exact document count and the highest archived
+row version per range. It also reads the archived version watermark,
+which can exceed every surviving row version after deletes. The
+destination import must preserve that floor when it resumes allocation.
 
 Resumable replay must commit the batch cursor and its row writes
 together in the destination range. Bind the cursor to the restore
 reservation, source shard digest, last archived key and batch digest.
 Record the next logical bundle object and row offset so recovery can
 seek to a committed boundary without decoding earlier document pages.
-After a lost response or leader change, the coordinator reads the
-durable cursor before sending more rows. The owner returns the same
-receipt for a byte-identical retry of the most recent batch and rejects
-conflicting rows at that cursor. An older retry must reconcile with the
-current cursor. Metadata publication requires a completed receipt for
-each archived range, including empty ranges.
+The owner stores the most recent page digest and original Raft
+position in the cursor. It can acknowledge the same page after a lost
+response or leader change and rejects conflicting rows at that
+cursor. Resuming from an older position requires reading the current
+cursor before sending more rows. Metadata publication requires a
+completed receipt for each archived range, including empty ranges.
 
-The existing restore-staging import transaction already commits the
-row effects, original row versions and expiration timestamps, and an
-expected-to-next progress transition together. Native encrypted range
-replay can reuse that transaction once its restore scope binds the
-verified archive shard and exact admitted destination. Preserve the
-archived row versions when enabling resumable restore.
-Before the first import command, verify the scope against the
-destination's empty primary and canonical schema digest. The ordered
-owner can then apply the scope and subsequent pages without fetching
-metadata during Raft replay. Compute the page's logical digest from
-the admitted rows and verify completion against the pinned archive
-before collecting a publication receipt.
+The native archive coordinator submits scoped pages through the
+existing restore-staging transaction. It commits row effects, original
+row versions and expiration timestamps, and the cursor together. Scope
+admission checks the empty primary and canonical schema. Subsequent
+ordered commands carry that scope and the prior cursor digest so
+replicas apply them without querying metadata during Raft replay.
+Verify the resulting logical digest against the pinned archive before
+collecting a publication receipt.
 
-Resumable replay, completed range receipts, metadata publication and
-the public restore route remain open. Cross-range batches, policy-aware
+Preflight and the owner compute the same row-ordered digest over each
+document key, archived JSON, original version, and optional expiration
+source. The owner checks the full digest before it proposes the page
+that reaches the recorded row count. Batch limits and resume positions
+do not affect the final digest. The page digest remains separate for
+retry matching. A completion receipt also needs to bind the immutable
+shard identity, expected row count and version floor.
+
+After exhausting the verified archive, the coordinator submits a
+separate ordered completion command. It checks the durable cursor,
+row count and digest, and marks the scope imported. An empty archive
+uses the same command with its initial cursor. A retry receives the
+original completion position.
+
+Each range owner can sign the completed scope with its enrolled
+Ed25519 and ML-DSA-87 keys after checking the durable Raft position.
+The recovery coordinator can request these receipts from every owner
+with a body-bound administrative grant. It checks that they agree on
+the reservation, source manifest and shard, row digest, count, version
+floor and durable completion position. Metadata Raft verifies the
+signatures under current enrollments and records the verified scope and
+enrollment digest one range at a time. This bounds the Raft entry size
+independently of the table's shard count. The internal publication
+transaction checks every range against the current plan and enrollment,
+then exposes all ranges and the table listing in one metadata Raft
+entry. Empty ranges need completion receipts as well. Once published,
+the table serves normal reads and the hidden replay route closes.
+
+The recovery coordinator can discover the last durable cursor from the
+current range leader after a Raft read barrier. It resumes from that
+authenticated object and row position. If a range already completed, it
+reuses the durable completion position without opening the replay stream.
+The durable job record can bind the exact manifest and destination key
+policy. The worker reopens the admitted generation by digest even if
+the backup name moves. If metadata already published the matching
+restore, the worker can finish the job without reopening the repository.
+Before publication, the repository must retain the
+manifest, seal, and blobs for the active restore. A missing generation
+fails the restore with its original binding intact.
+Job-owned destinations bind the job identity as part of their reservation.
+Metadata checks that the job is running and uncanceled when it reserves
+the name, resolves replay, or commits publication. A cancellation that
+commits first leaves the restored rows hidden. If publication commits
+first, the same Raft entry records the successful job result. A late
+cancellation or a restarted worker observes that result. The table restore API
+accepts `destination_primary_key_policy_id` for native encrypted document
+archives and returns the durable restore job. Encrypted restore requires table
+administration permission and a configured `restore.read` connection. Supply
+`--native-restore-keyring` to the metadata recovery workers with the wrapping
+keys for the archived catalog and shards. Give independent writer keys distinct
+identifiers so one recovery keyring can hold both. Use the same idempotency key
+to recover the original job even if the backup ref moves.
+
+Filesystem repository restores acquire a fenced lease on the selected
+generation before admission and record its owner with the job. An attempt
+renews that exact lease before accessing the archive. Successful and terminal
+failed attempts release it, as does cancellation of a queued job. A lost
+admission or completion response can leave a lease until expiry. A lease
+covers at least 24 hours from admission or renewal, or the configured attempt
+timeout plus an hour if that is longer. A deployment that may queue restores
+longer must retain those generations separately. Remote repository restores
+use the same immutable generation binding and rely on the operator's object
+retention policy. Their recovery credentials continue to use `restore.read`.
+
+Cleanup of canceled encrypted owners still needs integration. Cross-range batches, policy-aware
 mutations, search and typed relational serving also remain open.
 
 The writer compresses the table before encryption. Keys, values, namespace

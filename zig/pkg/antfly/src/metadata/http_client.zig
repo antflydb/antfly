@@ -1504,8 +1504,12 @@ pub const MetadataHttpClient = struct {
                 error.InvalidCatalogName,
             404 => error.CatalogNotFound,
             403 => error.Forbidden,
-            409 => if ((input == .native_primary_preparation_cut or input == .native_primary_writer_cut or input == .native_primary_backup_route or input == .native_primary_backup_plan) and std.mem.eql(u8, response.body, "NativePrimaryRetired"))
+            409 => if ((input == .native_primary_preparation_cut or input == .native_primary_writer_cut or input == .native_primary_backup_route or input == .native_primary_backup_plan or input == .observe_native_restore_publication) and std.mem.eql(u8, response.body, "NativePrimaryRetired"))
                 error.NativePrimaryRetired
+            else if (input == .observe_native_restore_publication and std.mem.eql(u8, response.body, "CatalogAlreadyExists"))
+                error.CatalogAlreadyExists
+            else if (input == .native_primary_restore_route and std.mem.eql(u8, response.body, "RestoreJobFenced"))
+                error.RestoreJobFenced
             else if ((input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .store_root_enrollment_status or input == .store_root_pq_pins or input == .managed_checkpoint_authority or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
             else if (input == .managed_checkpoint_authority and std.mem.eql(u8, response.body, "CheckpointActivationChanged"))
@@ -1894,8 +1898,8 @@ pub const MetadataHttpClient = struct {
         if (response.status >= 200 and response.status < 300 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) return self.alloc.dupe(u8, response.body);
         if (!std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed)) return error.MetadataMutationOutcomeUnknown;
         possible_submission = false; // Authenticated owner proved non-admission.
-        if (input == .prepare_native_primary_create or input == .prepare_native_primary_mounts or input == .publish_native_primary_routes) {
-            inline for (.{ error.StorageOwnerAdmissionPending, error.StoreRootEnrollmentChanged, error.InvalidNativePrimaryReadiness }) |err| {
+        if (input == .prepare_native_primary_create or input == .prepare_native_primary_mounts or input == .publish_native_primary_routes or input == .confirm_native_restore_range or input == .publish_native_restore_table) {
+            inline for (.{ error.StorageOwnerAdmissionPending, error.StoreRootEnrollmentChanged, error.InvalidNativePrimaryReadiness, error.RestoreJobFenced }) |err| {
                 if (response.status == system_catalog.httpStatus(err) and std.mem.eql(u8, response.body, @errorName(err)))
                     return err;
             }
@@ -5928,7 +5932,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .native_primary_preparation_cut, .native_primary_writer_cut => @import("native_primary_birth.zig").max_cut_bytes,
         .native_primary_reclaim_cut => @import("native_primary_birth.zig").Retirement.ReclaimCut.max_encoded_bytes,
         .prepare_native_primary_create, .prepare_native_primary_mounts => 64 * 1024,
-        .publish_native_primary_routes, .begin_native_primary_retirement, .fence_native_primary_range, .release_native_primary_name, .native_primary_drop_target, .drop_native_primary_table, .verify_native_primary_retirement_support => 1024,
+        .publish_native_primary_routes, .confirm_native_restore_range, .publish_native_restore_table, .observe_native_restore_publication, .begin_native_primary_retirement, .fence_native_primary_range, .release_native_primary_name, .native_primary_drop_target, .drop_native_primary_table, .verify_native_primary_retirement_support => 1024,
         .advance_native_primary_retirement => @import("native_primary_birth.zig").Retirement.Progress.max_encoded_bytes,
         .drain_native_primary_table => @import("native_primary_birth.zig").Retirement.DrainProgress.max_encoded_bytes,
         .native_primary_retirement_route => @import("native_primary_birth.zig").Retirement.Route.max_encoded_bytes,

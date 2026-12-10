@@ -17,8 +17,50 @@
 //! writes both in one transaction. Readers authenticate the inputs before use.
 const std = @import("std");
 pub const version: u32 = 6;
+pub const native_backup_job_version: u32 = 7;
 pub const suffix = ".inputs";
 pub const max_bytes: usize = 64 * 1024 * 1024;
+
+pub const NativeBackupBinding = struct {
+    source: @import("../metadata/native_primary_birth.zig").RestoreSource,
+    destination_policy_id: [16]u8,
+    retention_owner: ?@import("../storage/backup_repository.zig").SnapshotRetentionOwner = null,
+
+    pub fn valid(self: NativeBackupBinding) bool {
+        self.source.validate() catch return false;
+        return self.source.job_id == null and !std.mem.allEqual(u8, &self.destination_policy_id, 0) and
+            (self.retention_owner == null or self.retention_owner.?.valid());
+    }
+};
+
+const Header = struct {
+    format_version: u32 = 0,
+    source_kind: ?[]const u8 = null,
+    phase: ?[]const u8 = null,
+    cancel_requested: bool = false,
+    cluster_binding_sha256: ?[]const u8 = null,
+    native_backup: ?NativeBackupBinding = null,
+};
+
+pub fn requiresNativeBackupVersion(alloc: std.mem.Allocator, encoded: []const u8) error{OutOfMemory}!bool {
+    const parsed = std.json.parseFromSlice(Header, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer parsed.deinit();
+    return parsed.value.format_version == native_backup_job_version or parsed.value.native_backup != null or
+        std.mem.eql(u8, parsed.value.source_kind orelse "", "native_encrypted_table");
+}
+
+pub fn isCompletedNativeBackup(alloc: std.mem.Allocator, encoded: []const u8) error{OutOfMemory}!bool {
+    const parsed = std.json.parseFromSlice(Header, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer parsed.deinit();
+    return parsed.value.format_version == native_backup_job_version and parsed.value.native_backup != null and
+        std.mem.eql(u8, parsed.value.phase orelse "", "succeeded");
+}
 
 pub const Split = struct {
     record: []u8,
@@ -141,22 +183,34 @@ pub fn split(alloc: std.mem.Allocator, encoded: []const u8) !Split {
 }
 
 pub fn validateReference(alloc: std.mem.Allocator, next: []const u8, previous: ?[]const u8) !void {
-    const Header = struct { cluster_binding_sha256: ?[]const u8 = null };
+    const existing = if (previous) |current| std.json.parseFromSlice(Header, alloc, current, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    } else null;
+    defer if (existing) |parsed| parsed.deinit();
+    const prior_pin = if (existing) |parsed| parsed.value.native_backup else null;
     var wanted = std.json.parseFromSlice(Header, alloc, next, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return,
+        else => if (prior_pin != null) return error.CorruptRestoreJobStore else return,
     };
     defer wanted.deinit();
+    const next_pin = wanted.value.native_backup;
+    if ((wanted.value.format_version == native_backup_job_version) != (next_pin != null) or
+        std.mem.eql(u8, wanted.value.source_kind orelse "", "native_encrypted_table") != (next_pin != null))
+        return error.CorruptRestoreJobStore;
+    if (next_pin) |pin| {
+        if (!pin.valid() or wanted.value.cluster_binding_sha256 != null) return error.CorruptRestoreJobStore;
+    }
+    if (previous != null and !std.meta.eql(prior_pin, next_pin)) return error.CorruptRestoreJobStore;
+    if (prior_pin != null and existing.?.value.cancel_requested and !wanted.value.cancel_requested)
+        return error.CorruptRestoreJobStore;
     const hash = wanted.value.cluster_binding_sha256 orelse return;
-    const current = previous orelse return error.CorruptRestoreJobStore;
-    var existing = try std.json.parseFromSlice(Header, alloc, current, .{ .ignore_unknown_fields = true });
-    defer existing.deinit();
-    if (!std.mem.eql(u8, hash, existing.value.cluster_binding_sha256 orelse return error.CorruptRestoreJobStore))
+    const current = if (existing) |parsed| parsed.value.cluster_binding_sha256 else null;
+    if (!std.mem.eql(u8, hash, current orelse return error.CorruptRestoreJobStore))
         return error.CorruptRestoreJobStore;
 }
 
 pub fn hydrate(alloc: std.mem.Allocator, encoded: []const u8, inputs: ?[]const u8) ![]u8 {
-    const Header = struct { format_version: u32, cluster_binding_sha256: ?[]const u8 = null };
     var header = std.json.parseFromSlice(Header, alloc, encoded, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return alloc.dupe(u8, encoded),

@@ -4076,6 +4076,11 @@ fn jobStateDecoderVersion(key: []const u8) u16 {
 }
 
 fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) DecoderAdmissionError!u16 {
+    switch (command) {
+        .create_restore_job, .upsert_restore_job => |record| if (try @import("../api/restore_job_inputs.zig").requiresNativeBackupVersion(a, record.value))
+            return metadata_topology_protocol.native_primary_restore_verification_version,
+        else => {},
+    }
     if (command == .promote_sql_extension_default) return metadata_topology_protocol.sql_extension_version;
     if (command == .upsert_extension_package and command.upsert_extension_package.sql != null) return metadata_topology_protocol.sql_extension_version;
     if (command == .apply_system_catalog and @import("schema_reader_wire.zig").requiresSqlExtension(command.apply_system_catalog)) return metadata_topology_protocol.sql_extension_version;
@@ -4587,6 +4592,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
         .admit_native_primary => return metadata_topology_protocol.native_primary_readiness_version,
         .confirm_native_primary_mount => return metadata_topology_protocol.native_primary_mount_version,
+        .confirm_native_restore_range, .publish_native_restore_table => return metadata_topology_protocol.native_primary_restore_verification_version,
         .publish_native_primary_routes => return metadata_topology_protocol.native_primary_publication_version,
         .begin_native_primary_retirement => return metadata_topology_protocol.native_primary_retirement_version,
         .confirm_native_primary_fenced_range => return metadata_topology_protocol.native_primary_fenced_range_version,
@@ -4600,8 +4606,8 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
                 else => return metadata_topology_protocol.native_primary_restore_reservation_version,
             };
             defer decoded.deinit();
-            return if (decoded.value.restore_source != null)
-                metadata_topology_protocol.native_primary_restore_reservation_version
+            return if (decoded.value.restore_source) |source|
+                if (source.job_id != null) metadata_topology_protocol.native_primary_restore_verification_version else metadata_topology_protocol.native_primary_restore_reservation_version
             else
                 metadata_topology_protocol.native_primary_birth_version;
         },
@@ -5367,8 +5373,8 @@ pub fn prepareNativePrimaryCreate(service: anytype, a: std.mem.Allocator, input:
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
     var table = try @import("table_topology_mutations.zig").prepareNativePrimaryDefinition(a, request);
     defer a.free(table.indexes_json);
-    const version = if (request.restore_source != null)
-        metadata_topology_protocol.native_primary_restore_reservation_version
+    const version = if (request.restore_source) |source|
+        if (source.job_id != null) metadata_topology_protocol.native_primary_restore_verification_version else metadata_topology_protocol.native_primary_restore_reservation_version
     else if (request.protect_public_name)
         metadata_topology_protocol.native_primary_public_create_version
     else
@@ -5525,24 +5531,70 @@ fn confirmNativePrimaryMount(service: anytype, a: std.mem.Allocator, context: ap
     return store.nativePrimaryMountControl(service.metadata_group_id, bytes, true) catch error.MetadataMutationOutcomeUnknown;
 }
 
-/// Make all native point routes visible at one metadata Raft position.
-pub fn publishNativePrimaryRoutes(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64) ![]u8 {
+pub fn confirmNativeRestoreRange(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, evidence: @import("native_primary_birth.zig").RestoreRangeCompletion) ![]u8 {
     if (!input.setting_admin) return error.Forbidden;
+    try evidence.validate();
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_publication_version);
+    const bytes = try std.json.Stringify.valueAlloc(a, evidence, .{});
+    defer a.free(bytes);
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_restore_verification_version);
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     const group = service.metadata_group_id;
-    const publication = try store.nativePrimaryPublicationPlan(group, table_id);
     const receipt = blk: {
         service.lockCatalogMutation();
         defer service.unlockCatalogMutation();
-        try store.nativePrimaryPublicationControl(group, publication, false);
-        break :blk try proposeCatalogWithContext(service, context, .{ .publish_native_primary_routes = publication });
+        try store.nativeRestoreRangeControl(group, bytes, false);
+        break :blk try proposeCatalogWithContext(service, context, .{ .confirm_native_restore_range = bytes });
     };
     service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
     service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
-    store.nativePrimaryPublicationControl(group, publication, true) catch return error.MetadataMutationOutcomeUnknown;
+    store.nativeRestoreRangeControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
+    return a.dupe(u8, "{}");
+}
+
+/// Make all native point routes visible at one metadata Raft position.
+pub fn publishNativePrimaryRoutes(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64) ![]u8 {
+    return publishNativeTable(service, a, input, table_id, null);
+}
+
+pub fn publishNativeRestoreTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, request: @import("native_primary_birth.zig").RestorePublicationRequest) ![]u8 {
+    return publishNativeTable(service, a, input, request.table_id, request.source);
+}
+
+fn publishNativeTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, table_id: u64, restore_source: ?@import("native_primary_birth.zig").RestoreSource) ![]u8 {
+    if (!input.setting_admin) return error.Forbidden;
+    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
+    try ensureDurableDecoderActivation(service, context, if (restore_source != null)
+        metadata_topology_protocol.native_primary_restore_verification_version
+    else
+        metadata_topology_protocol.native_primary_publication_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const group = service.metadata_group_id;
+    const publication = if (restore_source) |source|
+        try store.nativeRestorePublicationPlan(group, .{ .table_id = table_id, .source = source })
+    else
+        try store.nativePrimaryPublicationPlan(group, table_id);
+    const receipt = blk: {
+        service.lockCatalogMutation();
+        defer service.unlockCatalogMutation();
+        if (restore_source != null)
+            try store.nativeRestorePublicationControl(group, publication, false)
+        else
+            try store.nativePrimaryPublicationControl(group, publication, false);
+        break :blk try proposeCatalogWithContext(service, context, if (restore_source != null)
+            .{ .publish_native_restore_table = .{ .publication = publication, .completed_at_ms = platform_clock.Clock.real().nowRealtimeMs() } }
+        else
+            .{ .publish_native_primary_routes = publication });
+    };
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    const observed = if (restore_source != null)
+        store.nativeRestorePublicationControl(group, publication, true)
+    else
+        store.nativePrimaryPublicationControl(group, publication, true);
+    observed catch return error.MetadataMutationOutcomeUnknown;
     return std.json.Stringify.valueAlloc(a, publication, .{});
 }
 
@@ -5871,6 +5923,7 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expect(advance.requiresAdministrativeGrant() and advance.isMutation() and advance.tracksSQLSubmission());
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_retirement_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .begin_native_primary_retirement = undefined }));
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_fenced_range_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .confirm_native_primary_fenced_range = "{}" }));
+    try std.testing.expectEqual(metadata_topology_protocol.native_primary_restore_verification_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .confirm_native_restore_range = "{}" }));
 
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_birth_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .reserve_native_primary_table = "{}" }));
     const restore_wire = try std.json.Stringify.valueAlloc(a, .{
@@ -6063,7 +6116,7 @@ pub fn ensureCatalogRestoreDecoderWithContext(service: anytype, context: api_ope
 
 /// Capability observation alone does not install the apply-side barrier. Own
 /// and observe its durable receipt before admitting the user's guarded write.
-fn ensureDurableDecoderActivation(service: anytype, context: api_operation.RequestContext, required_version: u16) !void {
+pub fn ensureDurableDecoderActivation(service: anytype, context: api_operation.RequestContext, required_version: u16) !void {
     const readiness = try service.ensureTableTopologyProtocolReadyWithContext(context, required_version);
     const activation: metadata_topology_protocol.Activation = .{
         .version = readiness.required_version,
