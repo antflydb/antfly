@@ -1968,6 +1968,12 @@ corresponding role for every protected column it selects. The ordinary
 table write role still governs writes. SQL predicates and derived search
 artifacts need separate support.
 
+For independently assigned decryption roles, the SQL coordinator delegates
+only the roles needed by the selected columns. It checks every required
+role again against current membership when routing the read. If several
+columns share a role, the replica can reveal those columns under that role,
+and SQL returns the requested projection.
+
 An administrative coordinator can reserve the missing files after cohort
 admission. Each assigned data node confirms its exact voter slot with
 metadata, derives a stable file identity for that slot, and signs an offer

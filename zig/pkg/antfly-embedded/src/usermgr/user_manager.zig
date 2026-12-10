@@ -1839,6 +1839,7 @@ pub const UserManager = struct {
         required_role: []const u8,
         decrypt_role: ?[]const u8 = null,
         decrypt_roles: []const []const u8 = &.{},
+        require_all_decrypt_roles: bool = false,
     };
 
     /// Managed relational grants carry immutable SQL role instances and the
@@ -1880,6 +1881,11 @@ pub const UserManager = struct {
             has_decrypt = has_decrypt or !required;
         }
         if (!has_required or (decrypt_roles.len != 0 and !has_decrypt)) return error.Forbidden;
+        if (managed.require_all_decrypt_roles) for (decrypt_roles) |expected| {
+            for (storage[0..count]) |signed| {
+                if (std.mem.eql(u8, signed[sql.role_alias_prefix.len..], expected)) break;
+            } else return error.Forbidden;
+        };
         const Alias = @TypeOf(storage[0]);
         std.mem.sort(Alias, storage[0..count], {}, struct {
             fn less(_: void, left: Alias, right: Alias) bool {
@@ -3194,6 +3200,18 @@ test "SQL privileges credential caps and policy aliases preserve native permissi
     try std.testing.expectEqual(@as(usize, 2), partial_claims.value.sql_roles.len);
     try std.testing.expectEqualStrings(&present_hex, partial_claims.value.sql_roles[0]);
     try std.testing.expectEqualStrings(decrypt_grant.required_role, partial_claims.value.sql_roles[1]);
+    decrypt_grant.require_all_decrypt_roles = true;
+    try std.testing.expectError(error.Forbidden, manager.signManagedSqlGrant(a, "alice", read_credential, "docs", partial, secret, "cluster", managed, 100, decrypt_grant));
+    decrypt_grant.decrypt_roles = &.{&present_hex};
+    var complete = partial;
+    complete.roles = &.{ role, present_role, fake };
+    const projected_token = try manager.signManagedSqlGrant(a, "alice", read_credential, "docs", complete, secret, "cluster", managed, 100, decrypt_grant);
+    defer a.free(projected_token);
+    var projected_claims = try authority.verify(a, secret, "cluster", managed, 100, projected_token);
+    defer projected_claims.deinit();
+    try std.testing.expectEqual(@as(usize, 2), projected_claims.value.sql_roles.len);
+    try std.testing.expectEqualStrings(&present_hex, projected_claims.value.sql_roles[0]);
+    try std.testing.expectEqualStrings(decrypt_grant.required_role, projected_claims.value.sql_roles[1]);
     try std.testing.expectError(error.Forbidden, manager.signRowPolicyRolesAuthorized(a, "alice", read_credential, "another", .read, secret, "cluster", managed, 100));
     var mutation = delegation;
     mutation.required = sql.Access.bit(.insert);

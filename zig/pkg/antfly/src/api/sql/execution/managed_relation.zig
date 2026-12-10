@@ -633,6 +633,13 @@ pub fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.Stateme
         .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
         .key_hex = key_hex,
     };
+    var projected: api.ManagedSqlDecryption.Fields = .empty;
+    for (entry.table.managed_private_projections) |name| {
+        // Legacy policies have one protected column and one shared role.
+        const ordinal = if (entry.table.managed_private_columns.len == 0) 0 else columnOrdinal(entry.table.managed_private_columns, name) orelse return error.InvalidSqlBackendResponse;
+        if (ordinal >= projected.capacity()) return error.InvalidSqlBackendResponse;
+        projected.set(ordinal);
+    }
     const row = if (mutation_preimage) try root.server.readManagedRelationalPreimage(a, identity, lookup, entry.table.id, entry.table.physical_name, expected, if (root.managed_point_write == .update) .update else .delete, root.context) else try root.server.readManagedRelationalPoint(
         a,
         identity,
@@ -641,7 +648,7 @@ pub fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.Stateme
         entry.table.physical_name,
         expected,
         0,
-        entry.table.managed_private_projections.len != 0,
+        if (projected.count() == 0) .none else .{ .selected = projected },
         root.context,
     );
     point.* = .{
