@@ -7798,6 +7798,46 @@ pub fn publicQueryCapabilities(alloc: std.mem.Allocator, request: anytype) !stru
     };
 }
 
+/// Compile a canonical right-table query as membership. Every positive
+/// scoring clause also constrains the join, including minimum_should_match.
+/// The returned JSON tree lives in the caller's scratch arena.
+pub fn joinMembershipFilter(arena: std.mem.Allocator, value: std.json.Value) !std.json.Value {
+    var buckets = try normalizePublicQueryBucketsAlloc(arena, metadata_openapi.QueryRequest{ .query = value }, 10);
+    defer buckets.deinit(arena);
+    const boolean = value.object.get("bool") orelse return value;
+    if (boolean.object.contains("must_not")) return error.UnsupportedQueryRequest;
+    var clauses = std.json.Array.init(arena);
+    if (buckets.filter_query_json.len > 0)
+        try clauses.append(try std.json.parseFromSliceLeaky(std.json.Value, arena, buckets.filter_query_json, .{ .allocate = .alloc_always }));
+    for ([_]?db_mod.types.TextQuery{ buckets.full_text, buckets.filter_text }) |item| {
+        const query = item orelse continue;
+        var bytes = std.ArrayListUnmanaged(u8).empty;
+        try @import("query_execution_contract.zig").appendTextQueryValue(arena, &bytes, query);
+        try clauses.append(try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes.items, .{}));
+    }
+    if (clauses.items.len == 0) return error.InvalidQueryRequest;
+    if (clauses.items.len == 1) return clauses.items[0];
+    var root = std.json.ObjectMap.empty;
+    try root.put(arena, "conjuncts", .{ .array = clauses });
+    return .{ .object = root };
+}
+
+test "api query contract join membership retains required text and filter clauses" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const query = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"bool":{"must":[{"match":"needle","field":"body"}],"filter":[{"term":{"field":"tier","value":"premium"}}]}}
+    , .{});
+    const lowered = try joinMembershipFilter(a, query);
+    const raw = try std.json.Stringify.valueAlloc(a, lowered, .{});
+    var normalized = try normalizePublicQueryBucketsAlloc(a, metadata_openapi.QueryRequest{ .filter_query = .{ .bytes = raw } }, 10);
+    defer normalized.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "needle") != null);
+    try std.testing.expect(normalized.filter_text != null or std.mem.indexOf(u8, normalized.filter_query_json, "needle") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normalized.filter_query_json, "premium") != null);
+}
+
 /// Preserve the non-scoring authority of a canonical query across agent revisions.
 /// Normalize first, and use the same bool.must classifier as execution; arbitrary
 /// scoring subtrees are never heuristically rewritten.

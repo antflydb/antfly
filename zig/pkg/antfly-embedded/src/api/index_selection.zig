@@ -144,7 +144,8 @@ pub const Binding = union(enum) {
 pub fn bindRequest(alloc: A, scratch: A, indexes_json: []const u8, body: []const u8) !Binding {
     const catalog = try std.json.parseFromSliceLeaky(V, scratch, indexes_json, .{});
     if (catalog != .object) return error.InvalidTableIndexMetadata;
-    var query = try std.json.parseFromSliceLeaky(V, scratch, body, .{ .allocate = .alloc_always });
+    // Rebinding index names must preserve exact decimal operands elsewhere in the request.
+    var query = try std.json.parseFromSliceLeaky(V, scratch, body, .{ .parse_numbers = false });
     if (query != .object) return error.InvalidQueryRequest;
     var need: Need = .{};
     if (query.object.get("semantic_search")) |text| need.text = text == .string and text.string.len > 0;
@@ -215,4 +216,17 @@ test "api query contract semantic index selection binds the only eligible index"
     try std.testing.expectEqualStrings("$auto", body.object.get("semantic_search").?.string);
     try std.testing.expect(body.object.get("embeddings").?.object.contains("body_emb"));
     try std.testing.expectEqualStrings("$aknn_results.body_emb", body.object.get("graph_queries").?.object.get("g").?.object.get("traverse").?.object.get("start").?.object.get("result_ref").?.string);
+}
+
+test "binding an inferred index preserves the precision of unrelated predicates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const binding = try bindRequest(std.testing.allocator, arena.allocator(),
+        \\{"emb":{"type":"embeddings","dimension":2}}
+    ,
+        \\{"indexes":["$auto/index"],"embeddings":{"$auto/index":[1,0]},"query":{"field":"price","equals":1.12345678901234567890123456}}
+    );
+    const body = binding.body;
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "1.12345678901234567890123456") != null);
 }

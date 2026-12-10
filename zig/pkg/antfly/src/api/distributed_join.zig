@@ -4774,17 +4774,6 @@ pub fn supportedJoinRequestFromOpenApi(
     };
 }
 
-/// A join filter's structured `query` decides membership without scoring:
-/// `bool.filter`/`bool.must` clauses conjoin, a plain leaf applies as is.
-/// Joins have no exclusion stage, so `bool.must_not` is refused.
-fn joinMembershipFilterAlloc(alloc: std.mem.Allocator, query: ?std.json.Value) !?std.json.Value {
-    const value = query orelse return null;
-    if (value != .object) return error.InvalidQueryRequest;
-    const constraints = try query_contract.canonicalQueryConstraints(alloc, value);
-    if (constraints.exclusion != null) return error.UnsupportedQueryRequest;
-    return constraints.filter orelse if (value.object.get("bool") == null) value else error.InvalidQueryRequest;
-}
-
 fn supportedJoinFiltersFromOpenApi(
     alloc: std.mem.Allocator,
     filters: ?metadata_openapi.JoinFilters,
@@ -4795,7 +4784,7 @@ fn supportedJoinFiltersFromOpenApi(
     defer scratch.deinit();
     const a = scratch.allocator();
     const legacy = if (value.filter_query) |query| try std.json.parseFromSliceLeaky(std.json.Value, a, query.bytes, .{}) else null;
-    const structured = try joinMembershipFilterAlloc(a, value.query);
+    const structured = if (value.query) |query| try query_contract.joinMembershipFilter(a, query) else null;
     var filter_query: ?std.json.Value = if (structured) |filter|
         try combineFilterQueryValues(alloc, legacy, filter)
     else if (legacy) |filter|

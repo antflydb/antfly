@@ -803,7 +803,10 @@ fn lowerStageShapedQueriesAlloc(alloc: std.mem.Allocator, body: []const u8) !?[]
     var arena_impl = std.heap.ArenaAllocator.init(alloc);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
-    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return null;
+    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     if (root != .object) return null;
     const queries = root.object.getPtr("queries") orelse return null;
     if (queries.* != .array) return null;
@@ -815,7 +818,7 @@ fn lowerStageShapedQueriesAlloc(alloc: std.mem.Allocator, body: []const u8) !?[]
             error.OutOfMemory => error.OutOfMemory,
             else => error.InvalidRetrievalAgentRequest,
         }) orelse continue;
-        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, lowered, .{});
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, lowered, .{ .parse_numbers = false });
         if (value != .object) return error.InvalidRetrievalAgentRequest;
         for (value.object.keys()) |key| if (key.len != 0 and key[0] == '_') return error.UnsupportedRetrievalAgentRequest;
         query.* = value;
@@ -829,10 +832,11 @@ test "retrieval agent lowers stage-shaped queries to the lists it refines" {
     const a = std.testing.allocator;
     const lowered = (try lowerStageShapedQueriesAlloc(a,
         \\{"query":"How do I configure OAuth?","queries":[
-        \\ {"table":"docs","text":"oauth","query":{"term":{"field":"kind","value":"guide"}},"limit":5},
+        \\ {"table":"docs","text":"oauth","query":{"term":{"field":"kind","value":1.12345678901234567890123456}},"limit":5},
         \\ {"table":"docs","semantic_search":"oauth","indexes":["emb"]}]}
     )).?;
     defer a.free(lowered);
+    try std.testing.expect(std.mem.indexOf(u8, lowered, "1.12345678901234567890123456") != null);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, lowered, .{});
     defer parsed.deinit();
     // The natural-language question is the agent's own field, untouched.
