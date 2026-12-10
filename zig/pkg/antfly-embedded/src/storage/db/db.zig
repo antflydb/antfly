@@ -82768,7 +82768,11 @@ test "relational runtime-only and mixed schema epochs survive portable restore" 
         try portable_backup.exportPortable(alloc, source.core.store, &archive);
         var target = try DB.open(alloc, std.mem.span(target_path), .{ .start_index_workers = false });
         defer target.close();
-        try target.importPortableIntoUnpublishedEmpty(alloc, archive.items, doc_identity.default_namespace);
+        const target_namespace: doc_identity.Namespace = if (upgrade)
+            .{ .table_id = 8, .shard_id = 9, .range_id = 10 }
+        else
+            doc_identity.default_namespace;
+        try target.importPortableIntoUnpublishedEmpty(alloc, archive.items, target_namespace);
         const old = (try target.get(alloc, "old")).?;
         defer alloc.free(old);
         try std.testing.expectEqualStrings("{\"id\":\"old\"}", old);
@@ -82776,6 +82780,15 @@ test "relational runtime-only and mixed schema epochs survive portable restore" 
             const new = (try target.get(alloc, "new")).?;
             defer alloc.free(new);
             try std.testing.expectEqualStrings("{\"id\":\"new\"}", new);
+        }
+        var read = try target.core.store.beginReadTxn();
+        defer read.abort();
+        const ordinal = (try doc_identity.lookupOrdinalTxn(alloc, &read, "old")).?;
+        const canonical = doc_identity.canonicalDocIdForNamespace(target_namespace, "old");
+        try std.testing.expectEqual(@as(?doc_identity.DocOrdinal, ordinal), try doc_identity.lookupCanonicalOrdinalTxn(&read, canonical));
+        if (upgrade) {
+            const previous = doc_identity.canonicalDocIdForNamespace(doc_identity.default_namespace, "old");
+            try std.testing.expectEqual(@as(?doc_identity.DocOrdinal, null), try doc_identity.lookupCanonicalOrdinalTxn(&read, previous));
         }
     }
 }

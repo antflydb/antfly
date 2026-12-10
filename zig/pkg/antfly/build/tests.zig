@@ -9001,16 +9001,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const db_restore_managed_tests = b.addTest(.{
         .root_module = db_test_mod,
-        .filters = &.{
+        .filters = selectTestFilters(b, &.{
             "native backup origin",
             "db native snapshot exports self-contained generation",
             "db restore snapshot recreates logical store for durable lsm primary backend",
             "db restore snapshot replays managed chunked dense embeddings",
             "db restore staged pages preserve publication audiences",
             "db embedded restore unbinds server audiences across encrypted Lite write batches",
+            "relational runtime-only and mixed schema epochs survive portable restore",
             "native restore backend configuration is resolved exactly once",
             "native restore filesystem publication rejects non-publishable storage capabilities",
-        },
+        }),
     });
     const run_db_restore_managed_tests = addFilteredTestRunArtifact(b, db_restore_managed_tests);
     const db_restore_managed_step = b.step("antfly-storage-db-restore-managed-test", "Run focused managed native restore DB tests");
