@@ -777,6 +777,13 @@ can migrate with PR #2007.
 | Managed Raft peer and snapshot authorization | The sender proves its enrolled physical root identity at the application layer. Checkpoint offers, grants and receipts support an ML-DSA-87 countersignature. Qualify the activated checkpoint floor, cohort channel establishment, and live and pinned snapshot transfers independently of the TLS server certificate. [Cohort transport](pkg/antfly/src/raft/transport/managed_cohort.zig) · [Snapshot grants](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) |
 | SELinux relabel authorizations | The trusted ingress signs the catalog cut checked at consensus apply. Verify older commands during replay and the current verifier after rotation. [Relabel authorization](pkg/antfly-embedded/src/system_catalog/security_labels.zig) |
 
+The native owner regression exercises empty-target restore with a real
+replacement owner under both the legacy and enrolled restore policies.
+With ML-DSA-87 enrolled, removing the countersignature from the owner's
+receipt leaves activation pending. The original receipt advances
+activation and lets the owner publish the recovered generation.
+[Native owner regression](pkg/antfly/src/data/runtime.zig)
+
 Include off-site backups and key-recovery copies in the same inventory.
 For each retained backup, identify its data-encryption algorithm, wrapping
 provider and key version, and the channel used to send the backup and its
