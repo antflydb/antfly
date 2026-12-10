@@ -504,11 +504,17 @@ from .enrichment_context_query_embeddings import EnrichmentContextQueryEmbedding
 from .enrichment_context_query_exclusion_query import EnrichmentContextQueryExclusionQuery
 from .enrichment_context_query_filter_query import EnrichmentContextQueryFilterQuery
 from .enrichment_context_query_full_text_search import EnrichmentContextQueryFullTextSearch
+from .enrichment_context_query_fusion import EnrichmentContextQueryFusion
+from .enrichment_context_query_graph import EnrichmentContextQueryGraph
 from .enrichment_context_query_graph_queries import EnrichmentContextQueryGraphQueries
 from .enrichment_context_query_merge_config import EnrichmentContextQueryMergeConfig
 from .enrichment_context_query_order_by import EnrichmentContextQueryOrderBy
 from .enrichment_context_query_order_by_order import EnrichmentContextQueryOrderByOrder
+from .enrichment_context_query_post_filter import EnrichmentContextQueryPostFilter
+from .enrichment_context_query_query import EnrichmentContextQueryQuery
+from .enrichment_context_query_rerank_item import EnrichmentContextQueryRerankItem
 from .enrichment_context_query_reranker import EnrichmentContextQueryReranker
+from .enrichment_context_query_retrievers import EnrichmentContextQueryRetrievers
 from .enrichment_context_query_vector import EnrichmentContextQueryVector
 from .enrichment_context_source import EnrichmentContextSource
 from .enrichment_context_source_overflow import EnrichmentContextSourceOverflow
@@ -1362,6 +1368,7 @@ from .ip_range_query import IPRangeQuery
 from .join_clause import JoinClause
 from .join_condition import JoinCondition
 from .join_filters import JoinFilters
+from .join_filters_query import JoinFiltersQuery
 from .join_operator import JoinOperator
 from .join_profile import JoinProfile
 from .join_strategy import JoinStrategy
@@ -2353,6 +2360,9 @@ from .query_retriever import QueryRetriever
 from .query_retriever_filter import QueryRetrieverFilter
 from .query_retriever_traverse import QueryRetrieverTraverse
 from .query_score_details import QueryScoreDetails
+from .query_source_fusion import QuerySourceFusion
+from .query_source_fusion_method import QuerySourceFusionMethod
+from .query_source_fusion_weights import QuerySourceFusionWeights
 from .query_strategy import QueryStrategy
 from .query_string_query import QueryStringQuery
 from .query_table_privacy_findings_response_403 import QueryTablePrivacyFindingsResponse403
@@ -3375,11 +3385,17 @@ __all__ = (
     "EnrichmentContextQueryExclusionQuery",
     "EnrichmentContextQueryFilterQuery",
     "EnrichmentContextQueryFullTextSearch",
+    "EnrichmentContextQueryFusion",
+    "EnrichmentContextQueryGraph",
     "EnrichmentContextQueryGraphQueries",
     "EnrichmentContextQueryMergeConfig",
     "EnrichmentContextQueryOrderBy",
     "EnrichmentContextQueryOrderByOrder",
+    "EnrichmentContextQueryPostFilter",
+    "EnrichmentContextQueryQuery",
     "EnrichmentContextQueryReranker",
+    "EnrichmentContextQueryRerankItem",
+    "EnrichmentContextQueryRetrievers",
     "EnrichmentContextQueryVector",
     "EnrichmentContextSource",
     "EnrichmentContextSourceOverflow",
@@ -4227,6 +4243,7 @@ __all__ = (
     "JoinClause",
     "JoinCondition",
     "JoinFilters",
+    "JoinFiltersQuery",
     "JoinOperator",
     "JoinProfile",
     "JoinStrategy",
@@ -4996,6 +5013,9 @@ __all__ = (
     "QueryRetrieverFilter",
     "QueryRetrieverTraverse",
     "QueryScoreDetails",
+    "QuerySourceFusion",
+    "QuerySourceFusionMethod",
+    "QuerySourceFusionWeights",
     "QueryStrategy",
     "QueryStringQuery",
     "QueryTablePrivacyFindingsResponse403",

@@ -41,6 +41,16 @@ class Dumper(yaml.SafeDumper):
     def increase_indent(self, flow=False, indentless=False):
         return super().increase_indent(flow, False)
 
+    def write_folded(self, text):
+        # YAML preserves breaks in more-indented lines. PyYAML wrapping one
+        # can therefore change a code example, including its string literals.
+        if any(
+            line.startswith(" ") and len(line) + (self.indent or 0) > self.best_width
+            for line in text.splitlines()
+        ):
+            return self.write_literal(text)
+        return super().write_folded(text)
+
     def ignore_aliases(self, data):
         return True
 

@@ -227,6 +227,7 @@ comptime {
     _ = @import("data_raft_projection_wire.zig");
     _ = @import("db_split_vopr.zig");
     _ = @import("antfly_local_sources").storage_db_aggregations;
+    _ = @import("antfly_local_sources").storage_db_aggregation_doc_values;
     _ = @import("antfly_local_sources").storage_db_aggregations_contract;
     _ = @import("antfly_local_sources").storage_db_algebraic_adaptive;
     _ = @import("antfly_local_sources").storage_db_algebraic_algebra;

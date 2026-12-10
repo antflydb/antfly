@@ -1759,6 +1759,8 @@ class AntflyClient:
         self,
         table: str,
         *,
+        text: str | None = None,
+        vector: list[float] | None = None,
         query: dict[str, Any] | None = None,
         retrievers: dict[str, Any] | None = None,
         fusion: dict[str, Any] | None = None,
@@ -1803,6 +1805,11 @@ class AntflyClient:
 
         Args:
             table: Table name
+            text: Shorthand for one text retriever named ``text`` matching every
+                text field. To scope a field, use ``retrievers``.
+            vector: Shorthand for one semantic retriever named ``vector`` over the
+                table's only embeddings index of its dimension. With ``text``, the
+                two lists are fused. To name the index, use ``retrievers``.
             query: Canonical public query AST. With ``retrievers`` it decides
                 membership only.
             retrievers: Named ranked sources (``text``, ``semantic``,
@@ -1816,22 +1823,22 @@ class AntflyClient:
             graph: Named graph operations; replaces ``graph_queries``.
             execution: Execution controls (``timeout_ms``, ``profile``,
                 ``value_verification``).
-            full_text_search: Full-text query object
-            full_text_index: Named full-text index used by the scoring text query
-            semantic_search: Natural-language vector search query
-            embedding_template: Optional multimodal embedding template
-            indexes: Vector index names for semantic search
+            full_text_search: Deprecated v0.4 alias; use ``retrievers`` (``text``) or ``text``.
+            full_text_index: Deprecated v0.4 alias; use a text retriever's ``index``.
+            semantic_search: Deprecated v0.4 alias; use a ``semantic`` retriever.
+            embedding_template: Deprecated v0.4 alias; use a semantic retriever's ``template``.
+            indexes: Deprecated v0.4 alias; name each index in a ``semantic`` retriever.
             hierarchy: Select document hierarchy nodes, such as the units of a source document
             filter_prefix: Key prefix filter
-            filter_query: Structured or full-text filter query
-            exclusion_query: Structured or full-text exclusion query
+            filter_query: Deprecated v0.4 alias; use ``query``.
+            exclusion_query: Deprecated v0.4 alias; use ``query`` with ``bool.must_not``.
             aggregations: Aggregation requests keyed by aggregation name
-            embeddings: Pre-computed embeddings keyed by index name
-            search_effort: Vector recall/latency tradeoff
+            embeddings: Deprecated v0.4 alias; use a semantic retriever's ``vector`` or ``vector``.
+            search_effort: Deprecated v0.4 alias; use a semantic retriever's ``effort``.
             fields: Source fields to include
             limit: Maximum number of hits
             offset: Offset for shallow pagination
-            timeout_ms: Query deadline in milliseconds
+            timeout_ms: Deprecated v0.4 alias; use ``execution`` (``timeout_ms``).
             order_by: Exact sort fields. Returned hit ``_sort`` values can be
                 passed back through ``search_after`` or ``search_before``.
             search_after: Forward cursor tuple copied from the previous page's
@@ -1839,14 +1846,14 @@ class AntflyClient:
             search_before: Backward cursor tuple copied from the current page's
                 first hit ``_sort`` value.
             remote_snapshot: Replay the ordered response snapshot with its cursor.
-            distance_under: Maximum semantic distance
-            distance_over: Minimum semantic distance
-            merge_config: Hybrid merge configuration
+            distance_under: Deprecated v0.4 alias; use a semantic retriever's ``max_distance``.
+            distance_over: Deprecated v0.4 alias; use a semantic retriever's ``min_distance``.
+            merge_config: Deprecated v0.4 alias; use ``fusion``.
             count: Return only total count when true
-            profile: Include execution profile when true
-            reranker: Reranker configuration
-            graph_queries: Named canonical graph operations. Accepts generated graph query models,
-                ``GraphQueries``, or raw mappings.
+            profile: Deprecated v0.4 alias; use ``execution`` (``profile``).
+            reranker: Deprecated v0.4 alias; use ``rerank`` (``model``).
+            graph_queries: Deprecated v0.4 alias; use ``graph``. Accepts generated graph query
+                models, ``GraphQueries``, or raw mappings.
             pruner: Result pruning configuration
             join: Join configuration
             foreign_sources: Query-time foreign source configuration
@@ -1865,6 +1872,8 @@ class AntflyClient:
         body: dict[str, Any] = {}
 
         query_fields = {
+            "text": text,
+            "vector": vector,
             "query": query,
             "retrievers": retrievers,
             "fusion": fusion,
