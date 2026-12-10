@@ -2288,6 +2288,7 @@ from .query_evaluation import QueryEvaluation
 from .query_evaluation_aggregation_scope import QueryEvaluationAggregationScope
 from .query_evaluation_aggregations import QueryEvaluationAggregations
 from .query_evaluation_aggregations_additional_property import QueryEvaluationAggregationsAdditionalProperty
+from .query_evaluation_aggregations_additional_property_scope import QueryEvaluationAggregationsAdditionalPropertyScope
 from .query_evaluation_aggregations_additional_property_type import QueryEvaluationAggregationsAdditionalPropertyType
 from .query_evaluation_compute import QueryEvaluationCompute
 from .query_evaluation_order_by_item import QueryEvaluationOrderByItem
@@ -4929,6 +4930,7 @@ __all__ = (
     "QueryEvaluation",
     "QueryEvaluationAggregations",
     "QueryEvaluationAggregationsAdditionalProperty",
+    "QueryEvaluationAggregationsAdditionalPropertyScope",
     "QueryEvaluationAggregationsAdditionalPropertyType",
     "QueryEvaluationAggregationScope",
     "QueryEvaluationCompute",

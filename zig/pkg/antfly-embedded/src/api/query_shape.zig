@@ -426,12 +426,17 @@ const Lowering = struct {
         var it = aggs_ptr.object.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.* != .object) continue;
+            if (computedPath(entry.value_ptr.*) != null and entry.value_ptr.object.contains("scope")) return error.UnsupportedQueryRequest;
             const from = entry.value_ptr.object.get("from") orelse continue;
             if (from != .string or !std.mem.startsWith(u8, from.string, "$")) return error.InvalidQueryRequest;
             _ = entry.value_ptr.object.orderedRemove("from");
             self.changed = true;
             if (computedPath(entry.value_ptr.*) != null) {
-                if (!std.mem.eql(u8, from.string, "$candidates")) return error.UnsupportedQueryRequest;
+                // Computed values exist for the evaluated candidates; the page
+                // is a subset of them.
+                if (std.mem.eql(u8, from.string, "$hits")) {
+                    try entry.value_ptr.object.put(self.arena, "scope", .{ .string = "hits" });
+                } else if (!std.mem.eql(u8, from.string, "$candidates")) return error.UnsupportedQueryRequest;
                 continue;
             }
             if (std.mem.eql(u8, from.string, "$matches")) continue;
@@ -471,10 +476,12 @@ const Lowering = struct {
         var it = aggs_ptr.object.iterator();
         while (it.next()) |entry| {
             const path = computedPath(entry.value_ptr.*) orelse continue;
-            if (entry.value_ptr.object.count() != 2) return error.UnsupportedQueryRequest;
+            const scope = entry.value_ptr.object.get("scope");
+            if (entry.value_ptr.object.count() != @as(usize, if (scope != null) 3 else 2)) return error.UnsupportedQueryRequest;
             const kind = entry.value_ptr.object.get("type") orelse return error.InvalidQueryRequest;
             var spec = ObjectMap.empty;
             try spec.put(self.arena, "type", kind);
+            if (scope) |value| try spec.put(self.arena, "scope", value);
             var expression = ObjectMap.empty;
             try expression.put(self.arena, "ref", .{ .string = path });
             try spec.put(self.arena, "expression", .{ .object = expression });
@@ -1408,11 +1415,11 @@ test "api query contract shape rejects unknown and unsupported aggregation sourc
         ,
         \\{"aggregations":{"a":{"type":"terms","field":"tag","from":"hits"}}}
     }) |body| try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(alloc, body));
-    // Computed values exist only in the candidate window.
+    // Computed values exist only for the evaluated candidates and the page.
     try std.testing.expectError(error.UnsupportedQueryRequest, lowerAlloc(alloc,
         \\{"rerank":[{"evaluate":{"scope":"candidates","candidate_count":20}}],
         \\ "computed":{"s":{"call":"lower","args":[{"field":"title"}]}},
-        \\ "aggregations":{"a":{"type":"terms","field":"_computed.s","from":"$hits"}}}
+        \\ "aggregations":{"a":{"type":"terms","field":"_computed.s","from":"$fused"}}}
     ));
     // A graph metric retriever has no ranked list to aggregate.
     try std.testing.expectError(error.UnsupportedQueryRequest, lowerAlloc(alloc,

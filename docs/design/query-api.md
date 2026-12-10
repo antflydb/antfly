@@ -778,6 +778,22 @@ Implemented:
   relation with one id-filtered read through the ordinary aggregation engine
   (`query_post_processing.applyRelationAggregations`), so every aggregation type works
   over every relation.
+- One relation namespace. Admission collects every relation a request reads, from
+  aggregations and from `graph` start references, into `SearchRequest.captured_relations`;
+  coordinator fusion and the storage search record exactly those, so a `graph`
+  operation on any shard count starts from `$retrievers.<name>`, `$fused`,
+  `$candidates`, `$hits` or `$graph.<name>` (`distributed_graph.resolveResultRefNodes`
+  reads `relationMembers`). `_computed.<name>` aggregations read `$candidates` or
+  `$hits` (`scope: hits` in the evaluate plan, aggregated over the returned page) and
+  take `min` and `max` as well. Lite's `antfly_db_search_json` accepts `from` and
+  computes every aggregation, ordinary ones over the full match set and relation ones
+  over each relation's members.
+- A query that names an index the table lacks, in a retriever, a `graph` operation, a
+  traversal or a graph metric, fails with 404 `index_not_found` naming the index
+  (`http_server.queryIndexCatalogState`), never a retryable `index_rebuilding`.
+- The CLI takes the stage shape: `--text`, `--semantic`, `--query`, `--fusion`,
+  `--rerank`, `--computed`, `--post-filter` and `--graph`; the older flags keep working
+  and the two shapes don't mix in one command.
 - Foreign PostgreSQL sources take `query` as membership (with `filter_query`) and
   translate the shared typed predicate (`foreign/filter.zig`), so the canonical
   `term`, `terms`, `range`, `exists`, `prefix` and `bool` forms push down as SQL; ranking

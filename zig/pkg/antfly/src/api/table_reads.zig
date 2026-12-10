@@ -26341,12 +26341,17 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("document_text", owned.req.full_text_queries[0].index_name);
             try std.testing.expectEqualStrings("singularity", owned.req.full_text_queries[0].query.match.text);
 
-            var unsupported = named;
-            unsupported[0].name = "$custom_results";
-            try std.testing.expectError(
-                error.UnsupportedQueryRequest,
-                encodeQueryRequest(alloc, .{ .full_text_queries = &unsupported }),
-            );
+            // A retriever's own name travels with its list, since fusion
+            // weights and graph references name it.
+            var retriever = named;
+            retriever[0].name = "keywords";
+            const encoded_retriever = try encodeQueryRequest(alloc, .{ .full_text_queries = &retriever });
+            defer alloc.free(encoded_retriever);
+            var owned_retriever = try query_contract.parsePublicQueryRequest(alloc, null, "files", encoded_retriever);
+            defer owned_retriever.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 1), owned_retriever.req.full_text_queries.len);
+            try std.testing.expectEqualStrings("keywords", owned_retriever.req.full_text_queries[0].name);
+            try std.testing.expectEqualStrings("document_text", owned_retriever.req.full_text_queries[0].index_name);
         }
 
         test "encode query request rejects invalid public phrase geo and ip values" {

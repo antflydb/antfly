@@ -6,6 +6,7 @@ from typing import Any, TypeVar
 from attrs import define as _attrs_define
 
 from ..models.query_dependency_error_code import QueryDependencyErrorCode
+from ..types import UNSET, Unset
 
 T = TypeVar("T", bound="QueryDependencyError")
 
@@ -18,11 +19,13 @@ class QueryDependencyError:
         code (QueryDependencyErrorCode):
         message (str):
         retryable (bool):
+        index (str | Unset): The index the request named that the table does not declare (`index_not_found` only).
     """
 
     code: QueryDependencyErrorCode
     message: str
     retryable: bool
+    index: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         code = self.code.value
@@ -30,6 +33,8 @@ class QueryDependencyError:
         message = self.message
 
         retryable = self.retryable
+
+        index = self.index
 
         field_dict: dict[str, Any] = {}
 
@@ -40,6 +45,8 @@ class QueryDependencyError:
                 "retryable": retryable,
             }
         )
+        if index is not UNSET:
+            field_dict["index"] = index
 
         return field_dict
 
@@ -52,10 +59,13 @@ class QueryDependencyError:
 
         retryable = d.pop("retryable")
 
+        index = d.pop("index", UNSET)
+
         query_dependency_error = cls(
             code=code,
             message=message,
             retryable=retryable,
+            index=index,
         )
 
         return query_dependency_error

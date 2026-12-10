@@ -1055,6 +1055,14 @@ test {
     _ = @import("../storage/db/graph_endpoint_resolutions.zig");
 }
 
+/// Rewrites every threshold spelled `from` in a typed scorer (its condition
+/// strings and decision cutoffs alike) to `to`.
+fn replaceScorerThresholds(a: std.mem.Allocator, scorer: *std.json.Value, from: []const u8, to: []const u8) !void {
+    const encoded = try std.json.Stringify.valueAlloc(a, scorer.*, .{});
+    const replaced = try std.mem.replaceOwned(u8, a, encoded, from, to);
+    scorer.* = try std.json.parseFromSliceLeaky(std.json.Value, a, replaced, .{ .allocate = .alloc_always });
+}
+
 test "capi Lite promotion resolves ANN and explicit aliases through stored entity tables" {
     const api = @import("db.zig");
     const a = std.testing.allocator;
@@ -1092,7 +1100,7 @@ test "capi Lite promotion resolves ANN and explicit aliases through stored entit
     try entities.addEnrichment(.{ .name = "entity_names", .kind = .embedding, .field = "canonical_name", .vector_space = "names", .expected_dims = 3 });
     try entities.reconfigureEnrichmentRuntime(.{ .enable_without_producers = true, .dense_embedder = .{ .ptr = &embed_context, .dense_embed_fn = Embedder.embed, .cache_revision_fn = Embedder.revision } });
     const config =
-        \\{"name":"knowledge","type":"graph","source":{"artifact":"kg","format":"extraction_graph","mention_edge_type":"mentions"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"kg"},"content_type":"application/json"},"edge_types":[{"name":"mentions"}],"resolvers":[{"name":"concepts","table":"entities","source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ slug _entity.text }}","candidate_search":"ann","candidate_ann_index":"names","candidate_limit":1,"name_embedding":"mention_names","name_embedding_dims":3,"scorer_json":"{\"comparisons\":[{\"name\":\"embedding\",\"left\":\"name_embedding\",\"right\":\"canonical_embedding\",\"levels\":[{\"when\":\"cosine > 0.9\",\"weight\":8.0},{\"else\":true,\"weight\":-6.0}]}],\"combine\":{\"bias\":-3.0},\"decision\":{\"match\":0.9}}","config_generation":1}]}
+        \\{"name":"knowledge","type":"graph","source":{"artifact":"kg","format":"extraction_graph","mention_edge_type":"mentions"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"kg"},"content_type":"application/json"},"edge_types":[{"name":"mentions"}],"resolvers":[{"name":"concepts","table":"entities","source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ slug _entity.text }}","candidate_search":"ann","candidate_ann_index":"names","candidate_limit":1,"name_embedding":"mention_names","name_embedding_dims":3,"config_generation":1,"scorer":{"comparisons":[{"name":"embedding","left":"name_embedding","right":"canonical_embedding","levels":[{"when":"cosine > 0.9","weight":8.0},{"else":true,"weight":-6.0}]}],"combine":{"bias":-3.0},"decision":{"match":0.9}}}]}
     ;
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(id, .fromSlice(config)));
     const fake_embedder: @import("../storage/db/enrichment/embedder.zig").DenseEmbedder = .{ .ptr = &embed_context, .dense_embed_fn = Embedder.embed, .cache_revision_fn = Embedder.revision };
@@ -1217,10 +1225,8 @@ test "capi Lite promotion resolves ANN and explicit aliases through stored entit
     var updated = try std.json.parseFromSlice(std.json.Value, a, config, .{});
     defer updated.deinit();
     try updated.value.object.put(a, "name", .{ .string = "knowledge_updated" });
-    const scorer_value = updated.value.object.get("resolvers").?.array.items[0].object.getPtr("scorer_json").?;
-    const scorer = try std.mem.replaceOwned(u8, a, scorer_value.string, "0.9", "0.8");
-    defer a.free(scorer);
-    scorer_value.* = .{ .string = scorer };
+    const scorer_value = updated.value.object.getPtr("resolvers").?.array.items[0].object.getPtr("scorer").?;
+    try replaceScorerThresholds(updated.arena.allocator(), scorer_value, "0.9", "0.8");
     const new_config = try std.json.Stringify.valueAlloc(a, updated.value, .{});
     defer a.free(new_config);
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(id, .fromSlice(new_config)));
@@ -1301,9 +1307,7 @@ test "capi Lite promotion resolves ANN and explicit aliases through stored entit
     reopened_entities.setResolutionEmbedder(fake_embedder);
     const before_reopen_replay = embed_context.mention_calls;
     try updated.value.object.put(a, "name", .{ .string = "knowledge_restored" });
-    const restored_scorer = try std.mem.replaceOwned(u8, a, scorer, "0.8", "0.7");
-    defer a.free(restored_scorer);
-    scorer_value.* = .{ .string = restored_scorer };
+    try replaceScorerThresholds(updated.arena.allocator(), scorer_value, "0.8", "0.7");
     const restored_config = try std.json.Stringify.valueAlloc(a, updated.value, .{});
     defer a.free(restored_config);
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(reopened_id, .fromSlice(restored_config)));
@@ -1361,7 +1365,7 @@ test "capi Lite models_dir loads a real extractor for graph enrichment" {
     defer api.antfly_db_close(id);
     try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_create_table_json(id, .fromSlice("entities"), .fromSlice("{}")));
     const config =
-        \\{"name":"knowledge","type":"graph","source":{"artifact":"kg","format":"extraction_graph","mention_edge_type":"mentions"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"body"},"content_type":"application/json","producer_json":{"type":"extractor","config":{"provider":"antfly","model":"explicit-base","schema":{"entities":["company","person","product","location"]}}}},"resolvers":[{"name":"concepts","table":"entities","source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ uslug _entity.text }}","config_generation":1}],"edge_types":[{"name":"mentions"}],"metrics":{"ppr":{"kind":"pagerank","enabled":true}}}
+        \\{"name":"knowledge","type":"graph","source":{"artifact":"kg","format":"extraction_graph","mention_edge_type":"mentions"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"body"},"content_type":"application/json","producer":{"type":"extractor","config":{"provider":"antfly","model":"explicit-base","schema":{"entities":["company","person","product","location"]}}}},"resolvers":[{"name":"concepts","table":"entities","source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ uslug _entity.text }}","config_generation":1}],"edge_types":[{"name":"mentions"}],"metrics":{"ppr":{"kind":"pagerank","enabled":true}}}
     ;
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(id, .fromSlice(config)));
     try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_create_table_json(id, .fromSlice("queries"), .fromSlice("{}")));
@@ -1913,7 +1917,7 @@ fn testNativeTextQueryConcurrentCommit(change_config: bool, adjudication_mode: b
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_create_with_options(path, &options, &writer));
     defer api.antfly_db_close(writer);
     const config =
-        \\{"name":"knowledge","type":"graph","source":{"artifact":"kg","format":"extraction_graph","mention_edge_type":"mentions"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"body"},"content_type":"application/json","producer_json":{"type":"extractor","config":{"provider":"antfly","model":"test-extractor","schema":{"entities":["company"]}}}},"edge_types":[{"name":"mentions"}],"resolvers":[{"name":"concepts","table":"default","promote":false,"source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ uslug _entity.text }}","config_generation":1}]}
+        \\{"name":"knowledge","type":"graph","source":{"artifact":"kg","format":"extraction_graph","mention_edge_type":"mentions"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"body"},"content_type":"application/json","producer":{"type":"extractor","config":{"provider":"antfly","model":"test-extractor","schema":{"entities":["company"]}}}},"edge_types":[{"name":"mentions"}],"resolvers":[{"name":"concepts","table":"default","promote":false,"source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ uslug _entity.text }}","config_generation":1}]}
     ;
     const admitted_config = if (adjudication_mode) blk: {
         var arena = std.heap.ArenaAllocator.init(a);
