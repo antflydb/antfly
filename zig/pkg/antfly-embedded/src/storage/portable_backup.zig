@@ -3410,18 +3410,22 @@ pub fn validateCompleteDatabaseImageAlloc(alloc: Allocator, store: *DocStore) !v
 }
 
 pub fn validateCompleteDatabaseImageWithCohort(alloc: Allocator, store: *DocStore, cohort: ?CohortProof) !void {
+    _ = try validateCompleteDatabaseImageCanonicalCoverage(alloc, store, cohort);
+}
+
+pub fn validateCompleteDatabaseImageCanonicalCoverage(alloc: Allocator, store: *DocStore, cohort: ?CohortProof) !bool {
     return validateCompleteDatabaseImageWithProofs(alloc, store, cohort, null, false);
 }
 pub fn validateCompleteSourceCopyImage(alloc: Allocator, store: *DocStore, proof: SourceCopyProof) !void {
-    return validateCompleteDatabaseImageWithProofs(alloc, store, null, proof, false);
+    _ = try validateCompleteDatabaseImageWithProofs(alloc, store, null, proof, false);
 }
 /// Complete embedded images retain all local constraint owners and namespace
 /// identities together. They need no table-transfer proof, but must pass the
 /// same primary identity coverage and public/compiled schema checks.
 pub fn validateCompleteEmbeddedDatabaseImageAlloc(alloc: Allocator, store: *DocStore) !void {
-    return validateCompleteDatabaseImageWithProofs(alloc, store, null, null, true);
+    _ = try validateCompleteDatabaseImageWithProofs(alloc, store, null, null, true);
 }
-fn validateCompleteDatabaseImageWithProofs(alloc: Allocator, store: *DocStore, cohort: ?CohortProof, source_copy: ?SourceCopyProof, embedded_database: bool) !void {
+fn validateCompleteDatabaseImageWithProofs(alloc: Allocator, store: *DocStore, cohort: ?CohortProof, source_copy: ?SourceCopyProof, embedded_database: bool) !bool {
     const raw_source = store.get(alloc, source_copy_proof_key) catch |err| switch (err) {
         error.NotFound => null,
         else => return err,
@@ -3438,7 +3442,7 @@ fn validateCompleteDatabaseImageWithProofs(alloc: Allocator, store: *DocStore, c
     if (cohort) |proof| {
         if (!std.mem.eql(u8, raw_proof orelse return error.BackupIntegrityFailure, &try proof.encode())) return error.BackupIntegrityFailure;
     } else if (raw_proof != null) return error.CoordinatedConstraintPortableBackupUnsupported;
-    try doc_identity.validatePrimaryDocumentCoverageAlloc(alloc, store);
+    const canonical_complete = try doc_identity.validatePrimaryDocumentCanonicalCoverageAlloc(alloc, store);
 
     const runtime_schema = try storage_schema.loadSchema(store, alloc);
     defer if (runtime_schema) |schema| storage_schema.freeSchema(alloc, schema);
@@ -3474,6 +3478,7 @@ fn validateCompleteDatabaseImageWithProofs(alloc: Allocator, store: *DocStore, c
             if (!schemas_match) return error.InvalidBackupRequest;
         }
     }
+    return canonical_complete;
 }
 
 /// Visits the verified logical portable blocks of either AFB1 or AFB2. This is
@@ -6689,6 +6694,31 @@ test "complete relational database image requires its public schema contract" {
     try std.testing.expectError(error.InvalidBackupRequest, validateCompleteDatabaseImageAlloc(alloc, &store));
     try store.put("\x00\x00__metadata__:schema_json", schema_json);
     try validateCompleteDatabaseImageAlloc(alloc, &store);
+}
+
+test "portable complete image validation reports legacy canonical map gaps" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try openTestStore(alloc, &tmp);
+    defer store.close();
+
+    const doc_id = "portable-document";
+    const namespace: doc_identity.Namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 11 };
+    const key = try internal_keys.documentKeyAlloc(alloc, doc_id);
+    defer alloc.free(key);
+    try store.put(key, "{\"body\":\"portable\"}");
+    var writes = std.ArrayListUnmanaged(KVPair).empty;
+    defer freeAllocatedKVPairs(alloc, &writes);
+    try doc_identity.appendBatchIdentityMetadataForNamespaceAlloc(alloc, &store, namespace, 1, &writes, &.{doc_id}, &.{}, null);
+    try store.putBatch(writes.items, &.{});
+
+    try std.testing.expect(try validateCompleteDatabaseImageCanonicalCoverage(alloc, &store, null));
+    const canonical = internal_keys.identityCanonicalToOrdinalKey(doc_identity.canonicalDocIdForNamespace(namespace, doc_id));
+    try store.delete(&canonical);
+    try std.testing.expect(!try validateCompleteDatabaseImageCanonicalCoverage(alloc, &store, null));
+    try store.delete(key);
+    try std.testing.expectError(error.InvalidDocIdentity, validateCompleteDatabaseImageCanonicalCoverage(alloc, &store, null));
 }
 
 test "portable backup refuses retained retirement and topology authority without a catalog" {

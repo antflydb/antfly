@@ -51539,6 +51539,21 @@ pub const DB = struct {
         try self.core.loadIndexesForRestore();
     }
 
+    fn finishPortableImportLocked(
+        self: *DB,
+        alloc: Allocator,
+        target_identity: doc_identity.Namespace,
+        cohort: ?portable_backup.CohortProof,
+    ) !void {
+        const canonical_complete = portable_backup.validateCompleteDatabaseImageCanonicalCoverage(alloc, self.core.store, cohort) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidBackupRequest,
+        };
+        if (!canonical_complete or !try doc_identity.canReuseValidatedNamespace(self.core.store, target_identity))
+            try doc_identity.reassignNamespaceAlloc(alloc, self.core.store, target_identity);
+        try self.refreshPortableImportedGenerationLocked(target_identity);
+    }
+
     /// Imports directly into a disposable, unpublished DB generation. Portable
     /// blocks are already bounded to small store transactions, so this avoids
     /// both an archive-sized pending transaction and an equally large scratch
@@ -51560,12 +51575,7 @@ pub const DB = struct {
             .unpublished_staging = true,
             .detach_uncoordinated_cohort = true,
         });
-        portable_backup.validateCompleteDatabaseImageAlloc(alloc, self.core.store) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidBackupRequest,
-        };
-        try doc_identity.reassignNamespaceAlloc(alloc, self.core.store, target_identity);
-        try self.refreshPortableImportedGenerationLocked(target_identity);
+        try self.finishPortableImportLocked(alloc, target_identity, null);
     }
 
     /// Imports the primary image of a complete embedded database namespace.
@@ -53068,12 +53078,7 @@ pub const DB = struct {
             var reader = @import("../backup_codec.zig").FileReader.initEncrypted(source);
             try portable_backup.importUnpublishedPortableReader(alloc, self.core.store, &reader, opts);
         } else try portable_backup.importPortableFileWithOptions(alloc, self.core.store, io, file, file_size, opts);
-        portable_backup.validateCompleteDatabaseImageWithCohort(alloc, self.core.store, cohort) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidBackupRequest,
-        };
-        try doc_identity.reassignNamespaceAlloc(alloc, self.core.store, target_identity);
-        try self.refreshPortableImportedGenerationLocked(target_identity);
+        try self.finishPortableImportLocked(alloc, target_identity, cohort);
     }
 
     /// Atomically adopts a prepared portable generation into a pristine live

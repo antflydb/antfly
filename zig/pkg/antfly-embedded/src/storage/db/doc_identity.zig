@@ -574,21 +574,7 @@ pub fn reassignNamespaceWithMetadataAlloc(
         try @import("artifact_reconcile_intent.zig").requireAbsent(&read);
     }
     const canonical_complete = try validateStoreCanonicalCoverageAlloc(alloc, store);
-    if (canonical_complete and metadata.len == 0) {
-        var read = try store.beginReadTxn();
-        defer read.abort();
-        try @import("artifact_reconcile_intent.zig").requireAbsent(&read);
-        var encoded: [24]u8 = undefined;
-        encodeNamespace(&encoded, namespace);
-        const current = read.get(&internal_keys.identity_namespace_key) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        // Leave the validated mappings and pages in place on an identity-
-        // preserving import. Legacy encodings and missing canonical mappings
-        // still use the normal repair transaction.
-        if (current) |raw| if (std.mem.eql(u8, raw, &encoded)) return;
-    }
+    if (canonical_complete and metadata.len == 0 and try canReuseValidatedNamespace(store, namespace)) return;
 
     var ordinal_rows = OrdinalDocRows{};
     defer ordinal_rows.deinit(alloc);
@@ -617,6 +603,21 @@ pub fn reassignNamespaceWithMetadataAlloc(
         try txn.commit();
     }
     try validateStoreAlloc(alloc, store);
+}
+
+/// Check the remaining reuse conditions after validating every canonical
+/// mapping. The caller must exclude writes between validation and this check.
+pub fn canReuseValidatedNamespace(store: *docstore_mod.DocStore, namespace: Namespace) !bool {
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    try @import("artifact_reconcile_intent.zig").requireAbsent(&read);
+    var encoded: [24]u8 = undefined;
+    encodeNamespace(&encoded, namespace);
+    const current = read.get(&internal_keys.identity_namespace_key) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    return std.mem.eql(u8, current, &encoded);
 }
 
 /// Canonical durable namespace bytes, shared by identity initialization and
@@ -1425,7 +1426,13 @@ fn validateStoreCanonicalCoverageAlloc(alloc: Allocator, store: *docstore_mod.Do
 /// for admitting a complete portable DB image rather than an identity-only
 /// repair batch.
 pub fn validatePrimaryDocumentCoverageAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void {
-    try validateStoreAlloc(alloc, store);
+    _ = try validatePrimaryDocumentCanonicalCoverageAlloc(alloc, store);
+}
+
+/// A valid image can have legacy gaps in its reverse canonical mappings.
+/// Return whether those mappings are complete as part of the same scan.
+pub fn validatePrimaryDocumentCanonicalCoverageAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !bool {
+    const canonical_complete = try validateStoreCanonicalCoverageAlloc(alloc, store);
     const identity_stats = try fullStatsFromStore(store);
 
     var txn = try store.beginProbeTxn();
@@ -1451,6 +1458,7 @@ pub fn validatePrimaryDocumentCoverageAlloc(alloc: Allocator, store: *docstore_m
     const upper = [_]u8{internal_keys.user_namespace + 1};
     try store.scanWithContext(lower[0..], upper[0..], .{}, &coverage, Coverage.visit);
     if (coverage.live_documents != identity_stats.live_ordinals) return error.InvalidDocIdentity;
+    return canonical_complete;
 }
 
 fn validateLiveDirectoryAlloc(alloc: Allocator, store: *docstore_mod.DocStore, txn: *docstore_mod.DocStore.Txn) !void {
