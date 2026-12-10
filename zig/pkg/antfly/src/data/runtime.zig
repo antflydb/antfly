@@ -5740,8 +5740,8 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     request.placement.plan[0] ^= 1;
     try std.testing.expectError(error.InvalidNativePrimaryReadiness, ranges.attestNativeMount(node, authority, a, request));
 
-    const drain_request: native_birth.Retirement.DrainRequest = .{ .publication = route.publication, .target = retirement_scope.point.endpoints[0].target };
-    try std.testing.expectError(error.StorageOwnerAdmissionPending, DataServer.drainNativePrimary(&ranges, source, a, authority, drain_request.target, drain_request, .{}));
+    const drain_request: native_birth.Retirement.DrainRequest = .{ .publication = route.publication, .target = retirement_scope.point.endpoints[0].target, .nonce = @splat(9) };
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, DataServer.drainNativePrimary(&ranges, source, a, authority, drain_request.target, drain_request, pq.key_id, .{}));
     var local_record: native_birth.Retirement.FencedRange = .{
         .table_id = route.publication.table_id,
         .data_group = group,
@@ -5750,12 +5750,12 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     };
     fixture.drain_scope = .{ .authority = authority, .request = drain_request, .ranges = (&local_record)[0..1] };
     local_record.fence.index += 1;
-    try std.testing.expectError(error.CatalogGenerationChanged, DataServer.drainNativePrimary(&ranges, source, a, authority, drain_request.target, drain_request, .{}));
+    try std.testing.expectError(error.CatalogGenerationChanged, DataServer.drainNativePrimary(&ranges, source, a, authority, drain_request.target, drain_request, pq.key_id, .{}));
     try std.testing.expect(ranges.nativePlanDigest(group) != null);
     local_record.fence = fenced;
     fixture.writer_retired = true;
 
-    var draining = try io.concurrent(DataServer.drainNativePrimary, .{ &ranges, source, a, authority, drain_request.target, drain_request, .{} });
+    var draining = try io.concurrent(DataServer.drainNativePrimary, .{ &ranges, source, a, authority, drain_request.target, drain_request, pq.key_id, .{} });
     var awaiting = true;
     defer if (awaiting) {
         if (pinned) {
@@ -5773,8 +5773,9 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     pinned = false;
     ranges.releaseNativeMount(owner);
     awaiting = false;
-    try std.testing.expectEqual(@as(u32, 1), try draining.await(io));
-    try std.testing.expectEqual(@as(u32, 1), try DataServer.drainNativePrimary(&ranges, source, a, authority, drain_request.target, drain_request, .{}));
+    const drained_message = try draining.await(io);
+    try std.testing.expectEqual(fixture.drain_scope.?.message(pq.key_id), drained_message);
+    try std.testing.expectEqual(drained_message, try DataServer.drainNativePrimary(&ranges, source, a, authority, drain_request.target, drain_request, pq.key_id, .{}));
 
     try sweep.refresh(a, io, node);
     try std.testing.expectEqualSlices(u64, &.{group}, sweep.candidates.items);
@@ -11600,23 +11601,29 @@ pub const DataServer = struct {
         return scope.point.mounted;
     }
 
-    fn nativePrimaryRetirementDrainOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../metadata/native_primary_birth.zig").Retirement.DrainRequest, context: antfly.public_api.operation.RequestContext) !u32 {
+    fn nativePrimaryRetirementDrainOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../metadata/native_primary_birth.zig").Retirement.DrainRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").Receipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
         const setup = try self.managedReplicaSetup();
         try self.native_primary_control.lock(setup.io);
         defer self.native_primary_control.unlock(setup.io);
-        var identity = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, setup.io, setup.node.replica_root_dir);
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        const birth = @import("../metadata/native_primary_birth.zig");
+        const readiness = @import("../metadata/native_primary_readiness.zig");
+        var identity = try signing.load(a, setup.io, setup.node.replica_root_dir);
         defer std.crypto.secureZero(u8, &identity.seed);
-        return drainNativePrimary(ranges, self.status_source, a, setup.authority, .{
+        var pq = (try signing.loadPqIdentity(a, setup.io, setup.node.replica_root_dir, identity.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        const message = try drainNativePrimary(ranges, self.status_source, a, setup.authority, .{
             .node_id = setup.node.node_id,
             .store_id = setup.node.store_id,
             .root_incarnation = identity.root_incarnation,
-        }, request, context);
+        }, request, pq.key_id, context);
+        return readiness.Receipt.sign(setup.node.node_id, identity, &pq, message, birth.Retirement.drain_context);
     }
 
     /// The caller holds the same control lock that serializes native mounts.
-    fn drainNativePrimary(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, local: @import("../metadata/native_primary_birth.zig").Target, request: @import("../metadata/native_primary_birth.zig").Retirement.DrainRequest, context: antfly.public_api.operation.RequestContext) !u32 {
+    fn drainNativePrimary(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, authority: @import("managed_replica.zig").Authority, local: @import("../metadata/native_primary_birth.zig").Target, request: @import("../metadata/native_primary_birth.zig").Retirement.DrainRequest, pq_key_id: [32]u8, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").Digest {
         const birth = @import("../metadata/native_primary_birth.zig");
         try request.validate();
         if (!std.meta.eql(local, request.target)) return error.StoreRootEnrollmentChanged;
@@ -11640,7 +11647,7 @@ pub const DataServer = struct {
             try context.ensureActive();
             try ranges.drainNative(authority, record);
         }
-        return @intCast(scope.ranges.len);
+        return scope.message(pq_key_id);
     }
 
     fn nativePrimaryRetirementFenceOperation(ptr: *anyopaque, a: std.mem.Allocator, proof: @import("../metadata/native_primary_readiness.zig").RetirementSupport, context: antfly.public_api.operation.RequestContext) !?@import("../metadata/native_primary_readiness.zig").RetirementFenceReceipt {

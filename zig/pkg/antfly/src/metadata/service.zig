@@ -5679,6 +5679,56 @@ pub fn advanceNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, in
     return store.nativePrimaryRetirementProgressJson(a, group, publication) catch return error.MetadataMutationOutcomeUnknown;
 }
 
+/// Ask every physical owner to close the exact assignment selected by
+/// metadata. Return unresolved roots so the caller can retry independently
+/// of range fencing. A drain reply counts only after enrollment verification.
+pub fn drainNativePrimaryTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) ![]u8 {
+    if (!input.setting_admin) return error.Forbidden;
+    const birth = @import("native_primary_birth.zig");
+    const coordinator = @import("managed_cohort_coordinator.zig");
+    const context = try coordinator.setupDeadline(input);
+    try publication.validate();
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const group = service.metadata_group_id;
+    const bytes = try store.nativePrimaryDrainEndpointsJson(a, group, publication);
+    defer a.free(bytes);
+    if (bytes.len > birth.max_cut_bytes) return error.CatalogCommandTooLarge;
+    const endpoints = try std.json.parseFromSlice([]const birth.PointRoute.Endpoint, a, bytes, .{});
+    defer endpoints.deinit();
+    if (endpoints.value.len == 0) return error.InvalidCatalogRecord;
+
+    var local: ?CohortHttp = null;
+    defer if (local) |*executor| executor.deinit();
+    const transport: coordinator.ReplicaTransport = .{
+        .executor = try managedCohortHttpExecutor(service, &local),
+        .secret = service.internal_service_secret,
+        .issuer = service.internal_service_issuer,
+    };
+    var nonce: [32]u8 = undefined;
+    try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
+    const pending = try a.alloc(birth.Target, endpoints.value.len);
+    defer a.free(pending);
+    var remaining: usize = 0;
+    for (endpoints.value) |endpoint| {
+        const verified = verified: {
+            const uri = endpoint.api_url orelse break :verified false;
+            context.ensureActive() catch break :verified false;
+            const request: birth.Retirement.DrainRequest = .{ .publication = publication, .target = endpoint.target, .nonce = nonce };
+            context.markSQLSubmission();
+            const receipt = transport.drainNativePrimary(a, context, uri, request) catch break :verified false;
+            service.ensureLinearizableReadWithContext(context) catch break :verified false;
+            store.verifyNativePrimaryDrainProof(a, group, .{ .request = request, .receipt = receipt }) catch break :verified false;
+            break :verified true;
+        };
+        if (!verified) {
+            pending[remaining] = endpoint.target;
+            remaining += 1;
+        }
+    }
+    return std.json.Stringify.valueAlloc(a, birth.Retirement.DrainProgress{ .publication = publication, .pending_targets = pending[0..remaining] }, .{});
+}
+
 test "native primary preparation coordinator requires setting authority" {
     var service: MetadataService = undefined;
     try std.testing.expectError(error.Forbidden, advanceNativePrimaryTable(&service, std.testing.allocator, .{}, 7));
@@ -5690,6 +5740,7 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expectError(error.Forbidden, beginNativePrimaryRetirement(&service, std.testing.allocator, .{}, undefined));
     try std.testing.expectError(error.Forbidden, fenceNativePrimaryRange(&service, std.testing.allocator, .{}, 31));
     try std.testing.expectError(error.Forbidden, advanceNativePrimaryRetirement(&service, std.testing.allocator, .{}, undefined));
+    try std.testing.expectError(error.Forbidden, drainNativePrimaryTable(&service, std.testing.allocator, .{}, undefined));
     const request: @import("native_primary_birth.zig").CreateRequest = .{
         .name = "encrypted-docs",
         .definition = .{ .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(41) } }, .num_shards = 2 },

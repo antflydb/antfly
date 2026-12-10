@@ -5005,12 +5005,12 @@ pub const AntflyApiHandler = struct {
         };
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary drain request");
-        const count = port.drain(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+        const receipt = port.drain(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
             error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
             error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
         };
-        return ctx.json(.{ .ranges = count });
+        return ctx.json(receipt);
     }
 
     fn internalNativePrimaryRetirementFence(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {

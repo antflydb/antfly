@@ -3456,8 +3456,13 @@ requires metadata protocol floor 297, checks that whole-table cut and
 closes only the ranges assigned to the requested physical store root. Removal stops admission and waits for
 in-flight owner borrowers. Metadata stops supplying mount and preparation
 cuts once a range has a durable fence record, so startup cannot remount
-its retained files. Public DROP still needs to coordinate these drains
-and release the name before reclaiming storage.
+its retained files. The private table coordinator sends one request per
+physical store root. A store signs the exact fence records it drained
+and the request challenge with Ed25519 and ML-DSA-87. Metadata verifies
+both signatures against the current enrollment and reports stores still
+pending. This operation observes drain acknowledgements for the current
+request. Public DROP still needs durable drain completion, name release
+and storage reclamation.
 Public backup and restore integration, cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 

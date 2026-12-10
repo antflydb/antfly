@@ -275,15 +275,19 @@ pub const Retirement = struct {
         }
     };
 
+    pub const drain_context = "antfly/native-primary-retirement/drain/v1";
+
     pub const DrainRequest = struct {
         publication: Publication,
         target: Target,
+        nonce: [32]u8,
 
         pub const max_encoded_bytes = 1536;
 
         pub fn validate(self: DrainRequest) !void {
             try self.publication.validate();
             try validateTargets(&.{self.target}, 1);
+            if (std.mem.allEqual(u8, &self.nonce, 0)) return error.InvalidNativePrimaryReadiness;
         }
     };
 
@@ -293,11 +297,41 @@ pub const Retirement = struct {
         ranges: []const FencedRange,
 
         pub const max_encoded_bytes = 1536 + 640 * protocol.max_initial_ranges;
+
+        /// Bind the receipt to this physical root and the exact ordered set
+        /// of durable fence records selected by metadata for that root.
+        pub fn message(self: DrainScope, pq_key_id: [32]u8) readiness.Digest {
+            var hash = Sha384.init(.{});
+            hash.update(drain_context ++ "\x00");
+            hash.update(&Retirement.intent(self.authority, self.request.publication));
+            const target = self.request.target;
+            var fixed: [40]u8 = undefined;
+            std.mem.writeInt(u64, fixed[0..8], target.node_id, .big);
+            std.mem.writeInt(u64, fixed[8..16], target.store_id, .big);
+            std.mem.writeInt(u128, fixed[16..32], target.root_incarnation, .big);
+            std.mem.writeInt(u64, fixed[32..40], @intCast(self.ranges.len), .big);
+            hash.update(&fixed);
+            hash.update(&self.request.nonce);
+            hash.update(&pq_key_id);
+            for (self.ranges) |record| hash.update(&record.encode());
+            return hash.finalResult();
+        }
+    };
+
+    pub const DrainProof = struct {
+        request: DrainRequest,
+        receipt: readiness.Receipt,
+    };
+
+    pub const DrainProgress = struct {
+        publication: Publication,
+        pending_targets: []const Target,
+        pub const max_encoded_bytes = max_cut_bytes;
     };
 
     pub const DrainPort = struct {
         ptr: *anyopaque,
-        drain: *const fn (*anyopaque, std.mem.Allocator, DrainRequest, @import("antfly_local_sources").api_operation.RequestContext) anyerror!u32,
+        drain: *const fn (*anyopaque, std.mem.Allocator, DrainRequest, @import("antfly_local_sources").api_operation.RequestContext) anyerror!readiness.Receipt,
     };
 
     pub const Progress = struct {

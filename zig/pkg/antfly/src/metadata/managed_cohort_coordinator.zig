@@ -182,6 +182,12 @@ pub const ReplicaTransport = struct {
         return self.post(a, context, api_url, routes.native_primary_retirement_fence, proof, ?wire.RetirementFenceReceipt, 1024, wire.prepare_timeout_ms);
     }
 
+    pub fn drainNativePrimary(self: ReplicaTransport, a: A, context: Context, api_url: []const u8, request: @import("native_primary_birth.zig").Retirement.DrainRequest) !@import("native_primary_readiness.zig").Receipt {
+        const wire = @import("native_primary_readiness.zig");
+        try request.validate();
+        return self.post(a, context, api_url, routes.native_primary_retirement_drain, request, wire.Receipt, wire.max_receipt_bytes, wire.prepare_timeout_ms);
+    }
+
     fn post(self: ReplicaTransport, a: A, context: Context, api_url: []const u8, path: []const u8, payload: anytype, comptime Response: type, limit: usize, timeout_ms: u32) !Response {
         const secret = self.secret orelse return error.SettingAuthorityUnavailable;
         const issuer = self.issuer orelse return error.SettingAuthorityUnavailable;

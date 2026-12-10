@@ -256,6 +256,7 @@ pub const Call = union(enum) {
     verify_native_primary_retirement_support: @import("../metadata/native_primary_readiness.zig").RetirementSupport,
     fence_native_primary_range: u64,
     advance_native_primary_retirement: @import("../metadata/native_primary_birth.zig").Publication,
+    drain_native_primary_table: @import("../metadata/native_primary_birth.zig").Publication,
     prepare_native_primary_create: @import("../metadata/native_primary_birth.zig").CreateRequest,
     managed_file_provision_ticket: @import("../metadata/managed_table_file.zig").TicketRequest,
     managed_file_work_page: @import("../metadata/managed_table_file.zig").WorkRequest,
@@ -456,7 +457,7 @@ pub const Call = union(enum) {
     pub fn requiresAdministrativeGrant(self: @This()) bool {
         return switch (self) {
             .managed_table_file => |command| command == .reserve,
-            .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement => true,
+            .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table => true,
             .reserve_managed_table, .admit_managed_replica_cohort, .assemble_managed_replica_cohort, .reserve_managed_cohort_files, .advance_managed_table, .managed_table_readiness, .managed_table_enrollment_status, .seal_managed_table, .managed_table_point_route, .advance_managed_table_grants, .publish_managed_table => true,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack => true,
             .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => true,
@@ -542,7 +543,7 @@ pub const Call = union(enum) {
     pub fn tracksSQLSubmission(self: @This()) bool {
         return switch (self) {
             .restore_coordinator_apply, .restore_coordinator_ack, .backup_cohort_write, .sql_graph_preparation_admit => true,
-            .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement => true,
+            .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy, .prepare_native_primary_create, .prepare_native_primary_mounts, .publish_native_primary_routes, .begin_native_primary_retirement, .fence_native_primary_range, .advance_native_primary_retirement, .drain_native_primary_table => true,
             .managed_table_file => |command| command == .acknowledge,
             .query_population_job => true,
             .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => true,

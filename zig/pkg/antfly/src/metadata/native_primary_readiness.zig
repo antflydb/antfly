@@ -148,15 +148,7 @@ pub const Plan = struct {
         if (store_id != member.store_id or root.root_incarnation != member.root_incarnation or pq.root_incarnation != member.root_incarnation or
             !std.crypto.timing_safe.eql([32]u8, root.public_key, member.public_key)) return error.InvalidNativePrimaryReadiness;
         const msg = self.message(node_id, pq.key_id, purpose);
-        const raw = try pq.sign(&msg, purpose.signatureContext());
-        var receipt: Receipt = .{
-            .node_id = node_id,
-            .pq_key_id = pq.key_id,
-            .ed25519 = try root.sign(&msg),
-            .mldsa87 = undefined,
-        };
-        _ = Base64.Encoder.encode(&receipt.mldsa87, &raw);
-        return receipt;
+        return Receipt.sign(node_id, root, pq, msg, purpose.signatureContext());
     }
 
     /// Use an authoritative metadata transaction that reads both the current
@@ -230,32 +222,15 @@ pub const Plan = struct {
     }
 
     fn verifyMember(self: *const Plan, a: std.mem.Allocator, reader: anytype, member: *const Member, receipt: *const Receipt, purpose: Purpose) !void {
-        const group = self.authority.metadata_group_id;
-        var buf: [256]u8 = undefined;
-        const raw = reader.get(try enrollment.key(&buf, group, member.store_id, member.root_incarnation)) catch |err| switch (err) {
-            error.NotFound => return error.StoreRootEnrollmentChanged,
-            else => return err,
-        };
-        try (enrollment.Identity{
+        const msg = self.message(receipt.node_id, receipt.pq_key_id, purpose);
+        try receipt.verifyEnrolled(a, reader, self.authority.metadata_group_id, .{
             .metadata_incarnation = self.authority.metadata_incarnation,
             .node_id = member.node_id,
             .store_id = member.store_id,
             .root_incarnation = member.root_incarnation,
             .public_key = member.public_key,
             .pq_key_id = receipt.pq_key_id,
-        }).requireEnrolled(a, raw);
-        const public = reader.get(try enrollment.pqKey(&buf, group, member.store_id, member.root_incarnation)) catch |err| switch (err) {
-            error.NotFound => return error.StoreRootEnrollmentChanged,
-            else => return err,
-        };
-        if (public.len != @sizeOf(signing.PqPublicKey)) return error.InvalidNativePrimaryReadiness;
-        const verifier = public[0..@sizeOf(signing.PqPublicKey)];
-        if (!std.crypto.timing_safe.eql([32]u8, receipt.pq_key_id, signing.pqKeyId(verifier))) return error.InvalidNativePrimaryReadiness;
-        var signature: signing.PqSignature = undefined;
-        Base64.Decoder.decode(&signature, &receipt.mldsa87) catch return error.InvalidNativePrimaryReadiness;
-        const msg = self.message(receipt.node_id, receipt.pq_key_id, purpose);
-        signing.verify(member.public_key, &msg, receipt.ed25519) catch return error.InvalidNativePrimaryReadiness;
-        signing.verifyPq(verifier, &msg, purpose.signatureContext(), &signature) catch return error.InvalidNativePrimaryReadiness;
+        }, msg, purpose.signatureContext());
     }
 
     fn message(self: *const Plan, node_id: u64, pq_key_id: [32]u8, purpose: Purpose) Digest {
@@ -516,6 +491,36 @@ pub const Receipt = struct {
     pq_key_id: [32]u8,
     ed25519: [64]u8,
     mldsa87: [Base64.Encoder.calcSize(@sizeOf(signing.PqSignature))]u8,
+
+    pub fn sign(node_id: u64, root: signing.State, pq: *const signing.PqIdentity, msg: Digest, context: []const u8) !Receipt {
+        if (node_id == 0 or root.root_incarnation != pq.root_incarnation) return error.InvalidNativePrimaryReadiness;
+        const raw = try pq.sign(&msg, context);
+        var receipt: Receipt = .{ .node_id = node_id, .pq_key_id = pq.key_id, .ed25519 = try root.sign(&msg), .mldsa87 = undefined };
+        _ = Base64.Encoder.encode(&receipt.mldsa87, &raw);
+        return receipt;
+    }
+
+    pub fn verifyEnrolled(self: *const Receipt, a: std.mem.Allocator, reader: anytype, group: u64, identity: enrollment.Identity, msg: Digest, context: []const u8) !void {
+        if (self.node_id != identity.node_id or !std.meta.eql(identity.pq_key_id, @as(?[32]u8, self.pq_key_id)))
+            return error.InvalidNativePrimaryReadiness;
+        var buf: [256]u8 = undefined;
+        const raw = reader.get(try enrollment.key(&buf, group, identity.store_id, identity.root_incarnation)) catch |err| switch (err) {
+            error.NotFound => return error.StoreRootEnrollmentChanged,
+            else => return err,
+        };
+        try identity.requireEnrolled(a, raw);
+        const public = reader.get(try enrollment.pqKey(&buf, group, identity.store_id, identity.root_incarnation)) catch |err| switch (err) {
+            error.NotFound => return error.StoreRootEnrollmentChanged,
+            else => return err,
+        };
+        if (public.len != @sizeOf(signing.PqPublicKey)) return error.InvalidNativePrimaryReadiness;
+        const verifier = public[0..@sizeOf(signing.PqPublicKey)];
+        if (!std.crypto.timing_safe.eql([32]u8, self.pq_key_id, signing.pqKeyId(verifier))) return error.InvalidNativePrimaryReadiness;
+        var signature: signing.PqSignature = undefined;
+        Base64.Decoder.decode(&signature, &self.mldsa87) catch return error.InvalidNativePrimaryReadiness;
+        signing.verify(identity.public_key, &msg, self.ed25519) catch return error.InvalidNativePrimaryReadiness;
+        signing.verifyPq(verifier, &msg, context, &signature) catch return error.InvalidNativePrimaryReadiness;
+    }
 };
 
 // Match the managed replica cohort's roster bound. The wire budget includes

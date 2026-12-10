@@ -1478,6 +1478,15 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
+    pub fn nativePrimaryDrainEndpointsJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_drain_endpoints = serving });
+    }
+
+    pub fn verifyNativePrimaryDrainProof(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, proof: @import("../metadata/native_primary_birth.zig").Retirement.DrainProof) !void {
+        const ok = try self.catalogProjection(bool, a, group, .{ .verify_native_primary_drain_proof = proof });
+        if (!ok) return error.InvalidNativePrimaryReadiness;
+    }
+
     pub fn nativePrimaryDrainScopeJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").Retirement.DrainRequest) ![]u8 {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_drain_scope = request });
     }
