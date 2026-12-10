@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const GptConfig = @import("../models/gpt.zig").Config;
 const c_file = @import("../util/c_file.zig");
 const gguf_format = @import("../gguf/format.zig");
 const gguf_metadata = @import("../gguf/metadata.zig");
@@ -109,7 +110,7 @@ pub fn detectFile(file: *const gguf_format.File) Kind {
 pub fn inspectFileContract(file: *const gguf_format.File) !Contract {
     return switch (detectFile(file)) {
         .antfly_gemma3 => inspectAntflyGemma3Contract(file),
-        .clip_qwen3vl_image => inspectQwen3VlClipContract(file, true),
+        .clip_qwen3vl_image => inspectQwen3VlClipContract(file, true, null),
         .clip_inkling2v_image => inspectInkling2VisionClipContract(file),
         .clip_gemma4_image => inspectGemma4ClipContract(file, true, false),
         .clip_gemma4_audio => inspectGemma4ClipContract(file, false, true),
@@ -154,12 +155,12 @@ fn isInklingChannelNormalization(view: gguf_metadata.View, key: []const u8) bool
     return true;
 }
 
-pub fn inspectQwen35ClipContract(file: *const gguf_format.File) !Contract {
+pub fn inspectQwen35ClipContract(file: *const gguf_format.File, sidecar: ?*const GptConfig) !Contract {
     if (detectFile(file) != .clip_qwen3vl_image) return error.InvalidProjectorContract;
-    return inspectQwen3VlClipContract(file, false);
+    return inspectQwen3VlClipContract(file, false, sidecar);
 }
 
-fn inspectQwen3VlClipContract(file: *const gguf_format.File, has_deepstack: bool) !Contract {
+fn inspectQwen3VlClipContract(file: *const gguf_format.File, has_deepstack: bool, sidecar: ?*const GptConfig) !Contract {
     const view = gguf_metadata.View.init(file);
     if (!(view.getBool("clip.has_vision_encoder") orelse false) or
         !(view.getBool("clip.use_gelu") orelse false))
@@ -179,6 +180,17 @@ fn inspectQwen3VlClipContract(file: *const gguf_format.File, has_deepstack: bool
     }
     const grid = image_size / patch_size;
     if (grid % spatial_merge != 0) return error.InvalidProjectorContract;
+
+    // The request budget uses the sidecar dimensions. Check them against
+    // the same GGUF geometry used to validate and execute the vision tower.
+    if (sidecar) |cfg| {
+        if (!cfg.hasQwen35VisionArchitectureContract() or projection_dim != cfg.hidden_size or
+            vision_hidden != cfg.vision_hidden_size or intermediate != cfg.vision_intermediate_size or
+            block_count != cfg.vision_num_hidden_layers or head_count != cfg.vision_num_attention_heads or
+            patch_size != cfg.vision_patch_size or spatial_merge != cfg.vision_spatial_merge_size or
+            @as(u64, grid) * grid != cfg.vision_num_position_embeddings or
+            (cfg.vision_image_size != 0 and image_size != cfg.vision_image_size)) return error.InvalidProjectorContract;
+    }
 
     const deepstack_count = try validateQwen3VlTensorShapes(
         TensorValidator.init(file),

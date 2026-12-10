@@ -935,7 +935,7 @@ pub fn encodeProjectedImages(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, false, false);
+    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, false, null);
 }
 
 pub fn encodeProjectedImagesForQualification(
@@ -945,7 +945,7 @@ pub fn encodeProjectedImagesForQualification(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, true, false);
+    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, true, null);
 }
 
 pub fn encodeProjectedImagesQualified(
@@ -955,12 +955,12 @@ pub fn encodeProjectedImagesQualified(
     images: []const []const u8,
     limits: Limits,
     collect_preprocess_evidence: bool,
-    qwen35: bool,
+    qwen35_config: ?*const gpt_config.Config,
 ) !ProjectedImages {
     try cb.checkExecutionControl();
     var store = try tensor_store_mod.GgufStore.initAbsolute(allocator, projector_path);
     defer store.tensorStore().deinit();
-    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, collect_preprocess_evidence, qwen35);
+    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, collect_preprocess_evidence, qwen35_config);
 }
 
 pub fn encodeProjectedImagesFromStore(
@@ -970,7 +970,7 @@ pub fn encodeProjectedImagesFromStore(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, false, false);
+    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, false, null);
 }
 
 fn encodeProjectedImagesFromStoreQualified(
@@ -980,9 +980,9 @@ fn encodeProjectedImagesFromStoreQualified(
     images: []const []const u8,
     limits: Limits,
     collect_preprocess_evidence: bool,
-    qwen35: bool,
+    qwen35_config: ?*const gpt_config.Config,
 ) !ProjectedImages {
-    const cfg = try parseClipConfig(&store.parsed, qwen35);
+    const cfg = try parseClipConfig(&store.parsed, qwen35_config);
     var weights = WeightCache.initGguf(allocator, cb, store);
     defer weights.deinit();
     return encodeProjectedImagesFromWeightsQualified(cb, allocator, &weights, cfg, images, limits, collect_preprocess_evidence);
@@ -3150,11 +3150,12 @@ fn ceilScaledToFactor(value: f64, factor: usize) usize {
 }
 
 fn parseConfig(file: *const gguf_format.File) !Config {
-    return parseClipConfig(file, false);
+    return parseClipConfig(file, null);
 }
 
-fn parseClipConfig(file: *const gguf_format.File, qwen35: bool) !Config {
-    const contract = if (qwen35) try projector_format.inspectQwen35ClipContract(file) else try projector_format.inspectFileContract(file);
+fn parseClipConfig(file: *const gguf_format.File, qwen35_config: ?*const gpt_config.Config) !Config {
+    const qwen35 = qwen35_config != null;
+    const contract = if (qwen35) try projector_format.inspectQwen35ClipContract(file, qwen35_config) else try projector_format.inspectFileContract(file);
     if (contract.kind != .clip_qwen3vl_image) return error.InvalidGgufProjector;
     const view = gguf_metadata.View.init(file);
     var cfg = Config{

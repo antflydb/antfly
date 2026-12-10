@@ -3794,7 +3794,7 @@ fn tensorF32View(self: *NativeCompute, tensor: *const tensor_mod.Tensor) !Weight
 /// f32 and use system BLAS instead of the direct f16 kernel.
 const f16_direct_gemm_max_rows_with_blas: usize = 32;
 
-const SourceLinearFamily = enum { aligned_f16, borrowed_f32, converted_f32 };
+const SourceLinearFamily = enum { aligned_f16, borrowed_f32, converted_f32, packed_bf16 };
 const SourceLinearGeometry = struct { rows: usize, in_dim: usize, out_dim: usize };
 const SourceLinearWorkspacePlan = struct {
     family: SourceLinearFamily,
@@ -3821,6 +3821,22 @@ const SourceLinearWorkspacePlan = struct {
         return plan;
     }
 
+    fn forSource(compute: *const NativeCompute, tensor: *const tensor_mod.Tensor, geometry: SourceLinearGeometry, use_blas: bool) !SourceLinearWorkspacePlan {
+        if (useStoredBf16Prefill(compute, tensor, geometry)) return .{
+            .family = .packed_bf16,
+            .geometry = geometry,
+            .use_blas = use_blas,
+            .byte_size = try linalg.bf16_gemm.scratchBytes(geometry.rows, geometry.in_dim, geometry.out_dim, compute.io != null),
+        };
+        const family: SourceLinearFamily = if (tensor.dtype == .f16 and (geometry.rows < f16_direct_gemm_max_rows_with_blas or !use_blas) and tensor.asFloat16IfAligned() != null)
+            .aligned_f16
+        else if (borrowTensorF32IfAligned(tensor) != null)
+            .borrowed_f32
+        else
+            .converted_f32;
+        return init(family, geometry, use_blas);
+    }
+
     pub const Views = struct { weights: []f32, output: []f32 };
     pub fn views(self: SourceLinearWorkspacePlan, workspace: []align(alignment) u8) !Views {
         if (workspace.len < self.byte_size) return error.InvalidAssignedHostWorkspace;
@@ -3828,6 +3844,11 @@ const SourceLinearWorkspacePlan = struct {
         return .{ .weights = floats[0..self.weight_elements], .output = floats[self.weight_elements..][0..self.output_elements] };
     }
 };
+
+fn useStoredBf16Prefill(compute: *const NativeCompute, tensor: *const tensor_mod.Tensor, geometry: SourceLinearGeometry) bool {
+    return tensor.dtype == .bf16 and compute.bf16_decoder_prefill and compute.quantized_activation_policy != .strict_f32 and
+        isDecoderPrefillProjection(geometry.rows, geometry.in_dim, geometry.out_dim) and linalg.bf16_gemm.supported();
+}
 
 fn linearNoBiasSourceTensorChunked(
     self: *NativeCompute,
@@ -3870,16 +3891,24 @@ fn linearNoBiasSourceTensorWithWorkspace(
     defer scan.deinit();
 
     if (comptime linalg.bf16_gemm.compiled) {
-        if (prepared == null and tensor.dtype == .bf16 and self.bf16_decoder_prefill and
-            self.quantized_activation_policy != .strict_f32 and isDecoderPrefillProjection(rows, in_dim, out_dim) and
-            linalg.bf16_gemm.supported() and
-            !kernel_geometry.byteRangesOverlap(@intFromPtr(tensor.data.ptr), weight_bytes, @intFromPtr(output.ptr), std.mem.sliceAsBytes(output).len))
-        {
-            const estimate = NativeCompute.scratchEstimate(try linalg.bf16_gemm.scratchBytes(rows, in_dim, out_dim, self.io != null));
+        const geometry = SourceLinearGeometry{ .rows = rows, .in_dim = in_dim, .out_dim = out_dim };
+        const use_bf16 = useStoredBf16Prefill(self, tensor, geometry);
+        if (prepared) |plan| {
+            if ((plan.family == .packed_bf16) != use_bf16 or !std.meta.eql(plan.geometry, geometry)) return error.PreparedKernelBindingChanged;
+        }
+        if (use_bf16 and !kernel_geometry.byteRangesOverlap(@intFromPtr(tensor.data.ptr), weight_bytes, @intFromPtr(output.ptr), std.mem.sliceAsBytes(output).len)) {
+            const bytes = try linalg.bf16_gemm.scratchBytes(rows, in_dim, out_dim, self.io != null);
+            const source = linalg.bf16_gemm.Bf16WeightRows{ .words = std.mem.bytesAsSlice(u16, tensor.data) };
+            if (prepared) |plan| {
+                if (bytes != plan.byte_size) return error.PreparedKernelBindingChanged;
+                if (host_workspace.len < bytes or @intFromPtr(host_workspace.ptr) % @alignOf(linalg.bf16_gemm.Packed) != 0) return error.InvalidAssignedHostWorkspace;
+                var scratch = std.heap.FixedBufferAllocator.init(host_workspace[0..bytes]);
+                return linalg.bf16_gemm.transposed(scratch.allocator(), self.io, source, input, output, rows, in_dim, out_dim);
+            }
             projection: {
+                const estimate = NativeCompute.scratchEstimate(bytes);
                 if (self.run_budget) |budget| budget.reserveEstimate(estimate) catch break :projection;
                 defer if (self.run_budget) |budget| budget.releaseEstimate(estimate);
-                const source = linalg.bf16_gemm.Bf16WeightRows{ .words = std.mem.bytesAsSlice(u16, tensor.data) };
                 linalg.bf16_gemm.transposed(self.allocator, self.io, source, input, output, rows, in_dim, out_dim) catch |err| switch (err) {
                     error.OutOfMemory => break :projection,
                     else => return err,
@@ -3918,7 +3947,7 @@ fn linearNoBiasSourceTensorWithWorkspace(
     else
         null;
     const scratch_plan = if (prepared) |selected| selected.* else try SourceLinearWorkspacePlan.init(if (borrowed_weight != null) .borrowed_f32 else .converted_f32, .{ .rows = rows, .in_dim = in_dim, .out_dim = out_dim }, native.useBlas());
-    if (scratch_plan.use_blas != native.useBlas() or scratch_plan.geometry.rows != rows or scratch_plan.geometry.in_dim != in_dim or scratch_plan.geometry.out_dim != out_dim or scratch_plan.family == .aligned_f16 or (scratch_plan.family == .borrowed_f32 and borrowed_weight == null)) return error.PreparedKernelBindingChanged;
+    if (scratch_plan.use_blas != native.useBlas() or scratch_plan.geometry.rows != rows or scratch_plan.geometry.in_dim != in_dim or scratch_plan.geometry.out_dim != out_dim or scratch_plan.family == .aligned_f16 or scratch_plan.family == .packed_bf16 or (scratch_plan.family == .borrowed_f32 and borrowed_weight == null)) return error.PreparedKernelBindingChanged;
     const block_rows = scratch_plan.block_rows;
     const scratch_bytes = scratch_plan.byte_size;
     var legacy_scratch: ?NativeCompute.LinearScratch = null;
@@ -12926,7 +12955,10 @@ fn tryBf16QuantizedPrefill(request: QuantLinearRequest) !bool {
     defer if (self.run_budget) |budget| budget.releaseEstimate(estimate);
     for (0..count) |i| {
         const output = outputs[i].?;
-        try projectionWithOptionalInt8(platform.env.getenvBool("ANTFLY_INFERENCE_INT8_PREFILL_PROJECTIONS"), self, QuantizedBf16RowSource{ .storage = stores[i].? }, request.input, output, request.rows, request.in_dim, request.out_dim, biases[i]);
+        projectionWithOptionalInt8(platform.env.getenvBool("ANTFLY_INFERENCE_INT8_PREFILL_PROJECTIONS"), self, QuantizedBf16RowSource{ .storage = stores[i].? }, request.input, output, request.rows, request.in_dim, request.out_dim, biases[i]) catch |err| switch (err) {
+            error.OutOfMemory => return false,
+            else => return err,
+        };
     }
     return true;
 }
@@ -16143,6 +16175,12 @@ fn chooseQuantLinearParallelPlan(
 fn singleRowPackedKColumns(known: ?gguf_tensor_types.KnownTensorType, in_dim: usize, out_dim: usize) bool {
     return builtin.os.tag == .linux and builtin.cpu.arch == .aarch64 and
         (known == .Q4_K or known == .Q6_K) and in_dim >= 1024 and out_dim >= 1024;
+}
+
+fn preparedKColumnPlan(io: ?std.Io, rows: usize, in_dim: usize, out_dim: usize, kind: ?gguf_tensor_types.KnownTensorType, panel16: bool, projections: usize) QuantLinearParallelPlan {
+    if (rows == 1 and !singleRowPackedKColumns(kind, in_dim, out_dim)) return .disabled();
+    const blocks = (in_dim / 256) * (if (rows == 1) projections else 1);
+    return chooseQuantLinearColumnParallelPlanWithMaxRows(quantParallelEnabled(), rows, out_dim, blocks, quantParallelMaxWorkers(), q4q5PreparedQ8KColumnParallelMaxRowsForShape(quantParallelDispatchAvailable(io), kind, panel16));
 }
 
 fn chunkPreparedKColumns(rows: usize, out_dim: usize, plan: QuantLinearParallelPlan, chunks: *[max_q4_k_parallel_workers]QuantColChunk) usize {
@@ -25920,18 +25958,10 @@ fn linearNoBiasQ6KPreparedQ8KActivationParallel(
     in_dim: usize,
     out_dim: usize,
 ) !bool {
-    if (rows == 1 and !singleRowPackedKColumns(.Q6_K, in_dim, out_dim)) return false;
     const values_per_block: usize = 256;
     const q8_block_size: usize = 292;
     const row_blocks = in_dim / values_per_block;
-    const col_plan = chooseQuantLinearColumnParallelPlan(
-        quantParallelEnabled(),
-        quantParallelDispatchAvailable(io),
-        rows,
-        out_dim,
-        row_blocks,
-        quantParallelMaxWorkers(),
-    );
+    const col_plan = preparedKColumnPlan(io, rows, in_dim, out_dim, .Q6_K, false, 1);
     if (col_plan.worker_count > 1) {
         if (quantParallelDebugRequested()) {
             std.debug.print(
@@ -26015,19 +26045,10 @@ fn linearNoBiasQ4Q5KPreparedQ8KActivationParallel(
     out_dim: usize,
     known: gguf_tensor_types.KnownTensorType,
 ) !bool {
-    if (rows == 1 and !singleRowPackedKColumns(known, in_dim, out_dim)) return false;
     const values_per_block: usize = 256;
     const q8_block_size: usize = 292;
     const row_blocks = in_dim / values_per_block;
-    const dispatch_available = quantParallelDispatchAvailable(io);
-    const col_plan = chooseQuantLinearColumnParallelPlanWithMaxRows(
-        quantParallelEnabled(),
-        rows,
-        out_dim,
-        row_blocks,
-        quantParallelMaxWorkers(),
-        q4q5PreparedQ8KColumnParallelMaxRowsForShape(dispatch_available, known, panel16_blocks != null),
-    );
+    const col_plan = preparedKColumnPlan(io, rows, in_dim, out_dim, known, panel16_blocks != null, 1);
     if (col_plan.worker_count > 1) {
         if (quantParallelDebugRequested()) {
             std.debug.print(
@@ -26627,21 +26648,10 @@ fn linearKPreparedQ8KActivationPairParallel(
     out_dim: usize,
     known: ?gguf_tensor_types.KnownTensorType,
 ) !bool {
-    if (rows == 1 and !singleRowPackedKColumns(if (q6) .Q6_K else known, in_dim, out_dim)) return false;
     const values_per_block: usize = 256;
     const q8_block_size: usize = 292;
     const row_blocks = in_dim / values_per_block;
-    const dispatch_available = quantParallelDispatchAvailable(io);
-    const panel16_available = panel16_blocks_a != null and panel16_blocks_b != null;
-    const column_work_blocks = if (rows == 1) row_blocks * 2 else row_blocks;
-    const col_plan = chooseQuantLinearColumnParallelPlanWithMaxRows(
-        quantParallelEnabled(),
-        rows,
-        out_dim,
-        column_work_blocks,
-        quantParallelMaxWorkers(),
-        q4q5PreparedQ8KColumnParallelMaxRowsForShape(dispatch_available, known, !q6 and panel16_available),
-    );
+    const col_plan = preparedKColumnPlan(io, rows, in_dim, out_dim, if (q6) .Q6_K else known, !q6 and panel16_blocks_a != null and panel16_blocks_b != null, 2);
     if (col_plan.worker_count > 1) {
         if (quantParallelDebugRequested()) {
             std.debug.print("k_prepared_q8_k_activation_pair_parallel_cols q6={} workers={d} rows={d} out={d} row_blocks={d}\n", .{ q6, col_plan.worker_count, rows, out_dim, row_blocks });
@@ -26792,24 +26802,14 @@ fn linearKPreparedQ8KActivationTripleParallel(
     out_dim: usize,
     known: ?gguf_tensor_types.KnownTensorType,
 ) !bool {
-    if (rows == 1 and !singleRowPackedKColumns(if (q6) .Q6_K else known, in_dim, out_dim)) return false;
     const values_per_block: usize = 256;
     const q8_block_size: usize = 292;
     const row_blocks = in_dim / values_per_block;
-    const dispatch_available = quantParallelDispatchAvailable(io);
     const panel16_available = panel16_blocks_a != null and panel16_blocks_b != null and panel16_blocks_c != null;
     const use_panel16_direct = !q6 and useQ4Q5Panel16DirectForShape(rows, out_dim, row_blocks, panel16_available);
     const use_panel16_mr8 = use_panel16_direct and if (known) |value| useQ4Q5Panel16MR8DirectForShape(rows, out_dim, row_blocks, value, panel16_available) and row_blocks <= q8_k_prepared_sum_stack_max_row_blocks else false;
     const use_packed_qkv_panel16_mr8 = use_panel16_mr8 and packed_qkv_panel16_blocks != null;
-    const column_work_blocks = if (rows == 1) row_blocks * 3 else row_blocks;
-    const col_plan = chooseQuantLinearColumnParallelPlanWithMaxRows(
-        quantParallelEnabled(),
-        rows,
-        out_dim,
-        column_work_blocks,
-        quantParallelMaxWorkers(),
-        q4q5PreparedQ8KColumnParallelMaxRowsForShape(dispatch_available, known, !q6 and panel16_available),
-    );
+    const col_plan = preparedKColumnPlan(io, rows, in_dim, out_dim, if (q6) .Q6_K else known, !q6 and panel16_available, 3);
     if (col_plan.worker_count > 1) {
         if (quantParallelDebugRequested()) {
             std.debug.print("k_prepared_q8_k_activation_triple_parallel_cols q6={} workers={d} rows={d} out={d} row_blocks={d}\n", .{ q6, col_plan.worker_count, rows, out_dim, row_blocks });
@@ -44786,8 +44786,30 @@ test "Native BF16 decoder prefill uses stored weights and respects strict activa
     compute.run_budget = null;
     try linearNoBiasSourceTensorChunked(&compute, x, &tensor, y, rows, depth, columns);
     for (y) |value| try std.testing.expectEqual(@as(f32, 1), value);
+    const geometry = SourceLinearGeometry{ .rows = rows, .in_dim = depth, .out_dim = columns };
+    const prepared = try SourceLinearWorkspacePlan.forSource(&compute, &tensor, geometry, native.useBlas());
+    try std.testing.expectEqual(SourceLinearFamily.packed_bf16, prepared.family);
+    const scratch = try a.alignedAlloc(u8, .of(linalg.bf16_gemm.Packed), prepared.byte_size);
+    defer a.free(scratch);
+    @memset(y, std.math.nan(f32));
+    {
+        var forbidden = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        compute.allocator = forbidden.allocator();
+        defer compute.allocator = a;
+        try linearNoBiasSourceTensorWithWorkspace(&compute, x, &tensor, y, rows, depth, columns, &prepared, scratch);
+        try std.testing.expect(!forbidden.has_induced_failure);
+    }
+    for (y) |value| try std.testing.expectEqual(@as(f32, 1), value);
+    try std.testing.expectError(error.InvalidAssignedHostWorkspace, linearNoBiasSourceTensorWithWorkspace(&compute, x, &tensor, y, rows, depth, columns, &prepared, scratch[0 .. scratch.len - 1]));
     compute.quantized_activation_policy = .strict_f32;
     try linearNoBiasSourceTensorChunked(&compute, x, &tensor, y, rows, depth, columns);
+    for (y) |value| try std.testing.expectEqual(x[0], value);
+    try std.testing.expectError(error.PreparedKernelBindingChanged, linearNoBiasSourceTensorWithWorkspace(&compute, x, &tensor, y, rows, depth, columns, &prepared, scratch));
+    const strict = try SourceLinearWorkspacePlan.forSource(&compute, &tensor, geometry, native.useBlas());
+    const strict_scratch = try a.alloc(f32, strict.byte_size / @sizeOf(f32));
+    defer a.free(strict_scratch);
+    @memset(y, std.math.nan(f32));
+    try linearNoBiasSourceTensorWithWorkspace(&compute, x, &tensor, y, rows, depth, columns, &strict, std.mem.sliceAsBytes(strict_scratch));
     for (y) |value| try std.testing.expectEqual(x[0], value);
     compute.quantized_activation_policy = .automatic;
     try linearNoBiasSourceTensorChunked(&compute, x[0..depth], &tensor, y[0..columns], 1, depth, columns);
@@ -44862,9 +44884,27 @@ test "Native quantized BF16 prefill agrees with independently rounded GGUF rows"
         var budget = run_memory.RunBudget.init(.{ .scratch_limit_bytes = 16 });
         compute.run_budget = &budget;
         try std.testing.expect(!try tryBf16QuantizedPrefill(request));
+        try quant_codec.dequantizeToFloat32(storage.tensor_type, raw, decoded);
+        budget = run_memory.RunBudget.init(.{ .scratch_limit_bytes = try linalg.bf16_gemm.scratchBytes(rows, k, n, true) });
+        {
+            var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+            compute.allocator = failing.allocator();
+            defer compute.allocator = a;
+            if (kind == .Q6_K) {
+                // The raw Q6_K dot kernel still fits after the BF16 panel allocation fails.
+                @memset(y, std.math.nan(f32));
+                try std.testing.expect(try dispatchQuantizedLinear(request));
+                var expected: f64 = 0;
+                for (x[0..k], decoded[0..k]) |v, wv| expected += @as(f64, v) * wv;
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), y[0], 1e-5);
+            } else {
+                try std.testing.expect(!try tryBf16QuantizedPrefill(request));
+            }
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(@as(usize, 0), budget.currentAmounts().host_scratch_bytes);
+        }
         compute.run_budget = null;
         try std.testing.expect(try dispatchQuantizedLinear(request));
-        try quant_codec.dequantizeToFloat32(storage.tensor_type, raw, decoded);
         for ([_]usize{ 0, 8, rows - 1 }) |r| for (0..n) |c| {
             var expected: f64 = 0;
             for (0..k) |j| expected += @as(f64, round(x[r * k + j])) * round(decoded[c * k + j]);
@@ -57542,7 +57582,8 @@ const NativeSourceRoute = struct {
     }
     fn sourceMatches(self: *const NativeSourceRoute, source: *const tensor_mod.Tensor) bool {
         const linear = self.descriptor.operation.linear;
-        return source.dtype == self.weight_dtype and @intFromPtr(source.data.ptr) == self.weight_pointer and source.data.len == self.weight_bytes and
+        return (self.workspace.family == .packed_bf16) == useStoredBf16Prefill(self.compute, source, self.workspace.geometry) and
+            source.dtype == self.weight_dtype and @intFromPtr(source.data.ptr) == self.weight_pointer and source.data.len == self.weight_bytes and
             source.shape.len == 2 and source.shape[0] == linear.out_dim and source.shape[1] == linear.in_dim;
     }
     fn matches(raw: *anyopaque, request: route.Validate) bool {
@@ -57683,6 +57724,7 @@ fn quantizedSingleRecipeForGeometry(self: *NativeCompute, tensor: CT, descriptor
     // original raw API keeps its stack/heap choice and worker schedules.
     if (!q8 and kind != .Q6_K and try std.math.mul(usize, blocks, 292) > q8_k_activation_stack_max_bytes) return null;
     const quantized_activation = if (q8) shouldUseQ8_0ActivationQuant(1, linear.out_dim, blocks) else if (kind == .Q6_K) shouldUseQ6_KQ8KActivationQuant(1, linear.out_dim, blocks) else usePreparedKBlockQ8KActivation(kind, 1, linear.out_dim, blocks);
+    if (kind == .Q4_K and quantized_activation and preparedKColumnPlan(self.io, 1, linear.in_dim, linear.out_dim, kind, storage.preparedBytes(.panel16) != null, 1).worker_count > 1) return null;
     if (kind == .Q6_K and originalQ6SingleNeedsTasks(self.io, linear.rows, linear.in_dim, linear.out_dim, quantized_activation)) return null;
     const activation_bytes = if (!quantized_activation) 0 else if (q8) try std.math.add(usize, linear.in_dim, try std.math.mul(usize, blocks, @sizeOf(f32))) else try std.math.mul(usize, blocks, 292);
     // Cold selection happens only without a frozen route plan. Invocation
@@ -57782,10 +57824,7 @@ fn originalQ8NeedsTasks(io: ?std.Io, rows: usize, in_dim: usize, out_dim: usize)
 fn originalQ6SingleNeedsTasks(io: ?std.Io, rows: usize, in_dim: usize, out_dim: usize, quantized_activation: bool) bool {
     if (rows != 1) return true;
     if (quantized_activation) {
-        // linearNoBiasQ6KPreparedQ8KActivationParallel returns false for one
-        // row before consulting column plans. Heap activation-pack dispatch
-        // also uses its original one-row plan; do not force a serial override.
-        return chooseActivationQuantParallelPlan(quantParallelEnabled(), rows, in_dim, quantParallelMaxWorkers()).worker_count > 1;
+        return preparedKColumnPlan(io, rows, in_dim, out_dim, .Q6_K, false, 1).worker_count > 1;
     }
     const blocks = in_dim / 256;
     return chooseQuantLinearColumnParallelPlan(quantParallelEnabled(), quantParallelDispatchAvailable(io), rows, out_dim, blocks, quantParallelMaxWorkers()).worker_count > 1 or
@@ -57796,18 +57835,13 @@ fn originalPairNeedsTasks(self: *NativeCompute, descriptor: *const ops.kernel_de
     const linear = descriptor.operation.linear;
     if (linear.rows != 1) return true;
     if (a.kind == .Q8_0 or b.kind == .Q8_0) return a.kind != b.kind or originalQ8NeedsTasks(self.io, linear.rows, linear.in_dim, linear.out_dim);
-    const blocks = @as(usize, linear.in_dim) / 256;
-    const maximum = quantParallelMaxWorkers();
-    const requested = quantParallelEnabled();
-    const available = quantParallelDispatchAvailable(self.io);
-    const panel16 = @backingInt(QuantizedStorage.PreparedQuantLayout.panel16);
-    const columns = if (a.q8_activation)
-        chooseQuantLinearColumnParallelPlanWithMaxRows(requested, linear.rows, linear.out_dim, blocks, maximum, q4q5PreparedQ8KColumnParallelMaxRowsForShape(available, a.kind, a.prepared_lengths[panel16] != 0 and b.prepared_lengths[panel16] != 0))
-    else
-        chooseQuantLinearColumnParallelPlan(requested, available, linear.rows, linear.out_dim, blocks, maximum);
-    // Rows==1 also bounds the original row-parallel and activation-pack plans
-    // to one worker. This is an eligibility decision, never a policy override.
-    return columns.worker_count > 1 or chooseQuantLinearParallelPlan(requested, 1, linear.out_dim, blocks, maximum).worker_count > 1 or chooseActivationQuantParallelPlan(requested, 1, linear.in_dim, maximum).worker_count > 1;
+    // A single row cannot dispatch row or activation-pack workers.
+    if (a.q8_activation) {
+        const panel16 = @backingInt(QuantizedStorage.PreparedQuantLayout.panel16);
+        const both_panel16 = a.prepared_lengths[panel16] != 0 and b.prepared_lengths[panel16] != 0;
+        return preparedKColumnPlan(self.io, 1, linear.in_dim, linear.out_dim, a.kind, both_panel16, 2).worker_count > 1;
+    }
+    return chooseQuantLinearColumnParallelPlan(quantParallelEnabled(), quantParallelDispatchAvailable(self.io), 1, linear.out_dim, linear.in_dim / 256, quantParallelMaxWorkers()).worker_count > 1;
 }
 
 fn runAssignedLinearPairImpl(self: *NativeCompute, first: ops.kernel_descriptor.Invocation, second: ops.kernel_descriptor.Invocation, current: @import("../execution/cleanup_context.zig").Context, execute: bool) !void {
@@ -57978,13 +58012,7 @@ fn prepareKernelRouteOp(ctx: *anyopaque, request: @import("../execution/kernel_r
     // Preserve canonical prepared-panel schedules. Their owned representations
     // need a separately qualified route, never a downgrade to source staging.
     if (!use_blas and self.cache_embeddinggemma2_bf16_weights and linear.in_dim >= 64 and linear.out_dim >= 64) return null;
-    const family: SourceLinearFamily = if (source.dtype == .f16 and (linear.rows < f16_direct_gemm_max_rows_with_blas or !use_blas) and source.asFloat16IfAligned() != null)
-        .aligned_f16
-    else if (borrowTensorF32IfAligned(source) != null)
-        .borrowed_f32
-    else
-        .converted_f32;
-    const workspace = try SourceLinearWorkspacePlan.init(family, .{ .rows = linear.rows, .in_dim = linear.in_dim, .out_dim = linear.out_dim }, use_blas);
+    const workspace = try SourceLinearWorkspacePlan.forSource(self, source, .{ .rows = linear.rows, .in_dim = linear.in_dim, .out_dim = linear.out_dim }, use_blas);
     const selected = try request.allocator.create(NativeSourceRoute);
     errdefer request.allocator.destroy(selected);
     selected.* = .{ .allocator = request.allocator, .compute = self, .descriptor = descriptor.*, .slot = request.output, .activation_kind = std.meta.activeTag(request.inputs[0]), .weight_pointer = @intFromPtr(source.data.ptr), .weight_bytes = source.data.len, .weight_dtype = source.dtype, .use_blas = use_blas, .cache_panels = self.cache_embeddinggemma2_bf16_weights, .workspace = workspace };
@@ -57994,7 +58022,7 @@ fn prepareKernelRouteOp(ctx: *anyopaque, request: @import("../execution/kernel_r
     hasher.update(std.mem.asBytes(&linear.rows));
     hasher.update(std.mem.asBytes(&linear.in_dim));
     hasher.update(std.mem.asBytes(&linear.out_dim));
-    return .{ .context = selected, .implementation = .{ .context = self, .table = implementation.table, .policy_epoch = @intFromBool(use_blas) | (@as(u64, @intFromBool(self.cache_embeddinggemma2_bf16_weights)) << 1) }, .key = hasher.final(), .requirements = .{ .primary_bytes = try std.math.mul(usize, descriptor.elements(), 4), .profile = @backingInt(family), .workspace = .{ .host_byte_size = workspace.byte_size }, .host_alignment = SourceLinearWorkspacePlan.alignment }, .vtable = &NativeSourceRoute.vtable };
+    return .{ .context = selected, .implementation = .{ .context = self, .table = implementation.table, .policy_epoch = @intFromBool(use_blas) | (@as(u64, @intFromBool(self.cache_embeddinggemma2_bf16_weights)) << 1) }, .key = hasher.final(), .requirements = .{ .primary_bytes = try std.math.mul(usize, descriptor.elements(), 4), .profile = @backingInt(workspace.family), .workspace = .{ .host_byte_size = workspace.byte_size }, .host_alignment = if (workspace.family == .packed_bf16) @alignOf(linalg.bf16_gemm.Packed) else SourceLinearWorkspacePlan.alignment }, .vtable = &NativeSourceRoute.vtable };
 }
 
 fn nativeResidentDenseLinearPolicySupported(self: *const NativeCompute) bool {
@@ -61341,10 +61369,32 @@ test "Native Q6 authored task eligibility preserves original direct workers and 
     const out_dim: usize = 65536;
     const original_direct_tasks = chooseQuantLinearColumnParallelPlan(quantParallelEnabled(), quantParallelDispatchAvailable(std.testing.io), rows, out_dim, in_dim / 256, quantParallelMaxWorkers()).worker_count > 1 or chooseQuantLinearParallelPlan(quantParallelEnabled(), rows, out_dim, in_dim / 256, quantParallelMaxWorkers()).worker_count > 1;
     try std.testing.expectEqual(original_direct_tasks, originalQ6SingleNeedsTasks(std.testing.io, rows, in_dim, out_dim, false));
-    // Original activation dispatcher explicitly returns false for rows==1;
-    // this does not alter worker policy or turn a selected parallel run serial.
-    try std.testing.expect(!originalQ6SingleNeedsTasks(std.testing.io, rows, in_dim, out_dim, true));
+    try std.testing.expectEqual(singleRowPackedKColumns(.Q6_K, in_dim, out_dim) and original_direct_tasks, originalQ6SingleNeedsTasks(std.testing.io, rows, in_dim, out_dim, true));
     try std.testing.expect(originalQ6SingleNeedsTasks(std.testing.io, 2, in_dim, out_dim, true));
+}
+
+test "Native prepared Q4_K pair admission counts both projections for column workers" {
+    const in_dim = 1536;
+    const out_dim = 1536;
+    const a = std.testing.allocator;
+    var store = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    compute.io = std.testing.io;
+    const shape = @import("ml").graph.Shape.init;
+    const descriptor = ops.kernel_descriptor.Descriptor{
+        .operation = .{ .linear = .{ .rows = 1, .in_dim = in_dim, .out_dim = out_dim, .bias = false } },
+        .output_shape = shape(.f32, &.{ 1, out_dim }),
+        .input_shapes = .{ shape(.f32, &.{ 1, in_dim }), shape(.f32, &.{ out_dim, in_dim }), .{} },
+        .input_count = 2,
+    };
+    var recipe: QuantizedSingleRecipe = undefined;
+    recipe.kind = .Q4_K;
+    recipe.q8_activation = true;
+    recipe.prepared_lengths = @splat(0);
+    // At the default threshold 9,216 work units are serial, but 18,432 split.
+    const paired = chooseQuantLinearColumnParallelPlan(quantParallelEnabled(), true, 1, out_dim, 2 * (in_dim / 256), quantParallelMaxWorkers());
+    try std.testing.expectEqual(singleRowPackedKColumns(.Q4_K, in_dim, out_dim) and paired.worker_count > 1, originalPairNeedsTasks(&compute, &descriptor, recipe, recipe));
 }
 
 fn nativePanelColdTransactionCase(a: std.mem.Allocator, below: bool) !void {

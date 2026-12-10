@@ -207,6 +207,10 @@ pub fn detectArchitectureWithGgufFile(
                         const store = if (parsed_gguf == null) try tensor_store_mod.GgufStore.initAbsolute(allocator, mf.gguf_path.?) else null;
                         defer if (store) |owned| owned.tensorStore().deinit();
                         try validateLightOnGguf(parsed_gguf orelse &store.?.parsed, cfg);
+                        const projector = try tensor_store_mod.GgufStore.initAbsolute(allocator, mf.gguf_projector_path orelse return error.InvalidProjectorContract);
+                        projector.tensorStore().preserveFileCacheOnDeinit();
+                        defer projector.tensorStore().deinit();
+                        _ = try @import("projector_format.zig").inspectQwen35ClipContract(&projector.parsed, &cfg);
                         cfg.norm_weight_offset = 0;
                         cfg.weight_prefix = "";
                         return .{ .gpt = cfg };

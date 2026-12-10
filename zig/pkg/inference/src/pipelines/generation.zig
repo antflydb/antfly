@@ -3294,7 +3294,7 @@ pub const NativeGenerationPipeline = struct {
                         images,
                         vision_limits,
                         config.qwen3vl_parity_json_path != null,
-                        self.gpt_config.isQwen35(),
+                        if (self.gpt_config.isQwen35()) &self.gpt_config else null,
                     );
                     defer projected.deinit();
                     prepared_qwen3vl_prompt = try qwen3vl_projector.prepareExpandedPromptEmbeddings(

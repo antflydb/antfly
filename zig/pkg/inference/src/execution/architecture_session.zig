@@ -11113,7 +11113,10 @@ test "LightOnOCR3 published Q4_K_M decoder and F16 projector match the CPU contr
     const projector = try tensor_store_mod.GgufStore.initAbsolute(a, manifest.gguf_projector_path.?);
     defer projector.tensorStore().deinit();
     const format = @import("../architectures/projector_format.zig");
-    const contract = try format.inspectQwen35ClipContract(&projector.parsed);
+    const contract = try format.inspectQwen35ClipContract(&projector.parsed, &config);
+    var narrower = config;
+    narrower.vision_intermediate_size /= 2;
+    try std.testing.expectError(error.InvalidProjectorContract, format.inspectQwen35ClipContract(&projector.parsed, &narrower));
     try std.testing.expectEqual(@as(u32, 0), contract.deepstack_layer_count);
     try std.testing.expectError(error.InvalidProjectorContract, format.inspectFileContract(&projector.parsed));
 }

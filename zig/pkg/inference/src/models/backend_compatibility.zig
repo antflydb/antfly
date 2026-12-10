@@ -215,7 +215,7 @@ pub fn validateGgufCompanionForBackend(
                 .message = "a projector GGUF does not declare a supported projector format",
             };
         }
-        const contract = (if (projector_decoder.family == .qwen35) projector_format_mod.inspectQwen35ClipContract(&file) else projector_format_mod.inspectFileContract(&file)) catch {
+        const contract = (if (projector_decoder.family == .qwen35) projector_format_mod.inspectQwen35ClipContract(&file, null) else projector_format_mod.inspectFileContract(&file)) catch {
             return .{
                 .level = .incompatible,
                 .code = .artifact_unreadable,
