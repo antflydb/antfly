@@ -38,8 +38,8 @@ projected relative positions during load and keep the bank resident across
 requests within a 96 MiB limit. The Metal TDT encoder transfers its output
 once to the native token-by-token decoder.
 
-Short sequences use one batched attention pass. Larger sequences use
-256-query tiles and up to 512 keys per tile. Key tiles publish per-row log
+Use one batched attention pass when the three dense score banks fit within
+80 MiB. Larger sequences use 256-query tiles and up to 512 keys per tile. Key tiles publish per-row log
 normalizers. A shared device kernel merges their contexts with a stable
 online softmax. The largest score allocation is proportional to
 `heads × queries_per_tile × (queries_per_tile + keys_per_tile - 1)`.
@@ -62,7 +62,8 @@ reports per-clip latency, aggregate real-time factor and WER. Its default
 PyTorch baseline uses eager generation. The optional `--compile` path uses
 fixed 30-second inputs for full-graph capture. Use `--join-seconds 60` to
 exercise long sequences with the same joined utterances, 250 ms gaps and
-reference text on both engines.
+reference text on both engines. Use `--join-seconds 80` to exercise online
+key tiling on the 0.6B checkpoints.
 
 ## Native CPU execution
 

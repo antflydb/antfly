@@ -129,7 +129,7 @@ def pytorch(model_dir, backend, dtype, paths, compile_generate):
     return results[2:]
 
 
-def antfly(cli, model_dir, backend, dtype, paths):
+def antfly(cli, model_dir, backend, dtype, paths, join_seconds=None):
     result = subprocess.run(
         [
             cli,
@@ -139,6 +139,11 @@ def antfly(cli, model_dir, backend, dtype, paths):
             backend,
             "--precision",
             dtype,
+            *(
+                ["--max-chunk-seconds", str(join_seconds)]
+                if (join_seconds or 0) > 60
+                else []
+            ),
             paths[0],
             *paths,
         ],
@@ -196,13 +201,13 @@ def main():
     parser.add_argument(
         "--join-seconds",
         type=int,
-        help="Join consecutive utterances with 250 ms gaps, up to this duration",
+        help="Cap joins at this duration, with 250 ms gaps between utterances",
     )
     args = parser.parse_args()
     if args.engine == "antfly" and (args.cli is None or args.compile):
         parser.error("Antfly requires --cli and does not use --compile")
-    if args.join_seconds is not None and not 1 <= args.join_seconds <= 60:
-        parser.error("--join-seconds must be between 1 and 60")
+    if args.join_seconds is not None and not 1 <= args.join_seconds <= 80:
+        parser.error("--join-seconds must be between 1 and 80")
     if args.compile and (args.join_seconds or 0) > 30:
         parser.error("--compile uses a fixed 30-second input")
     if args.limit is not None and args.limit < 1:
@@ -217,7 +222,9 @@ def main():
     if args.engine == "torch":
         rows = pytorch(args.model, args.backend, args.precision, paths, args.compile)
     else:
-        rows = antfly(args.cli, args.model, args.backend, args.precision, paths)
+        rows = antfly(
+            args.cli, args.model, args.backend, args.precision, paths, args.join_seconds
+        )
     normalize = BasicTextNormalizer()
     edits = words = 0
     for (path, reference, seconds), row in zip(corpus, rows, strict=True):

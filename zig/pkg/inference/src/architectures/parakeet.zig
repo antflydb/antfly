@@ -376,7 +376,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     // Keep several layers in flight on Metal without retaining the scratch for
     // the full encoder. The first run fills the immutable convolution cache
     // outside a frame because folding needs host readback.
-    const layers_per_frame = 4;
+    const layers_per_frame: usize = if (t <= relative_attention_key_tile) 4 else 1;
     const batch_commands = cb.kind() == .metal and sections == null and
         if (convolution_cache) |value| value.ready(config.num_hidden_layers) else false;
     if (batch_commands and (cache == null or std.mem.indexOfScalar(?CT, cache.?.layers, null) != null)) {
@@ -558,9 +558,16 @@ const relative_attention_key_tile = 512;
 /// Small inputs use one vendor batch. With longer sequences, bound both
 /// score dimensions and combine key tiles with an online softmax.
 fn relativeAttentionBatched(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, span: ?*Clock.Span, command_frame: ?*bool) !CT {
-    const queries = if (t <= relative_attention_key_tile) t else 256;
-    const keys = @min(t, relative_attention_key_tile);
-    return relativeAttentionTiled(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, queries, keys, span, command_frame);
+    const tile = relativeAttentionTile(t, heads);
+    return relativeAttentionTiled(cb, allocator, q_u, q_v, k, v, r, t, heads, head_dim, tile.queries, tile.keys, span, command_frame);
+}
+
+fn relativeAttentionTile(t: usize, heads: usize) struct { queries: usize, keys: usize } {
+    // The dense path has two square F32 score banks and one relative bank
+    // with fewer than twice as many columns. Bound those three live banks.
+    const score_budget = 80 << 20;
+    if (score_budget / (@sizeOf(f32) * 4) / heads / t >= t) return .{ .queries = t, .keys = t };
+    return .{ .queries = @min(t, 256), .keys = @min(t, relative_attention_key_tile) };
 }
 
 fn relativeAttentionTiled(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_u: CT, q_v: CT, k: CT, v: CT, r: CT, t: usize, heads: usize, head_dim: usize, query_tile: usize, key_tile: usize, span: ?*Clock.Span, command_frame: ?*bool) !CT {
@@ -1366,6 +1373,17 @@ test "relative positions interleave sin and cos from T-1 down to -(T-1)" {
     try std.testing.expectApproxEqAbs(@as(f32, 0), table[2 * 4], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 1), table[2 * 4 + 1], 1e-6);
     try std.testing.expectApproxEqAbs(@sin(@as(f32, -2.0) / 100.0), table[4 * 4 + 2], 1e-6);
+}
+
+test "parakeet uses online tiles above the dense score budget" {
+    const dense = relativeAttentionTile(750, 8);
+    try std.testing.expectEqual(@as(usize, 750), dense.queries);
+    try std.testing.expectEqual(@as(usize, 750), dense.keys);
+    const tiled = relativeAttentionTile(950, 8);
+    try std.testing.expectEqual(@as(usize, 256), tiled.queries);
+    try std.testing.expectEqual(@as(usize, 512), tiled.keys);
+    const many_heads = relativeAttentionTile(750, 16);
+    try std.testing.expectEqual(@as(usize, 512), many_heads.keys);
 }
 
 test "parakeet batched relative shift matches per-head reference" {
