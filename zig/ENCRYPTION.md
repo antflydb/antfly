@@ -3350,9 +3350,13 @@ group and enrolled store roots, and takes peer addresses from that same
 metadata cut. The Raft TLS policy still controls the connection's key
 exchange and server authentication. Ordered apply makes primary writes
 durable before advancing the apply projection. The projection records
-entry digests and the encrypted Raft WAL retains the payloads. Normal
-data-server startup still needs to reconcile these mounts from committed
-metadata before public CREATE can publish the table and its serving routes.
+entry digests and the encrypted Raft WAL retains the payloads. At startup
+and after preparation, a registered WAL data server discovers its prepared
+directories and checks the writer cut against its independently pinned
+metadata identity before mounting. Pending ranges stay eligible for retry.
+Mounted ranges advance through the private Raft progress lane. Public
+CREATE still needs a publication transaction and serving routes that
+require evidence from the mounted writers.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

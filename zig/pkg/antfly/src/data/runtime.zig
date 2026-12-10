@@ -4883,6 +4883,69 @@ pub const NativeRaftMount = struct {
     }
 };
 
+/// Rechecks only locally prepared candidates, using a bounded metadata
+/// budget per control round. It owns no routing or storage handles.
+const NativePrimarySweep = struct {
+    const replica = @import("managed_replica.zig");
+    const birth = @import("../metadata/native_primary_birth.zig");
+    const Status = antfly.public_api.http_server.StatusSource;
+    const Context = antfly.public_api.operation.RequestContext;
+
+    candidates: std.ArrayListUnmanaged(u64) = .empty,
+    next: usize = 0,
+
+    fn refresh(self: *NativePrimarySweep, a: std.mem.Allocator, io: std.Io, node: replica.Node) !void {
+        const discovered = try replica.Replica.discoverPreparedNativeGroups(a, io, node);
+        self.candidates.deinit(a);
+        self.candidates = discovered;
+        self.next = 0;
+    }
+
+    fn run(self: *NativePrimarySweep, ranges: *ManagedRaftRanges, cfg: DataServerConfig, authority: replica.Authority, source: Status, max_bytes: usize, context: Context) !void {
+        // On failure advance the cursor too, so a damaged or unready range
+        // cannot starve the rest of this store's prepared assignments.
+        for (0..@min(self.candidates.items.len, 4)) |_| {
+            try context.ensureActive();
+            if (self.next >= self.candidates.items.len) self.next = 0;
+            const position = self.next;
+            const group = self.candidates.items[position];
+            self.next += 1;
+            const mounted = reconcile(ranges, cfg, authority, source, group, max_bytes, context) catch |err| switch (err) {
+                error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+                error.UnsupportedOperation, error.ReadUnavailable, error.MetadataUnavailable, error.NotLeader => return err,
+                else => pending: {
+                    std.log.warn("native primary mount deferred group={d} err={s}", .{ group, @errorName(err) });
+                    break :pending false;
+                },
+            };
+            if (mounted) {
+                _ = self.candidates.swapRemove(position);
+                self.next = position;
+            }
+        }
+    }
+
+    fn reconcile(ranges: *ManagedRaftRanges, cfg: DataServerConfig, authority: replica.Authority, source: Status, group: u64, max_bytes: usize, context: Context) !bool {
+        if (ranges.nativePlanDigest(group) != null) return true;
+        const bytes = try source.systemCatalog(ranges.alloc, context, .{ .native_primary_writer_cut = group });
+        defer ranges.alloc.free(bytes);
+        if (bytes.len > birth.max_cut_bytes) return error.InvalidNativePrimaryReadiness;
+        var parsed = try std.json.parseFromSlice(?birth.PreparationCut, ranges.alloc, bytes, .{});
+        defer parsed.deinit();
+        const cut = if (parsed.value) |*value| value else return false;
+        if (cut.admitted_plan == null) return false;
+        if (cut.range.group_id != group or !std.meta.eql(cut.authority, authority))
+            return error.InvalidNativePrimaryReadiness;
+        try context.ensureActive();
+        try ranges.mountNative(cfg, authority, cut, max_bytes);
+        return true;
+    }
+
+    fn deinit(self: *NativePrimarySweep, a: std.mem.Allocator) void {
+        self.candidates.deinit(a);
+    }
+};
+
 /// Owns the authenticated route, worker pool, and storage host at stable
 /// addresses. The caller serializes Raft rounds and borrows the shared
 /// router and executor until this range has been closed.
@@ -5293,6 +5356,113 @@ pub const ManagedRangeKeys = struct {
     }
 };
 
+test "native primary startup sweep mounts only a locally prepared admitted range" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const replica = @import("managed_replica.zig");
+    const native_birth = @import("../metadata/native_primary_birth.zig");
+    const readiness = @import("../metadata/native_primary_readiness.zig");
+    const abi = @import("kernel_owner_abi");
+    const errors = @import("kernel_error_identity");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var identity = try @import("antfly_local_sources").storage_db_root_signing_identity.loadOrCreate(a, io, root);
+    defer std.crypto.secureZero(u8, &identity.seed);
+    const group = 31;
+    const authority: replica.Authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') };
+    var stores = [_]antfly.metadata.table_manager.StoreRecord{.{
+        .store_id = 19,
+        .node_id = 4,
+        .replica_root_incarnation = identity.root_incarnation,
+        .replica_root_public_key = identity.public_key,
+    }};
+    var placements = [_]antfly.raft.reconciler.PlacementIntent{.{
+        .record = .{ .group_id = group, .replica_id = 1, .local_node_id = 4, .bootstrap_mode = .empty, .metadata_version = 1 },
+        .store_id = 19,
+        .peer_node_ids = &.{4},
+        .serving_state = .planned,
+    }};
+    var cut: native_birth.PreparationCut = .{
+        .authority = authority,
+        .epoch = 1,
+        .table = .{
+            .name = "accounts",
+            .table_id = 7,
+            .storage = .{ .primary_key_policy_id = try @import("antfly_local_sources").common_config.primary_key_policy.PolicyId.parse("00112233445566778899aabbccddeeff") },
+            .desired_replica_count = 1,
+        },
+        .range = .{ .group_id = group, .range_id = 9, .table_id = 7, .start_key = "", .end_key = null, .doc_identity_shard_id = group, .doc_identity_range_id = 9 },
+        .stores = &stores,
+        .placements = &placements,
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "00112233445566778899aabbccddeeff.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    // Ignore an unpublished staging directory, a different node, and names
+    // that parse numerically but are not generated by the storage layout.
+    try tmp.dir.createDirPath(io, "group-32/.node-4.managed-staging/native-primary");
+    try tmp.dir.createDirPath(io, "group-33/node-100/native-primary");
+    try tmp.dir.createDirPath(io, "group-034/node-4/native-primary");
+
+    var kernel: ?*anyopaque = null;
+    try errors.statusToError(abi.antfly_storage_context_create(&.{}, &kernel));
+    defer std.testing.expectEqual(abi.Status.ok, abi.antfly_storage_context_destroy(kernel)) catch unreachable;
+    const cfg: DataServerConfig = .{
+        .replica_root_dir = root,
+        .store_registration = .{ .store_id = 19, .node_id = 4 },
+        .primary_key_registry = .{ .directory = root },
+        .storage_kernel_context_handle = kernel,
+    };
+    const Fixture = struct {
+        cut: *native_birth.PreparationCut,
+        reads: usize = 0,
+        fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
+            return error.UnexpectedStatusRead;
+        }
+        fn catalog(ptr: *anyopaque, allocator: std.mem.Allocator, _: antfly.public_api.operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(call == .native_primary_writer_cut);
+            try std.testing.expectEqual(@as(u64, group), call.native_primary_writer_cut);
+            self.reads += 1;
+            return std.json.Stringify.valueAlloc(allocator, self.cut.*, .{});
+        }
+    };
+    var fixture: Fixture = .{ .cut = &cut };
+    const source: antfly.public_api.http_server.StatusSource = .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } };
+    var ranges = try ManagedRaftRanges.init(a, io, 4);
+    defer ranges.deinit();
+    var sweep: NativePrimarySweep = .{};
+    defer sweep.deinit(a);
+    const node = try cfg.controlledReplicaNode();
+    try sweep.refresh(a, io, node);
+    try std.testing.expectEqual(@as(usize, 0), sweep.candidates.items.len);
+    {
+        const snapshot = cut.snapshot();
+        var prepared = try cfg.openControlledNativeReplica(a, io, authority, &snapshot, group);
+        defer prepared.deinit();
+    }
+    try sweep.refresh(a, io, node);
+    try std.testing.expectEqualSlices(u64, &.{group}, sweep.candidates.items);
+    try sweep.run(&ranges, cfg, authority, source, 16 * 1024 * 1024, .{});
+    try std.testing.expectEqual(@as(usize, 1), fixture.reads);
+    try std.testing.expect(ranges.nativePlanDigest(group) == null);
+    const snapshot = cut.snapshot();
+    var plan = try readiness.Plan.fromCatalog(a, authority, &snapshot, group);
+    defer plan.deinit(a);
+    cut.admitted_plan = plan.digest;
+    try sweep.run(&ranges, cfg, authority, source, 16 * 1024 * 1024, .{});
+    try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+    try std.testing.expectEqual(plan.digest, ranges.nativePlanDigest(group).?);
+    try std.testing.expectEqual(@as(usize, 0), sweep.candidates.items.len);
+    try sweep.refresh(a, io, node);
+    try sweep.run(&ranges, cfg, authority, source, 16 * 1024 * 1024, .{});
+    try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+    try std.testing.expectEqual(@as(usize, 1), ranges.native_mounts.count());
+    try ranges.runRound(true);
+}
+
 test "native primary preparation rejects invalid selectors before reading the catalog" {
     var server: DataServer = undefined;
     try std.testing.expectError(error.InvalidNativePrimaryReadiness, DataServer.nativePrimaryPrepareOperation(
@@ -5419,6 +5589,7 @@ pub const ManagedRaftRanges = struct {
     router: cohort.Router,
     mutex: std.Io.Mutex = .init,
     mounts: std.AutoArrayHashMapUnmanaged(u64, *ManagedCohortMount) = .empty,
+    native_mounts: std.AutoArrayHashMapUnmanaged(u64, *NativeRaftMount) = .empty,
     reads: ReadTracker,
     readers_drained: std.Io.Condition = .init,
     checkpoint_publishing: bool = false,
@@ -5444,6 +5615,27 @@ pub const ManagedRaftRanges = struct {
             .router = .init(a, io, node_id),
             .executor = .init(a, executor_config),
         };
+    }
+
+    fn nativePlanDigest(self: *ManagedRaftRanges, group: u64) ?@import("../metadata/native_primary_readiness.zig").Digest {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.native_mounts.get(group) orelse return null;
+        return mount.host.replica.nativePlanDigest();
+    }
+
+    /// The native control lane serializes mounts. Opening and registering a
+    /// peer does its storage and network setup outside the progress lock.
+    fn mountNative(self: *ManagedRaftRanges, cfg: DataServerConfig, authority: @import("managed_replica.zig").Authority, cut: *@import("../metadata/native_primary_birth.zig").PreparationCut, max_bytes: usize) !void {
+        {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            try self.native_mounts.ensureUnusedCapacity(self.alloc, 1);
+        }
+        const mount = try NativeRaftMount.open(self.alloc, self.io, cfg, authority, cut, &self.router, self.executor.executor(), max_bytes);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.native_mounts.putAssumeCapacityNoClobber(cut.range.group_id, mount);
     }
 
     pub fn ensureMounted(self: *ManagedRaftRanges, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, executor: Executor, max_bytes: usize, file: ?ManagedCohortMount.FileOwner) !*ControlledRaftHost {
@@ -6308,6 +6500,16 @@ pub const ManagedRaftRanges = struct {
         // turn drain this lane when the lock is busy.
         if (!self.mutex.tryLock()) return;
         defer self.mutex.unlock(self.io);
+        for (self.native_mounts.values()) |mount| {
+            const raft = &mount.host.raft;
+            _ = (if (tick) raft.runRound(1, 8) else raft.runProgressRoundBounded(32, 8)) catch |err| switch (err) {
+                error.Canceled, error.Cancelled => return err,
+                else => {
+                    std.log.warn("native primary Raft deferred group={d} err={s}", .{ mount.link.group, @errorName(err) });
+                    continue;
+                },
+            };
+        }
         for (self.mounts.values()) |mount| {
             if (mount.selection_uncertain.load(.acquire) or mount.compaction_failed) continue;
             if (mount.pending_compaction) |pending_compaction| {
@@ -6330,6 +6532,8 @@ pub const ManagedRaftRanges = struct {
 
     /// The control and progress lanes are quiescent before destruction.
     pub fn deinit(self: *ManagedRaftRanges) void {
+        for (self.native_mounts.values()) |mount| mount.deinit();
+        self.native_mounts.deinit(self.alloc);
         for (self.mounts.values()) |mount| mount.deinit();
         self.mounts.deinit(self.alloc);
         self.reads.deinit();
@@ -7692,6 +7896,10 @@ pub const DataServer = struct {
     managed_file_provisioning: ?@import("managed_replica.zig").ManagedFileProvisioning = null,
     managed_range_keys: ?ManagedRangeKeys = null,
     managed_raft_ranges: ?*ManagedRaftRanges = null,
+    native_primary_control: std.Io.Mutex = .init,
+    native_primary_discovery_dirty: bool = true,
+    native_primary_sweep: NativePrimarySweep = .{},
+    native_primary_next_at_ns: u64 = 0,
     checkpoint_read_issuer: ?CheckpointReadCapability.Issuer = null,
     managed_file_running: std.atomic.Value(bool) = .init(false),
     managed_file_sweep: @import("managed_replica.zig").ManagedFileSweep = .{},
@@ -10737,11 +10945,40 @@ pub const DataServer = struct {
         return setup.node.attestManagedCohort(a, setup.io, setup.authority, setup.reporter, scope, .{ .ptr = self, .call = callManagedFileCatalog }, context);
     }
 
+    fn runNativePrimaryRound(self: *DataServer) !void {
+        const ranges = self.managed_raft_ranges orelse return;
+        const raft = self.data_raft orelse return;
+        if (!self.store_registration_confirmed or !self.native_primary_control.tryLock()) return;
+        defer self.native_primary_control.unlock(ranges.io);
+        const now = self.backgroundMonotonicNs();
+        if (now < self.native_primary_next_at_ns) return;
+        self.native_primary_next_at_ns = now +| 2 * std.time.ns_per_s;
+        if (!self.native_primary_discovery_dirty and self.native_primary_sweep.candidates.items.len == 0) return;
+        const setup = try self.managedReplicaSetup();
+        if (self.native_primary_discovery_dirty) {
+            try self.native_primary_sweep.refresh(self.alloc, setup.io, setup.node);
+            self.native_primary_discovery_dirty = false;
+        }
+        try self.native_primary_sweep.run(ranges, .{
+            .replica_root_dir = self.write_source.replica_root_dir,
+            .store_registration = self.store_registration,
+            .primary_key_registry = self.primary_key_registry,
+            .snapshot_key_registry = self.snapshot_key_registry,
+            .storage_kernel_context_handle = self.storageKernelContextHandle(),
+        }, setup.authority, self.status_source, raft.host.http_host.server.cfg.max_request_bytes, .{
+            .deadline_ns = now +| std.time.ns_per_s,
+            .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&setup.io),
+            .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+        });
+    }
+
     fn nativePrimaryPrepareOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../metadata/native_primary_readiness.zig").PrepareRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").Receipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try request.validate();
         try context.ensureActive();
         const setup = try self.managedReplicaSetup();
+        try self.native_primary_control.lock(setup.io);
+        defer self.native_primary_control.unlock(setup.io);
         var node = setup.node;
         if (node.node_id != request.node_id or node.store_id != request.store_id)
             return error.InvalidNativePrimaryReadiness;
@@ -10753,6 +10990,19 @@ pub const DataServer = struct {
         var scoped = try std.json.parseFromSlice(?native_birth.PreparationCut, a, bytes, .{});
         defer scoped.deinit();
         if (scoped.value) |*preparation| {
+            if (preparation.range.group_id != request.data_group) return error.InvalidNativePrimaryReadiness;
+            if (self.managed_raft_ranges) |ranges| if (ranges.nativePlanDigest(request.data_group)) |digest| {
+                const readiness = @import("../metadata/native_primary_readiness.zig");
+                preparation.admitted_plan = digest;
+                var plan = try preparation.admittedPlan(a, setup.authority, request.data_group);
+                defer plan.deinit(a);
+                if (!std.crypto.timing_safe.eql(readiness.Digest, request.plan, plan.digest)) return error.InvalidNativePrimaryReadiness;
+                try context.ensureActive();
+                return @import("managed_replica.zig").Replica.signPreparedNativePlan(a, setup.io, node, &plan);
+            };
+            // Repeat the scan after any attempted private preparation: the
+            // rename might have succeeded even when the receipt did not.
+            self.native_primary_discovery_dirty = true;
             const snapshot = preparation.snapshot();
             try context.ensureActive();
             return @import("managed_replica.zig").Replica.prepareNativeReadiness(a, setup.io, node, setup.authority, &snapshot, request.data_group, request.plan);
@@ -14390,10 +14640,14 @@ pub const DataServer = struct {
                 raft.host.http_host.server.cfg.max_managed_checkpoint_bytes = raft.host.http_host.transport_stack.snapshot_transport.cfg.max_snapshot_bytes;
                 raft.host.http_host.transport_stack.snapshot_transport.cfg.managed_peer_authority = authority;
             }
-            if (self.managed_range_keys != null and self.managed_raft_ranges == null) {
-                const registration = self.store_registration orelse return error.StoreRegistrationRequired;
-                if (self.primary_key_registry.directory == null or raft.host.owned_wal_replica_provider == null)
-                    return error.ManagedPrimaryKeyPolicyUnavailable;
+            const native_mounts_enabled = self.store_registration != null and self.primary_key_registry.directory != null and
+                raft.host.owned_wal_replica_provider != null;
+            if (self.managed_range_keys != null and !native_mounts_enabled) {
+                if (self.store_registration == null) return error.StoreRegistrationRequired;
+                return error.ManagedPrimaryKeyPolicyUnavailable;
+            }
+            if (native_mounts_enabled and self.managed_raft_ranges == null) {
+                const registration = self.store_registration.?;
                 const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
                 const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
                 const ranges = try self.alloc.create(ManagedRaftRanges);
@@ -14699,6 +14953,10 @@ pub const DataServer = struct {
         };
         self.runInitialFkRetirementRound() catch |err| {
             std.log.warn("initial FK retirement maintenance deferred err={s}", .{@errorName(err)});
+        };
+        self.runNativePrimaryRound() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.UnsupportedOperation, error.ReadUnavailable, error.MetadataUnavailable, error.NotLeader => {},
+            else => std.log.warn("native primary discovery deferred err={s}", .{@errorName(err)}),
         };
         self.runManagedFileRound() catch |err| switch (err) {
             error.Canceled, error.Cancelled, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged => {},
@@ -15044,6 +15302,7 @@ pub const DataServer = struct {
         // Drain them before destroying Raft, not merely before destroying the
         // apply state that owns the write source.
         if (self.data_raft_apply) |apply_sm| apply_sm.write_source.quiesce();
+        self.native_primary_sweep.deinit(self.alloc);
         if (self.managed_raft_ranges) |ranges| {
             if (self.data_raft) |raft| raft.host.http_host.server.cfg.managed_cohort_router = null;
             ranges.deinit();

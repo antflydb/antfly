@@ -1296,6 +1296,49 @@ pub const Replica = struct {
         return replica;
     }
 
+    pub fn nativePlanDigest(self: *const Replica) ?native_readiness.Digest {
+        return if (self.native_writer) |*writer| writer.plan.digest else null;
+    }
+
+    /// Only a fully published local replica is a discovery hint. The writer
+    /// still validates all envelopes and the current catalog assignment.
+    pub fn discoverPreparedNativeGroups(a: std.mem.Allocator, io: std.Io, node: Node) !std.ArrayListUnmanaged(u64) {
+        var groups: std.ArrayListUnmanaged(u64) = .empty;
+        errdefer groups.deinit(a);
+        var root = std.Io.Dir.cwd().openDir(io, node.replica_root_dir, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return groups,
+            else => return err,
+        };
+        defer root.close(io);
+        var leaf_buf: [96]u8 = undefined;
+        const node_leaf = try std.fmt.bufPrint(&leaf_buf, "node-{d}", .{node.node_id});
+        var iter = root.iterateAssumeFirstIteration();
+        while (try iter.next(io)) |entry| {
+            if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, "group-")) continue;
+            const id = entry.name["group-".len..];
+            const group = std.fmt.parseInt(u64, id, 10) catch continue;
+            var group_buf: [32]u8 = undefined;
+            if (!local.common_group_ids.isDataGroupId(group) or
+                !std.mem.eql(u8, entry.name, try std.fmt.bufPrint(&group_buf, "group-{d}", .{group}))) continue;
+            var group_dir = root.openDir(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
+                else => return err,
+            };
+            defer group_dir.close(io);
+            var local_dir = group_dir.openDir(io, node_leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
+                else => return err,
+            };
+            defer local_dir.close(io);
+            const primary = local_dir.statFile(io, NativePrimary.leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (primary.kind == .directory) try groups.append(a, group);
+        }
+        return groups;
+    }
+
     pub fn encodeNativeProposal(self: *const Replica, a: std.mem.Allocator, request: local.storage_db_types.BatchRequest) ![]u8 {
         const writer = self.native_writer orelse return error.StorageOwnerAdmissionPending;
         const body = try local.api_internal_batch.encodeBatchRequest(a, request);
@@ -1314,16 +1357,38 @@ pub const Replica = struct {
             if (!std.crypto.timing_safe.eql(native_readiness.Digest, expected, plan.digest))
                 return error.InvalidNativePrimaryReadiness;
         }
-        const signing = local.storage_db_root_signing_identity;
-        var root = try signing.load(a, io, node.replica_root_dir);
-        defer std.crypto.secureZero(u8, &root.seed);
-        var pq = (try signing.loadPqIdentity(a, io, node.replica_root_dir, root.root_incarnation)) orelse
-            return error.StoreRootEnrollmentChanged;
-        defer std.crypto.secureZero(u8, &pq.seed);
+        var signer = try NativeReadinessSigner.load(a, io, node);
+        defer signer.deinit();
         var replica = try openNativePlacement(a, io, node, authority, catalog, group);
         defer replica.deinit();
-        return plan.signPrepared(node.node_id, node.store_id, root, &pq);
+        return plan.signPrepared(node.node_id, node.store_id, signer.root, &signer.pq);
     }
+
+    pub fn signPreparedNativePlan(a: std.mem.Allocator, io: std.Io, node: Node, plan: *const native_readiness.Plan) !native_readiness.Receipt {
+        var signer = try NativeReadinessSigner.load(a, io, node);
+        defer signer.deinit();
+        return plan.signPrepared(node.node_id, node.store_id, signer.root, &signer.pq);
+    }
+
+    const NativeReadinessSigner = struct {
+        const signing = local.storage_db_root_signing_identity;
+        root: signing.State,
+        pq: signing.PqIdentity,
+
+        fn load(a: std.mem.Allocator, io: std.Io, node: Node) !NativeReadinessSigner {
+            var root = try signing.load(a, io, node.replica_root_dir);
+            defer std.crypto.secureZero(u8, &root.seed);
+            var pq = (try signing.loadPqIdentity(a, io, node.replica_root_dir, root.root_incarnation)) orelse
+                return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            return .{ .root = root, .pq = pq };
+        }
+
+        fn deinit(self: *NativeReadinessSigner) void {
+            std.crypto.secureZero(u8, &self.root.seed);
+            std.crypto.secureZero(u8, &self.pq.seed);
+        }
+    };
 
     pub fn openPlacement(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement) !Replica {
         return openBoundPlacement(a, io, node, placement, null, null);
