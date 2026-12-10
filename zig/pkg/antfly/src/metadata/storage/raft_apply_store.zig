@@ -13688,7 +13688,7 @@ pub const ExtensionLifecycleTablePrecondition = struct {
 pub const TableRestoreAdmission = apply_contract.TableRestoreAdmission;
 pub const TableDropProjection = apply_contract.TableDropProjection;
 
-const derived_catalog_index_version = "26";
+const derived_catalog_index_version = "27";
 
 /// One durable, atomic table-topology intent. Placement changes remain the
 /// responsibility of the normal reconciler, but the catalog definition and
@@ -22356,6 +22356,14 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn listSystemCatalogTables(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, input: system_catalog.TableList) ![]u8 {
+        return self.listSystemCatalogTableProjection(alloc, group_id, input, false);
+    }
+
+    pub fn listPublishedSystemCatalogTables(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, input: system_catalog.TableList) ![]u8 {
+        return self.listSystemCatalogTableProjection(alloc, group_id, input, true);
+    }
+
+    fn listSystemCatalogTableProjection(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, input: system_catalog.TableList, include_native: bool) ![]u8 {
         var request = input;
         const projection = @import("../../system_catalog/projection.zig");
         try system_catalog.validateName(request.database);
@@ -22366,14 +22374,25 @@ pub const RaftApplyStore = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const view: system_catalog_storage.View = .{ .alloc = a, .txn = &txn, .group_id = group_id, .meta = try system_catalog_storage.readMeta(a, &txn, group_id) };
-        const membership = if (std.mem.eql(u8, request.database, "default") and std.mem.eql(u8, request.namespace, "public")) try legacyMembershipTxn(a, &txn, group_id) else @as([32]u8, @splat(0));
+        const default_scope = std.mem.eql(u8, request.database, "default") and std.mem.eql(u8, request.namespace, "public");
+        var membership: [32]u8 = if (default_scope) try legacyMembershipTxn(a, &txn, group_id) else @splat(0);
+        if (default_scope and include_native) {
+            for (&membership, try nativeListingMembershipTxn(a, &txn, group_id)) |*byte, native| byte.* ^= native;
+        }
         try projection.checkMembership(request, membership);
         if (request.revision) |revision| if (revision != view.meta.revision) return error.CatalogGenerationChanged;
         if (request.limit) |limit| if (limit == 0 or limit > 1000) return error.InvalidCatalogName;
         var entries: std.ArrayListUnmanaged(projection.TableEntry) = .empty;
+        var native_tables: std.AutoHashMapUnmanaged(u64, void) = .empty;
         if (request.target) |target| {
-            const table = (try self.resolveSystemCatalogResultTxn(metadata.TableRecord, a, &txn, group_id, target)) orelse return error.TableNotFound;
-            try entries.append(a, .{ .name = target.table, .table = table });
+            if (try self.resolveSystemCatalogResultTxn(metadata.TableRecord, a, &txn, group_id, target)) |table| {
+                try entries.append(a, .{ .name = target.table, .table = table });
+            } else {
+                if (!include_native or !target.isDefault()) return error.TableNotFound;
+                const id = (try nativeListingIdTxn(a, &txn, group_id, target.table)) orelse return error.TableNotFound;
+                try native_tables.put(a, id, {});
+                try entries.append(a, .{ .name = target.table, .table = .{ .table_id = id, .name = target.table } });
+            }
         } else if (request.physical_name) |name| {
             const table = (try self.getTableByNameTxn(a, &txn, group_id, name)) orelse return error.TableNotFound;
             try entries.append(a, .{ .name = table.name, .table = table });
@@ -22386,11 +22405,17 @@ pub const RaftApplyStore = struct {
                 } else {
                     if (namespace.id != system_catalog.default_namespace_id) return error.CatalogGenerationChanged;
                     var buf: [160]u8 = undefined;
-                    const bytes = txn.get(try tableKeyForGroup(&buf, group_id, id)) catch |err| switch (err) {
-                        error.NotFound => return error.CatalogGenerationChanged,
-                        else => return err,
-                    };
-                    request.after = (try decodeTableIdentity(a, bytes)).name;
+                    if (try stagingGet(&txn, try tableKeyForGroup(&buf, group_id, id))) |bytes| {
+                        request.after = (try decodeTableIdentity(a, bytes)).name;
+                    } else {
+                        if (!include_native) return error.CatalogGenerationChanged;
+                        const publication_bytes = (try stagingGet(&txn, try native_birth.Publication.key(&buf, group_id, id))) orelse return error.CatalogGenerationChanged;
+                        const publication = try native_birth.Publication.decode(publication_bytes);
+                        const header = try nativePrimaryHeader(a, &txn, group_id, id);
+                        if (!publication.matches(header) or (try nativeListingIdTxn(a, &txn, group_id, header.table.name)) != id)
+                            return error.InvalidDerivedCatalogIndex;
+                        request.after = header.table.name;
+                    }
                 }
                 if (!std.mem.startsWith(u8, request.after.?, request.prefix orelse "")) return error.InvalidCatalogName;
             }
@@ -22425,17 +22450,20 @@ pub const RaftApplyStore = struct {
                     found += 1;
                     if (count != 0 and found >= count) break;
                 }
+                if (include_native)
+                    try appendNativeListingCandidates(a, &txn, view, request, count, base, &entries, &native_tables);
             }
         }
         const page = try projection.selectPage(entries.items, request, view.meta.revision);
         if (request.physical_name == null and request.target == null) {
-            const lookups = try a.alloc(ListingLookup, page.entries.len);
-            for (page.entries, lookups, 0..) |entry, *lookup, i| {
+            var lookups = try std.ArrayList(ListingLookup).initCapacity(a, page.entries.len);
+            for (page.entries, 0..) |entry, i| {
+                if (native_tables.contains(entry.table.table_id)) continue;
                 var buf: [160]u8 = undefined;
-                lookup.* = .{ .key = try a.dupe(u8, try tableKeyForGroup(&buf, group_id, entry.table.table_id)), .index = i };
+                lookups.appendAssumeCapacity(.{ .key = try a.dupe(u8, try tableKeyForGroup(&buf, group_id, entry.table.table_id)), .index = i });
             }
-            const values = try readListingKeys(a, &txn, lookups);
-            for (lookups, values) |lookup, bytes| {
+            const values = try readListingKeys(a, &txn, lookups.items);
+            for (lookups.items, values) |lookup, bytes| {
                 const entry = &page.entries[lookup.index];
                 const table = try decodeTableRecord(a, bytes orelse return error.InvalidCatalogRecord);
                 if (table.table_id != entry.table.table_id or !std.mem.eql(u8, table.name, entry.table.name)) return error.InvalidCatalogRecord;
@@ -22444,6 +22472,7 @@ pub const RaftApplyStore = struct {
         }
         var replication: std.ArrayListUnmanaged(metadata.ReplicationSourceStatusRecord) = .empty;
         if (request.target != null or request.physical_name != null) for (page.entries) |entry| {
+            if (native_tables.contains(entry.table.table_id)) continue;
             const prefix = try std.fmt.allocPrint(a, "\x00\x00__metadata__:metadata_replication_source_status:{d}:{d}:", .{ group_id, entry.table.table_id });
             for (try docstore.DocStore.scanPrefixTxn(a, &txn, prefix)) |row| {
                 const status = try readProjectedReplicationSourceStatus(a, &txn, group_id, row.value);
@@ -22454,6 +22483,7 @@ pub const RaftApplyStore = struct {
         var ranges: std.ArrayListUnmanaged(metadata.RangeRecord) = .empty;
         var intents: std.ArrayListUnmanaged(raft_reconciler.PlacementIntent) = .empty;
         for (page.entries) |entry| {
+            if (native_tables.contains(entry.table.table_id)) continue;
             for (try self.indexedTableRangeIdsTxn(a, &txn, group_id, entry.table.table_id)) |id| {
                 var buf: [192]u8 = undefined;
                 const range = try decodeRangeRecord(a, try txn.get(try rangeKeyForGroup(&buf, group_id, id)));
@@ -22514,6 +22544,15 @@ pub const RaftApplyStore = struct {
         for (stores, 0..) |*store, i| {
             store.group_statuses = group_reports[i].items;
             store.runtime_statuses = runtime_reports[i].items;
+        }
+        for (page.entries) |*entry| {
+            if (!native_tables.contains(entry.table.table_id)) continue;
+            const header = try nativePrimaryHeader(a, &txn, group_id, entry.table.table_id);
+            if (!std.mem.eql(u8, entry.name, header.table.name)) return error.InvalidDerivedCatalogIndex;
+            _ = (try nativePrimaryPublicationTxn(&txn, group_id, header)) orelse return error.InvalidDerivedCatalogIndex;
+            entry.table = header.table;
+            for (try @import("../../api/tables.zig").deriveInitialRangesForGeneration(a, header.table, header.transition_generation)) |range|
+                try ranges.append(a, range);
         }
         return std.json.Stringify.valueAlloc(alloc, projection.TableListing{ .revision = view.meta.revision, .entries = page.entries, .legacy_membership = membership, .next_after = page.next, .next_table_id = if (page.next != null) page.entries[page.entries.len - 1].table.table_id else null, .ranges = ranges.items, .stores = stores, .placement_intents = intents.items, .replication_source_statuses = replication.items }, .{});
     }
@@ -26864,6 +26903,7 @@ pub const RaftApplyStore = struct {
         if (mode == .apply) {
             var key: [256]u8 = undefined;
             try txn.put(try native_birth.Publication.key(&key, group, publication.table_id), &publication.encode());
+            try putNativeListingTxn(a, txn, group, header.table);
         }
     }
 
@@ -38207,6 +38247,96 @@ pub const RaftApplyStore = struct {
         try txn.put(try legacyMembershipKey(a, group_id), &fingerprint);
     }
 
+    fn nativeListingPrefix(a: std.mem.Allocator, group: u64) ![]u8 {
+        return std.fmt.allocPrint(a, "\x00\x00__metadata_derived__:catalog_native_primary:{d}:", .{group});
+    }
+
+    fn nativeListingMembershipKey(a: std.mem.Allocator, group: u64) ![]u8 {
+        return std.fmt.allocPrint(a, "\x00\x00__metadata_derived__:catalog_native_primary_membership:{d}", .{group});
+    }
+
+    fn nativeListingMembershipTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64) ![32]u8 {
+        const value = (try stagingGet(txn, try nativeListingMembershipKey(a, group))) orelse return @splat(0);
+        if (value.len != 32) return error.InvalidDerivedCatalogIndex;
+        return value[0..32].*;
+    }
+
+    fn nativeListingIdTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, name: []const u8) !?u64 {
+        const key = try std.mem.concat(a, u8, &.{ try nativeListingPrefix(a, group), name });
+        const value = (try stagingGet(txn, key)) orelse return null;
+        if (value.len != 8) return error.InvalidDerivedCatalogIndex;
+        return std.mem.readInt(u64, value[0..8], .big);
+    }
+
+    fn putNativeListingTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, table: metadata.TableRecord) !void {
+        const key = try std.mem.concat(a, u8, &.{ try nativeListingPrefix(a, group), table.name });
+        var id_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &id_bytes, table.table_id, .big);
+        if (try stagingGet(txn, key)) |previous| {
+            if (!std.mem.eql(u8, previous, &id_bytes)) return error.InvalidDerivedCatalogIndex;
+            return;
+        }
+        var fingerprint = try nativeListingMembershipTxn(a, txn, group);
+        const legacy_id = @import("../../system_catalog/projection.zig").legacyIdentity(table.table_id, table.name);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/native-primary-listing/v1");
+        hash.update(&legacy_id);
+        for (&fingerprint, hash.finalResult()) |*byte, identity| byte.* ^= identity;
+        try txn.put(key, &id_bytes);
+        try txn.put(try nativeListingMembershipKey(a, group), &fingerprint);
+    }
+
+    fn rebuildNativeListingTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64) !void {
+        var buf: [256]u8 = undefined;
+        const prefix = try native_birth.Publication.prefix(&buf, group);
+        // Publication rows are the durable source. Reserved and prepared
+        // names never enter this index, including when rebuilding a snapshot.
+        const publications = try docstore.DocStore.scanPrefixTxn(a, txn, prefix);
+        for (publications) |row| {
+            const publication = try native_birth.Publication.decode(row.value);
+            const header = try nativePrimaryHeader(a, txn, group, publication.table_id);
+            if (!publication.matches(header)) return error.InvalidCatalogRecord;
+            try putNativeListingTxn(a, txn, group, header.table);
+        }
+    }
+
+    fn appendNativeListingCandidates(
+        a: std.mem.Allocator,
+        txn: *docstore.DocStore.Txn,
+        view: system_catalog_storage.View,
+        request: system_catalog.TableList,
+        count: usize,
+        legacy_prefix: []const u8,
+        entries: *std.ArrayListUnmanaged(@import("../../system_catalog/projection.zig").TableEntry),
+        native_tables: *std.AutoHashMapUnmanaged(u64, void),
+    ) !void {
+        const base = try nativeListingPrefix(a, view.group_id);
+        const prefix = try std.mem.concat(a, u8, &.{ base, request.prefix orelse "" });
+        const after = if (request.after) |name| try std.mem.concat(a, u8, &.{ base, name }) else prefix;
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var row = try cursor.seekAtOrAfter(if (std.mem.lessThan(u8, after, prefix)) prefix else after);
+        var found: usize = 0;
+        var key_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
+        while (row) |kv| : (row = try cursor.next()) {
+            if (!std.mem.startsWith(u8, kv.key, prefix)) break;
+            const name = kv.key[base.len..];
+            if (request.after) |previous| if (!std.mem.lessThan(u8, previous, name)) continue;
+            if (kv.value.len != 8) return error.InvalidDerivedCatalogIndex;
+            const id = std.mem.readInt(u64, kv.value[0..8], .big);
+            // Pre-294 private publications could collide with old ordinary
+            // names. Preserve ordinary precedence until that name is freed.
+            if (try system_catalog_storage.findIdentity(a, txn, view.group_id, .table, system_catalog.default_namespace_id, name) != null or
+                try stagingGet(txn, try std.fmt.bufPrint(&key_buf, "{s}{s}", .{ legacy_prefix, name })) != null)
+                continue;
+            const owned_name = try a.dupe(u8, name);
+            try native_tables.put(a, id, {});
+            try entries.append(a, .{ .name = owned_name, .table = .{ .name = owned_name, .table_id = id } });
+            found += 1;
+            if (count != 0 and found >= count) break;
+        }
+    }
+
     const ListingLookup = struct {
         key: []const u8,
         index: usize,
@@ -39766,6 +39896,9 @@ pub const RaftApplyStore = struct {
         const listing_alloc = listing_arena.allocator();
         try txn.put(try legacyMembershipKey(listing_alloc, group_id), &@as([32]u8, @splat(0)));
         try self.deleteDerivedPrefixTxn(txn, try legacyListingPrefix(listing_alloc, group_id));
+        try self.deleteDerivedPrefixTxn(txn, try nativeListingPrefix(listing_alloc, group_id));
+        try txn.put(try nativeListingMembershipKey(listing_alloc, group_id), &@as([32]u8, @splat(0)));
+        try rebuildNativeListingTxn(listing_alloc, txn, group_id);
         try self.deleteDerivedPrefixTxn(txn, try std.fmt.allocPrint(listing_alloc, "\x00\x00__metadata_derived__:catalog_store:{d}:", .{group_id}));
         try self.deleteDerivedPrefixTxn(txn, try std.fmt.allocPrint(listing_alloc, "\x00\x00__metadata_derived__:catalog_store_groups:{d}:", .{group_id}));
         try self.deleteDerivedPrefixTxn(txn, try std.fmt.allocPrint(listing_alloc, "\x00\x00__metadata_derived__:catalog_report:{d}:", .{group_id}));
@@ -67720,6 +67853,14 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     const low: native_birth.PointRouteRequest = .{ .table = private_table.name, .key_hex = "01" };
     const high: native_birth.PointRouteRequest = .{ .table = private_table.name, .key_hex = "ff" };
     try std.testing.expectEqualSlices(u8, "null", try source.nativePrimaryPointRouteJson(a, group, low));
+    const Projection = @import("../../system_catalog/projection.zig").TableListing;
+    const native_target = try system_catalog.Target.literal(private_table.name);
+    try std.testing.expectError(error.TableNotFound, source.listPublishedSystemCatalogTables(a, group, .{ .target = native_target }));
+    try source.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 72, .name = "private-native-tail" } });
+    const listing_request: system_catalog.TableList = .{ .prefix = private_table.name, .limit = 1 };
+    const before_publication = try std.json.parseFromSliceLeaky(Projection, a, try source.listPublishedSystemCatalogTables(a, group, listing_request), .{});
+    try std.testing.expectEqual(@as(usize, 1), before_publication.entries.len);
+    try std.testing.expectEqualStrings("private-native-tail", before_publication.entries[0].name);
     const publication = try source.nativePrimaryPublicationPlan(group, private_table.table_id);
     try std.testing.expectEqual(mounted_complete.plan.?, publication.mount_plan);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.nativePrimaryPublicationControl(group, publication, true));
@@ -67733,6 +67874,28 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try Apply.command(&source, a, group, 12, .{ .publish_native_primary_routes = publication });
     try source.nativePrimaryPublicationControl(group, publication, true);
     try std.testing.expectEqual(publication, try source.nativePrimaryPublicationPlan(group, private_table.table_id));
+    var stale_listing = listing_request;
+    stale_listing.revision = before_publication.revision;
+    stale_listing.legacy_membership = before_publication.legacy_membership;
+    try std.testing.expectError(error.CatalogGenerationChanged, source.listPublishedSystemCatalogTables(a, group, stale_listing));
+    const first_page = try std.json.parseFromSliceLeaky(Projection, a, try source.listPublishedSystemCatalogTables(a, group, listing_request), .{});
+    try std.testing.expectEqual(before_publication.revision, first_page.revision);
+    try std.testing.expectEqual(private_table.table_id, first_page.next_table_id.?);
+    try std.testing.expectEqual(@as(usize, 1), first_page.entries.len);
+    try std.testing.expectEqual(private_table.storage.primary_key_policy_id, first_page.entries[0].table.storage.primary_key_policy_id);
+    try std.testing.expectEqual(@as(usize, 2), first_page.ranges.len);
+    try std.testing.expectEqual(@as(usize, 0), first_page.stores.len);
+    try std.testing.expectError(error.TableNotFound, source.listSystemCatalogTables(a, group, .{ .target = native_target }));
+    const status_request: system_catalog.TableList = .{ .target = native_target };
+    const status_json = try source.listPublishedSystemCatalogTables(a, group, status_request);
+    var next = listing_request;
+    next.after_table_id = first_page.next_table_id;
+    next.revision = first_page.revision;
+    next.legacy_membership = first_page.legacy_membership;
+    const second_page = try std.json.parseFromSliceLeaky(Projection, a, try source.listPublishedSystemCatalogTables(a, group, next), .{});
+    try std.testing.expectEqual(@as(usize, 1), second_page.entries.len);
+    try std.testing.expectEqualStrings("private-native-tail", second_page.entries[0].name);
+    try std.testing.expect(second_page.next_table_id == null);
     for ([_]native_birth.PointRouteRequest{ low, high }, 0..) |request, ordinal| {
         const route_bytes = try source.nativePrimaryPointRouteJson(a, group, request);
         const route = (try std.json.parseFromSliceLeaky(?native_birth.PointRoute, a, route_bytes, .{})) orelse return error.TestUnexpectedResult;
@@ -67791,6 +67954,8 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try restored.nativePrimaryMountControl(group, mounted_bytes, true);
     try restored.nativePrimaryMountControl(group, second_mount, true);
     try restored.nativePrimaryPublicationControl(group, publication, true);
+    try std.testing.expectEqualStrings(status_json, try restored.listPublishedSystemCatalogTables(a, group, status_request));
+    try std.testing.expectEqualStrings(try source.listPublishedSystemCatalogTables(a, group, next), try restored.listPublishedSystemCatalogTables(a, group, next));
     try std.testing.expectEqualSlices(u8, try source.nativePrimaryPointRouteJson(a, group, high), try restored.nativePrimaryPointRouteJson(a, group, high));
     const recovered = try restored.nativePrimaryTableReadiness(a, group, table.table_id);
     try std.testing.expectEqualDeep(complete, recovered);

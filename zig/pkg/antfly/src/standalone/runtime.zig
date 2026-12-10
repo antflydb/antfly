@@ -4372,6 +4372,7 @@ const LocalStandaloneMetadata = struct {
                 return std.json.Stringify.valueAlloc(alloc, system_catalog.Meta{ .revision = self.systemCatalogState().revision, .next_id = self.systemCatalogState().next_id, .last_command = hash }, .{});
             },
             .table_status, .list_tables => unreachable,
+            .published_table_listing => return error.UnsupportedOperation,
             .export_snapshot => {
                 // Admission history survives DROP of the last sequence, and
                 // is not part of the in-memory logical resource projection.

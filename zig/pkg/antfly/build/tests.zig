@@ -3886,6 +3886,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "HTTP managed public document lookup",
             "HTTP public native encrypted lookup and batch follow the admitted voters",
             "HTTP public native encrypted CREATE resumes one reservation",
+            "HTTP published native inventory follows normal public table permissions",
             "HTTP managed table principal issues live document and typed SQL point grants",
             "managed point read requires a service credential",
             "managed coordinator retries only definitely unsubmitted writes",

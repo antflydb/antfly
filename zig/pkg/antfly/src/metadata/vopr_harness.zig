@@ -7101,6 +7101,7 @@ pub const MetadataAdminVoprSource = struct {
             .graph_authority => |request| try std.json.Stringify.valueAlloc(alloc, try store.graphAuthority(alloc, group_id, request), .{}),
             .read => |request| try store.systemCatalogRead(alloc, group_id, request),
             .list_tables => |request| try store.listSystemCatalogTables(alloc, group_id, request),
+            .published_table_listing => |request| try store.listPublishedSystemCatalogTables(alloc, group_id, request),
             .table_status => |request| try store.listSystemCatalogTables(alloc, group_id, request.listing()),
             .resolver_catalog_read => |request| try store.resolverCatalogRead(alloc, group_id, request),
             .mutate => unreachable,

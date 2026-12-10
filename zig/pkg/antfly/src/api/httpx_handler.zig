@@ -11643,6 +11643,7 @@ pub const AntflyApiHandler = struct {
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         if (params.pattern != null) return textResponse(ctx, 400, "unsupported table pattern");
         const route = try system_catalog_routes.parseAlloc(ctx.allocator, http_server_mod.stripApiPrefix(ctx.request.uri.path));
+        defer if (route) |value| value.deinit(ctx.allocator);
         var request: @import("antfly_local_sources").system_catalog_domain.TableList = .{
             .database = if (route) |value| value.database else "default",
             .namespace = if (route) |value| value.namespace else "public",
@@ -23241,6 +23242,101 @@ test "httpx relational row query mutation endpoints enforce exact versions and s
     var stale_schema = try requestWithRetry(&client, io.io(), .POST, query_url, "{\"fields\":[],\"schema_version\":99}", &headers, 20);
     defer stale_schema.deinit();
     try std.testing.expectEqual(@as(u16, 409), stale_schema.status.code);
+}
+
+test "HTTP published native inventory follows normal public table permissions" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        const TableListing = @import("../system_catalog/projection.zig").TableListing;
+        const table: metadata_table_manager.TableRecord = .{
+            .table_id = 7,
+            .name = "protected-docs",
+            .schema_json = "{\"version\":1}",
+            .indexes_json = "{}",
+            .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(0x12) } },
+        };
+        var ranges = [_]metadata_table_manager.RangeRecord{.{ .table_id = 7, .group_id = 104, .start_key = "", .end_key = null }};
+        point_calls: usize = 0,
+        list_calls: usize = 0,
+
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, _: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (call != .published_table_listing) return error.UnexpectedTestCall;
+            if (call.published_table_listing.target) |target| {
+                self.point_calls += 1;
+                try std.testing.expect(target.isDefault());
+                try std.testing.expectEqualStrings(table.name, target.table);
+            } else {
+                self.list_calls += 1;
+                try std.testing.expectEqualStrings("protected", call.published_table_listing.prefix.?);
+            }
+            return std.json.Stringify.valueAlloc(alloc, TableListing{
+                .revision = 5,
+                .entries = &.{.{ .name = table.name, .table = table }},
+                .ranges = &ranges,
+            }, .{});
+        }
+
+        fn request(handler: *AntflyApiHandler, authorization: []const u8, point: bool) !httpx.Response {
+            const base = "/db/v1/databases/default/namespaces/public/tables";
+            var req = try httpx.Request.init(a, .GET, if (point) base ++ "/protected-docs" else base);
+            defer req.deinit();
+            try req.headers.append("authorization", authorization);
+            var ctx = httpx.Context.init(a, std.testing.io, &req);
+            defer ctx.deinit();
+            return if (point) handler.getNamespaceTable(&ctx, "default", "public", table.name) else handler.listNamespaceTables(&ctx, "default", "public", .{ .prefix = "protected" });
+        }
+    };
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var read_permission = try usermgr.Permission.initOwned(a, .table, Fixture.table.name, .read);
+    defer read_permission.deinit(a);
+    var reader = try auth.manager.createUser("protected-inventory-reader", "secret", &.{read_permission});
+    defer reader.deinit(a);
+    var denied = try auth.manager.createUser("protected-inventory-denied", "secret", &.{});
+    defer denied.deinit(a);
+    const reader_auth = try encodeBasicAuthorization(a, "protected-inventory-reader", "secret");
+    defer a.free(reader_auth);
+    const denied_auth = try encodeBasicAuthorization(a, "protected-inventory-denied", "secret");
+    defer a.free(denied_auth);
+    var fixture: Fixture = .{};
+    var server = ApiHttpServer.init(a, .{
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .internal_service_secret = "private-service-credential-material",
+        .internal_service_issuer = "native-inventory",
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.catalog, .supports_published_native_inventory = true } }, null, null);
+    defer server.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &server };
+
+    for ([_]bool{ true, false }) |point| {
+        var response = try Fixture.request(&handler, reader_auth, point);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        defer parsed.deinit();
+        const table = if (point) parsed.value else parsed.value.array.items[0];
+        try std.testing.expectEqualStrings(Fixture.table.name, table.object.get("name").?.string);
+        try std.testing.expectEqualStrings("12121212121212121212121212121212", table.object.get("storage").?.object.get("primary_key_policy_id").?.string);
+        try std.testing.expect(table.object.get("shards").?.object.contains("104"));
+        try std.testing.expect(!table.object.get("storage_status").?.object.contains("empty"));
+    }
+    {
+        var response = try Fixture.request(&handler, denied_auth, true);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+    }
+    {
+        var response = try Fixture.request(&handler, denied_auth, false);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        try std.testing.expectEqualStrings("[]", response.body.?);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.point_calls);
+    try std.testing.expectEqual(@as(usize, 2), fixture.list_calls);
 }
 
 test "HTTP public native encrypted CREATE resumes one reservation and waits for publication" {

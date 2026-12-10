@@ -38624,6 +38624,7 @@ const RemoteMetadataSource = struct {
             .pg_publications = self.pgPublicationPort(),
             .vtable = &.{
                 .system_catalog = remoteSystemCatalog,
+                .supports_published_native_inventory = true,
                 .table_record = remoteTableRecord,
                 .tracks_sql_submission = true,
                 .supports_query_definitions = true,

@@ -2381,6 +2381,10 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.listSystemCatalogTables(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .catalog_list_published_tables => |input| {
+                    const value = handle.store.listPublishedSystemCatalogTables(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .privacy_due_table => |now| {
                     const value = handle.store.nextPrivacyTable(a, group_id, now) catch |err| break :blk metadataProjectionStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);

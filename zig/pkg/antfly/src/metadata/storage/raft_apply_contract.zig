@@ -453,6 +453,7 @@ pub const CatalogProjectionRequest = union(enum) {
     sql_population_lineage: @import("../../system_catalog/server_call.zig").SqlPopulationLineageRequest,
     sql_snapshot_cohort: @import("../../system_catalog/server_call.zig").SqlSnapshotCohortRequest,
     catalog_list_tables: system_catalog.TableList,
+    catalog_list_published_tables: system_catalog.TableList,
     privacy_due_table: i64,
     table_by_name: []const u8,
     catalog_meta: void,

@@ -3174,6 +3174,14 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         },
         .table_status => |target| listTablesJson(svc, alloc, context, target.listing()),
         .list_tables => |request| listTablesJson(svc, alloc, context, request),
+        .published_table_listing => |request| blk: {
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            const result = try store.listPublishedSystemCatalogTables(alloc, svc.metadata_group_id, request);
+            errdefer alloc.free(result);
+            try context.ensureActive();
+            break :blk result;
+        },
         .export_snapshot => blk: {
             try svc.ensureLinearizableReadWithContext(context);
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;

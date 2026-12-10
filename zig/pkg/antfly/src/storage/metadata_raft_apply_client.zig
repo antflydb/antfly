@@ -507,6 +507,9 @@ pub const RaftApplyStore = struct {
     pub fn listSystemCatalogTables(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: system_catalog.TableList) ![]u8 {
         return self.catalogProjection([]u8, alloc, group_id, .{ .catalog_list_tables = request });
     }
+    pub fn listPublishedSystemCatalogTables(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: system_catalog.TableList) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group_id, .{ .catalog_list_published_tables = request });
+    }
     pub fn systemCatalogMeta(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !system_catalog.Meta {
         return self.catalogProjection(system_catalog.Meta, alloc, group_id, .{ .catalog_meta = {} });
     }

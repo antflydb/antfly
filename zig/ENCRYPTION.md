@@ -3410,7 +3410,12 @@ success after the mount plan is verified and the matching publication is
 confirmed. An unconfirmed response can be retried with the same name and
 definition. A conflicting definition is rejected. The initial owner
 supports local document schemas without TTL or SQL declarations. Public
-list, status, drop, backup and restore integration, cross-range batches,
+list and status in the default namespace return published tables, their
+schemas, initial ranges and key-policy IDs under the usual read permissions.
+Native runtime storage counters are omitted. A local name index is rebuilt
+from publication records after snapshot install or upgrade. Pagination
+fences publication changes alongside ordinary catalog membership.
+Public drop, backup and restore integration, cross-range batches,
 policy-aware mutations, search, and typed relational serving remain open.
 
 The writer compresses the table before encryption. Keys, values, namespace

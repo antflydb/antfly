@@ -2278,6 +2278,7 @@ pub const StatusSource = struct {
         supports_resolver_authority: bool = false,
         acquire_join_planning: ?*const fn (*anyopaque, table_router.RouteBudget) anyerror!?*join_planning.Generation = null,
         tracks_sql_submission: bool = false,
+        supports_published_native_inventory: bool = false,
         system_catalog: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 = null,
 
         privacy_mutation: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, ?[]const u8, bool, api_operation.RequestContext) anyerror!@import("privacy.zig").Response = null,
@@ -3096,6 +3097,7 @@ pub const StatusSource = struct {
         return .{
             .system_catalog = Gen.systemCatalog,
             .tracks_sql_submission = true,
+            .supports_published_native_inventory = true,
             .supports_query_definitions = true,
             .supports_index_annotations = true,
             .supports_sql_views = true,
@@ -12753,15 +12755,25 @@ pub const ApiHttpServer = struct {
         return self.encodeProjectedTableStatus(.{}, table_name, label, true);
     }
     pub fn encodeProjectedTableStatus(self: *ApiHttpServer, context: api_operation.RequestContext, table_name: []const u8, label: []const u8, include_runtime: bool) !?[]u8 {
-        return self.encodeTableStatusTarget(context, .{ .physical = table_name }, label, include_runtime);
+        return self.encodeTableStatusTarget(context, .{ .physical = table_name }, label, include_runtime, false);
     }
     pub fn encodeScopedTableStatus(self: *ApiHttpServer, context: api_operation.RequestContext, target: system_catalog.Target, label: []const u8, identity: ?AuthenticatedIdentity) !?[]u8 {
         const key = try target.resourceNameAlloc(self.alloc);
         defer self.alloc.free(key);
         if (!try tablePermissionCurrentlyAllowed(identity, key, .read)) return error.Forbidden;
-        return self.encodeTableStatusTarget(context, .{ .logical = target }, label, true);
+        return self.encodeTableStatusTarget(context, .{ .logical = target }, label, true, !self.cfg.auth_enabled or identity != null);
     }
-    fn encodeTableStatusTarget(self: *ApiHttpServer, context: api_operation.RequestContext, target: system_catalog.TableStatusTarget, label: []const u8, include_runtime: bool) !?[]u8 {
+    fn readPublicTableListing(self: *ApiHttpServer, a: std.mem.Allocator, context: api_operation.RequestContext, request: system_catalog.TableList, legacy: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+        if (self.source.vtable.supports_published_native_inventory and self.cfg.internal_service_secret != null and self.cfg.internal_service_issuer != null) {
+            return self.source.systemCatalog(a, context, .{ .published_table_listing = request }) catch |err| switch (err) {
+                error.UnsupportedOperation => self.source.systemCatalog(a, context, legacy),
+                else => err,
+            };
+        }
+        return self.source.systemCatalog(a, context, legacy);
+    }
+
+    fn encodeTableStatusTarget(self: *ApiHttpServer, context: api_operation.RequestContext, target: system_catalog.TableStatusTarget, label: []const u8, include_runtime: bool, include_native: bool) !?[]u8 {
         var table_name = switch (target) {
             .physical => |name| name,
             .logical => |name| name.table,
@@ -12773,8 +12785,12 @@ pub const ApiHttpServer = struct {
         defer if (legacy) |*snapshot| self.source.freeAdminSnapshot(snapshot);
         var snapshot: metadata_api.AdminSnapshot = undefined;
         if (self.source.vtable.system_catalog != null) {
-            const bytes = self.source.systemCatalog(arena.allocator(), context, .{ .table_status = target }) catch |err| switch (err) {
-                error.TableNotFound => return null,
+            const legacy_call: @import("../system_catalog/server_call.zig").Call = .{ .table_status = target };
+            const bytes = (if (include_native and target == .logical and target.logical.isDefault())
+                self.readPublicTableListing(arena.allocator(), context, target.listing(), legacy_call)
+            else
+                self.source.systemCatalog(arena.allocator(), context, legacy_call)) catch |err| switch (err) {
+                error.TableNotFound, error.CatalogNotFound => return null,
                 else => return err,
             };
             const listing = try std.json.parseFromSliceLeaky(@import("../system_catalog/projection.zig").TableListing, arena.allocator(), bytes, .{});
@@ -12789,9 +12805,10 @@ pub const ApiHttpServer = struct {
             legacy = (try self.source.adminSnapshot()) orelse return null;
             snapshot = legacy.?;
         }
-        if (tables_api.findTableByName(&snapshot, table_name) == null) return null;
+        const table = tables_api.findTableByName(&snapshot, table_name) orelse return null;
+        const native_primary = table.storage.primary_key_policy_id != null;
         var storage_status_buf: [1]tables_api.TableStorageStatus = undefined;
-        const storage_statuses = if (include_runtime) try self.bestEffortSingleTableStorageStatuses(table_name, &snapshot, &storage_status_buf) else null;
+        const storage_statuses = if (include_runtime and !native_primary) try self.bestEffortSingleTableStorageStatuses(table_name, &snapshot, &storage_status_buf) else null;
         const observed: []table_reads.ObservedDynamicFieldCapabilitySet = if (storage_statuses != null) self.bestEffortObservedDynamicFieldCapabilitySets(table_name) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => &.{},
@@ -13042,6 +13059,7 @@ pub const ApiHttpServer = struct {
         defer runtime_index.deinit();
 
         for (snapshot.tables) |*table| {
+            if (table.storage.primary_key_policy_id != null) continue;
             if (prefix) |pfx| {
                 if (!std.mem.startsWith(u8, table.name, pfx)) continue;
             }
@@ -27494,7 +27512,13 @@ pub const ApiHttpServer = struct {
         var next_cursor: ?[]u8 = null;
         errdefer if (next_cursor) |cursor| self.alloc.free(cursor);
         if (self.source.vtable.system_catalog != null) {
-            const bytes = try self.source.systemCatalog(arena, context, .{ .list_tables = request });
+            const legacy_call: @import("../system_catalog/server_call.zig").Call = .{ .list_tables = request };
+            const bytes = if ((!self.cfg.auth_enabled or identity != null) and
+                std.mem.eql(u8, request.database, system_catalog.default_database_name) and
+                std.mem.eql(u8, request.namespace, system_catalog.default_namespace_name))
+                try self.readPublicTableListing(arena, context, request, legacy_call)
+            else
+                try self.source.systemCatalog(arena, context, legacy_call);
             const listing = try std.json.parseFromSliceLeaky(@import("../system_catalog/projection.zig").TableListing, arena, bytes, .{});
             snapshot = try listing.adminSnapshot(arena);
             if (listing.next_table_id) |after| next_cursor = try @import("system_catalog_pagination.zig").encode(self.alloc, request, listing.revision, listing.legacy_membership, after);

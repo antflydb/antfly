@@ -271,6 +271,7 @@ pub const Call = union(enum) {
     fk_initial_retirement_ack: @import("../metadata/fk_initial_retirement_wire.zig").AckRequest,
     setting_mutate: @import("antfly_local_sources").system_catalog_settings.Request,
     list_tables: TableList,
+    published_table_listing: TableList,
     export_snapshot: void,
     read: Read,
     graph_authority: GraphAuthority,

@@ -2387,8 +2387,7 @@ fn buildTableStatusWithRanges(
     ranges: []const *const metadata_table_manager.RangeRecord,
     definition: ?*const DefinitionCache.Entry,
 ) !metadata_openapi.TableStatus {
-    // The public status schema cannot describe a protected primary until server admission ships.
-    try table.storage.requireServerPrimaryAvailable();
+    const native_primary = table.storage.primary_key_policy_id != null;
     var shards = std.json.ArrayHashMap(metadata_openapi.ShardConfig){};
     for (ranges) |range_ref| {
         const key = try std.fmt.allocPrint(alloc, "{d}", .{range_ref.group_id});
@@ -2398,7 +2397,7 @@ fn buildTableStatusWithRanges(
         try shards.map.put(alloc, key, .{ .byte_range = byte_range });
     }
 
-    const empty = if (storage_status) |status| status.empty else ranges.len == 0;
+    const empty: ?bool = if (storage_status) |status| status.empty else if (native_primary) null else ranges.len == 0;
     const lsm_status = if (storage_status) |status|
         if (status.lsm) |lsm| generatedLsmStorageStatus(lsm) else null
     else
@@ -2407,7 +2406,11 @@ fn buildTableStatusWithRanges(
         .name = table.name,
         .table_id = try std.fmt.allocPrint(alloc, "{d}", .{table.table_id}),
         .description = if (table.description.len > 0) table.description else null,
-        .storage = .{ .engine = @tagName(table.storage.engine), .dense_embeddings = @tagName(table.storage.dense_embeddings) },
+        .storage = .{
+            .engine = @tagName(table.storage.engine),
+            .dense_embeddings = @tagName(table.storage.dense_embeddings),
+            .primary_key_policy_id = if (table.storage.primary_key_policy_id) |id| try alloc.dupe(u8, &std.fmt.bytesToHex(id.bytes, .lower)) else null,
+        },
         .indexes = try parseTableIndexes(alloc, table.indexes_json),
         .shards = shards,
         .schema = if (definition) |value| value.schema else try parseOptionalTableSchema(alloc, table.schema_json),
