@@ -4255,6 +4255,10 @@ test "cold mapped exact candidate latency benchmark" {
         fn run(self: *@This(), snapshot: *const Opened, read_io: std.Io, gate: *std.Io.Event, ready: *std.atomic.Value(usize), dispatch_io: std.Io) void {
             _ = ready.fetchAdd(1, .release);
             gate.waitUncancelable(dispatch_io);
+            self.execute(snapshot, read_io);
+        }
+
+        fn execute(self: *@This(), snapshot: *const Opened, read_io: std.Io) void {
             const start = readWindowClock({});
             self.read(snapshot, read_io) catch |err| {
                 self.failure = err;
@@ -4293,9 +4297,60 @@ test "cold mapped exact candidate latency benchmark" {
     defer callers.deinit();
     const dispatch_io = callers.io();
     const mapping = opened.blocks[0].shared.payload.mapped.bytes;
+    const page_size = std.heap.pageSize();
+    const page_users = try a.alloc(u8, std.math.divCeil(usize, mapping.len, page_size) catch unreachable);
+    defer a.free(page_users);
+    @memset(page_users, 0);
+    for (queries, 0..) |*query, qi| {
+        for (&query.requests) |*request| {
+            const loc = request.located.block.location;
+            const first_page = loc.vector_offset / page_size;
+            const last_page = (loc.vector_offset + loc.vector_len - 1) / page_size;
+            for (page_users[first_page .. last_page + 1]) |*mask| mask.* |= @as(u8, 1) << @intCast(qi);
+        }
+    }
+    var unique_pages: usize = 0;
+    var shared_pages: usize = 0;
+    var client_pages: usize = 0;
+    for (page_users) |mask| {
+        const uses = @popCount(mask);
+        unique_pages += @intFromBool(uses != 0);
+        shared_pages += @intFromBool(uses > 1);
+        client_pages += uses;
+    }
+    std.debug.print("DENSE_FOOTPRINT page_bytes={d} unique_pages={d} shared_by_multiple_clients={d} sum_client_unique_pages={d}\n", .{ page_size, unique_pages, shared_pages, client_pages });
+    const Device = struct {
+        reads: u64,
+        bytes: u64,
+
+        fn sample() !?@This() {
+            const dev = std.c.getenv("ANTFLY_BENCH_DENSE_IO_DEVICE") orelse return null;
+            const counters = try std.Io.Dir.cwd().openFile(std.testing.io, "/sys/fs/cgroup/io.stat", .{});
+            defer counters.close(std.testing.io);
+            var buffer: [4096]u8 = undefined;
+            var reader = counters.readerStreaming(std.testing.io, &buffer);
+            const raw = try reader.interface.allocRemaining(std.heap.page_allocator, .limited(65536));
+            defer std.heap.page_allocator.free(raw);
+            var lines = std.mem.tokenizeScalar(u8, raw, '\n');
+            while (lines.next()) |line| {
+                var fields = std.mem.tokenizeScalar(u8, line, ' ');
+                if (!std.mem.eql(u8, fields.next() orelse continue, std.mem.span(dev))) continue;
+                var reads: ?u64 = null;
+                var bytes: ?u64 = null;
+                while (fields.next()) |field| {
+                    if (std.mem.startsWith(u8, field, "rios=")) reads = try std.fmt.parseInt(u64, field[5..], 10);
+                    if (std.mem.startsWith(u8, field, "rbytes=")) bytes = try std.fmt.parseInt(u64, field[7..], 10);
+                }
+                return .{ .reads = reads orelse return error.MissingDeviceCounter, .bytes = bytes orelse return error.MissingDeviceCounter };
+            }
+            return error.MissingBenchmarkDevice;
+        }
+    };
+    const paired = concurrent and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COMPARE_CALLERS");
+    const serial_modes: []const bool = if (paired) &.{ true, false } else &.{false};
     const compare = !concurrent or @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COMPARE_ADVICE");
     const modes: []const bool = if (compare) &.{ false, true, true, false } else &.{true};
-    for (modes) |advice| {
+    for (modes) |advice| for (serial_modes) |serial| {
         manager.dense_read_cold_advice = advice;
         try std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.DONTNEED);
         try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
@@ -4309,33 +4364,51 @@ test "cold mapped exact candidate latency benchmark" {
                     gate.set(dispatch_io);
                     for (threads[0..started]) |*task| task.await(dispatch_io);
                 }
-                for (queries) |*query| {
+                if (!serial) for (queries) |*query| {
                     threads[started] = try dispatch_io.concurrent(Query.run, .{ query, &opened, runtime.io(), &gate, &ready, dispatch_io });
                     started += 1;
-                }
-                while (ready.load(.acquire) != clients) try dispatch_io.sleep(.fromMilliseconds(1), .awake);
+                };
+                while (ready.load(.acquire) != started) try dispatch_io.sleep(.fromMilliseconds(1), .awake);
+                const device_before = try Device.sample();
                 const before = std.posix.getrusage(std.posix.rusage.SELF);
+                const wave_start = readWindowClock({});
                 gate.set(dispatch_io);
+                if (serial) for (queries) |*query| query.execute(&opened, runtime.io());
                 for (threads[0..started]) |*task| task.await(dispatch_io);
+                const wave_ns = readWindowClock({}) - wave_start;
                 started = 0;
                 const after = std.posix.getrusage(std.posix.rusage.SELF);
+                if (device_before) |prev| {
+                    const next = (try Device.sample()).?;
+                    std.debug.print("DENSE_DEVICE serial={} advice={} warm={} reads={d} bytes={d}\n", .{ serial, advice, warm, next.reads - prev.reads, next.bytes - prev.bytes });
+                }
                 var fastest: u64 = std.math.maxInt(u64);
                 var slowest: u64 = 0;
-                for (queries) |*query| {
+                for (queries, 0..) |*query, query_index| {
                     if (query.failure) |err| return err;
                     fastest = @min(fastest, query.elapsed_ns);
                     slowest = @max(slowest, query.elapsed_ns);
                     for (&query.requests) |*request| {
                         if (request.err) |err| return err;
                         const vector = request.value.?.vectorView().?;
-                        try std.testing.expectEqual(@as(f32, @floatFromInt(request.result_position)), vector[0]);
-                        try std.testing.expectEqual(@as(f32, @floatFromInt(request.result_position + 767)), vector[767]);
+                        try std.testing.expectEqual(@as(usize, 768), vector.len);
+                        const target_row = query_index * 512 + 3;
+                        var squared_distance: f64 = 0;
+                        for (vector, 0..) |component, column| {
+                            try std.testing.expectEqual(@as(f32, @floatFromInt(request.result_position + column)), component);
+                            const delta = @as(f64, component) - @as(f64, @floatFromInt(target_row + column));
+                            squared_distance += delta * delta;
+                        }
+                        // Every exact L2 score, including ties, must match the
+                        // closed-form oracle for this frozen destination slot.
+                        const delta = @as(f64, @floatFromInt(request.result_position)) - @as(f64, @floatFromInt(target_row));
+                        try std.testing.expectEqual(768 * delta * delta, squared_distance);
                     }
                 }
-                std.debug.print("DENSE_RESULT advice={} warm={} candidates={d} ns={d} major_faults={d} clients={d} fastest_ns={d} input_blocks={d}\n", .{ advice, warm, queries[0].requests.len, slowest, after.majflt - before.majflt, clients, fastest, after.inblock - before.inblock });
+                std.debug.print("DENSE_RESULT advice={} warm={} candidates={d} ns={d} major_faults={d} clients={d} fastest_ns={d} input_blocks={d} serial={} wave_ns={d}\n", .{ advice, warm, queries[0].requests.len, slowest, after.majflt - before.majflt, clients, fastest, after.inblock - before.inblock, serial, wave_ns });
             }
         }
-    }
+    };
 }
 
 test "storage.vector_block_store adaptive reads detect cold pages with bounded exact payload advice" {
