@@ -144,6 +144,24 @@ pub const Plan = struct {
         return proof.binding.position;
     }
 
+    /// The plan binds every classical root. This digest additionally binds
+    /// the post-quantum verifier currently enrolled for each root.
+    pub fn mountEnrollment(self: *const Plan, reader: anytype) !Digest {
+        var hash = Sha384.init(.{});
+        hash.update("antfly/native-primary-readiness/mount-enrollment/v1\x00");
+        hash.update(&self.digest);
+        for (self.members) |member| {
+            var buf: [256]u8 = undefined;
+            const raw = reader.get(try enrollment.pqKey(&buf, self.authority.metadata_group_id, member.store_id, member.root_incarnation)) catch |err| switch (err) {
+                error.NotFound => return error.StoreRootEnrollmentChanged,
+                else => return err,
+            };
+            if (raw.len != @sizeOf(signing.PqPublicKey)) return error.InvalidNativePrimaryReadiness;
+            hash.update(&signing.pqKeyId(raw[0..@sizeOf(signing.PqPublicKey)]));
+        }
+        return hash.finalResult();
+    }
+
     fn validateMount(self: *const Plan, binding: MountBinding) !void {
         if (std.mem.allEqual(u8, &binding.nonce, 0) or binding.position.term == 0 or binding.position.index == 0 or
             self.memberForNode(binding.position.leader_id) == null)
@@ -271,7 +289,63 @@ pub const MountedRange = struct {
     plan: Digest,
     binding: MountBinding,
     receipts: []const Receipt,
+
+    pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(MountedRange) {
+        if (bytes.len == 0 or bytes.len > max_mount_command_bytes) return error.InvalidNativePrimaryReadiness;
+        const parsed = std.json.parseFromSlice(MountedRange, a, bytes, .{}) catch |err|
+            return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
+        errdefer parsed.deinit();
+        const proof = parsed.value;
+        if (!local.common_group_ids.isDataGroupId(proof.data_group) or std.mem.allEqual(u8, &proof.plan, 0) or
+            proof.receipts.len == 0 or proof.receipts.len > max_receipts or std.mem.allEqual(u8, &proof.binding.nonce, 0))
+            return error.InvalidNativePrimaryReadiness;
+        return parsed;
+    }
 };
+
+pub const MountRecord = struct {
+    plan: Digest,
+    enrollment: Digest,
+    position: MountPosition,
+
+    const encoded_size = 120;
+
+    pub fn encode(self: MountRecord) [encoded_size]u8 {
+        var output: [encoded_size]u8 = undefined;
+        output[0..48].* = self.plan;
+        output[48..96].* = self.enrollment;
+        std.mem.writeInt(u64, output[96..104], self.position.leader_id, .big);
+        std.mem.writeInt(u64, output[104..112], self.position.term, .big);
+        std.mem.writeInt(u64, output[112..120], self.position.index, .big);
+        return output;
+    }
+
+    pub fn decode(bytes: []const u8) !MountRecord {
+        if (bytes.len != encoded_size) return error.InvalidCatalogRecord;
+        const position: MountPosition = .{
+            .leader_id = std.mem.readInt(u64, bytes[96..104], .big),
+            .term = std.mem.readInt(u64, bytes[104..112], .big),
+            .index = std.mem.readInt(u64, bytes[112..120], .big),
+        };
+        if (position.leader_id == 0 or position.term == 0 or position.index == 0) return error.InvalidCatalogRecord;
+        return .{ .plan = try decodeDigest(bytes[0..48]), .enrollment = try decodeDigest(bytes[48..96]), .position = position };
+    }
+
+    pub fn digest(self: MountRecord) Digest {
+        var hash = Sha384.init(.{});
+        hash.update("antfly/native-primary-readiness/mounted-range/v1\x00");
+        hash.update(&self.encode());
+        return hash.finalResult();
+    }
+};
+
+pub fn mountPrefix(buf: []u8, metadata_group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_mount:{d}:", .{metadata_group});
+}
+
+pub fn mountKey(buf: []u8, metadata_group: u64, data_group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_mount:{d}:{d}", .{ metadata_group, data_group });
+}
 
 pub const max_mount_request_bytes = 2 * max_prepare_request_bytes;
 
@@ -286,6 +360,7 @@ pub const Receipt = struct {
 // the fixed Base64 signatures and worst-case JSON encoding of the short fields.
 pub const max_receipts = 255;
 pub const max_command_bytes = max_receipts * 7 * 1024 + 1024;
+pub const max_mount_command_bytes = max_command_bytes + 1024;
 
 pub const Admission = struct {
     data_group: u64,

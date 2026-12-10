@@ -3358,10 +3358,13 @@ Mounted ranges advance through the private Raft progress lane. Before
 publication, the coordinator can challenge the admitted voters to attest
 the same leader, term, and index. Each voter checks that the current-term
 entry has been durably applied and signs the challenge and plan with its
-enrolled Ed25519 and ML-DSA-87 keys. Metadata rechecks the current roster
-and both signatures against the committed admission. Public CREATE
-still needs to consume that evidence in an atomic publication
-transaction and activate its serving routes.
+enrolled Ed25519 and ML-DSA-87 keys. Metadata Raft rechecks every signature
+and retains a 120-byte record per range with its admitted plan, enrolled
+verifier set, and durable Raft position. The private coordinator retries
+pending ranges. Table-wide readiness requires a current record for every
+range and survives metadata snapshot recovery. Public CREATE still needs
+to consume that readiness in an atomic publication transaction and
+activate its serving routes.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

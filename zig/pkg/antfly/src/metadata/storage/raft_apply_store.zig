@@ -13808,6 +13808,7 @@ pub const TransitionCommand = union(enum) {
     apply_store_root_enrollment: []const u8,
     apply_managed_table_file: []const u8,
     admit_native_primary: []const u8,
+    confirm_native_primary_mount: []const u8,
     reserve_native_primary_table: []const u8,
     reserve_managed_table: []const u8,
     apply_managed_replica_cohort: []const u8,
@@ -13992,7 +13993,7 @@ pub const TransitionCommand = union(enum) {
             .mutate_lake_index_lifecycle => |*command| command.mutation.deinitOwned(alloc),
             .apply_changefeed_control, .apply_pg_publication, .apply_source_control, .apply_restore_staging, .reserve_sql_catalog_restore, .accept_sql_catalog_progress, .update_sql_selinux_authority, .apply_relation_reconciliation => |bytes| alloc.free(bytes),
             .upsert_schema_progress_batch => |records| alloc.free(records),
-            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .apply_managed_table_file, .admit_native_primary, .reserve_native_primary_table, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline => |bytes| alloc.free(bytes),
+            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .apply_managed_table_file, .admit_native_primary, .confirm_native_primary_mount, .reserve_native_primary_table, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline => |bytes| alloc.free(bytes),
             .upsert_node, .register_node => |*record| {
                 metadata_table_manager.freeNode(alloc, record.*);
             },
@@ -14171,6 +14172,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
         .complete_relational_index_source => |bytes| if (bytes.len == 0 or bytes.len > index_delivery.max_completion_bytes) return error.InvalidGenerationPublication,
         .apply_fk_initial_create => |bytes| if (bytes.len == 0 or bytes.len > fk_generation_publication.max_bytes) return error.InvalidGenerationPublication,
         .apply_managed_table_file => |bytes| if (bytes.len == 0 or bytes.len > managed_file.max_command_bytes) return error.CatalogCommandTooLarge,
+        .confirm_native_primary_mount => |bytes| if (bytes.len == 0 or bytes.len > native_readiness.max_mount_command_bytes) return error.CatalogCommandTooLarge,
         .admit_native_primary => |bytes| if (bytes.len == 0 or bytes.len > native_readiness.max_command_bytes) return error.CatalogCommandTooLarge,
         .reserve_native_primary_table => |bytes| if (bytes.len == 0 or bytes.len > native_birth.max_command_bytes) return error.CatalogCommandTooLarge,
         .reserve_managed_table => |bytes| if (bytes.len == 0 or bytes.len > managed_birth.max_command_bytes) return error.CatalogCommandTooLarge,
@@ -20565,7 +20567,7 @@ pub const RaftApplyStore = struct {
                 .adopt, .foreign_keys => true,
             },
             .apply_changefeed_control => false,
-            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .admit_native_primary, .reserve_native_primary_table, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table, .update_sql_selinux_authority => false,
+            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .admit_native_primary, .confirm_native_primary_mount, .reserve_native_primary_table, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table, .update_sql_selinux_authority => false,
             else => true,
         });
         try self.stageStandaloneHotStandby(&txn, &capture, group_id);
@@ -26705,12 +26707,11 @@ pub const RaftApplyStore = struct {
     pub fn verifyNativePrimaryMount(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, nonce: [32]u8, proof: native_readiness.MountedRange) !native_readiness.MountPosition {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
-        return self.verifyNativePrimaryMountTxn(alloc, &txn, group, nonce, proof);
+        return (try self.verifyNativePrimaryMountTxn(alloc, &txn, group, nonce, proof)).position;
     }
 
-    /// Publication can call this in its own transaction to recheck the
-    /// reserved roster, committed admission, and enrollment together.
-    fn verifyNativePrimaryMountTxn(self: *RaftApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, nonce: [32]u8, proof: native_readiness.MountedRange) !native_readiness.MountPosition {
+    /// Bind the record to the reservation and enrollments in the apply cut.
+    fn verifyNativePrimaryMountTxn(self: *RaftApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, nonce: [32]u8, proof: native_readiness.MountedRange) !native_readiness.MountRecord {
         if (!group_ids.isDataGroupId(proof.data_group) or !std.crypto.timing_safe.eql([32]u8, nonce, proof.binding.nonce))
             return error.InvalidNativePrimaryReadiness;
         var key: [256]u8 = undefined;
@@ -26725,10 +26726,56 @@ pub const RaftApplyStore = struct {
             return error.InvalidNativePrimaryReadiness;
         cut.admitted_plan = digest;
         const plan = try cut.admittedPlan(a, cut.authority, proof.data_group);
-        return plan.verifyMounted(a, txn, proof);
+        const position = try plan.verifyMounted(a, txn, proof);
+        return .{ .plan = plan.digest, .enrollment = try plan.mountEnrollment(txn), .position = position };
     }
 
-    fn nativePrimaryBirthStatusTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, header: native_birth.Header) !native_readiness.TableStatus {
+    pub fn nativePrimaryMountControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        try self.confirmNativePrimaryMountTxn(&txn, group, bytes, if (observe) .observe else .preflight);
+    }
+
+    fn confirmNativePrimaryMountTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8, mode: NativePrimaryAdmissionMode) !void {
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_primary_mount_version);
+        const parsed = try native_readiness.MountedRange.parse(self.alloc, bytes);
+        defer parsed.deinit();
+        const proof = parsed.value;
+        const candidate = try self.verifyNativePrimaryMountTxn(self.alloc, txn, group, proof.binding.nonce, proof);
+        var buf: [256]u8 = undefined;
+        const key = try native_readiness.mountKey(&buf, group, proof.data_group);
+        if (try stagingGet(txn, key)) |raw| {
+            const prior = try native_readiness.MountRecord.decode(raw);
+            if (std.crypto.timing_safe.eql(native_readiness.Digest, prior.plan, candidate.plan)) {
+                if (candidate.position.term == prior.position.term and candidate.position.leader_id != prior.position.leader_id)
+                    return error.InvalidNativePrimaryReadiness;
+                const same_keys = std.crypto.timing_safe.eql(native_readiness.Digest, prior.enrollment, candidate.enrollment);
+                if (mode == .observe and same_keys and prior.position.term >= candidate.position.term and prior.position.index >= candidate.position.index)
+                    return;
+                if (candidate.position.term < prior.position.term or candidate.position.index < prior.position.index or
+                    (candidate.position.term > prior.position.term and candidate.position.index == prior.position.index))
+                    return error.InvalidNativePrimaryReadiness;
+                if (same_keys and std.meta.eql(candidate.position, prior.position)) return;
+            }
+        }
+        if (mode == .observe) return error.MetadataMutationOutcomeUnknown;
+        if (mode == .apply) try txn.put(key, &candidate.encode());
+    }
+
+    pub fn nativePrimaryMountReadiness(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table_id: u64) !native_readiness.TableStatus {
+        if (table_id == 0) return error.InvalidNativePrimaryReadiness;
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        _ = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.native_primary_mount_version);
+        var buf: [256]u8 = undefined;
+        const raw = (try stagingGet(&txn, try native_birth.tableKey(&buf, group, table_id))) orelse return error.CatalogGenerationChanged;
+        const header = try std.json.parseFromSlice(native_birth.Header, a, raw, .{});
+        defer header.deinit();
+        if (header.value.table.table_id != table_id) return error.InvalidCatalogRecord;
+        return self.nativePrimaryBirthStatusTxn(a, &txn, group, header.value, .mounted);
+    }
+
+    fn nativePrimaryBirthStatusTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, header: native_birth.Header, stage: enum { prepared, mounted }) !native_readiness.TableStatus {
         const table = header.table;
         try native_birth.validateTable(table);
         if (header.authority.metadata_group_id != group or
@@ -26758,7 +26805,13 @@ pub const RaftApplyStore = struct {
                     else => return err,
                 };
                 if (!std.crypto.timing_safe.eql(native_readiness.Digest, digest, plan.digest)) break :blk false;
-                builder.add(data_group, digest);
+                if (stage == .mounted) {
+                    const bytes = (try stagingGet(txn, try native_readiness.mountKey(&buf, group, data_group))) orelse break :blk false;
+                    const record = try native_readiness.MountRecord.decode(bytes);
+                    if (!std.crypto.timing_safe.eql(native_readiness.Digest, record.plan, digest) or
+                        !std.crypto.timing_safe.eql(native_readiness.Digest, record.enrollment, try plan.mountEnrollment(txn))) break :blk false;
+                    builder.add(data_group, record.digest());
+                } else builder.add(data_group, digest);
                 break :blk true;
             } else false;
             if (!current) try pending.append(a, data_group);
@@ -26780,7 +26833,7 @@ pub const RaftApplyStore = struct {
             var parsed = try std.json.parseFromSlice(native_birth.Header, a, raw, .{});
             defer parsed.deinit();
             if (parsed.value.table.table_id != table_id) return error.InvalidCatalogRecord;
-            return self.nativePrimaryBirthStatusTxn(a, txn, group, parsed.value);
+            return self.nativePrimaryBirthStatusTxn(a, txn, group, parsed.value, .prepared);
         }
         const cut = try NativePrimaryCut.read(txn, group);
         const table = (try self.getTableTxn(a, txn, group, table_id)) orelse return error.InvalidNativePrimaryReadiness;
@@ -40412,6 +40465,7 @@ pub const RaftApplyStore = struct {
         store_root_enrollment,
         managed_table_file,
         native_primary_readiness,
+        native_primary_mount,
         native_primary_birth,
         range,
         reconcile_lease,
@@ -40549,6 +40603,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .store_root_enrollment, .key = .{ .prefix = store_root_enrollment.prefix } },
         .{ .projection = .managed_table_file, .key = .{ .prefix = managed_file.prefix } },
         .{ .projection = .native_primary_readiness, .key = .{ .prefix = native_readiness.prefix } },
+        .{ .projection = .native_primary_mount, .key = .{ .prefix = native_readiness.mountPrefix } },
         .{ .projection = .native_primary_birth, .key = .{ .prefix = native_birth.prefix } },
         .{ .projection = .managed_table_birth, .key = .{ .prefix = managed_birth.prefix } },
         .{ .projection = .managed_table_publication, .key = .{ .prefix = managed_birth.Publication.prefix } },
@@ -40602,6 +40657,7 @@ pub const RaftApplyStore = struct {
             .apply_store_root_enrollment => metadataSnapshotProjectionBit(.store_root_enrollment),
             .apply_managed_table_file => metadataSnapshotProjectionBit(.managed_table_file),
             .admit_native_primary => metadataSnapshotProjectionBit(.native_primary_readiness),
+            .confirm_native_primary_mount => metadataSnapshotProjectionBit(.native_primary_mount),
             .reserve_native_primary_table => metadataSnapshotProjectionBit(.native_primary_birth),
             .apply_managed_replica_cohort => metadataSnapshotProjectionBit(.managed_replica_cohort),
             .apply_managed_checkpoint_policy => metadataSnapshotProjectionBit(.managed_checkpoint_policy) | metadataSnapshotProjectionBit(.managed_checkpoint_rollout),
@@ -43922,6 +43978,10 @@ pub const RaftApplyStore = struct {
             },
             .reserve_native_primary_table => |bytes| self.reserveNativePrimaryTableTxn(txn, group_id, bytes, .apply) catch |err| switch (err) {
                 error.InvalidNativePrimaryReadiness, error.CatalogAlreadyExists, error.CatalogGenerationChanged, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => {},
+                else => return err,
+            },
+            .confirm_native_primary_mount => |bytes| self.confirmNativePrimaryMountTxn(txn, group_id, bytes, .apply) catch |err| switch (err) {
+                error.InvalidNativePrimaryReadiness, error.InvalidPrimaryKeyPolicyBinding, error.ManagedPrimaryKeyPolicyUnavailable, error.DuplicateTopologyNodeId, error.InvalidTopologyNodeId, error.StoreRootEnrollmentChanged, error.StorageOwnerAdmissionPending, error.TableTopologyProtocolUpgradeRequired => {},
                 else => return err,
             },
             .admit_native_primary => |bytes| self.admitNativePrimaryTxn(txn, group_id, bytes, .apply) catch |err| switch (err) {
@@ -58974,6 +59034,7 @@ const TransitionTag = enum(u8) {
     apply_managed_checkpoint_policy = 115,
     admit_native_primary = 116,
     reserve_native_primary_table = 117,
+    confirm_native_primary_mount = 118,
     seal_managed_table = 112,
     publish_managed_table = 114,
     advance_managed_table_grants = 113,
@@ -59292,6 +59353,12 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
             const parsed = try native_birth.Reserve.parse(alloc, bytes);
             defer parsed.deinit();
             try out.append(alloc, @backingInt(TransitionTag.reserve_native_primary_table));
+            try appendRequiredString(alloc, &out, bytes);
+        },
+        .confirm_native_primary_mount => |bytes| {
+            const parsed = try native_readiness.MountedRange.parse(alloc, bytes);
+            defer parsed.deinit();
+            try out.append(alloc, @backingInt(TransitionTag.confirm_native_primary_mount));
             try appendRequiredString(alloc, &out, bytes);
         },
         .admit_native_primary => |bytes| {
@@ -59979,6 +60046,11 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             const bytes = try borrowRequiredString(encoded, &pos);
             if (bytes.len == 0 or bytes.len > native_birth.max_command_bytes) return error.CatalogCommandTooLarge;
             break :blk .{ .reserve_native_primary_table = try alloc.dupe(u8, bytes) };
+        },
+        .confirm_native_primary_mount => blk: {
+            const bytes = try borrowRequiredString(encoded, &pos);
+            if (bytes.len == 0 or bytes.len > native_readiness.max_mount_command_bytes) return error.CatalogCommandTooLarge;
+            break :blk .{ .confirm_native_primary_mount = try alloc.dupe(u8, bytes) };
         },
         .admit_native_primary => blk: {
             const bytes = try borrowRequiredString(encoded, &pos);
@@ -65781,6 +65853,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     var received_managed_ranges: usize = 0;
     var readiness_buf: [256]u8 = undefined;
     const readiness_prefix = try native_readiness.prefix(&readiness_buf, group_id);
+    var mounted_buf: [256]u8 = undefined;
+    const mounted_prefix = try native_readiness.mountPrefix(&mounted_buf, group_id);
     var birth_buf: [192]u8 = undefined;
     const birth_prefix = try native_birth.prefix(&birth_buf, group_id);
     var expected_birth_rows: usize = 0;
@@ -65935,6 +66009,15 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                 };
             }
             required_version = @max(required_version, topology_protocol.native_primary_birth_version);
+        } else if (std.mem.startsWith(u8, row.key, mounted_prefix)) {
+            const data_group = std.fmt.parseInt(u64, row.key[mounted_prefix.len..], 10) catch return error.InvalidMetadataSnapshot;
+            var canonical: [256]u8 = undefined;
+            if (!group_ids.isDataGroupId(data_group) or !std.mem.eql(u8, row.key, try native_readiness.mountKey(&canonical, group_id, data_group)) or
+                !values.contains(try native_birth.groupKey(&canonical, group_id, data_group)) or
+                !values.contains(try native_readiness.key(&canonical, group_id, data_group)))
+                return error.InvalidMetadataSnapshot;
+            _ = native_readiness.MountRecord.decode(row.value) catch return error.InvalidMetadataSnapshot;
+            required_version = @max(required_version, topology_protocol.native_primary_mount_version);
         } else if (std.mem.startsWith(u8, row.key, readiness_prefix)) {
             const data_group = std.fmt.parseInt(u64, row.key[readiness_prefix.len..], 10) catch return error.InvalidMetadataSnapshot;
             var canonical: [256]u8 = undefined;
@@ -67379,6 +67462,71 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectEqualSlices(u64, private_pending.pending_groups[1..], private_partial.pending_groups);
     try std.testing.expect(private_partial.plan == null);
 
+    mounted_receipts[0].mldsa87[0] ^= 1;
+    const mounted_bytes = try std.json.Stringify.valueAlloc(a, mounted, .{});
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.nativePrimaryMountControl(group, mounted_bytes, false));
+    upgraded.version = topology_protocol.native_primary_mount_version;
+    try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+    try source.nativePrimaryMountControl(group, mounted_bytes, false);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.nativePrimaryMountControl(group, mounted_bytes, true));
+    try Apply.command(&source, a, group, 7, .{ .confirm_native_primary_mount = mounted_bytes });
+    try source.nativePrimaryMountControl(group, mounted_bytes, true);
+    const mounted_partial = try source.nativePrimaryMountReadiness(a, group, private_table.table_id);
+    try std.testing.expectEqualSlices(u64, private_partial.pending_groups, mounted_partial.pending_groups);
+    try std.testing.expect(mounted_partial.plan == null);
+
+    var earlier = binding;
+    earlier.position.term -= 1;
+    earlier.position.index -= 1;
+    var earlier_receipts: [nodes.len]native_readiness.Receipt = undefined;
+    for (private_plan.members, &earlier_receipts) |member, *signed| {
+        const ordinal = std.mem.indexOfScalar(u64, &nodes, member.node_id).?;
+        signed.* = try private_plan.signMounted(member.node_id, member.store_id, roots[ordinal], &pq_roots[ordinal], earlier);
+    }
+    const earlier_bytes = try std.json.Stringify.valueAlloc(a, native_readiness.MountedRange{
+        .data_group = first_private_group,
+        .plan = private_plan.digest,
+        .binding = earlier,
+        .receipts = &earlier_receipts,
+    }, .{});
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.nativePrimaryMountControl(group, earlier_bytes, false));
+    try Apply.command(&source, a, group, 8, .{ .confirm_native_primary_mount = earlier_bytes });
+    try source.nativePrimaryMountControl(group, mounted_bytes, true);
+
+    const second_group = private_partial.pending_groups[0];
+    const second_plan = blk: {
+        var txn = try source.store.beginReadTxn();
+        defer txn.abort();
+        break :blk try source.nativePrimaryPlanTxn(a, &txn, group, second_group);
+    };
+    var second_prepared: [nodes.len]native_readiness.Receipt = undefined;
+    var second_mounted: [nodes.len]native_readiness.Receipt = undefined;
+    for (second_plan.members, &second_prepared, &second_mounted) |member, *prepared_receipt, *signed| {
+        const ordinal = std.mem.indexOfScalar(u64, &nodes, member.node_id).?;
+        prepared_receipt.* = try second_plan.signPrepared(member.node_id, member.store_id, roots[ordinal], &pq_roots[ordinal]);
+        signed.* = try second_plan.signMounted(member.node_id, member.store_id, roots[ordinal], &pq_roots[ordinal], binding);
+    }
+    const second_admission = try std.json.Stringify.valueAlloc(a, native_readiness.Admission{
+        .data_group = second_group,
+        .plan = second_plan.digest,
+        .receipts = &second_prepared,
+    }, .{});
+    const second_mount = try std.json.Stringify.valueAlloc(a, native_readiness.MountedRange{
+        .data_group = second_group,
+        .plan = second_plan.digest,
+        .binding = binding,
+        .receipts = &second_mounted,
+    }, .{});
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, source.nativePrimaryMountControl(group, second_mount, false));
+    try Apply.command(&source, a, group, 9, .{ .admit_native_primary = second_admission });
+    const private_complete = try source.nativePrimaryTableReadiness(a, group, private_table.table_id);
+    try std.testing.expect(private_complete.plan != null and private_complete.pending_groups.len == 0);
+    try std.testing.expectEqualDeep(mounted_partial, try source.nativePrimaryMountReadiness(a, group, private_table.table_id));
+    try Apply.command(&source, a, group, 10, .{ .confirm_native_primary_mount = second_mount });
+    const mounted_complete = try source.nativePrimaryMountReadiness(a, group, private_table.table_id);
+    try std.testing.expect(mounted_complete.plan != null and mounted_complete.pending_groups.len == 0);
+    try std.testing.expect(!std.mem.eql(u8, &mounted_complete.plan.?, &private_complete.plan.?));
+
     const image = try source.snapshotBuilder().buildSnapshot(a, group);
     {
         const rows = try decodeMetadataSnapshotAlloc(a, image);
@@ -67401,11 +67549,14 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     }
     var restored = try RaftApplyStore.init(alloc, .{ .root_dir = restored_path });
     defer restored.deinit();
-    try std.testing.expect(try restored.snapshotBuilder().installSnapshot(a, group, 6, image));
+    try std.testing.expect(try restored.snapshotBuilder().installSnapshot(a, group, 10, image));
     try restored.nativePrimaryReadinessControl(group, valid, true);
     try restored.nativePrimaryBirthControl(group, reserve_wire, true);
     try restored.nativePrimaryReadinessControl(group, private_proof, true);
-    try std.testing.expectEqualDeep(private_partial, try restored.nativePrimaryTableReadiness(a, group, private_table.table_id));
+    try std.testing.expectEqualDeep(private_complete, try restored.nativePrimaryTableReadiness(a, group, private_table.table_id));
+    try std.testing.expectEqualDeep(mounted_complete, try restored.nativePrimaryMountReadiness(a, group, private_table.table_id));
+    try restored.nativePrimaryMountControl(group, mounted_bytes, true);
+    try restored.nativePrimaryMountControl(group, second_mount, true);
     const recovered = try restored.nativePrimaryTableReadiness(a, group, table.table_id);
     try std.testing.expectEqualDeep(complete, recovered);
     try std.testing.expectEqual(accepted_plan, recovered.plan.?);
@@ -67418,7 +67569,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         try restored.writePlacementVersionFenceTxn(&txn, group, data_group, nodes[0], intents[0].record.metadata_version);
         try txn.commit();
     }
-    try Apply.command(&restored, a, group, 7, .{ .admit_native_primary = valid });
+    try Apply.command(&restored, a, group, 11, .{ .admit_native_primary = valid });
     try std.testing.expectError(error.InvalidNativePrimaryReadiness, restored.nativePrimaryReadinessControl(group, valid, true));
     const changed = try restored.nativePrimaryTableReadiness(a, group, table.table_id);
     try std.testing.expectEqualSlices(u64, &.{data_group}, changed.pending_groups);

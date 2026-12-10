@@ -590,6 +590,8 @@ pub const CatalogProjectionRequest = union(enum) {
     managed_file_work_page: @import("../managed_table_file.zig").WorkRequest,
     managed_replica_cohort_control: struct { bytes: []const u8, observe: bool },
     native_primary_readiness_control: struct { bytes: []const u8, observe: bool },
+    native_primary_mount_control: struct { bytes: []const u8, observe: bool },
+    native_primary_mount_readiness: u64,
     native_primary_birth_control: struct { bytes: []const u8, observe: bool },
     native_primary_preparation_cut: u64,
     native_primary_writer_cut: u64,

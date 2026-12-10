@@ -1460,6 +1460,16 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
+    pub fn nativePrimaryMountReadiness(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table_id: u64) !@import("../metadata/native_primary_readiness.zig").TableStatus {
+        const Status = @import("../metadata/native_primary_readiness.zig").TableStatus;
+        return self.catalogProjection(Status, a, group, .{ .native_primary_mount_readiness = table_id });
+    }
+
+    pub fn nativePrimaryMountControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_mount_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.InvalidNativePrimaryReadiness;
+    }
+
     pub fn nativePrimaryTableReadiness(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table_id: u64) !@import("../metadata/native_primary_readiness.zig").TableStatus {
         const Status = @import("../metadata/native_primary_readiness.zig").TableStatus;
         return self.catalogProjection(Status, a, group, .{ .native_primary_table_readiness = table_id });

@@ -3897,7 +3897,7 @@ const LocalStandaloneMetadata = struct {
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;
                 return std.json.Stringify.valueAlloc(alloc, try store.managedFileOfferAssignment(group_ids.main_metadata_group_id, request), .{});
             },
-            .native_primary_preparation_cut, .native_primary_writer_cut, .prepare_native_primary_create => return error.UnsupportedOperation,
+            .native_primary_preparation_cut, .native_primary_writer_cut, .prepare_native_primary_create, .prepare_native_primary_mounts => return error.UnsupportedOperation,
             .managed_cohort_attestation_scope => |request| {
                 try context.ensureActive();
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;
