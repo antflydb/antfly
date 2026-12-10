@@ -1,0 +1,1195 @@
+{
+  "host": "Stinkbug, Apple M4 Max 36 GiB",
+  "scope": "Real projection captured immediately after the first four-row paired Q4 Metal dispatch in the packaged 870/32 run. Captured one input, both raw quantized weights, and both native FP32 outputs at their bound offsets. Each replay initializes two distinct output buffers and compares every result word against the two captured output planes.",
+  "input": {
+    "rows": 870,
+    "input_width": 2816,
+    "output_width": 2048,
+    "package_sha256": "d67d3d5f419ac211338fd6efb138ebcb3adb11d19f3b887f1e006e6d822d6df1",
+    "capture_sha256": "45455dee3e3266a145876fe2c328932fabc9349851fc0421dd08f0a48b55b5c6",
+    "planes": {
+      "input": {
+        "bytes": 9799680,
+        "sha256": "ac7e4cfcc3e63de5902ad74b5977f66c8961087beea9b44b21a938f8a3c05f2a"
+      },
+      "weight_a": {
+        "bytes": 3244032,
+        "sha256": "fb11a25a85682792ea709f70b64a61035af2d9bc547794e06a0fb4947e934537"
+      },
+      "weight_b": {
+        "bytes": 3244032,
+        "sha256": "0b52a9ed40bf9d13cb0716192fbc5463e894dd1753990e5f51995fa95b508ce0"
+      },
+      "output_a": {
+        "bytes": 7127040,
+        "sha256": "d0bd44bcbccefed6d21c2e4a6d59e9e17ed307f06693116b2f75bf26b4f58299"
+      },
+      "output_b": {
+        "bytes": 7127040,
+        "sha256": "52f69525f80cbb90d765f306464984009a292ab68d39b0ca21e4f85cc338acaa"
+      }
+    },
+    "frozen_cli_output_ids_verified": 32,
+    "sha256_32_ids_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+  },
+  "method": "Nine rotations; arm order rotates by one after each rotation. The first rotation warms the device and is excluded from medians. GPU command buffer start to end measures the projection. The column-interleaved layouts are prepared once ahead of the timed replay. These are isolated GPU times, and no end-to-end latency benefit is claimed.",
+  "arms": {
+    "control": "Original four-row ordered FP32 MSL from packaged shader library",
+    "x8": "8 columns by 8 row groups; stage FP32 activation quadruples in threadgroup memory once per input block; original Q4 decode and ordered dot product",
+    "w8/both": "Stage expanded FP32 weights in threadgroup memory; both also stages activations",
+    "packedw/packedboth": "Stage scales and packed quantized nibbles in threadgroup memory; packedboth also stages activations",
+    "shuffle4/8/16": "SIMD-group shuffle exchanges the activation register quadruples between output columns",
+    "p4/8/16/32/64": "Rearrange both packed Q4 matrices into 18 byte planes per input block, interleaved over the designated number of output columns. Original nibble decoding, scales and ordered summation remain in the consumer.",
+    "p32t32": "Same 32-column weight layout with 32 columns x 2 row groups per workgroup"
+  },
+  "screens": {
+    "replay": {
+      "control": {
+        "median_gpu_ms": 4.831479,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 8.7245,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 4.823458,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 4.825458,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 4.833333,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 4.831625,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 4.831125,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 4.831625,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 4.833375,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 4.831333,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      },
+      "x8": {
+        "median_gpu_ms": 4.6625625,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 4.65675,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 4.665625,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 4.663333,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 4.663917,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 4.658042,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 4.663875,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 4.660208,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 4.66,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 4.661792,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      },
+      "w8": {
+        "median_gpu_ms": 6.093521,
+        "max_mismatches": 2862910,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 6.091375,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 6.093417,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 6.09325,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 6.096667,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 6.091625,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 6.093875,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 6.093625,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 6.093,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 6.094875,
+            "words": 3563520,
+            "mismatches": 2862910
+          }
+        ]
+      },
+      "both8": {
+        "median_gpu_ms": 7.1105625,
+        "max_mismatches": 2862910,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 7.010375,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 7.156625,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 7.024583,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 7.160875,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 6.986083,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 7.078625,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 7.162667,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 7.1425,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 6.928042,
+            "words": 3563520,
+            "mismatches": 2862910
+          }
+        ]
+      },
+      "both16": {
+        "median_gpu_ms": 6.9925,
+        "max_mismatches": 2862910,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 7.00425,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 7.005417,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 6.9705,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 7.011042,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 6.989833,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 7.033375,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 6.979792,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 6.991042,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 6.993958,
+            "words": 3563520,
+            "mismatches": 2862910
+          }
+        ]
+      },
+      "both32": {
+        "median_gpu_ms": 9.6928125,
+        "max_mismatches": 2862910,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 9.688875,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 9.70675,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 9.687625,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 9.686042,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 9.679417,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 9.6785,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 9.699167,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 9.7225,
+            "words": 3563520,
+            "mismatches": 2862910
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 9.698,
+            "words": 3563520,
+            "mismatches": 2862910
+          }
+        ]
+      }
+    },
+    "round2": {
+      "control": {
+        "median_gpu_ms": 4.832229,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 9.59575,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 4.833208,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 4.83225,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 4.832208,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 4.831125,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 4.828625,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 4.833208,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 4.829125,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 4.83325,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      },
+      "packedw": {
+        "median_gpu_ms": 6.105646,
+        "max_mismatches": 1476933,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 6.126417,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 6.111083,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 6.097875,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 6.108333,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 6.105125,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 6.098583,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 6.108583,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 6.09925,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 6.106167,
+            "words": 3563520,
+            "mismatches": 1476933
+          }
+        ]
+      },
+      "packedboth": {
+        "median_gpu_ms": 4.768333500000001,
+        "max_mismatches": 1476933,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 4.76875,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 4.767583,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 4.76875,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 4.76725,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 4.768417,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 4.7695,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 4.768208,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 4.76825,
+            "words": 3563520,
+            "mismatches": 1476933
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 4.768833,
+            "words": 3563520,
+            "mismatches": 1476933
+          }
+        ]
+      },
+      "shuffle4": {
+        "median_gpu_ms": 12.975146,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 12.977167,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 12.975167,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 12.977042,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 12.975125,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 12.975833,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 12.972875,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 12.975,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 12.9755,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 12.974917,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      },
+      "shuffle8": {
+        "median_gpu_ms": 12.6154375,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 12.612,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 12.618083,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 12.617292,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 12.615292,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 12.613708,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 12.6175,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 12.611375,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 12.614667,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 12.615583,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      },
+      "shuffle16": {
+        "median_gpu_ms": 12.219979,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 12.2135,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 12.222917,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 12.222333,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 12.2225,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 12.212125,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 12.21375,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 12.217625,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 12.2125,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 12.223458,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      }
+    },
+    "planes": {
+      "control": {
+        "median_gpu_ms": 4.8323125000000005,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 8.566083,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 4.832875,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 4.829708,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 4.83175,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 4.831667,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 4.832875,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 4.833,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 4.833333,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 4.831,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      },
+      "p4": {
+        "median_gpu_ms": 4.8018125000000005,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 4.80375,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 4.8045,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 4.80175,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 4.80125,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 4.801875,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 4.801542,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 4.801458,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 4.80375,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 4.802042,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      },
+      "p8": {
+        "median_gpu_ms": 4.7931875,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 4.789167,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 4.793292,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 4.784708,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 4.793083,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 4.792208,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 4.792792,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 4.793542,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 4.794667,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 4.793625,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      },
+      "p16": {
+        "median_gpu_ms": 4.819687500000001,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 4.820917,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 4.821875,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 4.822583,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 4.819208,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 4.81275,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 4.81925,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 4.814792,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 4.820125,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 4.8215,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      },
+      "p32": {
+        "median_gpu_ms": 4.8444165,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 4.845583,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 4.843708,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 4.845417,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 4.83775,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 4.845375,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 4.838375,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 4.8425,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 4.845125,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 4.84525,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      },
+      "p64": {
+        "median_gpu_ms": 4.874229,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 4.88275,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 4.878542,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 4.87725,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 4.86875,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 4.877875,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 4.869917,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 4.87625,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 4.869,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 4.872208,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      },
+      "p32t32": {
+        "median_gpu_ms": 4.711854499999999,
+        "max_mismatches": 0,
+        "rotations": [
+          {
+            "rotation": 0,
+            "gpu_ms": 4.713458,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 1,
+            "gpu_ms": 4.7105,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 2,
+            "gpu_ms": 4.714208,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 3,
+            "gpu_ms": 4.712167,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 4,
+            "gpu_ms": 4.711542,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 5,
+            "gpu_ms": 4.713625,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 6,
+            "gpu_ms": 4.727375,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 7,
+            "gpu_ms": 4.709625,
+            "words": 3563520,
+            "mismatches": 0
+          },
+          {
+            "rotation": 8,
+            "gpu_ms": 4.710167,
+            "words": 3563520,
+            "mismatches": 0
+          }
+        ]
+      }
+    }
+  },
+  "decision": "Stop before a full CLI candidate run. Cooperative activation staging saved less than 0.2 ms on the captured call. Extrapolating that saving to all 25 medium-prefill pair dispatches would save roughly 4 ms; the hardware results do not justify extrapolating it across every shape. Keep the qualified package defaults.",
+  "artifacts": "Stinkbug /Users/ajroetker/antfly/.benchmark-results/a4b/goal-transport-floor-v2 holds the raw capture, extracted reference MSL, comparison kernel sources and per-rotation CSVs. The raw model tensors remain on the benchmark host."
+}

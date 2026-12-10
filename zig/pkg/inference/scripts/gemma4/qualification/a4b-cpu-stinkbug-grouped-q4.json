@@ -1,0 +1,113 @@
+{
+  "host": "Stinkbug, Apple M4 Max",
+  "scope": "Gemma 4 A4B Q4_0, warm sequential checkpoint read before each fresh process. Native CPU backend. Pinned llama.cpp uses -ngl 0 --no-op-offload, 10 threads, F16 KV and replays all 16 naturally generated native IDs. All arms verify the same 29 prompt IDs.",
+  "prompt_file_sha256": "b9bae79fda914d2a8df934a0b326e460057130b08e511bfb2ede8db80bd096b6",
+  "old": {
+    "runs": [
+      {
+        "arm": "pinned",
+        "prefill_ms": 2039.46,
+        "decode_ms": 510.87,
+        "fresh_s": 6.782557125086896
+      },
+      {
+        "arm": "native",
+        "prefill_ms": 12140,
+        "decode_ms": 6443,
+        "fresh_s": 18.814897375064902
+      },
+      {
+        "arm": "native",
+        "prefill_ms": 12164,
+        "decode_ms": 6440,
+        "fresh_s": 18.791092792060226
+      },
+      {
+        "arm": "pinned",
+        "prefill_ms": 121.56,
+        "decode_ms": 185.87,
+        "fresh_s": 3.2250883750384673
+      }
+    ],
+    "history_sha256": "929c8ac06cba738b6245aad9bf71f4627dc539c3e0f44eb3892b733900e29433",
+    "native_sha256": "770ba1c68363ce1a3b457ce4d88e7515493c760fd4a6779b4cc7db2c9f123a76",
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f"
+  },
+  "grouped": {
+    "runs": [
+      {
+        "arm": "pinned",
+        "prefill_ms": 121.78,
+        "decode_ms": 184.67,
+        "fresh_s": 3.236681834096089
+      },
+      {
+        "arm": "native",
+        "prefill_ms": 3142,
+        "decode_ms": 1671,
+        "fresh_s": 5.699368042056449
+      },
+      {
+        "arm": "native",
+        "prefill_ms": 3135,
+        "decode_ms": 1668,
+        "fresh_s": 4.989494040957652
+      },
+      {
+        "arm": "pinned",
+        "prefill_ms": 121.93,
+        "decode_ms": 185.16,
+        "fresh_s": 3.229769750032574
+      }
+    ],
+    "history_sha256": "929c8ac06cba738b6245aad9bf71f4627dc539c3e0f44eb3892b733900e29433",
+    "native_sha256": "7356740b799ab937630c9867c39b39d0b35b36d2361ed4611eb8efc6ed1d50a8",
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f"
+  },
+  "worker_screen": {
+    "runs": [
+      {
+        "arm": "native",
+        "prefill_ms": 3139,
+        "decode_ms": 1674,
+        "fresh_s": 4.996965874917805
+      },
+      {
+        "arm": "parallel",
+        "prefill_ms": 3138,
+        "decode_ms": 1679,
+        "fresh_s": 5.001172292046249
+      },
+      {
+        "arm": "more_rows",
+        "prefill_ms": 2616,
+        "decode_ms": 1680,
+        "fresh_s": 4.484529708046466
+      },
+      {
+        "arm": "native",
+        "prefill_ms": 3141,
+        "decode_ms": 1675,
+        "fresh_s": 5.000898416037671
+      }
+    ],
+    "history_sha256": "929c8ac06cba738b6245aad9bf71f4627dc539c3e0f44eb3892b733900e29433",
+    "native_sha256": "7356740b799ab937630c9867c39b39d0b35b36d2361ed4611eb8efc6ed1d50a8",
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f"
+  },
+  "worker_settings": {
+    "parallel": "lower 16384 work threshold to 4096",
+    "more_rows": "4096 and raise maximum rows for column work sharing from 2 to 64"
+  },
+  "sample": {
+    "phase": "separate native decode request, same prompt, 5 ms sample interval",
+    "profile_sha256": "ec3ba38c1c4449edc3d6aa14e8c911431f3f244dd202bf045279d7f81029f185",
+    "main_thread_samples": 306,
+    "grouped_gate_up_down_samples": [
+      92,
+      88,
+      87
+    ],
+    "entry": "generic mulMatIdOp, including dotQ4_0Block and packedExpertLinearRowBlockBase"
+  }
+}

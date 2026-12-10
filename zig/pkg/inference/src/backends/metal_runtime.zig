@@ -199,6 +199,7 @@ pub const MetalRooflineOp = enum(u16) {
     tail_lm_head = 23,
     tail_argmax = 24,
     layer_output_scale = 25,
+    attention_qkv_linear = 26,
 };
 
 pub const MetalRooflineLayerKind = enum(u8) {
@@ -7172,14 +7173,14 @@ pub fn decoderRuntimeMoeForwardQ4_0MappedLayer0Device(
     );
 }
 
-pub extern fn antfly_metal_use_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime, rows: usize) c_int;
+pub extern fn antfly_metal_use_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime, rows: usize, streamed_request: bool) c_int;
 pub extern fn antfly_metal_supports_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime) c_int;
 
 extern fn antfly_metal_grouped_q4_routed_ffn(runtime: *RawMetalDecodeRuntime, rows: usize, slots: *const [3]usize, dims: *const [3]usize, offsets: *const [3]usize, activation: u32, input: ?*anyopaque, input_offset: usize, scale: ?*anyopaque, scale_offset: usize, output: ?*anyopaque, output_offset: usize) c_int;
 
 pub fn groupedQ4RoutedFfn(provider: anytype, projections: [3]PackedMoeLinearDescriptor, rows: usize, activation: ops.DecoderRuntimeActivationKind, input: MetalTensor, scale: MetalTensor) !MetalTensor {
     const runtime = provider.raw_decode_runtime orelse return error.A4bMetalRouteUnavailable;
-    if (rows < 2 or rows > 896 or input.elemCount() != rows * 2816 or scale.elemCount() != 128)
+    if (rows < 2 or rows > 2048 or input.elemCount() != rows * 2816 or scale.elemCount() != 128)
         return error.A4bMetalRouteUnavailable;
     var slots: [3]usize = undefined;
     var dims: [3]usize = undefined;
