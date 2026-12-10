@@ -64,6 +64,12 @@ dispatcher writes one JSON object per check (JSON Lines):
 | `log`, `counterexample` | paths under `--artifacts`, else `null` |
 
 Trace records (`tla-check.sh trace`) carry `trace_file` and `outcome` only.
+Missing, unreadable, or empty trace files and preprocessing failures are
+failures.
+
+A run passes only if it selected at least one check and every selected check
+wrote a passing result record. An unknown or empty tier fails, and the session
+directory under `specs/tla/.generated` must be writable.
 
 ### Hygiene
 
@@ -261,8 +267,10 @@ and the gate's JSON results, as a workflow artifact.
 
 `make tla-conformance` builds `vopr` (skip with `VOPR=<binary>`), records
 `HISTORIES` (default 200) VOPR histories of one scenario with seeds 1..N,
-exports each with `vopr tla --domain transaction`, and runs TLC on the
-`witness` section of the scenario's Trace module, once per distinct export.
+exports each with `vopr tla --domain transaction`, and runs TLC on the Trace
+module's `positive` section (for `TRACE_SECTION=X-witness`, section `X`) and,
+if that passes, on the `witness` section for labeled steps, once per distinct
+export. A run with `HISTORIES` below 1 is an error.
 Wired today:
 
 | Scenario | Make variables | Trace module |
@@ -281,7 +289,8 @@ routing deadline path), so record them with `vopr run --topology-out
 `pkg/antfly/src/topology_trace.zig`) during recording, and check the exports
 with `scripts/tla-conformance.py --validate`.
 
-Raft TLC runs take minutes per history, not seconds; keep `HISTORIES` small.
+Raft TLC runs take minutes per history, not seconds, and each history gets a
+full check plus the witness run; keep `HISTORIES` small.
 The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
 (gitignored) holds the histories, the NDJSON exports, each TLC log and witness,
 `results.jsonl`, and `coverage.json`. `scripts/tla-conformance.py --validate
@@ -317,8 +326,11 @@ in recording; pass `TIMEOUT=30` so they are reported as errors.
   participant-record changes, with driver, network, and recovery steps that
   change no record filled in silently. TLC's shortest such behavior is kept as
   `witness.json`; each step carries `act`, the model action that produced it.
-  A pass says the code's record transitions were a legal model behavior in
-  that history. It does not say the model's silent steps happened. The
+  The positive section must pass first, and the witness must stop on
+  `TraceNotFinished` alone. Witness sections list `TraceNotFinished` last, so
+  the safety invariants are checked on the final state before the witness
+  stops. A pass says the code's record transitions were a legal model
+  behavior in that history. It does not say the model's silent steps happened. The
   distributed scenario calls `TxnManager` directly; it logs driver aborts,
   phase-two deliveries, and recovery pushes, which pin those record changes
   to `CAbortC`, `CPhase2`/`CAbortF`, and `RecoverPush`, but the driver and
@@ -329,12 +341,18 @@ in recording; pass `TIMEOUT=30` so they are reported as errors.
   was explained. Read the export up to that line, then decide which side is
   wrong: the Trace module's event mapping, the exporter, or the code. Do not
   fix a rejection by loosening the mapping until the code path is understood.
-- **Error**: recording, export, or TLC failed before a verdict (`message`).
+  A split or merge export with no observation of the transition is rejected,
+  not accepted with an empty witness.
+- **Violation**: the positive section reached a state that violates an
+  invariant or property (`violated` names it).
+- **Error**: recording, export, or TLC failed before a verdict, the export had
+  no trace events, or the witness and positive sections disagreed (`message`).
 
 Each `results.jsonl` record has `id` (`<TraceModel>:h<index>`), `model`,
 `section` (`witness`), `tier` and `kind` (`trace`), `scenario`, `history`,
 `seed`, `events`, `trace_file`, `trace_hash`, `expected` (`pass`), `outcome`
-(`pass`, `rejected`, or `error`), `ok`, `first_unmatched`, TLC's
+(`pass`, `rejected`, `violation`, or `error`), `ok`, `first_unmatched`,
+`violated`, `positive_log`, TLC's
 `states_generated`/`distinct_states`/`depth`, `wall_seconds`, `tlc_exit`,
 `tlc_cached` (true when an identical export was already checked), `log`, and
 `witness`. `coverage.json` counts, per model action, the witness steps that
