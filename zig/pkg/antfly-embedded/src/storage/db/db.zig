@@ -751,10 +751,11 @@ pub const PrimaryOpenObserver = struct {
 
         ptr: *anyopaque,
         dispatch: @import("../named_callback.zig").Dispatch = Boundary.local_dispatch,
-        read_fn: Lookup,
+        read_fn: *const anyopaque,
 
         pub fn lookup(self: Reader, allocator: Allocator, key: []const u8, options: types.LookupOptions) !?types.LookupResult {
-            return Boundary.call("lookup", self.dispatch, self.read_fn, .{ self.ptr, allocator, key, options });
+            const callback: Lookup = @ptrCast(@alignCast(self.read_fn));
+            return Boundary.call("lookup", self.dispatch, callback, .{ self.ptr, allocator, key, options });
         }
     };
 
@@ -765,7 +766,7 @@ pub const PrimaryOpenObserver = struct {
             const window: *@This() = @ptrCast(@alignCast(opaque_window));
             // Copy the capability synchronously at the owner boundary. A null
             // pointer withdraws it without passing a Zig optional by value.
-            const reader: Reader = .{ .ptr = window.db, .read_fn = lookup };
+            const reader: Reader = .{ .ptr = window.db, .read_fn = @ptrCast(&lookup) };
             window.observer.change(window.observer.ptr, if (available) &reader else null);
         }
 
