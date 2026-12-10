@@ -41,6 +41,13 @@ pub const Choice = union(enum) {
     ambiguous: []const []const u8,
 };
 
+/// Catalog control entries and policy-managed physical indexes are hidden
+/// from implicit selection. Ordinary index names may begin with an underscore.
+pub fn isCandidateName(name: []const u8, protected: bool) bool {
+    return name.len > 0 and !@import("../system_catalog/index_metadata.zig").isReservedEntry(name) and
+        !(protected and std.mem.startsWith(u8, name, "_privacy_"));
+}
+
 /// Eligible indexes, in catalog order: embeddings indexes that can embed
 /// text at query time (an `embedder` and not external, the same rule the
 /// managed embedder applies) for `text`; dense indexes of
@@ -49,10 +56,11 @@ pub const Choice = union(enum) {
 pub fn choose(a: A, indexes: std.json.ObjectMap, need: Need) !Choice {
     var dense = std.ArrayListUnmanaged([]const u8).empty;
     var sparse = std.ArrayListUnmanaged([]const u8).empty;
+    const protected = indexes.contains("_privacy");
     var it = indexes.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
-        if (name.len == 0 or name[0] == '_') continue;
+        if (!isCandidateName(name, protected)) continue;
         const config = entry.value_ptr.*;
         if (config != .object) continue;
         const kind = config.object.get("type") orelse continue;
@@ -183,14 +191,15 @@ test "api query contract semantic index selection binds the only eligible index"
     defer arena.deinit();
     const a = arena.allocator();
     const catalog = try std.json.parseFromSliceLeaky(V, a,
-        \\{"full_text_index_v0":{"type":"full_text"},"_index_aliases":{},
-        \\ "body_emb":{"type":"embeddings","dimension":3,"embedder":{"provider":"antfly","model":"m"}},
+        \\{"full_text_index_v0":{"type":"full_text"},"_index_aliases":{"type":"embeddings","embedder":{}},
+        \\ "_privacy":{},"_privacy_physical":{"type":"embeddings","embedder":{}},
+        \\ "_body_emb":{"type":"embeddings","dimension":3,"embedder":{"provider":"antfly","model":"m"}},
         \\ "raw":{"type":"embeddings","dimension":5},
         \\ "ext":{"type":"embeddings","external":true,"dimension":2},
         \\ "splade":{"type":"embeddings","sparse":true,"embedder":{}}}
     , .{});
     // Text: the external index cannot embed it; dense beats sparse.
-    try std.testing.expectEqualStrings("body_emb", (try choose(a, catalog.object, .{ .text = true })).index);
+    try std.testing.expectEqualStrings("_body_emb", (try choose(a, catalog.object, .{ .text = true })).index);
     // Vector: matched by dimension, external allowed.
     try std.testing.expectEqualStrings("ext", (try choose(a, catalog.object, .{ .vector_len = 2 })).index);
     try std.testing.expect(try choose(a, catalog.object, .{ .vector_len = 7 }) == .none);

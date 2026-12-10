@@ -199,7 +199,7 @@ def test_semantic_retrievers_bind_the_only_eligible_index(stateful_api):
             {"name": name, "type": "embeddings", "external": True, "dimension": 3},
         ).raise_for_status()
 
-    add("first")
+    add("_first")
     stateful_api.batch_write(
         table, inserts={"a": {"body": "x"}}, sync_level="full_index"
     )
@@ -222,7 +222,7 @@ def test_semantic_retrievers_bind_the_only_eligible_index(stateful_api):
         {
             "retrievers": {
                 "automatic": {"semantic": {"vector": [1, 0, 0]}},
-                "named": {"semantic": {"index": "first", "vector": [0, 1, 0]}},
+                "named": {"semantic": {"index": "_first", "vector": [0, 1, 0]}},
             }
         },
     )
@@ -233,7 +233,7 @@ def test_semantic_retrievers_bind_the_only_eligible_index(stateful_api):
     assert ambiguous.status_code == 400, ambiguous.text
     error = ambiguous.json()
     assert error["code"] == "ambiguous_semantic_index", error
-    assert sorted(error["candidates"]) == ["first", "second"], error
+    assert sorted(error["candidates"]) == ["_first", "second"], error
     named = _query(
         stateful_api,
         table,
