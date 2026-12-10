@@ -3548,6 +3548,11 @@ the archived schema and range count and an explicit destination key
 policy. The reservation binds the source table and verified repository
 manifest in metadata Raft. The same binding resumes after a metadata
 snapshot restore. Ordinary CREATE publication rejects the reservation.
+The coordinator resolves replay routes through an administrative
+metadata read. Each route carries the reservation, the current
+admitted owner roster, and the mounted Raft position. Before replay,
+the coordinator compares the destination key bounds with the
+authenticated archive shard at the same ordinal.
 Replay into newly admitted owners and publication based on durable
 replay receipts remain open, along with the public restore route.
 Cross-range batches, policy-aware

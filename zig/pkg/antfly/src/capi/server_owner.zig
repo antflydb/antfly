@@ -3255,6 +3255,10 @@ pub fn metadataApplyStoreProjection(
                     const plan = handle.store.nativePrimaryBackupPlanJson(a, group_id, name) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, plan);
                 },
+                .native_primary_restore_route => |lookup| {
+                    const route = handle.store.nativePrimaryRestoreRouteJson(a, group_id, lookup) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, route);
+                },
                 .native_primary_drop_target => |name| {
                     const target = handle.store.nativePrimaryDropTarget(a, group_id, name) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, target);

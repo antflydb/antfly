@@ -598,6 +598,7 @@ pub const CatalogProjectionRequest = union(enum) {
     native_primary_point_route: @import("../native_primary_birth.zig").PointRouteRequest,
     native_primary_backup_route: @import("../native_primary_birth.zig").BackupRouteRequest,
     native_primary_backup_plan: []const u8,
+    native_primary_restore_route: @import("../native_primary_birth.zig").RestoreRouteRequest,
     native_primary_drop_target: []const u8,
     native_primary_retirement_control: struct { publication: @import("../native_primary_birth.zig").Publication, observe: bool },
     native_primary_retirement_route: u64,

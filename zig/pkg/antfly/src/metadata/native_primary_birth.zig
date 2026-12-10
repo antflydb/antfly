@@ -49,6 +49,33 @@ pub const RestorePlanRequest = struct {
     source: RestoreSource,
 };
 
+pub const RestoreRouteRequest = struct {
+    table_id: u64,
+    ordinal: u32,
+    source: RestoreSource,
+
+    pub fn validate(self: RestoreRouteRequest) !void {
+        try self.source.validate();
+        if (self.table_id == 0 or self.ordinal >= protocol.max_initial_ranges)
+            return error.InvalidNativePrimaryReadiness;
+    }
+};
+
+/// The current replay destination for one archived range. The reservation
+/// stays private, and the mount's leader can change after this observation.
+pub const RestoreRoute = struct {
+    request: RestoreRouteRequest,
+    authority: primary_placement.Authority,
+    reservation: readiness.Digest,
+    transition_generation: u64,
+    table: []const u8,
+    range: BackupPlan.Range,
+    mounted: readiness.MountPosition,
+    endpoints: []const PointRoute.Endpoint,
+
+    pub const max_encoded_bytes = PointRoute.max_encoded_bytes + 1024;
+};
+
 pub const Reserve = struct {
     authority: primary_placement.Authority,
     table: records.TableRecord,

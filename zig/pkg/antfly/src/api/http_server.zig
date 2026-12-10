@@ -6011,6 +6011,23 @@ pub const ApiHttpServer = struct {
         return self.source.systemCatalog(self.alloc, try self.boundedBackupRequest(request), .{ .prepare_native_primary_create = destination });
     }
 
+    /// Resolve a mounted, unpublished replay owner and compare its key
+    /// bounds to the exact shard in the verified archive.
+    pub fn resolveNativeBackupDestinationRange(self: *ApiHttpServer, alloc: std.mem.Allocator, prepared: *const @import("native_backup_recovery.zig").Prepared, table_id: u64, ordinal: u32, request: api_operation.RequestContext) !std.json.Parsed(@import("../metadata/native_primary_birth.zig").RestoreRoute) {
+        const birth = @import("../metadata/native_primary_birth.zig");
+        if (!request.setting_admin) return error.Forbidden;
+        if (ordinal >= prepared.shards.len) return error.InvalidBackupRequest;
+        const lookup: birth.RestoreRouteRequest = .{ .table_id = table_id, .ordinal = ordinal, .source = try prepared.restoreSource() };
+        try lookup.validate();
+        const bytes = try self.source.systemCatalog(alloc, try self.boundedBackupRequest(request), .{ .native_primary_restore_route = lookup });
+        defer alloc.free(bytes);
+        if (bytes.len > birth.RestoreRoute.max_encoded_bytes) return error.CatalogCommandTooLarge;
+        var route = try std.json.parseFromSlice(birth.RestoreRoute, alloc, bytes, .{ .allocate = .alloc_always });
+        errdefer route.deinit();
+        try prepared.validateDestinationRange(lookup, route.value);
+        return route;
+    }
+
     pub fn joinContext(self: *ApiHttpServer) distributed_join.JoinContext {
         return .{
             .ptr = self,
@@ -71684,6 +71701,7 @@ test "native backup repository publishes only complete current encrypted capture
         plan_reads: usize = 0,
         streams: usize = 0,
         restore_manifest: ?[32]u8 = null,
+        wrong_restore_bounds: bool = false,
         change: bool = false,
         truncate: bool = false,
         wrong_range: bool = false,
@@ -71711,6 +71729,21 @@ test "native backup repository publishes only complete current encrypted capture
                     try std.testing.expectEqualStrings(plan.table.schema_json, request.definition.schema_json.?);
                     try std.testing.expectEqual(@as([16]u8, @splat(7)), request.definition.storage.?.primary_key_policy_id.?.bytes);
                     return alloc.dupe(u8, "{}");
+                },
+                .native_primary_restore_route => |request| {
+                    try std.testing.expectEqual(self.restore_manifest.?, request.source.manifest_sha256);
+                    try std.testing.expectEqual(@as(u64, 8), request.table_id);
+                    try std.testing.expectEqual(@as(u32, 0), request.ordinal);
+                    return std.json.Stringify.valueAlloc(alloc, birth.RestoreRoute{
+                        .request = request,
+                        .authority = plan.authority,
+                        .reservation = @splat(7),
+                        .transition_generation = 1,
+                        .table = "accounts-restored",
+                        .range = .{ .group_id = 20, .range_id = 11, .start_key = "", .end_key = if (self.wrong_restore_bounds) "50" else "80", .plan = @splat(3) },
+                        .mounted = .{ .leader_id = 4, .term = 2, .index = 14 },
+                        .endpoints = &.{.{ .target = .{ .node_id = 4, .store_id = 2, .root_incarnation = 3 }, .api_url = "https://store.test" }},
+                    }, .{});
                 },
                 .native_primary_backup_plan => |name| {
                     try std.testing.expectEqualStrings(plan.table.name, name);
@@ -71891,6 +71924,13 @@ test "native backup repository publishes only complete current encrypted capture
         const admission = try server.reserveNativeBackupDestination(&recovered, "accounts-restored", .{ .bytes = @splat(7) }, .{ .setting_admin = true });
         defer a.free(admission);
         try std.testing.expectEqualStrings("{}", admission);
+        try std.testing.expectError(error.Forbidden, server.resolveNativeBackupDestinationRange(a, &recovered, 8, 0, .{}));
+        try std.testing.expectError(error.InvalidBackupRequest, server.resolveNativeBackupDestinationRange(a, &recovered, 8, 2, .{ .setting_admin = true }));
+        var route = try server.resolveNativeBackupDestinationRange(a, &recovered, 8, 0, .{ .setting_admin = true });
+        defer route.deinit();
+        try std.testing.expectEqual(@as(u64, 20), route.value.range.group_id);
+        fixture.wrong_restore_bounds = true;
+        try std.testing.expectError(error.CatalogGenerationChanged, server.resolveNativeBackupDestinationRange(a, &recovered, 8, 0, .{ .setting_admin = true }));
     }
     fixture = .{ .keyring_path = keyring_path, .wrong_range = true };
     _ = try server.publishNativeBackupToRepository("accounts", "wrong-range", &location, keyring_path, .{});

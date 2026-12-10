@@ -49,14 +49,19 @@ pub const Prepared = struct {
     catalog: native.Catalog,
     shards: []const Shard,
 
+    pub fn restoreSource(self: *const Prepared) !birth.RestoreSource {
+        var source: birth.RestoreSource = .{ .manifest_sha256 = undefined, .table_id = self.catalog.plan.table.table_id };
+        _ = try std.fmt.hexToBytes(&source.manifest_sha256, &self.manifest_sha256);
+        try source.validate();
+        return source;
+    }
+
     /// The metadata owner reserves the archived definition under the target
     /// name and encryption policy. The source binding survives request retry.
     pub fn destinationRequest(self: *const Prepared, alloc: Allocator, name: []const u8, policy: local.common_table_storage.PrimaryKeyPolicyId) !birth.CreateRequest {
         try @import("tables.zig").validateInternalTableMutationName(name);
         const table = self.catalog.plan.table;
-        var source: birth.RestoreSource = .{ .manifest_sha256 = undefined, .table_id = table.table_id };
-        _ = try std.fmt.hexToBytes(&source.manifest_sha256, &self.manifest_sha256);
-        try source.validate();
+        const source = try self.restoreSource();
         var storage = table.storage;
         storage.primary_key_policy_id = policy;
         const description = try alloc.dupe(u8, table.description);
@@ -76,6 +81,18 @@ pub const Prepared = struct {
                 .indexes_json = indexes,
             },
         };
+    }
+
+    pub fn validateDestinationRange(self: *const Prepared, request: birth.RestoreRouteRequest, route: birth.RestoreRoute) !void {
+        if (request.ordinal >= self.shards.len or !std.meta.eql(request, route.request) or
+            !std.meta.eql(request.source, try self.restoreSource())) return error.CatalogGenerationChanged;
+        const archived = self.shards[request.ordinal].range;
+        if (!std.mem.eql(u8, archived.start_key, route.range.start_key))
+            return error.CatalogGenerationChanged;
+        if (archived.end_key) |end| {
+            if (!std.mem.eql(u8, end, route.range.end_key orelse return error.CatalogGenerationChanged))
+                return error.CatalogGenerationChanged;
+        } else if (route.range.end_key != null) return error.CatalogGenerationChanged;
     }
 
     pub fn deinit(self: *Prepared) void {

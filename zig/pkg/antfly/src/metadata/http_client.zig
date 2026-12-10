@@ -1528,7 +1528,7 @@ pub const MetadataHttpClient = struct {
                 error.CatalogGenerationChanged,
             413 => error.CatalogCommandTooLarge,
             426 => error.TableTopologyProtocolUpgradeRequired,
-            503 => if ((input == .native_primary_drain_scope or input == .native_primary_backup_route or input == .native_primary_backup_plan) and std.mem.eql(u8, response.body, "StorageOwnerAdmissionPending"))
+            503 => if ((input == .native_primary_drain_scope or input == .native_primary_backup_route or input == .native_primary_backup_plan or input == .native_primary_restore_route) and std.mem.eql(u8, response.body, "StorageOwnerAdmissionPending"))
                 error.StorageOwnerAdmissionPending
             else if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending")) error.CatalogPublicationProofPending else error.NotLeader,
             else => error.RemoteUnavailable,
@@ -5934,6 +5934,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .native_primary_retirement_route => @import("native_primary_birth.zig").Retirement.Route.max_encoded_bytes,
         .native_primary_drain_scope => @import("native_primary_birth.zig").Retirement.DrainScope.max_encoded_bytes,
         .native_primary_backup_plan => @import("native_primary_birth.zig").BackupPlan.max_encoded_bytes,
+        .native_primary_restore_route => @import("native_primary_birth.zig").RestoreRoute.max_encoded_bytes,
         .native_primary_point_route, .native_primary_backup_route => @import("native_primary_birth.zig").PointRoute.max_encoded_bytes,
         .managed_file_provision_ticket => @import("managed_table_file.zig").max_ticket_bytes,
         .managed_raft_bootstrap_ticket => @import("managed_table_file.zig").max_bootstrap_ticket_bytes,

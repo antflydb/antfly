@@ -27557,17 +27557,59 @@ pub const RaftApplyStore = struct {
 
     fn nativePrimaryAdmittedRouteTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, header: native_birth.Header, publication: native_birth.Publication, data_group: u64) !struct { point: native_birth.PointRoute, plan: native_readiness.Plan } {
         const current = try self.nativePrimaryAdmittedMountTxn(a, txn, group, header, data_group);
-        const endpoints = try a.alloc(native_birth.PointRoute.Endpoint, current.cut.stores.len);
-        for (current.cut.stores, endpoints) |store, *endpoint| {
+        return .{
+            .point = .{ .publication = publication, .authority = header.authority, .group_id = data_group, .range_id = current.cut.range.range_id, .plan = current.plan.digest, .mounted = current.mount.position, .endpoints = try nativePrimaryEndpoints(a, current.cut.stores) },
+            .plan = current.plan,
+        };
+    }
+
+    fn nativePrimaryEndpoints(a: std.mem.Allocator, stores: []const metadata.StoreRecord) ![]const native_birth.PointRoute.Endpoint {
+        const endpoints = try a.alloc(native_birth.PointRoute.Endpoint, stores.len);
+        for (stores, endpoints) |store, *endpoint| {
             endpoint.* = .{
                 .target = .{ .node_id = store.node_id, .store_id = store.store_id, .root_incarnation = store.replica_root_incarnation },
                 .api_url = if (managed_cohort.Candidate.validUrl(store.api_url)) store.api_url else null,
             };
         }
-        return .{
-            .point = .{ .publication = publication, .authority = header.authority, .group_id = data_group, .range_id = current.cut.range.range_id, .plan = current.plan.digest, .mounted = current.mount.position, .endpoints = endpoints },
-            .plan = current.plan,
+        return endpoints;
+    }
+
+    pub fn nativePrimaryRestoreRouteJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: native_birth.RestoreRouteRequest) ![]u8 {
+        try request.validate();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        _ = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.native_primary_restore_reservation_version);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const header = try nativePrimaryHeader(a, &txn, group, request.table_id);
+        const source = header.restore_source orelse return error.CatalogGenerationChanged;
+        if (!std.meta.eql(source, request.source) or request.ordinal >= header.table.min_ranges or
+            try nativePrimaryPublicationTxn(&txn, group, header) != null)
+            return error.CatalogGenerationChanged;
+        const tables = @import("../../api/tables.zig");
+        const data_group = try tables.deriveInitialRangeGroupIdForGeneration(header.table.name, request.ordinal, header.table.min_ranges, header.transition_generation);
+        const current = try self.nativePrimaryAdmittedMountTxn(a, &txn, group, header, data_group);
+        const route: native_birth.RestoreRoute = .{
+            .request = request,
+            .authority = header.authority,
+            .reservation = header.reservation,
+            .transition_generation = header.transition_generation,
+            .table = header.table.name,
+            .range = .{
+                .group_id = data_group,
+                .range_id = current.cut.range.range_id,
+                .start_key = current.cut.range.start_key,
+                .end_key = current.cut.range.end_key,
+                .plan = current.plan.digest,
+            },
+            .mounted = current.mount.position,
+            .endpoints = try nativePrimaryEndpoints(a, current.cut.stores),
         };
+        const bytes = try std.json.Stringify.valueAlloc(alloc, route, .{});
+        errdefer alloc.free(bytes);
+        if (bytes.len > native_birth.RestoreRoute.max_encoded_bytes) return error.CatalogCommandTooLarge;
+        return bytes;
     }
 
     fn nativePrimaryAdmittedMountTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, header: native_birth.Header, data_group: u64) !struct { cut: native_birth.PreparationCut, plan: native_readiness.Plan, mount: native_readiness.MountRecord } {
@@ -69196,6 +69238,38 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectError(error.StorageOwnerAdmissionPending, release_restored.nativePrimaryPublicationControl(group, unauthorized_publication, false));
     try Apply.command(&release_restored, a, group, @intCast(release_index + 3), .{ .publish_native_primary_routes = unauthorized_publication });
     try std.testing.expectEqual(@as(?native_birth.Publication, null), try release_restored.nativePrimaryDropTarget(a, group, private_table.name));
+    const replay_request: native_birth.RestoreRouteRequest = .{ .table_id = successor_id, .ordinal = 0, .source = restore_request.source };
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, release_restored.nativePrimaryRestoreRouteJson(a, group, replay_request));
+    const replay_plan = blk: {
+        var txn = try release_restored.store.beginReadTxn();
+        defer txn.abort();
+        break :blk try release_restored.nativePrimaryPlanTxn(a, &txn, group, fresh_group);
+    };
+    var replay_prepared: [nodes.len]native_readiness.Receipt = undefined;
+    var replay_mounted: [nodes.len]native_readiness.Receipt = undefined;
+    for (replay_plan.members, &replay_prepared, &replay_mounted) |member, *prepared_receipt, *mounted_receipt| {
+        const ordinal = std.mem.indexOfScalar(u64, &nodes, member.node_id) orelse return error.TestUnexpectedResult;
+        prepared_receipt.* = try replay_plan.signPrepared(member.node_id, member.store_id, roots[ordinal], &pq_roots[ordinal]);
+        mounted_receipt.* = try replay_plan.signMounted(member.node_id, member.store_id, roots[ordinal], &pq_roots[ordinal], binding);
+    }
+    const replay_admission = try std.json.Stringify.valueAlloc(a, native_readiness.Admission{ .data_group = fresh_group, .plan = replay_plan.digest, .receipts = &replay_prepared }, .{});
+    const replay_mount = try std.json.Stringify.valueAlloc(a, native_readiness.MountedRange{ .data_group = fresh_group, .plan = replay_plan.digest, .binding = binding, .receipts = &replay_mounted }, .{});
+    try Apply.command(&release_restored, a, group, @intCast(release_index + 4), .{ .admit_native_primary = replay_admission });
+    try Apply.command(&release_restored, a, group, @intCast(release_index + 5), .{ .confirm_native_primary_mount = replay_mount });
+    const replay = try std.json.parseFromSliceLeaky(native_birth.RestoreRoute, a, try release_restored.nativePrimaryRestoreRouteJson(a, group, replay_request), .{});
+    try std.testing.expectEqual(replay_request, replay.request);
+    try std.testing.expectEqual(unauthorized_publication.reservation, replay.reservation);
+    try std.testing.expectEqual(fresh_group, replay.range.group_id);
+    try std.testing.expectEqual(replay_plan.digest, replay.range.plan);
+    try std.testing.expectEqual(binding.position, replay.mounted);
+    try std.testing.expectEqual(nodes.len, replay.endpoints.len);
+    var stale_replay = replay_request;
+    stale_replay.source.manifest_sha256[0] ^= 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, release_restored.nativePrimaryRestoreRouteJson(a, group, stale_replay));
+    stale_replay = replay_request;
+    stale_replay.ordinal = 1;
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, release_restored.nativePrimaryRestoreRouteJson(a, group, stale_replay));
+    try std.testing.expectEqualStrings("null", try release_restored.nativePrimaryPointRouteJson(a, group, .{ .table = private_table.name, .key_hex = "61" }));
     const reclaim_cut = (try release_restored.nativePrimaryReclaimCut(a, group, reclaim_request)) orelse return error.TestUnexpectedResult;
     try reclaim_cut.validate(reserve.authority, reclaim_request);
     try std.testing.expectEqual(publication, reclaim_cut.publication);
