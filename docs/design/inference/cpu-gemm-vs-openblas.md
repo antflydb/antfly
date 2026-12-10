@@ -118,6 +118,68 @@ measured 0.60–0.74×.
   takes every `backends/native.sgemm*` call when `libopenblas.so.0` is
   present. Whether to route by shape instead is a separate policy change.
 
+## Plan: generated SVE, SME and AMX kernels
+
+One kernel source, many targets. `packed_gemm.zig` already compiles once per
+x86 target (`x86_avx2.zig`, `x86_avx512.zig`) with the register tile chosen at
+compile time from `PanelTile(lanes, registers)`. The plan extends that
+descriptor and the per-target object list. It does not add a second
+generator, which `ops/AGENTS.md` forbids.
+
+1. **Descriptor.** Grow `PanelTile` into a target record:
+   - lanes and register count;
+   - how A reaches the FMA: a scalar broadcast, or an indexed-lane FMA
+     (Neon `fmla v.4s, v.4s, v.s[i]` lets one A vector feed four rows);
+   - accumulator form: vector FMA, or an outer-product tile (SME ZA, AMX);
+   - `depth` and `block_columns`, which follow L1/L2 size, not registers.
+
+   Every object instantiates the same kernels from its record.
+2. **AArch64 dispatch.** Mirror `x86.zig`:
+   - kernels `neon` (baseline, built in), `sve` and `sme`;
+   - detection through `getauxval(AT_HWCAP/AT_HWCAP2)` on Linux and
+     `hw.optional.arm.FEAT_SME` on macOS;
+   - an override in `ANTFLY_INFERENCE_ARM_KERNEL`, like
+     `ANTFLY_INFERENCE_X86_KERNEL`.
+3. **Neon (this PR).** The tile is now 6 × 4 vectors: 24 of the 32 q
+   registers hold sums. It was 4 × 2, which used 8. The Arm sweep below
+   still has to confirm the tile and the block sizes.
+4. **SVE.** Zig vectors have a fixed width, and SVE's width is set by the
+   hardware. So the plan builds one object per vector length:
+   - 256-bit for Graviton3, which doubles Neon's lanes;
+   - 512-bit for A64FX.
+
+   The object is chosen at run time from the length the hardware reports
+   (`cntw`). On 128-bit SVE (Graviton4, Grace) f32 GEMM gains little over
+   Neon, so those hosts keep the Neon tile. First check whether LLVM lowers
+   fixed `@Vector` code to SVE for a pinned length. If it does not, the
+   kernel body becomes an assembly template generated from the record.
+5. **SME** (Apple M4 and later, upcoming Arm server cores). The kernel runs
+   outer products (`FMOPA`) into the four f32 ZA tiles, in streaming mode
+   for a whole packed block. It needs:
+   - A packed as k-major `mr` panels, alongside the existing B column groups;
+   - generated inline-assembly bodies for `smstart`/`smstop`, tile
+     zero/load/store and the k loop. Streaming mode cannot run Neon code,
+     so packing stays outside it.
+
+   On Apple silicon this is expected to be the largest step for f32.
+6. **AMX** (Sapphire Rapids and later). AMX tiles take bf16 and int8, plus
+   fp16 on Granite Rapids, but not f32. So AMX serves:
+   - f16/bf16 prepacked weights and the q8 routes;
+   - f32 work only through an opt-in mode that converts A to bf16, since
+     that changes numerics.
+
+   It needs Linux `arch_prctl(ARCH_REQ_XCOMP_PERM)` once per process, and
+   tile configuration per kernel.
+7. **Validation.** Each object runs the linalg suite under its kernel
+   override against f64 references, as the x86 objects do today. qemu-user
+   covers SVE and SME correctness in CI. Qualification sweeps append to this
+   report from real hosts: Graviton3 (SVE-256), Graviton4 or Grace (Neon),
+   Apple M4 (SME) and Sapphire Rapids (AMX). Each sweep compares against
+   OpenBLAS, with Accelerate added on macOS.
+
+Order: the Neon sweep, then the AArch64 dispatch scaffold with SME, then
+SVE-256, then AMX bf16 as an opt-in.
+
 ## Rejected prototypes
 
 - Software prefetch eight k-steps ahead with `locality = 0` in the prepacked
