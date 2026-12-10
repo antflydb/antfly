@@ -704,6 +704,14 @@ test "restore owner verified decoder portable resumes and preserves vector proje
 }
 
 test "restore owner verified decoder restores bound lineage from a sealed cohort archive" {
+    try testRestoreCohortLineage(false);
+}
+
+test "restore owner verified decoder restores query lineage through ordered standby replay" {
+    try testRestoreCohortLineage(true);
+}
+
+fn testRestoreCohortLineage(comptime query: bool) !void {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const local = @import("antfly_local_sources");
@@ -744,12 +752,21 @@ test "restore owner verified decoder restores bound lineage from a sealed cohort
     var standby = try db.DB.open(alloc, standby_path, target_options);
     defer standby.close();
 
-    var declaration = try contexts.parsePublicJson(alloc,
+    const declaration_json = if (query)
+        \\{"tone":{"query":{"table":"docs","filter_query":{"field":"voice","term":{"$source":"/wanted_voice"}}},"fields":["voice"]}}
+    else
         \\{"tone":{"document":{"key_from":"/tone"},"fields":["voice"]}}
-    , "");
+    ;
+    var declaration = try contexts.parsePublicJson(alloc, declaration_json, "");
     defer declaration.deinit();
+    if (query) @constCast(&declaration.sources[0]).table_id = "srv:11";
     const canonical = try declaration.canonicalJsonAlloc(alloc);
     defer alloc.free(canonical);
+    var target_declaration = try contexts.parseStoredJson(alloc, canonical);
+    defer target_declaration.deinit();
+    if (query) @constCast(&target_declaration.sources[0]).table_id = "srv:12";
+    const target_canonical = try target_declaration.canonicalJsonAlloc(alloc);
+    defer alloc.free(target_canonical);
     const producer: db.types.EnrichmentConfig = .{
         .name = "brief",
         .kind = .asset,
@@ -761,25 +778,51 @@ test "restore owner verified decoder restores bound lineage from a sealed cohort
         .context_sources_json = canonical,
     };
     try source.addEnrichment(producer);
-    try target.addEnrichment(producer);
-    try standby.addEnrichment(producer);
+    var target_producer = producer;
+    target_producer.context_sources_json = target_canonical;
+    try target.addEnrichment(target_producer);
+    try standby.addEnrichment(target_producer);
 
     const tone =
         \\{"voice":"warm"}
     ;
     const content =
-        \\{"tone":"tone:1"}
+        \\{"tone":"tone:1","wanted_voice":"warm"}
     ;
     try source.batch(.{ .writes = &.{
         .{ .key = "tone:1", .value = tone },
         .{ .key = "article:1", .value = content },
         .{ .key = "article:2", .value = content },
     } });
+    if (query) try source.batch(.{ .writes = &.{.{ .key = "tone:2", .value = tone }} });
+    const members = [_]contexts.ConsumedInput{
+        .{ .key = "tone:1", .projection = tone },
+        .{ .key = "tone:2", .projection = tone },
+    };
     const output = "retained cohort output";
     const output_digest = std.crypto.hash.sha2.Sha256;
     var digest: [output_digest.digest_length]u8 = undefined;
     output_digest.hash(output, &digest, .{});
     for ([_][]const u8{ "article:1", "article:2" }) |doc| {
+        const document = try std.json.parseFromSlice(std.json.Value, alloc, content, .{});
+        defer document.deinit();
+        var bound = try contexts.bindForKeyAlloc(alloc, &declaration, doc, document.value);
+        defer bound.deinit();
+        var query_inputs: [members.len]lineage.ManifestInput = undefined;
+        for (members, &query_inputs) |member, *input| input.* = .{
+            .source = "tone",
+            .table_id = "srv:11",
+            .key = member.key,
+            .revision = member.revision(),
+            .row_digest = lineage.sourceRowDigest(tone),
+        };
+        const query_record = lineage.ManifestQuery{
+            .source = "tone",
+            .table_id = "srv:11",
+            .query_identity = bound.items[0].query_identity,
+            .member_count = members.len,
+            .membership = lineage.membershipDigest(&members),
+        };
         var plan = lineage.Plan.init(alloc);
         defer plan.deinit();
         {
@@ -794,7 +837,8 @@ test "restore owner verified decoder restores bound lineage from a sealed cohort
                 .frontier = "{\"srv:11\":\"archive cut\"}",
                 .output_digest = digest,
                 .record_publication_audience = true,
-                .inputs = &.{.{ .source = "tone", .table_id = "srv:11", .key = "tone:1", .revision = @splat(5), .row_digest = lineage.sourceRowDigest(tone) }},
+                .inputs = if (query) &query_inputs else query_inputs[0..1],
+                .queries = if (query) &.{query_record} else &.{},
             });
         }
         const output_key = try local.storage_internal_keys.artifactNamedPrefixAlloc(alloc, doc, "asset", producer.name);
@@ -928,7 +972,9 @@ test "restore owner verified decoder restores bound lineage from a sealed cohort
         defer decoded.deinit();
         const control = decoded.value.request.restore_staging orelse return error.TestUnexpectedResult;
         if (control.carriesArtifactJournalPage()) {
-            try std.testing.expectEqual(effects.ordered_restore_artifact_page_version, decoded.value.schema_version);
+            const query_page = query and control.carriesArtifactLineage();
+            try std.testing.expectEqual(query_page, control.restoresQueryLineage());
+            try std.testing.expectEqual(if (query_page) effects.ordered_restore_query_lineage_version else effects.ordered_restore_artifact_page_version, decoded.value.schema_version);
             try std.testing.expect(decoded.value.ordinary_raft_entry != null);
             if (control.carriesArtifactLineage()) replayed_lineage_pages += 1;
             if (control.carriesArtifactAudiences()) replayed_audience_pages += 1;
@@ -949,6 +995,19 @@ test "restore owner verified decoder restores bound lineage from a sealed cohort
         try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "srv:12") != null);
         try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "srv:11") == null);
         try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "archive cut") == null);
+        if (query) {
+            var parsed = try lineage.decodeManifestAlloc(alloc, restored.manifest);
+            defer parsed.deinit();
+            try std.testing.expectEqual(@as(usize, 2), parsed.value().object.get("inputs").?.array.items.len);
+            const restored_query = parsed.value().object.get("queries").?.array.items[0].object;
+            try std.testing.expectEqualStrings("srv:12", restored_query.get("table_id").?.string);
+            try std.testing.expectEqual(lineage.membershipDigest(&members), lineage.parseRevision(restored_query.get("membership").?.string).?);
+            const document = try std.json.parseFromSlice(std.json.Value, alloc, content, .{});
+            defer document.deinit();
+            var binding = try contexts.bindForKeyAlloc(alloc, &target_declaration, doc, document.value);
+            defer binding.deinit();
+            try std.testing.expectEqual(binding.items[0].query_identity, lineage.parseRevision(restored_query.get("query_identity").?.string).?);
+        }
         const passive = try lineage.archivedLineageKeyAlloc(alloc, doc, producer.name);
         defer alloc.free(passive);
         try std.testing.expectError(error.NotFound, owner.core.store.get(alloc, passive));

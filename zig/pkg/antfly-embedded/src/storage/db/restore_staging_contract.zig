@@ -206,6 +206,7 @@ pub const ImportPage = struct {
             (std.mem.eql(u8, name, "artifact_owner_audience_page") and !self.artifact_owner_audience_page) or
             (std.mem.eql(u8, name, "artifact_missing_audience_page") and !self.artifact_missing_audience_page) or
             (std.mem.eql(u8, name, "artifact_lineage_page") and !self.artifact_lineage_page) or
+            (std.mem.eql(u8, name, "restore_query_lineage") and !self.restore_query_lineage) or
             (std.mem.eql(u8, name, "document_timestamps") and self.document_timestamps == null);
     }
     expected: Digest,
@@ -227,6 +228,7 @@ pub const ImportPage = struct {
     artifact_missing_audience_page: bool = false,
     /// Output-bound lineage from a sealed cohort, after artifacts and rows.
     artifact_lineage_page: bool = false,
+    restore_query_lineage: bool = false,
     /// Replay explicit vectors/edges only after all target primary identities
     /// exist. Reuses the ordinary artifact journal and projection consumers.
     projection_page: bool = false,
@@ -453,6 +455,10 @@ pub const Control = union(enum) {
 
     pub fn carriesArtifactLineage(self: Control) bool {
         return self == .import_page and self.import_page.artifact_lineage_page;
+    }
+
+    pub fn restoresQueryLineage(self: Control) bool {
+        return self.carriesArtifactLineage() and self.import_page.restore_query_lineage;
     }
 
     pub fn carriesArtifactJournalPage(self: Control) bool {

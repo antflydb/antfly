@@ -111,7 +111,9 @@ pub const batch_context_row_evidence_protocol_version: u16 = 94;
 pub const batch_context_inherited_rows_protocol_version: u16 = 95;
 /// Version 96 restores bound lineage through an authenticated owner mapping.
 pub const batch_restore_artifact_lineage_protocol_version: u16 = 96;
-pub const batch_protocol_version: u16 = batch_restore_artifact_lineage_protocol_version;
+/// Version 97 rebinds and validates complete filter-query membership on restore.
+pub const batch_restore_query_lineage_protocol_version: u16 = 97;
+pub const batch_protocol_version: u16 = batch_restore_query_lineage_protocol_version;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
     if (req.context_dependency) |command| if (command.carries_inherited_rows) return batch_context_inherited_rows_protocol_version;
@@ -122,6 +124,7 @@ pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
     }
     if (req.context_dependency) |command| if (command.carries_inherited_audience) return batch_inherited_context_audience_protocol_version;
     if (req.restore_staging) |command| {
+        if (command.restoresQueryLineage()) return batch_restore_query_lineage_protocol_version;
         if (command.carriesArtifactLineage()) return batch_restore_artifact_lineage_protocol_version;
         if (command.qualifiesMissingArtifactAudiences()) return batch_restore_missing_audience_protocol_version;
         if (command.bindsArtifactAudiences()) return batch_restore_owner_audience_protocol_version;

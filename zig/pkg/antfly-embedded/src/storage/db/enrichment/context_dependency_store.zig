@@ -837,7 +837,7 @@ pub fn exactProducerRowsAlloc(a: Allocator, manifest: std.json.ObjectMap, fronti
     for (declaration.sources, proofs[0..declaration.sources.len]) |source, *proof| {
         switch (source.kind) {
             .document => if (source.artifact_names.len != 0 and !exact_inheritance) return null,
-            .query => if (!source.isLive() or source.order_by != null or source.artifact_names.len != 0) return null,
+            .query => if (!supportsExactFilterQuery(source)) return null,
             else => return null,
         }
         proof.* = .{ .table = if (source.table_id.len == 0) own else source.table_id };
@@ -900,6 +900,10 @@ pub fn exactProducerRowsAlloc(a: Allocator, manifest: std.json.ObjectMap, fronti
     return rows;
 }
 
+pub fn supportsExactFilterQuery(source: ctx.Source) bool {
+    return source.kind == .query and source.isLive() and source.order_by == null and source.artifact_names.len == 0;
+}
+
 fn proofString(object: std.json.ObjectMap, field: []const u8) ![]const u8 {
     const value = object.get(field) orelse return error.InvalidDependencyState;
     if (value != .string) return error.InvalidDependencyState;
@@ -912,6 +916,97 @@ fn manifestSourceIndex(object: std.json.ObjectMap, sources: []const ctx.Source) 
         if (std.mem.eql(u8, source.name, name)) return i;
     }
     return error.InvalidDependencyState;
+}
+
+test "restore remaps complete filter-query lineage only for the original bound predicate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source = try ctx.parsePublicJson(a,
+        \\{"matches":{"query":{"table":"articles","filter_query":{"field":"org","term":{"$source":"/org"}}},"fields":["title"]}}
+    , "");
+    defer source.deinit();
+    @constCast(&source.sources[0]).table_id = "srv:10";
+    const source_json = try source.canonicalJsonAlloc(a);
+    var target = try ctx.parseStoredJson(a, source_json);
+    defer target.deinit();
+    @constCast(&target.sources[0]).table_id = "srv:200";
+    const target_json = try target.canonicalJsonAlloc(a);
+    const original = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"org\":\"one\"}", .{});
+    const changed = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"org\":\"two\"}", .{});
+    var original_binding = try ctx.bindForKeyAlloc(a, &source, "doc", original);
+    defer original_binding.deinit();
+    var target_binding = try ctx.bindForKeyAlloc(a, &target, "doc", original);
+    defer target_binding.deinit();
+    const original_id = original_binding.items[0].query_identity;
+    const target_id = target_binding.items[0].query_identity;
+    try testing.expect(!std.mem.eql(u8, &original_id, &target_id));
+    const members = [_]ctx.ConsumedInput{
+        .{ .key = "alpha", .projection = "{\"title\":\"alpha\"}" },
+        .{ .key = "beta", .projection = "{\"title\":\"beta\"}" },
+    };
+    const inputs = [_]ManifestInput{
+        .{ .source = "matches", .table_id = "srv:10", .key = members[0].key, .revision = members[0].revision(), .row_digest = @splat(8) },
+        .{ .source = "matches", .table_id = "srv:10", .key = members[1].key, .revision = members[1].revision(), .row_digest = @splat(9) },
+    };
+    const output = "archived artifact";
+    var output_digest: Digest = undefined;
+    Sha256.hash(output, &output_digest, .{});
+    const query = ManifestQuery{ .source = "matches", .table_id = "srv:10", .query_identity = original_id, .member_count = members.len, .membership = membershipDigest(&members) };
+    var manifest: Manifest = .{
+        .version = 2,
+        .generation = 1,
+        .input_fingerprint = @splat(1),
+        .config_digest = source.digest(),
+        .output_digest = output_digest,
+        .frontier = "{\"srv:10\":\"archived position\"}",
+        .inputs = &inputs,
+        .queries = &.{query},
+    };
+    const archived = try encodeManifestAlloc(a, manifest);
+    const restore = @import("../restore_staging_contract.zig");
+    const scope: restore.Scope = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_artifact_digest = @splat(3),
+        .source_descriptor_digest = @splat(4),
+        .source_namespace = .{ .table_id = 20, .shard_id = 21, .range_id = 22 },
+        .target_namespace = .{ .table_id = 300, .shard_id = 301, .range_id = 302 },
+        .target_schema_digest = @splat(5),
+        .preserve_artifacts = true,
+        .audience_bindings = &.{ .{ .source_table = 10, .target_table = 200 }, .{ .source_table = 20, .target_table = 300 } },
+    };
+    var destination = MemoryStore{ .alloc = a };
+    defer destination.deinit();
+    var plan = Plan.init(a);
+    defer plan.deinit();
+    const reader = destination.reader();
+    const prefix = try publicationAudiencePrefixAlloc(a, "brief");
+    try planAudienceIdentity(a, reader, &plan, prefix, "srv:200");
+    try commit(&destination, &plan);
+    try testing.expect(!try planRestoreBoundManifest(a, reader, &plan, "doc", "brief", archived, output, source_json, target_json, scope, null));
+    try testing.expect(!try planRestoreBoundManifest(a, reader, &plan, "doc", "brief", archived, output, source_json, target_json, scope, changed));
+    manifest.inputs = inputs[0..1];
+    try testing.expect(!try planRestoreBoundManifest(a, reader, &plan, "doc", "brief", try encodeManifestAlloc(a, manifest), output, source_json, target_json, scope, original));
+    try testing.expectEqual(@as(usize, 0), plan.puts.items.len);
+    try testing.expect(try planRestoreBoundManifest(a, reader, &plan, "doc", "brief", archived, output, source_json, target_json, scope, original));
+    try commit(&destination, &plan);
+    const history = (try reader.get(a, try historyKeyAlloc(a, "doc", "brief", 1))).?;
+    var restored = try decodeManifestAlloc(a, history);
+    defer restored.deinit();
+    const fields = restored.value().object;
+    const restored_query = fields.get("queries").?.array.items[0].object;
+    try testing.expectEqualStrings("srv:200", try proofString(restored_query, "table_id"));
+    try testing.expectEqual(target_id, parseRevision(try proofString(restored_query, "query_identity")).?);
+    try testing.expectEqual(query.membership, parseRevision(try proofString(restored_query, "membership")).?);
+    const frontier = try std.json.parseFromSliceLeaky(std.json.Value, a, try proofString(fields, "frontier"), .{});
+    const rows = (try exactProducerRowsAlloc(a, fields, frontier.object, &target, 300)).?;
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqualStrings("srv:200", rows[1].table_id);
+    try testing.expectEqual(inputs[1].row_digest.?, rows[1].row_digest);
+    const state = (try loadState(a, reader, null, "doc", "brief")).?;
+    try testing.expectEqual(Freshness.stale, state.freshness);
+    try testing.expectEqual(@as(usize, 0), state.tuples.len);
 }
 
 test "artifact producer row evidence verifies exhaustive query membership" {
@@ -1152,6 +1247,14 @@ pub fn parseArchivedLineageKey(a: Allocator, key: []const u8) !ArchivedLineageKe
     return .{ .doc = doc.bytes, .artifact = artifact.bytes };
 }
 
+pub fn archivedManifestHasQueries(a: Allocator, value: []const u8) !bool {
+    var decoded = try decodeManifestAlloc(a, value);
+    defer decoded.deinit();
+    const queries = decoded.value().object.get("queries") orelse return error.InvalidDependencyState;
+    if (queries != .array) return error.InvalidDependencyState;
+    return queries.array.items.len != 0;
+}
+
 pub fn validateArchivedLineageEntry(a: Allocator, key: []const u8, value: []const u8) !void {
     if (value.len == 0 or key.len +| value.len > max_archived_lineage_record_bytes)
         return error.InvalidDependencyState;
@@ -1184,6 +1287,7 @@ pub fn planRestoreBoundManifest(
     source_config: []const u8,
     target_config: []const u8,
     scope: @import("../restore_staging_contract.zig").Scope,
+    restored_document: ?std.json.Value,
 ) !bool {
     if (!scope.preserve_artifacts or scope.audience_bindings.len == 0 or source_config.len == 0 or target_config.len == 0)
         return false;
@@ -1226,9 +1330,11 @@ pub fn planRestoreBoundManifest(
     if (frontier_field != .string) return error.InvalidDependencyState;
     const frontier = try std.json.parseFromSliceLeaky(std.json.Value, a, frontier_field.string, .{});
     if (frontier != .object) return error.InvalidDependencyState;
-    var bound: [ctx.max_sources]BoundSourceRow = undefined;
-    if ((try directDocumentRows(fields, frontier.object, &old, scope.source_namespace.table_id, &bound)) == null)
-        return false;
+    const archived_queries = fields.get("queries") orelse return error.InvalidDependencyState;
+    if (archived_queries != .array) return error.InvalidDependencyState;
+    const has_queries = archived_queries.array.items.len != 0;
+    if (has_queries and restored_document == null) return false;
+    const bound = (try exactProducerRowsAlloc(a, fields, frontier.object, &old, scope.source_namespace.table_id)) orelse return false;
 
     const config_sources = try a.dupe(ctx.Source, old.sources);
     for (config_sources) |*source| {
@@ -1240,6 +1346,32 @@ pub fn planRestoreBoundManifest(
     const mapped_digest = mapped_config.digest();
     const target_digest = target.digest();
     if (!std.mem.eql(u8, &mapped_digest, &target_digest)) return false;
+
+    const queries = try a.alloc(ManifestQuery, archived_queries.array.items.len);
+    if (has_queries) {
+        const document = restored_document.?;
+        var source_bindings = ctx.bindForKeyAlloc(a, &old, doc_key, document) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        defer source_bindings.deinit();
+        var target_bindings = try ctx.bindForKeyAlloc(a, &mapped_config, doc_key, document);
+        defer target_bindings.deinit();
+        for (archived_queries.array.items, queries) |entry, *query| {
+            const index = try manifestSourceIndex(entry.object, old.sources);
+            const original = source_bindings.items[index];
+            const mapped = target_bindings.items[index];
+            const identity = parseRevision(try proofString(entry.object, "query_identity")) orelse return error.InvalidDependencyState;
+            if (original.unsatisfiable or !std.mem.eql(u8, &identity, &original.query_identity)) return false;
+            query.* = .{
+                .source = old.sources[index].name,
+                .table_id = (try restoreManifestIdentity(a, scope, try proofString(entry.object, "table_id"))) orelse return false,
+                .query_identity = mapped.query_identity,
+                .member_count = @intCast(entry.object.get("member_count").?.integer),
+                .membership = parseRevision(try proofString(entry.object, "membership")) orelse return error.InvalidDependencyState,
+            };
+        }
+    }
 
     var target_frontier: std.json.ObjectMap = .empty;
     for (frontier.object.keys()) |identity| {
@@ -1256,7 +1388,7 @@ pub fn planRestoreBoundManifest(
     const encoded_frontier = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = target_frontier }, .{});
     const entries = fields.get("inputs").?.array.items;
     const input_rows = try a.alloc(ManifestInput, entries.len);
-    for (entries, input_rows, bound[0..entries.len]) |entry, *input, row| {
+    for (entries, input_rows, bound) |entry, *input, row| {
         const revision = entry.object.get("revision") orelse return error.InvalidDependencyState;
         if (revision != .string) return error.InvalidDependencyState;
         input.* = .{
@@ -1307,6 +1439,7 @@ pub fn planRestoreBoundManifest(
         .inherited_rows = inherited,
         .published_at_ms = time.integer,
         .inputs = input_rows,
+        .queries = queries,
     });
     const history_key = try historyKeyAlloc(a, doc_key, artifact, version);
     if (try loadState(a, reader, plan, doc_key, artifact)) |existing| {
@@ -3908,7 +4041,7 @@ test "restore remaps a bound manifest without carrying old subscriptions or fres
         .preserve_artifacts = true,
         .audience_bindings = &bindings,
     };
-    try testing.expect(!try planRestoreBoundManifest(alloc, destination.reader(), &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope));
+    try testing.expect(!try planRestoreBoundManifest(alloc, destination.reader(), &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope, null));
     try testing.expectEqual(@as(usize, 0), plan.puts.items.len);
     const prefix = try publicationAudiencePrefixAlloc(alloc, "brief");
     defer alloc.free(prefix);
@@ -3918,19 +4051,19 @@ test "restore remaps a bound manifest without carrying old subscriptions or fres
     try commit(&destination, &plan);
 
     const reader = destination.reader();
-    try testing.expect(!try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, "replaced output", old_declaration, target_declaration, scope));
-    try testing.expect(!try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, old_declaration, scope));
+    try testing.expect(!try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, "replaced output", old_declaration, target_declaration, scope, null));
+    try testing.expect(!try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, old_declaration, scope, null));
     scope.audience_bindings = bindings[0..3];
-    try testing.expect(!try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope));
+    try testing.expect(!try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope, null));
     scope.audience_bindings = &bindings;
     bindings[3].target_table = 500;
-    try testing.expect(!try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope));
+    try testing.expect(!try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope, null));
     bindings[3].target_table = 400;
     try testing.expectEqual(@as(usize, 0), plan.puts.items.len);
-    try testing.expect(try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope));
-    try testing.expect(try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope));
+    try testing.expect(try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope, null));
+    try testing.expect(try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope, null));
     try commit(&destination, &plan);
-    try testing.expect(try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope));
+    try testing.expect(try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope, null));
     try testing.expectEqual(@as(usize, 0), plan.puts.items.len);
 
     var state = (try loadState(alloc, reader, null, "doc", "brief")).?;

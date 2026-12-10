@@ -100,6 +100,8 @@ pub const context_row_evidence_reader = replication_effects.context_row_evidence
 pub const context_inherited_rows_reader = replication_effects.context_inherited_rows_intent_version;
 pub const ordered_restore_artifact_page_reader = replication_effects.ordered_restore_artifact_page_version;
 
+pub const restore_query_lineage_reader = replication_effects.ordered_restore_query_lineage_version;
+
 pub fn parseArtifactJournalFormat(raw: ?[]const u8) !u32 {
     const text = raw orelse return 0;
     if (text.len == 0) return error.InvalidArtifactJournalFormat;

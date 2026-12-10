@@ -22638,7 +22638,10 @@ pub const DataServer = struct {
         const receipt_release = if (req.transaction) |txn| txn == .acknowledge_many and txn.acknowledge_many.dag_receipt_release != null else false;
         const graph_begin = if (req.artifact_publication_transport) |upload| upload.graph_journal else false;
         const restored_artifact_page = if (req.restore_staging) |command| command.carriesArtifactJournalPage() else false;
-        const format = if (restored_artifact_page)
+        const restores_query_lineage = if (req.restore_staging) |command| command.restoresQueryLineage() else false;
+        const format = if (restores_query_lineage)
+            api.restore_query_lineage_reader
+        else if (restored_artifact_page)
             api.ordered_restore_artifact_page_reader
         else if (inherited_rows)
             api.context_inherited_rows_reader
@@ -47214,6 +47217,16 @@ fn consumerTests() type {
             defer lineage_decoded.deinit(alloc);
             try std.testing.expect(lineage_decoded.batch.req.restore_staging.?.carriesArtifactLineage());
             try std.testing.expectEqualStrings("{}", lineage_decoded.batch.req.restore_staging.?.import_page.artifacts[0].source_context_declaration.?);
+
+            const query_floor = protocol.batch_restore_query_lineage_protocol_version;
+            request.restore_staging.?.import_page.restore_query_lineage = true;
+            try std.testing.expectEqual(query_floor, try DataServer.requiredRaftBatchProtocolVersion(alloc, request));
+            try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, DataServer.raftBatchRequestForActiveProtocol(request, lineage_floor, 100));
+            const query_bytes = try data_raft_batch.encode(alloc, "docs", try DataServer.raftBatchRequestForActiveProtocol(request, query_floor, 100));
+            defer alloc.free(query_bytes);
+            var query_decoded = try data_raft_batch.decode(alloc, query_bytes);
+            defer query_decoded.deinit(alloc);
+            try std.testing.expect(query_decoded.batch.req.restore_staging.?.restoresQueryLineage());
         }
 
         test "data runtime provisioned cache warmup defers the linked serving owner" {

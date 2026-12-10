@@ -13606,7 +13606,8 @@ pub const DB = struct {
                 .import_page, .rewrite_page => |page| {
                     if (req.writes.len +| req.deletes.len > 128 or page.timestamps.len != req.writes.len or page.next.len > 8 * 1024 * 1024) return error.InvalidRestoreStagingCommand;
                     const metadata_page = page.artifact_page or page.artifact_lineage_page or page.projection_page or page.source_generation_proof_page;
-                    if ((page.artifact_missing_audience_page and !page.artifact_page) or
+                    if ((page.restore_query_lineage and !page.artifact_lineage_page) or
+                        (page.artifact_missing_audience_page and !page.artifact_page) or
                         (page.artifact_owner_audience_page and !page.artifact_audience_page) or
                         (page.artifact_audience_page and !page.artifact_page) or
                         page.artifacts.len > (if (page.source_generation_proof_page) @as(usize, 1024) else 128) or
@@ -13714,7 +13715,7 @@ pub const DB = struct {
                     apply_req.sync_level = if (primary_only) .write else .full_index;
                     var apply_opts = opts;
                     apply_opts.wait_for_sync_level = !primary_only;
-                    apply_opts.restore_staging = .{ .expected = page.expected, .next = page.next, .scope = page.scope, .rewrite = control == .rewrite_page, .source_effects = page.source_effects, .artifact_page = page.artifact_page, .artifact_lineage_page = page.artifact_lineage_page, .projection_page = page.projection_page, .source_generation_proof_page = page.source_generation_proof_page, .population = page.population };
+                    apply_opts.restore_staging = .{ .expected = page.expected, .next = page.next, .scope = page.scope, .rewrite = control == .rewrite_page, .source_effects = page.source_effects, .artifact_page = page.artifact_page, .artifact_lineage_page = page.artifact_lineage_page, .restore_query_lineage = page.restore_query_lineage, .projection_page = page.projection_page, .source_generation_proof_page = page.source_generation_proof_page, .population = page.population };
                     apply_opts.restore_timestamps = &timestamps;
                     apply_opts.restore_ttl_sources = if (page.document_timestamps != null) &ttl_sources else null;
                     apply_opts.restore_document_version_floor = if (page.document_timestamps) |metadata| metadata.version_floor else 0;
@@ -52343,13 +52344,18 @@ pub const DB = struct {
         return self.prepareRestoreStagingPageInternal(alloc, scope, source, max_rows, cancellation, program);
     }
 
+    const PreparedRestoreLineage = struct {
+        artifacts: []const @import("restore_staging.zig").Artifact,
+        has_queries: bool,
+    };
+
     fn prepareRestoreArtifactLineage(
         source: *DB,
         a: Allocator,
         next: *@import("restore_staging.zig").Progress,
         max_rows: usize,
         cancellation: types.CancellationToken,
-    ) !?[]const @import("restore_staging.zig").Artifact {
+    ) !?PreparedRestoreLineage {
         const staging = @import("restore_staging.zig");
         const scope = next.scope;
         if (!scope.preserve_artifacts or scope.audience_bindings.len == 0 or
@@ -52378,9 +52384,19 @@ pub const DB = struct {
             else => return err,
         };
         const configs = if (catalog_bytes) |bytes| try catalog.deserializeCatalog(a, bytes) else &.{};
-        var declarations: std.StringHashMapUnmanaged([]const u8) = .empty;
+        const context_sources = @import("enrichment/context_sources.zig");
+        var declarations: std.StringHashMapUnmanaged(struct { json: []const u8, has_queries: bool }) = .empty;
         for (configs) |cfg| {
-            if (cfg.supportsRestoredLineage()) try declarations.put(a, cfg.name, cfg.context_sources_json);
+            if (!cfg.supportsRestoredLineage()) continue;
+            var declaration = try context_sources.parseStoredJson(a, cfg.context_sources_json);
+            defer declaration.deinit();
+            var has_queries = false;
+            for (declaration.sources) |input| {
+                if (input.kind == .document) continue;
+                has_queries = context_dependency_store.supportsExactFilterQuery(input);
+                if (!has_queries) break;
+            }
+            try declarations.put(a, cfg.name, .{ .json = cfg.context_sources_json, .has_queries = has_queries });
         }
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
@@ -52389,6 +52405,7 @@ pub const DB = struct {
         defer continuation.deinit(a);
         var bytes: usize = 0;
         var scanned: usize = 0;
+        var has_queries = false;
         while (entry) |row| : (entry = try cursor.next()) {
             if (!std.mem.startsWith(u8, row.key, prefix)) {
                 entry = null;
@@ -52400,22 +52417,23 @@ pub const DB = struct {
             const key = try context_dependency_store.parseArchivedLineageKey(scratch.allocator(), row.key);
             if (!source.core.byteRange().contains(key.doc)) return error.KeyOutOfRange;
             if (declarations.get(key.artifact)) |declaration| {
-                const size = row.key.len +| row.value.len +| declaration.len;
+                const size = row.key.len +| row.value.len +| declaration.json.len;
                 if (size > context_dependency_store.max_archived_lineage_batch_bytes) return error.TransactionTooLarge;
                 if (bytes + size > context_dependency_store.max_archived_lineage_batch_bytes) break;
                 try page.append(a, .{
                     .key = try a.dupe(u8, row.key),
                     .value = try a.dupe(u8, row.value),
-                    .source_context_declaration = declaration,
+                    .source_context_declaration = declaration.json,
                 });
                 bytes += size;
+                has_queries = has_queries or declaration.has_queries;
             }
             continuation.clearRetainingCapacity();
             try continuation.appendSlice(a, row.key);
             scanned += 1;
         }
         next.lineage_cursor = if (entry == null) "" else try a.dupe(u8, continuation.items);
-        return page.items;
+        return .{ .artifacts = page.items, .has_queries = has_queries };
     }
 
     fn prepareRestoreStagingPageInternal(self: *DB, alloc: Allocator, scope: @import("restore_staging.zig").Scope, source: *DB, max_rows: usize, cancellation: types.CancellationToken, program: ?*const @import("relational/schema_change/rewrite_staging.zig").ProgramSet) !@import("restore_staging.zig").PreparedPage {
@@ -52461,7 +52479,7 @@ pub const DB = struct {
             } } } };
         }
         if (next.rewrite) |rewrite| if (rewrite.snapshot_complete) return .{ .arena = arena, .phase = next.phase, .batch = null };
-        if (try prepareRestoreArtifactLineage(source, owned, &next, max_rows, cancellation)) |artifacts| {
+        if (try prepareRestoreArtifactLineage(source, owned, &next, max_rows, cancellation)) |lineage| {
             const encoded_progress = try next.encode(owned);
             return .{ .arena = arena, .phase = next.phase, .batch = .{ .sync_level = .write, .restore_staging = .{ .import_page = .{
                 .expected = staging.digest(raw),
@@ -52469,7 +52487,8 @@ pub const DB = struct {
                 .scope = scope.digest(),
                 .timestamps = &.{},
                 .artifact_lineage_page = true,
-                .artifacts = artifacts,
+                .restore_query_lineage = lineage.has_queries,
+                .artifacts = lineage.artifacts,
             } } } };
         }
         if (scope.preserve_artifacts and (!next.artifacts_complete or next.rows_complete)) {

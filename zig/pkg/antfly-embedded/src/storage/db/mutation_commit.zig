@@ -2539,7 +2539,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         error.NotFound => continue,
                         else => return err,
                     };
-                    _ = try context_store.planRestoreBoundManifest(a, reader.reader(), &restored_lineage, archived.doc, archived.artifact, artifact.value, output, artifact.source_context_declaration orelse return error.InvalidRestoreStagingCommand, target, progress.value.scope);
+                    const document: ?std.json.Value = if (opts.restore_staging.?.restore_query_lineage and
+                        try context_store.archivedManifestHasQueries(a, artifact.value))
+                    blk: {
+                        const row_key = if (relationalColumns(self) != null)
+                            try internal_keys.relationalRowKeyAlloc(a, archived.doc)
+                        else
+                            try internal_keys.documentKeyAlloc(a, archived.doc);
+                        const raw = read.get(row_key) catch |err| switch (err) {
+                            error.NotFound => continue,
+                            else => return err,
+                        };
+                        const logical = try core.index_manager.materializeStoredValueAlloc(a, row_key, raw);
+                        break :blk try std.json.parseFromSliceLeaky(std.json.Value, a, logical, .{});
+                    } else null;
+                    _ = try context_store.planRestoreBoundManifest(a, reader.reader(), &restored_lineage, archived.doc, archived.artifact, artifact.value, output, artifact.source_context_declaration orelse return error.InvalidRestoreStagingCommand, target, progress.value.scope, document);
                 }
                 for (restored_lineage.puts.items) |write| {
                     try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = write.key, .value = write.value });

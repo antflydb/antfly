@@ -1292,8 +1292,8 @@ query when the producer captured every match and bound each source-row
 image. The owner checks the recorded member count and digest before
 extending the proof. A packaged-server test verified access after a cold
 restart, withholding from a reader whose filter excluded one matched row,
-and withholding after a source-row image changed. Transitive graph, ranked
-query, and restored query membership evidence remain open.
+and withholding after a source-row image changed. Transitive graph and
+ranked query membership evidence remain open.
 [Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured
@@ -1344,9 +1344,10 @@ commitment.
 
 A service-only owner read can capture the rows consumed to produce the
 exact upstream artifact payload from the same storage snapshot. It
-returns row evidence for fully bound direct document sources. Row evidence
-is unavailable for incomplete audiences, legacy manifests without row
-commitments, query membership, or conflicting versions of a source row.
+returns row evidence for fully bound direct document sources and
+exhaustive live filter queries. Row evidence is unavailable for incomplete
+audiences, legacy manifests without row commitments, unqualified query
+membership, or conflicting versions of a source row.
 Manifest format 4 can retain a complete set of inherited rows and bind it
 to the published output. Public reports omit those row keys and digests.
 Format 4 intents require data Raft protocol 95. Standby formats 54 and 55
@@ -1356,7 +1357,7 @@ and its attached standby readers support format 55. Older source owners
 can still supply the table audience. Changes to inherited row images change
 the downstream execution fingerprint even when the upstream artifact bytes
 match. An owner can pass these commitments through another producer when
-the bound declaration and direct document inputs still qualify. Point
+the bound declaration and input evidence still qualify. Point
 reads and retained dependency reports can then check every inherited row
 against the caller's current row filter. Histories with unqualified
 entries and index-wide queries still require table-wide grants. Restored
@@ -1368,20 +1369,28 @@ exercised a downstream format 4 publication. Changing the original row
 withheld the stale artifact and its dependency report, and reverse impact
 reported incomplete results. [Context source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
-Cohort portable backups can carry output-bound document lineage as
+Cohort portable backups can carry output-bound artifact lineage as
 passive records. This requires AFB reader 12. Managed restore processes
 those records in bounded pages after artifact, audience and primary row
 import. It requires data Raft protocol 96 and standby journal reader 57.
 The ordered journal retains the Raft receipt for both the audience and
 lineage pages.
-The verified cohort plan rebinds stored document-source declarations by
+The verified cohort plan rebinds eligible stored source declarations by
 table identity. Metadata protocol 287 permits a verified portable cohort
-restore to bind a single selected table with eligible document lineage.
+restore to bind a single selected table with eligible lineage.
 Each restored manifest needs an injective common-cut mapping, matching
 producer declarations, the exact archived output, and recorded destination
 audiences. The new owner records stale lineage and requires
-fresh execution to establish subscriptions and freshness. Unmapped
-records and independent restores retain the existing audience checks.
+fresh execution to establish subscriptions and freshness. For an exhaustive
+live filter query, the owner also checks the archived member count and
+membership digest, then matches the archived predicate identity against
+the restored dependent row and derives the destination predicate identity.
+The query lineage page requires data Raft protocol 97 and standby journal
+reader 59. Unmapped records and independent restores retain the existing
+audience checks. The sealed-cohort owner test restored both members
+of a bound query and replayed each ordered journal page twice on a
+standby. The receiver retained the destination predicate identity,
+member digest and terminal restore receipt.
 A deployed recovery drill still needs to qualify the signed archive,
 owner activation and standby replay together.
 

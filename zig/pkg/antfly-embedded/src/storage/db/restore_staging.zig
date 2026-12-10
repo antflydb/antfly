@@ -179,7 +179,7 @@ pub fn requireMutableScope(alloc: Allocator, txn: anytype, expected: ?Digest) !v
 }
 
 /// Internal PreparedRow import admission, consumed under the DB apply fence.
-pub const BatchAdmission = struct { expected: Digest, next: []const u8, scope: Digest, rewrite: bool = false, source_effects: u32 = 0, artifact_page: bool = false, artifact_lineage_page: bool = false, projection_page: bool = false, source_generation_proof_page: bool = false, population: ?@import("relational/schema_change/population_contract.zig").Delivery = null };
+pub const BatchAdmission = struct { expected: Digest, next: []const u8, scope: Digest, rewrite: bool = false, source_effects: u32 = 0, artifact_page: bool = false, artifact_lineage_page: bool = false, restore_query_lineage: bool = false, projection_page: bool = false, source_generation_proof_page: bool = false, population: ?@import("relational/schema_change/population_contract.zig").Delivery = null };
 pub fn validateImport(alloc: Allocator, txn: anytype, admission: BatchAdmission, row_count: usize, delete_count: usize, original_writes: []const @import("types.zig").BatchWrite) !void {
     const raw = (try optional(txn)) orelse return error.RestoreStagingScopeChanged;
     if (!std.mem.eql(u8, &digest(raw), &admission.expected)) return error.RestoreStagingProgressChanged;

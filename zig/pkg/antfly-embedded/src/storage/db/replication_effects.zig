@@ -132,7 +132,9 @@ pub const committed_context_inherited_rows_version: u32 = 54;
 pub const context_inherited_rows_intent_version: u32 = 55;
 pub const restore_artifact_lineage_version: u32 = 56;
 pub const ordered_restore_artifact_page_version: u32 = 57;
-pub const artifact_journal_format = ordered_restore_artifact_page_version;
+pub const restore_query_lineage_version: u32 = 58;
+pub const ordered_restore_query_lineage_version: u32 = 59;
+pub const artifact_journal_format = ordered_restore_query_lineage_version;
 
 /// Inspect the outer batch version without allocating row or artifact data.
 pub fn batchMutationEnvelopeVersion(alloc: Allocator, payload: []const u8) !u32 {
@@ -324,6 +326,8 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
         payload.schema_version != restore_missing_audience_version and
         payload.schema_version != restore_artifact_lineage_version and
         payload.schema_version != ordered_restore_artifact_page_version and
+        payload.schema_version != restore_query_lineage_version and
+        payload.schema_version != ordered_restore_query_lineage_version and
         payload.schema_version != inherited_context_audience_intent_version and
         payload.schema_version != context_row_evidence_intent_version and
         payload.schema_version != context_inherited_rows_intent_version and
@@ -401,6 +405,7 @@ fn batchMutationVersion(request: db_types.BatchRequest) u32 {
         return if (page.phase == .tail) merge_context_audience_tail_version else merge_context_audience_version;
     };
     if (request.restore_staging) |command| {
+        if (command.restoresQueryLineage()) return restore_query_lineage_version;
         if (command.carriesArtifactLineage()) return restore_artifact_lineage_version;
         if (command.qualifiesMissingArtifactAudiences()) return restore_missing_audience_version;
         if (command.bindsArtifactAudiences()) return restore_owner_audience_version;
@@ -583,6 +588,10 @@ test "storage.hot_standby initial hidden FK HA payload preserves exact Raft rece
 }
 
 fn validatePageFields(request: db_types.BatchRequest) !void {
+    if (request.restore_staging) |control| switch (control) {
+        .import_page, .rewrite_page => |page| if (page.restore_query_lineage and !control.restoresQueryLineage()) return error.InvalidBatchRequest,
+        else => {},
+    };
     try @import("resolver_review.zig").validateRequest(request);
     try @import("merge_proof_adoption.zig").validateRequest(request);
     try @import("artifact_inventory.zig").validateRequest(request);
@@ -1107,7 +1116,10 @@ test "storage.hot_standby ordered artifact inventory merge adoption requires a v
 
 pub fn encodeRaftBatchMutationRequestAlloc(alloc: Allocator, request: db_types.BatchRequest, entry: db_types.OrderedApplyReceipt) ![]u8 {
     const restore_artifact_page = if (request.restore_staging) |control| control.carriesArtifactJournalPage() else false;
-    const version: u32 = if (restore_artifact_page)
+    const restore_query_lineage = if (request.restore_staging) |control| control.restoresQueryLineage() else false;
+    const version: u32 = if (restore_query_lineage)
+        ordered_restore_query_lineage_version
+    else if (restore_artifact_page)
         ordered_restore_artifact_page_version
     else if (hasSqlLocks(request))
         25
@@ -1141,11 +1153,14 @@ test "storage.hot_standby ordered restore artifact pages preserve the Raft recei
         .source_context_declaration = "{}",
     }};
     const raft_entry: db_types.OrderedApplyReceipt = .{ .term = 7, .index = 15 };
-    for ([_]Page{ audience, mapped_audience, missing_audience, lineage }, [_]u32{
+    var query_lineage = lineage;
+    query_lineage.restore_query_lineage = true;
+    for ([_]Page{ audience, mapped_audience, missing_audience, lineage, query_lineage }, [_]u32{
         restore_context_audience_version,
         restore_owner_audience_version,
         restore_missing_audience_version,
         restore_artifact_lineage_version,
+        restore_query_lineage_version,
     }) |page, old_version| {
         const request: db_types.BatchRequest = .{ .restore_staging = .{ .import_page = page } };
         const unordered = try encodeBatchMutationRequestAlloc(alloc, request);
@@ -1170,10 +1185,23 @@ test "storage.hot_standby ordered restore artifact pages preserve the Raft recei
         record.payload = ordered;
         var decoded = try decodeBatchMutationRequest(alloc, record);
         defer decoded.deinit();
-        try std.testing.expectEqual(ordered_restore_artifact_page_version, decoded.value.schema_version);
+        const expected_ordered = if (page.restore_query_lineage) ordered_restore_query_lineage_version else ordered_restore_artifact_page_version;
+        try std.testing.expectEqual(expected_ordered, decoded.value.schema_version);
         try std.testing.expectEqual(raft_entry, decoded.value.ordinary_raft_entry.?);
         try std.testing.expectEqualDeep(page, decoded.value.request.restore_staging.?.import_page);
         try std.testing.expectEqual(null, try decodeRestoreFinishForReplay(alloc, record));
+
+        if (page.restore_query_lineage) {
+            const old_ordered = try std.json.Stringify.valueAlloc(alloc, BatchMutationPayload{
+                .schema_version = ordered_restore_artifact_page_version,
+                .request = request,
+                .ordinary_raft_entry = raft_entry,
+            }, .{});
+            defer alloc.free(old_ordered);
+            record.payload = old_ordered;
+            try std.testing.expectError(error.InvalidBatchRequest, decodeBatchMutationRequest(alloc, record));
+            try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(alloc, record));
+        }
 
         const downgrade = try std.json.Stringify.valueAlloc(alloc, BatchMutationPayload{
             .schema_version = 15,
@@ -1186,7 +1214,7 @@ test "storage.hot_standby ordered restore artifact pages preserve the Raft recei
         try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(alloc, record));
 
         const no_receipt = try std.json.Stringify.valueAlloc(alloc, BatchMutationPayload{
-            .schema_version = ordered_restore_artifact_page_version,
+            .schema_version = expected_ordered,
             .request = request,
         }, .{});
         defer alloc.free(no_receipt);
@@ -1454,13 +1482,15 @@ test "storage.hot_standby ordered artifact inventory standby transport marker ca
 fn validateOrdinaryRaftPayload(payload: BatchMutationPayload) !void {
     const entry = payload.ordinary_raft_entry orelse return error.InvalidBatchRequest;
     if ((payload.schema_version != 15 and payload.schema_version != 19 and payload.schema_version != 23 and payload.schema_version != 25 and
-        payload.schema_version != ordered_restore_artifact_page_version) or entry.term == 0 or entry.index == 0 or
+        payload.schema_version != ordered_restore_artifact_page_version and payload.schema_version != ordered_restore_query_lineage_version) or entry.term == 0 or entry.index == 0 or
         payload.native_topology_position != null or payload.artifact_publication_raft_entry != null or payload.artifact_publication_transport_raft_entry != null or payload.merge_proof_adoption_raft_entry != null or payload.artifact_catalog_raft_entry != null or
         payload.initial_child_raft_entry != null or payload.graph_retirement_raft_entry != null or payload.restore_generation_admission_raft_entry != null or
         payload.online_source_applied_index != null or payload.restore_staging_bootstrap != null or payload.request.online_source != null)
         return error.InvalidBatchRequest;
     const base = batchMutationVersion(payload.request);
-    if (payload.schema_version == ordered_restore_artifact_page_version) {
+    if (payload.schema_version == ordered_restore_query_lineage_version) {
+        if (base != restore_query_lineage_version) return error.InvalidBatchRequest;
+    } else if (payload.schema_version == ordered_restore_artifact_page_version) {
         const command = payload.request.restore_staging orelse return error.InvalidBatchRequest;
         if (!command.carriesArtifactJournalPage()) return error.InvalidBatchRequest;
         switch (base) {
@@ -1639,7 +1669,8 @@ pub fn decodeBatchMutationRequest(
     try unwrapGraphApplyEnvelope(&parsed.value);
     try db_types.validateContextArtifactOutputBinding(parsed.value.request);
     if (parsed.value.schema_version == 15 or parsed.value.schema_version == 19 or parsed.value.schema_version == 23 or parsed.value.schema_version == 25 or
-        parsed.value.schema_version == ordered_restore_artifact_page_version)
+        parsed.value.schema_version == ordered_restore_artifact_page_version or
+        parsed.value.schema_version == ordered_restore_query_lineage_version)
     {
         try validateOrdinaryRaftPayload(parsed.value);
         return parsed;
@@ -1773,7 +1804,7 @@ pub fn decodeRestoreFinishForReplay(
             restore_staging: ?struct {
                 finish: ?Finish = null,
                 begin: ?struct { audience_bindings: []const struct {} = &.{} } = null,
-                import_page: ?struct { artifact_audience_page: bool = false, artifact_owner_audience_page: bool = false, artifact_missing_audience_page: bool = false, artifact_lineage_page: bool = false } = null,
+                import_page: ?struct { artifact_audience_page: bool = false, artifact_owner_audience_page: bool = false, artifact_missing_audience_page: bool = false, artifact_lineage_page: bool = false, restore_query_lineage: bool = false } = null,
             } = null,
             online_source: ?struct {} = null,
             merge_page: ?struct { source: struct { retention: ?struct {} = null, integrity: ?struct {} = null }, chunk: ?struct {} = null, next_snapshot_position: ?struct {} = null } = null,
@@ -1834,7 +1865,15 @@ pub fn decodeRestoreFinishForReplay(
         defer control.deinit();
         return null;
     }
-    if (parsed.value.schema_version == ordered_restore_artifact_page_version) {
+    const restores_queries = if (parsed.value.request.restore_staging) |staging|
+        if (staging.import_page) |page| page.restore_query_lineage else false
+    else
+        false;
+    if (restores_queries != (parsed.value.schema_version == restore_query_lineage_version or parsed.value.schema_version == ordered_restore_query_lineage_version))
+        return error.UnsupportedBatchMutationPayloadVersion;
+    if (parsed.value.schema_version == ordered_restore_artifact_page_version or parsed.value.schema_version == restore_query_lineage_version or
+        parsed.value.schema_version == ordered_restore_query_lineage_version)
+    {
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();
         return null;
