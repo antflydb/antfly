@@ -26379,10 +26379,20 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn nativePrimaryCreatePlanJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: metadata.TableRecord) ![]u8 {
+        return self.nativePrimaryReservationPlanJson(alloc, group, table, null);
+    }
+
+    pub fn nativePrimaryRestorePlanJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: native_birth.RestorePlanRequest) ![]u8 {
+        try request.source.validate();
+        return self.nativePrimaryReservationPlanJson(alloc, group, request.table, request.source);
+    }
+
+    fn nativePrimaryReservationPlanJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: metadata.TableRecord, restore_source: ?native_birth.RestoreSource) ![]u8 {
         try native_birth.validateTable(table);
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
-        const activation = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.native_primary_birth_version);
+        const version = if (restore_source != null) topology_protocol.native_primary_restore_reservation_version else topology_protocol.native_primary_birth_version;
+        const activation = try self.requireTopologyActivationTxn(&txn, group, version);
         const authority: NativePrimaryAuthority = .{ .metadata_group_id = group, .metadata_incarnation = activation.incarnation };
 
         var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -26398,6 +26408,7 @@ pub const RaftApplyStore = struct {
             const header = try std.json.parseFromSliceLeaky(native_birth.Header, a, sealed, .{});
             if (!std.meta.eql(header.authority, authority) or header.table.table_id != table_id)
                 return error.InvalidCatalogRecord;
+            if (!std.meta.eql(header.restore_source, restore_source)) return error.CatalogAlreadyExists;
             const reserved = try std.json.Stringify.valueAlloc(a, header.table, .{});
             const requested = try std.json.Stringify.valueAlloc(a, table, .{});
             if (!std.mem.eql(u8, reserved, requested)) return error.CatalogAlreadyExists;
@@ -26461,6 +26472,7 @@ pub const RaftApplyStore = struct {
             .table = table,
             .transition_generation = fence.generation,
             .voters = voters,
+            .restore_source = restore_source,
         } }, .{});
         errdefer alloc.free(bytes);
         if (bytes.len > native_birth.max_command_bytes) return error.CatalogCommandTooLarge;
@@ -26499,11 +26511,11 @@ pub const RaftApplyStore = struct {
     }
 
     fn reserveNativePrimaryTableTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8, mode: NativePrimaryAdmissionMode) !void {
-        const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_primary_birth_version);
         var parsed = try native_birth.Reserve.parse(self.alloc, bytes);
         defer parsed.deinit();
         const a = parsed.arena.allocator();
         const request = parsed.value;
+        const activation = try self.requireTopologyActivationTxn(txn, group, request.requiredVersion());
         const table = request.table;
         if (request.authority.metadata_group_id != group or
             !try metadataIncarnationMatchesTxn(txn, group, request.authority.metadata_incarnation) or
@@ -26587,6 +26599,7 @@ pub const RaftApplyStore = struct {
             .table = table,
             .transition_generation = request.transition_generation,
             .reservation = digest,
+            .restore_source = request.restore_source,
         }, .{});
         try txn.put(key, header);
         var table_id: [8]u8 = undefined;
@@ -26862,6 +26875,7 @@ pub const RaftApplyStore = struct {
             if (try nativePrimaryRetirementTxn(&txn, group, published)) return error.NativePrimaryRetired;
             return published;
         }
+        if (header.restore_source != null) return error.StorageOwnerAdmissionPending;
         var readiness = try self.nativePrimaryBirthStatusTxn(a, &txn, group, header, .mounted);
         defer readiness.deinit(a);
         return .{
@@ -27426,6 +27440,9 @@ pub const RaftApplyStore = struct {
             if (try nativePrimaryRetirementTxn(txn, group, prior)) return error.NativePrimaryRetired;
             return;
         }
+        // Mounted restore owners can receive replay, but CREATE publication
+        // cannot expose their state without durable restore completion.
+        if (header.restore_source != null) return error.StorageOwnerAdmissionPending;
         if (mode == .observe) return error.MetadataMutationOutcomeUnknown;
         var readiness = try self.nativePrimaryBirthStatusTxn(a, txn, group, header, .mounted);
         defer readiness.deinit(a);
@@ -66750,12 +66767,13 @@ fn validateNativePrimaryBirthSnapshotTable(
     group: u64,
     row: docstore.OwnedKVPair,
     values: *const std.StringHashMapUnmanaged([]const u8),
-) !usize {
+) !struct { rows: usize, version: u16 } {
     var parsed = try std.json.parseFromSlice(native_birth.Header, alloc, row.value, .{});
     defer parsed.deinit();
     const a = parsed.arena.allocator();
     const header = parsed.value;
     try native_birth.validateTable(header.table);
+    if (header.restore_source) |source| try source.validate();
     var key: [catalog_name_key_buffer_bytes]u8 = undefined;
     if (header.authority.metadata_group_id != group or header.transition_generation == std.math.maxInt(u64) or
         !std.mem.eql(u8, row.key, try native_birth.tableKey(&key, group, header.table.table_id)))
@@ -66785,10 +66803,11 @@ fn validateNativePrimaryBirthSnapshotTable(
         .table = header.table,
         .transition_generation = header.transition_generation,
         .voters = voters,
+        .restore_source = header.restore_source,
     };
     if (!std.crypto.timing_safe.eql(native_readiness.Digest, header.reservation, try reservation.digest(a)))
         return error.InvalidMetadataSnapshot;
-    return 1 + @as(usize, @intFromBool(!released)) + voters.len;
+    return .{ .rows = 1 + @as(usize, @intFromBool(!released)) + voters.len, .version = reservation.requiredVersion() };
 }
 
 fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: []const docstore.OwnedKVPair, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
@@ -67010,10 +67029,12 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
         } else if (std.mem.startsWith(u8, row.key, birth_prefix)) {
             received_birth_rows += 1;
             if (std.mem.startsWith(u8, row.key[birth_prefix.len..], "table:")) {
-                expected_birth_rows += validateNativePrimaryBirthSnapshotTable(alloc, group_id, row, values) catch |err| switch (err) {
+                const birth = validateNativePrimaryBirthSnapshotTable(alloc, group_id, row, values) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => return error.InvalidMetadataSnapshot,
                 };
+                expected_birth_rows += birth.rows;
+                required_version = @max(required_version, birth.version);
             }
             required_version = @max(required_version, topology_protocol.native_primary_birth_version);
         } else if (std.mem.startsWith(u8, row.key, released_prefix)) {
@@ -67084,7 +67105,7 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
             const header_bytes = values.get(try native_birth.tableKey(&key, group_id, publication.table_id)) orelse return error.InvalidMetadataSnapshot;
             const header = std.json.parseFromSlice(native_birth.Header, alloc, header_bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
             defer header.deinit();
-            if (!publication.matches(header.value)) return error.InvalidMetadataSnapshot;
+            if (!publication.matches(header.value) or header.value.restore_source != null) return error.InvalidMetadataSnapshot;
             for (0..header.value.table.min_ranges) |ordinal| {
                 const data_group = @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(header.value.table.name, @intCast(ordinal), header.value.table.min_ranges, publication.transition_generation) catch return error.InvalidMetadataSnapshot;
                 if (!values.contains(try native_readiness.mountKey(&key, group_id, data_group))) return error.InvalidMetadataSnapshot;
@@ -69131,7 +69152,19 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expectEqual(publication.transition_generation + 1, recreate.reserve.transition_generation);
     const fresh_group = try @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(recreate.reserve.table.name, 0, recreate.reserve.table.min_ranges, recreate.reserve.transition_generation);
     try std.testing.expect(fresh_group != first_private_group and fresh_group != second_group);
-    const recreate_bytes = try std.json.Stringify.valueAlloc(a, recreate.reserve, .{});
+    const restore_request: native_birth.RestorePlanRequest = .{
+        .table = recreate_definition,
+        .source = .{ .manifest_sha256 = @splat(46), .table_id = publication.table_id },
+    };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, drain_restored.nativePrimaryRestorePlanJson(a, group, restore_request));
+    var restore_reservation = recreate.reserve;
+    restore_reservation.restore_source = restore_request.source;
+    const recreate_bytes = try std.json.Stringify.valueAlloc(a, restore_reservation, .{});
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, drain_restored.nativePrimaryBirthControl(group, recreate_bytes, false));
+    upgraded.version = topology_protocol.native_primary_restore_reservation_version;
+    try drain_restored.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+    const restore_plan = try std.json.parseFromSliceLeaky(native_birth.CreatePlan, a, try drain_restored.nativePrimaryRestorePlanJson(a, group, restore_request), .{});
+    try std.testing.expectEqualDeep(restore_reservation, restore_plan.reserve);
     try Apply.command(&drain_restored, a, group, @intCast(release_index + 1), .{ .reserve_native_primary_table = recreate_bytes });
     try Apply.command(&drain_restored, a, group, @intCast(release_index + 2), .{ .release_native_primary_name = publication });
     {
@@ -69147,6 +69180,22 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     defer release_restored.deinit();
     try std.testing.expect(try release_restored.snapshotBuilder().installSnapshot(a, group, @intCast(release_index + 2), released_image));
     try release_restored.nativePrimaryReleaseControl(group, publication, true);
+    const retry = try std.json.parseFromSliceLeaky(native_birth.CreatePlan, a, try release_restored.nativePrimaryRestorePlanJson(a, group, restore_request), .{});
+    try std.testing.expectEqual(successor_id, retry.reserved);
+    try std.testing.expectError(error.CatalogAlreadyExists, release_restored.nativePrimaryCreatePlanJson(a, group, recreate_definition));
+    var wrong_restore = restore_request;
+    wrong_restore.source.manifest_sha256[0] ^= 1;
+    try std.testing.expectError(error.CatalogAlreadyExists, release_restored.nativePrimaryRestorePlanJson(a, group, wrong_restore));
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, release_restored.nativePrimaryPublicationPlan(group, successor_id));
+    const unauthorized_publication: native_birth.Publication = .{
+        .table_id = successor_id,
+        .transition_generation = restore_reservation.transition_generation,
+        .reservation = try restore_reservation.digest(a),
+        .mount_plan = @splat(1),
+    };
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, release_restored.nativePrimaryPublicationControl(group, unauthorized_publication, false));
+    try Apply.command(&release_restored, a, group, @intCast(release_index + 3), .{ .publish_native_primary_routes = unauthorized_publication });
+    try std.testing.expectEqual(@as(?native_birth.Publication, null), try release_restored.nativePrimaryDropTarget(a, group, private_table.name));
     const reclaim_cut = (try release_restored.nativePrimaryReclaimCut(a, group, reclaim_request)) orelse return error.TestUnexpectedResult;
     try reclaim_cut.validate(reserve.authority, reclaim_request);
     try std.testing.expectEqual(publication, reclaim_cut.publication);

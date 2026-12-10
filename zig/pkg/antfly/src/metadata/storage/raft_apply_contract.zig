@@ -614,6 +614,7 @@ pub const CatalogProjectionRequest = union(enum) {
     native_primary_writer_cut: u64,
     native_primary_reclaim_cut: @import("../native_primary_birth.zig").Retirement.ReclaimRequest,
     native_primary_create_plan: @import("../table_manager.zig").TableRecord,
+    native_primary_restore_plan: @import("../native_primary_birth.zig").RestorePlanRequest,
     native_primary_table_readiness: u64,
     fk_initial_parent_decision: @import("../fk_generation_publication.zig").DecisionRequest,
     // Additive owned JSON projections; no storage handles cross this boundary.

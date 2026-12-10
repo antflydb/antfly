@@ -3542,8 +3542,14 @@ and checked that every backup scratch directory was removed.
 The recovery reader pins that reference, decrypts the catalog in
 memory, and checks the exact artifact inventory against its receipts.
 It verifies the stored ciphertext, authenticated portable data, source
-namespace, and row bounds before returning the staged shards. Public
-restore and replay into newly admitted owners remain open.
+namespace, and row bounds before returning the staged shards. The
+internal recovery coordinator can reserve a hidden destination with
+the archived schema and range count and an explicit destination key
+policy. The reservation binds the source table and verified repository
+manifest in metadata Raft. The same binding resumes after a metadata
+snapshot restore. Ordinary CREATE publication rejects the reservation.
+Replay into newly admitted owners and publication based on durable
+replay receipts remain open, along with the public restore route.
 Cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 

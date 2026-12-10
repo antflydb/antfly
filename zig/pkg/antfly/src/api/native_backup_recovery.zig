@@ -49,6 +49,35 @@ pub const Prepared = struct {
     catalog: native.Catalog,
     shards: []const Shard,
 
+    /// The metadata owner reserves the archived definition under the target
+    /// name and encryption policy. The source binding survives request retry.
+    pub fn destinationRequest(self: *const Prepared, alloc: Allocator, name: []const u8, policy: local.common_table_storage.PrimaryKeyPolicyId) !birth.CreateRequest {
+        try @import("tables.zig").validateInternalTableMutationName(name);
+        const table = self.catalog.plan.table;
+        var source: birth.RestoreSource = .{ .manifest_sha256 = undefined, .table_id = table.table_id };
+        _ = try std.fmt.hexToBytes(&source.manifest_sha256, &self.manifest_sha256);
+        try source.validate();
+        var storage = table.storage;
+        storage.primary_key_policy_id = policy;
+        const description = try alloc.dupe(u8, table.description);
+        errdefer alloc.free(description);
+        const schema = try alloc.dupe(u8, table.schema_json);
+        errdefer alloc.free(schema);
+        const indexes = try alloc.dupe(u8, table.indexes_json);
+        return .{
+            .name = name,
+            .protect_public_name = true,
+            .restore_source = source,
+            .definition = .{
+                .storage = storage,
+                .num_shards = table.min_ranges,
+                .description = description,
+                .schema_json = schema,
+                .indexes_json = indexes,
+            },
+        };
+    }
+
     pub fn deinit(self: *Prepared) void {
         transfer.removeScratch(self.io, self.directory);
         self.arena.deinit();

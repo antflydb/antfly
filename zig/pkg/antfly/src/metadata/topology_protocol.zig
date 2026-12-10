@@ -469,7 +469,9 @@ pub const native_primary_drain_version: u16 = 297;
 pub const native_primary_drain_receipt_version: u16 = 298;
 /// Completed encrypted retirements release names and reserve a fresh identity.
 pub const native_primary_name_release_version: u16 = 299;
-pub const current_version: u16 = native_primary_name_release_version;
+/// Private native encrypted table reservations can bind a backup manifest.
+pub const native_primary_restore_reservation_version: u16 = 300;
+pub const current_version: u16 = native_primary_restore_reservation_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});

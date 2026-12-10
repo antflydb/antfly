@@ -3296,6 +3296,13 @@ pub fn metadataApplyStoreProjection(
                     };
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .native_primary_restore_plan => |restore_plan| {
+                    const value = handle.store.nativePrimaryRestorePlanJson(a, group_id, restore_plan) catch |err| break :blk switch (err) {
+                        error.InvalidNativePrimaryReadiness => .invalid_argument,
+                        else => storageOwnerStatusFromError(err),
+                    };
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .native_primary_writer_cut => |data_group| {
                     const value = handle.store.nativePrimaryWriterCutJson(a, group_id, data_group) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);

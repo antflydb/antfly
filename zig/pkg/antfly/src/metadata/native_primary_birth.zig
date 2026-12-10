@@ -33,12 +33,33 @@ pub const Target = struct {
     root_incarnation: u128,
 };
 
+/// The verified repository snapshot reserved for this unpublished destination.
+pub const RestoreSource = struct {
+    manifest_sha256: [32]u8,
+    table_id: u64,
+
+    pub fn validate(self: RestoreSource) !void {
+        if (self.table_id == 0 or std.mem.allEqual(u8, &self.manifest_sha256, 0))
+            return error.InvalidNativePrimaryReadiness;
+    }
+};
+
+pub const RestorePlanRequest = struct {
+    table: records.TableRecord,
+    source: RestoreSource,
+};
+
 pub const Reserve = struct {
     authority: primary_placement.Authority,
     table: records.TableRecord,
     transition_generation: u64,
     /// The ith roster owns the ith initial shard.
     voters: []const []const Target,
+    restore_source: ?RestoreSource = null,
+
+    pub fn requiredVersion(self: Reserve) u16 {
+        return if (self.restore_source != null) protocol.native_primary_restore_reservation_version else protocol.native_primary_birth_version;
+    }
 
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Reserve) {
         if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidNativePrimaryReadiness;
@@ -47,9 +68,24 @@ pub const Reserve = struct {
         errdefer parsed.deinit();
         const value = parsed.value;
         try validateTable(value.table);
+        if (value.restore_source) |source| try source.validate();
         if (value.voters.len != value.table.min_ranges) return error.InvalidNativePrimaryReadiness;
         for (value.voters) |voters| try validateTargets(voters, value.table.desired_replica_count);
         return parsed;
+    }
+
+    pub fn jsonStringify(self: Reserve, writer: anytype) !void {
+        try writer.beginObject();
+        try writer.objectField("authority");
+        try writer.write(self.authority);
+        try writer.objectField("table");
+        try writer.write(self.table);
+        try writer.objectField("transition_generation");
+        try writer.write(self.transition_generation);
+        try writer.objectField("voters");
+        try writer.write(self.voters);
+        try writeRestoreSource(writer, self.restore_source);
+        try writer.endObject();
     }
 
     pub fn digest(self: Reserve, a: std.mem.Allocator) !readiness.Digest {
@@ -66,6 +102,7 @@ pub const CreateRequest = struct {
     name: []const u8,
     definition: tables.CreateTableRequest,
     protect_public_name: bool = false,
+    restore_source: ?RestoreSource = null,
 
     pub fn jsonStringify(self: CreateRequest, writer: anytype) !void {
         try writer.beginObject();
@@ -77,6 +114,7 @@ pub const CreateRequest = struct {
             try writer.objectField("protect_public_name");
             try writer.write(true);
         }
+        try writeRestoreSource(writer, self.restore_source);
         try writer.endObject();
     }
 };
@@ -152,7 +190,29 @@ pub const Header = struct {
     table: records.TableRecord,
     transition_generation: u64,
     reservation: readiness.Digest,
+    restore_source: ?RestoreSource = null,
+
+    pub fn jsonStringify(self: Header, writer: anytype) !void {
+        try writer.beginObject();
+        try writer.objectField("authority");
+        try writer.write(self.authority);
+        try writer.objectField("table");
+        try writer.write(self.table);
+        try writer.objectField("transition_generation");
+        try writer.write(self.transition_generation);
+        try writer.objectField("reservation");
+        try writer.write(self.reservation);
+        try writeRestoreSource(writer, self.restore_source);
+        try writer.endObject();
+    }
 };
+
+fn writeRestoreSource(writer: anytype, source: ?RestoreSource) !void {
+    if (source) |value| {
+        try writer.objectField("restore_source");
+        try writer.write(value);
+    }
+}
 
 /// The single Raft-committed gate for every initial range of this table.
 pub const Publication = struct {

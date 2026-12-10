@@ -4592,7 +4592,19 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         .confirm_native_primary_fenced_range => return metadata_topology_protocol.native_primary_fenced_range_version,
         .confirm_native_primary_drained_store => return metadata_topology_protocol.native_primary_drain_receipt_version,
         .release_native_primary_name => return metadata_topology_protocol.native_primary_name_release_version,
-        .reserve_native_primary_table => return metadata_topology_protocol.native_primary_birth_version,
+        .reserve_native_primary_table => |bytes| {
+            const birth = @import("native_primary_birth.zig");
+            const fields = struct { restore_source: ?birth.RestoreSource = null };
+            const decoded = std.json.parseFromSlice(fields, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return metadata_topology_protocol.native_primary_restore_reservation_version,
+            };
+            defer decoded.deinit();
+            return if (decoded.value.restore_source != null)
+                metadata_topology_protocol.native_primary_restore_reservation_version
+            else
+                metadata_topology_protocol.native_primary_birth_version;
+        },
         .apply_managed_table_file => |bytes| {
             const parsed = std.json.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -5355,12 +5367,20 @@ pub fn prepareNativePrimaryCreate(service: anytype, a: std.mem.Allocator, input:
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
     var table = try @import("table_topology_mutations.zig").prepareNativePrimaryDefinition(a, request);
     defer a.free(table.indexes_json);
-    const version = if (request.protect_public_name) metadata_topology_protocol.native_primary_public_create_version else metadata_topology_protocol.native_primary_birth_version;
+    const version = if (request.restore_source != null)
+        metadata_topology_protocol.native_primary_restore_reservation_version
+    else if (request.protect_public_name)
+        metadata_topology_protocol.native_primary_public_create_version
+    else
+        metadata_topology_protocol.native_primary_birth_version;
     try ensureDurableDecoderActivation(service, context, version);
     try service.ensureLinearizableReadWithContext(context);
     table.table_id = try service.resolveTableCreateIdentity(table.table_id);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
-    const bytes = try store.nativePrimaryCreatePlanJson(a, service.metadata_group_id, table);
+    const bytes = if (request.restore_source) |source|
+        try store.nativePrimaryRestorePlanJson(a, service.metadata_group_id, .{ .table = table, .source = source })
+    else
+        try store.nativePrimaryCreatePlanJson(a, service.metadata_group_id, table);
     defer a.free(bytes);
     var plan = try std.json.parseFromSlice(@import("native_primary_birth.zig").CreatePlan, a, bytes, .{});
     defer plan.deinit();
@@ -5381,7 +5401,7 @@ pub fn reserveNativePrimaryTable(service: anytype, a: std.mem.Allocator, context
     try context.ensureActive();
     const bytes = try std.json.Stringify.valueAlloc(a, request, .{});
     defer a.free(bytes);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_birth_version);
+    try ensureDurableDecoderActivation(service, context, request.requiredVersion());
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     const receipt = blk: {
@@ -5853,6 +5873,11 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_fenced_range_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .confirm_native_primary_fenced_range = "{}" }));
 
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_birth_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .reserve_native_primary_table = "{}" }));
+    const restore_wire = try std.json.Stringify.valueAlloc(a, .{
+        .restore_source = @import("native_primary_birth.zig").RestoreSource{ .manifest_sha256 = @splat(46), .table_id = 7 },
+    }, .{});
+    defer a.free(restore_wire);
+    try std.testing.expectEqual(metadata_topology_protocol.native_primary_restore_reservation_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .reserve_native_primary_table = restore_wire }));
 }
 
 /// Record verified native storage readiness using the normal metadata Raft

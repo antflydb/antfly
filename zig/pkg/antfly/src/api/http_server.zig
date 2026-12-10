@@ -6002,6 +6002,15 @@ pub const ApiHttpServer = struct {
         return @import("native_backup_recovery.zig").prepare(self.alloc, io, adapter.backend(), staging_root, backup_id, keyrings, try self.boundedBackupRequest(request));
     }
 
+    /// Admit a hidden destination bound to a verified backup and an explicit
+    /// destination key policy. Mount and replay precede publication.
+    pub fn reserveNativeBackupDestination(self: *ApiHttpServer, prepared: *const @import("native_backup_recovery.zig").Prepared, name: []const u8, policy: @import("antfly_local_sources").common_table_storage.PrimaryKeyPolicyId, request: api_operation.RequestContext) ![]u8 {
+        if (!request.setting_admin) return error.Forbidden;
+        var destination = try prepared.destinationRequest(self.alloc, name, policy);
+        defer destination.definition.deinit(self.alloc);
+        return self.source.systemCatalog(self.alloc, try self.boundedBackupRequest(request), .{ .prepare_native_primary_create = destination });
+    }
+
     pub fn joinContext(self: *ApiHttpServer) distributed_join.JoinContext {
         return .{
             .ptr = self,
@@ -71674,6 +71683,7 @@ test "native backup repository publishes only complete current encrypted capture
     const Fixture = struct {
         plan_reads: usize = 0,
         streams: usize = 0,
+        restore_manifest: ?[32]u8 = null,
         change: bool = false,
         truncate: bool = false,
         wrong_range: bool = false,
@@ -71691,6 +71701,17 @@ test "native backup repository publishes only complete current encrypted capture
             const self: *@This() = @ptrCast(@alignCast(ptr));
             switch (call) {
                 .resolve => return alloc.dupe(u8, "null"),
+                .prepare_native_primary_create => |request| {
+                    try std.testing.expectEqualStrings("accounts-restored", request.name);
+                    try std.testing.expect(request.protect_public_name);
+                    try std.testing.expectEqual(plan.table.table_id, request.restore_source.?.table_id);
+                    try std.testing.expectEqual(self.restore_manifest.?, request.restore_source.?.manifest_sha256);
+                    try std.testing.expectEqual(plan.table.min_ranges, request.definition.num_shards.?);
+                    try std.testing.expectEqualStrings(plan.table.description, request.definition.description.?);
+                    try std.testing.expectEqualStrings(plan.table.schema_json, request.definition.schema_json.?);
+                    try std.testing.expectEqual(@as([16]u8, @splat(7)), request.definition.storage.?.primary_key_policy_id.?.bytes);
+                    return alloc.dupe(u8, "{}");
+                },
                 .native_primary_backup_plan => |name| {
                     try std.testing.expectEqualStrings(plan.table.name, name);
                     self.plan_reads += 1;
@@ -71863,6 +71884,13 @@ test "native backup repository publishes only complete current encrypted capture
         try std.testing.expectEqual(@as(usize, 2), recovered.shards.len);
         try std.testing.expectEqual(@as(u64, 132), recovered.shards[0].range.group_id);
         try std.testing.expectEqual(@as(u64, 31), recovered.shards[1].range.group_id);
+        var manifest_digest: [32]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&manifest_digest, &digest);
+        fixture.restore_manifest = manifest_digest;
+        try std.testing.expectError(error.Forbidden, server.reserveNativeBackupDestination(&recovered, "accounts-restored", .{ .bytes = @splat(7) }, .{}));
+        const admission = try server.reserveNativeBackupDestination(&recovered, "accounts-restored", .{ .bytes = @splat(7) }, .{ .setting_admin = true });
+        defer a.free(admission);
+        try std.testing.expectEqualStrings("{}", admission);
     }
     fixture = .{ .keyring_path = keyring_path, .wrong_range = true };
     _ = try server.publishNativeBackupToRepository("accounts", "wrong-range", &location, keyring_path, .{});
