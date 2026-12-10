@@ -13098,6 +13098,7 @@ const internal_shard_field_names = [_][]const u8{
     "_index_name",
     "_primary_text_index_name",
     "_doc_value_aggregations",
+    "_trust_identity_visibility",
     "_embedding_limits",
     "_rerank_order",
     query_shape.full_text_queries_field,
@@ -13452,6 +13453,7 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "_index_name",
         "_primary_text_index_name",
         "_doc_value_aggregations",
+        "_trust_identity_visibility",
         "_embedding_limits",
         "_rerank_order",
         query_shape.full_text_queries_field,
@@ -13984,6 +13986,10 @@ fn parseInternalDocIdConstraintsAlloc(
             return error.InvalidQueryRequest;
         }
         req.primary_text_index_name = try alloc.dupe(u8, value.string);
+    }
+    if (parsed.value.object.get("_trust_identity_visibility")) |value| {
+        if (value != .bool) return error.InvalidQueryRequest;
+        req.trust_identity_visibility = value.bool;
     }
     if (parsed.value.object.get("_doc_value_aggregations")) |value| {
         if (value != .object or req.doc_value_aggregations_json.len != 0) return error.InvalidQueryRequest;

@@ -58006,8 +58006,10 @@ pub const DB = struct {
             .worker_stop = stop,
             .ctx = self,
             .is_visible = isVisibleSearchHitCallback,
-            .filter_visible_many = if (chunk_backed) filterStoredArtifactCandidatesManyCallback else filterStoredSearchCandidatesManyCallback,
-            .filter_visible_many_controlled = if (!chunk_backed) filterStoredSearchCandidatesManyControlled else null,
+            // Identity already proved these candidates visible: only TTL
+            // expiry remains to check, without reading each stored row.
+            .filter_visible_many = if (req.identity_visibility_proven) filterIdentityProvenCandidatesManyCallback else if (chunk_backed) filterStoredArtifactCandidatesManyCallback else filterStoredSearchCandidatesManyCallback,
+            .filter_visible_many_controlled = if (!chunk_backed and !req.identity_visibility_proven) filterStoredSearchCandidatesManyControlled else null,
             .resolve_parent_id = resolveChunkParentIdCallback,
             .load_parent_stored = loadParentStoredForSearchCallback,
             .load_stored = loadStoredSearchDocumentCallback,
@@ -66982,6 +66984,20 @@ fn filterStoredSearchCandidatesManyControlled(
     stop: *const std.atomic.Value(bool),
 ) anyerror![]bool {
     return filterStoredSearchCandidatesMany(ctx, alloc, hits, false, stop);
+}
+
+/// Members whose visibility the identity layer proved at the read
+/// generation: every one is present; only TTL expiry can still hide one.
+fn filterIdentityProvenCandidatesManyCallback(
+    ctx: ?*anyopaque,
+    alloc: Allocator,
+    hits: []const types.SearchHit,
+) anyerror![]bool {
+    const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+    if (ttlDurationNs(self) != 0) return filterVisibleSearchHitsMany(self, alloc, hits, false);
+    const keep = try alloc.alloc(bool, hits.len);
+    @memset(keep, true);
+    return keep;
 }
 
 fn filterStoredSearchCandidatesMany(
@@ -107583,6 +107599,68 @@ test "db document extraction skips stable unit local rewrites while replaying fu
     try std.testing.expectEqualStrings("doc:a", chunk_unit_result.hits[0].artifact_ref.?.document_id);
     try std.testing.expectEqualStrings("document_units_v1", chunk_unit_result.hits[0].artifact_ref.?.name);
     try std.testing.expectEqualStrings("document:000001", chunk_unit_result.hits[0].artifact_ref.?.unit_id.?);
+}
+
+test "db full-window reruns trust identity visibility instead of reading every stored row" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{});
+    defer db.close();
+    try db.addIndex(.{ .name = "ft_rows", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{
+        .writes = &.{
+            .{ .key = "doc:a", .value = "{\"body\":\"alpha one\"}" },
+            .{ .key = "doc:b", .value = "{\"body\":\"alpha two\"}" },
+            .{ .key = "doc:c", .value = "{\"body\":\"alpha three\"}" },
+        },
+        .sync_level = .full_index,
+    });
+    // An ordinary delete retires the document's identity with its row.
+    try db.batch(.{ .deletes = &.{"doc:c"}, .sync_level = .full_index });
+    try db.runUntilIdle();
+    // Out of band, b's stored row disappears while its identity stays live
+    // (#929's orphaned posting).
+    const orphaned_doc_key = try internal_keys.documentKeyAlloc(alloc, "doc:b");
+    defer alloc.free(orphaned_doc_key);
+    try db.core.store.delete(orphaned_doc_key);
+
+    const Ids = struct {
+        fn of(database: *DB, a: Allocator, trust: bool) ![]const u8 {
+            var result = try database.search(a, .{
+                .index_name = "ft_rows",
+                .full_text = .{ .match = .{ .field = "body", .text = "alpha" } },
+                .include_stored = false,
+                .limit = 10,
+                .trust_identity_visibility = trust,
+            });
+            defer result.deinit();
+            var ids: std.ArrayList(u8) = .empty;
+            const sorted = try a.dupe(types.SearchHit, result.hits);
+            defer a.free(sorted);
+            std.mem.sort(types.SearchHit, sorted, {}, struct {
+                fn lessThan(_: void, x: types.SearchHit, y: types.SearchHit) bool {
+                    return std.mem.order(u8, x.id, y.id) == .lt;
+                }
+            }.lessThan);
+            for (sorted) |hit| {
+                try ids.appendSlice(a, hit.id);
+                try ids.append(a, ' ');
+            }
+            return ids.toOwnedSlice(a);
+        }
+    };
+    // Ordinary queries verify every stored row and drop the orphan.
+    const verified = try Ids.of(&db, alloc, false);
+    defer alloc.free(verified);
+    try std.testing.expectEqualStrings("doc:a ", verified);
+    // A full-window rerun trusts identity: the deleted document stays out,
+    // and the orphan, whose identity is live, is a member without a row read.
+    const trusted = try Ids.of(&db, alloc, true);
+    defer alloc.free(trusted);
+    try std.testing.expectEqualStrings("doc:a doc:b ", trusted);
 }
 
 test "db query drops full text hits whose stored document row was deleted directly from the store" {

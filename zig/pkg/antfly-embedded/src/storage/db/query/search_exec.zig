@@ -17389,6 +17389,9 @@ pub fn searchTextQuery(
     var apply_broad_live_all_docs = can_apply_live_all_docs;
     var live_visibility: ?TextLiveVisibilityProducer = null;
     defer if (live_visibility) |*visibility| visibility.deinit();
+    // Identity proves every candidate visible at the read generation: all
+    // documents are visible, or the live identity filter constrains scoring.
+    var identity_visibility_proven = false;
     if (can_apply_live_all_docs and executor.live_filter_doc_set != null and !executor.native_count_visibility_exact) {
         const needs_full_visibility = if (executor.requires_full_candidate_visibility_filter) |requires|
             try requires(executor.ctx, effective_req.identity_read_generation)
@@ -17401,7 +17404,9 @@ pub fn searchTextQuery(
                 false;
             if (all_visible) {
                 apply_broad_live_all_docs = false;
+                identity_visibility_proven = true;
             } else if (try snapshot.hasDocOrdinalCoverage()) {
+                identity_visibility_proven = true;
                 live_visibility = .{
                     .alloc = alloc,
                     .snapshot = snapshot,
@@ -17846,6 +17851,7 @@ pub fn searchTextQuery(
             postprocess_req.resolved_doc_filter = effective_req.resolved_doc_filter;
             postprocess_req.resolved_doc_filter_owned = effective_req.resolved_doc_filter_owned;
         }
+        postprocess_req.identity_visibility_proven = identity_visibility_proven and effective_req.trust_identity_visibility and !chunk_backed;
         if (collect_window_candidates) {
             postprocess_req.offset = 0;
             postprocess_req.limit = candidate_limit;
@@ -17882,8 +17888,36 @@ pub fn searchTextQuery(
         else
             null;
 
+        // A first score-ordered page needs only the top window: keep the
+        // highest scores plus every candidate tied with the last of them, so
+        // the `_id` tie-break stays exact, and materialize just those.
+        const RawHit = @TypeOf(result.hits[0]);
+        var window_candidates: ?[]RawHit = null;
+        defer if (window_candidates) |kept| alloc.free(kept);
+        if (score_only_window and effective_req.search_after.len == 0 and effective_req.search_before.len == 0 and
+            result.hits.len > score_window)
+        {
+            const order = try alloc.alloc(u32, result.hits.len);
+            defer alloc.free(order);
+            for (order, 0..) |*slot, i| slot.* = @intCast(i);
+            const ByScore = struct {
+                raw: []const RawHit,
+                fn greater(ctx: @This(), a: u32, b: u32) bool {
+                    return ctx.raw[a].score > ctx.raw[b].score;
+                }
+            };
+            std.mem.sort(u32, order, ByScore{ .raw = result.hits }, ByScore.greater);
+            const boundary = result.hits[order[score_window - 1]].score;
+            var kept_len: usize = score_window;
+            while (kept_len < order.len and result.hits[order[kept_len]].score == boundary) kept_len += 1;
+            const kept = try alloc.alloc(RawHit, kept_len);
+            for (kept, order[0..kept_len]) |*slot, index| slot.* = result.hits[index];
+            window_candidates = kept;
+        }
+        const candidate_hits: []const RawHit = window_candidates orelse result.hits;
+
         const hits_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
-        var hits = try alloc.alloc(types.SearchHit, result.hits.len);
+        var hits = try alloc.alloc(types.SearchHit, candidate_hits.len);
         var initialized: usize = 0;
         var owns_hits = true;
         errdefer {
@@ -17893,7 +17927,7 @@ pub fn searchTextQuery(
             }
         }
 
-        for (result.hits, 0..) |hit, i| {
+        for (candidate_hits, 0..) |hit, i| {
             if (i % 256 == 0) {
                 try (QueryExecutionControl{ .worker_stop = executor.worker_stop }).check();
             }
