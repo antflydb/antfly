@@ -96,6 +96,47 @@ class ProbeTest(unittest.TestCase):
                 [9, 9],
             )
 
+    def test_delayed_receipt_does_not_count_as_a_read_during_write(self):
+        from threading import Event
+
+        read_finished, write_finished = Event(), Event()
+
+        class DelayedReceipt(LifecycleProbes):
+            def record(self, probe, **fields):
+                if probe == "active":
+                    read_finished.set()
+                    if not write_finished.wait(5):
+                        raise TimeoutError("write did not finish")
+                return super().record(probe, **fields)
+
+        def preflight():
+            self.assertTrue(read_finished.wait(5))
+            return response()
+
+        def status():
+            write_finished.set()
+            return {
+                "dense_replay_applied_sequence": 1,
+                "dense_replay_target_sequence": 1,
+            }
+
+        with TemporaryDirectory() as td:
+            result = qualify(
+                DelayedReceipt(Path(td) / "events", interval=60),
+                active_query=lambda: response(row),
+                active_row=row,
+                replacement_row=row,
+                replacement_targeted=lambda: (
+                    response(row) if write_finished.is_set() else preflight()
+                ),
+                replacement_broad=lambda: response(row),
+                index_status=status,
+                write=lambda: None,
+                timeout=1,
+            )
+            self.assertTrue(result["active_verified"])
+            self.assertEqual(result["active_reads_overlapping_write"], 0)
+
     def test_invalid_active_control_blocks_writes(self):
         with TemporaryDirectory() as td:
             write = Mock()

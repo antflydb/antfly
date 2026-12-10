@@ -110,7 +110,12 @@ class LifecycleProbes:
                 while not stop.is_set():
                     began = time.monotonic()
                     result = observe(query, expected, targeted=True)
-                    self.record("active", began_s=began - self.start, **result)
+                    self.record(
+                        "active",
+                        began_s=began - self.start,
+                        ended_s=time.monotonic() - self.start,
+                        **result,
+                    )
                     if result["match"]:
                         self.active_ok += 1
                     else:
@@ -147,6 +152,8 @@ class LifecycleProbes:
                     raise ValueError("invalid sequence")
                 sequence_samples += 1
             except Exception as exc:
+                if isinstance(exc, HTTPError):
+                    exc.close()
                 seq = dict(status_error=type(exc).__name__)
             for label, query in (
                 ("replacement_targeted", targeted),
@@ -215,7 +222,8 @@ def qualify(
             raise RuntimeError(
                 "replacement preflight requires a successful empty result"
             )
-        dispatch = probes.record("write_dispatch")["seconds"]
+        probes.record("write_dispatch")
+        dispatch = time.monotonic() - probes.start
         try:
             write()
         except Exception as exc:
@@ -238,7 +246,7 @@ def qualify(
         overlapping = sum(
             e["probe"] == "active"
             and e["began_s"] <= ack - probes.start
-            and e["seconds"] >= dispatch
+            and e["ended_s"] >= dispatch
             for e in map(json.loads, events)
         )
     return dict(
@@ -378,6 +386,7 @@ if __name__ == "__main__":
     print(json.dumps(result))
     if (
         not result["active_verified"]
+        or not result["active_reads_overlapping_write"]
         or not result["sequence_samples"]
         or result["scope_violations"]
         or any(
