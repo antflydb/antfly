@@ -36,10 +36,12 @@ const issuer = "pk-rewrite-e2e";
 /// The fixture is the cluster administrator for this disposable deployment.
 /// Registration only advertises a key; it must not silently approve a root.
 /// Use the real signed enrollment and Raft apply path before campaigns need it.
-fn enrollOwnedTestRoot(ctx: *Context, root_dir: []const u8) !void {
+fn enrollOwnedTestRoot(ctx: *Context, root_dir: []const u8, require_mldsa87: bool) !void {
     const local = @import("antfly_local_sources");
     const enrollment = @import("../../../metadata/store_root_enrollment.zig");
-    const root = try local.storage_db_root_signing_identity.load(ctx.alloc, ctx.io, root_dir);
+    const keys = local.storage_db_root_signing_identity;
+    var root = try keys.load(ctx.alloc, ctx.io, root_dir);
+    defer std.crypto.secureZero(u8, &root.seed);
     const registration = ctx.data.store_registration orelse return error.StoreRegistrationUnavailable;
     const identity: enrollment.Identity = .{
         .metadata_incarnation = try ctx.metadata.server.svc.metadataIncarnation() orelse return error.MetadataIncarnationUnavailable,
@@ -50,17 +52,29 @@ fn enrollOwnedTestRoot(ctx: *Context, root_dir: []const u8) !void {
     };
     const source = http_server.StatusSource.fromMetadataHttpService(ctx.metadata.server.svc);
     const context: local.api_operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform.time.monotonicNs() +| 15 * std.time.ns_per_s };
-    const response = source.systemCatalog(ctx.alloc, context, .{ .store_root_enroll = try enrollment.Request.sign(identity, root.seed) }) catch |err| switch (err) {
+    var request = try enrollment.Request.sign(identity, root.seed);
+    const enrollment_http = @import("../../store_root_enrollment_http.zig");
+    var pq_envelope: ?std.json.Parsed(enrollment_http.Request) = null;
+    defer if (pq_envelope) |*envelope| envelope.deinit();
+    if (require_mldsa87) {
+        var pq = try keys.preparePqIdentity(ctx.alloc, ctx.io, root_dir);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        const encoded = try enrollment_http.encodePqEnrollmentAlloc(ctx.alloc, identity, root, pq);
+        defer ctx.alloc.free(encoded);
+        pq_envelope = try std.json.parseFromSlice(enrollment_http.Request, ctx.alloc, encoded, .{ .allocate = .alloc_always });
+        request = try pq_envelope.?.value.toDomain();
+    }
+    const response = source.systemCatalog(ctx.alloc, context, .{ .store_root_enroll = request }) catch |err| switch (err) {
         error.MetadataMutationOutcomeUnknown => null,
         else => return err,
     };
     if (response) |bytes| ctx.alloc.free(bytes);
     // Unknown admission is observed, not replayed or assumed successful.
-    const observed = try source.systemCatalog(ctx.alloc, context, .{ .store_root_enrollment_status = identity });
+    const observed = try source.systemCatalog(ctx.alloc, context, .{ .store_root_enrollment_status = request.identity });
     defer ctx.alloc.free(observed);
     var confirmed = try std.json.parseFromSlice(enrollment.Identity, ctx.alloc, observed, .{});
     defer confirmed.deinit();
-    try std.testing.expectEqualDeep(identity, confirmed.value);
+    try std.testing.expectEqualDeep(request.identity, confirmed.value);
 }
 
 /// Wait on the same read-only ownership proof ALTER consumes, never retry an
@@ -411,6 +425,7 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
     // Session campaigns opt in to the same native durable registry used by
     // production, not a mock or the legacy filesystem DocStore fallback.
     const native_sessions = if (@hasDecl(Campaign, "native_sessions")) Campaign.native_sessions else false;
+    const require_replication_bootstrap_mldsa87 = if (@hasDecl(Campaign, "require_replication_bootstrap_mldsa87")) Campaign.require_replication_bootstrap_mldsa87 else false;
     const native_auth = if (@hasDecl(Campaign, "native_auth")) Campaign.native_auth else false;
     const public_anonymous = if (@hasDecl(Campaign, "public_anonymous")) Campaign.public_anonymous else false;
     if (public_anonymous and native_auth) @compileError("anonymous SQL campaign cannot also require public authentication");
@@ -453,7 +468,7 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
         .replica_catalog_path = meta_catalog,
         .snapshot_root_dir = snapshots,
         .observe_local_replica_root = true,
-        .api_server_cfg = .{ .document_artifact_store = artifact_store, .node_config = if (@hasDecl(Campaign, "nodeConfig")) campaign.nodeConfig() else null, .auth_enabled = metadata_auth, .user_manager = if (metadata_auth) &auth_manager else null, .trusted_principal_secret = trusted_secret, .trusted_principal_issuer = issuer, .internal_service_secret = internal_secret, .internal_service_issuer = issuer, .internal_service_auth_capability = "v1; mode=enforce" },
+        .api_server_cfg = .{ .document_artifact_store = artifact_store, .node_config = if (@hasDecl(Campaign, "nodeConfig")) campaign.nodeConfig() else null, .auth_enabled = metadata_auth, .user_manager = if (metadata_auth) &auth_manager else null, .trusted_principal_secret = trusted_secret, .trusted_principal_issuer = issuer, .internal_service_secret = internal_secret, .internal_service_issuer = issuer, .internal_service_auth_capability = "v1; mode=enforce", .require_replication_bootstrap_mldsa87 = require_replication_bootstrap_mldsa87 },
     };
     var metadata = try metadata_runtime.Server.init(process_alloc, metadata_cfg);
     var metadata_live = true;
@@ -533,7 +548,7 @@ pub fn runWithState(comptime Campaign: type, initial: Campaign) !void {
         .base = base,
         .progress = .{ &meta_raft, &meta_control, &data_raft, &data_control },
     };
-    try enrollOwnedTestRoot(&context, data_root);
+    try enrollOwnedTestRoot(&context, data_root, require_replication_bootstrap_mldsa87);
     try campaign.beforeRestart(&context);
     try context.checkDrivers();
     // All borrowers drain before any durable owner closes. Ordinary data

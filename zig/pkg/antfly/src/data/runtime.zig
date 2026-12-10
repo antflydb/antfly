@@ -28634,15 +28634,25 @@ pub const DataServer = struct {
         const reporter = try self.reporterIncarnation();
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        var root = try signing.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         try context.ensureActive();
-        return ReplicationInitialization.Proof.sign(expected, .{
+        var proof = try ReplicationInitialization.Proof.sign(expected, .{
             .metadata_incarnation = expected.metadata_incarnation,
             .node_id = registration.node_id,
             .store_id = registration.store_id,
             .root_incarnation = root.root_incarnation,
             .public_key = root.public_key,
         }, reporter, root);
+        if (expected.request_mldsa87) {
+            var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse
+                return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            try proof.countersign(&pq);
+        }
+        try context.ensureActive();
+        return proof;
     }
 
     fn signedReplicationObservation(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, request: ReplicationReceipts.Request, context: antfly.public_api.operation.RequestContext) !?ReplicationReceipts.Observation {

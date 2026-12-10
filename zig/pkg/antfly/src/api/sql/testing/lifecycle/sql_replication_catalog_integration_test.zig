@@ -227,6 +227,19 @@ const PublicationCampaign = struct {
                 try proof.verify(expected);
                 try std.testing.expectEqual(@as(u64, 9), proof.identity.store_id);
                 try std.testing.expectEqual(@as(u64, 9), proof.identity.node_id);
+                const keys = local.storage_db_root_signing_identity;
+                var secret = try keys.preparePqIdentity(ctx.alloc, ctx.io, ctx.data.write_source.replica_root_dir);
+                defer std.crypto.secureZero(u8, &secret.seed);
+                var pair = try keys.MLDSA87.KeyPair.generateDeterministic(secret.seed);
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+                const public = pair.public_key.toBytes();
+                var requested = expected;
+                requested.request_mldsa87 = true;
+                var data_client = ctx.internalDataClient();
+                const hybrid = try data_client.fetchInternalControlReceipt(wire_attestation.Proof, ctx.base, wire_attestation.route, wire_attestation.max_request_bytes, requested, 5_000, null);
+                try hybrid.verify(requested);
+                try hybrid.verifyPq(&public);
+                try std.testing.expectEqualDeep(proof.identity, hybrid.identity);
                 return;
             }
             try ctx.io.sleep(.fromMilliseconds(25), .awake);
@@ -387,6 +400,7 @@ const ConnectedCampaign = struct {
     pub const metadata_auth_disabled = true;
     pub const cold_catalog = true;
     pub const shared_artifacts = true;
+    pub const require_replication_bootstrap_mldsa87 = true;
     psql: []const u8,
     publisher_port: u16,
     originals: [6][]const u8,
@@ -518,6 +532,16 @@ const ConnectedCampaign = struct {
         return error.SubscriptionRowsTimedOut;
     }
 
+    fn expectBootstrapProofMinimum(ctx: *fixture.Context) !void {
+        const attest = @import("../../../../metadata/replication_initialization_attestation.zig");
+        const svc = ctx.metadata.server.svc;
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        var key_buf: [96]u8 = undefined;
+        const marker = try store.store.get(ctx.alloc, try attest.pqRequiredKey(&key_buf, svc.metadata_group_id));
+        defer ctx.alloc.free(marker);
+        try std.testing.expectEqualStrings(attest.pq_required_marker, marker);
+    }
+
     pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
         ctx.headers = &.{};
         try self.expectSlot(ctx, "0");
@@ -530,6 +554,7 @@ const ConnectedCampaign = struct {
         try executeStatement(ctx, self.originals[0], "CREATE SUBSCRIPTION");
         try awaitPhase(ctx, "usage_sub", .enabled);
         try awaitRows(ctx, "usage_records", "[[\"1\",\"initial\"]]");
+        try expectBootstrapProofMinimum(ctx);
         try self.mutatePublisher(ctx, "UPDATE usage_records SET payload='streamed' WHERE id=1; INSERT INTO usage_records VALUES (2,'second')");
         try awaitRows(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]");
         try executeStatement(ctx, self.originals[2], "ALTER SUBSCRIPTION");
@@ -540,6 +565,7 @@ const ConnectedCampaign = struct {
 
     pub fn afterRestart(self: *@This(), ctx: *fixture.Context) !void {
         ctx.headers = &.{};
+        try expectBootstrapProofMinimum(ctx);
         try awaitPhase(ctx, "usage_sub", .disabled);
         try std.testing.expect(try rowsMatch(ctx, "usage_records", "[[\"1\",\"streamed\"],[\"2\",\"second\"]]"));
         try executeStatement(ctx, self.originals[3], "ALTER SUBSCRIPTION");

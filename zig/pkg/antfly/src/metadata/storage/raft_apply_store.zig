@@ -5826,6 +5826,81 @@ test "store root PQ migration pins authority across snapshot restore and refuses
     try std.testing.expectError(error.InvalidMetadataSnapshot, source.snapshotBuilder().buildSnapshot(a, group));
 }
 
+test "CDC initialization metadata requires enrolled ML-DSA after the proof floor and retains it during recovery" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source = try RaftApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/source", .{tmp.sub_path}) });
+    defer source.deinit();
+    var target = try RaftApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/target", .{tmp.sub_path}) });
+    defer target.deinit();
+    const attest = @import("../replication_initialization_attestation.zig");
+    const group = group_ids.main_metadata_group_id;
+    const cluster = "11111111111111111111111111111111".*;
+    const ed = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(31));
+    const root: StoreRootSigning.State = .{ .seed = @splat(31), .public_key = ed.public_key.toBytes(), .root_incarnation = 7 };
+    const identity: store_root_enrollment.Identity = .{ .metadata_incarnation = cluster, .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = root.public_key };
+    try source.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
+    try source.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = 3, .node_id = 2, .reporter_incarnation = 4, .replica_root_incarnation = 7, .replica_root_public_key = root.public_key, .role = "data" } });
+    try source.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try store_root_enrollment.Request.sign(identity, root.seed), .{}) });
+    const facts: attest.Expected = .{ .metadata_group_id = group, .metadata_incarnation = cluster, .source_digest = @splat(2), .expected_generation = 1, .txn_id = @splat(3), .request_digest = @splat(4), .retained_digest = @splat(5) };
+    const legacy = try attest.Proof.sign(facts, identity, 4, root);
+    const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
+    const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = 7, .key_id = StoreRootSigning.pqKeyId(&public) };
+    var hybrid = legacy;
+    try hybrid.countersign(&pq);
+
+    {
+        var txn = try source.store.beginReadTxn();
+        defer txn.abort();
+        try source.requireSubscriptionSignerTxn(&txn, group, legacy);
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.requireSubscriptionSignerTxn(&txn, group, hybrid));
+    }
+    const activation: topology_protocol.Activation = .{ .version = topology_protocol.replication_bootstrap_mldsa87_version, .incarnation = cluster, .member_count = 1, .membership_fingerprint = @splat(7) };
+    try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, activation, .{}) });
+    {
+        var txn = try source.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, source.requireSubscriptionSignerTxn(&txn, group, hybrid));
+    }
+    const http = @import("../../api/store_root_enrollment_http.zig");
+    const enrollment = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, identity, root, pq), .{});
+    try source.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try enrollment.toDomain(), .{}) });
+    const prior = try source.snapshotBuilder().buildSnapshot(a, group);
+    var policy_buf: [96]u8 = undefined;
+    const policy_key = try attest.pqRequiredKey(&policy_buf, group);
+    const effect = effect: {
+        var capture = @import("antfly_local_sources").storage_txn_mutation_capture.Capture.init(a);
+        defer capture.deinit();
+        var txn = try source.store.beginWriteTxn();
+        errdefer txn.abort();
+        txn.mutation_capture = &capture;
+        try source.requireSubscriptionSignerTxn(&txn, group, hybrid);
+        try txn.put(policy_key, attest.pq_required_marker);
+        const encoded = try RaftApplyStore.metadata_hot_standby.encode(a, &capture, &txn, .{ .source = @splat(1), .sequence = 1, .group_id = group, .count = 0 });
+        txn.mutation_capture = null;
+        try txn.commit();
+        break :effect encoded;
+    };
+    try std.testing.expect((try RaftApplyStore.metadata_hot_standby.Decoder.init(effect)).header.replication_bootstrap_pq);
+    const current = try source.snapshotBuilder().buildSnapshot(a, group);
+    try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 1, prior));
+    const descriptor = try RaftApplyStore.metadata_chunks.Descriptor.fromEffect(effect);
+    const frame = try RaftApplyStore.metadata_chunks.encodeFrame(a, descriptor, 0, effect);
+    try target.applyHotStandbyRecord(.{ .kind = .metadata_mutation, .payload_codec = .binary, .cluster_id = 7, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = frame });
+    try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 2, current));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, target.snapshotBuilder().installSnapshot(a, group, 3, prior));
+    {
+        var txn = try target.store.beginReadTxn();
+        defer txn.abort();
+        try target.requireSubscriptionSignerTxn(&txn, group, hybrid);
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, target.requireSubscriptionSignerTxn(&txn, group, legacy));
+    }
+}
+
 fn encodeMetadataCheckpoint(value: AppliedMetadataCheckpoint) [checkpoint_encoded_len]u8 {
     var bytes: [checkpoint_encoded_len]u8 = undefined;
     std.mem.writeInt(u64, bytes[0..8], value.commit_index, .little);
@@ -19931,6 +20006,10 @@ pub const RaftApplyStore = struct {
         var publication_buf: [128]u8 = undefined;
         const publication_prefix = try managed_birth.Publication.prefix(&publication_buf, descriptor.group_id);
         var native_restore_pq = false;
+        var replication_bootstrap_pq = false;
+        const replication_attest = @import("../replication_initialization_attestation.zig");
+        var replication_key_buf: [96]u8 = undefined;
+        const replication_policy_key = try replication_attest.pqRequiredKey(&replication_key_buf, descriptor.group_id);
         while (try decoder.next()) |row| {
             if (managed_file.isWorkKey(row.key) or managed_birth.EnrollmentWork.isKey(row.key)) return error.InvalidMetadataHAEffect;
             if (store_root_enrollment.nativeRestorePqRequiredParent(descriptor.group_id, row.key)) |parent| {
@@ -19941,6 +20020,12 @@ pub const RaftApplyStore = struct {
                 }
                 try self.verifyNativeRestorePqMarkerTxn(&txn, descriptor.group_id, parent, marker);
                 native_restore_pq = true;
+            }
+            if (std.mem.eql(u8, row.key, replication_policy_key)) {
+                const marker = row.value orelse return error.InvalidMetadataHAEffect;
+                if (!decoder.header.replication_bootstrap_pq or !std.mem.eql(u8, marker, replication_attest.pq_required_marker))
+                    return error.InvalidMetadataHAEffect;
+                replication_bootstrap_pq = true;
             }
             if (!relation_journal.attached and (try managed_birth.rangeFromKey(row.key, descriptor.group_id) != null or
                 std.mem.startsWith(u8, row.key, try managed_cohort.prefix(&cohort_key, descriptor.group_id)) or
@@ -19959,6 +20044,9 @@ pub const RaftApplyStore = struct {
             };
         }
         if (native_restore_pq != decoder.header.native_restore_pq) return error.InvalidMetadataHAEffect;
+        if (replication_bootstrap_pq != decoder.header.replication_bootstrap_pq or
+            (replication_bootstrap_pq and !try self.replicationBootstrapPqActiveTxn(&txn, descriptor.group_id)))
+            return error.InvalidMetadataHAEffect;
         if (!relation_writer and try relationWriterEnabledTxn(&txn, descriptor.group_id) and publication == null)
             return error.InvalidCatalogRecord;
         if (relation_writer) {
@@ -20073,10 +20161,13 @@ pub const RaftApplyStore = struct {
 
     fn writeHotStandbyCheckpointTxn(self: *RaftApplyStore, io: std.Io, path: []const u8, txn: *docstore.DocStore.Txn) !metadata_hot_standby.CheckpointArtifact {
         const native_restore_pq = try self.validateHotStandbyNativeRestorePqPins(txn);
+        const bootstrap_pq = try self.replicationBootstrapPqActiveTxn(txn, group_ids.main_metadata_group_id);
         var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
         defer file.close(io);
         var writer: metadata_hot_standby.CheckpointWriter = .{ .file = file, .io = io };
-        try writer.write(if (native_restore_pq) "AFMCHK02" else "AFMCHK01");
+        try writer.write(if (bootstrap_pq)
+            if (native_restore_pq) "AFMCHK04" else "AFMCHK03"
+        else if (native_restore_pq) "AFMCHK02" else "AFMCHK01");
         var cursor = try txn.openCursor();
         defer cursor.close();
         var entry = try cursor.first();
@@ -20108,8 +20199,12 @@ pub const RaftApplyStore = struct {
         defer file.close(io);
         var magic: [8]u8 = undefined;
         if (try file.readPositionalAll(io, &magic, 0) != 8) return error.InvalidMetadataHACheckpoint;
-        const native_restore_pq = std.mem.eql(u8, &magic, "AFMCHK02");
-        if (!native_restore_pq and !std.mem.eql(u8, &magic, "AFMCHK01")) return error.InvalidMetadataHACheckpoint;
+        const both_pq = std.mem.eql(u8, &magic, "AFMCHK04");
+        const native_restore_pq = both_pq or std.mem.eql(u8, &magic, "AFMCHK02");
+        const bootstrap_pq = both_pq or std.mem.eql(u8, &magic, "AFMCHK03");
+        if (!native_restore_pq and !bootstrap_pq and !std.mem.eql(u8, &magic, "AFMCHK01")) return error.InvalidMetadataHACheckpoint;
+        var policy_buf: [96]u8 = undefined;
+        const policy_key = try @import("../replication_initialization_attestation.zig").pqRequiredKey(&policy_buf, group_ids.main_metadata_group_id);
         var offset: u64 = 8;
         var previous: ?[]u8 = null;
         defer if (previous) |key| self.alloc.free(key);
@@ -20133,6 +20228,7 @@ pub const RaftApplyStore = struct {
                 const key = bytes[0..key_len];
                 if (!native_restore_pq and store_root_enrollment.nativeRestorePqRequiredParent(group_ids.main_metadata_group_id, key) != null)
                     return error.InvalidMetadataHACheckpoint;
+                if (!bootstrap_pq and std.mem.eql(u8, key, policy_key)) return error.InvalidMetadataHACheckpoint;
                 if (std.mem.eql(u8, key, metadata_hot_standby.outbox_key)) return error.MetadataHAOutboxPending;
                 if (previous) |before| if (!std.mem.lessThan(u8, before, key)) return error.InvalidMetadataHACheckpoint;
                 const next_key = try self.alloc.dupe(u8, key);
@@ -20152,6 +20248,8 @@ pub const RaftApplyStore = struct {
             defer read.abort();
             try verifyRelationCheckpointTxn(self.alloc, &read);
             if (try self.validateHotStandbyNativeRestorePqPins(&read) != native_restore_pq) return error.InvalidMetadataHACheckpoint;
+            if (try self.replicationBootstrapPqActiveTxn(&read, group_ids.main_metadata_group_id) != bootstrap_pq)
+                return error.InvalidMetadataHACheckpoint;
         }
         try self.store.sync(true);
     }
@@ -39795,6 +39893,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .sql_lock_connections, .key = .{ .prefix = SqlLocks.connectionPrefixForGroup } },
         .{ .projection = .sql_lock_ledger, .key = .{ .prefix = SqlLocks.ledgerPrefixForGroup } },
         .{ .projection = .sql_prepared_transactions, .key = .{ .prefix = @import("../../system_catalog/prepared_transactions.zig").prefixForGroup } },
+        .{ .projection = .sql_prepared_transactions, .key = .{ .point = @import("../replication_initialization_attestation.zig").pqRequiredKey } },
         .{ .projection = .sql_publication_decision_journal, .key = .{ .prefix = @import("../../system_catalog/replication/decision_journal.zig").groupPrefix } },
         .{ .projection = .schema_validation, .key = .{ .prefix = schema_validation.prefix } },
         .{ .projection = .schema_validation_dependency, .key = .{ .prefix = @import("../schema_validation/dependencies.zig").prefixForGroup } },
@@ -52560,11 +52659,29 @@ pub const RaftApplyStore = struct {
         return .{ .source_point = snapshot.ready.source_point, .total_rows = snapshot.ready.total_rows, .capture_digest = snapshot.ready.capture.content_digest, .page_chain = snapshot.page_chain, .custody = .{ .purpose = held, .ready = snapshot.ready } };
     }
 
+    fn replicationBootstrapPqActiveTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64) !bool {
+        const attest = @import("../replication_initialization_attestation.zig");
+        var key_buf: [96]u8 = undefined;
+        const marker = (try stagingGet(txn, try attest.pqRequiredKey(&key_buf, group))) orelse return false;
+        if (!std.mem.eql(u8, marker, attest.pq_required_marker)) return error.InvalidCatalogRecord;
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.replication_bootstrap_mldsa87_version);
+        return true;
+    }
+
     fn requireSubscriptionSignerTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, proof: @import("../replication_initialization_attestation.zig").Proof) !void {
-        self.requireStoreRootEnrollmentTxn(txn, group, proof.identity) catch |err| switch (err) {
+        const enrolled = (self.storeRootEnrollmentTxn(txn, group, proof.identity) catch |err| switch (err) {
             error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.ExternalTransactionDecisionChanged,
             else => return err,
-        };
+        }) orelse return error.ExternalTransactionDecisionChanged;
+        const verifier = try self.storeRootPqKeyTxn(txn, group, enrolled);
+        const pq_required = try self.replicationBootstrapPqActiveTxn(txn, group);
+        if (proof.mldsa87 == null and pq_required)
+            return error.ExternalTransactionDecisionChanged;
+        if (proof.mldsa87 != null) {
+            _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.replication_bootstrap_mldsa87_version);
+            proof.verifyPq(verifier orelse return error.ExternalTransactionDecisionChanged) catch
+                return error.ExternalTransactionDecisionChanged;
+        }
         const store = (try self.loadStoreHeaderTxn(txn, group, proof.identity.store_id)) orelse return error.ExternalTransactionDecisionChanged;
         defer metadata_table_manager.freeStore(self.alloc, store);
         if (!store.live or store.node_id != proof.identity.node_id or store.reporter_incarnation != proof.reporter_incarnation or
@@ -52950,6 +53067,19 @@ pub const RaftApplyStore = struct {
             };
             if (subscription_update) |update|
                 planned.writes = try std.mem.concat(a, PreparedTransactions.Write, &.{ planned.writes, &.{update} });
+            const attest = @import("../replication_initialization_attestation.zig");
+            if (attest.hasHybridProof(command)) {
+                var key_buf: [96]u8 = undefined;
+                const key = try attest.pqRequiredKey(&key_buf, group);
+                // Publish the floor in the same transaction as the verified
+                // admission. Aborted proposals cannot activate it.
+                if (try stagingGet(txn, key) == null) {
+                    planned.writes = try std.mem.concat(a, PreparedTransactions.Write, &.{ planned.writes, &.{.{
+                        .key = try a.dupe(u8, key),
+                        .value = attest.pq_required_marker,
+                    }} });
+                }
+            }
             return planned;
         }
         phase = .plan;
@@ -63579,7 +63709,13 @@ fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, exi
     const prefix = try store_root_enrollment.prefix(&buf, group);
     var pins = std.StringHashMapUnmanaged([]const u8).empty;
     defer pins.deinit(alloc);
+    var policy_buf: [96]u8 = undefined;
+    const policy = try @import("../replication_initialization_attestation.zig").pqRequiredKey(&policy_buf, group);
     for (existing) |row| {
+        if (std.mem.eql(u8, row.key, policy)) {
+            try pins.put(alloc, row.key, row.value);
+            continue;
+        }
         if (!std.mem.startsWith(u8, row.key, prefix)) continue;
         if (!std.mem.endsWith(u8, row.key, store_root_enrollment.pq_key_suffix) and
             !std.mem.endsWith(u8, row.key, store_root_enrollment.native_restore_pq_required_suffix))
@@ -63618,6 +63754,20 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
         const result = try seen.getOrPut(alloc, row.key);
         if (result.found_existing) return error.InvalidMetadataSnapshot;
         result.value_ptr.* = row.value;
+    }
+    const replication_attest = @import("../replication_initialization_attestation.zig");
+    var policy_buf: [256]u8 = undefined;
+    if (seen.get(try replication_attest.pqRequiredKey(&policy_buf, group_id))) |marker| {
+        if (!std.mem.eql(u8, marker, replication_attest.pq_required_marker)) return error.InvalidMetadataSnapshot;
+        const bytes = seen.get(try RaftApplyStore.topologyActivationKeyForGroup(&policy_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
+        const activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, bytes, .{});
+        defer activation.deinit();
+        const cluster_raw = seen.get(try metadataIncarnationKeyForGroup(&policy_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
+        if (activation.value.version < topology_protocol.replication_bootstrap_mldsa87_version or
+            activation.value.version > topology_protocol.current_version or
+            activation.value.member_count == 0 or std.mem.allEqual(u8, &activation.value.membership_fingerprint, 0) or
+            !std.meta.eql(activation.value.incarnation, (try decodeMetadataIncarnationRecord(cluster_raw)).incarnation))
+            return error.InvalidMetadataSnapshot;
     }
     var checkpoint_floor_buf: [96]u8 = undefined;
     var checkpoint_rollout_buf: [96]u8 = undefined;

@@ -1291,6 +1291,10 @@ pub fn runFromIterator(
         .api_server_cfg = .{
             .sql_deployment = sql_config,
             .sql_spill_root = try antfly.public_api.http_server.ApiHttpServerConfig.sqlSpillRootFromEnv(init.environ_map),
+            .require_replication_bootstrap_mldsa87 = if (init.environ_map.get("ANTFLY_REQUIRE_PQ_REPLICATION_BOOTSTRAP")) |value|
+                if (std.mem.eql(u8, value, "1")) true else if (std.mem.eql(u8, value, "0")) false else return error.InvalidConfig
+            else
+                false,
             .auth_enabled = effective_auth_enabled,
             .experimental = cli.experimental,
             .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,

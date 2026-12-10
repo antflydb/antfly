@@ -1869,6 +1869,7 @@ pub const ApiHttpServerConfig = struct {
     publication_capture_driver: ?@import("logical_replication_capture_worker.zig").Driver = null,
     replication_receipt_driver: ?@import("replication_source_apply_attestation.zig").Driver = null,
     replication_snapshot_signer: ?@import("replication_subscription_admission.zig").SnapshotSigningDriver = null,
+    require_replication_bootstrap_mldsa87: bool = false,
     hot_standby_admin_executor: ?hot_standby_http_operation.Executor = null,
     /// Dedicated HA administration credential. This is intentionally separate
     /// from native user authentication and other internal admin surfaces.
@@ -6380,8 +6381,10 @@ pub const ApiHttpServer = struct {
 
     const SnapshotAttestation = @import("../metadata/replication_initialization_attestation.zig");
 
-    fn signRemoteSubscriptionSnapshot(raw: *anyopaque, a: std.mem.Allocator, expected: SnapshotAttestation.Expected, input: api_operation.RequestContext) !SnapshotAttestation.Proof {
+    fn signRemoteSubscriptionSnapshot(raw: *anyopaque, a: std.mem.Allocator, facts: SnapshotAttestation.Expected, input: api_operation.RequestContext) !SnapshotAttestation.Proof {
         const self: *ApiHttpServer = @ptrCast(@alignCast(raw));
+        var expected = facts;
+        expected.request_mldsa87 = self.cfg.require_replication_bootstrap_mldsa87;
         if (!input.setting_admin or !self.permitPublicationCoordinator()) return error.Forbidden;
         try expected.validate();
         if (expected.metadata_group_id != self.cfg.prepared_transaction_group_id) return error.CatalogGenerationChanged;

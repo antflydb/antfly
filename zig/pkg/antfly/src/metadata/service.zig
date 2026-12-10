@@ -5369,7 +5369,11 @@ pub fn ensureSqlPreparedPublicationCapabilityWithContext(service: anytype, conte
     const minimum = metadata_topology_protocol.sql_prepared_lock_handoff_version;
     const publisher = metadata_topology_protocol.sql_publication_slot_version;
     const required = switch (request.operation) {
-        .replication_admit, .replication_advance, .replication_ack_publish, .replication_checkpoint => metadata_topology_protocol.sql_subscription_apply_version,
+        .replication_admit => |command| if (@import("replication_initialization_attestation.zig").hasHybridProof(command))
+            metadata_topology_protocol.replication_bootstrap_mldsa87_version
+        else
+            metadata_topology_protocol.sql_subscription_apply_version,
+        .replication_advance, .replication_ack_publish, .replication_checkpoint => metadata_topology_protocol.sql_subscription_apply_version,
         .admit => |admission| version: {
             const participant_floor = admission.identity.minimumParticipantDecoderVersion(admission.participants);
             for (admission.participants) |participant| if (participant.publication_capture != null) break :version @max(publisher, participant_floor);

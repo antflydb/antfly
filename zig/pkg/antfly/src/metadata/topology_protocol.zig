@@ -447,7 +447,9 @@ pub const managed_table_file_cipher_version: u16 = 286;
 pub const restore_single_audience_binding_version: u16 = 287;
 /// Native empty-target acceptance can carry an enrolled ML-DSA-87 proof.
 pub const native_restore_mldsa87_version: u16 = 288;
-pub const current_version: u16 = native_restore_mldsa87_version;
+/// Logical subscription bootstrap and page proofs can require ML-DSA-87.
+pub const replication_bootstrap_mldsa87_version: u16 = 289;
+pub const current_version: u16 = replication_bootstrap_mldsa87_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

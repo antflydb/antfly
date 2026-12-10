@@ -17,6 +17,7 @@
 const std = @import("std");
 const capture_mod = @import("antfly_local_sources").storage_txn_mutation_capture;
 const root_enrollment = @import("../../metadata/store_root_enrollment.zig");
+const replication_attest = @import("../../metadata/replication_initialization_attestation.zig");
 pub const prefix = "\x00\x00__metadata__:standalone_ha:";
 pub const source_key = prefix ++ "source";
 pub const sequence_key = prefix ++ "sequence";
@@ -27,18 +28,30 @@ pub const max_effect_bytes = 256 * 1024 * 1024;
 pub const max_row_bytes = 128 * 1024 * 1024;
 pub const legacy_magic = "AFMH";
 pub const native_restore_pq_magic = "AFMP";
-pub const Header = struct { source: [16]u8, sequence: u64, group_id: u64, count: u32, native_restore_pq: bool = false };
+const replication_bootstrap_pq_magic = "AFMQ";
+const both_pq_magic = "AFMR";
+pub const Header = struct {
+    source: [16]u8,
+    sequence: u64,
+    group_id: u64,
+    count: u32,
+    native_restore_pq: bool = false,
+    replication_bootstrap_pq: bool = false,
+};
 pub const Row = struct { key: []const u8, value: ?[]const u8 };
 
 pub fn decodeHeader(bytes: *const [40]u8) !Header {
-    const pq = std.mem.eql(u8, bytes[0..4], native_restore_pq_magic);
-    if (!pq and !std.mem.eql(u8, bytes[0..4], legacy_magic)) return error.InvalidMetadataHAEffect;
+    const both_pq = std.mem.eql(u8, bytes[0..4], both_pq_magic);
+    const restore_pq = both_pq or std.mem.eql(u8, bytes[0..4], native_restore_pq_magic);
+    const replication_pq = both_pq or std.mem.eql(u8, bytes[0..4], replication_bootstrap_pq_magic);
+    if (!restore_pq and !replication_pq and !std.mem.eql(u8, bytes[0..4], legacy_magic)) return error.InvalidMetadataHAEffect;
     return .{
         .source = bytes[4..20].*,
         .sequence = std.mem.readInt(u64, bytes[20..28], .little),
         .group_id = std.mem.readInt(u64, bytes[28..36], .little),
         .count = std.mem.readInt(u32, bytes[36..40], .little),
-        .native_restore_pq = pq,
+        .native_restore_pq = restore_pq,
+        .replication_bootstrap_pq = replication_pq,
     };
 }
 
@@ -54,9 +67,13 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
     var iterator = capture.keys.keyIterator();
     var index: usize = 0;
     var native_restore_pq = false;
+    var replication_bootstrap_pq = false;
+    var key_buf: [96]u8 = undefined;
+    const replication_policy = try replication_attest.pqRequiredKey(&key_buf, header.group_id);
     while (iterator.next()) |key| {
         if (@import("../../metadata/managed_table_file.zig").isWorkKey(key.*)) continue;
         native_restore_pq = native_restore_pq or root_enrollment.nativeRestorePqRequiredParent(header.group_id, key.*) != null;
+        replication_bootstrap_pq = replication_bootstrap_pq or std.mem.eql(u8, key.*, replication_policy);
         keys[index] = key.*;
         index += 1;
     }
@@ -68,7 +85,9 @@ pub fn encode(alloc: std.mem.Allocator, capture: *capture_mod.Capture, txn: anyt
     }.less);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    try out.appendSlice(alloc, if (native_restore_pq) native_restore_pq_magic else legacy_magic);
+    try out.appendSlice(alloc, if (replication_bootstrap_pq)
+        if (native_restore_pq) both_pq_magic else replication_bootstrap_pq_magic
+    else if (native_restore_pq) native_restore_pq_magic else legacy_magic);
     try out.appendSlice(alloc, &header.source);
     try appendInt(alloc, &out, u64, header.sequence);
     try appendInt(alloc, &out, u64, header.group_id);

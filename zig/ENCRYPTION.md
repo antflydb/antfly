@@ -826,7 +826,7 @@ can migrate with PR #2007.
 | Proof | Signer and location to qualify |
 | --- | --- |
 | Schema validation and logical capture evidence | The enrolled storage owner signs evidence that metadata accepts. Restore a catalog that still references the old root generation. [Store-root attestation](pkg/antfly/src/metadata/store_root_attestation.zig) · [Schema validation](pkg/antfly/src/metadata/schema_validation/attestation.zig) · [Logical capture](pkg/antfly/src/api/logical_replication_publisher_attestation.zig) |
-| Replication initialization and child-root receipts | The source owner signs initialization or bootstrap evidence. Replay retained receipts across the cluster upgrade. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
+| Replication initialization and child-root receipts | Subscription bootstrap and routed snapshot-page proofs support ML-DSA-87 with metadata decoder 289. The first accepted hybrid proof establishes a durable group-wide minimum for subsequent bootstrap and snapshot-page admissions. Initial child-root receipts still use Ed25519. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
 | SQL relation lifecycle and restore authorization | Storage owners sign relation bindings and boot requests. Recover a pending boot and a retained terminal restore proof across physical-root rotation. Check that a historical binding cannot authorize a fresh boot or publish a replacement root. [Relation bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig) · [Boot requests](pkg/antfly/src/metadata/sql/relation_lifecycle/boot_wire.zig) · [Terminal restore proof](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig) |
 | Native empty-target restore acceptance | Metadata decoder 288 and owner capability 4 require a countersignature for a root with an enrolled ML-DSA-87 verifier. The first verified hybrid receipt makes the requirement durable for that store. Any replacement physical root for the same store must enroll its own verifier before it can acknowledge a restore. Previously admitted receipts retain their format, and hybrid receipts can be reverified against the historical root after rotation. [Restore acceptance](pkg/antfly/src/metadata/native_restore_acceptance.zig) |
 | Managed relational index and foreign-key generation | Owners sign index receipts and foreign-key generation publication evidence. Resume a retained build across verifier rotation and require the new proof algorithm for fresh publication and claim delivery. [Index proof](pkg/antfly/src/metadata/relational_index/root_attestation.zig) · [Foreign-key generation](pkg/antfly/src/api/relational_fk_generation_publication.zig) |
@@ -842,6 +842,17 @@ With ML-DSA-87 enrolled, removing the countersignature from the owner's
 receipt leaves activation pending. The original receipt advances
 activation and lets the owner publish the recovered generation.
 [Native owner regression](pkg/antfly/src/data/runtime.zig)
+
+For logical replication, upgrade all metadata voters and the data owners that
+can sign subscription bootstrap proofs. Prepare and enroll an ML-DSA-87 key for
+each eligible physical root. Set `ANTFLY_REQUIRE_PQ_REPLICATION_BOOTSTRAP=1` on
+every metadata coordinator. The first hybrid bootstrap or routed page proof
+that commits activates the requirement for fresh proofs in that metadata
+group. Keep the setting on replacement metadata coordinators, and enroll a
+replacement data root before using it as a signer. Removing the setting
+after activation leaves classical proof requests unable to advance
+bootstrap. Keep the verifier enrollments referenced by retained metadata
+and backups.
 
 Include off-site backups and key-recovery copies in the same inventory.
 For each retained backup, identify its data-encryption algorithm, wrapping
