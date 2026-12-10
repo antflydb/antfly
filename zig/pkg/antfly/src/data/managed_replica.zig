@@ -3469,6 +3469,66 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         try std.testing.expectEqualStrings("encrypted-ordered-account", row.value.value);
         try std.testing.expectEqual(@as(u64, 1), row.value.counter);
 
+        // The archive is admitted by the primary receipt in the same read
+        // transaction as the rows, including after interrupted Raft apply.
+        const wrapping = try std.fs.path.join(a, &.{ root, "archive-keyring.json" });
+        defer a.free(wrapping);
+        try tmp.dir.writeFile(io, .{ .sub_path = "archive-keyring.json", .data =
+            \\{"active":"archive","keys":[{"id":"archive","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+        });
+        const archive_path = try std.fs.path.join(a, &.{ root, "native-shard.afe" });
+        defer a.free(archive_path);
+        const native_owner = host.replica.native_writer.?.handle;
+        var backup: kernel_abi.NativePrimaryBackupRequest = .{
+            .table_name = .fromSlice("accounts"),
+            .backup_id = .fromSlice("native-replayed-shard"),
+            .output_path = .fromSlice(archive_path),
+            .wrapping_keyring_path = .fromSlice(wrapping),
+            .document_term = term,
+            .document_index = index,
+        };
+        try std.testing.expectError(error.SourceSnapshotCutMismatch, kernel_errors.statusToError(kernel_abi.antfly_native_primary_backup_afe(native_owner, &backup)));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "native-shard.afe", .{}));
+        backup.document_index = next_index;
+        backup.execution_deadline_ns = 0;
+        try std.testing.expectError(error.Timeout, kernel_errors.statusToError(kernel_abi.antfly_native_primary_backup_afe(native_owner, &backup)));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "native-shard.afe", .{}));
+        backup.execution_deadline_ns = std.math.maxInt(u64);
+        try kernel_errors.statusToError(kernel_abi.antfly_native_primary_backup_afe(native_owner, &backup));
+        const wire = try tmp.dir.readFileAlloc(io, "native-shard.afe", a, .limited(16 * 1024 * 1024));
+        defer a.free(wire);
+        try std.testing.expect(std.mem.indexOf(u8, wire, doc_key) == null);
+        try std.testing.expect(std.mem.indexOf(u8, wire, "encrypted-ordered-account") == null);
+        var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = wrapping };
+        const file = try tmp.dir.openFile(io, "native-shard.afe", .{});
+        defer file.close(io);
+        var archive = try local.storage_encrypted_backup.IndexedFile.init(a, io, file, keyring.provider(), 16 * 1024 * 1024, 16 * 1024 * 1024);
+        defer archive.deinit();
+        const Inspect = struct {
+            count: usize = 0,
+
+            fn block(self: *@This(), kind: local.storage_backup_codec.BlockType, bytes: []const u8) !void {
+                if (kind != .document_batch) return;
+                const rows = try local.storage_backup_codec.decodeDocumentBatchBorrowed(a, bytes);
+                defer a.free(rows);
+                for (rows) |entry| {
+                    try std.testing.expectEqualStrings(doc_key, entry.key);
+                    var decoder: local.storage_portable_backup.InspectionDocumentDecoder = .{};
+                    defer decoder.deinit(a);
+                    const json = try decoder.documentJsonLimitedAlloc(a, entry, 1024);
+                    defer a.free(json);
+                    const verified = try std.json.parseFromSlice(struct { value: []const u8, counter: u64 }, a, json, .{ .ignore_unknown_fields = true });
+                    defer verified.deinit();
+                    try std.testing.expectEqualStrings("encrypted-ordered-account", verified.value.value);
+                    try std.testing.expectEqual(@as(u64, 1), verified.value.counter);
+                    self.count += 1;
+                }
+            }
+        };
+        var inspected: Inspect = .{};
+        _ = try local.storage_portable_backup.inspectEncryptedPortableBlocks(a, &archive, .{}, &inspected, Inspect.block);
+        try std.testing.expectEqual(@as(usize, 1), inspected.count);
+
         try host.raft.host.campaignGroup(31);
         for (0..16) |_| _ = try host.raft.runRound(1, 8);
         const untrusted_fence = try host.replica.encodeNativeRetirementProposal(a, retirement_intent);

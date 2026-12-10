@@ -27478,6 +27478,37 @@ pub const DB = struct {
         return total;
     }
 
+    /// Export one qualified native primary directly to an encrypted file.
+    /// The portable writer pins one transaction for validation and both passes.
+    pub fn backupOrderedPrimaryEncryptedFile(self: *DB, cut: portable_backup.OrderedPrimaryCut, table: []const u8, backup_id: []const u8, destination: []const u8, keyring: []const u8, cancellation: types.CancellationToken) !void {
+        var lease = try self.local_execution.row_policy_gate.enterRawRead();
+        defer lease.release();
+        const checkpoint: RowPolicyOutputCheckpoint = .{ .upstream = cancellation, .lease = &lease };
+        const guarded = checkpoint.token();
+        try guarded.check();
+        const io = self.backend_runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
+        var staged = try @import("../../common/backup_files.zig").StagedOutput.create(self.alloc, io, destination);
+        defer staged.deinit(self.alloc, io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var file = staged.file.writer(io, &buffer);
+        var keys: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = self.alloc, .io = io, .path = keyring };
+        var archive = try @import("../encrypted_backup.zig").Sealer.init(self.alloc, io, keys.provider(), "", &file.interface);
+        defer archive.deinit(self.alloc);
+        const restore = @import("../lite/restore_staging.zig");
+        var limited = restore.LimitedWriter.init(&archive.interface, restore.max_afb_file_bytes);
+        portable_backup.exportPortableToWriterWithOptions(self.alloc, self.core.store, &limited.interface, .{
+            .ordered_primary = cut,
+            .table_name = table,
+            .backup_id = backup_id,
+            .cancellation = guarded,
+        }) catch |err| return if (limited.exceeded) error.BackupExpansionLimitExceeded else err;
+        try guarded.check();
+        try archive.finish();
+        try file.end();
+        try guarded.check();
+        try staged.publish(io);
+    }
+
     /// Portable logical rows from the identical immutable cut used by native
     /// cohorts. The live root may already have resumed writes at this point.
     pub fn exportBackupCohortPortable(self: *DB, handle: @import("native_backup_seal.zig").Handle, writer: *std.Io.Writer, options: portable_backup.ExportOptions, cancellation: types.CancellationToken) !void {

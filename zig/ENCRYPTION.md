@@ -3495,8 +3495,18 @@ new value. The first run timed out on the cold read. Five subsequent
 runs passed with the same server binary.
 [Packaged lifecycle test](e2e/antfly/test_managed_enrollment.py)
 
-Public backup and restore integration, cross-range batches, policy-aware
-mutations, search, and typed relational serving remain open.
+The native storage owner can export one shard directly to an authenticated
+AFE file under a supplied wrapping keyring. The export checks the shard
+namespace and exact document apply receipt in the same pinned read
+transaction used for the portable inventory and payload. The archive
+writer publishes the completed file atomically. The Raft recovery test
+reopens an archive after apply replay and verifies the recovered row.
+Stale receipts and expired requests leave the destination unpublished.
+The public backup
+coordinator still needs to qualify and retain range cuts, record their
+coverage in the repository manifest, and restore them into newly
+admitted owners. Cross-range batches, policy-aware mutations, search,
+and typed relational serving remain open.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

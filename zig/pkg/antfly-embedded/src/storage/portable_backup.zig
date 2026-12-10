@@ -488,6 +488,10 @@ pub const ExportOptions = struct {
     /// Only export a verified immutable native cohort seal, never a live root.
     /// The proof travels with logical rows; routed enforcement keys do not.
     cohort: ?CohortProof = null,
+    /// An ordered primary export must use the exact namespace and document
+    /// receipt from the caller's qualified cut. A null receipt denotes an
+    /// owner that has applied no documents.
+    ordered_primary: ?OrderedPrimaryCut = null,
     /// Returned only after a complete export, from the exact pinned read
     /// transaction that supplied the AFB blocks. The caller owns the slice.
     source_generation_summary_output: ?struct {
@@ -509,6 +513,29 @@ pub const ExportOptions = struct {
     spool: ?struct { io: std.Io, file: std.Io.File, max_bytes: u64 = std.math.maxInt(u64) } = null,
 };
 
+pub const OrderedPrimaryCut = struct {
+    namespace: doc_identity.Namespace,
+    receipt: ?db_types.OrderedApplyReceipt,
+
+    fn require(self: OrderedPrimaryCut, read: *DocStore.Txn) !void {
+        const namespace = (try doc_identity.loadNamespaceTxn(read)) orelse return error.IdentityNamespaceMismatch;
+        if (!namespace.eql(self.namespace)) return error.IdentityNamespaceMismatch;
+        const stored = read.get(&internal_keys.ordered_document_applied_entry_key) catch |err| switch (err) {
+            error.NotFound => {
+                if (self.receipt == null) return;
+                return error.SourceSnapshotCutMismatch;
+            },
+            else => return err,
+        };
+        if (stored.len != 16) return error.CorruptOrderedApplyReceipt;
+        const term = std.mem.readInt(u64, stored[0..8], .little);
+        const index = std.mem.readInt(u64, stored[8..16], .little);
+        if (term == 0 or index == 0) return error.CorruptOrderedApplyReceipt;
+        const expected = self.receipt orelse return error.SourceSnapshotCutMismatch;
+        if (expected.term != term or expected.index != index) return error.SourceSnapshotCutMismatch;
+    }
+};
+
 pub fn exportPortableToWriterWithOptions(
     alloc: Allocator,
     store: *DocStore,
@@ -519,6 +546,9 @@ pub fn exportPortableToWriterWithOptions(
     var certificate_builder: ?source_snapshot.Builder = null;
     if (options.source_generation_summary_output) |output| output.output.* = null;
     if (options.source_copy != null and (options.cohort != null or options.source_certificate == null)) return error.InvalidBackupRequest;
+    if (options.ordered_primary != null and
+        (options.spool != null or options.source_copy != null or options.cohort != null))
+        return error.InvalidBackupRequest;
     if (options.source_generation_summary_output != null and options.cohort == null) return error.InvalidBackupRequest;
     if (options.source_certificate) |certificate| {
         certificate.output.* = null;
@@ -541,6 +571,7 @@ pub fn exportPortableToWriterWithOptions(
     };
     var scan = try store.beginReadTxn();
     defer scan.abort();
+    if (options.ordered_primary) |cut| try cut.require(&scan);
     try @import("lite/embedded_catalog.zig").requireExportCoverage(alloc, &scan, options.require_single_embedded_table);
     try @import("db/artifact_reconcile_intent.zig").requireAbsent(&scan);
     const source_summary: ?[]SourceGenerationAdmissionSummaryEntry = if (options.source_generation_summary_output) |output|
