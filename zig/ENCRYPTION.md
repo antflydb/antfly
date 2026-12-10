@@ -96,6 +96,10 @@ at a time. The validator compares coverage with the count of verified
 ordinal states and checks deletion projections against their parent chunks.
 A regression validates 256 sparse visibility chunks within a 2 KiB budget
 for the validator's allocations.
+Identity, metadata and artifact writes borrow values from the decoded
+archive block until the atomic store batch finishes. For a 128 KiB asset,
+the batch importer passed an 8 KiB allocation budget outside the decoded
+block and storage engine. An invalid final entry left the batch unapplied.
 The reassignment path still repairs missing canonical mappings and upgrades
 legacy namespace headers before publication.
 [Identity reassignment tests](pkg/antfly-embedded/src/storage/db/doc_identity.zig)
