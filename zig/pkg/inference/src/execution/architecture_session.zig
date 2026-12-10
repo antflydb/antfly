@@ -480,6 +480,9 @@ fn prepareLoadedHostSession(allocator: std.mem.Allocator, model_path: []const u8
     glide_head_owned = false;
     errdefer archClose(impl);
     try impl.model_lifetime.prepareFinalResources();
+    if (impl.backend_type == .native and arch_config == .gpt and mf.hasQwenGgufProjector()) {
+        try loadSessionProjector(impl, mf.gguf_projector_path.?);
+    }
     // The final union member is in place before queues borrow its address.
     // Client ownership transfers directly to the session; all subsequent
     // failures close it together with the native weight inventory.
@@ -1209,6 +1212,7 @@ fn createGpuHostedSessionWithTaskOverride(
         .scope = prepared.jit_scope,
         .load_context = kernel_jit_load_context,
     });
+    if (prepared.projector_path) |path| try loadSessionProjector(impl, path);
     return archSessionHandle(impl);
 }
 
@@ -2945,6 +2949,7 @@ const ArchSession = struct {
     video_coefficient_device_permit: ?@import("../backends/session.zig").RunPermit = null,
     video_coefficient_suspended: bool = false,
     allocator: std.mem.Allocator,
+    projector: ?@import("../architectures/qwen3vl_projector.zig").SharedGgufWeights = null,
     arch_config: ArchConfig,
     recurrent_execution: ?qwen35_execution.Decision = null,
     boundary_identity: ?boundary_bundle.Identity = null,
@@ -2993,6 +2998,19 @@ const ArchSession = struct {
     dense_decoder_definition_retirement_mutex: std.atomic.Mutex = .unlocked,
     retired_dense_decoder_definitions: ?*@import("dense_decoder_schedule.zig").Definition = null,
 };
+
+fn loadSessionProjector(self: *ArchSession, path: []const u8) !void {
+    const Weights = @import("../architectures/qwen3vl_projector.zig").SharedGgufWeights;
+    switch (self.backend_type) {
+        .native => self.projector = try Weights.load(self.allocator, path, &self.arch_config.gpt),
+        .metal => if (comptime build_options.enable_metal) {
+            var cb = try makeMetalHostedComputeBackend(self, self.allocator, null);
+            defer cb.deinitWithCleanup(.{ .outside_execution = true });
+            self.projector = try Weights.loadForBackend(self.allocator, path, &self.arch_config.gpt, &cb);
+        } else return error.MetalNotEnabled,
+        else => return error.UnsupportedBackend,
+    }
+}
 
 const GlinerDecisionIdentityHandoff = struct {
     identity: ?gliner_decide_qualification.Identity,
@@ -4704,6 +4722,12 @@ pub fn getGptConfig(session: Session) ?gpt_mod.Config {
     };
 }
 
+pub fn getSessionProjector(session: Session) ?*const @import("../architectures/qwen3vl_projector.zig").SharedGgufWeights {
+    if (session.vtable != &arch_vtable) return null;
+    const self: *const ArchSession = @ptrCast(@alignCast(session.ptr));
+    return if (self.projector) |*projector| projector else null;
+}
+
 pub fn getEmbeddingGemma2ResidentConfig(session: Session) ?embedding_gemma2_model.Config {
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -5237,6 +5261,7 @@ fn acquireComputeBackendForRequest(session: Session, allocator: std.mem.Allocato
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     var cb = try makeComputeBackend(self, allocator, options.run_budget);
+    cb.session_projector = getSessionProjector(session);
     const scoped_cleanup = options.cleanup.boundary != null or options.cleanup.operation != null or options.cleanup.outside_execution;
     errdefer if (scoped_cleanup) cb.deinitWithCleanup(options.cleanup) else cb.deinit();
     const factory = @import("../backends/compute_factory.zig");
@@ -10723,6 +10748,7 @@ fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig")
     if (self.backend_type == .native) self.backend_data.native.validateCleanup(current) catch platform.inference_process_supervisor.restartWorker();
 
     self.model_lifetime.discardUnpublishedFinalResources();
+    if (self.projector) |*projector| projector.deinit(current);
     self.captured_programs.deinit(self.allocator);
     if (self.video_coefficients) |*cache| cache.deinit();
     if (self.video_coefficient_permit) |*permit| permit.deinit();

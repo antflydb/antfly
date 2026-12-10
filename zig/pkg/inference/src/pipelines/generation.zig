@@ -3171,8 +3171,8 @@ pub const NativeGenerationPipeline = struct {
             speculative_bonus_tokens,
             preliminary_media_allowance,
         );
-        const shared_qwen35_projector = if (has_images or has_audio) @import("../ops/native_compute.zig").sharedQwen35Projector(&self.cb) else null;
-        const projector_kind: ?projector_format_mod.Kind = if (shared_qwen35_projector != null)
+        const shared_qwen_projector = if (has_images or has_audio) self.cb.session_projector else null;
+        const projector_kind: ?projector_format_mod.Kind = if (shared_qwen_projector != null)
             .clip_qwen3vl_image
         else if (has_images or has_audio)
             if (self.gguf_projector_path) |path| try projector_format_mod.detectPath(allocator, path) else null
@@ -3248,7 +3248,8 @@ pub const NativeGenerationPipeline = struct {
             defer allocator.free(audio_clips);
             debugGenerationStage("multimodal collected images={d} audio={d}", .{ images.len, audio_clips.len });
 
-            if (self.gguf_projector_path) |projector_path| {
+            if (shared_qwen_projector != null or self.gguf_projector_path != null) {
+                const projector_path = self.gguf_projector_path orelse "";
                 if (projector_format_mod.isAntfly(projector_kind.?)) {
                     if (has_audio) return error.NativeAudioGenerationNotImplemented;
                     if (!self.gpt_config.isMultimodal()) return error.InvalidModelForGeneration;
@@ -3290,18 +3291,15 @@ pub const NativeGenerationPipeline = struct {
                         if (per_image_budget < 64) return error.InputTokenLimitExceeded;
                         break :limits qwen3vl_projector.Limits{ .max_images = 8, .max_merged_tokens = @min(@as(usize, 576), per_image_budget) };
                     };
-                    var projected = if (shared_qwen35_projector) |shared|
-                        try shared.encode(&self.cb, allocator, images, vision_limits, config.qwen3vl_parity_json_path != null)
-                    else
-                        try qwen3vl_projector.encodeProjectedImagesQualified(
-                            &self.cb,
-                            allocator,
-                            projector_path,
-                            images,
-                            vision_limits,
-                            config.qwen3vl_parity_json_path != null,
-                            if (self.gpt_config.isQwen35()) &self.gpt_config else null,
-                        );
+                    var projected = try qwen3vl_projector.encodeProjectedImagesQualified(
+                        &self.cb,
+                        allocator,
+                        projector_path,
+                        images,
+                        vision_limits,
+                        config.qwen3vl_parity_json_path != null,
+                        if (self.gpt_config.isQwen35()) &self.gpt_config else null,
+                    );
                     defer projected.deinit();
                     prepared_qwen3vl_prompt = try qwen3vl_projector.prepareExpandedPromptEmbeddings(
                         &self.cb,

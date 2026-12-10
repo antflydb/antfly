@@ -1132,6 +1132,7 @@ pub const PreparedDeviceWeights = struct {
     task: SessionTask,
     span_family: manifest_mod.GlinerSpanEncoderFamily,
     weights: GpuHostedData,
+    projector_path: ?[]u8 = null,
     boundary_identity: ?boundary_bundle.Identity,
     decision_identity: ?gliner_decide_qualification.Identity,
     deberta_weight_mirrors: bool,
@@ -1147,6 +1148,7 @@ pub const PreparedDeviceWeights = struct {
     }
     pub fn deinit(self: *PreparedDeviceWeights) void {
         if (comptime !build_options.enable_metal) return;
+        if (self.projector_path) |path| self.weights.allocator.free(path);
         if (self.glide_head) |head| {
             host_weights.destroyGlideHead(self.weights.allocator, head);
             self.glide_head = null;
@@ -1466,6 +1468,11 @@ pub fn prepare(
         if (backend_type != .metal or gpu_jina_lora_adapter != null) break :reader 0;
         break :reader try prepareMetalReaderPageSources(&mf, arch_config, tensor_store, &lazy_weights, cache);
     } else 0;
+    const projector_path = if (arch_config == .gpt and arch_config.gpt.family == .qwen3_vl and mf.hasQwenGgufProjector())
+        try allocator.dupe(u8, mf.gguf_projector_path.?)
+    else
+        null;
+    errdefer if (projector_path) |path| allocator.free(path);
     const glide_head = try host_weights.loadGlideHead(allocator, mf, model_path, arch_config, backend_type);
     const weights: GpuHostedData = .{
         .reader_page_source_bytes = reader_page_source_bytes,
@@ -1494,6 +1501,7 @@ pub fn prepare(
         .task = task,
         .span_family = mf.gliner_span_encoder_family,
         .weights = weights,
+        .projector_path = projector_path,
         .boundary_identity = boundary_identity,
         .decision_identity = gliner_decision_identity,
         .deberta_weight_mirrors = sessionEnablesDebertaRerankerWeightMirrors(mf.model_type, std.meta.activeTag(arch_config), task),

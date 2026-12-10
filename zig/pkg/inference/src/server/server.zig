@@ -6963,7 +6963,7 @@ pub const Node = struct {
             defer estimate.deinit();
             const prompt_tokens = estimate.token_count;
             if (executor_contract.batch.max_input_tokens_per_item) |limit| if (prompt_tokens > limit) return error.InferenceInputTokensExceeded;
-            const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, .native, estimate.media_admission);
+            const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, .native, estimate.media_admission);
             var media_lease = try model.session.withAdmissionControl(execution_control).admitRetainedMedia(media.host_scratch_bytes, media.backend_scratch_bytes);
             defer media_lease.deinit();
             const execution = try @import("../pipelines/pjrt_generation_request.zig").Request.create(allocator, io, model, model_path, .{
@@ -7103,6 +7103,7 @@ pub const Node = struct {
             admission_amounts = try admission_amounts.merge(
                 try model_manager_mod.projectorRunAdmissionAmounts(
                     model.manifest,
+                    model.session,
                     backend_kind,
                     prompt_estimate.media_admission,
                 ),
@@ -9851,7 +9852,7 @@ pub const Node = struct {
         // Match the fixture's actual preprocessing geometry, including when an
         // operator supplies a larger image than the default processor limit.
         const estimate = try qwen3vl_projector.estimateAdmissionForBackend(&.{fixture}, cfg, .{}, qwen3vl_projector.AdmissionBackend.forBackend(model.session.backend()));
-        const one = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, if (cuda_backend) .cuda else .metal, .{
+        const one = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, if (cuda_backend) .cuda else .metal, .{
             .host_scratch_bytes = estimate.host_scratch_bytes,
             .backend_scratch_bytes = estimate.backend_scratch_bytes,
         });
@@ -10593,7 +10594,7 @@ pub const Node = struct {
         // Page-local KV, projected inputs and recurrent histories stay fully
         // additive. Shared execution storage optionally has its own epoch lease.
         var memory = LightOnCohortMemory{ .backend = backend, .amounts = if (features.epoch_auxiliary) .{} else features.auxiliaryAmounts(), .share_decoder_scratch = features.shared_decoder_scratch, .verify_greedy_pair = features.verify_greedy_pair, .decoder_rows = self.lightOnReaderRows(), .max_prefill_batch_items = if (features.packed_mixed) features.packed_prefill_items else features.prefill_batch_items, .packed_mixed = features.packed_mixed, .prefill_query_chunk_rows = features.prepared_prefill_chunk_rows };
-        const vision_amounts = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend, estimate.media_admission);
+        const vision_amounts = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, backend, estimate.media_admission);
         const frame = estimate.media_admission.frame_workspace;
         try memory.addVisionFrames(cfg, estimate.token_count, @intCast(max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), vision_amounts, frame, 1);
         // Exactly one GPU gate owner encodes a geometry-compatible batch.
@@ -11264,7 +11265,7 @@ pub const Node = struct {
             var page_budget = runtime.tier.memory.RunBudget.init(limits);
             const chunk = try runtime.tier.memory.reserveGptGenerationAtLargestChunk(if (backend == .cuda) &page_budget else &budget, &components, estimate.token_count, @intCast(payload.max_tokens), @min(estimate.token_count, 2048));
             const resource = try runtime.tier.memory.estimateGptGeneration(backend, kv_dtype, cfg, estimate.token_count, @intCast(payload.max_tokens), chunk);
-            try memory.add(cfg, estimate.token_count, @intCast(payload.max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend, estimate.media_admission));
+            try memory.add(cfg, estimate.token_count, @intCast(payload.max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, backend, estimate.media_admission));
             task.* = .{ .pipeline = undefined, .prompt = estimate, .payload = payload, .item = item, .lease = try coordinator.acquire(.{ .requested_units = 1, .prompt_bytes = payload.prompt.len, .prompt_tokens = estimate.token_count, .prefill_chunk_limit = chunk, .max_tokens = payload.max_tokens }), .image = .{payload.image}, .parts = .{ .{ .image = 0 }, .{ .text = payload.prompt } }, .start = undefined };
             initialized += 1;
         }
@@ -17291,6 +17292,7 @@ pub const Node = struct {
             const admission_limits = try session_factory.resolveBudgetLimitsForSessions(&.{model.session}, self.defaultGenerationLimits(backend_class), self.config.generation_budget_overrides.limits());
             const admission_amounts = model_manager_mod.projectorRunAdmissionAmounts(
                 model.manifest,
+                model.session,
                 backend_kind,
                 projector_media,
             ) catch |err| return inferenceFailureResponse(ctx, err);
@@ -19414,7 +19416,7 @@ pub const Node = struct {
             admission_requests[0].resources.amounts = try admission_requests[0].resources.amounts.merge(.{ .host_scratch_bytes = native_host_reservation });
         }
         const projector_amounts = if (generateMessagesHaveMedia(effective_messages))
-            try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend_kind, prompt_estimate.media_admission)
+            try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, backend_kind, prompt_estimate.media_admission)
         else
             runtime.tier.memory.AdmissionAmounts{};
         admission_requests[0].resources.amounts = try admission_requests[0].resources.amounts.merge(projector_amounts);
@@ -20011,7 +20013,7 @@ pub const Node = struct {
         defer slot.release();
         // Pay the host preprocessing envelope before provider work. Compiled
         // stage calls separately admit their device work and returned buffers.
-        const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, .native, estimate.media_admission);
+        const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, .native, estimate.media_admission);
         var preparation = model.session.withAdmissionControl(control).admitRetainedMedia(media.host_scratch_bytes, media.backend_scratch_bytes) catch |err|
             return inferenceFailureResponse(ctx, err);
         defer preparation.deinit();
@@ -39661,6 +39663,35 @@ test "Qwen3-VL read admission includes one serial multimodal generation" {
     );
     try std.testing.expectEqual(@as(usize, 5), generation_units);
     try std.testing.expect(generation_units > estimateReadAdmissionUnits(1, null));
+}
+
+test "Qwen3-VL external GGUF generation serves from its session-owned projector" {
+    const model_path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_GENERATION_GGUF_DIR") orelse return error.SkipZigTest;
+    const allocator = std.heap.smp_allocator;
+    var node = try Node.init(allocator, .{ .models_dir = std.fs.path.dirname(model_path) orelse "." });
+    defer node.deinit();
+    try node.attachIo(std.testing.io);
+    try node.warmModel(allocator, .{ .name = model_path, .kind = .generator, .backend = .native });
+    var handle = node.model_manager.acquireLoadedModel(model_path) orelse return error.ModelNotFound;
+    defer handle.release();
+    const model = handle.get();
+    const projector = session_factory.getSessionProjector(model.session) orelse return error.MissingProjector;
+    try std.testing.expect(try model.ensureProjectorStore() == null);
+    const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, .native, .{});
+    try std.testing.expectEqual(@as(usize, 0), media.host_weight_bytes);
+
+    const prompt = "What number is on the invoice?";
+    const images: []const []const u8 = &.{@embedFile("../models/testdata/lightonocr3/invoice.png")};
+    const messages = [_]generation.Message{.{
+        .role = "user",
+        .content = prompt,
+        .image_bytes = images,
+        .content_parts = &.{ .{ .image = 0 }, .{ .text = prompt } },
+    }};
+    const result = try node.generateMessagesDirectMaxTokens(allocator, model_path, &messages, 1, null, false, null, false, null);
+    defer allocator.free(result);
+    try std.testing.expectEqual(projector, session_factory.getSessionProjector(model.session).?);
+    try std.testing.expect(model.projector_store == null);
 }
 
 test "Qwen3-VL direct read rejects insufficient generation capacity before fetching media" {

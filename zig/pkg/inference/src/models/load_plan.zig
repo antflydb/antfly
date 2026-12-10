@@ -679,26 +679,22 @@ pub fn withNativeAuxiliaryAdmission(man: manifest_mod.ModelManifest, backend: ba
 
 pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, backend: backends.BackendType, base: ModelLoadAdmissionPlan, host_ple: bool) !ModelLoadAdmissionPlan {
     var result = base;
-    if (backend == .native and man.hasLightOnOcr3GgufProjector()) {
+    const metal_projector = backend == .metal and man.isQwen3VlGgufBundle();
+    if ((backend == .native or metal_projector) and man.hasQwenGgufProjector()) {
         var mapped = try @import("mapped_gguf.zig").MappedGguf.open(man.allocator, man.gguf_projector_path.?);
         mapped.region.preserveFileCacheOnDeinit();
         defer mapped.deinit(man.allocator);
-
-        // Each persisted weight has one F32 copy. At load time the file map
-        // and the largest tensor's conversion buffer may also be live.
-        var resident_bytes: usize = 0;
-        var largest_tensor: usize = 0;
-        for (mapped.parsed.tensors) |tensor| {
-            const elements = @import("../gguf/tensor_types.zig").elementCount(tensor.dimensions) orelse return error.ResourceLimitExceeded;
-            const count = std.math.cast(usize, elements) orelse return error.ResourceLimitExceeded;
-            const expanded = std.math.mul(usize, count, @sizeOf(f32)) catch return error.ResourceLimitExceeded;
-            resident_bytes = std.math.add(usize, resident_bytes, expanded) catch return error.ResourceLimitExceeded;
-            largest_tensor = @max(largest_tensor, expanded);
-        }
-        const load_bytes = std.math.add(usize, mapped.region.data.len, largest_tensor) catch return error.ResourceLimitExceeded;
-        const peak_bytes = std.math.add(usize, resident_bytes, load_bytes) catch return error.ResourceLimitExceeded;
-        result.resident.host_weight_bytes = std.math.add(usize, result.resident.host_weight_bytes, resident_bytes) catch return error.ResourceLimitExceeded;
-        result.peak.host_weight_bytes = std.math.add(usize, result.peak.host_weight_bytes, peak_bytes) catch return error.ResourceLimitExceeded;
+        const projector = try @import("../architectures/qwen3vl_projector.zig").SharedGgufWeights.footprint(man.allocator, &mapped.parsed, metal_projector);
+        const load_bytes = std.math.add(usize, mapped.region.data.len, projector.host_staging) catch return error.ResourceLimitExceeded;
+        const peak_bytes = std.math.add(usize, projector.host_resident, load_bytes) catch return error.ResourceLimitExceeded;
+        result.resident = try result.resident.merge(.{
+            .host_weight_bytes = projector.host_resident,
+            .backend_weight_bytes = projector.backend_resident,
+        });
+        result.peak = try result.peak.merge(.{
+            .host_weight_bytes = peak_bytes,
+            .backend_weight_bytes = projector.backend_resident,
+        });
     }
     // Admit mirrors from the parsed donor inventory. Automatic mirrors can
     // fall back under pressure. A requested BF16 plan must fund its storage.
