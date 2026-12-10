@@ -7489,7 +7489,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, cold_storage_tests).step);
     const checkpoint_bench = b.addTest(.{
         .root_module = native_vector_store_test_mod,
-        .filters = &.{ "source checkpoint foreground write latency benchmark", "cold mapped exact candidate latency benchmark" },
+        .filters = &.{ "source checkpoint foreground write latency benchmark", "cold mapped exact candidate latency benchmark", "cold posting directory traversal benchmark" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, checkpoint_bench, "install-source-vector-checkpoint-bench", "Install Linux source checkpoint latency benchmark", "source-vector-checkpoint-bench");

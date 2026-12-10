@@ -122,10 +122,17 @@ const ProjectionRange = struct {
     start: u64 = 0,
     len: u64 = 0,
     fn checksum(self: @This(), bytes: []const u8) !u32 {
+        return self.checksumForRead(bytes, false);
+    }
+    fn checksumForRead(self: @This(), bytes: []const u8, mapped: bool) !u32 {
         const start = std.math.cast(usize, self.start) orelse return error.InvalidQuantizedDirectory;
         const len = std.math.cast(usize, self.len) orelse return error.InvalidQuantizedDirectory;
         if (start > bytes.len or len > bytes.len - start) return error.InvalidQuantizedDirectory;
         var crc = Crc32.init();
+        if (mapped) {
+            @import("mapped_checksum_read.zig").advise(bytes[0..start]);
+            @import("mapped_checksum_read.zig").advise(bytes[start + len ..]);
+        }
         crc.update(bytes[0..start]);
         crc.update(bytes[start + len ..]);
         return crc.final();
@@ -1206,6 +1213,7 @@ pub const VerifiedReader = struct {
     verification: []std.atomic.Value(u8),
     projection_offsets: []usize,
     projection_verification: []std.atomic.Value(u8),
+    mapped_checksum_reads: bool = false,
 
     pub fn init(alloc: Allocator, data: []const u8) !VerifiedReader {
         const reader = try Reader.init(data);
@@ -1368,7 +1376,7 @@ pub const VerifiedReader = struct {
         if (state == corrupt) return error.QuantizedDirectoryChecksumMismatch;
         if (state == unknown) {
             const entry = try self.reader.entryBytes(index);
-            if (try self.reader.projectionRange(index).checksum(entry) != self.reader.indexChecksum(index)) {
+            if (try self.reader.projectionRange(index).checksumForRead(entry, self.mapped_checksum_reads) != self.reader.indexChecksum(index)) {
                 self.verification[index].store(corrupt, .release);
                 return error.QuantizedDirectoryChecksumMismatch;
             }

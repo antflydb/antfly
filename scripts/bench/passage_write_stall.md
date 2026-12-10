@@ -170,3 +170,29 @@ At 300 read IOPS, the main and v0.3.x fixtures requested 6,726 distinct 4 KiB pa
 The one-batch control-plane regression reproduced the original wait in `waitForGroupOperation` while startup preparation was on the stack. Run `zig build antfly-cold-serving-test antfly-cold-split-test` from `zig/` to exercise group admission, durable schema publication, stale candidate rejection and vector retrieval after restart. For the linked native owner, use `zig build antfly-storage-owner-source-test "-Dstorage-owner-source-test-filter=query joins cold owner recovery"`. Its staged-configuration case checks that the live owner has one shared pin at publication, submits an acknowledged vector-bearing batch, and exercises a concurrent metadata revision change. This case starts with a resident owner.
 
 The retained perf trace contained 1,341 process-wide major-fault samples in one 82.6 MiB mapped posting segment, at 1,337 distinct page offsets. Matching each virtual address to the authenticated on-disk entry index attributed 678 to the quantized directory, 371 to the vector directory, 162 to base postings, 124 to centroids, four to the segment index and one each to a quantized checkpoint and posting state. These totals span the recording. A repair-shadow pathname alone does not identify the thread or activity that accessed a page.
+
+### Cold posting directory reads
+
+The storage benchmark builds a 60,149,546-byte immutable segment containing the production quantized-leaf and vector-metadata formats. It uses 768 dimensions and 2,624 leaves, as in the sampled segment. The fixture generates its own rows and deterministic request lists. Eight workers share the production readers. Each checks the returned leaf code and document ID. The broad case fetches 64 leaves and 701 metadata rows per caller, and the sparse case fetches one of each. Each arm starts with an evicted file and fresh verification state, then repeats the same requests warm.
+
+Use the standalone Linux binary built above with the following invocation. Add `-e ANTFLY_BENCH_POSTING_SPARSE=1` for the sparse case. Select the major:minor ID and device corresponding to the benchmark filesystem.
+
+```sh
+docker run --rm --cpus=4 --memory=512m --workdir /tmp \
+  --device-read-iops /dev/vda:300 -v "$PWD/zig-out/bin:/bench:ro" \
+  -e ANTFLY_BENCH_POSTING_READS=1 -e ANTFLY_BENCH_DENSE_IO_DEVICE=254:0 \
+  alpine:3.22 /bench/source-vector-checkpoint-bench --suite-filter "cold posting directory traversal benchmark"
+```
+
+Two cold waves per mode on each branch gave these ranges. Device counters are local to a dedicated cgroup. Latency is the slowest of eight concurrent callers.
+
+| Shape | Mapping policy | Slowest caller | Device reads | Device bytes |
+|---|---|---:|---:|---:|
+| Broad | Random | 22.39–23.00 s | 6,722 | 27,533,312 |
+| Broad | Bounded checksum read-ahead | 9.10–9.20 s | 2,743–2,745 | 27,533,312 |
+| Broad | Linux default | 0.31–1.00 s | 79–294 | 39,174,144 |
+| Sparse | Random | 197–296 ms | 75 | 307,200 |
+| Sparse | Bounded checksum read-ahead | 101–104 ms | 27 | 307,200 |
+| Sparse | Linux default | 396–606 ms | 116–178 | 34,500,608–39,743,488 |
+
+The bounded policy hints up to 256 KiB of a contiguous span when first verifying mapped checksummed data. Projection planes with separate verification and already verified blocks keep their original access paths. This measures the storage traversal in isolation. End-to-end latency requires a separate serving trial.

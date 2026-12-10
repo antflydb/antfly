@@ -4206,6 +4206,10 @@ fn exactReadAdviceRange(bytes: usize, offset: usize, len: usize, page_size: usiz
     return .{ .start = start, .end = end };
 }
 
+test {
+    _ = @import("posting_directory_reads_bench.zig");
+}
+
 test "cold mapped exact candidate latency benchmark" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     if (!@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COLD_READS")) return error.SkipZigTest;
@@ -4319,33 +4323,7 @@ test "cold mapped exact candidate latency benchmark" {
         client_pages += uses;
     }
     std.debug.print("DENSE_FOOTPRINT page_bytes={d} unique_pages={d} shared_by_multiple_clients={d} sum_client_unique_pages={d}\n", .{ page_size, unique_pages, shared_pages, client_pages });
-    const Device = struct {
-        reads: u64,
-        bytes: u64,
-
-        fn sample() !?@This() {
-            const dev = std.c.getenv("ANTFLY_BENCH_DENSE_IO_DEVICE") orelse return null;
-            const counters = try std.Io.Dir.cwd().openFile(std.testing.io, "/sys/fs/cgroup/io.stat", .{});
-            defer counters.close(std.testing.io);
-            var buffer: [4096]u8 = undefined;
-            var reader = counters.readerStreaming(std.testing.io, &buffer);
-            const raw = try reader.interface.allocRemaining(std.heap.page_allocator, .limited(65536));
-            defer std.heap.page_allocator.free(raw);
-            var lines = std.mem.tokenizeScalar(u8, raw, '\n');
-            while (lines.next()) |line| {
-                var fields = std.mem.tokenizeScalar(u8, line, ' ');
-                if (!std.mem.eql(u8, fields.next() orelse continue, std.mem.span(dev))) continue;
-                var reads: ?u64 = null;
-                var bytes: ?u64 = null;
-                while (fields.next()) |field| {
-                    if (std.mem.startsWith(u8, field, "rios=")) reads = try std.fmt.parseInt(u64, field[5..], 10);
-                    if (std.mem.startsWith(u8, field, "rbytes=")) bytes = try std.fmt.parseInt(u64, field[7..], 10);
-                }
-                return .{ .reads = reads orelse return error.MissingDeviceCounter, .bytes = bytes orelse return error.MissingDeviceCounter };
-            }
-            return error.MissingBenchmarkDevice;
-        }
-    };
+    const Device = @import("benchmark_device_io.zig").Device;
     const paired = concurrent and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COMPARE_CALLERS");
     const serial_modes: []const bool = if (paired) &.{ true, false } else &.{false};
     const compare = !concurrent or @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COMPARE_ADVICE");
