@@ -2079,7 +2079,7 @@ pub const SemanticStatusResolver = struct {
         };
         // A semantic retriever without `index` binds the table's only
         // eligible embedding index before anything reads the request.
-        const selected_body: ?[]u8 = if (index_selection.mentionsAuto(body)) try bindAutoSemanticIndex(alloc, a, indexes_json, body) else null;
+        const selected_body: ?[]u8 = if (try index_selection.mentionsAuto(a, body)) try bindAutoSemanticIndex(alloc, a, indexes_json, body) else null;
         const effective_body = selected_body orelse body;
         errdefer if (selected_body) |owned| alloc.free(owned);
         const aliases = @import("antfly_local_sources").api_index_metadata.aliases;
@@ -2121,6 +2121,7 @@ pub const SemanticStatusResolver = struct {
                 need.vector_len = vector.array.items.len;
             };
         };
+        if (need.vector_len != null) need.text = false;
         switch (try index_selection.choose(a, catalog.object, need)) {
             .index => |name| {
                 try index_selection.bindAuto(a, &query, name);
@@ -2128,7 +2129,7 @@ pub const SemanticStatusResolver = struct {
             },
             .none => return error.SemanticIndexRequired,
             .ambiguous => |names| {
-                query_request_diagnostics.recordIndexCandidates(names);
+                try query_request_diagnostics.recordIndexCandidates(names);
                 return error.AmbiguousSemanticIndex;
             },
         }

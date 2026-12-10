@@ -161,7 +161,7 @@ pub const Scorer = struct {
                     .number_string => |text| std.fmt.parseFloat(f64, text) catch 0,
                     else => 0,
                 };
-                break :blk if (std.math.isFinite(number)) number else 0;
+                break :blk if (std.math.isFinite(number)) std.math.clamp(number, -std.math.floatMax(f32), std.math.floatMax(f32)) else 0;
             },
         };
     }
@@ -173,24 +173,28 @@ pub const Scorer = struct {
 pub const NodeScoring = struct {
     arena: std.heap.ArenaAllocator,
     scorer: Scorer,
+    node_arena: std.heap.ArenaAllocator,
     seeds: std.StringHashMapUnmanaged(f64) = .empty,
 
     pub fn create(a: A, score_json: []const u8, seeds: anytype) !*NodeScoring {
         const self = try a.create(NodeScoring);
         errdefer a.destroy(self);
-        self.* = .{ .arena = .init(a), .scorer = undefined };
+        self.* = .{ .arena = .init(a), .node_arena = .init(a), .scorer = undefined };
         errdefer self.arena.deinit();
         const scratch = self.arena.allocator();
         const mode: Mode = if (score_json.len == 0) .path_cost else blk: {
-            const value = std.json.parseFromSliceLeaky(V, scratch, score_json, .{}) catch return error.InvalidQueryRequest;
+            const value = std.json.parseFromSliceLeaky(V, scratch, score_json, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidQueryRequest;
             break :blk try parse(scratch, value);
         };
         self.scorer = try Scorer.init(scratch, mode);
-        for (seeds) |seed| try self.seeds.put(scratch, seed.id, if (seed.score) |s| s else 0);
+        if (mode == .expression) for (seeds) |seed| {
+            if (seed.score) |score| try self.seeds.put(scratch, seed.id, score);
+        };
         return self;
     }
 
     pub fn destroy(self: *NodeScoring, a: A) void {
+        self.node_arena.deinit();
         self.arena.deinit();
         a.destroy(self);
     }
@@ -203,7 +207,8 @@ pub const NodeScoring = struct {
         const self: *NodeScoring = @ptrCast(@alignCast(@constCast(ctx)));
         const edges = node.path_edges orelse &.{};
         const path = node.path orelse &.{};
-        return self.scorer.score(self.arena.allocator(), .{
+        defer _ = self.node_arena.reset(.retain_capacity);
+        return self.scorer.score(self.node_arena.allocator(), .{
             .depth = node.depth,
             .path_cost = node.distance,
             .edge_weight = if (edges.len > 0) edges[edges.len - 1].weight else null,

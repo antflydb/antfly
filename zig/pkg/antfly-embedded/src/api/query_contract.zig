@@ -3139,7 +3139,7 @@ pub fn parseQueryRequestWithDeadline(
     defer if (bound) |value| value.deinit(alloc);
     // A catalog binds a semantic retriever's missing index; without one (no
     // resolver, or Lite) the request must name it.
-    if (@import("index_selection.zig").mentionsAuto(if (bound) |value| value.body else body)) return error.SemanticIndexRequired;
+    if (try @import("index_selection.zig").mentionsAuto(alloc, if (bound) |value| value.body else body)) return error.SemanticIndexRequired;
     var owned = try parseQueryRequestWithDeadlineCore(alloc, semantic_resolver, table_name, if (bound) |value| value.body else body, execution_deadline_ns);
     errdefer owned.deinit(alloc);
     const effective_body = if (bound) |value| value.body else body;
@@ -12033,8 +12033,8 @@ fn parseGraphRetrieversAlloc(alloc: std.mem.Allocator, body: []const u8) !struct
     if (retrievers != .object or retrievers.object.count() == 0 or retrievers.object.count() > max_graph_retrievers) return error.InvalidQueryRequest;
     var out = std.ArrayListUnmanaged(db_mod.types.NamedGraphRetriever).empty;
     errdefer {
-        freeNamedGraphRetrievers(alloc, out.items);
-        if (out.items.len == 0) out.deinit(alloc);
+        for (out.items) |item| freeNamedGraphRetriever(alloc, item);
+        out.deinit(alloc);
     }
     var it = retrievers.object.iterator();
     while (it.next()) |entry| {
@@ -12077,13 +12077,15 @@ fn parseGraphRetrieversAlloc(alloc: std.mem.Allocator, body: []const u8) !struct
 }
 
 fn freeNamedGraphRetrievers(alloc: std.mem.Allocator, items: []const db_mod.types.NamedGraphRetriever) void {
-    for (items) |item| {
-        alloc.free(item.name);
-        alloc.free(item.start_set);
-        if (item.score_json.len > 0) alloc.free(item.score_json);
-        freeGraphQuery(alloc, item.query);
-    }
+    for (items) |item| freeNamedGraphRetriever(alloc, item);
     if (items.len > 0) alloc.free(items);
+}
+
+fn freeNamedGraphRetriever(alloc: std.mem.Allocator, item: db_mod.types.NamedGraphRetriever) void {
+    alloc.free(item.name);
+    alloc.free(item.start_set);
+    if (item.score_json.len > 0) alloc.free(item.score_json);
+    freeGraphQuery(alloc, item.query);
 }
 
 /// Parses `_full_text_queries`: named text lists, each with an optional
