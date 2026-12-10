@@ -2352,10 +2352,12 @@ fn checkAmbiguousTextIndex(alloc: std.mem.Allocator, table: *const metadata_tabl
     defer parsed.deinit();
     var names = std.ArrayListUnmanaged([]const u8).empty;
     defer names.deinit(alloc);
-    if (parsed.value == .object) for (parsed.value.object.keys(), parsed.value.object.values()) |name, config| {
-        if (name.len == 0 or name[0] == '_') continue;
+    if (parsed.value != .object) return;
+    const protected = parsed.value.object.contains("_privacy");
+    for (parsed.value.object.keys(), parsed.value.object.values()) |name, config| {
+        if (!@import("antfly_local_sources").api_index_selection.isCandidateName(name, protected)) continue;
         if (inferIndexType(name, config) == .full_text) try names.append(alloc, name);
-    };
+    }
     if (names.items.len < 2) return;
     try @import("query_request_diagnostics.zig").recordIndexCandidates(names.items);
     return error.AmbiguousTextIndex;

@@ -38,8 +38,8 @@ class EnrichmentContextQuery:
     `limit` (at most 1000) is then the member count, and paging (`offset`, `search_after`, `search_before`), `count`,
     `aggregations`, and a top-N `order_by` are rejected. Distributed tables refuse query text embedded at query time (a
     semantic retriever's `text`, or `semantic_search`; data servers have no query embedder); bind a precomputed vector
-    instead. A semantic retriever must name its `index` here. `text` with `text_field` and `vector` with `vector_index`
-    are v0.4 aliases for a single text or vector retriever.
+    instead. Omit `index` to select the only eligible embeddings index. `text` with `text_field` and `vector` with
+    `vector_index` are v0.4 aliases for a single text or vector retriever.
 
         Attributes:
             table (str | Unset): Table queried; omitted means the enrichment's own table.

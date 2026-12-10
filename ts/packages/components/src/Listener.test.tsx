@@ -27,6 +27,15 @@ const TestWrapper = ({ children }: { children: React.ReactNode }) => {
 };
 
 describe("Listener", () => {
+  it("keeps dotted index names distinct from escaped retriever labels", () => {
+    const indexes = ["body.v2", "body%2Ev2"];
+    const request = stageQuery({ semantic: { query: "needle", indexes } });
+    expect(request?.retrievers).toEqual({
+      "body%2Ev2": { semantic: { index: "body.v2", text: "needle" } },
+      "body%252Ev2": { semantic: { index: "body%2Ev2", text: "needle" } },
+    });
+  });
+
   it("retains semantic index names that are also JavaScript object properties", () => {
     const request = stageQuery({ semantic: { query: "needle", indexes: ["__proto__"] } });
     expect(Object.keys(request.retrievers as object)).toEqual(["__proto__"]);

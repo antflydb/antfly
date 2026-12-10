@@ -107,7 +107,11 @@ export function stageQuery(parts: {
   if (text) {
     const indexes = parts.semantic?.indexes ?? [];
     if (indexes.length === 0) retrievers.semantic = { semantic: { text } };
-    for (const index of indexes) retrievers[index] = { semantic: { index, text } };
+    // Retriever labels are path components. Index names may contain literal dots.
+    for (const index of indexes) {
+      const label = index.replaceAll("%", "%25").replaceAll(".", "%2E");
+      retrievers[label] = { semantic: { index, text } };
+    }
   }
   // `match_all` constrains nothing; as a list it would only add an arbitrary
   // constant-score order to the fusion.

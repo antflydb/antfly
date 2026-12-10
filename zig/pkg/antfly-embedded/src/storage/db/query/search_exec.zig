@@ -26049,6 +26049,7 @@ fn textQueryToSearchQueryWithValues(
     values: ?*ValueExecution,
 ) anyerror!search_mod.SearchQuery {
     if (try expandUnfedAllAlloc(alloc, text_query, runtime_schema)) |expanded| {
+        defer alloc.free(expanded.bool_query.should);
         expanding_all = true;
         defer expanding_all = false;
         return textQueryToSearchQueryWithValues(alloc, expanded, text_analysis, runtime_schema, values);
@@ -26244,22 +26245,19 @@ fn expandUnfedAllAlloc(alloc: Allocator, query: types.TextQuery, runtime_schema:
     if (!std.mem.eql(u8, field, "_all")) return null;
     const schema = runtime_schema orelse return null;
     if (!allFieldUnfed(schema)) return null;
-    var clauses: std.ArrayListUnmanaged(types.TextQuery) = .empty;
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer names.deinit(alloc);
     for (schema.full_text_documents) |document| for (document.fields) |text_field| {
         // Roots only: companions (`.keyword`, `._2gram`, ...) never join `_all`.
         if (!std.mem.eql(u8, text_field.emitted_name, text_field.path)) continue;
         if (std.mem.eql(u8, text_field.emitted_name, "_all") or std.mem.eql(u8, text_field.analyzer, "keyword")) continue;
-        const duplicate = for (clauses.items) |prior| {
-            if (std.mem.eql(u8, textQueryField(prior), text_field.emitted_name)) break true;
-        } else false;
-        if (!duplicate) try clauses.append(alloc, withField(query, text_field.emitted_name));
+        try names.put(alloc, text_field.emitted_name, {});
     };
-    if (clauses.items.len == 0) {
-        clauses.deinit(alloc);
-        return null;
-    }
-    try clauses.append(alloc, withField(query, "_all"));
-    return .{ .bool_query = .{ .should = try clauses.toOwnedSlice(alloc), .min_should = 1, .boost = textQueryBoost(query) } };
+    if (names.count() == 0) return null;
+    const clauses = try alloc.alloc(types.TextQuery, names.count() + 1);
+    for (names.keys(), clauses[0..names.count()]) |name, *clause| clause.* = withField(query, name);
+    clauses[names.count()] = withField(query, "_all");
+    return .{ .bool_query = .{ .should = clauses, .min_should = 1, .boost = textQueryBoost(query) } };
 }
 
 /// True when nothing in a declared schema writes into `_all` (see the
@@ -26274,13 +26272,6 @@ fn allFieldUnfed(schema: runtime_schema_mod.TableSchema) bool {
         for (document.dynamic_rules) |rule| for (rule.variants) |variant| if (variant.include_in_all) return false;
     }
     return true;
-}
-
-fn textQueryField(query: types.TextQuery) []const u8 {
-    return switch (query) {
-        inline .match, .match_phrase, .prefix, .term, .fuzzy, .phrase, .multi_phrase, .wildcard, .regexp => |leaf| leaf.field,
-        else => "",
-    };
 }
 
 fn textQueryBoost(query: types.TextQuery) f32 {
@@ -26349,6 +26340,7 @@ fn lowerQueryStringClause(
 
     // Expand before pruning so each field's clause is pruned by its own analysis.
     if (try expandUnfedAllAlloc(alloc, query, runtime_schema)) |expanded| {
+        defer alloc.free(expanded.bool_query.should);
         expanding_all = true;
         defer expanding_all = false;
         return lowerQueryStringClause(alloc, expanded, text_analysis, runtime_schema);
@@ -28319,7 +28311,10 @@ test "text on _all searches declared text fields when the schema feeds _all noth
         .{ .path = "title", .emitted_name = "title", .analyzer = "standard" },
         .{ .path = "sku", .emitted_name = "sku", .analyzer = "keyword" },
     };
-    const documents = [_]runtime_schema_mod.FullTextDocument{.{ .name = "doc", .fields = &fields }};
+    const documents = [_]runtime_schema_mod.FullTextDocument{
+        .{ .name = "doc", .fields = &fields },
+        .{ .name = "other", .fields = fields[0..1] },
+    };
     const declared: runtime_schema_mod.TableSchema = .{ .full_text_documents = &documents };
     const query: types.TextQuery = .{ .match = .{ .field = "_all", .text = "computer", .boost = 2 } };
 

@@ -433,8 +433,7 @@ def sync_detailed(
       \"table\": \"articles\",
       \"retrievers\": {
         \"meaning\": {\"semantic\": {\"index\": \"title_body_embedding\", \"text\": \"artificial
-    intelligence
-    applications\"}}
+    intelligence applications\"}}
       },
       \"limit\": 20
     }
@@ -575,8 +574,7 @@ def sync(
       \"table\": \"articles\",
       \"retrievers\": {
         \"meaning\": {\"semantic\": {\"index\": \"title_body_embedding\", \"text\": \"artificial
-    intelligence
-    applications\"}}
+    intelligence applications\"}}
       },
       \"limit\": 20
     }
@@ -711,8 +709,7 @@ async def asyncio_detailed(
       \"table\": \"articles\",
       \"retrievers\": {
         \"meaning\": {\"semantic\": {\"index\": \"title_body_embedding\", \"text\": \"artificial
-    intelligence
-    applications\"}}
+    intelligence applications\"}}
       },
       \"limit\": 20
     }
@@ -851,8 +848,7 @@ async def asyncio(
       \"table\": \"articles\",
       \"retrievers\": {
         \"meaning\": {\"semantic\": {\"index\": \"title_body_embedding\", \"text\": \"artificial
-    intelligence
-    applications\"}}
+    intelligence applications\"}}
       },
       \"limit\": 20
     }

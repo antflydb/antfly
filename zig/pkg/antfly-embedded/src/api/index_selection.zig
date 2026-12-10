@@ -25,8 +25,8 @@ const A = std.mem.Allocator;
 const V = std.json.Value;
 
 /// Lowering's index name for a semantic retriever without one. Index names
-/// cannot start with `$`, so it never collides with a real index.
-pub const auto_index = "$auto";
+/// cannot contain `/`, so it never collides with a real index.
+pub const auto_index = "$auto/index";
 
 pub const Need = struct {
     /// Query text the index must embed at query time.
@@ -41,6 +41,13 @@ pub const Choice = union(enum) {
     ambiguous: []const []const u8,
 };
 
+/// Catalog control entries and policy-managed physical indexes are hidden
+/// from implicit selection. Ordinary index names may begin with an underscore.
+pub fn isCandidateName(name: []const u8, protected: bool) bool {
+    return name.len > 0 and !@import("../system_catalog/index_metadata.zig").isReservedEntry(name) and
+        !(protected and std.mem.startsWith(u8, name, "_privacy_"));
+}
+
 /// Eligible indexes, in catalog order: embeddings indexes that can embed
 /// text at query time (an `embedder` and not external, the same rule the
 /// managed embedder applies) for `text`; dense indexes of
@@ -49,10 +56,11 @@ pub const Choice = union(enum) {
 pub fn choose(a: A, indexes: std.json.ObjectMap, need: Need) !Choice {
     var dense = std.ArrayListUnmanaged([]const u8).empty;
     var sparse = std.ArrayListUnmanaged([]const u8).empty;
+    const protected = indexes.contains("_privacy");
     var it = indexes.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
-        if (name.len == 0 or name[0] == '_') continue;
+        if (!isCandidateName(name, protected)) continue;
         const config = entry.value_ptr.*;
         if (config != .object) continue;
         const kind = config.object.get("type") orelse continue;
@@ -144,7 +152,8 @@ pub const Binding = union(enum) {
 pub fn bindRequest(alloc: A, scratch: A, indexes_json: []const u8, body: []const u8) !Binding {
     const catalog = try std.json.parseFromSliceLeaky(V, scratch, indexes_json, .{});
     if (catalog != .object) return error.InvalidTableIndexMetadata;
-    var query = try std.json.parseFromSliceLeaky(V, scratch, body, .{ .allocate = .alloc_always });
+    // Rebinding index names must preserve exact decimal operands elsewhere in the request.
+    var query = try std.json.parseFromSliceLeaky(V, scratch, body, .{ .parse_numbers = false });
     if (query != .object) return error.InvalidQueryRequest;
     var need: Need = .{};
     if (query.object.get("semantic_search")) |text| need.text = text == .string and text.string.len > 0;
@@ -182,14 +191,15 @@ test "api query contract semantic index selection binds the only eligible index"
     defer arena.deinit();
     const a = arena.allocator();
     const catalog = try std.json.parseFromSliceLeaky(V, a,
-        \\{"full_text_index_v0":{"type":"full_text"},"_index_aliases":{},
-        \\ "body_emb":{"type":"embeddings","dimension":3,"embedder":{"provider":"antfly","model":"m"}},
+        \\{"full_text_index_v0":{"type":"full_text"},"_index_aliases":{"type":"embeddings","embedder":{}},
+        \\ "_privacy":{},"_privacy_physical":{"type":"embeddings","embedder":{}},
+        \\ "_body_emb":{"type":"embeddings","dimension":3,"embedder":{"provider":"antfly","model":"m"}},
         \\ "raw":{"type":"embeddings","dimension":5},
         \\ "ext":{"type":"embeddings","external":true,"dimension":2},
         \\ "splade":{"type":"embeddings","sparse":true,"embedder":{}}}
     , .{});
     // Text: the external index cannot embed it; dense beats sparse.
-    try std.testing.expectEqualStrings("body_emb", (try choose(a, catalog.object, .{ .text = true })).index);
+    try std.testing.expectEqualStrings("_body_emb", (try choose(a, catalog.object, .{ .text = true })).index);
     // Vector: matched by dimension, external allowed.
     try std.testing.expectEqualStrings("ext", (try choose(a, catalog.object, .{ .vector_len = 2 })).index);
     try std.testing.expect(try choose(a, catalog.object, .{ .vector_len = 7 }) == .none);
@@ -203,9 +213,10 @@ test "api query contract semantic index selection binds the only eligible index"
     try std.testing.expectEqual(@as(usize, 2), ambiguous.ambiguous.len);
 
     var body = try std.json.parseFromSliceLeaky(V, a,
-        \\{"indexes":["$auto"],"semantic_search":"$auto","embeddings":{"$auto":[1,0]},"graph_queries":{"g":{"traverse":{"start":{"result_ref":"$aknn_results.$auto"}}}}}
+        \\{"indexes":["$auto/index"],"semantic_search":"$auto","embeddings":{"$auto/index":[1,0]},"graph_queries":{"g":{"traverse":{"start":{"result_ref":"$aknn_results.$auto/index"}}}}}
     , .{});
     try std.testing.expect(!try mentionsAuto(a, "{\"fields\":[\"$auto\"]}"));
+    try std.testing.expect(!try mentionsAuto(a, "{\"indexes\":[\"$auto\"]}"));
     try body.object.put(a, "table", .{ .string = "logs.$auto" });
     try bindAuto(a, &body, "body_emb");
     try std.testing.expectEqualStrings("body_emb", body.object.get("indexes").?.array.items[0].string);
@@ -214,4 +225,17 @@ test "api query contract semantic index selection binds the only eligible index"
     try std.testing.expectEqualStrings("$auto", body.object.get("semantic_search").?.string);
     try std.testing.expect(body.object.get("embeddings").?.object.contains("body_emb"));
     try std.testing.expectEqualStrings("$aknn_results.body_emb", body.object.get("graph_queries").?.object.get("g").?.object.get("traverse").?.object.get("start").?.object.get("result_ref").?.string);
+}
+
+test "binding an inferred index preserves the precision of unrelated predicates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const binding = try bindRequest(std.testing.allocator, arena.allocator(),
+        \\{"emb":{"type":"embeddings","dimension":2}}
+    ,
+        \\{"indexes":["$auto/index"],"embeddings":{"$auto/index":[1,0]},"query":{"field":"price","equals":1.12345678901234567890123456}}
+    );
+    const body = binding.body;
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "1.12345678901234567890123456") != null);
 }
