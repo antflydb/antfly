@@ -803,6 +803,93 @@ fn strictDenseF32CudaLoadPlan(man: manifest_mod.ModelManifest, encoded: usize, p
     return .{ .peak = .{ .host_weight_bytes = host, .backend_weight_bytes = device }, .resident = .{ .backend_weight_bytes = device } };
 }
 
+const GlideCudaWeightInventory = struct {
+    // Cover the readout head, device flag and small ownership tables.
+    const margin = 64 * 1024 * 1024;
+    // Bounded parser allocations, name maps and source ownership metadata.
+    const max_header_bytes = 2 * 1024 * 1024;
+    const max_tensors = 8192;
+    device: usize = margin,
+    largest_staging: usize = 0,
+    largest_mapped_import: usize = 0,
+    all_mapped: bool = c_file.supports_posix_file_advice,
+
+    fn add(self: *@This(), reader: *const safetensors_format.MMapReader, name: []const u8) !bool {
+        const weight = reader.header.tensors.get(name) orelse return error.TensorNotFound;
+        if (weight.encoding != .dense) return false;
+        const dtype = @import("cuda_weights.zig").glidePackedDestination(name, weight.shape.len, weight.dtype) orelse return false;
+        // Validates the shape, bounds and encoded extent without touching the payload.
+        const raw = try reader.rawTensorBytes(name);
+        const bytes = raw.len;
+        self.all_mapped = self.all_mapped and reader.mmap_region != null and @intFromPtr(raw.ptr) % 2 == 0;
+        if (bytes == 0) return false;
+        const vector = dtype == .f32;
+        const projection = dtype == .f16;
+        // Packed vectors retain both their BF16 source and widened F32 slot.
+        const device_bytes = if (vector) try std.math.mul(usize, bytes, 3) else bytes;
+        const alignment = @import("../ops/cuda/buffer.zig").DeviceBuffer.allocation_alignment;
+        self.device = try std.math.add(usize, self.device, try std.math.add(usize, device_bytes, alignment - 1));
+        // An ordinary (unpacked) upload converts a single weight at a time.
+        const staging = try std.math.mul(usize, bytes, @as(usize, if (projection) 1 else if (vector) 2 else 0));
+        self.largest_staging = @max(self.largest_staging, staging);
+        // The ordinary upload may need a whole source projection and its host
+        // conversion; direct matrix copies retire source PTEs per DMA window.
+        const window = @import("../ops/cuda/cuda_compute.zig").mapped_weight_upload_chunk_bytes;
+        const source = if (projection or vector) bytes else @min(bytes, window);
+        self.largest_mapped_import = @max(self.largest_mapped_import, try std.math.add(usize, source, staging));
+        return true;
+    }
+};
+
+/// The 27B CUDA uploader keeps BF16 matrices at two bytes per element and
+/// widens vectors. The bound covers both packed and per-tensor upload paths.
+fn glideDecoderCudaLoadPlan(man: manifest_mod.ModelManifest, encoded: usize) !?ModelLoadAdmissionPlan {
+    if (!man.glide_midloop or man.glide_unsupported or man.nativeCompanion() != .none or
+        @import("antfly_platform").env.getenvBool("ANTFLY_GLIDE_CUDA_FP32")) return null;
+    var inventory: GlideCudaWeightInventory = .{};
+    switch (man.nativeWeightArtifactKind() orelse return null) {
+        .safetensors => {
+            var reader = try safetensors_format.MMapReader.openFileAbsolute(man.allocator, man.safetensors_path.?);
+            defer reader.deinit();
+            if (reader.mmap_region) |*region| region.preserveFileCacheOnDeinit();
+            if (reader.header.tensors.count() == 0 or reader.header.tensors.count() > GlideCudaWeightInventory.max_tensors or
+                reader.data_offset > GlideCudaWeightInventory.max_header_bytes) return null;
+            var names = reader.header.tensors.keyIterator();
+            while (names.next()) |name| if (!try inventory.add(&reader, name.*)) return null;
+        },
+        .sharded_safetensors => {
+            const shards = try safetensors_format.ShardedReader.initAbsolute(man.allocator, man.safetensors_index_path.?);
+            defer shards.deinit();
+            if (shards.index.weight_map.count() == 0 or shards.index.weight_map.count() > GlideCudaWeightInventory.max_tensors) return null;
+            var header_bytes = try c_file.fileSize(man.allocator, man.safetensors_index_path.?);
+            if (header_bytes > GlideCudaWeightInventory.max_header_bytes) return null;
+            var names = shards.index.weight_map.keyIterator();
+            while (names.next()) |name| {
+                const prior = shards.readers.count();
+                const weight = try shards.findTensorMeta(name.*);
+                if (shards.readers.count() != prior) {
+                    header_bytes = try std.math.add(u64, header_bytes, weight.reader.data_offset);
+                    if (header_bytes > GlideCudaWeightInventory.max_header_bytes) return null;
+                }
+                if (weight.reader.mmap_region) |*region| region.preserveFileCacheOnDeinit();
+                if (!try inventory.add(weight.reader, name.*)) return null;
+            }
+        },
+        else => return null,
+    }
+    const source = if (inventory.all_mapped) inventory.largest_mapped_import else try std.math.add(usize, encoded, inventory.largest_staging);
+    const host = try std.math.add(usize, source, GlideCudaWeightInventory.margin);
+    return .{
+        .peak = .{ .host_weight_bytes = host, .backend_weight_bytes = inventory.device },
+        .resident = .{ .host_weight_bytes = GlideCudaWeightInventory.margin, .backend_weight_bytes = inventory.device },
+        .limit_floor = .{
+            .host_limit_bytes = host,
+            .backend_limit_bytes = inventory.device,
+            .combined_limit_bytes = try std.math.add(usize, host, inventory.device),
+        },
+    };
+}
+
 pub fn estimateBaseModelLoadAdmission(
     model_path: []const u8,
     man: manifest_mod.ModelManifest,
@@ -896,6 +983,7 @@ pub fn estimateBaseModelLoadAdmission(
     }
     if (!manifestHasNativeAssets(man)) return onnxModelLoadAdmission(weights, backend_runtime);
     if (backend_runtime.backend == .pjrt) return pjrtArtifactLoadAdmission(man, backend_runtime.pjrt_memory_policy);
+    if (backend_runtime.backend == .cuda) if (try glideDecoderCudaLoadPlan(man, weights)) |plan| return plan;
     if (backend_runtime.backend == .metal) {
         if (!laya_packed) {
             if (try session_factory.layaResidentLoadAmounts(man, weights)) |resident| {
@@ -971,6 +1059,31 @@ test "strict F32 CUDA footprint authenticates every dtype extent and checked dim
             else => unreachable,
         }
     }
+}
+
+test "GLiDE CUDA admission counts merged F16 projections with BF16 vectors and import staging" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const header =
+        \\{"model.language_model.layers.0.mlp.up_proj.weight":{"dtype":"F16","shape":[2,4],"data_offsets":[0,16]},"norm":{"dtype":"BF16","shape":[2],"data_offsets":[16,20]}}
+    ;
+    const header_bytes = comptime std.mem.alignForward(usize, header.len, 8);
+    var raw: [8 + header_bytes + 20]u8 = @splat(0);
+    std.mem.writeInt(u64, raw[0..8], header_bytes, .little);
+    @memset(raw[8..][0..header_bytes], ' ');
+    @memcpy(raw[8..][0..header.len], header);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.safetensors", .data = &raw });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "model.safetensors", a);
+    defer a.free(path);
+    var man = manifest_mod.ModelManifest{ .allocator = a, .safetensors_path = path, .glide_midloop = true };
+    const plan = (try glideDecoderCudaLoadPlan(man, raw.len)).?;
+    try std.testing.expectEqual(GlideCudaWeightInventory.margin + 16 + 3 * 4 + 2 * 255, plan.peak.backend_weight_bytes);
+    const peak_host = if (c_file.supports_posix_file_advice) 32 else raw.len + 16;
+    try std.testing.expectEqual(GlideCudaWeightInventory.margin + peak_host, plan.peak.host_weight_bytes);
+    try std.testing.expectEqual(plan.peak.backend_weight_bytes, plan.resident.backend_weight_bytes);
+    man.glide_unsupported = true;
+    try std.testing.expect((try glideDecoderCudaLoadPlan(man, raw.len)) == null);
 }
 
 test "strict F32 load plan uses parsed dense span upload policy and preserves unknown representation fallback" {

@@ -27,7 +27,12 @@ pub const scoring = @import("embedding.zig");
 const V = std.json.Value;
 const A = std.mem.Allocator;
 pub const Kind = enum { choice, multi_choice, score, predicate };
-pub const Item = struct { input: []const u8, id: ?[]const u8 = null };
+pub const Item = struct {
+    input: []const u8,
+    id: ?[]const u8 = null,
+    /// Validated inline image payloads, in their original order.
+    images: []const evidence.InlineImage = &.{},
+};
 pub const Policy = struct {
     kind: Kind,
     options: scoring.Options,
@@ -305,6 +310,54 @@ pub fn parse(a: A, bytes: []const u8) !Request {
 /// Shared parsed-envelope entrypoint avoids reparsing when a route selects
 /// trained or generated execution from the same authenticated request.
 pub fn parseValue(a: A, value: V) !Request {
+    return parseValueImpl(a, value, false);
+}
+
+const max_item_evidence_bytes = 1024 * 1024;
+const max_expanded_evidence_bytes = 16 * max_item_evidence_bytes;
+
+fn readItem(a: A, value: V, allow_images: bool, serialized_bytes: *usize) !Item {
+    if (!allow_images or value != .array) {
+        const input = try text(value);
+        if (input.len > max_item_evidence_bytes) return error.DecideRequestLimitExceeded;
+        serialized_bytes.* = input.len;
+        return .{ .input = input };
+    }
+    const source = try evidence.Input.fromJson(value);
+    const count = source.imageCount();
+    if (count == 0) return error.UnsupportedInferenceFeature;
+    if (count > 8) return error.DecideRequestLimitExceeded;
+    serialized_bytes.* = try source.byteSize(a);
+    if (serialized_bytes.* > max_item_evidence_bytes) return error.DecideRequestLimitExceeded;
+    const images = try a.alloc(evidence.InlineImage, count);
+    var next: usize = 0;
+    var parts: std.ArrayList([]const u8) = .empty;
+    defer parts.deinit(a);
+    for (source.messages) |message| {
+        const content = message.object.get("content").?;
+        if (content == .string) {
+            try parts.append(a, content.string);
+            continue;
+        }
+        for (content.array.items) |part| {
+            if (std.mem.eql(u8, part.object.get("type").?.string, "input_text")) {
+                try parts.append(a, part.object.get("text").?.string);
+            } else {
+                if (part.object.get("detail")) |detail| if (!std.mem.eql(u8, detail.string, "auto")) return error.UnsupportedInferenceFeature;
+                images[next] = try evidence.inlineImage(part.object.get("image_url").?.string);
+                next += 1;
+            }
+        }
+    }
+    return .{ .input = try std.mem.join(a, "\n", parts.items), .images = images };
+}
+
+/// Typed runtime parser. Only the GLiDE execution route consumes image evidence.
+pub fn parseValueWithImageEvidence(a: A, value: V) !Request {
+    return parseValueImpl(a, value, true);
+}
+
+fn parseValueImpl(a: A, value: V, allow_images: bool) !Request {
     const root = try object(value);
     try keys(root, &.{ "model", "model_identity", "input", "inputs", "questions", "embedding_options", "long_document", "context_version", "contexts" });
     const model = try text(root.get("model") orelse return error.InvalidDecideRequest);
@@ -324,6 +377,7 @@ pub fn parseValue(a: A, value: V) !Request {
         break :blk &.{};
     };
     var expanded_bytes: usize = 0;
+    var item_bytes: usize = 0;
     const items = if (batched) blk: {
         const raw = root.get("inputs").?;
         if (raw != .array or raw.array.items.len == 0 or raw.array.items.len > 128) return error.DecideRequestLimitExceeded;
@@ -331,20 +385,20 @@ pub fn parseValue(a: A, value: V) !Request {
         for (raw.array.items, out) |entry, *item| {
             const fields = try object(entry);
             try keys(fields, &.{ "id", "input", "context_index" });
-            item.* = .{ .input = try text(fields.get("input") orelse return error.InvalidDecideRequest), .id = if (fields.get("id")) |id| try text(id) else null };
+            item.* = try readItem(a, fields.get("input") orelse return error.InvalidDecideRequest, allow_images, &item_bytes);
+            item.id = if (fields.get("id")) |id| try text(id) else null;
             if (fields.get("context_index")) |index| {
                 if (!root.contains("context_version") or index != .integer or index.integer < 0 or index.integer >= contexts.len) return error.InvalidDecideRequest;
                 const source = contexts[@intCast(index.integer)].string;
-                const size = source.len + 1 + item.input.len;
-                if (size > 1024 * 1024 or size > 16 * 1024 * 1024 - expanded_bytes) return error.DecideRequestLimitExceeded;
+                item_bytes += source.len + 1;
+                if (item_bytes > max_item_evidence_bytes or item_bytes > max_expanded_evidence_bytes - expanded_bytes) return error.DecideRequestLimitExceeded;
                 item.input = try std.fmt.allocPrint(a, "{s}\n{s}", .{ source, item.input });
             }
-            if (item.input.len > 16 * 1024 * 1024 - expanded_bytes) return error.DecideRequestLimitExceeded;
-            expanded_bytes += item.input.len;
+            if (item_bytes > max_expanded_evidence_bytes - expanded_bytes) return error.DecideRequestLimitExceeded;
+            expanded_bytes += item_bytes;
         }
         break :blk out;
-    } else try a.dupe(Item, &.{.{ .input = try text(root.get("input").?) }});
-    for (items) |item| if (item.input.len > 1024 * 1024) return error.DecideRequestLimitExceeded;
+    } else try a.dupe(Item, &.{try readItem(a, root.get("input").?, allow_images, &item_bytes)});
     var defaults = std.json.ObjectMap{};
     if (root.get("embedding_options")) |options| {
         defaults = try object(options);
@@ -431,7 +485,8 @@ pub fn parseValue(a: A, value: V) !Request {
     try inner.put(a, "state", str(items[0].input));
     try inner.put(a, "questions", .{ .object = lowered });
     const serialized = try std.json.Stringify.valueAlloc(a, V{ .object = inner }, .{});
-    return .{ .inner = try legacy.parse(a, serialized), .items = items, .policies = policies, .batched = batched };
+    const validated = try legacy.parseWithImageEvidence(a, serialized, items[0].images.len > 0);
+    return .{ .inner = validated, .items = items, .policies = policies, .batched = batched };
 }
 
 pub fn extractionValue(a: A, request: Request, contract: legacy.ExecutionContract) !legacy.ExtractionValue {
@@ -699,4 +754,47 @@ test "decisions native batches reject message evidence after the public hosted s
     try std.testing.expectError(error.InvalidDecideRequest, parse(arena.allocator(),
         \\{"model":"native","inputs":[{"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.org/a.png"}]}]}],"questions":[{"name":"safe","type":"predicate","instructions":"Safe?"}]}
     ));
+}
+
+test "native GLiDE image evidence retains ordered images and text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const value = try std.json.parseFromSliceLeaky(V, a,
+        \\{"model":"glide","inputs":[{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"input_text","text":"first line"},{"type":"input_image","image_url":"data:image/png;base64,AQ=="},{"type":"input_text","text":"second line"}]}]},{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AQ=="}]}]}],"questions":[{"name":"are_red","type":"predicate","instructions":"Are both images red?"}]}
+    , .{});
+    const parsed = try parseValueWithImageEvidence(a, value);
+    try std.testing.expectEqualStrings("first line\nsecond line", parsed.items[0].input);
+    try std.testing.expectEqual(2, parsed.items[0].images.len);
+    try std.testing.expectEqualStrings("image/png", parsed.items[0].images[0].mime);
+    try std.testing.expectEqualStrings("AA==", parsed.items[0].images[0].encoded);
+    try std.testing.expectEqualStrings("AQ==", parsed.items[0].images[1].encoded);
+    try std.testing.expectEqualStrings("", parsed.items[1].input);
+    try std.testing.expectError(error.InvalidDecideRequest, parseValue(a, value));
+}
+
+test "native GLiDE charges serialized image messages and repeated shared context" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var request = try std.json.parseFromSliceLeaky(V, a,
+        \\{"model":"glide","context_version":1,"contexts":["x"],"inputs":[{"context_index":0,"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]}],"questions":[{"name":"red","type":"predicate","instructions":"Red?"}]}
+    , .{});
+    const entries = &request.object.getPtr("inputs").?.array;
+    const item = entries.items[0];
+    const msg = try evidence.Input.fromJson(item.object.get("input").?);
+    const size = try msg.byteSize(a);
+    const context = try a.alloc(u8, max_item_evidence_bytes - size);
+    @memset(context, 'x');
+    const source = &request.object.getPtr("contexts").?.array.items[0];
+    source.* = str(context);
+    try std.testing.expectError(error.DecideRequestLimitExceeded, parseValueWithImageEvidence(a, request));
+    source.* = str(context[1..]);
+    const one = try parseValueWithImageEvidence(a, request);
+    try std.testing.expectEqual(context.len, one.items[0].input.len);
+    for (1..16) |_| try entries.append(item);
+    var extra = std.json.ObjectMap{};
+    try extra.put(a, "input", str("x"));
+    try entries.append(.{ .object = extra });
+    try std.testing.expectError(error.DecideRequestLimitExceeded, parseValueWithImageEvidence(a, request));
 }

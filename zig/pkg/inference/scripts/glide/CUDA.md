@@ -1,15 +1,19 @@
 # GLiDE CUDA qualification
 
-The CUDA implementation supports the text decision paths of
-`fastino/GLiDE-0.4B`, `fastino/GLiDE-0.8B`, and `fastino/GLiDE-2B`.
-Decoder kernels require compute capability 8.0 or newer. Vision, loop
-checkpoints, and NVFP4 checkpoints are outside this implementation.
+The CUDA decision runtime supports the ModernBERT encoder and Qwen3.5 hybrid
+decoder checkpoints described below. Decoder kernels require compute capability
+8.0 or newer. For the BF16 `fastino/GLiDE-27B` revision
+`061c7d4312670f98261c007f5fd24851a64124dc`, native execution runs the
+parameter-free Euler recurrence declared in the decision sidecar. Each of the
+64 decoder layers runs once, and layers 24–35 and 36–47 each run a second time.
+After each pass over a block, its input is interpolated halfway toward the
+block output. Each question uses the checkpoint's 255-way decision readout.
 
 ## Execution
 
 The 0.4B encoder packs real tokens, applies ModernBERT CUDA attention per row,
 and prunes the final output projection and MLP to the readout rows.
-The 0.8B and 2B decoders pack
+The 0.8B, 2B and 27B decoders pack
 real tokens, preserve bidirectional full attention and causal DeltaNet
 recurrence, reset recurrent state between input rows, and prune the final
 layer to the readout queries. Projections use F16 weights and operands with
@@ -36,8 +40,9 @@ and output overlap is rejected before work begins.
 Decoder feed-forward layers use at most 4,096 rows of temporary storage.
 Gate and up projections share one input conversion, and SiLU/multiply writes
 F16 directly at the down-projection input boundary. Residuals remain F32.
-For 256–16,384 packed tokens, the four DeltaNet input projections also share
-one F16 input conversion; their weight matrices and GEMMs remain separate.
+The four DeltaNet input projections share one F16 input conversion for up to
+16,384 packed tokens on the 27B decoder and from 256 to 16,384 on the smaller
+decoders. Each projection retains its own GEMM and weight matrix.
 The encoder also tiles its GeGLU projections at 1,024 rows. Idle temporary
 buffers are reused for repeated input geometry and retired when geometry
 changes, so varied prompt lengths do not accumulate old working sets.
@@ -53,19 +58,99 @@ Diagnostic switches, scoped to GLiDE:
 - `ANTFLY_GLIDE_CUDA_DISABLE_SHARED_PROJECTIONS=1`: stage each DeltaNet input projection separately.
 - `ANTFLY_GLIDE_CUDA_RETAIN_SHAPES=1`: retain temporary buffers across input geometries.
 
+### Grouped DeltaNet on GB10
+
+The 27B decoder shares each normalized Q/K head across three V heads. Each
+V head has independent gates, state and outputs. The 32-token tensor-core
+implementation reads the grouped Q/K planes directly. Short prompts use the
+FP32 recurrent scan; the grouped chunk route starts at 256 tokens.
+
+An isolated CUDA-event comparison on GB10 measured the two chunk kernels
+against the exact CUDA recurrent scan. Both used the same normalized inputs
+and cached gates, five warmups and ten measured iterations. The measurements
+exclude convolution, output normalization and model projections.
+
+| Tokens | Chunk prepare + scan (ms) | Exact scan (ms) |
+| ---: | ---: | ---: |
+| 256 | 0.377 | 0.632 |
+| 512 | 0.845 | 1.368 |
+| 1,024 | 1.645 | 2.774 |
+
+Against the independent PyTorch FP32 recurrence at 31, 32, 33 and 257 tokens,
+the maximum absolute errors were 0.0000441 for the outputs and 0.000546 for
+the final state. The oracle includes an exact-zero decay at token 32.
+For SM121, CUDA 13.2 ptxas reports 96 registers and 24,960 bytes of shared
+memory for grouped prepare, 72 registers and 43,008 shared bytes for scan,
+and zero spills for both.
+
+```sh
+python zig/pkg/inference/scripts/glide/check_cuda_delta.py --heads 48 --value-heads-per-key 3 --tokens 31,32,33,257
+python zig/pkg/inference/scripts/glide/check_cuda_delta.py --heads 48 --value-heads-per-key 3 --tokens 256,512,1024 --bench
+```
+
+vLLM 0.29.0 selects its bundled Triton GatedDeltaNet prefill operator on
+GB10. An operator-only comparison fed both implementations identical
+FP16-representable Q/K/V values and beta, with 16 Q/K heads, 48 V heads,
+128-dimensional heads and zero initial state. Both returned all token outputs
+and a dense FP32 final state. vLLM produces FP16 token outputs. The last
+column times converting those outputs to FP32 as well. The maximum absolute
+output and final-state differences were 0.000113 and 0.000738. The medians
+use five warmups and 12 interleaved groups of eight CUDA-event-timed calls.
+Normalization, input packing and gate preparation are outside the timed region.
+
+| Tokens | Native, FP32 (ms) | vLLM, FP16 (ms) | vLLM, cast to FP32 (ms) |
+| ---: | ---: | ---: | ---: |
+| 256 | 0.274 | 0.191 | 0.210 |
+| 753 | 0.913 | 0.701 | 0.801 |
+| 2,088 | 2.468 | 2.163 | 2.493 |
+
+```sh
+python zig/pkg/inference/scripts/glide/check_cuda_delta.py --vllm --heads 48 --value-heads-per-key 3 --tokens 256,753,2088
+```
+
+A separate GB10 probe compared zero and 32 MiB cuBLASLt workspace for six
+27B projection shapes using FP16 operands and FP32 output. Weighting the
+CUDA-event times by their layer visits gave 302/317 ms at 87 tokens, 627/566
+ms at 753 tokens and 1,534/1,562 ms at 2,088 tokens (zero/32 MiB).
+A second interleaved CUDA-event test isolated the two FFN directions. At
+752, 753 and 768 rows, the 5,120-to-17,408 gate/up projections fell from
+1.94–1.96 ms to 1.59–1.61 ms per projection. The down projection was
+faster with zero workspace. At the surrounding 704, 800 and 832 rows the
+gate/up medians changed by less than 0.01 ms. SM121 with cuBLASLt version
+130101 offers 32 MiB of operation scratch to the 27B gate/up projections
+for 704–832 rows. `ANTFLY_INFERENCE_CUDA_CUBLASLT_WORKSPACE_MB` overrides
+this automatic selection, including an explicit zero for the control.
+
+Long prompts on the 27B decoder use a larger reusable CUDA buffer pool on
+GB10. The pooled 4,096-row FFN tile shares the request with the recurrent
+and attention activations. At 5,129 tokens the 1 GiB control repeatedly
+allocated device memory. Offering 4 GiB of temporary reuse reduced its
+three-run median from 10,220.62 to 6,785.84 ms, with identical logits and
+option probabilities. The optimized publisher BF16 median was 7,089.06 ms
+on the same fixture. The larger pool applies above 4,096 real packed tokens,
+subject to the managed cache quota. Set
+`ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB=1024` for the frozen cache control.
+
+CUDA hosts with Linux mmap support upload eligible 27B weights in fenced
+32 MiB windows. Completed source mappings release their process page-table
+entries, while clean file-cache pages remain available to another worker.
+Admission checks the actual shard headers, including compact projections in
+merged adapters. It covers both the packed upload and the largest per-tensor
+fallback conversion.
+
 ## Build and check
 
 Run from a repository worktree with Zig 0.17. Keep caches and build output in
-that worktree. Replace `sm89` when targeting a different GPU artifact set.
+that worktree. The default CUDA artifact bundle includes SASS and portable PTX.
 
 ```bash
 export ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global"
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 zig build --build-file zig/pkg/inference/build.zig glide-bench \
-  -Doptimize=fast -Dstrip=true -Dcuda=true -Dmetal=false -Dcuda-artifacts=sm89 \
+  -Doptimize=ReleaseFast -Dstrip=true -Dcuda=true -Dmetal=false \
   --cache-dir "$PWD/.zig-cache/inference" --prefix "$PWD/zig-out" -j1
 zig build --build-file zig/pkg/inference/build.zig test-glide-cuda \
-  -Doptimize=fast -Dstrip=true -Dcuda=true -Dmetal=false -Dcuda-artifacts=sm89 \
+  -Doptimize=ReleaseFast -Dstrip=true -Dcuda=true -Dmetal=false \
   --cache-dir "$PWD/.zig-cache/inference" --prefix "$PWD/zig-out" -j1
 ```
 
@@ -100,6 +185,7 @@ tokenizer, chat template, and decision head. Captures used during development:
 | 0.4B | `6bda7ab91aeb36dcad6d27828a8871e548c7fc71` |
 | 0.8B | `9eacdeec79fa48ec52a8d6f54b331376b4bbfaf0` |
 | 2B | `00f122c120cdeed82284106cb77d9bab5a50ad16` |
+| 27B | `061c7d4312670f98261c007f5fd24851a64124dc` |
 
 Capture FP32 CUDA logits with `capture_reference.py --device cuda --dtype fp32`.
 Use a separate environment without FLA and causal-conv1d for this oracle,
@@ -173,6 +259,144 @@ predicate descriptions map to an equivalent two-option public choice;
 ordinary predicates retain the predicate API. HTTP timings include prompt
 construction, tokenization, admission, JSON, and transport, and should be
 reported separately from the pretokenized benchmark.
+
+## GLiDE-27B on NVIDIA GB10
+
+To build the HTTP service and benchmark from a checkout on Linux, use the
+repository's pinned Zig toolchain and the host CUDA driver. From the repository
+root, with the checkpoint under `models/GLiDE-27B`, run
+
+```sh
+(cd zig/pkg/inference && ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global" \
+  zig build http-server glide-bench -Doptimize=ReleaseFast -Dcuda=true -Dmetal=false)
+ANTFLY_INFERENCE_REQUIRED_BACKEND=cuda \
+  zig/pkg/inference/zig-out/bin/antfly-inference-http-server run \
+  --models-dir "$PWD/models" --host 127.0.0.1 --port 8090
+```
+
+The service accepts `POST /ai/v1/decisions`. The model guide includes a
+text predicate and an inline PNG request. [GLiDE model guide](../../../../../docs/guides/models/glide.mdx)
+
+The text benchmark starts with identical token IDs in host memory and stops
+after copying the 255 readout logits per question to the CPU. Both runtimes
+keep the checkpoint resident. The reference uses the publisher's BF16 model
+with the FLA chunked recurrence and the compiled causal-conv1d CUDA kernel.
+Native uses FP16 projection operands and FP32 accumulation. The mixed batch
+contains 2,928 real tokens and 6,264 tokens after padding. Native packs the
+real tokens before running the backbone.
+
+The benchmark fixture uses rows 3, 8, 11 and 15 from `capture_reference.py`
+(zero-based). Measure the four single prompts with `--mode single --only
+3,8,11,15` and the mixed batch with `--mode batched --only 3,8,11`. For
+the measured GB10 protocol use a padded budget of 16,384, one warm-up and
+three timed iterations per cell. The CUDA benchmark accepts `--iters 3`
+and the PyTorch benchmark accepts `--measure 3`. A run's median excludes
+loading and tokenization.
+
+| Input tokens | Native CUDA (ms) | Publisher BF16 (ms) | Publisher FP16 (ms) |
+| ---: | ---: | ---: | ---: |
+| 87 | 361.16 | 373.38 | 374.80 |
+| 753 | 879.12 | 925.29 | 928.23 |
+| 2,088 | 2,612.26 | 2,837.33 | 2,823.64 |
+| 5,129 | 7,001.25 | 7,089.06 | 7,031.55 |
+| 87 + 753 + 2,088 | 3,633.70 | 8,145.05 | 8,119.81 |
+
+The native singles through 2,088 tokens and the native mixed batch are
+medians of seven runs. The BF16 reference at 87 and 753 tokens also uses
+seven runs. The other cells use three. All native top choices matched.
+The largest active-option probability difference was 0.00448. The long
+native and FP16 publisher medians were within 0.5% of each other.
+
+A separate 8,219-token request used `long_state(240)` and the fixture's severity
+question. With the 4 GiB temporary pool, native took 11,482 ms and the BF16
+publisher took 11,929 ms. Both selected the same severity level, with a
+maximum active-option probability difference of 0.00309.
+
+The [GB10 measurements](cuda-gb10-27b-inference.json) include package and
+driver versions, measured latencies, option-probability errors and decision
+agreement. Stock vLLM's documented Qwen3.5 multimodal decision strategy
+reads the next token. A directly comparable GLiDE benchmark must execute
+the checkpoint's Euler blocks, bidirectional full-attention layers and trained
+255-way readout. [vLLM supported decision models](https://github.com/vllm-project/vllm/blob/main/docs/models/structured_decisions_models.md)
+
+### Image decisions on GB10
+
+A single image request runs 27 vision layers and the decision decoder. All
+questions about the same image state share its projection within a microbatch.
+For the 288-patch shapes below, the baseline server spent 89 ms more on a
+133-token image decision than on a 133-token text decision. The shared Qwen
+D64 attention kernel could not process 72-wide heads, so each vision layer
+entered the general attention implementation.
+
+On GB10, the vision tower uses cuDNN BF16 noncausal attention when cuDNN
+accepts the plan. Otherwise it runs the ordered FP32 CUDA kernels. Each image
+uses 16 heads of width 72 and up to 4,096 patch rows. The cuDNN path admits
+four BF16 activation planes plus the vendor workspace and releases them before
+the decoder runs.
+
+The measurements used cuDNN 9.20.0.48. With system cuDNN 9.13 or newer, the
+server can load `libcudnn.so.9` directly. For a separate installation, set
+`ANTFLY_INFERENCE_CUDA_CUDNN_LIBRARY=/absolute/path/to/libcudnn.so.9` and
+add that directory to `LD_LIBRARY_PATH` before starting the server. To test
+the FP32 CUDA path, set `ANTFLY_GLIDE_VISION_CUDNN=0`. The first image
+request logs the selected backend under `glide_cuda_vision_attention`.
+
+To reproduce the image decisions, first capture the BF16 publisher reference
+with its checkpoint requirements, flash-linear-attention and causal-conv1d.
+Stop that process before sending the public HTTP requests to the native server.
+
+```sh
+python3 zig/pkg/inference/scripts/glide/check_image_decisions.py \
+  --capture-model models/GLiDE-27B --fixture image-reference.json
+python3 zig/pkg/inference/scripts/glide/check_image_decisions.py \
+  --url http://127.0.0.1:8090/ai/v1 --model GLiDE-27B --fixture image-reference.json --measure 7
+```
+
+With the publisher's BF16 HTTP service running and its batch wait set to zero,
+use the same fixture to time its public route.
+
+```sh
+python3 zig/pkg/inference/scripts/glide/check_image_decisions.py \
+  --publisher-url http://127.0.0.1:18130/v1/systemone --fixture image-reference.json
+```
+
+Each arm receives one warm-up per cell. The native arms and FP16 publisher
+use seven timed requests. The BF16 publisher uses three. The native
+checks compare complete probability distributions, winners, token counts and
+item ordering. The two-image case includes text and two questions asking for
+the first and last colors of the original image sequence. A separate mixed
+request checks image, text and image items together. The 864 × 640 receipt
+contains four prices used as the answer choices. The publisher selected
+the labeled total of USD 12.69 from 655 input tokens. [Receipt fixture](../lightonocr3/corpus/receipt.png)
+
+Warm localhost HTTP medians in milliseconds include image decoding, prompt
+rendering, vision and decoder execution, and the response. The receipt uses
+2,160 raw patch rows (540 visual tokens). The two smaller PNGs each use
+288 raw patch rows (72 visual tokens). Both native columns use the same decoder
+and differ only in vision attention.
+
+| Input | Native cuDNN BF16 (ms) | Native CUDA FP32 attention (ms) | Publisher BF16 (ms) | Publisher FP16 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Red 160 × 80 PNG | 413.25 | 414.41 | 421.25 | 422.05 |
+| Blue 80 × 160 PNG | 412.58 | 414.50 | 426.10 | 420.35 |
+| Two PNGs, two questions | 635.30 | 637.82 | 641.96 | 636.91 |
+| Receipt, four total-price choices | 901.60 | 1,173.07 | 915.76 | 910.02 |
+
+All native choices and token counts matched the publisher. The largest
+absolute option-probability difference across these image requests was
+0.000044 with cuDNN and 0.000051 with FP32 attention. The two-image cuDNN
+median was within 0.3% of the FP16 publisher, and individual request timings
+overlapped. For the receipt, cuDNN reduced latency by 271 ms relative to
+native FP32 attention. The FP32 path took 28% longer than the BF16 publisher
+on this larger input.
+
+A separate ceiling check centered the same receipt on a 1,024 × 1,024 white
+canvas and encoded it as JPEG at quality 90. At 4,096 raw patches and 1,024
+visual tokens, the GB10 requested 3.02 GiB of scratch and returned
+`MODEL_RESOURCE_LIMIT` under its automatic 2 GiB cap. Starting the service
+with `--scratch-budget-mb 4096` admitted the request. Native and publisher
+both counted 1,139 prompt tokens and selected USD 12.69, with a maximum
+option-probability difference of 0.00000044.
 
 ## Long-decoder update — 2026-11-14
 
@@ -535,7 +759,7 @@ Use the same decision JSONL schema and job paths as readout training. Set
 default to 8 and 16. Rank must fit both the hidden and intermediate dimensions.
 The decision head stays frozen. GLiDE-0.4B trains the packed GeGLU input
 projection `Wi` and output projection `Wo` in its final ModernBERT block.
-GLiDE-0.8B and GLiDE-2B train `gate_proj`, `up_proj`, and `down_proj` in
+GLiDE-0.8B, GLiDE-2B, and GLiDE-27B train `gate_proj`, `up_proj`, and `down_proj` in
 their final decoder block. Earlier attention and recurrent layers form the
 frozen prefix for this preset.
 
@@ -551,13 +775,38 @@ bias corrections from FP64 hyperparameters. The decoder training graph sums
 contiguous rows in descending warp-lane order for RMS normalization and its
 backward pass.
 
-QLoRA stores all two-dimensional transformer-block projection weights as
-host-resident NF4 codes with FP32 absmax scales per 64 elements. The loader
-expands projections to F16 on demand for the frozen prefix. The active
-feed-forward block keeps FP32 operands for its forward and backward matrix
-products. Embeddings, normalization, recurrent convolutions and the readout
-retain their usual precision. This implementation uses host offload and the
-ordinary CUDA matrix kernels.
+QLoRA stores two-dimensional transformer-block projection weights as host-resident
+NF4 codes with one FP32 absmax per 64 elements. On SM80 or newer, CUDA packs
+the BF16 checkpoint in tiles of up to 4,194,304 elements. Each frozen projection
+lookup transfers the packed bytes and scales, then CUDA expands them to F16.
+For a complete block the host-to-device transfer is 36 bytes per 64 weights.
+The final feed-forward block widens its three matrices on device for FP32
+forward and backward products. Embeddings, normalization, recurrent convolutions
+and the readout retain their usual precision.
+
+On the GB10 the NF4 kernels matched a PyTorch reference for every code, scale
+and expanded F16 value on six extents, including 1, 63, 64 and 65 elements.
+One 5,120 × 17,408 GLiDE-27B projection took 4.18 ms to pack and 1.59 ms to
+expand with operands already on device (20 launches per mean). These timings
+exclude host transfers and model execution.
+
+On the full 27B checkpoint the native trainer ran two AdamW updates, using
+four text routing examples for training and two for evaluation. LoRA and QLoRA
+used rank 4 and alpha 8 on the gate, up, and down projections of layer 63.
+PyTorch independently replayed both updates from the captured frozen features
+and checked gradients, weights, and losses. QLoRA packed 496 frozen projections into 13,697,187,840 host bytes.
+
+| Method | Maximum absolute gradient error | Maximum absolute weight error | Initial → final held-out NLL | Initial → final held-out correct |
+| --- | ---: | ---: | ---: | ---: |
+| Readout | 1.91e-6 | 3.73e-9 | 1.16714 → 1.08084 | 1/2 → 1/2 |
+| LoRA | 1.69e-6 | 5.24e-6 | 1.16722 → 1.15587 | 1/2 → 1/2 |
+| QLoRA | 1.21e-6 | 1.79e-6 | 1.23628 → 1.22545 | 0/2 → 0/2 |
+
+The merged LoRA checkpoint contains 1,180 BF16 tensors and three FP16
+projections. A fresh packed CUDA serving session loaded all 1,183 tensors and
+reproduced both held-out decisions, with maximum absolute differences of
+0.00066 in logits and 0.000142 in probabilities. The [27B training receipt](cuda-gb10-27b-training.json) includes the checkpoint
+revision, fixture row hashes, optimizer settings, losses, and export hashes.
 
 The native job exports `adapter_model.safetensors` and `report.json`. Pass the
 original checkpoint, adapter output and a fresh destination to the merge tool

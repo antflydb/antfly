@@ -68,7 +68,7 @@ try:
     check(lib.nvrtcGetPTXSize(program, c.byref(size)))
     out = c.create_string_buffer(size.value)
     check(lib.nvrtcGetPTX(program, out))
-    (root / f"{a.kernel}.ptx").write_bytes(
+    (root / "families/qwen35/glide" / f"{a.kernel.removeprefix('glide_')}.ptx").write_bytes(
         b"// source-sha256: "
         + hashlib.sha256(source.read_bytes()).hexdigest().encode()
         + b"\n"

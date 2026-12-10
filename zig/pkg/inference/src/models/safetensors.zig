@@ -909,6 +909,7 @@ pub const ShardedReader = struct {
     model_dir: []const u8,
     index: ShardedIndex,
     readers: std.StringHashMapUnmanaged(*MMapReader),
+    keep_file_cache: bool = false,
 
     pub fn initAbsolute(allocator: std.mem.Allocator, index_path: []const u8) !*ShardedReader {
         const self = try allocator.create(ShardedReader);
@@ -978,6 +979,9 @@ pub const ShardedReader = struct {
     pub fn deinit(self: *ShardedReader) void {
         var reader_it = self.readers.iterator();
         while (reader_it.next()) |entry| {
+            if (self.keep_file_cache) {
+                if (entry.value_ptr.*.mmap_region) |*region| region.preserveFileCacheOnDeinit();
+            }
             entry.value_ptr.*.deinit();
             self.allocator.destroy(entry.value_ptr.*);
             self.allocator.free(entry.key_ptr.*);

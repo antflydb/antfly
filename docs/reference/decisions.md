@@ -7,8 +7,12 @@ predicate `probability` follow the [OpenAI Decisions conventions](https://develo
 Antfly adds embedding similarity answers, multi-choice selection and text
 batches. Supported hosted providers also accept multimodal evidence; see the
 [gateway decision contract](inference-gateway.md#public-contracts)
-for provider and method restrictions. Native trained/embedding decisions and the
-browser surface retain their text restrictions. Choice values are strings and
+for provider and method restrictions. The CUDA inference node accepts inline still
+images for GLiDE-27B through the same decision endpoint and CLI. Other native
+trained checkpoints, embedding decisions and the browser use text.
+[GLiDE-27B request examples](../guides/models/glide.mdx#run-glide-27b-on-cuda)
+
+Choice values are strings and
 every question needs a unique name. See the [decision schema](../../specs/openapi/ai/decision.yaml).
 
 `/extract` retains entities, relations, attributes, structured records and

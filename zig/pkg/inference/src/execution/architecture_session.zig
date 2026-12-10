@@ -8417,7 +8417,14 @@ fn runGlideReadout(
     var ids_input: ?Tensor = null;
     var mask_input: ?Tensor = null;
     var index_input: ?Tensor = null;
+    var images: [glide_decoder.image_names.len]Tensor = undefined;
+    var image_count: usize = 0;
     for (inputs) |input| {
+        if (image_count < images.len and std.mem.eql(u8, input.name, glide_decoder.image_names[image_count])) {
+            images[image_count] = input;
+            image_count += 1;
+            continue;
+        }
         const slot: *?Tensor = if (std.mem.eql(u8, input.name, "input_ids"))
             &ids_input
         else if (std.mem.eql(u8, input.name, "attention_mask"))
@@ -8454,7 +8461,11 @@ fn runGlideReadout(
         if (attention_mask[row * seq_len + @as(usize, @intCast(index))] != 1) return error.InvalidGlideReadoutIndex;
     }
 
-    const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, false);
+    const hidden_rows = if (image_count > 0) rows: {
+        if (self.arch_config != .gpt or cb.kind() != .cuda) return error.UnsupportedGlideImages;
+        if (comptime build_options.enable_cuda) try cuda_compute_mod.CudaCompute.prepareReadoutBatch(cb, .{ batch, seq_len, real_tokens });
+        break :rows try glide_decoder.imageReadoutRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, readout_index, images[0..image_count], head.config.midloop);
+    } else try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, false);
     defer allocator.free(hidden_rows);
     glide_mod.trace.mark("backbone forward");
     const result = try allocator.alloc(Tensor, 1);
@@ -8505,7 +8516,7 @@ fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.
     const batch, const seq_len, _ = shape;
     return switch (self.arch_config) {
         .modern_bert => |cfg| glide_encoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input),
-        .gpt => |cfg| glide_decoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input),
+        .gpt => |cfg| glide_decoder.featureRows(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index, last_ffn_input, self.glide_head.?.config.midloop),
         else => return error.UnsupportedGlideBackbone,
     };
 }
@@ -10288,7 +10299,21 @@ fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").S
     var sequence = input_seq;
     var output_seq = input_seq;
     var workspace_bytes: usize = 0;
-    if (self.glide_head != null) return try glideRunGeometry(self, batch, input_seq);
+    if (self.glide_head != null) {
+        var geometry = try glideRunGeometry(self, batch, input_seq);
+        for (glide_decoder.image_names) |name| {
+            const image = inputs.named(name) orelse break;
+            if (self.backend_type != .cuda or self.arch_config != .gpt) return error.UnsupportedGlideImages;
+            const cfg = self.arch_config.gpt;
+            const grid = try glide_decoder.imageGeometry(cfg, image.dtype, image.shape);
+            const rows = grid.patchCount();
+            const tower = try attentionFfnWorkspace(1, rows, rows, cfg.vision_hidden_size, cfg.vision_num_attention_heads, cfg.vision_intermediate_size);
+            const vendor = try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(rows, cfg.vision_hidden_size);
+            const assembly = try std.math.mul(usize, try std.math.mul(usize, batch, input_seq), @as(usize, cfg.hidden_size) * @sizeOf(f32));
+            geometry.workspace_bytes = @max(geometry.workspace_bytes, try std.math.add(usize, assembly, @max(tower, vendor)));
+        }
+        return geometry;
+    }
     const width: usize = switch (self.arch_config) {
         .bert => |cfg| blk: {
             if (self.task == .classifier) output_seq = 1;
@@ -10451,9 +10476,24 @@ fn glideRunGeometry(self: *const ArchSession, batch: usize, sequence: usize) !@i
         const query_and_output = mul(usize, tile, dims.heads * dims.head_dim * 6) catch return error.ResourceLimitExceeded;
         const scores = mul(usize, mul(usize, tile, padded_sequence) catch return error.ResourceLimitExceeded, dims.heads * 6) catch return error.ResourceLimitExceeded;
         const dense = std.math.add(usize, std.math.add(usize, packed_kv, query_and_output) catch return error.ResourceLimitExceeded, scores) catch return error.ResourceLimitExceeded;
-        // 18 independent layer states (history plus 128x128x16 recurrence),
-        // norm snapshots and staging/vendor workspace fit the constant term.
-        break :blk std.math.add(usize, 64 * 1024 * 1024, @min(std.math.add(usize, dense, 1536) catch return error.ResourceLimitExceeded, glide_decoder.gemm_attention_workspace_cap)) catch return error.ResourceLimitExceeded;
+        // Each linear layer retains its own state and side weights through the
+        // end of the forward. The 27B checkpoint has 48 such layers, each
+        // with 48 recurrent heads. Leave room for staging and vendor scratch.
+        const cfg = self.arch_config.gpt;
+        var state_bytes: usize = 0;
+        if (cfg.qwen35_has_linear_attention) {
+            const layout = @import("recurrent_state_admission.zig").Layout{
+                .key_heads = cfg.qwen35_linear_num_key_heads,
+                .value_heads = cfg.qwen35_linear_num_value_heads,
+            };
+            const per_layer = try layout.bytes();
+            for (0..cfg.num_hidden_layers) |layer| {
+                if (cfg.layerUsesQwen35LinearAttention(layer))
+                    state_bytes = std.math.add(usize, state_bytes, per_layer) catch return error.ResourceLimitExceeded;
+            }
+        }
+        const fixed = @max(64 * 1024 * 1024, std.math.add(usize, state_bytes, 32 * 1024 * 1024) catch return error.ResourceLimitExceeded);
+        break :blk std.math.add(usize, fixed, @min(std.math.add(usize, dense, 1536) catch return error.ResourceLimitExceeded, glide_decoder.gemm_attention_workspace_cap)) catch return error.ResourceLimitExceeded;
     } else if (dims.decoder) blk: {
         const square = mul(usize, sequence, sequence) catch return error.ResourceLimitExceeded;
         const tile = @min(tokens, 512);
@@ -23420,6 +23460,18 @@ test "GLiDE CUDA qualification admits supported decoder sizes and rejects incomp
     cfg.attention_head_dim = 128;
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
     cfg.attention_head_dim = 256;
+    cfg.hidden_size = 5120;
+    cfg.intermediate_size = 17408;
+    cfg.num_hidden_layers = 64;
+    cfg.num_attention_heads = 24;
+    cfg.num_key_value_heads = 4;
+    cfg.qwen35_has_linear_attention = true;
+    cfg.qwen35_full_attention_interval = 4;
+    cfg.qwen35_linear_num_value_heads = 48;
+    try std.testing.expectEqual(CudaCapabilityProfile.lightonocr3, cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest).?);
+    cfg.qwen35_linear_num_value_heads = 32;
+    try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
+    cfg.qwen35_linear_num_value_heads = 48;
     manifest.glide_unsupported = true;
     try std.testing.expectError(error.UnsupportedGlideCheckpoint, requireGlideBackend(manifest, .cuda));
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);

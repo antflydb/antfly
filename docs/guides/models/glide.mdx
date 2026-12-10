@@ -18,9 +18,10 @@ appear under deciders in model discovery.
 | `fastino/GLiDE-0.4B` | ModernBERT (Ettin) encoder, bidirectional | 7,999 tokens | Keeps the first 1,024 tokens and the end (question and options) |
 | `fastino/GLiDE-0.8B` | Qwen3.5 text backbone, non-causal full attention | 40,000 tokens | Rejected with HTTP 413 |
 | `fastino/GLiDE-2B` | Qwen3.5 text backbone (wider), non-causal full attention | 40,000 tokens | Rejected with HTTP 413 |
+| `fastino/GLiDE-27B` | Qwen3.5 hybrid decoder, a second pass over its middle 24 blocks, and a vision tower | 40,000 tokens including visual tokens | Rejected with HTTP 413 |
 
 Antfly recognizes a GLiDE directory from its `decision_config.json` (format 1,
-prompt format `quick-empty-think-medium-v1`) and `readout.safetensors`. The
+prompt formats `quick-empty-think-medium-v1` and the 27B checkpoint’s `glide-v1`) and `readout.safetensors`. The
 backbone in `config.json` must match the declared backbone. Download a
 checkpoint into the models directory; no conversion is needed:
 
@@ -29,19 +30,108 @@ hf download fastino/GLiDE-0.4B --local-dir ./models/GLiDE-0.4B
 antfly inference decisions ./models --request decision.json --backend metal
 ```
 
-Text-only bf16 safetensors checkpoints are supported. NVFP4 checkpoints, looped
-variants and image inputs are rejected. Metal is the qualified backend for every
-checkpoint. GLiDE-0.4B also runs on the native CPU backend; GLiDE-0.8B and
-GLiDE-2B are Metal-only, and loading them on another backend fails instead of
-serving them. The decoder checkpoints run their bf16 projections directly from
-the mapped safetensors, so loading one reserves its weight size once (3.8 GB
-for GLiDE-2B) plus a small allowance for prepared tensors.
+CUDA serves BF16 safetensors checkpoints. GLiDE-0.4B, 0.8B and 2B accept
+text on CUDA and Metal. GLiDE-0.4B also runs on the native CPU backend.
+GLiDE-27B uses CUDA and accepts text and still images. Download every shard named in the publisher’s safetensors index for
+both text and image requests. Image support uses the indexed vision tower.
+
+## Run GLiDE-27B on CUDA
+
+Download the qualified checkpoint revision and write a text decision request. [Publisher checkpoint](https://huggingface.co/fastino/GLiDE-27B/tree/061c7d4312670f98261c007f5fd24851a64124dc)
+
+```sh
+hf download fastino/GLiDE-27B --revision 061c7d4312670f98261c007f5fd24851a64124dc --local-dir ./models/GLiDE-27B
+cat > decision.json <<'JSON'
+{"model":"GLiDE-27B","input":"The order arrived damaged.","questions":[{"name":"refund","type":"predicate","instructions":"Should customer support offer a refund?"}]}
+JSON
+antfly inference decisions ./models --request decision.json --backend cuda
+```
+
+For an image request, put inline image data in a user message. The following
+example creates the request with a local PNG and sends it through the same
+CLI. The body also works with `POST /ai/v1/decisions`.
+
+```sh
+python3 - <<'PYIMAGE' > image-decision.json
+import base64
+import json
+from pathlib import Path
+
+image = base64.b64encode(Path("sample.png").read_bytes()).decode("ascii")
+print(json.dumps({
+    "model": "GLiDE-27B",
+    "input": [{"role": "user", "content": [
+        {"type": "input_image", "image_url": "data:image/png;base64," + image},
+        {"type": "input_text", "text": "Inspect the product shown."}
+    ]}],
+    "questions": [{"name": "damaged", "type": "predicate",
+                   "instructions": "Is the product visibly damaged?"}]
+}))
+PYIMAGE
+antfly inference decisions ./models --request image-decision.json --backend cuda
+```
+
+Each input can contain up to eight inline still images. Its serialized evidence,
+including base64 data and any shared context, must fit in 1 MiB. Together the
+expanded inputs can use up to 16 MiB. GLiDE keeps the
+images in order, places their visual tokens before the input text, and uses
+the same images for every question about that input. The image processor
+resizes both dimensions to multiples of 32 and caps each image at 1,024 visual
+tokens. The readout uses separate temporal, height and width positions for the
+visual tokens. Image-only messages and batches mixing text and image inputs
+use the same decision response schema. Deployment limits on bytes, decoded
+pixels, image count and prompt tokens also apply. On GB10 the 864×640 receipt
+fit the default 2 GiB scratch budget. A 1,024×1,024 JPEG at the 1,024-token
+image ceiling required a 3.02 GiB request plan and ran with
+`antfly inference run --scratch-budget-mb 4096`.
+
+On NVIDIA GB10, the vision tower can use cuDNN 9.13 or newer for BF16
+attention. Install the CUDA-compatible cuDNN runtime and make its library
+directory visible to the dynamic loader. For a nonstandard location, set
+`ANTFLY_INFERENCE_CUDA_CUDNN_LIBRARY` to the absolute path to `libcudnn.so.9`
+and add its directory to `LD_LIBRARY_PATH`. The CUDA-only path uses tiled
+FP32 attention. The first image request logs the selected implementation.
 
 GLiDE weights are licensed under the Fastino Community License, not Apache 2.0.
 Commercial use requires displaying "Built with Fastino GLiDE", and production
 commercial use by an entity with more than US$10 million in annual revenue requires
 a separate commercial agreement with Fastino. Read the checkpoint's `LICENSE`
 before deploying.
+
+## Fine-tune GLiDE-27B on CUDA
+
+Use labeled text decisions to train the readout or the final decoder block's
+gate, up and down projections. With LoRA or QLoRA the earlier decoder blocks,
+vision tower and decision head stay frozen. Each JSONL example contains
+`text`, `instruction`, ordered `options`, and a zero-based `target`.
+
+For example, save this job as `job.json` with absolute paths to the
+checkpoint, training and evaluation JSONL files, and a new output directory.
+
+```json
+{
+  "model_dir": "/models/GLiDE-27B",
+  "train_file": "/data/routing_train.jsonl",
+  "eval_file": "/data/routing_eval.jsonl",
+  "output_dir": "/runs/glide-27b-routing",
+  "method": "lora",
+  "rank": 4,
+  "alpha": 8,
+  "batch_size": 2,
+  "epochs": 1,
+  "learning_rate": 0.0001
+}
+```
+
+```sh
+antfly inference finetune train glide job.json
+```
+
+The LoRA job writes `adapter_model.safetensors` and `report.json`.
+Use `"method": "qlora"` to pack the frozen projections as NF4, or
+`"method": "readout"` to train the decision readout. The qualification
+guide covers the example data, numerical checks and merging an adapter
+into a serving checkpoint. [CUDA fine-tuning guide](../../../zig/pkg/inference/scripts/glide/CUDA.md#cuda-lora-and-qlora-for-the-final-feed-forward-block)
 
 ## Request mapping
 
@@ -76,7 +166,7 @@ windowing are rejected for GLiDE.
 ## Batching and limits
 
 All prompts of a request (inputs × questions) are tokenized before execution,
-sorted by length and run in right-padded micro-batches of at most 16,384 padded
+grouped by shared image input when present, sorted by length within each group, and run in right-padded micro-batches of at most 16,384 padded
 tokens (the reference rule). Every micro-batch is admitted against the model's
 memory limits before it runs and is split further when it does not fit. Token
 `usage` counts every prompt's tokens, including the special tokens and
@@ -89,10 +179,9 @@ the question's instructions and options, after the 0.4B's head and tail
 truncation.
 
 The decoder checkpoints accept prompts up to 40,000 tokens, but each prompt's
-planned workspace must also fit the server's scratch budget. The default budget
-is an eighth of the automatic memory envelope: 768 MiB on a 16 GB Mac and at
-most 1.5 GiB on larger machines. Under the default budget, a single prompt is
-admitted up to about these lengths:
+planned workspace must also fit the server's scratch budget. The table gives
+approximate single-prompt limits for two scratch budgets. A 16 GB Mac defaults
+to 768 MiB.
 
 | Checkpoint | 768 MiB (16 GB Mac) | 1.5 GiB |
 | --- | --- | --- |
@@ -112,8 +201,9 @@ Longer GLiDE-2B prompts there also need `--backend-budget-mb`, for example
 ## Validation
 
 Prompt text and token ids are compared byte for byte with captures from the
-reference package. The captures cover all three checkpoints, inputs up to 5,129
-tokens, truncated encoder prompts and whitespace runs. For eight reference requests
+reference package. The 0.4B, 0.8B and 2B captures cover inputs up to 5,129
+tokens, truncated encoder prompts and whitespace runs. The 27B capture covers
+four text prompts from 87 to 5,129 tokens. For eight reference requests
 translated to the public contract, Metal answers match the reference's CPU FP32
 probabilities to within 1e-6 (0.4B), 7e-6 (0.8B) and 6e-6 (2B), with the same
 top answer for every question. The 5,129-token GLiDE-2B request was run with

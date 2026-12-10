@@ -35,7 +35,7 @@ comptime {
 }
 pub const Layout = struct { offsets: [5]usize, sizes: [5]usize, total: usize };
 pub fn layout(tokens: usize, heads: usize) !Layout {
-    if (tokens == 0 or tokens > 65535 or heads != 16) return error.InvalidShape;
+    if (tokens == 0 or tokens > 65535 or (heads != 16 and heads != 48)) return error.InvalidShape;
     const rows = try std.math.mul(usize, std.mem.alignForward(usize, tokens, 32), heads);
     var result = Layout{ .offsets = undefined, .sizes = .{ rows * 256, rows * 64, rows * 256, rows * 512, rows * 4 }, .total = 0 };
     for (&result.offsets, result.sizes) |*offset, size| {
@@ -62,7 +62,7 @@ test "GLiDE CUDA chunk workspace bounds and aligned nonoverlapping regions" {
 }
 pub const Module = struct {
     module: driver.CUmodule = null,
-    functions: [2]driver.CUfunction = @splat(null),
+    functions: [4]driver.CUfunction = @splat(null),
     pub fn deinit(self: *Module, ctx: *context.CudaContext) void {
         if (self.module != null) {
             ctx.makeCurrent() catch return;
@@ -77,15 +77,16 @@ pub const Module = struct {
             const image = @embedFile("delta.ptx") ++ "\x00";
             try ctx.driver.check(ctx.driver.fns.cuModuleLoadDataEx(&module, image.ptr, 0, null, null));
             errdefer _ = ctx.driver.fns.cuModuleUnload(module);
-            var functions: [2]driver.CUfunction = @splat(null);
-            for (&functions, [_][:0]const u8{ "glide_delta_prepare", "glide_delta_scan" }) |*fun, name|
+            var functions: [4]driver.CUfunction = @splat(null);
+            for (&functions, [_][:0]const u8{ "glide_delta_prepare", "glide_delta_scan", "grouped_delta_prepare_f16_k128_chunk32_g3", "grouped_delta_scan_f16_k128_chunk32_g3" }) |*fun, name|
                 try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(fun, module, name));
             self.module = module;
             self.functions = functions;
         }
         var p = parameters;
         var args = [_]?*anyopaque{&p};
-        for (self.functions, [_]u32{ (p.tokens + 31) / 32, 4 }, [_]u32{ 128, 256 }) |function, x, threads| {
+        const first: usize = if (p.heads == 48) 2 else 0;
+        for (self.functions[first..][0..2], [_]u32{ (p.tokens + 31) / 32, 4 }, [_]u32{ 128, 256 }) |function, x, threads| {
             try ctx.driver.check(ctx.driver.fns.cuLaunchKernel(function, x, p.heads, 1, threads, 1, 1, 0, ctx.stream, &args, null));
             ctx.noteKernelLaunch();
         }

@@ -437,6 +437,8 @@ pub const ModelManifest = struct {
     /// plus `readout.safetensors` next to a ModernBERT or Qwen3.5 backbone.
     glide_declared: bool = false,
     glide_backbone: glide.Backbone = .decoder,
+    glide_vision: bool = false,
+    glide_midloop: bool = false,
     /// GLiDE sidecars are present but the variant is not servable (looped,
     /// NVFP4, unknown prompt format/pooling/attention mode, or a backbone that
     /// does not match the declaration). Such checkpoints stay decide-only and
@@ -2237,6 +2239,7 @@ fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator
     };
     defer config.deinit(allocator);
     manifest.glide_backbone = config.backbone;
+    manifest.glide_midloop = config.midloop;
     const arch = manifest.config_model_arch;
     const backbone_ok = switch (config.backbone) {
         .encoder => std.mem.eql(u8, arch, "modernbert"),
@@ -2256,6 +2259,23 @@ fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator
         };
     };
     if (!backbone_ok or quantized) manifest.glide_unsupported = true;
+    if (!manifest.glide_unsupported and config.midloop) {
+        // Advertise image input when the index identifies a local vision
+        // shard. Loading a sharded checkpoint requires every indexed shard.
+        const index = (try catalog.readOptional("model.safetensors.index.json")) orelse return;
+        defer allocator.free(index);
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, index, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const map = parsed.value.object.get("weight_map") orelse return;
+        if (map != .object) return;
+        const shard = map.object.get("model.visual.patch_embed.proj.weight") orelse return;
+        if (shard != .string or !std.mem.eql(u8, std.fs.path.basename(shard.string), shard.string)) return;
+        manifest.glide_vision = try catalog.exists(shard.string);
+    }
 }
 
 fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const u8) !void {
@@ -2266,7 +2286,7 @@ fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const
         try removeManifestStrings(manifest.allocator, &manifest.capabilities, &.{ "classification", "extraction", "embedding_similarity", "vision" });
         try appendManifestStrings(manifest.allocator, &manifest.tasks, &.{"decide"});
         try appendManifestStrings(manifest.allocator, &manifest.capabilities, &.{"typed_decisions"});
-        try setManifestInputs(manifest.allocator, manifest, &.{"text"});
+        try setManifestInputs(manifest.allocator, manifest, if (manifest.glide_vision) &.{ "text", "image" } else &.{"text"});
         manifest.model_type = .classifier;
         manifest.model_type_origin = .config;
         return;
