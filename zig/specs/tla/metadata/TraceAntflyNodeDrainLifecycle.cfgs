@@ -18,6 +18,8 @@
 \*   <<"TraceUnmatched", index, name, group>> for the first unmatched event).
 \* witness: same, plus INVARIANT TraceNotFinished, whose counterexample labels
 \*   each step. Used by scripts/tla-conformance.py.
+\* Keep TraceNotFinished last in witness: TLC stops at the first violated
+\*   invariant, so one listed after it is never checked on the final state.
 
 ==== positive
 CONSTANTS
@@ -61,7 +63,6 @@ CHECK_DEADLOCK FALSE
 
 INVARIANTS
     MarkAccepted
-    TraceNotFinished
     TypeOK
     DrainStateConsistent
     NoDeleteWithPlacement
@@ -69,5 +70,6 @@ INVARIANTS
     FinalizingImpliesDebt
     SafeReportImpliesNoPlacement
     TerminatedNodeHasNoPlacement
+    TraceNotFinished
 
 POSTCONDITION TraceAccepted

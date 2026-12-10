@@ -22,6 +22,8 @@
 \* Both check the guarded protocol (BuggyFinalizeWithoutAckCheck = FALSE): a
 \* finalize that applies with the acknowledgement behind the source delta
 \* sequence is rejected.
+\* Keep TraceNotFinished last in witness: TLC stops at the first violated
+\*   invariant, so one listed after it is never checked on the final state.
 
 ==== positive
 CONSTANTS
@@ -84,7 +86,6 @@ CHECK_DEADLOCK FALSE
 
 INVARIANTS
     MarkAccepted
-    TraceNotFinished
     TypeOK
     NoAckedWriteLost
     AckNeverAheadOfDestination
@@ -93,5 +94,6 @@ INVARIANTS
     RollbackKeepsParentOwner
     BootstrapOnlyOnReadyDestination
     TerminalTopologyPublished
+    TraceNotFinished
 
 POSTCONDITION TraceAccepted

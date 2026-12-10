@@ -42,10 +42,18 @@
 
   Delta sequences are raft indexes in the code and consecutive counts in the
   model; Rank maps a logged sequence to the number of logged deltas of the
-  same attempt at or below it.  Events of other transitions are dropped
-  (filter on tid).  Unlogged model actions that may happen silently between
-  events: client routing, writes that capture no delta, destination writes,
-  destination readiness, RPC drop, operator abort, retry.
+  same attempt at or below it.  Every logged watermark (source sequence,
+  acknowledgement, lane cursor and target, push bounds) must be 0 or the
+  sequence of a logged delta of its attempt (Logged): on that set Rank is
+  strictly increasing, so comparing ranks compares the logged values, and a
+  watermark that names no logged delta (a finalize at 99 with the ack at 0
+  and no delta logged) is rejected instead of collapsing to the same rank.
+  An export with no split.observe has no transition to validate and is
+  rejected (first unmatched event 1, "(no split.observe)").  Events of other
+  transitions are dropped (filter on tid).  Unlogged model actions that may
+  happen silently between events: client routing, writes that capture no
+  delta, destination writes, destination readiness, RPC drop, operator
+  abort, retry.
 
   The positive and witness sections set BuggyFinalizeWithoutAckCheck = FALSE:
   a real finalize_split that applies while the source acknowledgement is
@@ -86,6 +94,9 @@ Deltas ==
                     {}, TraceLog))
 
 Rank(ep, v) == Cardinality({d \in Deltas : d[1] = ep /\ d[2] <= v})
+
+\* A watermark Rank can map faithfully: 0 or a logged delta of that attempt.
+Logged(ep, v) == v = 0 \/ <<ep, v>> \in Deltas
 
 Count(p(_)) == FoldSeq(LAMBDA x, acc: IF p(x.event) THEN acc + 1 ELSE acc, 0, TraceLog)
 
@@ -138,8 +149,9 @@ ObserveStep ==
     \* sequences are only meaningful while the source split is active
     /\ ev.tag \notin {"finalized", "rolled_back"} =>
            /\ ev.src_phase \in {"prepare", "splitting", "finalizing"}
-                  => srcSeq = Rank(ev.epoch, ev.src_seq)
-           /\ ev.bootstrapped => srcAck.seq = Rank(ev.epoch, ev.ack_seq)
+                  => Logged(ev.epoch, ev.src_seq) /\ srcSeq = Rank(ev.epoch, ev.src_seq)
+           /\ ev.bootstrapped =>
+                  Logged(ev.epoch, ev.ack_seq) /\ srcAck.seq = Rank(ev.epoch, ev.ack_seq)
     /\ CtrlPlan /\ act' = "CtrlPlan"
 
 StepEvent ==
@@ -181,7 +193,7 @@ ApplyEvent ==
             /\ srcPhase' = "splitting"
       [] ev.op = "finalize" ->
             /\ inflight.act = "finalize"
-            /\ srcSeq = Rank(ev.epoch, ev.seq)
+            /\ Logged(ev.epoch, ev.seq) /\ srcSeq = Rank(ev.epoch, ev.seq)
             /\ ExecInflight /\ act' = "ExecInflight"
             /\ srcTerminal' = [epoch |-> ev.epoch, outcome |-> "finalized"]
       [] ev.op = "rollback" ->
@@ -189,6 +201,7 @@ ApplyEvent ==
             /\ ExecInflight /\ act' = "ExecInflight"
             /\ srcTerminal' = [epoch |-> ev.epoch, outcome |-> "rolled_back"]
       [] ev.op = "ack" ->
+            /\ Logged(ev.epoch, ev.seq)
             /\ \/ BootAck /\ act' = "BootAck"
                \/ CatchUpAck /\ act' = "CatchUpAck"
             /\ srcAck' = [epoch |-> ev.epoch, seq |-> Rank(ev.epoch, ev.seq)]
@@ -200,11 +213,13 @@ ApplyEvent ==
 
 LaneBeginEvent ==
     /\ lane.kind = LaneKind(ev.kind) /\ lane.epoch = ev.epoch
+    /\ Logged(ev.epoch, ev.target) /\ Logged(ev.epoch, ev.cursor)
     /\ lane.target = Rank(ev.epoch, ev.target)
     /\ lane.cursor = Rank(ev.epoch, ev.cursor)
     /\ Noop
 
 DeltaPushEvent ==
+    /\ Logged(ev.epoch, ev.prev) /\ Logged(ev.epoch, ev.seq)
     /\ lane.cursor = Rank(ev.epoch, ev.prev)
     /\ CatchUpPush /\ act' = "CatchUpPush"
     /\ lane'.cursor = Rank(ev.epoch, ev.seq)
@@ -254,7 +269,11 @@ Silent ==
     \* applyRolledBackSplit removes the intent without emitting split.fold
     \/ srcTerminal.outcome = "rolled_back" /\ MetaFoldObserved /\ act' = "MetaFoldObserved"
 
-TraceInit == l = 1 /\ act = "(init)" /\ Init
+\* An export without split.observe validates nothing: no initial state, so
+\* TraceAccepted fails and reports it.
+NoObservation == Len(Observes) = 0
+
+TraceInit == ~NoObservation /\ l = 1 /\ act = "(init)" /\ Init
 
 TraceNext ==
     \/ l <= Len(TraceLog) /\ Observed /\ l' = l + 1
@@ -272,9 +291,11 @@ MarkAccepted ==
 
 TraceAccepted ==
     \/ TLCGet(1) = TRUE
-    \/ /\ PrintT(<<"TraceUnmatched", TLCGet(2),
-                   TraceLog[TLCGet(2)].event.name,
-                   Detail(TraceLog[TLCGet(2)].event)>>)
+    \/ /\ PrintT(IF NoObservation
+                  THEN <<"TraceUnmatched", 1, "(no split.observe)", "">>
+                  ELSE <<"TraceUnmatched", TLCGet(2),
+                         TraceLog[TLCGet(2)].event.name,
+                         Detail(TraceLog[TLCGet(2)].event)>>)
        /\ FALSE
 
 TraceNotFinished == l <= Len(TraceLog)

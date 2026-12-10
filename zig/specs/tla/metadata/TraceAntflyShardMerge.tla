@@ -37,6 +37,19 @@
   silent model steps; write identities are therefore unconstrained by the
   trace (NWrites is small).  Events of other transitions are dropped.
 
+  Copy attempts: the code's attempt <<att_term, att_seq>> (donor term, per
+  node sequence) and the model's attempt number differ, so attOf binds each
+  logged attempt to the model attempt of the message that consumed it, one
+  to one: a checkpoint logged with attempt P must be a model message of the
+  attempt P is bound to, and an unbound P must be a model attempt no logged
+  attempt is bound to.  A qualify_cutover, bootstrap_complete, finalize or
+  rollback that names another attempt than the one the receiver began is
+  therefore rejected.  A successful merge.step must agree with the record:
+  next_phase finalized or rolled_back only once the model record is in that
+  phase, any other next_phase only while the record is not terminal.
+  An export with no merge.observe has no transition to validate and is
+  rejected (first unmatched event 1, "(no merge.observe)").
+
   Usage: make tla-conformance SCENARIO=standby-scaling DOMAIN=merge
          TRACE_MODEL_CONFORMANCE=TraceAntflyShardMerge
 *)
@@ -86,9 +99,10 @@ TraceMaxCrash ==
 
 VARIABLES
     l,     \* index of the next unconsumed log event
-    act    \* model action of the last step (labels the witness; not in VIEW)
+    act,   \* model action of the last step (labels the witness; not in VIEW)
+    attOf  \* logged copy attempt <<att_term, att_seq>> -> model attempt
 
-traceVars == <<vars, l, act>>
+traceVars == <<vars, l, act, attOf>>
 
 ev == TraceLog[l].event
 
@@ -127,7 +141,12 @@ ObserveStep ==
     \* terminal, or the controller is waiting for the record phase to move.
     \/ Noop
 
-StepEvent == Noop
+StepEvent ==
+    /\ ev.ok =>
+           IF ev.next_phase \in {"finalized", "rolled_back"}
+           THEN mPhase = ev.next_phase
+           ELSE ~Terminal
+    /\ Noop
 
 ExecEvent ==
     IF ev.result = "begin"
@@ -141,6 +160,21 @@ ExecEvent ==
 
 CoAct(A(_), name) == \E t \in Terms : A(t) /\ act' = name
 
+\* The logged attempt of the current receiver event names model attempt a.
+AttMatches(a) ==
+    LET p == <<ev.att_term, ev.att_seq>>
+    IN IF p \in DOMAIN attOf
+       THEN attOf[p] = a /\ UNCHANGED attOf
+       ELSE /\ \A q \in DOMAIN attOf : attOf[q] # a
+            /\ attOf' = attOf @@ (p :> a)
+
+\* A running coordinator's receiver proposal (PendingMsg is the message the
+\* step sends), or a proposal left by a crashed coordinator that commits now.
+CoRcv(A(_), name) ==
+    \E t \in Terms : A(t) /\ AttMatches(PendingMsg(t, co[t]).att) /\ act' = name
+RqRcv(k) ==
+    \E m \in rq : m.k = k /\ ApplyMsg(m) /\ AttMatches(m.att) /\ act' = "ApplyMsg"
+
 SourceEvent ==
     CASE ev.kind = "prepare" ->
             CoAct(AccSrc, "AccSrc") /\ srcPh' = "accepting"
@@ -150,28 +184,20 @@ SourceEvent ==
             CoAct(RbSrc, "RbSrc") /\ srcPh' = "rolled_back"
       [] OTHER -> FALSE
 
-\* Receiver checkpoint: a running coordinator's step, or a proposal left by a
-\* crashed coordinator that commits now.
+\* Receiver checkpoint, with its logged copy attempt bound (AttMatches).
 ReceiverEvent ==
     /\ CASE ev.kind = "accept" ->
-               \/ CoAct(AccRcv, "AccRcv")
-               \/ \E m \in rq : m.k = "accept" /\ ApplyMsg(m) /\ act' = "ApplyMsg"
+               CoRcv(AccRcv, "AccRcv") \/ RqRcv("accept")
          [] ev.kind = "begin_copy" ->
-               \/ CoAct(CpBegin, "CpBegin")
-               \/ CoAct(RbBegin, "RbBegin")
-               \/ \E m \in rq : m.k = "begin" /\ ApplyMsg(m) /\ act' = "ApplyMsg"
+               CoRcv(CpBegin, "CpBegin") \/ CoRcv(RbBegin, "RbBegin") \/ RqRcv("begin")
          [] ev.kind = "bootstrap_complete" ->
-               \/ CoAct(CpBoot, "CpBoot")
-               \/ \E m \in rq : m.k = "boot" /\ ApplyMsg(m) /\ act' = "ApplyMsg"
+               CoRcv(CpBoot, "CpBoot") \/ RqRcv("boot")
          [] ev.kind = "finalize" ->
-               \/ CoAct(FinRcv, "FinRcv")
-               \/ \E m \in rq : m.k = "fin" /\ ApplyMsg(m) /\ act' = "ApplyMsg"
+               CoRcv(FinRcv, "FinRcv") \/ RqRcv("fin")
          [] ev.kind = "qualify_cutover" ->
-               \/ CoAct(Qualify, "Qualify")
-               \/ \E m \in rq : m.k = "qual" /\ ApplyMsg(m) /\ act' = "ApplyMsg"
+               CoRcv(Qualify, "Qualify") \/ RqRcv("qual")
          [] ev.kind = "rollback" ->
-               \/ CoAct(RbRcv, "RbRcv")
-               \/ \E m \in rq : m.k = "rb" /\ ApplyMsg(m) /\ act' = "ApplyMsg"
+               CoRcv(RbRcv, "RbRcv") \/ RqRcv("rb")
          [] OTHER -> FALSE
     /\ RcvMatches(ev)
 
@@ -180,18 +206,21 @@ FoldEvent ==
     THEN PublishRoute /\ act' = "PublishRoute"
     ELSE mPhase = "rolled_back" /\ Noop
 
-Observed ==
+OtherEvent ==
     CASE ev.name = "merge.observe" -> ObserveStep
       [] ev.name = "merge.step" -> StepEvent
       [] ev.name = "merge.exec" -> ExecEvent
       [] ev.name = "merge.source" -> SourceEvent
-      [] ev.name = "merge.receiver" -> ReceiverEvent
       [] ev.name = "merge.fold" -> FoldEvent
       [] ev.name = "fault.metadata_leader" -> Noop
       [] ev.name = "fault.data_owner" ->
             \/ LeaderChange /\ act' = "LeaderChange"
             \/ Noop
       [] OTHER -> FALSE
+
+Observed ==
+    IF ev.name = "merge.receiver" THEN ReceiverEvent
+    ELSE OtherEvent /\ UNCHANGED attOf
 
 \* Model actions that log nothing in the export.
 Silent ==
@@ -204,15 +233,21 @@ Silent ==
     \/ MetaObserve /\ act' = "MetaObserve"
     \/ RequestRollback /\ act' = "RequestRollback"
 
-TraceInit == l = 1 /\ act = "(init)" /\ Init
+\* An export without merge.observe validates nothing: no initial state, so
+\* TraceAccepted fails and reports it.
+NoObservation == Len(Observes) = 0
+
+TraceInit ==
+    /\ ~NoObservation /\ l = 1 /\ act = "(init)" /\ Init
+    /\ attOf = (<<0, 0>> :> 0)      \* accept carries the empty attempt
 
 TraceNext ==
     \/ l <= Len(TraceLog) /\ Observed /\ l' = l + 1
-    \/ Silent /\ UNCHANGED l
+    \/ Silent /\ UNCHANGED <<l, attOf>>
 
 TraceSpec == TraceInit /\ [][TraceNext]_traceVars
 
-TraceView == <<vars, l>>
+TraceView == <<vars, l, attOf>>
 
 \* TLC register 1: some behavior consumed the whole log. Register 2: the
 \* largest l reached, i.e. the 1-based index of the first unmatched event.
@@ -222,9 +257,11 @@ MarkAccepted ==
 
 TraceAccepted ==
     \/ TLCGet(1) = TRUE
-    \/ /\ PrintT(<<"TraceUnmatched", TLCGet(2),
-                   TraceLog[TLCGet(2)].event.name,
-                   Detail(TraceLog[TLCGet(2)].event)>>)
+    \/ /\ PrintT(IF NoObservation
+                  THEN <<"TraceUnmatched", 1, "(no merge.observe)", "">>
+                  ELSE <<"TraceUnmatched", TLCGet(2),
+                         TraceLog[TLCGet(2)].event.name,
+                         Detail(TraceLog[TLCGet(2)].event)>>)
        /\ FALSE
 
 TraceNotFinished == l <= Len(TraceLog)

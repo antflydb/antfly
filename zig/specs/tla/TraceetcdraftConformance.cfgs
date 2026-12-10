@@ -16,11 +16,13 @@
 \* and checks, with POSTCONDITION TraceAccepted instead of the TraceMatched
 \* liveness trick. Run with -workers 1. witness adds TraceNotFinished (see
 \* scripts/tla-conformance.py).
+\* Keep TraceNotFinished last in witness: TLC stops at the first violated
+\*   invariant, so one listed after it is never checked on the final state.
 
 ==== positive
 CONSTANTS
     Nil         = "0"
-    
+
     ValueEntry  = "ValueEntry"
     ConfigEntry = "ConfigEntry"
 
@@ -62,7 +64,7 @@ POSTCONDITION TraceAccepted
 ==== witness
 CONSTANTS
     Nil         = "0"
-    
+
     ValueEntry  = "ValueEntry"
     ConfigEntry = "ConfigEntry"
 
@@ -90,7 +92,6 @@ PROPERTIES
 
 INVARIANTS
     MarkAccepted
-    TraceNotFinished
     LogInv
     MoreThanOneLeaderInv
     ElectionSafetyInv
@@ -99,5 +100,6 @@ INVARIANTS
     MoreUpToDateCorrectInv
     LeaderCompletenessInv
     CommittedIsDurableInv
+    TraceNotFinished
 
 POSTCONDITION TraceAccepted

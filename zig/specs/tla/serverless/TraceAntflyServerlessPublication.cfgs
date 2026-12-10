@@ -19,6 +19,8 @@
 \* witness: same, plus INVARIANT TraceNotFinished; its counterexample is the
 \*   shortest explanation, each step labeled with act. Used by
 \*   scripts/tla-conformance.py.
+\*   TraceNotFinished is listed last: TLC stops at the first violated
+\*   invariant, so every safety invariant is checked on the final state first.
 \* ReaderPinsSnapshot = FALSE lets each read pin or not, as the logged
 \* manifest decides. Invariants over the ghost artifact state
 \* (HeadManifestDurable, AdoptableManifestDurable, ReaderSnapshotIntact) are
@@ -95,12 +97,12 @@ CHECK_DEADLOCK FALSE
 
 INVARIANTS
     MarkAccepted
-    TraceNotFinished
     TypeOK
     FencedHeadWrites
     NoForkedCommit
     CommittedManifestImmutable
     ReaderSeesCommittedSnapshot
     NeverAdoptedAndCollected
+    TraceNotFinished
 
 POSTCONDITION TraceAccepted

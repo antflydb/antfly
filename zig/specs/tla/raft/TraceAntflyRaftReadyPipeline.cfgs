@@ -21,6 +21,8 @@
 \* witness: same, plus INVARIANT TraceNotFinished, which the shortest
 \*   explaining behavior violates; its counterexample labels each step with
 \*   the model action (act). Used by scripts/tla-conformance.py.
+\* Keep TraceNotFinished last in witness: TLC stops at the first violated
+\*   invariant, so one listed after it is never checked on the final state.
 
 ==== positive
 CONSTANTS

@@ -34,8 +34,11 @@
                     CasPut / Release / VacBarrierPut / VacBarrierRelease, in
                     its writing branch; rec' must equal the logged record
                     (head, owner, token, released, expired). Real fencing
-                    tokens are renamed in acquisition order (tmap): the
-                    model only compares tokens, so the renaming is exact.
+                    tokens are renamed in acquisition order (tmap). An
+                    acquisition's real token must exceed every token
+                    acquired before it (reserveFencingToken is monotonic
+                    and retention compares tokens numerically), so the
+                    renaming preserves order and is exact.
     manifest_put    PutManifest: pver' = version, the new manifest's token
                     and parent equal the logged ones.
     artifact_put    Upload (first object of the attempt) or a no-op while
@@ -200,7 +203,7 @@ HeadWrite ==
     /\ rec'.released = ev.released
     /\ rec'.expired = ev.expired
     /\ IF act' \in AcqActs
-         THEN /\ ev.token \notin DOMAIN tmap
+         THEN /\ \A t \in DOMAIN tmap : ev.token > t
               /\ tmap' = tmap @@ (ev.token :> rec'.tok)
          ELSE /\ rec'.tok = TokOf(ev.token)
               /\ UNCHANGED tmap

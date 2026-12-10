@@ -211,11 +211,22 @@ ObsClose ==
 \* Watermark writes name the live index. Inside an open call the close event
 \* that follows carries the value; with no consumer for the index (it never
 \* opened a catch-up call) the write is outside this model.
+\* derived.record is logged when a record is collected into a window, before
+\* the window is applied, and is credited to applied[c] here. An in-call
+\* checkpoint (persist after a window, or the save before derived.close) can
+\* therefore cover at most what the call has collected or scanned past
+\* (pos[c]), or, if it collected nothing, the call's target (via=target).
+InCallCheckpoint(c, x) ==
+    \/ x <= pos[c]
+    \/ ~appliedInCall[c] /\ x = target[c]
+
 ObsApplied ==
     LET c == ev.index \o "/live" IN
     IF c \notin Indexes THEN Noop("(applied, no consumer)")
     ELSE \/ joined[c] /\ applied[c] = ev.seq /\ Noop("(applied)")
-         \/ phase[c] = "scan" /\ Noop("(applied in call)")
+         \/ /\ phase[c] = "scan"
+            /\ InCallCheckpoint(c, ev.seq)
+            /\ Noop("(applied in call)")
          \/ Join(c, ev.seq)
          \/ ExternalApplied(c, ev.seq)
 

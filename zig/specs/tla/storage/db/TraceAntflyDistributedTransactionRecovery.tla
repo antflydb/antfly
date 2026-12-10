@@ -30,8 +30,10 @@
   and may occur between logged events.
 
   Constants are derived from the trace: Participants = the shard ids,
-  Coord = the shard of the first InitTransaction. The VOPR decision record
-  holds no intents, so CoordinatorWrites = FALSE.
+  Coord = the shard of the first InitTransaction. The model has one
+  transaction: TraceTxn, the txnId of the first InitTransaction. Every event
+  must carry that txnId; an event for another transaction is unmatched.
+  The VOPR decision record holds no intents, so CoordinatorWrites = FALSE.
 
   Usage (single worker, BFS):
     env JSON=trace.ndjson java -cp tla2tools.jar:CommunityModules-deps.jar \
@@ -80,6 +82,11 @@ TraceCoord ==
     TLCEval(LET inits == SelectSeq(TraceLog,
                             LAMBDA x: x.event.name = "InitTransaction")
             IN inits[1].event.shardId)
+
+TraceTxn ==
+    TLCEval(LET inits == SelectSeq(TraceLog,
+                            LAMBDA x: x.event.name = "InitTransaction")
+            IN inits[1].event.txnId)
 
 VARIABLES
     l,       \* index of the next unconsumed log event
@@ -196,7 +203,7 @@ Silent == Step /\ UNCHANGED <<rec, lastObs>>
 TraceInit == l = 1 /\ act = "(init)" /\ lastObs = <<"(init)", "">> /\ Init
 
 TraceNext ==
-    \/ l <= Len(TraceLog) /\ Observed /\ l' = l + 1
+    \/ l <= Len(TraceLog) /\ ev.txnId = TraceTxn /\ Observed /\ l' = l + 1
     \/ Silent /\ UNCHANGED l
 
 TraceSpec == TraceInit /\ [][TraceNext]_traceVars

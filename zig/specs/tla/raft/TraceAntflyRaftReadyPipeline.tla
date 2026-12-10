@@ -121,7 +121,11 @@ FrontObs(g, s) ==
 \* except that an append from a new leader may truncate the persisted,
 \* uncommitted, unapplied tail (raft log.zig truncateAndAppend lowers
 \* stable_index); the next Ready rewrites it. Truncation needs no pending
-\* write and never reaches the commit or applied index.
+\* write and never reaches the previously committed or the applied index.
+\* The same append may commit its replacement entries before they are
+\* persisted, so the new commit index can be ahead of the lowered stable
+\* index (log.zig test "raft log replacement waits for its own persistence
+\* identity").
 EnvJump(g, s) ==
     LET f == FrontObs(g, s)
         cut == s.stable < stable[g]
@@ -131,7 +135,7 @@ EnvJump(g, s) ==
     /\ s.applied = applying[g]
     /\ s.stable <= stable[g]
     /\ cut => /\ pend[g] = {}
-              /\ s.stable >= s.commit /\ s.stable >= commit[g]
+              /\ s.stable >= commit[g]
               /\ s.stable >= applying[g]
               /\ s.last > s.stable
     /\ s.last >= (IF cut THEN s.stable ELSE accIdx[g])
@@ -270,6 +274,8 @@ ApplyStep ==
     ELSE /\ applyQ # <<>>
          /\ Head(applyQ).g = ev.g
          /\ Head(applyQ).lo + 1 = ev.lo /\ Head(applyQ).hi = ev.hi
+         \* the task carried every entry of its range, none missing
+         /\ ev.entries = ev.hi - ev.lo + 1
          /\ ApplyWorker /\ act' = "ApplyWorker"
 
 Observed ==

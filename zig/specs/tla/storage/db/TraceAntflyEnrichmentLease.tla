@@ -23,6 +23,8 @@
 
   Events (tracing/antfly_trace_writer.zig protocolEvent):
     replay.append{seq,hints}            docstore.zig writeReplayEntries
+    replay.retire{up_to,through,all_through,keys,done}
+                                        docstore.zig retireReplaySlice
     lease.cached{key,owner,epoch}       ownership.zig ensureLease fast path
     lease.acquire{key,owner,acquired,kind,epoch}
                                         ownership.zig ensureLease, durable path
@@ -52,6 +54,15 @@
     applied.published  -> PublishApplied(a) to the logged watermark
     lease.release      -> Expire then Crash(a): the clean close releases the
                           durable lease and drops volatile state
+    replay.retire      -> Truncate to the logged target up_to (capped at the
+                          committed cut: rows above it do not exist). Not
+                          guarded by the model's clamp: the step takes the
+                          logged watermark as is, so a retirement past
+                          enrichment's applied watermark fails
+                          WatermarksOrdered / PendingReplayRetained instead
+                          of being silently unmatched. A slice with
+                          done=false may stop short of up_to; taking up_to
+                          for it is conservative (stricter).
   Silent steps: RetryDue / ProcessNew (provider outcomes are not logged),
   PublishApplied that leaves applied unchanged (production logs only an
   advancing publish), Expire right before a logged takeover, and Tick.
@@ -80,7 +91,7 @@ EnrichKey == TLCEval(LET ks == {k \in 1..FirstPass : Raw[k].event.name \in Lease
 
 TraceLog ==
     TLCEval(SelectSeq(Raw, LAMBDA x:
-        \/ x.event.name = "replay.append"
+        \/ x.event.name \in {"replay.append", "replay.retire"}
         \/ x.event.name \in PassNames
         \/ x.event.name \in LeaseNames /\ x.event.key = EnrichKey))
 
@@ -201,6 +212,16 @@ ObsPublished ==
     /\ KeepAcq
     /\ act' = "PublishApplied"
 
+\* retireReplaySlice deleted the journal rows through its target. Taken as
+\* logged; the invariants judge it.
+ObsRetire ==
+    LET t == IF ev.up_to < Cut THEN ev.up_to ELSE Cut
+    IN /\ truncated' = IF t > truncated THEN t ELSE truncated
+       /\ UNCHANGED <<leaseVars, nextSeq, status, needs, outVars, schedVars,
+                     ckptVars, ownerVars, budgetVars, ghostVars>>
+       /\ KeepAcq
+       /\ act' = "Truncate"
+
 \* DB close: releaseFenced clears the durable lease (Expire) and the runtime
 \* is dropped (Crash).
 ObsRelease ==
@@ -221,6 +242,7 @@ ObsRelease ==
 
 Observed ==
     CASE ev.name = "replay.append" -> ObsAppend
+      [] ev.name = "replay.retire" -> ObsRetire
       [] ev.name = "lease.acquire" -> ObsAcquire
       [] ev.name = "lease.cached" -> ObsCached
       [] ev.name = "lease.release" -> ObsRelease

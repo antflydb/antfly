@@ -19,6 +19,8 @@
 \* witness: same, plus INVARIANT TraceNotFinished, which the shortest
 \*   explaining behavior violates; its counterexample labels each step with
 \*   the model action (act). Used by scripts/tla-conformance.py.
+\*   TraceNotFinished is listed last: TLC stops at the first violated
+\*   invariant, so every safety invariant is checked on the final state first.
 
 ==== positive
 CONSTANTS
@@ -42,6 +44,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 SPECIFICATION TraceSpec
 VIEW TraceView
@@ -80,6 +83,7 @@ CONSTANTS
     BuggyCoordNeverPresumesAbort = FALSE
     BuggyHandoffSkipsLocks = FALSE
     BuggyUnfencedMissingAbortAck = FALSE
+    BuggyDecideOverDecided = FALSE
 
 SPECIFICATION TraceSpec
 VIEW TraceView
@@ -87,12 +91,12 @@ CHECK_DEADLOCK FALSE
 
 INVARIANTS
     MarkAccepted
-    TraceNotFinished
     TypeOK
     Agreement
     PreparedAbortJustified
     DecisionNeverReverses
     NoFalseFailure
     DecisionOutlivesPrepared
+    TraceNotFinished
 
 POSTCONDITION TraceAccepted

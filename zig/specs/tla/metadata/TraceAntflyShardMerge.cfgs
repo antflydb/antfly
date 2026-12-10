@@ -21,6 +21,8 @@
 \*   scripts/tla-conformance.py.
 \* Both check today's ordinary protocol (Mode = "ordinary", every Buggy* and
 \* lead switch FALSE). Client writes are silent, so NWrites = 1 is enough.
+\* Keep TraceNotFinished last in witness: TLC stops at the first violated
+\*   invariant, so one listed after it is never checked on the final state.
 
 ==== positive
 CONSTANTS
@@ -94,7 +96,6 @@ CHECK_DEADLOCK FALSE
 
 INVARIANTS
     MarkAccepted
-    TraceNotFinished
     TypeOK
     NoAckedWriteLost
     NoDoubleServe
@@ -102,5 +103,6 @@ INVARIANTS
     AcceptingOnlyCurrentTransition
     ArbitrationExclusive
     TerminalReleasesReservation
+    TraceNotFinished
 
 POSTCONDITION TraceAccepted
