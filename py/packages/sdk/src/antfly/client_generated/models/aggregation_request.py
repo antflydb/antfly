@@ -71,9 +71,9 @@ class AggregationRequest:
             - Analytics: significant_terms
         from_ (str | Unset): Relation a top-level aggregation reads, like a CTE name:
             `$matches` (default for field aggregations), every document the request
-            matches; `$candidates` (default and only choice for `_computed.<name>`
-            aggregations), the candidate window the rerank stages and `post_filter`
-            see; `$fused`, the fused window before reranking; `$hits`, the returned
+            matches; `$candidates` (default for `_computed.<name>` aggregations, which
+            also accept `$hits`), the candidate window the rerank stages and
+            `post_filter` see; `$fused`, the fused window before reranking; `$hits`, the returned
             page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the
             nodes a graph operation returned in this table. Every aggregation type
             works over every relation.

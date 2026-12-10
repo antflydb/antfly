@@ -713,7 +713,7 @@ pub const AggregationRange = struct {
 
 pub const AggregationRequest = struct {
     type: AggregationType,
-    /// Relation a top-level aggregation reads, like a CTE name: `$matches` (default for field aggregations), every document the request matches; `$candidates` (default and only choice for `_computed.<name>` aggregations), the candidate window the rerank stages and `post_filter` see; `$fused`, the fused window before reranking; `$hits`, the returned page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the nodes a graph operation returned in this table. Every aggregation type works over every relation.
+    /// Relation a top-level aggregation reads, like a CTE name: `$matches` (default for field aggregations), every document the request matches; `$candidates` (default for `_computed.<name>` aggregations, which also accept `$hits`), the candidate window the rerank stages and `post_filter` see; `$fused`, the fused window before reranking; `$hits`, the returned page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the nodes a graph operation returned in this table. Every aggregation type works over every relation.
     from: ?[]const u8 = null,
     /// Field to aggregate on. Required unless `fields` is supplied for a multi-field terms aggregation.
     field: ?[]const u8 = null,
@@ -48860,7 +48860,40 @@ pub const QueryConflictError = union(enum) {
 pub const QueryDependencyError = struct {
     code: []const u8,
     message: []const u8,
+    /// The index the request named that the table does not declare (`index_not_found` only).
+    index: ?[]const u8 = null,
     retryable: bool,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "code", "code", false },
+        .{ "message", "message", false },
+        .{ "index", "index", true },
+        .{ "retryable", "retryable", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("code");
+        try jw.write(self.code);
+        try jw.objectField("message");
+        try jw.write(self.message);
+        if (self.index) |value| {
+            try jw.objectField("index");
+            try jw.write(value);
+        }
+        try jw.objectField("retryable");
+        try jw.write(self.retryable);
+        try jw.endObject();
+    }
 };
 
 /// Evaluate expressions after global retrieval merging, before final offset/limit. Candidates require candidate_count; matches require max_rows and fail if the full qualifying population exceeds that budget. Cursor pagination, pruning, and ordinary aggregations cannot be combined with evaluation. A reranker may order the candidates first (candidates scope only). NULL inputs skip inference; errors fail. Evaluation working memory is bounded at 64 MiB per request; exceeding it fails with a decision limit error instead of returning partial results. Embedded storage queries reject evaluation.
@@ -50533,6 +50566,7 @@ pub const QueryUnprocessableError = union(enum) {
         if (objectHasAnyKey(source.object, &.{
             "code",
             "message",
+            "index",
             "retryable",
         })) {
             if (try parseStructuralVariant(QueryDependencyError, allocator, source, options)) |parsed| return .{ .query_dependency_error = parsed };

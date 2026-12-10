@@ -17,7 +17,7 @@ One call answers a customer's question from your help articles. It retrieves the
 
 ```bash
 antfly agents retrieval --table help_center \
-  --semantic-search "Can I get my money back if I cancel?" \
+  --semantic "Can I get my money back if I cancel?" \
   --indexes "title_content" \
   --fields "title,content" \
   --limit 20 \
@@ -137,7 +137,7 @@ One request to the retrieval agent runs the whole pipeline:
   <TabsContent value="cli">
 ```bash
 antfly agents retrieval --table help_center \
-  --semantic-search "Can I get my money back if I cancel?" \
+  --semantic "Can I get my money back if I cancel?" \
   --indexes "title_content" \
   --fields "title,content" \
   --limit 20 \

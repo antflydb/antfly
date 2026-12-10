@@ -1320,6 +1320,7 @@ pub const Detail = enum(c_int) {
     external_transaction_decision_changed = 1228,
     body_buffer_allocation_failed = 1229,
     unsupported_hierarchy_grouping = 1230,
+    graph_metric_global_materialization_required = 1231,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2239,6 +2240,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidEnrichmentConfig => status(.invalid_argument, .invalid_enrichment_config),
         error.UnsupportedQueryRequest, error.UnsupportedAggregation => status(.unsupported, .unsupported_query_request),
         error.UnsupportedHierarchyGrouping => status(.unsupported, .unsupported_hierarchy_grouping),
+        error.GraphMetricGlobalMaterializationRequired => status(.unsupported, .graph_metric_global_materialization_required),
         error.UnsupportedNodeFilterQuery => status(.invalid_argument, .unsupported_node_filter_query),
         error.UnsupportedFilterQueryRequest => status(.unsupported, .unsupported_filter_query_request),
         error.UnsupportedExclusionQueryRequest => status(.unsupported, .unsupported_exclusion_query_request),
@@ -3737,6 +3739,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .body_capacity_exceeded => "BodyCapacityExceeded",
         .body_buffer_allocation_failed => "BodyBufferAllocationFailed",
         .unsupported_hierarchy_grouping => "UnsupportedHierarchyGrouping",
+        .graph_metric_global_materialization_required => "GraphMetricGlobalMaterializationRequired",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",
         .inference_worker_executable_not_configured => "InferenceWorkerExecutableNotConfigured",

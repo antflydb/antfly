@@ -9922,7 +9922,12 @@ pub const AntflyApiHandler = struct {
             return err;
         };
         defer encoding_budget.allocator().free(encoded);
-        const response_status: u16 = if (output.catalog_receipt) |receipt| if (receipt.state == .unknown or receipt.state == .rejected) 409 else if (receipt.state == .pending) 202 else 200 else if (output.ddl_receipt) |receipt| sqlDdlReceiptHttpStatus(receipt.state) else 200;
+        // Report the least settled part: a committed catalog record must not
+        // mask a table whose activation is still pending (or vice versa).
+        const catalog_status: u16 = if (output.catalog_receipt) |receipt| if (receipt.state == .unknown or receipt.state == .rejected) 409 else if (receipt.state == .pending) 202 else 200 else 200;
+        const ddl_status: u16 = if (output.ddl_receipt) |receipt| sqlDdlReceiptHttpStatus(receipt.state) else 200;
+        const outcome_status: u16 = if (output.mutation_outcome) |outcome| (if (outcome == .committed_pending) 202 else 200) else 200;
+        const response_status: u16 = @max(catalog_status, ddl_status, outcome_status);
         return jsonResponse(ctx, response_status, encoded) catch |err| {
             if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = "mutation completed but its acknowledgement could not be encoded; do not replay the statement", .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
             return err;
@@ -18972,7 +18977,10 @@ fn documentMutationCampaign(reference_bytes: []const u8) !void {
                 if (input.resolve_many.storage_names.len != 1 or !std.mem.eql(u8, input.resolve_many.storage_names[0], "docs")) return error.UnexpectedCatalogCall;
                 const name = try (system_catalog.Target{ .table = "docs" }).resourceNameAlloc(a);
                 defer a.free(name);
-                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = &.{name} }, .{});
+                // Current metadata answers a reverse physical lookup with the
+                // bindings themselves when the caller asks for them.
+                const bindings = [_]?system_catalog.ResolvedTable{.{ .table_id = 7, .name = "docs", .query_definition = if (input.resolve_many.include_query_definitions) .{ .table_id = 7, .schema_json = self.schema, .read_schema_json = "", .indexes_json = "{}" } else null }};
+                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = &.{name}, .storage_tables = if (input.resolve_many.include_storage_bindings) &bindings else &.{} }, .{});
             }
             if (input.resolve_many.targets.len == 0) return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{} }, .{});
             const tables = try a.alloc(?system_catalog.ResolvedTable, input.resolve_many.targets.len);
@@ -19047,7 +19055,16 @@ test "httpx SQL LATERAL original campaign executes captured native table relatio
                     a.free(names);
                 }
                 for (input.resolve_many.storage_names, names) |name, *logical| logical.* = try (system_catalog.Target{ .table = name }).resourceNameAlloc(a);
-                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = names }, .{});
+                // Current metadata answers a reverse physical lookup with the
+                // bindings themselves when the caller asks for them.
+                const bindings = try a.alloc(?system_catalog.ResolvedTable, if (input.resolve_many.include_storage_bindings) input.resolve_many.storage_names.len else 0);
+                defer a.free(bindings);
+                for (bindings, 0..) |*binding, i| {
+                    const name = input.resolve_many.storage_names[i];
+                    const id: u64 = if (std.mem.eql(u8, name, "usage_records")) 7 else if (std.mem.eql(u8, name, "balance_records")) 8 else return error.TableNotFound;
+                    binding.* = .{ .table_id = id, .name = name, .query_definition = if (input.resolve_many.include_query_definitions) .{ .table_id = id, .schema_json = self.schema, .read_schema_json = "", .indexes_json = "{}" } else null };
+                }
+                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = names, .storage_tables = bindings }, .{});
             }
             const tables = try a.alloc(?system_catalog.ResolvedTable, input.resolve_many.targets.len);
             defer a.free(tables);
@@ -20284,11 +20301,10 @@ fn postgresNativeMutationCampaignsWithReadPolicy(comptime selected: []const []co
         }
         try parity.runPostgresMutations(alloc, &handler, &tables, &source.records, reference, if (selected.len != 0) selected else campaign.ids);
         if (comptime selected.len == 2 and std.mem.eql(u8, selected[0], "sql-1432") and std.mem.eql(u8, selected[1], "sql-1462")) {
-            // A single-owner source uses one retained native range view, not
-            // the multi-relation statement-capture callback. VALUES conflict
-            // resolution must not add a full source/table read.
-            try std.testing.expectEqual(@as(usize, 0), source.captures);
-            try std.testing.expectEqual(@as(usize, 1), source.unbounded_reads.load(.monotonic));
+            // A single-owner source reads its table once, through either one
+            // retained native range view or a one-scan statement snapshot.
+            // VALUES conflict resolution must not add a full source/table read.
+            try std.testing.expectEqual(@as(usize, 1), source.captures + source.unbounded_reads.load(.monotonic));
             try std.testing.expect(source.lookup_calls.load(.monotonic) > 0);
         }
         completed_campaigns += 1;
@@ -20354,7 +20370,10 @@ test "httpx SQL executes one relational page with exact integer parameters" {
                 if (input.resolve_many.storage_names.len != 1 or !std.mem.eql(u8, input.resolve_many.storage_names[0], "usage_records")) return error.UnexpectedCatalogCall;
                 const name = try (system_catalog.Target{ .table = "usage_records" }).resourceNameAlloc(a);
                 defer a.free(name);
-                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = &.{name} }, .{});
+                // Current metadata answers a reverse physical lookup with the
+                // bindings themselves when the caller asks for them.
+                const bindings = [_]?system_catalog.ResolvedTable{.{ .table_id = 7, .name = "usage_records", .query_definition = if (input.resolve_many.include_query_definitions) .{ .table_id = 7, .schema_json = self.schema, .read_schema_json = "", .indexes_json = "{}" } else null }};
+                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = &.{name}, .storage_tables = if (input.resolve_many.include_storage_bindings) &bindings else &.{} }, .{});
             }
             if (input.resolve_many.targets.len == 0) return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{} }, .{});
             if (input.resolve_many.targets.len != 1 or !std.mem.eql(u8, input.resolve_many.targets[0].table, "usage_records")) return error.UnexpectedCatalogCall;
@@ -21973,8 +21992,15 @@ test "httpx SQL coordinated UNIQUE owner rejects duplicate batch and updates def
             if (input == .policy_publication_status) return a.dupe(u8, "null");
             if (input == .write_validation) return std.json.Stringify.valueAlloc(a, .{ .schema_json = schema_json }, .{});
             if (input != .resolve_many) return error.UnexpectedCatalogCall;
-            if (input.resolve_many.targets.len != 1 or !std.mem.eql(u8, input.resolve_many.targets[0].table, "usage_records")) return error.UnexpectedCatalogCall;
             const tables = [_]?system_catalog.ResolvedTable{.{ .table_id = 7, .name = "usage_records", .query_definition = if (input.resolve_many.include_query_definitions) .{ .table_id = 7, .schema_json = schema_json, .read_schema_json = "", .indexes_json = "{}" } else null }};
+            if (input.resolve_many.storage_names.len != 0) {
+                // Batch preparation resolves the physical table's binding.
+                if (input.resolve_many.storage_names.len != 1 or !std.mem.eql(u8, input.resolve_many.storage_names[0], "usage_records")) return error.UnexpectedCatalogCall;
+                const name = try (system_catalog.Target{ .table = "usage_records" }).resourceNameAlloc(a);
+                defer a.free(name);
+                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &.{}, .logical_names = &.{name}, .storage_tables = if (input.resolve_many.include_storage_bindings) &tables else &.{} }, .{});
+            }
+            if (input.resolve_many.targets.len != 1 or !std.mem.eql(u8, input.resolve_many.targets[0].table, "usage_records")) return error.UnexpectedCatalogCall;
             return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{ .revision = 7, .tables = &tables }, .{});
         }
         fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
@@ -22058,7 +22084,7 @@ test "httpx SQL coordinated UNIQUE owner rejects duplicate batch and updates def
     var backend_runtime = try db_mod.background_runtime.BackendRuntimeHandle.init(alloc, .{ .backend = .io_threaded });
     defer backend_runtime.deinit();
     var native_reads = table_reads.BoundTableReadSource.init("usage_records", 8, &db, raft_mod.read_gate.alreadyReadSafeBarrier());
-    var server = ApiHttpServer.init(alloc, .{ .backend_runtime = backend_runtime.ptr() }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .supports_query_definitions = true } }, .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.lookup, .open_relational_read = Fixture.openRead, .scan = undefined, .query = undefined } }, .{ .ptr = &fixture, .vtable = &.{ .batch = Fixture.batch, .commit_batch = Fixture.commit } });
+    var server = ApiHttpServer.init(alloc, .{ .backend_runtime = backend_runtime.ptr() }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog, .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.freeSnapshot, .supports_query_definitions = true } }, .{ .ptr = &fixture, .vtable = &.{ .lookup = Fixture.lookup, .open_relational_read = Fixture.openRead, .scan = undefined, .query = undefined } }, .{ .ptr = &fixture, .supports_transaction_producers = true, .vtable = &.{ .batch = Fixture.batch, .commit_batch = Fixture.commit } });
     defer server.deinit();
     var handler = AntflyApiHandler{ .api_server = &server };
     const corpus = try std.json.parseFromSlice(std.json.Value, alloc, @import("antfly_local_sources").sql_parity_fixtures.inventory, .{});

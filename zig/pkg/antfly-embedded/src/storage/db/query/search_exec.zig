@@ -1151,6 +1151,12 @@ pub fn searchComposed(
     // require those component-local bodies.
     const defer_component_bodies = composedDefersComponentBodies(req);
     var shared_req = req;
+    const capture = req.captured_relations.len > 0 and !req.fusion_union;
+    const capture_window = capture and req.relationAggregationsNeedWindow();
+    if (capture) {
+        shared_req.offset = 0;
+        shared_req.limit = req.offset +| req.limit;
+    }
     if (defer_component_bodies) shared_req.include_stored = false;
     if (shared_filter) |*filter| {
         shared_req.resolved_doc_filter = filter;
@@ -1356,6 +1362,12 @@ pub fn searchComposed(
         fusion_req.limit = @intCast(@min(union_size, std.math.maxInt(u32)));
         fusion_req.pruner = null;
     }
+    // In-process callers (Lite) capture the relations the request reads
+    // beyond the page; the fused window is the page plus its offset.
+    if (capture_window) {
+        fusion_req.offset = 0;
+        fusion_req.limit = shared_req.offset +| shared_req.limit;
+    }
     var base = if (named_sets.items.len == 0)
         try emptySearchResult(alloc)
     else if (named_sets.items.len == 1)
@@ -1364,30 +1376,46 @@ pub fn searchComposed(
         try executor.fuse_named_sets(executor.ctx, alloc, fusion_req, named_sets.items);
     if (bench_query_profile) fuse_ns = platform_time.monotonicNs() - fuse_start_ns;
     errdefer base.deinit();
-
-    const fused_resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, base.hits);
-    try named_sets.append(alloc, .{
-        .name = "$fused_results",
-        .hits = base.hits,
-        .total_hits = base.total_hits,
-        .total_hits_relation = base.total_hits_relation,
-        .resolved_doc_set = fused_resolved_doc_set,
-    });
-    try named_sets.append(alloc, .{
-        .name = "$query_results",
-        .hits = base.hits,
-        .total_hits = base.total_hits,
-        .total_hits_relation = base.total_hits_relation,
-        .resolved_doc_set = fused_resolved_doc_set,
-    });
-
     try appendEmbeddingsResultAlias(alloc, shared_req, executor, &named_sets, &owned_results, &owned_resolved_sets);
+    const window = if (capture) base.hits[0..@min(base.hits.len, shared_req.limit)] else base.hits;
+    const skip = if (capture) @min(window.len, req.offset) else 0;
+    const page = window[skip..];
+    if (capture) {
+        for (shared_req.captured_relations) |name| {
+            if (types.isRetrieverListRelation(name)) {
+                if (graph_exec.findNamedSetByRef(named_sets.items, name)) |set| try base.recordRelationMembers(name, set.hits);
+            } else {
+                try base.recordRelationMembers(name, window);
+            }
+        }
+    }
+
+    const fused_set: graph_exec.NamedResultSet = .{
+        .name = "$fused_results",
+        .hits = window,
+        .total_hits = if (capture_window) @intCast(window.len) else base.total_hits,
+        .total_hits_relation = base.total_hits_relation,
+        .resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, window),
+    };
+    try named_sets.append(alloc, fused_set);
+    if (shared_req.relation_aggregation_sources.candidates) {
+        var candidates = fused_set;
+        candidates.name = "$candidates";
+        try named_sets.append(alloc, candidates);
+    }
+    var page_set = fused_set;
+    page_set.name = "$query_results";
+    page_set.hits = page;
+    if (capture) page_set.total_hits = @intCast(page.len);
+    if (skip != 0) page_set.resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, page);
+    try named_sets.append(alloc, page_set);
 
     if (shared_req.graph_queries.len > 0) {
         const graph_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
         try executor.attach_graph_results(executor.ctx, alloc, shared_req, &base, named_sets.items);
         if (bench_query_profile) graph_ns = platform_time.monotonicNs() - graph_start_ns;
     }
+    if (capture and page.len != base.hits.len) try pageCapturedWindow(&base, skip, window.len);
     if (collect_sort_profile) {
         try base.setOwnedSortProfile(if (requestHasSortPageOptions(shared_req))
             composedExactSortProfileOrFallback(shared_req, exact_component_sort_profile, composed_candidate_count, base.hits.len, platform_time.monotonicNs() - composed_start_ns)
@@ -1411,6 +1439,22 @@ pub fn searchComposed(
         );
     }
     return base;
+}
+
+/// Move the selected page after graph consumers release their window slices.
+pub fn pageCapturedWindow(result: *types.SearchResult, start: usize, end: usize) !void {
+    const kept = try result.alloc.dupe(types.SearchHit, result.hits[start..end]);
+    for ([_][]types.SearchHit{ result.hits[0..start], result.hits[end..] }) |discarded| {
+        for (discarded) |*hit| {
+            if (result.stored_data_allocator) |body_allocator| {
+                if (hit.stored_data) |body| body_allocator.free(body);
+                hit.stored_data = null;
+            }
+            hit.deinit(result.alloc);
+        }
+    }
+    result.alloc.free(result.hits);
+    result.hits = kept;
 }
 
 fn validateComposedExactSortComponent(req: types.SearchRequest, result: types.SearchResult) !void {
@@ -1525,7 +1569,11 @@ fn appendEmbeddingsResultAlias(
     owned_results: *std.ArrayListUnmanaged(types.SearchResult),
     owned_resolved_sets: *std.ArrayListUnmanaged(*doc_set.ResolvedDocSet),
 ) !void {
-    if (req.graph_queries.len == 0) return;
+    if (req.graph_queries.len == 0) {
+        for (req.captured_relations) |name| {
+            if (std.mem.eql(u8, name, "$embeddings_results")) break;
+        } else return;
+    }
     if (findComposedNamedSet(named_sets.items, "$embeddings_results") != null) return;
 
     var embedding_sets = std.ArrayListUnmanaged(graph_exec.NamedResultSet).empty;

@@ -1868,7 +1868,10 @@ test "SQL command producer native cold restart reenrolls an idle durable HTTP co
         var pending = (try producer.load(&source, a, connection)).?;
         defer pending.deinit();
         var fault: FaultPort = .{ .native = &native, .backend = registration.lease.backend, .mode = mode };
-        try producer.advance(&source, a, "alice", pending.value, owner.instance, hooks.now_ms, native.nonce(), .{ .ptr = &fault, .call = FaultPort.call });
+        // The live enrolling instance may resubmit an expired registration;
+        // a restarted instance observing the same absence must retire it.
+        const observer = if (mode == .expired) id(1001) else owner.instance;
+        try producer.advance(&source, a, "alice", pending.value, observer, hooks.now_ms, native.nonce(), .{ .ptr = &fault, .call = FaultPort.call });
         var failed = (try producer.load(&source, a, connection)).?;
         defer failed.deinit();
         try std.testing.expectEqual(.retired, failed.value.phase);

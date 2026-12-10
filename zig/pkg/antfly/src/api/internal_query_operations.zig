@@ -157,6 +157,7 @@ pub const Context = struct {
 };
 
 pub const QueryPlanningContext = struct {
+    distinguish_missing_index: bool = false,
     retry_not_before_ns: ?*u64 = null,
     /// Borrowed from the coordinator's immutable query catalog cut. Carrying
     /// the selected producer config avoids another metadata read after alias
@@ -310,7 +311,7 @@ pub fn planSemanticQuery(
     defer runtime.deinit();
 
     return .{
-        .vector = try computeManagedQueryVector(&runtime, alloc, index_name, semantic_search, embedding_template, .{
+        .vector = computeManagedQueryVector(&runtime, alloc, index_name, semantic_search, embedding_template, .{
             .storage = if (planning.query_embedding_cache) |cache|
                 if (planning.query_embedding_budget) |budget| .{ .cache = cache, .budget = budget } else null
             else
@@ -321,7 +322,17 @@ pub fn planSemanticQuery(
             .cancellation = planning.query_cancellation,
             .request_id = planning.request_id,
             .retry_not_before_ns = planning.retry_not_before_ns,
-        }),
+        }) catch |err| {
+            if (planning.distinguish_missing_index and err == error.EmbeddingIndexNotFound) {
+                // A declared vector index without a query embedder retains its
+                // dependency error. Only an absent catalog name is a 404.
+                if (try @import("indexes.zig").lookupSingleIndexConfig(alloc, indexes_json, index_name)) |found| {
+                    var config = found;
+                    config.deinit();
+                } else return error.QueryIndexNotFound;
+            }
+            return err;
+        },
         .k = limit,
     };
 }

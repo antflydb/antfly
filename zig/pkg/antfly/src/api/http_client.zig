@@ -7757,8 +7757,9 @@ fn consumerTests() type {
             var status = try client.fetchClusterStatus(base_uri);
             defer status.deinit();
             try std.testing.expectEqual(cluster.ClusterHealth.degraded, status.value.health);
+            // Nodes advertise the batch protocol their history apply supports.
             try std.testing.expectEqual(
-                internal_batch_forwarding.raft_batch_protocol_version,
+                @import("../common/data_raft_protocol.zig").maximumForHistoryApply(@import("storage_source_options").control_only),
                 try client.fetchDataRaftBatchProtocolVersion(base_uri, null, null),
             );
         }

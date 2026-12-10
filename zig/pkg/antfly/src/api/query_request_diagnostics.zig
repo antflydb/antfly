@@ -23,20 +23,44 @@ const reranking = @import("antfly_reranking");
 /// Storage lives on the request stack so reused worker threads and nested
 /// internal queries cannot leak details between requests.
 pub const Context = struct {
+    missing_index: ?struct { alloc: std.mem.Allocator, name: []u8 } = null,
+
     validation: query_contract.ValidationDiagnosticStorage = .{},
     graph: graph.Context = .{},
     reranker_candidate_limit: reranking.CandidateLimitDiagnosticStorage = .{},
+
+    fn clearMissingIndex(self: *Context) void {
+        if (self.missing_index) |index| index.alloc.free(index.name);
+        self.missing_index = null;
+    }
 };
+
+threadlocal var active_context: ?*Context = null;
+
+pub fn recordMissingIndex(alloc: std.mem.Allocator, name: []const u8) !void {
+    const context = active_context orelse return;
+    context.clearMissingIndex();
+    context.missing_index = .{ .alloc = alloc, .name = try alloc.dupe(u8, name) };
+}
+
+pub fn missingIndex() ?[]const u8 {
+    const context = active_context orelse return null;
+    return if (context.missing_index) |index| index.name else null;
+}
 
 /// Binds request-owned diagnostic storage for synchronous query execution.
 /// Bindings are stackable and restore the caller when an internal query exits.
 pub const Scope = struct {
+    previous: ?*Context,
     validation: query_contract.ValidationDiagnosticBinding,
     graph: graph.Scope,
     reranker_candidate_limit: reranking.CandidateLimitDiagnosticBinding,
 
     pub fn init(context: *Context) Scope {
+        const previous = active_context;
+        active_context = context;
         return .{
+            .previous = previous,
             .validation = query_contract.bindValidationDiagnostic(&context.validation),
             .graph = graph.Scope.init(&context.graph),
             .reranker_candidate_limit = reranking.bindCandidateLimitDiagnostic(&context.reranker_candidate_limit),
@@ -44,6 +68,8 @@ pub const Scope = struct {
     }
 
     pub fn deinit(self: Scope) void {
+        active_context.?.clearMissingIndex();
+        active_context = self.previous;
         self.reranker_candidate_limit.deinit();
         self.graph.deinit();
         self.validation.deinit();
@@ -51,6 +77,7 @@ pub const Scope = struct {
 };
 
 pub fn reset() void {
+    if (active_context) |context| context.clearMissingIndex();
     query_contract.resetValidationDiagnostic();
     graph.reset();
     reranking.resetCandidateLimitDiagnostic();
@@ -178,4 +205,23 @@ test "nested query scopes restore their caller reranker diagnostic" {
     inner_scope.deinit();
 
     try std.testing.expectEqual(reranking.Provider.cohere, reranking.takeCandidateLimitDiagnostic().?.provider);
+}
+
+test "missing index diagnostics retain full names and restore the enclosing query" {
+    var outer: Context = .{};
+    const outer_scope = Scope.init(&outer);
+    defer outer_scope.deinit();
+    const prefix: [255]u8 = @splat('a');
+    const name = prefix ++ "é".*;
+    try recordMissingIndex(std.testing.allocator, &name);
+    {
+        var inner: Context = .{};
+        const inner_scope = Scope.init(&inner);
+        defer inner_scope.deinit();
+        try std.testing.expect(missingIndex() == null);
+        try recordMissingIndex(std.testing.allocator, "inner");
+        reset();
+        try std.testing.expect(missingIndex() == null);
+    }
+    try std.testing.expectEqualStrings(&name, missingIndex().?);
 }

@@ -7996,7 +7996,7 @@ fn supportsSelectorRef(req: db_mod.types.SearchRequest, selector: graph_query_mo
 fn supportsResultRef(req: db_mod.types.SearchRequest, ref: []const u8) bool {
     _ = req;
     if (std.mem.startsWith(u8, ref, "$graph_results.")) return true;
-    return std.mem.eql(u8, ref, "$query_results");
+    return std.mem.eql(u8, ref, "$query_results") or db_mod.types.isCapturedRelationName(ref);
 }
 
 fn appendFrontierBatch(
@@ -11736,7 +11736,6 @@ test "distributed graph paged execution trusts only source-filtered anchors acro
     var rows = try executeDistributedConjunctivePattern(
         alloc,
         edge_reader,
-        source_req,
         row_query,
         .{ .paged = .{ .ctx = &pager, .fetch_fn = Pager.fetch } },
         base_result,
@@ -11770,7 +11769,6 @@ test "distributed graph paged execution trusts only source-filtered anchors acro
     var counts = try executeDistributedConjunctivePattern(
         alloc,
         edge_reader,
-        source_req,
         aggregate_query,
         .{ .paged = .{ .ctx = &pager, .fetch_fn = Pager.fetch } },
         base_result,
@@ -12285,8 +12283,12 @@ fn resolveResultRefNodes(
         return error.GraphResultRefNotImplemented;
     }
 
-    if (!std.mem.eql(u8, result_ref.ref, "$query_results") or result_ref.binding != null) {
-        return error.GraphResultRefNotImplemented;
+    if (result_ref.binding != null) return error.GraphResultRefNotImplemented;
+    if (!std.mem.eql(u8, result_ref.ref, "$query_results")) {
+        // Retriever lists, the fused window and the candidate window, captured
+        // where each exists (`SearchResult.relation_members`).
+        const members = base_result.relationMembers(result_ref.ref) orelse return error.GraphResultRefNotImplemented;
+        return try resolveUniqueKeyNodes(alloc, source_table, members, result_ref.limit);
     }
 
     if (result_ref.limit == 0 and baseResultRefMayBeIncomplete(req, base_result))
@@ -12320,6 +12322,29 @@ fn resolveUniqueGraphResultNodes(
         var node = try cloneGraphNodeIdentityParts(alloc, result_node.key, table);
         errdefer node.deinit(alloc);
         _ = try seen.putIfAbsent(alloc, node.ref(), {});
+        try nodes.append(alloc, node);
+        if (limit > 0 and nodes.items.len >= limit) break;
+    }
+    return try nodes.toOwnedSlice(alloc);
+}
+
+fn resolveUniqueKeyNodes(
+    alloc: std.mem.Allocator,
+    source_table: []const u8,
+    keys: []const []const u8,
+    limit: u32,
+) ![]GraphNodeIdentity {
+    var nodes = std.ArrayListUnmanaged(GraphNodeIdentity).empty;
+    errdefer {
+        for (nodes.items) |*node| node.deinit(alloc);
+        nodes.deinit(alloc);
+    }
+    var seen = std.StringHashMapUnmanaged(void).empty;
+    defer seen.deinit(alloc);
+    for (keys) |key| {
+        if ((try seen.getOrPut(alloc, key)).found_existing) continue;
+        var node = try cloneGraphNodeIdentityParts(alloc, key, canonicalGraphNodeTable(source_table, null));
+        errdefer node.deinit(alloc);
         try nodes.append(alloc, node);
         if (limit > 0 and nodes.items.len >= limit) break;
     }

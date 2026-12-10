@@ -27,6 +27,7 @@ from uuid import uuid4
 import pytest
 import requests
 
+from conftest import ready_index_status
 from helpers import PhaseTimings, start_http_server, wait_until
 
 
@@ -568,6 +569,8 @@ def test_grouped_visibility_excludes_a_later_blocked_provider(
     later_started = threading.Event()
     release_later = threading.Event()
     errors: list[Exception] = []
+    # Item inputs of every provider request, in arrival order.
+    provider_requests: list[list[str]] = []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -578,6 +581,7 @@ def test_grouped_visibility_excludes_a_later_blocked_provider(
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 prompt = json.loads(body["messages"][1]["content"])
                 items = []
+                provider_requests.append([item["input"] for item in prompt["items"]])
                 for item in prompt["items"]:
                     if item["input"].startswith("earlier"):
                         earlier_started.set()
@@ -681,6 +685,17 @@ def test_grouped_visibility_excludes_a_later_blocked_provider(
             },
         )
 
+        # Creation returns before the new owner has installed the graph index.
+        # Start the barrier experiment after that initial reconciliation.
+        assert wait_until(
+            lambda: ready_index_status(
+                api.get_index(table, "claims_graph"), until="queryable"
+            ),
+            timeout_s=120,
+            interval_s=0.5,
+            retry_not_found=True,
+        ), api.debug_logs()[-16000:]
+
         def write_earlier():
             # The fixture serializes its shared requests.Session. Use an
             # independent connection so the later write can enter while the
@@ -703,7 +718,16 @@ def test_grouped_visibility_excludes_a_later_blocked_provider(
             return api._check(response)
 
         earlier = pool.submit(write_earlier)
-        assert earlier_started.wait(20), api.debug_logs()[-16000:]
+        if not earlier_started.wait(20):
+            raise AssertionError(
+                (
+                    "earlier provider never received its input",
+                    earlier.result() if earlier.done() else "write still pending",
+                    errors,
+                    provider_requests,
+                    api.debug_logs()[-16000:],
+                )
+            )
         api.batch_write_with_timeout(
             table,
             timeout_s=20,
@@ -715,7 +739,16 @@ def test_grouped_visibility_excludes_a_later_blocked_provider(
         release_earlier.set()
         assert later_started.wait(20), api.debug_logs()[-16000:]
         # The later provider remains blocked throughout the earlier barrier.
-        result = earlier.result(timeout=15)
+        try:
+            result = earlier.result(timeout=15)
+        except TimeoutError:
+            raise AssertionError(
+                (
+                    "earlier barrier waited on the later provider",
+                    provider_requests,
+                    api.debug_logs()[-16000:],
+                )
+            ) from None
         assert result.get("status") not in {
             "committed_pending",
             "committed_repair_required",

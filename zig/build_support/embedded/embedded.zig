@@ -410,7 +410,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         .optimize = optimize,
     });
     public_consumer_mod.addImport("antfly-embedded", antfly_embedded_pkg_mod);
-    const public_consumer_tests = b.addTest(.{ .root_module = public_consumer_mod });
+    const public_consumer_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = public_consumer_mod });
     b.step("embedded-package-test", "Exercise lake readers and SQL through the public Zig package")
         .dependOn(&b.addRunArtifact(public_consumer_tests).step);
     const package_boundary = @import("embedded_boundary.zig").add(b, antfly_embedded_pkg_mod);
@@ -597,6 +597,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi handle registry retires a slot instead of wrapping its generation",
         "capi concurrent calls and closes on one handle never touch freed memory",
         "capi text and dense searches succeed while writes commit",
+        "capi search json computes aggregations over named relations",
         "capi execute graph queries honors identity read generation",
         "capi embedded graph catalog and query retain table identities across reopen",
         "capi fact relationships preserve identities and filter before ranking",
@@ -745,7 +746,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         b.step("index-owner-capi-test", "Verify authority-specific index owner contracts through the C ABI")
             .dependOn(&index_owner_run.step);
     }
-    const maintenance_activity_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const maintenance_activity_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/capi/maintenance_activity.zig"),
         .target = target,
         .optimize = optimize,
@@ -791,11 +792,11 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
 
     // Resolver and scorer are owned by embedded storage. Run their pure tests
     // in embedded CI as well as the compatibility lib-* test targets.
-    const matcher_tests = b.addTest(.{ .root_module = antfly_imports.matcher });
+    const matcher_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = antfly_imports.matcher });
     const run_matcher = b.addRunArtifact(matcher_tests);
     b.step("embedded-matcher-test", "Test the embedded entity matching scorer").dependOn(&run_matcher.step);
     capi_test_step.dependOn(&run_matcher.step);
-    const resolver_tests = b.addTest(.{ .root_module = antfly_imports.resolver });
+    const resolver_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = antfly_imports.resolver });
     const run_resolver = b.addRunArtifact(resolver_tests);
     b.step("embedded-resolver-test", "Test the embedded resolver and Unicode helpers").dependOn(&run_resolver.step);
     capi_test_step.dependOn(&run_resolver.step);
@@ -805,7 +806,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         .optimize = optimize,
     });
     antfly_imports.configureEmbedded(b, resolution_test_mod, link_libc);
-    const resolution_tests = b.addTest(.{ .root_module = resolution_test_mod, .filters = &.{ "resolver curation", "resolver review", "resolver adjudication", "resolver backfill skips", "incremental resolution", "processRecordKeys", "reresolveAll", "embedding (cosine) scoring", "db ttl cleanup defers transaction guarded" } });
+    const resolution_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = resolution_test_mod, .filters = &.{ "resolver curation", "resolver review", "resolver adjudication", "resolver backfill skips", "incremental resolution", "processRecordKeys", "reresolveAll", "embedding (cosine) scoring", "db ttl cleanup defers transaction guarded" } });
     const run_resolution = b.addRunArtifact(resolution_tests);
     b.step("embedded-resolver-replay-test", "Test selective embedded resolver replay").dependOn(&run_resolution.step);
     capi_test_step.dependOn(&run_resolution.step);
