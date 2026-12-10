@@ -10877,6 +10877,8 @@ export interface components {
              * @enum {string}
              */
             dense_embeddings?: "primary_lsm" | "vector_store";
+            /** @description Operator-configured key policy for an encrypted local document primary in default.public. Requires enrolled data stores and an active native primary protocol. Initial indexes must be empty or omitted. Retry an unconfirmed creation using the same table name and definition. */
+            primary_key_policy_id?: string;
         };
         CreateTableRequest: {
             /** @description Explicit tablespace policy for the new table, overriding namespace and database defaults. */

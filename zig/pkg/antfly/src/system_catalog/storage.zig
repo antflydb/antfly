@@ -1984,7 +1984,35 @@ fn requireSqlExtensionDelta(backing: std.mem.Allocator, txn: anytype, group: u64
     }
 }
 
+/// The legacy private birth path did not reserve the public namespace.
+/// Apply the shared name fence only after every metadata voter can enforce it.
+pub fn nativePrimaryNameReserved(alloc: std.mem.Allocator, txn: anytype, group: u64, namespace: u64, name: []const u8) !bool {
+    if (namespace != domain.default_namespace_id) return false;
+    const topology = @import("../metadata/topology_protocol.zig");
+    var buf: [512]u8 = undefined;
+    _ = txn.get(try @import("../metadata/native_primary_birth.zig").nameKey(&buf, group, name)) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    const raw = txn.get(try topology.activationKey(&buf, group)) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    const parsed = try std.json.parseFromSlice(struct { version: u16 }, alloc, raw, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    return parsed.value.version >= topology.native_primary_public_create_version;
+}
+
+pub fn requireNativePrimaryNamesWritable(alloc: std.mem.Allocator, txn: anytype, group: u64, delta: domain.Delta) !void {
+    for (delta.upserts) |resource| {
+        if (resource.kind != .table and resource.kind != .view and resource.kind != .sequence) continue;
+        if (try nativePrimaryNameReserved(alloc, txn, group, resource.parent_id, resource.name))
+            return error.CatalogAlreadyExists;
+    }
+}
+
 pub fn requireScopeDeltaWritable(alloc: std.mem.Allocator, txn: anytype, group_id: u64, delta: domain.Delta) !void {
+    try requireNativePrimaryNamesWritable(alloc, txn, group_id, delta);
     try requireSqlExtensionDelta(alloc, txn, group_id, delta);
     const meta = try readMeta(alloc, txn, group_id);
     {

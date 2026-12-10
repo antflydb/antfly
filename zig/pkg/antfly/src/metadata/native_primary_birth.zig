@@ -65,6 +65,20 @@ pub const Reserve = struct {
 pub const CreateRequest = struct {
     name: []const u8,
     definition: tables.CreateTableRequest,
+    protect_public_name: bool = false,
+
+    pub fn jsonStringify(self: CreateRequest, writer: anytype) !void {
+        try writer.beginObject();
+        try writer.objectField("name");
+        try writer.write(self.name);
+        try writer.objectField("definition");
+        try writer.write(self.definition);
+        if (self.protect_public_name) {
+            try writer.objectField("protect_public_name");
+            try writer.write(true);
+        }
+        try writer.endObject();
+    }
 };
 
 pub const CreatePlan = union(enum) {

@@ -23766,6 +23766,8 @@ pub const RaftApplyStore = struct {
             if (scope.fence.database != namespace.parent_id or request.materialized_view or request.expected_view != null or request.candidate.sql_persistence != null)
                 return error.InvalidGenerationPublication;
         }
+        if (try system_catalog_storage.nativePrimaryNameReserved(a, &txn, group_id, request.namespace_id, request.logical_name))
+            return error.CatalogAlreadyExists;
         if (try system_catalog_storage.find(a, &txn, group_id, .table, request.namespace_id, request.logical_name)) |existing| {
             var owned = existing;
             owned.deinit();
@@ -26265,7 +26267,8 @@ pub const RaftApplyStore = struct {
             _ = try verifyManagedRangeClaims(txn, pending);
             return;
         }
-        if (!current.empty()) return error.CatalogAlreadyExists;
+        if (!current.empty() or try system_catalog_storage.nativePrimaryNameReserved(a, txn, group, pending.namespace_id, pending.definition.policy.table))
+            return error.CatalogAlreadyExists;
 
         const meta = try system_catalog_storage.readMeta(a, txn, group);
         const reader: CatalogReader = .{ .store = self, .view = .{ .alloc = a, .txn = txn, .group_id = group, .meta = meta } };
@@ -26315,6 +26318,21 @@ pub const RaftApplyStore = struct {
         };
     }
 
+    fn requireNativePrimaryPublicNameAvailable(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, name: []const u8) !void {
+        const ns = system_catalog.default_namespace_id;
+        var key_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
+        if (try stagingGet(txn, try fk_generation_publication.initialNameKey(&key_buf, group, ns, name)) != null)
+            return error.CatalogAlreadyExists;
+        var registry = try RelationRegistry(docstore.DocStore.Txn).init(a, txn, group);
+        if (try registry.getEntry(.{ .namespace_id = ns, .name = name })) |entry| {
+            if (!entry.empty()) return error.CatalogAlreadyExists;
+        }
+        for ([_]system_catalog.Kind{ .table, .view, .sequence }) |kind| {
+            if (try system_catalog_storage.findIdentity(a, txn, group, kind, ns, name) != null)
+                return error.CatalogAlreadyExists;
+        }
+    }
+
     pub fn nativePrimaryCreatePlanJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: metadata.TableRecord) ![]u8 {
         try native_birth.validateTable(table);
         var txn = try self.store.beginReadTxn();
@@ -26326,6 +26344,8 @@ pub const RaftApplyStore = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         var key: [catalog_name_key_buffer_bytes]u8 = undefined;
+        if (activation.version >= topology_protocol.native_primary_public_create_version)
+            try requireNativePrimaryPublicNameAvailable(a, &txn, group, table.name);
         if (try stagingGet(&txn, try native_birth.nameKey(&key, group, table.name))) |owner| {
             if (owner.len != 8) return error.InvalidCatalogRecord;
             const table_id = std.mem.readInt(u64, owner[0..8], .big);
@@ -26434,7 +26454,7 @@ pub const RaftApplyStore = struct {
     }
 
     fn reserveNativePrimaryTableTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8, mode: NativePrimaryAdmissionMode) !void {
-        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_primary_birth_version);
+        const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_primary_birth_version);
         var parsed = try native_birth.Reserve.parse(self.alloc, bytes);
         defer parsed.deinit();
         const a = parsed.arena.allocator();
@@ -26454,6 +26474,8 @@ pub const RaftApplyStore = struct {
         }
         if (mode == .observe) return error.MetadataMutationOutcomeUnknown;
         var buf: [catalog_name_key_buffer_bytes]u8 = undefined;
+        if (activation.version >= topology_protocol.native_primary_public_create_version)
+            try requireNativePrimaryPublicNameAvailable(a, txn, group, table.name);
         const name_key = try native_birth.nameKey(&buf, group, table.name);
         if (try stagingGet(txn, name_key) != null or
             try stagingGet(txn, try tableKeyForGroup(&buf, group, table.table_id)) != null or
@@ -28018,6 +28040,8 @@ pub const RaftApplyStore = struct {
                 owned.deinit();
                 return error.GenerationPublicationChanged;
             }
+            if (try system_catalog_storage.nativePrimaryNameReserved(a, txn, group_id, plan.namespace_id, plan.logical_name))
+                return error.CatalogAlreadyExists;
             if (try stagingGet(txn, try fk_generation_publication.initialNameKey(&name_buf, group_id, plan.namespace_id, plan.logical_name)) != null or
                 try stagingGet(txn, try fk_generation_publication.initialPhysicalNameKey(&name_buf, group_id, plan.child.name)) != null or
                 try stagingGet(txn, try restore_staging.nameKey(&name_buf, group_id, plan.child.name)) != null or
@@ -33722,6 +33746,7 @@ pub const RaftApplyStore = struct {
         else
             try system_catalog.planWithTopologyAndSqlOids(a, reader, meta.next_id, command.mutation, command.mutation.kind == .table and command.mutation.action == .drop, try self.sqlRelationOidsActiveTxn(&txn, group_id));
         defer delta.deinit(a);
+        try system_catalog_storage.requireNativePrimaryNamesWritable(a, &txn, group_id, delta);
         try validateSequenceContainerDeltaTxn(&txn, group_id, delta);
         const column_sequence_plan = if (command.column_sequences.len != 0) try self.prepareTableColumnSequencesTxn(a, &txn, group_id, command, meta, delta.next_id, false) else null;
         if (column_sequence_plan) |prepared| {
@@ -34664,6 +34689,10 @@ pub const RaftApplyStore = struct {
             else => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
         };
         defer delta.deinit(a);
+        system_catalog_storage.requireNativePrimaryNamesWritable(a, txn, group_id, delta) catch |err| switch (err) {
+            error.CatalogAlreadyExists => return .{ .rejected = .CatalogAlreadyExists },
+            else => return err,
+        };
         self.validateCreateIndexNamesTxn(reader, command) catch |err| switch (err) {
             error.SqlIndexAlreadyExists, error.CatalogOccupancyNotReady, error.InvalidCatalogMutation => return sql_catalog_mutations.Outcome.fromError(err) orelse return err,
             else => return err,
@@ -38563,7 +38592,7 @@ pub const RaftApplyStore = struct {
         return .{ .reporter_incarnation = std.mem.readInt(u64, bytes[0..8], .little), .sequence = std.mem.readInt(u64, bytes[8..16], .little), .digest = bytes[16..48].* };
     }
     fn topologyActivationKeyForGroup(buf: []u8, group_id: u64) ![]const u8 {
-        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});
+        return topology_protocol.activationKey(buf, group_id);
     }
 
     pub fn topologyActivation(self: *RaftApplyStore, group_id: u64) !?topology_protocol.Activation {
@@ -67788,6 +67817,27 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         try txn.commit();
     }
     try std.testing.expectError(error.InvalidDerivedCatalogIndex, restored.nativePrimaryTableReadiness(a, group, table.table_id));
+    {
+        var txn = try restored.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expect(!try system_catalog_storage.nativePrimaryNameReserved(a, &txn, group, system_catalog.default_namespace_id, private_table.name));
+    }
+    upgraded.version = topology_protocol.native_primary_public_create_version;
+    try restored.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+    {
+        var txn = try restored.store.beginReadTxn();
+        defer txn.abort();
+        var upserts = [_]system_catalog.Resource{.{
+            .kind = .table,
+            .id = 900,
+            .parent_id = system_catalog.default_namespace_id,
+            .name = private_table.name,
+            .storage_name = "different-physical-name",
+        }};
+        try std.testing.expectError(error.CatalogAlreadyExists, system_catalog_storage.requireNativePrimaryNamesWritable(a, &txn, group, .{ .upserts = &upserts, .removes = &.{}, .next_id = 901 }));
+        try std.testing.expect(!try system_catalog_storage.nativePrimaryNameReserved(a, &txn, group, 1000, private_table.name));
+    }
+    try restored.nativePrimaryBirthControl(group, reserve_wire, true);
 }
 
 test "metadata raft apply store snapshot key registry covers every durable projection class" {

@@ -1353,7 +1353,11 @@ fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8
         const kind = source.object.get("kind") orelse break :external false;
         break :external kind == .string and std.mem.eql(u8, kind.string, "external");
     } else false;
-    const implicit_indexes = if (external_source) "{}" else default_indexes_json;
+    // A native encrypted primary currently serves only base documents.
+    // Its public CREATE can omit indexes without admitting a default index
+    // the mounted owner cannot maintain.
+    const native_primary = !allow_private_index_fields and if (req.storage) |storage| storage.primary_key_policy_id != null else false;
+    const implicit_indexes = if (external_source or native_primary) "{}" else default_indexes_json;
     if (root.get("indexes")) |value| {
         if (value != .null) {
             try validateIndexesValue(value, allow_private_index_fields);

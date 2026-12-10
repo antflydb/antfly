@@ -31345,6 +31345,12 @@ components:
           description: Explicit ownership choice. vector_store requires a fresh local single-shard standalone
             table without HA or replication. An explicit empty storage object keeps primary_lsm; omit
             the storage object to use the deployment default.
+        primary_key_policy_id:
+          type: string
+          pattern: ^[0-9a-f]{32}$
+          description: Operator-configured key policy for an encrypted local document primary in default.public.
+            Requires enrolled data stores and an active native primary protocol. Initial indexes must
+            be empty or omitted. Retry an unconfirmed creation using the same table name and definition.
     CreateTableRequest:
       type: object
       properties:

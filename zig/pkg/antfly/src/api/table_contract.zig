@@ -173,12 +173,14 @@ pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []cons
         const kind = source.object.get("kind") orelse break :external false;
         break :external kind == .string and std.mem.eql(u8, kind.string, "external");
     } else false;
-    const implicit_indexes = if (external_source) "{}" else tables_api.default_indexes_json;
-
     const storage_settings: ?@import("antfly_local_sources").common_table_storage.Settings = if (raw_root.get("storage")) |value|
         try @import("antfly_local_sources").common_table_storage.Settings.parse(value)
     else
         null;
+
+    const native_primary = if (storage_settings) |storage| storage.primary_key_policy_id != null else false;
+    const include_default_index = !external_source and !native_primary;
+    const implicit_indexes = if (include_default_index) tables_api.default_indexes_json else "{}";
 
     // Use typed OpenAPI parsing for scalar fields (num_shards, description, schema,
     // replication_sources). For indexes, parse from the raw body to preserve
@@ -198,7 +200,7 @@ pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []cons
             var fallback = fallback: {
                 if (raw_root.get("indexes")) |indexes_value| {
                     if (indexes_value != .null) {
-                        const normalized_indexes = try normalizeCreateTableIndexesWithDefaults(alloc, indexes_value, !external_source);
+                        const normalized_indexes = try normalizeCreateTableIndexesWithDefaults(alloc, indexes_value, include_default_index);
                         defer alloc.free(normalized_indexes);
                         var indexes = try std.json.parseFromSlice(std.json.Value, alloc, normalized_indexes, .{});
                         defer indexes.deinit();
@@ -245,7 +247,7 @@ pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []cons
 
     if (raw_root.get("indexes")) |indexes_value| {
         if (indexes_value != .null)
-            req.indexes_json = try normalizeCreateTableIndexesWithDefaults(alloc, indexes_value, !external_source)
+            req.indexes_json = try normalizeCreateTableIndexesWithDefaults(alloc, indexes_value, include_default_index)
         else
             req.indexes_json = try coverage_policy.withMissingIncarnationsAlloc(alloc, implicit_indexes);
     } else {

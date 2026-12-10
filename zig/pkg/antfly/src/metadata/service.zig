@@ -5351,7 +5351,8 @@ pub fn prepareNativePrimaryCreate(service: anytype, a: std.mem.Allocator, input:
     const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
     var table = try @import("table_topology_mutations.zig").prepareNativePrimaryDefinition(a, request);
     defer a.free(table.indexes_json);
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_birth_version);
+    const version = if (request.protect_public_name) metadata_topology_protocol.native_primary_public_create_version else metadata_topology_protocol.native_primary_birth_version;
+    try ensureDurableDecoderActivation(service, context, version);
     try service.ensureLinearizableReadWithContext(context);
     table.table_id = try service.resolveTableCreateIdentity(table.table_id);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;

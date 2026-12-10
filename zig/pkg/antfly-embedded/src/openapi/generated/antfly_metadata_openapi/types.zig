@@ -18387,11 +18387,14 @@ pub const TableStorageSettings = struct {
     engine: ?[]const u8 = null,
     /// Explicit ownership choice. vector_store requires a fresh local single-shard standalone table without HA or replication. An explicit empty storage object keeps primary_lsm; omit the storage object to use the deployment default.
     dense_embeddings: ?[]const u8 = null,
+    /// Operator-configured key policy for an encrypted local document primary in default.public. Requires enrolled data stores and an active native primary protocol. Initial indexes must be empty or omitted. Retry an unconfirmed creation using the same table name and definition.
+    primary_key_policy_id: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "engine", "engine", true },
         .{ "dense_embeddings", "dense_embeddings", true },
+        .{ "primary_key_policy_id", "primary_key_policy_id", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -18410,6 +18413,10 @@ pub const TableStorageSettings = struct {
         }
         if (self.dense_embeddings) |value| {
             try jw.objectField("dense_embeddings");
+            try jw.write(value);
+        }
+        if (self.primary_key_policy_id) |value| {
+            try jw.objectField("primary_key_policy_id");
             try jw.write(value);
         }
         try jw.endObject();

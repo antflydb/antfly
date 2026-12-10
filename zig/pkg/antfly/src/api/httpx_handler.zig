@@ -11692,6 +11692,114 @@ pub const AntflyApiHandler = struct {
         return jsonResponse(ctx, 200, body);
     }
 
+    fn createNativeDocumentTable(
+        self: *AntflyApiHandler,
+        ctx: *httpx.Context,
+        identity: ?AuthenticatedIdentity,
+        target: system_catalog.Target,
+        definition: tables_api.CreateTableRequest,
+    ) !httpx.Response {
+        const a = ctx.allocator;
+        const server = self.api_server;
+        if (server.cfg.auth_enabled and identity == null) return unauthorizedResponse(ctx);
+        const logical = try target.resourceNameAlloc(a);
+        defer a.free(logical);
+        if (!try http_server_mod.tablePermissionCurrentlyAllowed(identity, logical, .admin))
+            return jsonErrorResponse(ctx, 403, "forbidden");
+        if (!target.isDefault()) return jsonErrorResponse(ctx, 400, "encrypted primary creation requires the default database and public namespace");
+        if (!self.nativePointRoutingEnabled() or server.source.vtable.system_catalog == null)
+            return jsonErrorResponse(ctx, 503, "encrypted primary creation unavailable");
+        if (definition.tablespace_name != null or definition.sql_persistence != null or definition.sql_native_indexes_json != null)
+            return jsonErrorResponse(ctx, 400, "unsupported encrypted primary placement or SQL settings");
+        const schema_json = tables_api.effectiveSchemaJson(definition.schema_json);
+        var schema = try tables_api.parseValidatedTableSchema(a, schema_json);
+        defer schema.deinit(a);
+        if (schema.storage_mode != .document or schema.external_base_source != null or schema.ttl_duration_ns != 0 or
+            schema.hasDocumentSqlDeclarations())
+            return jsonErrorResponse(ctx, 400, "encrypted primary creation supports local document schemas without SQL declarations or TTL");
+        const indexes = try std.json.parseFromSlice(std.json.Value, a, definition.indexes_json orelse "{}", .{});
+        defer indexes.deinit();
+        if (indexes.value != .object or indexes.value.object.count() != 0)
+            return jsonErrorResponse(ctx, 400, "encrypted primary creation does not yet support indexes");
+        var table = tables_api.deriveTableRecord(target.table, definition);
+        native_birth.validateTable(table) catch return jsonErrorResponse(ctx, 400, "invalid encrypted primary storage settings");
+        try ctx.setHeader("Cache-Control", "private, no-store");
+
+        var context = operationContext(ctx, identity);
+        context.setting_admin = true;
+        const source = server.source;
+        const readiness = @import("../metadata/native_primary_readiness.zig");
+        const prepared_bytes = source.systemCatalog(a, context, .{ .prepare_native_primary_create = .{ .name = target.table, .definition = definition, .protect_public_name = true } }) catch |err| switch (err) {
+            error.CatalogAlreadyExists, error.TableAlreadyExists => return jsonErrorResponse(ctx, 409, "table name already reserved for a different definition"),
+            error.InvalidCreateTableRequest, error.InvalidNativePrimaryReadiness => return jsonErrorResponse(ctx, 400, "invalid encrypted primary definition"),
+            error.Forbidden => return jsonErrorResponse(ctx, 403, "encrypted primary creation authority unavailable"),
+            else => return nativeCreatePending(ctx, err),
+        };
+        defer a.free(prepared_bytes);
+        const prepared = std.json.parseFromSlice(readiness.TableStatus, a, prepared_bytes, .{}) catch |err| return nativeCreatePending(ctx, err);
+        defer prepared.deinit();
+        const status = prepared.value;
+        if (status.table_id == 0 or status.range_count != table.min_ranges or status.transition_generation == std.math.maxInt(u64))
+            return nativeCreatePending(ctx, error.InvalidCatalogRecord);
+        if (status.plan == null or status.pending_groups.len != 0)
+            return nativeCreatePending(ctx, error.StorageOwnerAdmissionPending);
+
+        const mounted_bytes = source.systemCatalog(a, context, .{ .prepare_native_primary_mounts = status.table_id }) catch |err| return nativeCreatePending(ctx, err);
+        defer a.free(mounted_bytes);
+        const mounted = std.json.parseFromSlice(readiness.TableStatus, a, mounted_bytes, .{}) catch |err| return nativeCreatePending(ctx, err);
+        defer mounted.deinit();
+        if (mounted.value.table_id != status.table_id or mounted.value.range_count != status.range_count or
+            mounted.value.transition_generation != status.transition_generation)
+            return nativeCreatePending(ctx, error.CatalogGenerationChanged);
+        const mount_plan = mounted.value.plan orelse return nativeCreatePending(ctx, error.StorageOwnerAdmissionPending);
+        if (mounted.value.pending_groups.len != 0) return nativeCreatePending(ctx, error.StorageOwnerAdmissionPending);
+
+        table.table_id = status.table_id;
+        const response = try encodeNativeCreatedTable(a, table, status.transition_generation);
+        defer a.free(response);
+        const published_bytes = source.systemCatalog(a, context, .{ .publish_native_primary_routes = status.table_id }) catch |err| return nativeCreatePending(ctx, err);
+        defer a.free(published_bytes);
+        const published = std.json.parseFromSlice(native_birth.Publication, a, published_bytes, .{}) catch |err| return nativeCreatePending(ctx, err);
+        defer published.deinit();
+        published.value.validate() catch |err| return nativeCreatePending(ctx, err);
+        if (published.value.table_id != status.table_id or published.value.transition_generation != status.transition_generation or
+            !std.crypto.timing_safe.eql(readiness.Digest, published.value.mount_plan, mount_plan))
+            return nativeCreatePending(ctx, error.CatalogGenerationChanged);
+        const code: u16 = if (std.mem.startsWith(u8, http_server_mod.stripApiPrefix(ctx.request.uri.path), "/databases/")) 201 else 200;
+        return jsonResponse(ctx, code, response);
+    }
+
+    fn nativeCreatePending(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (err == error.OutOfMemory) return err;
+        if (err == error.TableTopologyProtocolUpgradeRequired)
+            return jsonErrorResponse(ctx, 503, "encrypted primary creation requires upgraded metadata; retry the same definition after upgrade");
+        try ctx.setHeader("Retry-After", "1");
+        return jsonErrorResponse(ctx, 503, "encrypted primary creation is not confirmed; retry with the same table definition");
+    }
+
+    fn encodeNativeCreatedTable(a: std.mem.Allocator, table: metadata_table_manager.TableRecord, generation: u64) ![]u8 {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const ranges = try tables_api.deriveInitialRangesForGeneration(scratch, table, generation);
+        var shards: std.json.ArrayHashMap(struct { byte_range: [2][]const u8 }) = .{};
+        for (ranges) |range| {
+            const id = try std.fmt.allocPrint(scratch, "{d}", .{range.group_id});
+            try shards.map.put(scratch, id, .{ .byte_range = .{ range.start_key, range.end_key orelse "" } });
+        }
+        const schema = try std.json.parseFromSliceLeaky(std.json.Value, scratch, table.schema_json, .{ .parse_numbers = false });
+        return std.json.Stringify.valueAlloc(a, .{
+            .name = table.name,
+            .table_id = try std.fmt.allocPrint(scratch, "{d}", .{table.table_id}),
+            .description = if (table.description.len != 0) table.description else null,
+            .storage = table.storage,
+            .schema = schema,
+            .indexes = struct {}{},
+            .shards = shards,
+            .storage_status = struct {}{},
+        }, .{ .emit_null_optional_fields = false });
+    }
+
     pub fn createTable(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
@@ -11740,6 +11848,8 @@ pub const AntflyApiHandler = struct {
         const create_route = try system_catalog_routes.parseAlloc(alloc, http_server_mod.stripApiPrefix(ctx.request.uri.path));
         defer if (create_route) |value| value.deinit(alloc);
         const create_scope = if (create_route) |value| try value.target() else try system_catalog.Target.literal(logical_table_name);
+        if (create_req.storage) |storage| if (storage.primary_key_policy_id != null)
+            return self.createNativeDocumentTable(ctx, authenticated_identity, create_scope, create_req);
         const bound_schema = self.api_server.bindResolvedForeignKeySchema(alloc, create_scope, decoded_table_name, tables_api.effectiveSchemaJson(create_req.schema_json), "", authenticated_identity, operationContext(ctx, authenticated_identity)) catch |err| {
             if (err == error.Forbidden) return jsonErrorResponse(ctx, 403, "foreign key declarations require admin permission on every referenced parent table");
             return witnessDDLError(ctx, err);
@@ -23131,6 +23241,159 @@ test "httpx relational row query mutation endpoints enforce exact versions and s
     var stale_schema = try requestWithRetry(&client, io.io(), .POST, query_url, "{\"fields\":[],\"schema_version\":99}", &headers, 20);
     defer stale_schema.deinit();
     try std.testing.expectEqual(@as(u16, 409), stale_schema.status.code);
+}
+
+test "HTTP public native encrypted CREATE resumes one reservation and waits for publication" {
+    const a = std.testing.allocator;
+    const readiness = @import("../metadata/native_primary_readiness.zig");
+    const Fixture = struct {
+        const create_body = "{\"storage\":{\"primary_key_policy_id\":\"00112233445566778899aabbccddeeff\"},\"num_shards\":2}";
+        const table_id = 9007199254740993;
+        const plan: readiness.Digest = @splat(2);
+        const mounted_plan: readiness.Digest = @splat(3);
+
+        phase: enum { preparing, mounting, lost_publish, mismatch, ready, conflict } = .preparing,
+        prepared: usize = 0,
+        mounted: usize = 0,
+        published: usize = 0,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, context: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(context.setting_admin);
+            var table_status: readiness.TableStatus = .{
+                .table_id = table_id,
+                .transition_generation = 7,
+                .range_count = 2,
+                .pending_groups = &.{},
+                .plan = plan,
+            };
+            switch (call) {
+                .prepare_native_primary_create => |req| {
+                    self.prepared += 1;
+                    try std.testing.expect(req.protect_public_name);
+                    try std.testing.expectEqualStrings("accounts", req.name);
+                    try std.testing.expectEqualStrings("{}", req.definition.indexes_json.?);
+                    try std.testing.expectEqual(@as(?u32, 2), req.definition.num_shards);
+                    try std.testing.expectEqual((try @import("antfly_local_sources").common_table_storage.PrimaryKeyPolicyId.parse("00112233445566778899aabbccddeeff")), req.definition.storage.?.primary_key_policy_id.?);
+                    if (self.phase == .conflict) return error.CatalogAlreadyExists;
+                    if (self.phase == .preparing) {
+                        table_status.pending_groups = &.{99};
+                        table_status.plan = null;
+                    }
+                    return std.json.Stringify.valueAlloc(alloc, table_status, .{});
+                },
+                .prepare_native_primary_mounts => |id| {
+                    self.mounted += 1;
+                    try std.testing.expectEqual(@as(u64, table_id), id);
+                    table_status.plan = mounted_plan;
+                    if (self.phase == .mounting) {
+                        table_status.pending_groups = &.{99};
+                        table_status.plan = null;
+                    }
+                    return std.json.Stringify.valueAlloc(alloc, table_status, .{});
+                },
+                .publish_native_primary_routes => |id| {
+                    self.published += 1;
+                    try std.testing.expectEqual(@as(u64, table_id), id);
+                    if (self.phase == .lost_publish) return error.MetadataMutationOutcomeUnknown;
+                    return std.json.Stringify.valueAlloc(alloc, @import("../metadata/native_primary_birth.zig").Publication{
+                        .table_id = id,
+                        .transition_generation = 7,
+                        .reservation = @splat(1),
+                        .mount_plan = if (self.phase == .mismatch) plan else mounted_plan,
+                    }, .{});
+                },
+                else => return error.UnexpectedTestCall,
+            }
+        }
+
+        fn create(handler: *AntflyApiHandler, authorization: []const u8, ns: []const u8, body: []const u8) !httpx.Response {
+            const path = try std.fmt.allocPrint(a, "/db/v1/databases/default/namespaces/{s}/tables/accounts", .{ns});
+            defer a.free(path);
+            var request = try httpx.Request.init(a, .POST, path);
+            defer request.deinit();
+            try request.headers.append("authorization", authorization);
+            try request.headers.append("content-type", "application/json");
+            request.body = body;
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            return handler.createNamespaceTable(&ctx, "default", ns, "accounts");
+        }
+    };
+
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var admin = try usermgr.Permission.initOwned(a, .table, "*", .admin);
+    defer admin.deinit(a);
+    var permitted = try auth.manager.createUser("native-create-admin", "secret", &.{admin});
+    defer permitted.deinit(a);
+    var denied = try auth.manager.createUser("native-create-denied", "secret", &.{});
+    defer denied.deinit(a);
+    const admin_auth = try encodeBasicAuthorization(a, "native-create-admin", "secret");
+    defer a.free(admin_auth);
+    const denied_auth = try encodeBasicAuthorization(a, "native-create-denied", "secret");
+    defer a.free(denied_auth);
+    var fixture: Fixture = .{};
+    var server = ApiHttpServer.init(a, .{
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .internal_service_secret = "private-service-credential-material",
+        .internal_service_issuer = "native-create",
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &server };
+    {
+        var response = try Fixture.create(&handler, denied_auth, "public", Fixture.create_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+    }
+    {
+        var response = try Fixture.create(&handler, admin_auth, "custom", Fixture.create_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    }
+    {
+        var response = try Fixture.create(&handler, admin_auth, "public", "{\"storage\":{\"primary_key_policy_id\":\"00112233445566778899aabbccddeeff\"},\"indexes\":{\"search\":{\"type\":\"full_text\"}}}");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.prepared);
+
+    for ([_]@FieldType(Fixture, "phase"){ .preparing, .mounting, .lost_publish, .mismatch }, 1..) |phase, calls| {
+        fixture.phase = phase;
+        var response = try Fixture.create(&handler, admin_auth, "public", Fixture.create_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+        try std.testing.expectEqualStrings("1", response.header("retry-after").?);
+        try std.testing.expectEqual(calls, fixture.prepared);
+        try std.testing.expectEqual(calls - 1, fixture.mounted);
+        try std.testing.expectEqual(calls -| 2, fixture.published);
+    }
+    fixture.phase = .ready;
+    for (0..2) |_| {
+        var response = try Fixture.create(&handler, admin_auth, "public", Fixture.create_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 201), response.status.code);
+        const value = try std.json.parseFromSlice(std.json.Value, a, response.body.?, .{});
+        defer value.deinit();
+        try std.testing.expectEqualStrings("9007199254740993", value.value.object.get("table_id").?.string);
+        try std.testing.expectEqual(@as(usize, 2), value.value.object.get("shards").?.object.count());
+        try std.testing.expectEqual(@as(usize, 0), value.value.object.get("indexes").?.object.count());
+    }
+    fixture.phase = .conflict;
+    {
+        var response = try Fixture.create(&handler, admin_auth, "public", Fixture.create_body);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 409), response.status.code);
+        try std.testing.expectEqual(@as(usize, 4), fixture.published);
+    }
 }
 
 test "HTTP public native encrypted lookup and batch follow the admitted voters after an election" {

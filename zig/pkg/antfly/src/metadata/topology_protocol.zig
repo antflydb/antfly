@@ -457,7 +457,13 @@ pub const native_primary_birth_version: u16 = 291;
 pub const native_primary_mount_version: u16 = 292;
 /// Metadata Raft can publish the native encrypted serving routes together.
 pub const native_primary_publication_version: u16 = 293;
-pub const current_version: u16 = native_primary_publication_version;
+/// Public catalog mutations and native encrypted reservations share the default namespace.
+pub const native_primary_public_create_version: u16 = 294;
+pub const current_version: u16 = native_primary_public_create_version;
+
+pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});
+}
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;
