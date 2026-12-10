@@ -10346,71 +10346,7 @@ fn buildSemanticVectorQueries(
     request: anytype,
     limit: u32,
 ) !NamedVectorQueries {
-    if (request.semantic_search == null and request.embeddings == null) return .{};
-
-    var parsed_embeddings = try public_search_request_mod.parseEmbeddingsAlloc(alloc, request, limit);
-    defer parsed_embeddings.deinit(alloc);
-    const index_names = (try public_search_request_mod.cloneRequestedIndexesAlloc(alloc, request, parsed_embeddings)) orelse
-        return error.UnsupportedQueryRequest;
-    defer {
-        for (index_names) |index_name| alloc.free(index_name);
-        alloc.free(index_names);
-    }
-
-    if (index_names.len == 0) return error.UnsupportedQueryRequest;
-
-    var dense_queries = std.ArrayListUnmanaged(db_mod.types.NamedDenseQuery).empty;
-    errdefer freeNamedDenseQueries(alloc, dense_queries.items);
-    var sparse_queries = std.ArrayListUnmanaged(db_mod.types.NamedSparseQuery).empty;
-    errdefer freeNamedSparseQueries(alloc, sparse_queries.items);
-
-    for (index_names) |index_name| {
-        if (parsed_embeddings.find(index_name)) |embedding| {
-            switch (embedding.query) {
-                .dense => |dense_query| try dense_queries.append(alloc, .{
-                    .name = try alloc.dupe(u8, index_name),
-                    .index_name = try alloc.dupe(u8, index_name),
-                    .query = .{
-                        .vector = try alloc.dupe(f32, dense_query.vector),
-                        .k = dense_query.k,
-                    },
-                }),
-                .sparse => |sparse_query| try sparse_queries.append(alloc, .{
-                    .name = try alloc.dupe(u8, index_name),
-                    .index_name = try alloc.dupe(u8, index_name),
-                    .query = .{
-                        .indices = try alloc.dupe(u32, sparse_query.indices),
-                        .values = try alloc.dupe(f32, sparse_query.values),
-                        .k = sparse_query.k,
-                    },
-                }),
-            }
-            continue;
-        }
-        if (request.semantic_search) |semantic_search| {
-            const resolver = semantic_resolver orelse return error.UnsupportedQueryRequest;
-            const query: SemanticQuery = if (resolver.vtable.resolve_query) |resolve|
-                try resolve(resolver.ptr, alloc, table_name, index_name, semantic_search, request.embedding_template, limit)
-            else
-                .{ .dense = try resolver.resolveDenseQuery(alloc, table_name, index_name, semantic_search, request.embedding_template, limit) };
-            errdefer query.deinit(alloc);
-            const name = try alloc.dupe(u8, index_name);
-            errdefer alloc.free(name);
-            const owned_index_name = try alloc.dupe(u8, index_name);
-            errdefer alloc.free(owned_index_name);
-            switch (query) {
-                .dense => |q| try dense_queries.append(alloc, .{ .name = name, .index_name = owned_index_name, .query = q }),
-                .sparse => |q| try sparse_queries.append(alloc, .{ .name = name, .index_name = owned_index_name, .query = q }),
-            }
-            continue;
-        }
-        return error.UnsupportedQueryRequest;
-    }
-
-    return .{
-        .dense = try dense_queries.toOwnedSlice(alloc),
-        .sparse = try sparse_queries.toOwnedSlice(alloc),
-    };
+    return buildVectorQueries(alloc, request, limit, .{ .execute = .{ .resolver = semantic_resolver, .table = table_name } });
 }
 
 fn buildPreflightSemanticVectorQueries(
@@ -10418,6 +10354,15 @@ fn buildPreflightSemanticVectorQueries(
     request: anytype,
     limit: u32,
 ) !NamedVectorQueries {
+    return buildVectorQueries(alloc, request, limit, .preflight);
+}
+
+const VectorPlanning = union(enum) {
+    preflight,
+    execute: struct { resolver: ?SemanticResolver, table: []const u8 },
+};
+
+fn buildVectorQueries(alloc: std.mem.Allocator, request: anytype, limit: u32, planning: VectorPlanning) !NamedVectorQueries {
     if (request.semantic_search == null and request.embeddings == null) return .{};
 
     var parsed_embeddings = try public_search_request_mod.parseEmbeddingsAlloc(alloc, request, limit);
@@ -10431,52 +10376,54 @@ fn buildPreflightSemanticVectorQueries(
 
     if (index_names.len == 0) return error.UnsupportedQueryRequest;
 
-    var dense_queries = std.ArrayListUnmanaged(db_mod.types.NamedDenseQuery).empty;
-    errdefer freeNamedDenseQueries(alloc, dense_queries.items);
-    var sparse_queries = std.ArrayListUnmanaged(db_mod.types.NamedSparseQuery).empty;
-    errdefer freeNamedSparseQueries(alloc, sparse_queries.items);
-
-    for (index_names) |index_name| {
-        if (parsed_embeddings.find(index_name)) |embedding| {
-            switch (embedding.query) {
-                .dense => |dense_query| try dense_queries.append(alloc, .{
-                    .name = try alloc.dupe(u8, index_name),
-                    .index_name = try alloc.dupe(u8, index_name),
-                    .query = .{
-                        .vector = try alloc.dupe(f32, dense_query.vector),
-                        .k = dense_query.k,
-                    },
-                }),
-                .sparse => |sparse_query| try sparse_queries.append(alloc, .{
-                    .name = try alloc.dupe(u8, index_name),
-                    .index_name = try alloc.dupe(u8, index_name),
-                    .query = .{
-                        .indices = try alloc.dupe(u32, sparse_query.indices),
-                        .values = try alloc.dupe(f32, sparse_query.values),
-                        .k = sparse_query.k,
-                    },
-                }),
-            }
-            continue;
-        }
-        if (request.semantic_search != null) {
-            try dense_queries.append(alloc, .{
-                .name = try alloc.dupe(u8, index_name),
-                .index_name = try alloc.dupe(u8, index_name),
-                .query = .{
-                    .vector = try alloc.alloc(f32, 0),
-                    .k = limit,
-                },
-            });
-            continue;
-        }
-        return error.UnsupportedQueryRequest;
+    var dense = std.ArrayListUnmanaged(db_mod.types.NamedDenseQuery).empty;
+    errdefer {
+        for (dense.items) |item| freeNamedDenseQuery(alloc, item);
+        dense.deinit(alloc);
     }
+    var sparse = std.ArrayListUnmanaged(db_mod.types.NamedSparseQuery).empty;
+    errdefer {
+        for (sparse.items) |item| freeNamedSparseQuery(alloc, item);
+        sparse.deinit(alloc);
+    }
+    for (index_names) |index_name| {
+        const query: SemanticQuery = if (parsed_embeddings.find(index_name)) |embedding| switch (embedding.query) {
+            .dense => |q| .{ .dense = .{ .vector = try alloc.dupe(f32, q.vector), .k = q.k } },
+            .sparse => |q| blk: {
+                const indices = try alloc.dupe(u32, q.indices);
+                errdefer alloc.free(indices);
+                break :blk .{ .sparse = .{ .indices = indices, .values = try alloc.dupe(f32, q.values), .k = q.k } };
+            },
+        } else blk: {
+            const text = request.semantic_search orelse return error.UnsupportedQueryRequest;
+            switch (planning) {
+                .preflight => break :blk .{ .dense = .{ .vector = &.{}, .k = limit } },
+                .execute => |ctx| {
+                    const resolver = ctx.resolver orelse return error.UnsupportedQueryRequest;
+                    if (resolver.vtable.resolve_query) |resolve| break :blk try resolve(resolver.ptr, alloc, ctx.table, index_name, text, request.embedding_template, limit);
+                    break :blk .{ .dense = try resolver.resolveDenseQuery(alloc, ctx.table, index_name, text, request.embedding_template, limit) };
+                },
+            }
+        };
+        errdefer query.deinit(alloc);
+        const name = try alloc.dupe(u8, index_name);
+        errdefer alloc.free(name);
+        const index = try alloc.dupe(u8, index_name);
+        errdefer alloc.free(index);
+        switch (query) {
+            .dense => |q| try dense.append(alloc, .{ .name = name, .index_name = index, .query = q }),
+            .sparse => |q| try sparse.append(alloc, .{ .name = name, .index_name = index, .query = q }),
+        }
+    }
+    const dense_items = try dense.toOwnedSlice(alloc);
+    errdefer freeNamedDenseQueries(alloc, dense_items);
+    return .{ .dense = dense_items, .sparse = try sparse.toOwnedSlice(alloc) };
+}
 
-    return .{
-        .dense = try dense_queries.toOwnedSlice(alloc),
-        .sparse = try sparse_queries.toOwnedSlice(alloc),
-    };
+test "api query contract releases earlier vectors when a later index cannot be embedded" {
+    try std.testing.expectError(error.UnsupportedQueryRequest, parsePublicQueryRequest(std.testing.allocator, null, "docs",
+        \\{"embeddings":{"a":[1,0]},"indexes":["a","b"],"semantic_search":"x"}
+    ));
 }
 
 fn buildGraphQueries(
@@ -14142,22 +14089,26 @@ fn jsonValueToU64(value: std.json.Value) !u64 {
 }
 
 fn freeNamedDenseQueries(alloc: std.mem.Allocator, items: []const db_mod.types.NamedDenseQuery) void {
-    for (items) |item| {
-        alloc.free(item.name);
-        alloc.free(item.index_name);
-        alloc.free(item.query.vector);
-    }
+    for (items) |item| freeNamedDenseQuery(alloc, item);
     if (items.len > 0) alloc.free(items);
 }
 
+fn freeNamedDenseQuery(alloc: std.mem.Allocator, item: db_mod.types.NamedDenseQuery) void {
+    alloc.free(item.name);
+    alloc.free(item.index_name);
+    alloc.free(item.query.vector);
+}
+
 fn freeNamedSparseQueries(alloc: std.mem.Allocator, items: []const db_mod.types.NamedSparseQuery) void {
-    for (items) |item| {
-        alloc.free(item.name);
-        alloc.free(item.index_name);
-        alloc.free(item.query.indices);
-        alloc.free(item.query.values);
-    }
+    for (items) |item| freeNamedSparseQuery(alloc, item);
     if (items.len > 0) alloc.free(items);
+}
+
+fn freeNamedSparseQuery(alloc: std.mem.Allocator, item: db_mod.types.NamedSparseQuery) void {
+    alloc.free(item.name);
+    alloc.free(item.index_name);
+    alloc.free(item.query.indices);
+    alloc.free(item.query.values);
 }
 
 fn freeNamedGraphQueries(alloc: std.mem.Allocator, items: []const db_mod.types.NamedGraphQuery) void {
