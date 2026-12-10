@@ -39666,18 +39666,20 @@ test "Qwen3-VL read admission includes one serial multimodal generation" {
 }
 
 test "Qwen3-VL external GGUF generation serves from its session-owned projector" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const model_path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_GENERATION_GGUF_DIR") orelse return error.SkipZigTest;
     const allocator = std.heap.smp_allocator;
     var node = try Node.init(allocator, .{ .models_dir = std.fs.path.dirname(model_path) orelse "." });
     defer node.deinit();
     try node.attachIo(std.testing.io);
-    try node.warmModel(allocator, .{ .name = model_path, .kind = .generator, .backend = .native });
-    var handle = node.model_manager.acquireLoadedModel(model_path) orelse return error.ModelNotFound;
+    try node.warmModel(allocator, .{ .name = model_path, .kind = .generator, .backend = .metal });
+    var handle = (try node.model_manager.acquireCachedFromDir(model_path)) orelse return error.ModelNotFound;
     defer handle.release();
     const model = handle.get();
     const projector = session_factory.getSessionProjector(model.session) orelse return error.MissingProjector;
     try std.testing.expect(try model.ensureProjectorStore() == null);
-    const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, .native, .{});
+    const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, model.session, .metal, .{});
     try std.testing.expectEqual(@as(usize, 0), media.host_weight_bytes);
 
     const prompt = "What number is on the invoice?";

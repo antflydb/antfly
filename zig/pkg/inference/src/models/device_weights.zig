@@ -1468,7 +1468,7 @@ pub fn prepare(
         if (backend_type != .metal or gpu_jina_lora_adapter != null) break :reader 0;
         break :reader try prepareMetalReaderPageSources(&mf, arch_config, tensor_store, &lazy_weights, cache);
     } else 0;
-    const projector_path = if (arch_config == .gpt and arch_config.gpt.family == .qwen3_vl and mf.hasQwenGgufProjector())
+    const projector_path = if (arch_config == .gpt and arch_config.gpt.family == .qwen3_vl and mf.hasQwen3VlGgufProjector())
         try allocator.dupe(u8, mf.gguf_projector_path.?)
     else
         null;

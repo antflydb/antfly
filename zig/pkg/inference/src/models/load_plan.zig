@@ -679,8 +679,8 @@ pub fn withNativeAuxiliaryAdmission(man: manifest_mod.ModelManifest, backend: ba
 
 pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, backend: backends.BackendType, base: ModelLoadAdmissionPlan, host_ple: bool) !ModelLoadAdmissionPlan {
     var result = base;
-    const metal_projector = backend == .metal and man.isQwen3VlGgufBundle();
-    if ((backend == .native or metal_projector) and man.hasQwenGgufProjector()) {
+    const metal_projector = backend == .metal and man.hasQwen3VlGgufProjector();
+    if ((backend == .native and man.hasLightOnOcr3GgufProjector()) or metal_projector) {
         var mapped = try @import("mapped_gguf.zig").MappedGguf.open(man.allocator, man.gguf_projector_path.?);
         mapped.region.preserveFileCacheOnDeinit();
         defer mapped.deinit(man.allocator);

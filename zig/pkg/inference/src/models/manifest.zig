@@ -682,9 +682,8 @@ pub const ModelManifest = struct {
         return self.isLightOnOcr3() and self.usesGgufWeights() and self.gguf_projector_path != null;
     }
 
-    pub fn hasQwenGgufProjector(self: *const ModelManifest) bool {
-        return self.hasLightOnOcr3GgufProjector() or
-            (self.isQwen3VlGgufBundle() and self.usesGgufWeights() and self.gguf_projector_path != null);
+    pub fn hasQwen3VlGgufProjector(self: *const ModelManifest) bool {
+        return self.isQwen3VlGgufBundle() and self.usesGgufWeights() and self.gguf_projector_path != null;
     }
 
     /// Readers whose vision and text decoder execute through generation,

@@ -480,7 +480,7 @@ fn prepareLoadedHostSession(allocator: std.mem.Allocator, model_path: []const u8
     glide_head_owned = false;
     errdefer archClose(impl);
     try impl.model_lifetime.prepareFinalResources();
-    if (impl.backend_type == .native and arch_config == .gpt and mf.hasQwenGgufProjector()) {
+    if (impl.backend_type == .native and arch_config == .gpt and mf.hasLightOnOcr3GgufProjector()) {
         try loadSessionProjector(impl, mf.gguf_projector_path.?);
     }
     // The final union member is in place before queues borrow its address.
