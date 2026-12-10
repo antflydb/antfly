@@ -254,3 +254,20 @@ Run `zig test scripts/bench/checkpoint_shard_sync.zig -lc -O ReleaseFast` from t
 | 8 | Concurrent | 2.158 s, 1.975 s |
 
 Each file retained its own durability barrier in every arm. The reversed arm order exposes timing variation in the serial control. This fixture measures the file operation in isolation. It does not exercise the source store's WAL suffix fence, failure cleanup or concurrent serving.
+
+### Production checkpoint and mixed dense reads on Wolfspider
+
+The pressure fixture preloaded 16,384 768-dimensional vectors and ran 256 foreground batches in each trial on fresh VM volumes. Set `ANTFLY_BENCH_SERIAL_CHECKPOINT_SYNC=1` in the test executable for the serial control. The same ReleaseFast binary ran both arms, SHA-256 `0d7507766e78ee7fe8b64eb78eec80c530080e7123c67303e035a2b2b07a6753`.
+
+| Execution order | Checkpoint wall (s) | Foreground write p95 / p99 / max (s) | Process peak RSS (MiB) |
+|---|---:|---:|---:|
+| Serial | 15.367 | 0.086 / 0.198 / 4.728 | 76.7 |
+| Concurrent | 12.722 | 0.053 / 0.410 / 2.307 | 85.2 |
+| Concurrent | 12.445 | 0.095 / 0.220 / 1.717 | 79.5 |
+| Serial | 10.776 | 0.068 / 0.222 / 2.238 | 80.0 |
+
+Concurrent file sync shortened the longest observed write across the two trials. The trial ranges overlap and one concurrent trial had the highest p99. The foreground maximum still exceeded one second in every trial. The store limits each builder to eight pending files and the process to eight additional sync workers. Temporary files keep their original descriptor through fsync. A worker releases its descriptor permit before the builder joins, so descriptor pressure cannot make the builder wait for its own join. Only verified shard files enter the directory barrier and ordered manifest publication.
+
+In the retained during-write profile for arrival 104, 563 of 586 reranking requests used mapped vectors and positional reads were zero. The old dispatcher disabled adaptive cold-page advice for a whole batch when even one request resolved to resident WAL data. Set `ANTFLY_BENCH_DENSE_MIXED_WAL=1` with the eight-caller advice comparison above to insert one resident vector per 25 requests and apply the production per-batch physical ordering. Each caller still checks the exact value and L2 score of all 709 candidates.
+
+On the matched VM at 300 read IOPS, the old mixed-batch policy took 21.841 and 21.867 s for the slowest cold caller. The new policy took 14.963 and 15.065 s. Device reads fell from 6,562 to 4,520 and 4,511 for the same 26,877,952 bytes. All warm waves issued zero device reads. This isolates the reranking payload path; metadata resolution, query admission and concurrent repair contribute separately to end-to-end latency.
