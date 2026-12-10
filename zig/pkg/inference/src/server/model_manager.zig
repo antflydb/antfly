@@ -7236,6 +7236,32 @@ pub fn projectorRunAdmissionAmounts(
     backend: runtime.kv.pool.BackendKind,
     media: generation.NativeGenerationMediaAdmission,
 ) !runtime.tier.memory.AdmissionAmounts {
+    if (backend == .native and man.isLightOnOcr3()) {
+        if (man.gguf_projector_path) |path| {
+            var mapped = try @import("../models/mapped_gguf.zig").MappedGguf.open(man.allocator, path);
+            mapped.region.preserveFileCacheOnDeinit();
+            defer mapped.deinit(man.allocator);
+
+            // The CPU projector caches F32 copies for the request. Loading a
+            // transposed weight can also hold its converted and transposed
+            // staging buffers until the cached copy is published.
+            var weight_bytes = mapped.region.data.len;
+            var largest_tensor: usize = 0;
+            for (mapped.parsed.tensors) |tensor| {
+                const elements = gguf_tensor_types.elementCount(tensor.dimensions) orelse return error.ResourceLimitExceeded;
+                const count = std.math.cast(usize, elements) orelse return error.ResourceLimitExceeded;
+                const expanded = std.math.mul(usize, count, @sizeOf(f32)) catch return error.ResourceLimitExceeded;
+                weight_bytes = std.math.add(usize, weight_bytes, expanded) catch return error.ResourceLimitExceeded;
+                largest_tensor = @max(largest_tensor, expanded);
+            }
+            const staging = std.math.mul(usize, largest_tensor, 2) catch return error.ResourceLimitExceeded;
+            const vision_scratch = std.math.add(usize, media.host_scratch_bytes, media.backend_scratch_bytes) catch return error.ResourceLimitExceeded;
+            return .{
+                .host_weight_bytes = weight_bytes,
+                .host_scratch_bytes = std.math.add(usize, vision_scratch, staging) catch return error.ResourceLimitExceeded,
+            };
+        }
+    }
     const bytes = if (man.gguf_projector_path) |path| std.math.cast(
         usize,
         try c_file.fileSize(man.allocator, path),
@@ -10108,6 +10134,26 @@ test "LightOnOCR3 integrated vision scratch is admitted without charging residen
         lease.release();
         try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, controller.snapshot());
     }
+}
+
+test "LightOnOCR3 native GGUF projector admission charges cached F32 weights and staging" {
+    const allocator = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try writeTinyGgufForModelManagerTest(dir.dir, allocator, "mmproj.gguf", &.{}, .{ .known = .F16 });
+    var man = manifest_mod.ModelManifest{
+        .allocator = allocator,
+        .model_type = .generator,
+        .config_model_arch = try allocator.dupe(u8, "qwen3_5"),
+    };
+    defer man.deinit();
+    man.capabilities = try allocator.dupe([]const u8, &.{try allocator.dupe(u8, "lightonocr3")});
+    man.gguf_projector_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &dir.sub_path, "mmproj.gguf" });
+    const mapped_bytes = try c_file.fileSize(allocator, man.gguf_projector_path.?);
+    const amounts = try projectorRunAdmissionAmounts(man, .native, .{ .host_scratch_bytes = 32, .backend_scratch_bytes = 64 });
+    const expanded = 2 * @sizeOf(f32);
+    try std.testing.expectEqual(mapped_bytes + expanded, amounts.host_weight_bytes);
+    try std.testing.expectEqual(@as(usize, 32 + 64 + 2 * expanded), amounts.host_scratch_bytes);
 }
 
 test "onnx admission separates encoded staging from completed residency" {

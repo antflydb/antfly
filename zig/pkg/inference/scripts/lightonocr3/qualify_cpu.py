@@ -271,7 +271,9 @@ def main():
         "binary_sha256": digest(executable),
         "weight_sha256": WEIGHTS,
         "shared_sidecar_sha256": sidecars,
-        "cpu_affinity": sorted(os.sched_getaffinity(0)),
+        "cpu_affinity": sorted(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else None,
         "warmup_iterations": args.warmups,
         "measure_iterations": args.iterations,
         "machine": platform.machine(),

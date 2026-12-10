@@ -55,11 +55,13 @@ def cases_for(root, include_held_out_book=False):
     receipt = next(c for c in corpus if c["name"] == "receipt")
     cases = [prose, {**receipt, "image": str(HERE / "corpus" / receipt["image"])}]
     if include_held_out_book:
-        cases.append(book(
-            "held-out-book",
-            "book_en_[搬书匠#375][High Performance MySQL 3rd Edition].2012.英文版_page_153.png",
-            [],
-        ))
+        cases.append(
+            book(
+                "held-out-book",
+                "book_en_[搬书匠#375][High Performance MySQL 3rd Edition].2012.英文版_page_153.png",
+                [],
+            )
+        )
     return cases
 
 
@@ -111,7 +113,9 @@ def llama_reader(server):
                         finish = choice["finish_reason"]
         seconds = time.perf_counter() - start
         if stats is None or finish is None:
-            raise RuntimeError("llama.cpp stream ended without timings or finish reason")
+            raise RuntimeError(
+                "llama.cpp stream ended without timings or finish reason"
+            )
         if stats["cache_n"] != 0:
             raise RuntimeError("llama.cpp reused prompt tokens")
         return {
@@ -121,7 +125,9 @@ def llama_reader(server):
             "cache_n": stats["cache_n"],
             "prompt_seconds": stats["prompt_ms"] / 1000,
             "decode_seconds": stats["predicted_ms"] / 1000,
-            "first_text_seconds": first_text - start if first_text is not None else None,
+            "first_text_seconds": first_text - start
+            if first_text is not None
+            else None,
             "client_stream_seconds": (
                 last_text - first_text if first_text is not None else None
             ),
@@ -253,7 +259,8 @@ def main():
     )
     parser.add_argument("--omnidocbench", required=True, type=Path)
     parser.add_argument(
-        "--include-held-out-book", action="store_true",
+        "--include-held-out-book",
+        action="store_true",
         help="Also transcribe the 307-word English book page with SQL code.",
     )
     parser.add_argument("--output-dir", required=True, type=Path)

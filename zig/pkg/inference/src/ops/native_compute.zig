@@ -12931,7 +12931,7 @@ fn useBf16QuantizedPrefill(storage: *const QuantizedStorage, rows: usize, depth:
 
 fn tryBf16QuantizedPrefill(request: QuantLinearRequest) !bool {
     if (comptime !linalg.bf16_gemm.compiled) return false;
-    if (request.activation_workspace != null or request.matrix_scratch != null or request.dense_prepared or request.group_prepared or
+    if (!request.compute.bf16_decoder_prefill or request.activation_workspace != null or request.matrix_scratch != null or request.dense_prepared or request.group_prepared or
         !useBf16QuantizedPrefill(request.storage_a, request.rows, request.in_dim, request.out_dim)) return false;
     if ((request.kind == .single_bias or request.kind == .pair_bias) and request.bias_a == null) return false;
     if (request.kind == .pair_bias and request.bias_b == null) return false;
@@ -37342,7 +37342,7 @@ fn gqaPagedAttentionDirect(
         native_aarch64_dotprod and bias == null and sink_scores == null and attention.attn_or_mask == null and
         num_heads == 8 and num_kv_heads == 2 and head_dim == 256 and (pool.config.dtype == .f16 or pool.config.dtype == .f32) and
         pool.config.num_kv_heads == num_kv_heads and pool.config.head_dim == head_dim and
-        pool.config.usesDefaultValueWidths() and pool.hasCanonicalHostBlockOwnership())
+        pool.config.usesDefaultValueWidths() and pool.config.store_cpu_bytes and pool.hasCanonicalHostBlockOwnership())
     {
         try gqaPagedDecodeHeads(self.io.?, pool.hostPool().?, block_ids, layer_index, Q, attention, output);
         return self.makeBuf(output, true);
@@ -37384,7 +37384,7 @@ fn tryGqaTiledPagedPrefill(
     const workspace_offset = std.mem.alignForward(usize, packed_elements, 64 / @sizeOf(f32));
     // The BF16 schedule admits only the full causal prefix. Offsets,
     // visibility overrides and clipped windows retain their F32 semantics.
-    const bf16_elements = if (queries >= 512 and heads == 8 and kv_heads == 2 and head_dim == 256 and
+    const bf16_elements = if (self.bf16_decoder_prefill and queries >= 512 and heads == 8 and kv_heads == 2 and head_dim == 256 and
         queries == keys and query_offset == 0 and key_offset == 0 and attention.attn_or_mask == null and
         (attention.sliding_window == 0 or attention.sliding_window >= keys) and
         self.quantized_activation_policy != .strict_f32 and linalg.attention_bf16.supported())
@@ -44881,6 +44881,10 @@ test "Native quantized BF16 prefill agrees with independently rounded GGUF rows"
         defer compute.deinit();
         compute.io = std.testing.io;
         const request = QuantLinearRequest{ .compute = &compute, .kind = .single_no_bias, .storage_a = &storage, .input = x, .output_a = y, .rows = rows, .in_dim = k, .out_dim = n };
+        @memset(y, 17);
+        try std.testing.expect(!try tryBf16QuantizedPrefill(request));
+        for (y) |value| try std.testing.expectEqual(@as(f32, 17), value);
+        compute.bf16_decoder_prefill = true;
         var budget = run_memory.RunBudget.init(.{ .scratch_limit_bytes = 16 });
         compute.run_budget = &budget;
         try std.testing.expect(!try tryBf16QuantizedPrefill(request));
