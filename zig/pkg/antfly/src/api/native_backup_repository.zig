@@ -1,0 +1,248 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+const birth = @import("../metadata/native_primary_birth.zig");
+const transfer = @import("native_backup_transfer.zig");
+const repository = @import("../storage/backup_repository.zig");
+const local = @import("antfly_local_sources");
+const Context = local.api_operation.RequestContext;
+const Allocator = std.mem.Allocator;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Source = @import("http_server.zig").StatusSource;
+
+pub const representation = "native-encrypted-portable";
+pub const catalog_path = "catalog.afe";
+const max_shard_bytes = 65 * 1024 * 1024 * 1024;
+
+pub const Catalog = struct {
+    version: u32 = 1,
+    backup_id: []const u8,
+    attempt_id: []const u8,
+    plan: birth.BackupPlan,
+    receipts: []const birth.BackupReceipt,
+};
+
+pub const Coordinator = struct {
+    source: Source,
+    transfer_client: transfer.Client,
+    backend: repository.Backend,
+    io: std.Io,
+    staging_root: []const u8,
+    catalog_keyring_path: []const u8,
+
+    /// Returns the immutable manifest digest after the create-only ref commits.
+    pub fn publish(self: Coordinator, alloc: Allocator, table: []const u8, backup_id: []const u8, input: Context) ![64]u8 {
+        try repository.validateBackupId(backup_id);
+        try @import("tables.zig").validateInternalTableMutationName(table);
+        var context = try input.platformDeadline();
+        const time = @import("antfly_platform").time;
+        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), time.monotonicNs() +| @as(u64, transfer.max_timeout_ms) * std.time.ns_per_ms);
+        try context.ensureActive();
+        const ref_path = try repository.refPathAlloc(alloc, backup_id);
+        defer alloc.free(ref_path);
+        if (try self.backend.contains(self.backend.context, ref_path)) return error.BackupAlreadyExists;
+
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const original = try self.readPlan(a, table, context);
+        const plan = (try std.json.parseFromSliceLeaky(?birth.BackupPlan, a, original, .{})) orelse return error.TableNotFound;
+        try birth.validateTable(plan.table);
+        try plan.publication.validate();
+        if (!std.mem.eql(u8, plan.table.name, table) or plan.table.table_id != plan.publication.table_id or
+            plan.ranges.len != plan.table.min_ranges) return error.IncompleteBackupInventory;
+
+        var nonce: [16]u8 = undefined;
+        try self.io.randomSecure(&nonce);
+        const attempt_id = try std.fmt.allocPrint(a, "native-{s}", .{std.fmt.bytesToHex(nonce, .lower)});
+        const directory = try transfer.createScratch(a, self.io, self.staging_root);
+        defer transfer.removeScratch(self.io, directory);
+        const receipts = try a.alloc(birth.BackupReceipt, plan.ranges.len);
+        const shards = try a.alloc(repository.Shard, plan.ranges.len);
+        const objects = try a.alloc(repository.ObjectRef, plan.ranges.len + 1);
+        for (plan.ranges, receipts, shards, objects[1..]) |range, *receipt, *shard, *object| {
+            try context.ensureActive();
+            const name = try std.fmt.allocPrint(a, "shard-{d}.afe", .{range.group_id});
+            const destination = try std.fs.path.join(a, &.{ directory, name });
+            receipt.* = try self.collectRange(alloc, plan.routeRequest(range), attempt_id, destination, context);
+            shard.* = .{
+                .group_id = range.group_id,
+                .start_key_base64 = try base64(a, range.start_key),
+                .end_key_base64 = if (range.end_key) |key| try base64(a, key) else null,
+                .object_paths = try a.dupe([]const u8, &.{name}),
+                .capture_revision = receipt.applied_index,
+                .checkpoint_revision = receipt.document_index,
+            };
+            object.* = try objectRef(a, name, "encrypted_shard", receipt.artifact_size_bytes, receipt.artifact_sha256);
+        }
+        try plan.requireCoverage(a, attempt_id, receipts);
+        objects[0] = try self.writeCatalog(a, directory, .{ .backup_id = backup_id, .attempt_id = attempt_id, .plan = plan, .receipts = receipts }, context);
+        const catalog_sha256 = objects[0].content_sha256;
+        std.mem.sort(repository.Shard, shards, {}, struct {
+            fn lessThan(_: void, lhs: repository.Shard, rhs: repository.Shard) bool {
+                return lhs.group_id < rhs.group_id;
+            }
+        }.lessThan);
+        std.mem.sort(repository.ObjectRef, objects, {}, struct {
+            fn lessThan(_: void, lhs: repository.ObjectRef, rhs: repository.ObjectRef) bool {
+                return std.mem.lessThan(u8, lhs.logical_path, rhs.logical_path);
+            }
+        }.lessThan);
+        const blobs = try blobInventory(a, objects);
+        const now = std.Io.Timestamp.now(self.io, .real).toNanoseconds();
+        const snapshot: repository.SnapshotPlan = .{ .manifest = .{
+            .backup_id = backup_id,
+            .table_id = plan.table.table_id,
+            .table_name = table,
+            .catalog_sha256 = catalog_sha256,
+            .representation = .portable,
+            .created_at_unix_ns = now,
+            .compatibility = .{ .storage_engine = representation },
+            .shards = shards,
+            .objects = objects,
+            .blobs = blobs,
+        } };
+        const remaining = (try context.remainingTimeoutMs()).?;
+        const fencing_token = @max(1, std.mem.readInt(u64, nonce[0..8], .big));
+        var session = try repository.beginPublication(a, self.backend, snapshot, attempt_id, fencing_token, now, now + @as(i128, remaining) * std.time.ns_per_ms);
+        defer session.deinit(a);
+        var finalizing = false;
+        defer if (!finalizing) {
+            _ = repository.abortPublication(a, self.backend, session) catch {};
+        };
+        const uploaded = try repository.uploadSnapshotBlobsFromDirectoryWithCancellation(a, self.io, self.backend, snapshot, session, directory, context.cancellation);
+        const current = try self.readPlan(a, table, context);
+        if (!std.mem.eql(u8, original, current)) return error.CatalogGenerationChanged;
+        try context.ensureActive();
+        finalizing = true;
+        const commit_time = std.Io.Timestamp.now(self.io, .real).toNanoseconds();
+        _ = repository.finishPublication(a, self.backend, snapshot, session, uploaded, .{ .next = .{
+            .backup_id = backup_id,
+            .manifest_sha256 = session.manifest_sha256,
+            .generation = 1,
+            .updated_at_unix_ns = commit_time,
+        } }, commit_time) catch |err| {
+            var observed = repository.resolveSnapshot(a, self.backend, backup_id) catch return err;
+            defer observed.deinit();
+            if (!std.mem.eql(u8, observed.ref.value.manifest_sha256, session.manifest_sha256))
+                return error.BackupAlreadyExists;
+        };
+        return session.manifest_sha256[0..64].*;
+    }
+
+    fn readPlan(self: Coordinator, a: Allocator, table: []const u8, context: Context) ![]u8 {
+        const bytes = try self.source.systemCatalog(a, context, .{ .native_primary_backup_plan = table });
+        errdefer a.free(bytes);
+        if (bytes.len > birth.BackupPlan.max_encoded_bytes) return error.CatalogCommandTooLarge;
+        return bytes;
+    }
+
+    fn collectRange(self: Coordinator, a: Allocator, request: birth.BackupRouteRequest, attempt_id: []const u8, destination: []const u8, context: Context) !birth.BackupReceipt {
+        const bytes = try self.source.systemCatalog(a, context, .{ .native_primary_backup_route = request });
+        defer a.free(bytes);
+        if (bytes.len > birth.PointRoute.max_encoded_bytes) return error.CatalogCommandTooLarge;
+        const parsed = try std.json.parseFromSlice(?birth.PointRoute, a, bytes, .{});
+        defer parsed.deinit();
+        const route = parsed.value orelse return error.CatalogGenerationChanged;
+        if (!std.meta.eql(request.expected, route.binding())) return error.CatalogGenerationChanged;
+        for ([_]bool{ true, false }) |try_hint| {
+            for (route.endpoints) |endpoint| {
+                if ((endpoint.target.node_id == route.mounted.leader_id) != try_hint) continue;
+                const url = endpoint.api_url orelse continue;
+                const receipt = self.download(a, url, .{
+                    .route = request,
+                    .backup_id = attempt_id,
+                    .minimum_index = route.mounted.index,
+                    .timeout_ms = (try context.remainingTimeoutMs()).?,
+                }, destination, context) catch |err| switch (err) {
+                    error.ReadUnavailable, error.UnsupportedOperation => continue,
+                    else => return err,
+                };
+                return receipt;
+            }
+        }
+        return error.ReadUnavailable;
+    }
+
+    fn download(self: Coordinator, a: Allocator, endpoint: []const u8, request: transfer.Request, path: []const u8, context: Context) !birth.BackupReceipt {
+        const file = try std.Io.Dir.createFileAbsolute(self.io, path, .{ .exclusive = true });
+        errdefer std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
+        defer file.close(self.io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var writer = file.writer(self.io, &buffer);
+        const receipt = try self.transfer_client.fetch(a, endpoint, request, max_shard_bytes, &writer.interface, context);
+        try writer.end();
+        return receipt;
+    }
+
+    fn writeCatalog(self: Coordinator, a: Allocator, directory: []const u8, catalog: Catalog, context: Context) !repository.ObjectRef {
+        const path = try std.fs.path.join(a, &.{ directory, catalog_path });
+        const file = try std.Io.Dir.createFileAbsolute(self.io, path, .{ .exclusive = true });
+        defer file.close(self.io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var writer = file.writer(self.io, &buffer);
+        var hashing = std.Io.Writer.Hashed(Sha256).initHasher(&writer.interface, .init(.{}), &.{});
+        var keys: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = self.io, .path = self.catalog_keyring_path };
+        var sealer = try local.storage_encrypted_backup.Sealer.init(a, self.io, keys.provider(), "", &hashing.writer);
+        defer sealer.deinit(a);
+        try std.json.Stringify.value(catalog, .{}, &sealer.interface);
+        try context.ensureActive();
+        try sealer.finish();
+        try hashing.writer.flush();
+        try writer.end();
+        return objectRef(a, catalog_path, "catalog", writer.logicalPos(), hashing.hasher.finalResult());
+    }
+};
+
+fn base64(a: Allocator, value: []const u8) ![]const u8 {
+    const encoder = std.base64.standard.Encoder;
+    return encoder.encode(try a.alloc(u8, encoder.calcSize(value.len)), value);
+}
+
+fn objectRef(a: Allocator, path: []const u8, role: []const u8, size: u64, digest: [32]u8) !repository.ObjectRef {
+    return .{
+        .logical_path = path,
+        .role = role,
+        .content_sha256 = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower)),
+        .logical_size_bytes = size,
+    };
+}
+
+fn blobInventory(a: Allocator, objects: []const repository.ObjectRef) ![]repository.BlobRef {
+    const blobs = try a.alloc(repository.BlobRef, objects.len);
+    for (objects, blobs) |object, *blob| blob.* = .{
+        .content_sha256 = object.content_sha256,
+        .storage_sha256 = object.content_sha256,
+        .representative_object_path = object.logical_path,
+        .logical_size_bytes = object.logical_size_bytes,
+        .stored_size_bytes = object.logical_size_bytes,
+    };
+    std.mem.sort(repository.BlobRef, blobs, {}, struct {
+        fn lessThan(_: void, lhs: repository.BlobRef, rhs: repository.BlobRef) bool {
+            return std.mem.lessThan(u8, lhs.content_sha256, rhs.content_sha256);
+        }
+    }.lessThan);
+    var used: usize = 0;
+    for (blobs) |blob| {
+        if (used != 0 and std.mem.eql(u8, blobs[used - 1].content_sha256, blob.content_sha256)) {
+            if (blobs[used - 1].logical_size_bytes != blob.logical_size_bytes) return error.BackupIntegrityFailure;
+            continue;
+        }
+        blobs[used] = blob;
+        used += 1;
+    }
+    return blobs[0..used];
+}

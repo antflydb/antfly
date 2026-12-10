@@ -3513,9 +3513,12 @@ fresh range binding. Configure participating data processes with
 `--native-backup-keyring <absolute-path>`. Each data process stages
 only the ciphertext under its replica root, streams it with the receipt,
 and removes the staging files when the request finishes. The receiver
-checks the binding, size, and SHA-256 before returning the receipt to
-its caller for publication. Public orchestration, repository manifest
-publication, and restore into newly admitted owners remain open.
+checks the binding, size, and SHA-256 before returning the receipt.
+The internal table coordinator stores the encrypted shards and an
+encrypted catalog in the content-addressed repository. It checks the
+catalog plan again before publishing a create-only backup reference.
+The public backup route and restore into newly admitted owners remain
+open.
 Cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 

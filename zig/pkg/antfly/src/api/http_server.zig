@@ -5972,6 +5972,26 @@ pub const ApiHttpServer = struct {
         return self.sharedApiFilesystemIo() orelse fallback;
     }
 
+    /// Internal repository coordinator for a catalog-authorized native table.
+    pub fn publishNativeBackupToRepository(self: *ApiHttpServer, table: []const u8, backup_id: []const u8, location: *backups_api.BackupLocation, keyring_path: []const u8, request: api_operation.RequestContext) ![64]u8 {
+        const io = self.sharedApiFilesystemIo() orelse return error.BackupStorageUnavailable;
+        const repository_io = self.backupLocationIo(location) orelse return error.BackupStorageUnavailable;
+        var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location };
+        const publisher: @import("native_backup_repository.zig").Coordinator = .{
+            .source = self.source,
+            .transfer_client = .{
+                .executor = self.cfg.session_executor orelse return error.HttpExecutorUnavailable,
+                .secret = self.cfg.internal_service_secret orelse return error.SettingAuthorityUnavailable,
+                .issuer = self.cfg.internal_service_issuer orelse return error.SettingAuthorityUnavailable,
+            },
+            .backend = adapter.backend(),
+            .io = io,
+            .staging_root = self.cfg.backup_staging_root orelse return error.BackupStagingUnavailable,
+            .catalog_keyring_path = keyring_path,
+        };
+        return publisher.publish(self.alloc, table, backup_id, try self.boundedBackupRequest(request));
+    }
+
     pub fn joinContext(self: *ApiHttpServer) distributed_join.JoinContext {
         return .{
             .ptr = self,
@@ -71588,4 +71608,150 @@ test "api agent job driver runs only where it owns the job stores" {
     // Losing leadership (or moving to a new term) stops the driver.
     clustered.restore_leadership_term.store(4, .release);
     try std.testing.expect(!clustered.agentJobDriverPermitted());
+}
+
+test "native backup repository publishes only complete current encrypted captures" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const birth = @import("../metadata/native_primary_birth.zig");
+    const transfer = @import("native_backup_transfer.zig");
+    const native_repo = @import("native_backup_repository.zig");
+    const repository = @import("../storage/backup_repository.zig");
+    const local = @import("antfly_local_sources");
+    const http = @import("../raft/transport/http_common.zig");
+    const Fixture = struct {
+        plan_reads: usize = 0,
+        streams: usize = 0,
+        change: bool = false,
+        truncate: bool = false,
+        const plan: birth.BackupPlan = .{
+            .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+            .publication = .{ .table_id = 7, .transition_generation = 0, .reservation = @splat(1), .mount_plan = @splat(2) },
+            .table = .{ .table_id = 7, .name = "accounts", .description = "private catalog description", .min_ranges = 2, .desired_replica_count = 1, .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(5) } } },
+            .ranges = &.{
+                .{ .group_id = 132, .range_id = 13, .start_key = "", .end_key = "80", .plan = @splat(4) },
+                .{ .group_id = 31, .range_id = 9, .start_key = "80", .end_key = null, .plan = @splat(3) },
+            },
+        };
+        fn catalog(ptr: *anyopaque, alloc: std.mem.Allocator, _: api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            switch (call) {
+                .native_primary_backup_plan => |name| {
+                    try std.testing.expectEqualStrings(plan.table.name, name);
+                    self.plan_reads += 1;
+                    var visible = plan;
+                    if (self.change and self.plan_reads > 1) visible.publication.reservation[0] ^= 1;
+                    return std.json.Stringify.valueAlloc(alloc, visible, .{});
+                },
+                .native_primary_backup_route => |query| {
+                    for (plan.ranges) |range| {
+                        const expected = plan.binding(range);
+                        if (!std.meta.eql(expected, query.expected)) continue;
+                        return std.json.Stringify.valueAlloc(alloc, birth.PointRoute{
+                            .publication = plan.publication,
+                            .authority = plan.authority,
+                            .group_id = range.group_id,
+                            .range_id = range.range_id,
+                            .plan = range.plan,
+                            .mounted = .{ .leader_id = 4, .term = 2, .index = 14 },
+                            .endpoints = &.{.{ .target = .{ .node_id = 4, .store_id = 2, .root_incarnation = 3 }, .api_url = "https://store.test" }},
+                        }, .{});
+                    }
+                    return error.CatalogGenerationChanged;
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        fn stream(ptr: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest, writer: http.StreamWriter) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.streams += 1;
+            try std.testing.expectEqualStrings("https://store.test" ++ transfer.path, request.uri);
+            try std.testing.expect(request.header(@import("internal_service_auth.zig").header_name) != null);
+            const parsed = try std.json.parseFromSlice(transfer.Request, alloc, request.body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqual(@as(u64, 14), parsed.value.minimum_index);
+            const bytes = if (parsed.value.route.expected.group_id == 31) "fixture ciphertext one" else "fixture ciphertext two";
+            var receipt: birth.BackupReceipt = .{
+                .binding = parsed.value.route.expected,
+                .barrier_term = 2,
+                .applied_index = 17,
+                .document_term = 2,
+                .document_index = 16,
+                .artifact_size_bytes = bytes.len,
+                .backup_id_sha256 = undefined,
+                .artifact_sha256 = undefined,
+            };
+            const Hash = std.crypto.hash.sha2.Sha256;
+            Hash.hash(parsed.value.backup_id, &receipt.backup_id_sha256, .{});
+            Hash.hash(bytes, &receipt.artifact_sha256, .{});
+            const encoded = try std.json.Stringify.valueAlloc(alloc, receipt, .{});
+            defer alloc.free(encoded);
+            try writer.start(alloc, .{ .status = 200, .content_type = transfer.content_type, .headers = &.{.{ .name = transfer.receipt_header, .value = encoded }} });
+            try writer.writeAll(if (self.truncate and self.streams == 2) bytes[0..1] else bytes);
+            try writer.flush();
+            return true;
+        }
+        fn buffered(_: *anyopaque, _: std.mem.Allocator, _: http.HttpRequest) !http.HttpResponse {
+            return error.TestUnexpectedResult;
+        }
+    };
+    var fixture: Fixture = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "archive-keys.json", .data = "{\"active\":\"backup\",\"keys\":[{\"id\":\"backup\",\"key\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}" });
+    const keyring_path = try std.fs.path.join(a, &.{ root, "archive-keys.json" });
+    defer a.free(keyring_path);
+    var location: backups_api.BackupLocation = .{ .file = try std.fs.path.join(a, &.{ root, "repo" }) };
+    defer location.deinit(a);
+    var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = a, .io = io, .location = &location };
+    const backend = adapter.backend();
+    var server = ApiHttpServer.init(a, .{
+        .internal_service_secret = "0123456789abcdef0123456789abcdef",
+        .internal_service_issuer = "native-repository-test",
+        .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.buffered, .execute_stream = Fixture.stream } },
+        .imported_runtime_io = .{ .api_network = io, .api_filesystem = io },
+        .backup_staging_root = root,
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+
+    fixture.truncate = true;
+    try std.testing.expectError(error.BackupIntegrityFailure, server.publishNativeBackupToRepository("accounts", "truncated", &location, keyring_path, .{}));
+    try std.testing.expect(!try backend.contains(backend.context, "refs/truncated"));
+
+    fixture = .{ .change = true };
+    try std.testing.expectError(error.CatalogGenerationChanged, server.publishNativeBackupToRepository("accounts", "changed", &location, keyring_path, .{}));
+    try std.testing.expect(!try backend.contains(backend.context, "refs/changed"));
+
+    fixture = .{};
+    const digest = try server.publishNativeBackupToRepository("accounts", "daily", &location, keyring_path, .{});
+    try std.testing.expectEqual(@as(usize, 2), fixture.plan_reads);
+    try std.testing.expectEqual(@as(usize, 2), fixture.streams);
+    var committed = try repository.resolveSnapshot(a, backend, "daily");
+    defer committed.deinit();
+    const manifest = committed.manifest.value;
+    try std.testing.expectEqualStrings(&digest, committed.ref.value.manifest_sha256);
+    try std.testing.expectEqualStrings(native_repo.representation, manifest.compatibility.storage_engine);
+    try std.testing.expectEqual(@as(usize, 2), manifest.shards.len);
+    try std.testing.expectEqual(@as(u64, 31), manifest.shards[0].group_id);
+    try std.testing.expectEqual(@as(usize, 3), manifest.objects.len);
+
+    const catalog_blob_path = try repository.blobPathAlloc(a, manifest.catalog_sha256);
+    defer a.free(catalog_blob_path);
+    const sealed = try backend.read_alloc(backend.context, a, catalog_blob_path, 1024 * 1024);
+    defer a.free(sealed);
+    try std.testing.expect(std.mem.indexOf(u8, sealed, Fixture.plan.table.description) == null);
+    var encrypted = std.Io.Reader.fixed(sealed);
+    var plaintext = std.Io.Writer.Allocating.init(a);
+    defer plaintext.deinit();
+    var keys: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keyring_path };
+    var metadata = try local.storage_encrypted_backup.open(a, keys.provider(), &encrypted, &plaintext.writer, 1024 * 1024);
+    defer metadata.deinit(a);
+    const catalog = try std.json.parseFromSlice(native_repo.Catalog, a, plaintext.written(), .{});
+    defer catalog.deinit();
+    try std.testing.expectEqualStrings("daily", catalog.value.backup_id);
+    try std.testing.expectEqualStrings(Fixture.plan.table.description, catalog.value.plan.table.description);
+    try catalog.value.plan.requireCoverage(a, catalog.value.attempt_id, catalog.value.receipts);
+    try std.testing.expectError(error.BackupAlreadyExists, server.publishNativeBackupToRepository("accounts", "daily", &location, keyring_path, .{}));
 }

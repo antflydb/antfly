@@ -648,13 +648,27 @@ pub fn uploadSnapshotBlobsFromDirectory(
     session: PublicationSession,
     source_root: []const u8,
 ) ![]VerifiedBlobReceipt {
+    return uploadSnapshotBlobsFromDirectoryWithCancellation(alloc, io, backend, plan, session, source_root, .none);
+}
+
+pub fn uploadSnapshotBlobsFromDirectoryWithCancellation(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    backend: Backend,
+    plan: SnapshotPlan,
+    session: PublicationSession,
+    source_root: []const u8,
+    cancellation: @import("antfly_cancellation").CancellationToken,
+) ![]VerifiedBlobReceipt {
+    try cancellation.check();
     try plan.validate(alloc);
     if (plan.manifest.encryption != null) return error.UnsupportedBackupEncryption;
     const required = try requiredBlobIndicesAssumeValidatedAlloc(alloc, plan);
     defer alloc.free(required);
     const receipts = try alloc.alloc(VerifiedBlobReceipt, required.len);
     errdefer alloc.free(receipts);
-    for (required, 0..) |blob_index, receipt_index|
+    for (required, 0..) |blob_index, receipt_index| {
+        try cancellation.check();
         receipts[receipt_index] = try uploadSnapshotBlobFromDirectory(
             alloc,
             io,
@@ -664,6 +678,8 @@ pub fn uploadSnapshotBlobsFromDirectory(
             blob_index,
             session.fencing_token,
         );
+    }
+    try cancellation.check();
     return receipts;
 }
 
