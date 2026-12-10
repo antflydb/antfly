@@ -23,10 +23,18 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 from release_channels import NIGHTLY_PATTERN
 from release_lines import nightly_line, validate_provenance
+
+# RFC 9909 SubjectPublicKeyInfo for pure SLH-DSA-SHA2-256s. The
+# AlgorithmIdentifier has no parameters and the BIT STRING has 64 key bytes.
+SLH_DSA_SHA2_256S_SPKI_PREFIX = bytes.fromhex("3050300b0609608648016503040318034100")
+SLH_DSA_SHA2_256S_SIGNATURE_SIZE = 29_792
+RELEASE_LEDGER_SIGNATURE_CONTEXT = "antfly-release-ledger-v1"
 
 
 def inferred_scope(entry: dict[str, object]) -> str:
@@ -49,6 +57,71 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def verified_ledger_bytes(ledger_path: Path, expected_digest: str) -> bytes:
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+        raise SystemExit("ledger SHA-256 must be exactly 64 hexadecimal characters")
+    ledger_bytes = ledger_path.read_bytes()
+    actual_ledger_digest = hashlib.sha256(ledger_bytes).hexdigest()
+    if actual_ledger_digest != expected_digest:
+        raise SystemExit(
+            "release ledger digest differs:\n"
+            f"expected: {expected_digest}\nactual:   {actual_ledger_digest}"
+        )
+    return ledger_bytes
+
+
+def verify_slh_dsa_signature(
+    ledger_bytes: bytes, public_key_path: Path, signature_path: Path, openssl: str
+) -> None:
+    """Check the exact ledger bytes against an independently provisioned key."""
+    key_size = len(SLH_DSA_SHA2_256S_SPKI_PREFIX) + 64
+    with public_key_path.open("rb") as source:
+        public_key = source.read(key_size + 1)
+    if len(public_key) != key_size or not public_key.startswith(
+        SLH_DSA_SHA2_256S_SPKI_PREFIX
+    ):
+        raise SystemExit("release verifier must be a DER SLH-DSA-SHA2-256s public key")
+    with signature_path.open("rb") as source:
+        signature = source.read(SLH_DSA_SHA2_256S_SIGNATURE_SIZE + 1)
+    if len(signature) != SLH_DSA_SHA2_256S_SIGNATURE_SIZE:
+        raise SystemExit("release ledger has an invalid SLH-DSA signature size")
+
+    with tempfile.TemporaryDirectory(prefix="antfly-release-verification-") as temp:
+        directory = Path(temp)
+        key_file = directory / "release-key.der"
+        signature_file = directory / "ledger.sig"
+        ledger_file = directory / "ledger.json"
+        key_file.write_bytes(public_key)
+        signature_file.write_bytes(signature)
+        ledger_file.write_bytes(ledger_bytes)
+        try:
+            result = subprocess.run(
+                [
+                    openssl,
+                    "pkeyutl",
+                    "-verify",
+                    "-rawin",
+                    "-pubin",
+                    "-keyform",
+                    "DER",
+                    "-inkey",
+                    str(key_file),
+                    "-in",
+                    str(ledger_file),
+                    "-sigfile",
+                    str(signature_file),
+                    "-pkeyopt",
+                    f"context-string:{RELEASE_LEDGER_SIGNATURE_CONTEXT}",
+                ],
+                capture_output=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise SystemExit(f"SLH-DSA verifier could not run: {error}") from error
+        if result.returncode:
+            raise SystemExit("release ledger SLH-DSA signature verification failed")
+
+
 def verify_payload(
     ledger_path: Path,
     payload_dir: Path,
@@ -58,17 +131,10 @@ def verify_payload(
     scope: str | None = None,
     release_line_policy: dict[str, object] | None = None,
 ) -> str:
-    expected_ledger_digest = ledger_sha256.lower()
-    if not re.fullmatch(r"[0-9a-f]{64}", expected_ledger_digest):
-        raise SystemExit("ledger SHA-256 must be exactly 64 hexadecimal characters")
-    actual_ledger_digest = sha256(ledger_path)
-    if actual_ledger_digest != expected_ledger_digest:
-        raise SystemExit(
-            "release ledger digest differs:\n"
-            f"expected: {expected_ledger_digest}\nactual:   {actual_ledger_digest}"
-        )
-
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    actual_ledger_digest = ledger_sha256.lower()
+    ledger = json.loads(
+        verified_ledger_bytes(ledger_path, actual_ledger_digest).decode("utf-8")
+    )
     schema_version = ledger.get("schema_version")
     if schema_version not in {1, 2, 3, 4, 5}:
         raise SystemExit("unsupported release ledger schema")
@@ -217,7 +283,9 @@ def materialize_scope(
     verify_payload(ledger_path, source_dir, tag, commit, ledger_sha256)
     if payload_dir.exists() and any(payload_dir.iterdir()):
         raise SystemExit("scope destination must be empty")
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    ledger = json.loads(
+        verified_ledger_bytes(ledger_path, ledger_sha256.lower()).decode("utf-8")
+    )
     names = [
         entry["name"] for entry in ledger["artifacts"] if inferred_scope(entry) == scope
     ]
@@ -237,6 +305,17 @@ def main() -> int:
     parser.add_argument("--commit", required=True)
     parser.add_argument("--ledger-sha256", required=True)
     parser.add_argument(
+        "--slh-dsa-public-key",
+        type=Path,
+        help="independently provisioned DER SLH-DSA-SHA2-256s release verifier",
+    )
+    parser.add_argument(
+        "--slh-dsa-signature", type=Path, help="detached release ledger signature"
+    )
+    parser.add_argument(
+        "--openssl", default="openssl", help="trusted OpenSSL 3.5+ executable"
+    )
+    parser.add_argument(
         "--scope",
         choices=("runtime", "cli", "support"),
         help="require the payload directory to contain the complete named scope",
@@ -247,6 +326,17 @@ def main() -> int:
         help="verify the complete source payload, then copy exactly --scope into --payload-dir",
     )
     args = parser.parse_args()
+    if (args.slh_dsa_public_key is None) != (args.slh_dsa_signature is None):
+        parser.error(
+            "--slh-dsa-public-key and --slh-dsa-signature must be supplied together"
+        )
+    if args.slh_dsa_public_key is not None:
+        verify_slh_dsa_signature(
+            verified_ledger_bytes(args.ledger, args.ledger_sha256.lower()),
+            args.slh_dsa_public_key,
+            args.slh_dsa_signature,
+            args.openssl,
+        )
     if args.materialize_from is not None:
         if args.scope is None:
             parser.error("--materialize-from requires --scope")

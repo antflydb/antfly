@@ -620,19 +620,40 @@ unless that state is protected independently of the database lifecycle.
 #### Recovery software trust
 
 The recovery executable handles plaintext keys and can bypass archive
-verification if it is compromised. Include the exact recovery binaries and
-container images in post-quantum qualification. Evaluate a stateless
-SLH-DSA signature over the canonical release ledger alongside the existing
-build provenance. Bind the release identity and artifact digests, with a
-signing key separate from archive signers. Provision the release verifier
-and its minimum policy independently of the recovery media.
-[Antfly release workflow](../.github/workflows/antfly-release.yml) · [NIST SLH-DSA](https://csrc.nist.gov/pubs/fips/205/final)
+verification if it is compromised. The offline release verifier can
+require a detached SLH-DSA-SHA2-256s signature over the exact release
+ledger bytes. Use a dedicated release signing key and provision its DER
+public key, the allowed release tag and commit, and the ledger digest
+independently of the recovery media. The ledger binds the release
+identity and artifact digests. [Antfly release workflow](../.github/workflows/antfly-release.yml) · [NIST SLH-DSA](https://csrc.nist.gov/pubs/fips/205/final) · [RFC 9909 public keys](https://www.rfc-editor.org/rfc/rfc9909.html)
 
-In a cold recovery drill, verify the recovery executable against the signed
-ledger before giving it any credentials. Repeat with a substituted binary,
-a modified ledger and an older release below the configured minimum.
-Treat this as a release qualification item until the packaged workflow and
-offline verifier enforce it.
+After checking build provenance, sign the assembled ledger with OpenSSL
+3.5 or later on the separate signing host. Export the public key as a DER
+SubjectPublicKeyInfo with `openssl pkey -pubout -outform DER`.
+
+```sh
+"$OPENSSL" pkeyutl -sign -rawin -inkey "$RELEASE_SIGNING_KEY" \
+  -in artifacts.json -out artifacts.json.slh-dsa \
+  -pkeyopt context-string:antfly-release-ledger-v1
+```
+
+Before giving the recovery executable any credentials, verify the
+selected release on the recovery host. Keep the detached signature
+outside the payload directory so it is not counted as a release artifact.
+
+```sh
+python3 scripts/release/verify_release_ledger.py \
+  --ledger artifacts.json --payload-dir "$VERIFIED_PAYLOAD_DIR" \
+  --tag "$APPROVED_TAG" --commit "$APPROVED_COMMIT" \
+  --ledger-sha256 "$APPROVED_LEDGER_SHA256" \
+  --slh-dsa-public-key "$TRUSTED_RELEASE_VERIFIER_DER" \
+  --slh-dsa-signature artifacts.json.slh-dsa --openssl "$OPENSSL"
+```
+
+The signature check also applies when verifying a complete named scope
+such as `--scope runtime`. The offline verifier checks the pinned
+release before recovery. Automated release signing, container image
+enforcement, and operational signer rotation still require qualification.
 
 #### Deployment qualification
 
