@@ -104,6 +104,18 @@ class LatencyBudgetTest(unittest.TestCase):
             path.write_text("\n".join(lines))
             self.assertEqual(write_trace(path, 12), [lines[0], lines[2]])
 
+    def test_partial_final_log_record_preserves_failure_trace(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            dispatch = "antfly_stall_phase batch=12 phase=source_prepare"
+            for partial in (
+                "antfly_stall_apply event=queued",
+                "antfly_stall_group_release group=7",
+                "antfly_stall_capacity_wake checkpoint=4",
+            ):
+                path.write_text(dispatch + "\n" + partial)
+                self.assertEqual(write_trace(path, 12), [dispatch])
+
     def test_maximum_and_missing_restart_probe_fail_independently(self):
         receipt = {
             "write_ms": {"max": 138654},
