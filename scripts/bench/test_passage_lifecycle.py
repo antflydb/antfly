@@ -83,9 +83,8 @@ class ProbeTest(unittest.TestCase):
             )
             write.assert_called_once()
             self.assertTrue(result["active_verified"])
-            self.assertLess(
-                result["first_targeted_hit_s"], result["first_broad_rank_one_s"]
-            )
+            self.assertIsNotNone(result["first_targeted_hit_s"])
+            self.assertIsNotNone(result["first_broad_rank_one_s"])
             events = list(map(json.loads, p.read_text().splitlines()))
             self.assertEqual(events[0]["probe"], "active_preflight")
             self.assertEqual(
@@ -136,6 +135,51 @@ class ProbeTest(unittest.TestCase):
             )
             self.assertTrue(result["active_verified"])
             self.assertEqual(result["active_reads_overlapping_write"], 0)
+
+    def test_dispatch_wakes_an_idle_active_reader(self):
+        from threading import Event
+
+        periodic, dispatched, overlapping = Event(), Event(), Event()
+        calls = 0
+
+        def active():
+            nonlocal calls
+            calls += 1
+            if calls == 2:  # First periodic read, after the positive preflight.
+                periodic.set()
+            if dispatched.is_set():
+                overlapping.set()
+            return response(row)
+
+        def targeted():
+            self.assertTrue(periodic.wait(1))
+            return response(row) if overlapping.is_set() else response()
+
+        def write():
+            self.assertTrue(overlapping.wait(1))
+
+        class Probes(LifecycleProbes):
+            def record(self, probe, **fields):
+                if probe == "write_dispatch":
+                    dispatched.set()
+                return super().record(probe, **fields)
+
+        with TemporaryDirectory() as td:
+            result = qualify(
+                Probes(Path(td) / "events", interval=60),
+                active_row=row,
+                active_query=active,
+                replacement_row=row,
+                replacement_targeted=targeted,
+                replacement_broad=lambda: response(row),
+                index_status=lambda: {
+                    "dense_replay_target_sequence": 1,
+                    "dense_replay_applied_sequence": 1,
+                },
+                write=write,
+                timeout=1,
+            )
+            self.assertGreaterEqual(result["active_reads_overlapping_write"], 1)
 
     def test_invalid_active_control_blocks_writes(self):
         with TemporaryDirectory() as td:
@@ -276,5 +320,41 @@ class ProbeTest(unittest.TestCase):
             )
         self.assertTrue(result["active_verified"])
         self.assertEqual(result["scope_violations"], 0)
-        self.assertEqual(result["sequence_samples"], 1)
+        self.assertEqual(result["sequence_samples"], 2)
         self.assertEqual(calls[0], "active")
+
+    def test_slow_broad_search_does_not_block_targeted_polling(self):
+        import threading
+
+        broad_started = threading.Event()
+        visible = threading.Event()
+
+        def targeted():
+            if not broad_started.is_set():
+                return response()
+            visible.set()
+            return response(row)
+
+        def broad():
+            broad_started.set()
+            if not visible.wait(1):
+                raise TimeoutError("targeted poll blocked behind broad query")
+            return response(row)
+
+        with TemporaryDirectory() as td:
+            result = qualify(
+                LifecycleProbes(Path(td) / "receipt", interval=0.001),
+                active_query=lambda: response(row),
+                active_row=row,
+                replacement_row=row,
+                replacement_targeted=targeted,
+                replacement_broad=broad,
+                index_status=lambda: {
+                    "dense_replay_applied_sequence": 7,
+                    "dense_replay_target_sequence": 7,
+                },
+                write=lambda: None,
+                timeout=1,
+            )
+            self.assertIsNotNone(result["first_broad_rank_one_s"])
+            self.assertIsNotNone(result["first_targeted_hit_s"])

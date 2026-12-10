@@ -99,6 +99,7 @@ class LifecycleProbes:
         self.active_ok = self.active_failed = 0
         self.start = time.monotonic()
         stop = threading.Event()
+        wake_reader = threading.Event()
         with self.path.open("x") as self.file:
             pre = self.record(
                 "active_preflight", **observe(query, expected, targeted=True)
@@ -120,14 +121,16 @@ class LifecycleProbes:
                         self.active_ok += 1
                     else:
                         self.active_failed += 1
-                    stop.wait(max(0, self.interval - (time.monotonic() - began)))
+                    wake_reader.wait(max(0, self.interval - (time.monotonic() - began)))
+                    wake_reader.clear()
 
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(reader)
                 try:
-                    yield
+                    yield wake_reader.set
                 finally:
                     stop.set()
+                    wake_reader.set()
                     future.result()
                     self.record(
                         "active_summary",
@@ -137,62 +140,61 @@ class LifecycleProbes:
 
     def freshness(self, expected, targeted, broad, status, *, ack_time, deadline):
         """Report first observed matching targeted hit and broad rank one separately."""
-        first_visible = first_rank_one = None
-        scope_violations = 0
-        sequence_samples = 0
         self.record("ack", ack_seconds=ack_time - self.start)
-        while time.monotonic() < deadline:
-            try:
-                s = status()
-                seq = dict(
-                    applied=s["dense_replay_applied_sequence"],
-                    target=s["dense_replay_target_sequence"],
+
+        def poll(label, query, targeted_probe):
+            first_match = None
+            scope_violations = sequence_samples = 0
+            while time.monotonic() < deadline:
+                try:
+                    s = status()
+                    seq = dict(
+                        applied=s["dense_replay_applied_sequence"],
+                        target=s["dense_replay_target_sequence"],
+                    )
+                    if not all(type(v) is int and v >= 0 for v in seq.values()):
+                        raise ValueError("invalid sequence")
+                    sequence_samples += 1
+                except Exception as exc:
+                    seq = dict(status_error=type(exc).__name__)
+                sampled = time.monotonic()
+                if sampled >= deadline:
+                    break
+                res = observe(query, expected, targeted=targeted_probe)
+                end = time.monotonic()
+                self.record(
+                    label,
+                    since_ack_s=end - ack_time,
+                    sequence_sample_s=sampled - ack_time,
+                    **seq,
+                    **res,
                 )
-                if not all(type(v) is int and v >= 0 for v in seq.values()):
-                    raise ValueError("invalid sequence")
-                sequence_samples += 1
-            except Exception as exc:
-                if isinstance(exc, HTTPError):
-                    exc.close()
-                seq = dict(status_error=type(exc).__name__)
-            for label, query in (
-                ("replacement_targeted", targeted),
-                ("replacement_broad", broad),
-            ):
-                if time.monotonic() >= deadline:
-                    break
-                res = observe(query, expected, targeted=label == "replacement_targeted")
-                elapsed = time.monotonic() - ack_time
-                self.record(label, since_ack_s=elapsed, **seq, **res)
                 scope_violations += res["tenant_match"] is False
-                if ack_time + elapsed > deadline:
-                    break
                 if (
-                    label == "replacement_targeted"
+                    end <= deadline
                     and res["match"]
-                    and first_visible is None
+                    and (targeted_probe or res["rank"] == 1)
                 ):
-                    first_visible = elapsed
-                if (
-                    label == "replacement_broad"
-                    and res["match"]
-                    and res["rank"] == 1
-                    and first_rank_one is None
-                ):
-                    first_rank_one = elapsed
-            if (
-                first_visible is not None
-                and first_rank_one is not None
-                and sequence_samples
-            ):
-                break
-            time.sleep(max(0, min(self.interval, deadline - time.monotonic())))
+                    if first_match is None:
+                        first_match = end - ack_time
+                    if sequence_samples:
+                        break
+                time.sleep(max(0, min(self.interval, deadline - end)))
+            return first_match, scope_violations, sequence_samples
+
+        # A cold broad query can take a minute. Allow at most one outstanding
+        # call of each kind so it cannot hide earlier targeted visibility.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            narrow = pool.submit(poll, "replacement_targeted", targeted, True)
+            wide = pool.submit(poll, "replacement_broad", broad, False)
+            first_visible, narrow_violations, narrow_samples = narrow.result()
+            first_one, wide_violations, wide_samples = wide.result()
         return self.record(
             "freshness_summary",
-            scope_violations=scope_violations,
-            sequence_samples=sequence_samples,
             first_targeted_hit_s=first_visible,
-            first_broad_rank_one_s=first_rank_one,
+            first_broad_rank_one_s=first_one,
+            scope_violations=narrow_violations + wide_violations,
+            sequence_samples=narrow_samples + wide_samples,
         )
 
 
@@ -209,7 +211,7 @@ def qualify(
     timeout,
 ):
     """The write callback must return only after the sync_level=write ACK."""
-    with probes.serving(active_query, active_row):
+    with probes.serving(active_query, active_row) as wake_reader:
         absent = probes.record(
             "replacement_preflight",
             **observe(replacement_targeted, replacement_row, targeted=True),
@@ -224,6 +226,7 @@ def qualify(
             )
         probes.record("write_dispatch")
         dispatch = time.monotonic() - probes.start
+        wake_reader()
         try:
             write()
         except Exception as exc:
