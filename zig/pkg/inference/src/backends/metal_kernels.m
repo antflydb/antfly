@@ -1919,10 +1919,11 @@ typedef struct termite_metal_decode_runtime {
     // shape is admitted through the high-memory umbrella with its own rollback.
     // TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED remains the global switch.
     id<MTLComputePipelineState> attention_flash_generated_pipeline;
+    id<MTLComputePipelineState> flash_prefill_hd256_variant;
+    id<MTLComputePipelineState> paged_attention_compact_window_pipeline;
     id<MTLComputePipelineState> paged_attention_ordered_gqa2_pipeline;
     id<MTLComputePipelineState> paged_attention_adjacent_gqa2_pipeline;
     bool paged_attention_ordered_gqa2_reported;
-    id<MTLComputePipelineState> flash_prefill_hd256_variant;
     uint32_t flash_prefill_variant_keys;
     uint8_t flash_prefill_variant_reported;
     // Low-memory generated flash-prefill route for Gemma4's 512-d global heads.
@@ -2085,8 +2086,11 @@ typedef struct termite_metal_decode_runtime {
     id<MTLComputePipelineState> q4_pair_expand_f32_pipeline;
     id<MTLBuffer> q4_pair_expanded_weights;
     id<MTLBuffer> q4_pair_packed_results;
+    id<MTLComputePipelineState> q4_0_indexed_weight_views_pipeline;
+    id<MTLComputePipelineState> q4_0_paired_weight_views_pipeline;
     id<MTLComputePipelineState> routed_prefill_pipelines[10];
     id<MTLBuffer> routed_prefill_directory;
+    bool wide_routed_prefill_reported;
     unsigned routed_prefill_capture_mask;
     id<MTLComputePipelineState> q4_0_small_batch_r2_pipeline;
     id<MTLComputePipelineState> q4_0_small_batch_r4_pipeline;
@@ -8978,6 +8982,15 @@ static NSString *termite_metal_shader_source(void) {
            "    project_q4_pair_row(input, weight_a, weight_b, output_a, output_b, row.x, forward[row.x] / 8u, row.y, pair, lane, sgitg, tg);\n"
            "}\n"
            // tile-codegen:end quant_metal.q4_0_id.0 family
+           "struct q4_weight_view { device const uchar *first; device const uchar *second; };\n"
+           "kernel void q4_0_indexed_weight_views(device const float *input [[buffer(0)]], constant q4_weight_view *views [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_linear_id_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    if (tg.y >= p.rows) return;\n"
+           "    project_q4_indexed_row(input, views[tg.y].first, output, p, tg.y, tg.y, 0u, lane, sgitg, tg);\n"
+           "}\n"
+           "kernel void q4_0_paired_weight_views(device const float *input [[buffer(0)]], constant q4_weight_view *views [[buffer(1)]], device float *first [[buffer(2)]], device float *second [[buffer(3)]], constant termite_metal_linear_pair_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    if (tg.y >= p.first.rows) return;\n"
+           "    project_q4_pair_row(input, views[tg.y].first, views[tg.y].second, first, second, tg.y, tg.y, 0u, p, lane, sgitg, tg);\n"
+           "}\n"
            // A4B decode specialization. The route index selects the expert but
            // input rows are shared by each token's top-k routes, so this kernel
            // consumes the original hidden state directly. Gate and up use one
@@ -10133,10 +10146,10 @@ static NSString *termite_metal_shader_source(void) {
            "// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n"
            "// See the License for the specific language governing permissions and\n"
            "// limitations under the License.\n"
-           "template<typename Params, uint NT>\n"
+           "template<typename Params, uint NT, bool CompactWindow = false>\n"
            "__attribute__((always_inline)) inline void antfly_paged_decode_body(device const float *q , device const uchar *encoded_key , device const uchar *v_bytes , device const uint *block_table , device const float *sinks , device float *output , constant Params &p , threadgroup float *shmem , ushort tid , ushort lane , ushort sgitg , uint2 tg) {\n"
            "    uint qi = tg.x; uint h = tg.y; if (qi >= p.q_len || h >= p.num_heads || p.format != 3u || p.page_size == 0u || p.num_kv_heads == 0u) return;\n"
-           "    const uint NW = 32u; const uint NSG = NT / 32u; const float scale = rsqrt(float(p.head_dim)); uint heads_per_group = p.num_heads / p.num_kv_heads; uint kv_h = h / heads_per_group; uint q_stride = p.num_heads * p.head_dim; uint q_base = qi * q_stride + h * p.head_dim; uint out_base = qi * q_stride + h * p.head_dim; uint kv_head_base = kv_h * p.head_dim; uint query_pos = p.query_position_offset + qi; uint oldest_delta = query_pos - p.kv_position_offset; bool all_tokens_allowed = p.kv_tokens != 0u && query_pos >= p.kv_position_offset && oldest_delta >= p.kv_tokens - 1u && (p.sliding_window == 0u || oldest_delta < p.sliding_window); threadgroup float *scores = shmem; threadgroup float *partials = shmem + p.kv_tokens; threadgroup float *phys_tokens = shmem + p.kv_tokens + NT; const device half *v_half = reinterpret_cast<const device half *>(v_bytes);\n"
+           "    const uint NW = 32u; const uint NSG = NT / 32u; const float scale = rsqrt(float(p.head_dim)); uint heads_per_group = p.num_heads / p.num_kv_heads; uint kv_h = h / heads_per_group; uint q_stride = p.num_heads * p.head_dim; uint q_base = qi * q_stride + h * p.head_dim; uint out_base = qi * q_stride + h * p.head_dim; uint kv_head_base = kv_h * p.head_dim; uint query_pos = p.query_position_offset + qi; uint oldest_delta = query_pos - p.kv_position_offset; bool all_tokens_allowed = p.kv_tokens != 0u && query_pos >= p.kv_position_offset && oldest_delta >= p.kv_tokens - 1u && (p.sliding_window == 0u || oldest_delta < p.sliding_window); const device half *v_half = reinterpret_cast<const device half *>(v_bytes);\n"
            "    // Skip causal zeros while keeping each visible key in its original\n"
            "    // softmax reduction lane and preserving chronological value accumulation.\n"
            "    const bool clip = NT == 256u && p.q_len > 1u && p.head_dim == 256u &&\n"
@@ -10145,11 +10158,25 @@ static NSString *termite_metal_shader_source(void) {
            "        uint(min(ulong(p.kv_tokens), ulong(oldest_delta) + 1ul));\n"
            "    const uint begin = !clip || oldest_delta < p.sliding_window ? 0u : min(end, oldest_delta - p.sliding_window + 1u);\n"
            "    const uint aligned = (begin / NT) * NT;\n"
-           "    for (uint base = aligned; base < end; base += NSG) { uint ki = base + uint(sgitg); bool allowed = ki < end && all_tokens_allowed; if (ki < end && !allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } uint physical_token = allowed ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; if (physical_token == 0xffffffffu) allowed = false; float acc = 0.0f; if (allowed) { const device half *k_half = reinterpret_cast<const device half *>(encoded_key + physical_token * p.key_row_bytes); for (uint d = uint(lane); d < p.head_dim; d += NW) acc += q[q_base + d] * float(k_half[kv_head_base + d]); } float score = allowed ? simd_sum(acc) * scale : -3.402823466e+38f; if (!isfinite(score)) score = -3.402823466e+38f; if (lane == 0u && ki < end) { scores[ki] = score; phys_tokens[ki] = as_type<float>(allowed ? physical_token : 0u); } }\n"
+           "    // Keep logical key order and the original lane assignment. Rebase only\n"
+           "    // the local scratch addresses to the first key visited by the group.\n"
+           "    const uint storage_base = CompactWindow && clip ? aligned : 0u;\n"
+           "    const uint storage_len = CompactWindow && clip ? end - aligned : p.kv_tokens;\n"
+           "    threadgroup float *scores = shmem;\n"
+           "    threadgroup float *partials = shmem + storage_len;\n"
+           "    threadgroup float *phys_tokens = partials + NT;\n"
+           "    // The width-256 compact prefill path reuses the eight FP32 query values\n"
+           "    // owned by each lane across its visible keys. Keep the ordered dot fold.\n"
+           "    float query_values[8];\n"
+           "    if (CompactWindow) {\n"
+           "        for (uint part = 0; part < 8u; ++part)\n"
+           "            query_values[part] = q[q_base + uint(lane) + part * NW];\n"
+           "    }\n"
+           "    for (uint base = aligned; base < end; base += NSG) { uint ki = base + uint(sgitg); bool allowed = ki < end && all_tokens_allowed; if (ki < end && !allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } uint physical_token = allowed ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; if (physical_token == 0xffffffffu) allowed = false; float acc = 0.0f; if (allowed) { const device half *k_half = reinterpret_cast<const device half *>(encoded_key + physical_token * p.key_row_bytes); if (CompactWindow) { for (uint part = 0; part < 8u; ++part) acc += query_values[part] * float(k_half[kv_head_base + uint(lane) + part * NW]); } else { for (uint d = uint(lane); d < p.head_dim; d += NW) acc += q[q_base + d] * float(k_half[kv_head_base + d]); } } float score = allowed ? simd_sum(acc) * scale : -3.402823466e+38f; if (!isfinite(score)) score = -3.402823466e+38f; if (lane == 0u && ki < end) { scores[ki - storage_base] = score; phys_tokens[ki - storage_base] = as_type<float>(allowed ? physical_token : 0u); } }\n"
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    float local_best = -3.402823466e+38f;\n"
            "    for (uint ki = aligned + uint(tid); ki < end; ki += NT) {\n"
-           "        float score = scores[ki]; local_best = score > local_best ? score : local_best;\n"
+           "        float score = scores[ki - storage_base]; local_best = score > local_best ? score : local_best;\n"
            "    }\n"
            "    // Only the maximum changes reduction topology. All inputs are finite\n"
            "    // (invalid scores use the sentinel); softmax sums retain their exact tree.\n"
@@ -10159,8 +10186,8 @@ static NSString *termite_metal_shader_source(void) {
            "    const float best = simd_max(uint(lane) < NSG ? partials[lane] : -3.402823466e+38f);\n"
            "    // Every SIMD group must load the maximum before partials[0] is reused.\n"
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "    float local_sum = 0.0f; for (uint ki = aligned + uint(tid); ki < end; ki += NT) { float score = scores[ki]; float e = (best > -3.0e+38f && score > -3.0e+38f) ? exp(score - best) : 0.0f; e = isfinite(e) ? e : 0.0f; scores[ki] = e; local_sum += e; } partials[tid] = local_sum; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint stride = NT >> 1u; stride > 0u; stride >>= 1u) { if (uint(tid) < stride) partials[tid] += partials[tid + stride]; threadgroup_barrier(mem_flags::mem_threadgroup); } const float inv_sum = partials[0] > 0.0f ? 1.0f / partials[0] : 0.0f;\n"
-           "    for (uint ki = aligned + uint(tid); ki < end; ki += NT) scores[ki] *= inv_sum; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float local_sum = 0.0f; for (uint ki = aligned + uint(tid); ki < end; ki += NT) { float score = scores[ki - storage_base]; float e = (best > -3.0e+38f && score > -3.0e+38f) ? exp(score - best) : 0.0f; e = isfinite(e) ? e : 0.0f; scores[ki - storage_base] = e; local_sum += e; } partials[tid] = local_sum; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint stride = NT >> 1u; stride > 0u; stride >>= 1u) { if (uint(tid) < stride) partials[tid] += partials[tid + stride]; threadgroup_barrier(mem_flags::mem_threadgroup); } const float inv_sum = partials[0] > 0.0f ? 1.0f / partials[0] : 0.0f;\n"
+           "    for (uint ki = aligned + uint(tid); ki < end; ki += NT) scores[ki - storage_base] *= inv_sum; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    for (uint d = uint(tid); d < p.head_dim; d += NT) {\n"
            "        const device half *v_col = v_half + kv_head_base + d;\n"
            "        float value = 0.0f;\n"
@@ -10172,8 +10199,8 @@ static NSString *termite_metal_shader_source(void) {
            "                float4 weights, values;\n"
            "                #pragma clang loop unroll(full)\n"
            "                for (uint j = 0; j < 4u; ++j) {\n"
-           "                    weights[j] = scores[ki + j];\n"
-           "                    values[j] = float(v_col[as_type<uint>(phys_tokens[ki + j]) * p.v_row_stride]);\n"
+           "                    weights[j] = scores[ki + j - storage_base];\n"
+           "                    values[j] = float(v_col[as_type<uint>(phys_tokens[ki + j - storage_base]) * p.v_row_stride]);\n"
            "                }\n"
            "                #pragma clang loop unroll(full)\n"
            "                for (uint j = 0; j < 4u; ++j)\n"
@@ -10182,8 +10209,8 @@ static NSString *termite_metal_shader_source(void) {
            "        }\n"
            "#endif\n"
            "        for (; ki < end; ++ki) {\n"
-           "            float weight = scores[ki];\n"
-           "            value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki]) * p.v_row_stride]), 0.0f, weight == 0.0f);\n"
+           "            float weight = scores[ki - storage_base];\n"
+           "            value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki - storage_base]) * p.v_row_stride]), 0.0f, weight == 0.0f);\n"
            "        }\n"
            "        output[out_base + d] = value;\n"
            "    }\n"
@@ -21789,6 +21816,9 @@ static NSString *termite_metal_shader_source(void) {
            // tile-codegen:end selection.direct.4 family
            ANTFLY_METAL_PAGED_GQA2_VALUE4_SHUFFLE_SOURCE
            ANTFLY_METAL_PAGED_GQA2_ADJACENT_ROWS_SOURCE
+           "kernel void paged_attention_f16_compact_window(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant termite_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    antfly_paged_decode_body<termite_metal_paged_attention_params, 256u, true>(q, encoded_key, v_bytes, block_table, sinks, output, p, shmem, tid, lane, sgitg, tg);\n"
+           "}\n"
            // quant-kernel-codegen:begin compatibility Metal attention (do not edit; run: zig build quant-kernel-codegen -- --write)
            "kernel void termite_paged_attention_kv_1x(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant termite_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    antfly_paged_decode_body<termite_metal_paged_attention_params, 256u>(q, encoded_key, v_bytes, block_table, sinks, output, p, shmem, tid, lane, sgitg, tg);\n"
@@ -32768,6 +32798,27 @@ static bool termite_metal_a4b_flash_prefill_hd256_shape(
         head_dim == 256u && sliding_window == 1024u;
 }
 
+// Largest aligned span of the visible window. Keys preceding the first
+// visible key retain their original identity as zero lanes in the reduction.
+static id<MTLComputePipelineState> antfly_metal_compact_window_pipeline(
+    termite_metal_decode_runtime *runtime, const termite_metal_paged_attention_params *p, size_t *scratch_tokens
+) {
+    const size_t max_span = (size_t)p->sliding_window + TERMITE_METAL_GENERATED_DECODE_THREADS - 1u;
+    if (p->q_len <= 1u ||
+        !termite_metal_a4b_flash_prefill_hd256_shape(p->num_heads, p->num_kv_heads, p->head_dim, p->sliding_window) ||
+        !termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_COMPACT_PREFILL_WINDOW"))) return nil;
+    id<MTLComputePipelineState> pipeline = runtime->paged_attention_compact_window_pipeline;
+    if (pipeline == nil) {
+        pipeline = termite_metal_make_pipeline(runtime->device, runtime->precise_library,
+            @"paged_attention_f16_compact_window");
+        if (pipeline == nil || pipeline.threadExecutionWidth != 32u ||
+            pipeline.maxTotalThreadsPerThreadgroup < TERMITE_METAL_GENERATED_DECODE_THREADS) return nil;
+        runtime->paged_attention_compact_window_pipeline = pipeline;
+    }
+    if (*scratch_tokens > max_span) *scratch_tokens = max_span;
+    return pipeline;
+}
+
 // Keep the paired-head schedule on the measured paged, causal flash shapes.
 static id<MTLComputePipelineState> antfly_metal_flash_prefill_pair_pipeline(
     termite_metal_decode_runtime *runtime,
@@ -32928,7 +32979,7 @@ static id<MTLComputePipelineState> antfly_select_flash_prefill_pipeline(
 ) {
     *memory_bytes = TERMITE_METAL_GENERATED_FLASH_MEMORY_BYTES(head_dim);
     id<MTLComputePipelineState> variant = runtime->flash_prefill_hd256_variant;
-    if (variant == nil || !runtime->grouped_flash_prefill ||
+    if (variant == nil ||
         !termite_metal_a4b_flash_prefill_hd256_shape(num_heads, num_kv_heads, head_dim, sliding_window))
         return runtime->attention_flash_generated_pipeline;
     // The renderer allocates 52 bytes per key for its shared scores,
@@ -34143,12 +34194,18 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
         kv_tokens <= 4096u &&
         termite_metal_paged_attention_1x_enabled() &&
         decode_1x_pipeline != nil;
+    size_t decode_1x_scratch_tokens = kv_tokens;
     size_t ordered_gqa2_scratch_bytes = 0;
     size_t query_rows_per_group = 1u;
     if (use_decode_1x) {
         id<MTLComputePipelineState> ordered = antfly_metal_ordered_gqa2_prefill_pipeline(runtime, &params,
             &ordered_gqa2_scratch_bytes, &query_rows_per_group);
-        if (ordered != nil) decode_1x_pipeline = ordered;
+        if (ordered != nil) {
+            decode_1x_pipeline = ordered;
+        } else {
+            id<MTLComputePipelineState> compact = antfly_metal_compact_window_pipeline(runtime, &params, &decode_1x_scratch_tokens);
+            if (compact != nil) decode_1x_pipeline = compact;
+        }
     }
     size_t paired_flash_memory = 0;
     id<MTLComputePipelineState> paired_flash_pipeline = nil;
@@ -34223,7 +34280,7 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
         if (runtime->attention_1x_generated_pipeline != nil) runtime->generated_attention_decode_1x_calls += 1;
         const bool ordered_gqa2 = ordered_gqa2_scratch_bytes != 0;
         const size_t scratch = ordered_gqa2 ? ordered_gqa2_scratch_bytes : termite_metal_threadgroup_memory_16(
-            (kv_tokens * 2u + TERMITE_METAL_GENERATED_DECODE_THREADS) * sizeof(float));
+            (decode_1x_scratch_tokens * 2u + TERMITE_METAL_GENERATED_DECODE_THREADS) * sizeof(float));
         [encoder setThreadgroupMemoryLength:scratch atIndex:0];
         const size_t query_groups = (q_len + query_rows_per_group - 1u) / query_rows_per_group;
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(query_groups, ordered_gqa2 ? num_kv_heads : num_heads, 1),
@@ -38118,9 +38175,10 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_attention_paged_1x_pipeline, antfly_metal_clear_index_attention_paged_1x_pipeline - antfly_metal_clear_index_attention_paged_1x_pipeline + 1u);
     runtime->attention_1x_generated_pipeline = nil;
     runtime->attention_flash_generated_pipeline = nil;
+    runtime->flash_prefill_hd256_variant = nil;
+    runtime->paged_attention_compact_window_pipeline = nil;
     runtime->paged_attention_ordered_gqa2_pipeline = nil;
     runtime->paged_attention_adjacent_gqa2_pipeline = nil;
-    runtime->flash_prefill_hd256_variant = nil;
     runtime->attention_flash_hd512_generated_pipeline = nil;
     runtime->attention_flash_paired_heads[0] = nil;
     runtime->attention_flash_paired_heads[1] = nil;
@@ -38185,6 +38243,8 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->q4_pair_expand_f32_pipeline = nil;
     runtime->q4_pair_expanded_weights = nil;
     runtime->q4_pair_packed_results = nil;
+    runtime->q4_0_indexed_weight_views_pipeline = nil;
+    runtime->q4_0_paired_weight_views_pipeline = nil;
     for (size_t i = 0; i < 10; ++i) runtime->routed_prefill_pipelines[i] = nil;
     runtime->routed_prefill_directory = nil;
     runtime->q4_0_small_batch_r2_pipeline = nil;
@@ -50552,6 +50612,102 @@ static int termite_metal_encode_expert_q4_0_matmul(
     return termite_metal_encode_quant_matmul_generic_none_on_encoder(runtime, encoder, &descriptor);
 }
 
+enum { ANTFLY_Q4_WEIGHT_VIEW_ROWS = 8 };
+typedef struct {
+    uint64_t first;
+    uint64_t second;
+} antfly_metal_q4_weight_view;
+_Static_assert(sizeof(antfly_metal_q4_weight_view) == 16, "indexed weight view ABI");
+
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> weights;
+    size_t weight_offset;
+    size_t weight_row_stride;
+    __unsafe_unretained id<MTLBuffer> output;
+    size_t output_offset;
+    termite_metal_linear_id_params params;
+} antfly_metal_indexed_projection;
+
+// The host already has the selected IDs on this path. Bind only their no-copy
+// page views and launch the unchanged indexed dot product across the eight rows.
+static int antfly_metal_encode_indexed_weight_views(
+    termite_metal_decode_runtime *runtime, id<MTLComputeCommandEncoder> encoder,
+    id<MTLBuffer> input, size_t input_offset, const uint32_t *expert_ids,
+    const antfly_metal_indexed_projection *first,
+    const antfly_metal_indexed_projection *second
+) {
+    const termite_metal_linear_id_params shape = first->params;
+    if (shape.rows != ANTFLY_Q4_WEIGHT_VIEW_ROWS || shape.expert_count != 128u ||
+        !((shape.in_dim == 2816u && shape.out_dim == 704u) ||
+          (shape.in_dim == 704u && shape.out_dim == 2816u)) ||
+        !runtime->active_frame_cb.retainedReferences ||
+        !termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_BATCH_SELECTED_Q4_VIEWS"))) return 0;
+
+    id<MTLComputePipelineState> pipeline = second != NULL
+        ? runtime->q4_0_paired_weight_views_pipeline : runtime->q4_0_indexed_weight_views_pipeline;
+    if (pipeline == nil) {
+        pipeline = termite_metal_make_pipeline(runtime->device, runtime->library,
+            second != NULL ? @"q4_0_paired_weight_views" : @"q4_0_indexed_weight_views");
+        if (pipeline == nil || pipeline.threadExecutionWidth != 32u ||
+            pipeline.maxTotalThreadsPerThreadgroup < 64u) return 0;
+        if (second != NULL) runtime->q4_0_paired_weight_views_pipeline = pipeline;
+        else runtime->q4_0_indexed_weight_views_pipeline = pipeline;
+    }
+
+    antfly_metal_q4_weight_view views[ANTFLY_Q4_WEIGHT_VIEW_ROWS] = {0};
+    id<MTLResource> indirect[ANTFLY_Q4_WEIGHT_VIEW_ROWS * 2];
+    termite_metal_planned_encoder_range accesses[ANTFLY_Q4_WEIGHT_VIEW_ROWS * 2 + 3];
+    size_t resource_count = 0, access_count = 0;
+    if (termite_metal_planned_range_make(input, input_offset, shape.rows * shape.in_dim * sizeof(float),
+            TERMITE_METAL_PLANNED_RANGE_READ, &accesses[access_count++], -1) != 0) return 0;
+
+    termite_metal_linear_pair_id_params params = {0};
+    const antfly_metal_indexed_projection *projections[2] = {first, second};
+    for (size_t word = 0; word < (second != NULL ? 2u : 1u); ++word) {
+        const antfly_metal_indexed_projection *p = projections[word];
+        const size_t row_stride = (size_t)p->params.row_blocks * 18u;
+        if (p->weight_row_stride != row_stride || p->params.source_out_dim > SIZE_MAX / row_stride) return 0;
+        const size_t expert_bytes = (size_t)p->params.source_out_dim * row_stride;
+        for (size_t row = 0; row < shape.rows; ++row) {
+            const size_t expert = expert_ids[row];
+            if (expert >= p->params.expert_count || expert_bytes == 0 ||
+                expert > (SIZE_MAX - p->weight_offset) / expert_bytes) return 0;
+            size_t view_offset = 0;
+            id<MTLBuffer> view = termite_metal_make_shared_subbuffer(runtime, p->weights,
+                p->weight_offset + expert * expert_bytes, expert_bytes, &view_offset);
+            if (view == nil || view.gpuAddress == 0 || view_offset > UINT64_MAX - view.gpuAddress ||
+                termite_metal_planned_range_make(view, view_offset, expert_bytes, TERMITE_METAL_PLANNED_RANGE_READ,
+                    &accesses[access_count++], -1) != 0) return 0;
+            indirect[resource_count++] = view;
+            if (word == 0) views[row].first = view.gpuAddress + view_offset;
+            else views[row].second = view.gpuAddress + view_offset;
+        }
+        if (termite_metal_planned_range_make(p->output, p->output_offset, shape.rows * shape.out_dim * sizeof(float),
+                TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[access_count++], -1) != 0) return 0;
+        termite_metal_linear_id_params local = p->params;
+        local.expert_count = 1u;
+        if (word == 0) params.first = local;
+        else params.second = local;
+    }
+    if (termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, access_count, -1) != 0)
+        return -1;
+
+    [encoder useResources:indirect count:resource_count usage:MTLResourceUsageRead];
+    antfly_metal_set_compute_pipeline(encoder, pipeline);
+    [encoder setBuffer:input offset:input_offset atIndex:0];
+    [encoder setBytes:views length:sizeof(views) atIndex:1];
+    [encoder setBuffer:first->output offset:first->output_offset atIndex:2];
+    if (second != NULL) {
+        [encoder setBuffer:second->output offset:second->output_offset atIndex:3];
+        [encoder setBytes:&params length:sizeof(params) atIndex:4];
+    } else {
+        [encoder setBytes:&params.first length:sizeof(params.first) atIndex:3];
+    }
+    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((shape.out_dim + 7u) / 8u, shape.rows, 1u),
+                                     MTLSizeMake(64u, 1u, 1u));
+    return 1;
+}
+
 int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
     termite_metal_decode_runtime *runtime,
     uint32_t format,
@@ -50606,11 +50762,6 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
             const size_t row_stride = runtime->quant_linear_row_stride_bytes[slot];
             if (row_stride == 0 || source_out_dim > SIZE_MAX / row_stride) return -12;
             const size_t expert_bytes = source_out_dim * row_stride;
-            id<MTLBuffer> run_id_buffer = antfly_observe_metal_buffer([runtime->device
-                newBufferWithLength:rows * sizeof(uint32_t)
-                          options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-            if (run_id_buffer == nil || run_id_buffer.contents == NULL) return -12;
-            memset(run_id_buffer.contents, 0, rows * sizeof(uint32_t));
             bool frame_owned = true;
             id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
             if (command_buffer == nil) return -13;
@@ -50620,6 +50771,30 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
                 encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_QUANT_LINEAR);
             }
             if (encoder == nil) return -14;
+            const antfly_metal_indexed_projection projection = {
+                .weights = weight_buffer, .weight_offset = runtime->quant_linear_weight_offsets[slot],
+                .weight_row_stride = row_stride,
+                .output = output_buffer, .output_offset = output_offset,
+                .params = {
+                    .rows = (uint32_t)rows, .in_dim = (uint32_t)in_dim, .out_dim = (uint32_t)out_dim,
+                    .row_blocks = (uint32_t)(in_dim / 32u), .source_out_dim = (uint32_t)source_out_dim,
+                    .row_offset = (uint32_t)row_offset, .expert_count = (uint32_t)expert_count,
+                },
+            };
+            const int viewed = antfly_metal_encode_indexed_weight_views(
+                runtime, encoder, input_buffer, input_offset, expert_ids, &projection, NULL);
+            if (viewed != 0) {
+                if (!planned_encoder) [encoder endEncoding];
+                return viewed < 0 ? -15 : termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -16);
+            }
+            id<MTLBuffer> run_id_buffer = antfly_observe_metal_buffer([runtime->device
+                newBufferWithLength:rows * sizeof(uint32_t)
+                          options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
+            if (run_id_buffer == nil || run_id_buffer.contents == NULL) {
+                if (!planned_encoder) [encoder endEncoding];
+                return -12;
+            }
+            memset(run_id_buffer.contents, 0, rows * sizeof(uint32_t));
             const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
                 (runtime->grouped_flash_prefill || termite_metal_a4b_expert_run_matmul_enabled());
             const bool use_resident_range = expert_matmul && runtime->mapped_moe_residency_slots_added[slot] != 0 &&
@@ -50806,11 +50981,6 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
                 source_out_dim_b > SIZE_MAX / row_stride_b) return -12;
             const size_t expert_bytes_a = source_out_dim_a * row_stride_a;
             const size_t expert_bytes_b = source_out_dim_b * row_stride_b;
-            id<MTLBuffer> run_id_buffer = antfly_observe_metal_buffer([runtime->device
-                newBufferWithLength:rows * sizeof(uint32_t)
-                          options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-            if (run_id_buffer == nil || run_id_buffer.contents == NULL) return -12;
-            memset(run_id_buffer.contents, 0, rows * sizeof(uint32_t));
             bool frame_owned = true;
             id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
             if (command_buffer == nil) return -13;
@@ -50818,6 +50988,40 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
             const BOOL planned_encoder = encoder != nil;
             if (!planned_encoder) encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_QUANT_LINEAR);
             if (encoder == nil) return -14;
+            const antfly_metal_indexed_projection projection_a = {
+                .weights = weight_a_buffer, .weight_offset = weight_a_offset,
+                .weight_row_stride = row_stride_a,
+                .output = output_a_buffer, .output_offset = output_a_offset,
+                .params = {
+                    .rows = (uint32_t)rows, .in_dim = (uint32_t)in_dim, .out_dim = (uint32_t)out_dim,
+                    .row_blocks = (uint32_t)(in_dim / 32u), .source_out_dim = (uint32_t)source_out_dim_a,
+                    .row_offset = (uint32_t)row_offset_a, .expert_count = (uint32_t)expert_count_a,
+                },
+            };
+            const antfly_metal_indexed_projection projection_b = {
+                .weights = weight_b_buffer, .weight_offset = weight_b_offset,
+                .weight_row_stride = row_stride_b,
+                .output = output_b_buffer, .output_offset = output_b_offset,
+                .params = {
+                    .rows = (uint32_t)rows, .in_dim = (uint32_t)in_dim, .out_dim = (uint32_t)out_dim,
+                    .row_blocks = (uint32_t)(in_dim / 32u), .source_out_dim = (uint32_t)source_out_dim_b,
+                    .row_offset = (uint32_t)row_offset_b, .expert_count = (uint32_t)expert_count_b,
+                },
+            };
+            const int viewed = antfly_metal_encode_indexed_weight_views(
+                runtime, encoder, input_buffer, input_offset, expert_ids, &projection_a, &projection_b);
+            if (viewed != 0) {
+                if (!planned_encoder) [encoder endEncoding];
+                return viewed < 0 ? -15 : termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -16);
+            }
+            id<MTLBuffer> run_id_buffer = antfly_observe_metal_buffer([runtime->device
+                newBufferWithLength:rows * sizeof(uint32_t)
+                          options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
+            if (run_id_buffer == nil || run_id_buffer.contents == NULL) {
+                if (!planned_encoder) [encoder endEncoding];
+                return -12;
+            }
+            memset(run_id_buffer.contents, 0, rows * sizeof(uint32_t));
             const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
                 (runtime->grouped_flash_prefill || termite_metal_a4b_expert_run_matmul_enabled());
             const bool use_resident_range = expert_matmul && runtime->mapped_moe_residency_slots_added[slot_a] != 0 && runtime->mapped_moe_residency_slots_added[slot_b] != 0 &&
@@ -58032,6 +58236,8 @@ static bool termite_metal_decode_runtime_request_mapped_moe_residency(
 
 int termite_metal_decode_runtime_retain_active_frame_buffer(termite_metal_decode_runtime *, void *);
 
+enum { ROUTED_Q4_PREFILL_ROWS = 896, ROUTED_Q4_PREFILL_WIDE_ROWS = 2048 };
+
 bool antfly_metal_short_resident_prefill_available(termite_metal_decode_runtime *runtime, size_t rows) {
     // The 870-row profile uses the same eight-layer frame and shared upload
     // scope as the short profile, plus adjacent-row F16 paged attention.
@@ -58055,14 +58261,23 @@ bool antfly_metal_set_short_resident_prefill(termite_metal_decode_runtime *runti
     return previous;
 }
 
-// The resident 870-row request uses the ordinary attention schedule. The
-// two long-prompt chunk sizes were qualified with separate prefill encoders.
-int antfly_metal_use_grouped_q4_routed_prefill(termite_metal_decode_runtime *runtime, size_t rows) {
-    if (!runtime) return 0;
+// The 870-row request keeps the ordinary attention and RMS schedules.
+// The two long-prompt chunks were qualified with separate prefill encoders.
+int antfly_metal_use_grouped_q4_routed_prefill(termite_metal_decode_runtime *runtime, size_t rows,
+                                               bool streamed_request) {
+    if (!runtime || rows < 2 || rows > ROUTED_Q4_PREFILL_WIDE_ROWS) return 0;
     const char *setting = getenv("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES");
-    if (setting != NULL) return termite_metal_env_flag_enabled(setting);
+    if (setting != NULL && !termite_metal_env_flag_enabled(setting)) return 0;
+    // Keep the existing prompt chunk intact while testing wide expert groups.
+    if (rows > ROUTED_Q4_PREFILL_ROWS)
+        return termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_WIDE_ROUTED_PREFILL"));
+    if (setting != NULL) return 1;
     if (runtime->short_resident_prefill && rows == 29) return 1;
-    if (rows == 870 && !runtime->grouped_flash_prefill) return antfly_metal_resident_decode_request;
+    if (!runtime->grouped_flash_prefill) {
+        if (rows == 870 && (antfly_metal_resident_decode_request ||
+            (streamed_request && [runtime->device.name isEqualToString:@"Apple M4 Max"]))) return 1;
+        if (!antfly_metal_resident_decode_request) return 0;
+    }
     return runtime->paired_q4_prefill_schedule && runtime->separate_prefill_encoders &&
         (rows == 896 || rows == 166);
 }
@@ -58071,14 +58286,7 @@ int antfly_metal_use_grouped_q4_routed_prefill(termite_metal_decode_runtime *run
 // ranges and short-row descriptors. Only the projection widths differ.
 int antfly_metal_supports_grouped_q4_routed_prefill(termite_metal_decode_runtime *runtime) {
     if (!runtime) return 0;
-    if (!runtime->grouped_flash_prefill) {
-        // The ordinary path keeps its attention and RMS schedules. Explicit
-        // opt-in also permits streamed requests to bind the current layer's
-        // packed expert banks using their no-copy mappings.
-        if (!antfly_metal_resident_decode_request &&
-            !termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES"))) return 0;
-        termite_metal_prepare_grouped_q4_projection(runtime);
-    }
+    if (!runtime->grouped_flash_prefill) termite_metal_prepare_grouped_q4_projection(runtime);
     return runtime->q4_0_grouped_projection_pipeline &&
         runtime->activation_pipeline && runtime->multiply_pipeline && runtime->moe_scatter_add_pipeline;
 }
@@ -58089,7 +58297,8 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
                                        void *input_handle, size_t input_offset, void *scale_handle,
                                        size_t scale_offset,
                                        void *out_handle, size_t out_offset) {
-    if (!antfly_metal_supports_grouped_q4_routed_prefill(runtime) || !runtime->active_frame_cb || rows < 2 || rows > 896 || !input_handle || !scale_handle ||
+    if (!antfly_metal_supports_grouped_q4_routed_prefill(runtime) || !runtime->active_frame_cb || rows < 2 ||
+        rows > ROUTED_Q4_PREFILL_WIDE_ROWS || !input_handle || !scale_handle ||
         !out_handle)
         return -1;
     id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle, scale = (__bridge id<MTLBuffer>)scale_handle;
@@ -58203,6 +58412,12 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
         termite_metal_decode_runtime_retain_active_frame_buffer(runtime, (__bridge void *)arena) != 0)
         return -9;
     id<MTLComputeCommandEncoder> borrowed = runtime->active_planned_compute_encoder;
+    id<MTLComputeCommandEncoder> owned = nil;
+    if (!borrowed && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_PREFILL_SINGLE_ENCODER"))) {
+        owned = termite_metal_tracked_compute_command_encoder_for(runtime->active_frame_cb, TERMITE_METAL_COMPUTE_SOURCE_FFN);
+        if (!owned) return -10;
+        borrowed = owned;
+    }
     if (borrowed)
         [borrowed memoryBarrierWithScope:MTLBarrierScopeBuffers];
     id<MTLComputeCommandEncoder> (^begin)(void) = ^{
@@ -58288,25 +58503,33 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
     [e setBytes:shape length:4 atIndex:6];
     [e dispatchThreads:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:group];
     end(e);
+    const bool fuse_gate_product = runtime->activation_multiply_pipeline != nil &&
+        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_GATE_PRODUCT"));
     for (unsigned i = 0; i < 3; ++i) {
         const bool grouped_input = i == 2;
         if (grouped_input) {
             e = begin();
-            if (!e)
-                return -10;
-            [e setComputePipelineState:runtime->activation_pipeline];
+            if (!e) return -10;
             termite_metal_apply_activation_params p = {
                 .activation_kind = activation_kind, .rows = (uint32_t)routes, .dim = 704};
-            termite_metal_bind_two_buffers(e, gate, 0, gate, 0, &p, sizeof(p));
+            if (fuse_gate_product) {
+                [e setComputePipelineState:runtime->activation_multiply_pipeline];
+                termite_metal_bind_three_buffers(e, gate, 0, up, 0, gate, 0, &p, sizeof(p));
+            } else {
+                [e setComputePipelineState:runtime->activation_pipeline];
+                termite_metal_bind_two_buffers(e, gate, 0, gate, 0, &p, sizeof(p));
+            }
             [e dispatchThreads:MTLSizeMake(routes * 704, 1, 1) threadsPerThreadgroup:group];
             end(e);
-            e = begin();
-            if (!e) return -10;
-            [e setComputePipelineState:runtime->multiply_pipeline];
-            termite_metal_apply_add_params mp = {.rows = (uint32_t)routes, .dim = 704};
-            termite_metal_bind_three_buffers(e, gate, 0, up, 0, gate, 0, &mp, sizeof(mp));
-            [e dispatchThreads:MTLSizeMake(routes * 704, 1, 1) threadsPerThreadgroup:group];
-            end(e);
+            if (!fuse_gate_product) {
+                e = begin();
+                if (!e) return -10;
+                [e setComputePipelineState:runtime->multiply_pipeline];
+                termite_metal_apply_add_params mp = {.rows = (uint32_t)routes, .dim = 704};
+                termite_metal_bind_three_buffers(e, gate, 0, up, 0, gate, 0, &mp, sizeof(mp));
+                [e dispatchThreads:MTLSizeMake(routes * 704, 1, 1) threadsPerThreadgroup:group];
+                end(e);
+            }
         }
         id<MTLBuffer> x = grouped_input ? gate : input, y = i == 2 ? down : (i == 1 ? up : gate);
         const size_t xo = grouped_input ? 0 : input_offset, grid = pos[grouped_input ? DownGrid : Grid];
@@ -58388,6 +58611,11 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
                                     out_offset, &sp, sizeof(sp));
     [e dispatchThreads:MTLSizeMake(rows * 2816, 1, 1) threadsPerThreadgroup:group];
     end(e);
+    if (owned) [owned endEncoding];
+    if (rows > ROUTED_Q4_PREFILL_ROWS && !runtime->wide_routed_prefill_reported) {
+        fprintf(stderr, "metal_wide_routed_prefill: rows=%zu routes=%zu\n", rows, routes);
+        runtime->wide_routed_prefill_reported = true;
+    }
     return antfly_metal_capture_routed_prefill(runtime, runtime->active_frame_cb, rows, arena, pos[Scaled], out, out_offset);
 }
 
@@ -71947,12 +72175,18 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         kv_tokens <= 4096u &&
         termite_metal_paged_attention_1x_enabled() &&
         decode_1x_pipeline != nil;
+    size_t decode_1x_scratch_tokens = kv_tokens;
     size_t ordered_gqa2_scratch_bytes = 0;
     size_t query_rows_per_group = 1u;
     if (use_decode_1x) {
         id<MTLComputePipelineState> ordered = antfly_metal_ordered_gqa2_prefill_pipeline(runtime, &params,
             &ordered_gqa2_scratch_bytes, &query_rows_per_group);
-        if (ordered != nil) decode_1x_pipeline = ordered;
+        if (ordered != nil) {
+            decode_1x_pipeline = ordered;
+        } else {
+            id<MTLComputePipelineState> compact = antfly_metal_compact_window_pipeline(runtime, &params, &decode_1x_scratch_tokens);
+            if (compact != nil) decode_1x_pipeline = compact;
+        }
     }
     size_t paired_flash_memory = 0;
     id<MTLComputePipelineState> paired_flash_pipeline = nil;
@@ -72025,7 +72259,7 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         if (runtime->attention_1x_generated_pipeline != nil) runtime->generated_attention_decode_1x_calls += 1;
         const bool ordered_gqa2 = ordered_gqa2_scratch_bytes != 0;
         const size_t scratch = ordered_gqa2 ? ordered_gqa2_scratch_bytes : termite_metal_threadgroup_memory_16(
-            (kv_tokens * 2u + TERMITE_METAL_GENERATED_DECODE_THREADS) * sizeof(float));
+            (decode_1x_scratch_tokens * 2u + TERMITE_METAL_GENERATED_DECODE_THREADS) * sizeof(float));
         [encoder setThreadgroupMemoryLength:scratch atIndex:0];
         const size_t query_groups = (q_len + query_rows_per_group - 1u) / query_rows_per_group;
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(query_groups, ordered_gqa2 ? num_kv_heads : num_heads, 1),

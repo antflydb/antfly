@@ -8072,9 +8072,16 @@ fn selfAttentionBatch(
         var projected: [3]CT = undefined;
         var count: usize = 0;
         defer for (projected[0..count]) |t| cb.free(t);
-        for ([_][]const u8{ "attn_q", "attn_k", "attn_v" }, 0..) |name, index| {
-            const raw = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.{s}", .{ layer, name }), total, cfg.vision_hidden, cfg.vision_hidden);
-            defer cb.free(raw);
+        const projections = [_][]const u8{ "attn_q", "attn_k", "attn_v" };
+        const shared = if (platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_QKV_INPUT"))
+            try tryUnclippedSourceProjections(3, cb, allocator, store, input, total, cfg.vision_hidden, cfg.vision_hidden, layer, projections)
+        else
+            null;
+        defer if (shared) |values| for (values) |value| cb.free(value);
+        if (shared != null) try profile.phase(cb, "attention_qkv_linear");
+        for (projections, 0..) |name, index| {
+            const raw = if (shared) |values| values[index] else try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.{s}", .{ layer, name }), total, cfg.vision_hidden, cfg.vision_hidden);
+            defer if (shared == null) cb.free(raw);
             if (diffusionVisionTraceLayer(layer)) try diffusionVisionTestStage(cb, allocator, store, try fmt(buf, "layer{d}_{s}_linear", .{ layer, name }), raw);
             const weight = if (index < 2) try store.cachedWeightCt(try fmt(buf, "v.blk.{d}.{s}_norm.weight", .{ layer, name })) else null;
             const normed = try source.normalizeHeads(cb, raw, weight, total, cfg.head_count, head_dim, cfg.layer_norm_eps);
@@ -8299,9 +8306,46 @@ fn apply2dRope(
     }
 }
 
+fn tryUnclippedSourceProjections(
+    comptime count: usize,
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    store: *ProjectorWeights,
+    input: CT,
+    rows: usize,
+    width: usize,
+    columns: usize,
+    layer: usize,
+    names: [count][]const u8,
+) !?[count]CT {
+    if (comptime !@import("build_options").enable_cuda) return null;
+    if (cb.kind() != .cuda or !store.diffusionSource()) return null;
+    const owner = store.owner orelse return null;
+    var weights: [count]CT = undefined;
+    for (names, &weights) |projection, *weight| {
+        var prefix_buf: [128]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.{s}", .{ layer, projection });
+        const bounds = (try owner.clampSpec(prefix)) orelse return null;
+        if (bounds.clipsInput() or bounds.clipsOutput()) return null;
+        var weight_buf: [128]u8 = undefined;
+        const name = try std.fmt.bufPrint(&weight_buf, "{s}.weight", .{prefix});
+        weight.* = try projectorLinearWeightCt(cb, allocator, store, name, width, columns);
+    }
+    const cache_workspace = platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_VISION_LINEAR_WORKSPACE", true);
+    const result = try @import("../ops/cuda/cuda_compute.zig").sourceLinearSharedInput(count, cb, input, weights, rows, width, columns, cache_workspace);
+    if (result != null and platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE"))
+        std.log.info("shared BF16 vision input projections={d} rows={d}", .{ count, rows });
+    return result;
+}
+
 // The CUDA paired BF16 path packs the shared input once for both GEMMs.
 fn tryVisionGateUpPair(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, total: usize, layer: usize) !?ops.LinearNoBiasPairResult {
-    if (cb.kind() != .cuda or store.gguf == null or store.diffusionSource() or cfg.embedding_gemma2_f32_attention or
+    if (store.diffusionSource()) {
+        if (!platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_SHARE_VISION_GATE_UP_INPUT")) return null;
+        const pair = (try tryUnclippedSourceProjections(2, cb, allocator, store, input, total, cfg.vision_hidden, cfg.intermediate_size, layer, .{ "ffn_gate", "ffn_up" })) orelse return null;
+        return .{ .first = pair[0], .second = pair[1] };
+    }
+    if (cb.kind() != .cuda or store.gguf == null or cfg.embedding_gemma2_f32_attention or
         !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP") or audioHostOps().clamp) return null;
     const owner = store.owner orelse return null;
     var names: [2][128]u8 = undefined;
@@ -9056,11 +9100,17 @@ fn linearNoBiasScalarClipped(
     }
     defer if (free_linear_input) cb.free(linear_input);
 
-    const weight = try projectorLinearWeightCt(cb, allocator, store, weight_name, in_dim, out_dim);
-    const output = if (metal_source)
-        try @import("diffusion_gemma_mps_reference.zig").linear(cb, linear_input, weight, rows, in_dim, out_dim)
-    else
-        try linearNoBiasRows(cb, linear_input, weight, rows, in_dim, out_dim, segments);
+    const output = output: {
+        if (metal_source and platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_FILE_PROJECTOR_MATRIX")) {
+            if (try tryMetalFileProjectorMatrix(cb, allocator, store, linear_input, weight_name, rows, in_dim, out_dim)) |projected|
+                break :output projected;
+        }
+        const weight = try projectorLinearWeightCt(cb, allocator, store, weight_name, in_dim, out_dim);
+        break :output if (metal_source)
+            try @import("diffusion_gemma_mps_reference.zig").linear(cb, linear_input, weight, rows, in_dim, out_dim)
+        else
+            try linearNoBiasRows(cb, linear_input, weight, rows, in_dim, out_dim, segments);
+    };
     errdefer cb.free(output);
     if (silu_output) {
         if (!audioHostOps().clamp) if (try cb.clampSilu(output, spec.output_min, spec.output_max)) |fused| {
@@ -9077,6 +9127,30 @@ fn linearNoBiasScalarClipped(
     const result = try clampScalarCt(cb, allocator, output, rows, out_dim, spec.output_min, spec.output_max);
     cb.free(output);
     return result;
+}
+
+fn tryMetalFileProjectorMatrix(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    store: *const ProjectorWeights,
+    input: CT,
+    name: []const u8,
+    rows: usize,
+    width: usize,
+    columns: usize,
+) !?CT {
+    if (rows < 2 or store.require_resident_weights or store.huggingface) return null;
+    const owner = store.owner orelse return null;
+    if (!owner.owns_gguf or platform.env.getenvBool("ANTFLY_INFERENCE_METAL_RESIDENT_PROJECTOR")) return null;
+    const gguf = store.gguf orelse return null;
+    const tensors = gguf.tensorStore();
+    const fd = tensors.streamedGgufDescriptor() orelse return null;
+    var ref = try tensors.describeTensor(allocator, name);
+    defer ref.deinit(allocator);
+    const mapped = tensors.mappedGgufDense(&ref) orelse return null;
+    if (mapped.dtype != .bf16 or !std.mem.eql(u64, mapped.dimensions, &.{ width, columns })) return null;
+    const offset = @intFromPtr(mapped.payload.ptr) - @intFromPtr(mapped.mapping.ptr);
+    return @import("diffusion_gemma_mps_reference.zig").linearProjectorFile(cb, input, fd, offset, rows, width, columns);
 }
 
 fn clampScalarCt(

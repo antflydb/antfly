@@ -7130,7 +7130,7 @@ pub fn decoderRuntimeMoeForwardQ4_0MappedLayer0Device(
     );
 }
 
-pub extern fn antfly_metal_use_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime, rows: usize) c_int;
+pub extern fn antfly_metal_use_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime, rows: usize, streamed_request: bool) c_int;
 pub extern fn antfly_metal_supports_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_short_resident_prefill_available(runtime: *RawMetalDecodeRuntime, rows: usize) bool;
 pub extern fn antfly_metal_set_short_resident_prefill(runtime: *RawMetalDecodeRuntime, enabled: bool) bool;
@@ -7139,7 +7139,7 @@ extern fn antfly_metal_grouped_q4_routed_ffn(runtime: *RawMetalDecodeRuntime, ro
 
 pub fn groupedQ4RoutedFfn(provider: anytype, projections: [3]PackedMoeLinearDescriptor, rows: usize, activation: ops.DecoderRuntimeActivationKind, input: MetalTensor, scale: MetalTensor) !MetalTensor {
     const runtime = provider.raw_decode_runtime orelse return error.A4bMetalRouteUnavailable;
-    if (rows < 2 or rows > 896 or input.elemCount() != rows * 2816 or scale.elemCount() != 128)
+    if (rows < 2 or rows > 2048 or input.elemCount() != rows * 2816 or scale.elemCount() != 128)
         return error.A4bMetalRouteUnavailable;
     var slots: [3]usize = undefined;
     var dims: [3]usize = undefined;

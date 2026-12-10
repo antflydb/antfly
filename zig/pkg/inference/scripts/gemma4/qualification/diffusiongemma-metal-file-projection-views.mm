@@ -77,7 +77,12 @@ static bool check(id<MTLDevice> device, FILE *file, size_t rows, size_t width, s
   return true;
 }
 
-static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t columns) {
+static constexpr auto async_vectors = "ANTFLY_DIFFUSIONGEMMA_METAL_ASYNC_EXPERT_VECTORS";
+static constexpr auto mapped_runs = "ANTFLY_INFERENCE_METAL_MAP_BF16_FILE_RUNS";
+static constexpr auto shared_command = "ANTFLY_INFERENCE_METAL_SHARE_BF16_FILE_COMMAND";
+
+static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t columns,
+                       const char *candidate) {
   const size_t counts[] = {2, 0, 1, 1, 4, 0, 1, 10};
   const size_t rows = 19;
   const size_t prefix = 256;
@@ -102,11 +107,30 @@ static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t co
   }
   if (fflush(file)) return false;
   const int fd = fileno(file);
+  unsetenv("ANTFLY_DIFFUSIONGEMMA_METAL_MAP_EXPERT_MATRIX");
+  unsetenv("ANTFLY_DIFFUSIONGEMMA_METAL_MAP_EXPERT_VECTOR");
+  unsetenv(async_vectors);
+  unsetenv(mapped_runs);
+  unsetenv(shared_command);
+  if (candidate == mapped_runs) {
+    for (const size_t first : {2u, 6u}) {
+      const size_t count = first == 2 ? 3 : 2;
+      size_t offsetInBuffer = 0;
+      auto mapped = mappedBf16Buffer(device, fd, offsets[first],
+                                     weightBytes * count, &offsetInBuffer);
+      if (!mapped || offsetInBuffer % 4 != 0) return false;
+      for (size_t i = 0; i < count; ++i) {
+        if (!mappedBf16WeightView(mapped, offsetInBuffer + i * weightBytes,
+                                  columns, width))
+          return false;
+      }
+    }
+  }
   std::vector<uint8_t> expected(y.length, 0x55);
   for (int rep = 0; rep < 3; ++rep) {
     for (int step = 0; step < 3; ++step) {
       const int schedule = (rep + step) % 3;
-      setenv("ANTFLY_DIFFUSIONGEMMA_METAL_ASYNC_EXPERT_VECTORS", schedule == 2 ? "1" : "0", 1);
+      setenv(candidate, schedule == 2 ? "1" : "0", 1);
       std::memset(y.contents, 0x55, y.length);
       auto start = std::chrono::steady_clock::now();
       if (schedule != 0) {
@@ -132,8 +156,8 @@ static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t co
     }
   }
 
-  // A read failure after submitting one vector still drains its command.
-  setenv("ANTFLY_DIFFUSIONGEMMA_METAL_ASYNC_EXPERT_VECTORS", "1", 1);
+  // A later read failure still drains earlier encodes before returning.
+  setenv(candidate, "1", 1);
   std::memset(y.contents, 0x55, y.length);
   const uint64_t brokenOffsets[] = {offsets[2], UINT64_MAX};
   const size_t brokenCounts[] = {1, 1};
@@ -155,9 +179,16 @@ int main(int argc, const char **argv) {
     auto device = MTLCreateSystemDefaultDevice();
     FILE *file = tmpfile();
     if (!device || !file) return 1;
-    if (argc == 2 && !std::strcmp(argv[1], "--batch")) {
+    const char *candidate = nullptr;
+    if (argc == 2) {
+      if (!std::strcmp(argv[1], "--batch")) candidate = async_vectors;
+      if (!std::strcmp(argv[1], "--mapped-runs")) candidate = mapped_runs;
+      if (!std::strcmp(argv[1], "--shared-command")) candidate = shared_command;
+    }
+    if (candidate) {
       std::puts("kind,width,columns,rotation,schedule,milliseconds,exact_output_words");
-      const bool ok = checkBatch(device, file, 2816, 1408) && checkBatch(device, file, 704, 2816);
+      const bool ok = checkBatch(device, file, 2816, 1408, candidate) &&
+                      checkBatch(device, file, 704, 2816, candidate);
       fclose(file);
       return ok ? 0 : 3;
     }

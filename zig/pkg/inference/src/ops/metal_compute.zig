@@ -8995,11 +8995,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn groupedQ4RoutedPrefill(self: *MetalCompute, request: *const ops.RunMoeBlockRequest) !?CT {
-        if (request.total < 2 or request.total > 896 or request.hidden_size != 2816 or
+        if (request.total < 2 or request.hidden_size != 2816 or
             request.inter_size != 704 or request.num_experts != 128 or request.top_k != 8 or
             request.activation != .gelu_new) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        if (metal_runtime.antfly_metal_use_grouped_q4_routed_prefill(runtime, request.total) == 0) return null;
+        const streamed_request = if (self.data.a4b_inference) |config|
+            config.residency_mode == .streamed
+        else
+            false;
+        if (metal_runtime.antfly_metal_use_grouped_q4_routed_prefill(runtime, request.total, streamed_request) == 0) return null;
         if (metal_runtime.antfly_metal_supports_grouped_q4_routed_prefill(runtime) == 0) return null;
         const expert_scale = request.expert_scale orelse return null;
         const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, 2816, 704)) orelse return null;
@@ -41126,6 +41130,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     ) anyerror!bool {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const config = self.data.a4b_inference orelse return false;
+        if (getenvBool("ANTFLY_INFERENCE_METAL_TRACE_EXPERT_SLOT_CHECKPOINT")) {
+            const populated = if (self.a4b_expert_slot_arena) |*arena| arena.layersAreFullyPopulated(layer_count) else false;
+            std.log.info("Metal expert checkpoint admission enabled={} replay={} active={} layers={d}/{d} top_k={d}/{d} arena={} populated={} frame={}", .{
+                a4bExpertSlotCheckpointReplayEnabled(),                              self.a4b_moe_synchronized_replay,   self.a4b_moe_checkpoint_active,
+                layer_count,                                                         config.geometry.moe_layer_count,    top_k,
+                config.geometry.top_k,                                               self.a4b_expert_slot_arena != null, populated,
+                metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime),
+            });
+        }
         if (!a4bExpertSlotCheckpointReplayEnabled() or
             self.a4b_moe_synchronized_replay or self.a4b_moe_checkpoint_active) return false;
         if (layer_count != config.geometry.moe_layer_count or top_k != config.geometry.top_k) return false;
