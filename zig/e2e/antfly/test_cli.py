@@ -220,7 +220,9 @@ def test_lite_cli_reopens_dense_index_for_batch_and_query(tmp_path):
     written = run(
         "batch",
         body={
-            "inserts": {"alpha": {"_embeddings": {"vectors": [1, 0]}}},
+            "inserts": {
+                "doc:alpha": {"title": "Alpha", "_embeddings": {"vectors": [1, 0]}}
+            },
             "sync_level": "full_index",
         },
     )
@@ -230,10 +232,13 @@ def test_lite_cli_reopens_dense_index_for_batch_and_query(tmp_path):
         body={
             "retrievers": {
                 "nearest": {"semantic": {"index": "vectors", "vector": [1, 0], "k": 1}}
-            }
+            },
+            "limit": 1,
         },
     )
-    assert [hit["_id"] for hit in response["responses"][0]["hits"]["hits"]] == ["alpha"]
+    assert [hit["_id"] for hit in response["responses"][0]["hits"]["hits"]] == [
+        "doc:alpha"
+    ]
 
 
 # ---------------------------------------------------------------------------
