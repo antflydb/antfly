@@ -8832,6 +8832,15 @@ pub const DB = struct {
         return self.graph_cleanup_owner.step(self.graphCleanupPort());
     }
 
+    fn needsGraphDirectoryBackfill(self: *DB) !bool {
+        if (try self.core.store.graphIncomingDirectoryReady()) return false;
+        // Index membership can change with the schema. Discovery borrows a
+        // reader slot, then task capture rechecks under exclusive admission.
+        try self.lockApplySharedForPortableRuntime();
+        defer self.core.unlockApplyShared();
+        return self.core.index_manager.hasGraphIndexes();
+    }
+
     /// Every enqueue path is serviced independently of subsequent foreground
     /// writes. Each scheduler turn commits at most one bounded page.
     fn runStandaloneGraphEndpointCleanupStep(self: *DB) !bool {
@@ -8839,7 +8848,7 @@ pub const DB = struct {
         if (!try self.core.store.hasGraphEndpointCleanup()) {
             // A ready directory needs no work. Idle owners must not contend
             // with user mutations for the apply lock every scheduler turn.
-            if (try self.core.store.graphIncomingDirectoryReady()) return false;
+            if (!try self.needsGraphDirectoryBackfill()) return false;
             try self.lockApplyForPortableRuntime();
             defer self.core.unlockApply();
             if (!try self.canRunLocalGraphEndpointCleanup()) return false;
@@ -8870,7 +8879,7 @@ pub const DB = struct {
     /// these afterimages rather than consulting their local directory progress.
     pub fn prepareGraphEndpointCleanupBatch(self: *DB, alloc: Allocator) !?GraphEndpointCleanupBatch {
         if (!try self.graphEndpointCleanupWriteAuthority()) return null;
-        if (!try self.core.store.hasGraphEndpointCleanup() and try self.core.store.graphIncomingDirectoryReady()) return null;
+        if (!try self.core.store.hasGraphEndpointCleanup() and !try self.needsGraphDirectoryBackfill()) return null;
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
         if (!try self.graphEndpointCleanupWriteAuthority()) return null;
@@ -163667,6 +163676,22 @@ test "db graph endpoint cleanup pages full index completion covers every local w
         defer graph_mod.GraphIndex.freeEdges(alloc, edges);
         try std.testing.expectEqual(@as(usize, 0), edges.len);
     }
+}
+
+test "idle graph directory discovery leaves exclusive admission open" {
+    var directory = try TestDirectory.init("idle-graph-admission");
+    defer directory.cleanup();
+    var db = try DB.open(std.testing.allocator, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.core.store.delete(internal_keys.graph_incoming_ready_key);
+    const before = db.snapshotApplyLockStats();
+    try std.testing.expect(!try db.runStandaloneGraphEndpointCleanupStep());
+    try std.testing.expect((try db.prepareGraphEndpointCleanupBatch(std.testing.allocator)) == null);
+    try std.testing.expectEqual(before.exclusive_lock_calls, db.snapshotApplyLockStats().exclusive_lock_calls);
+    try db.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
+    try db.core.store.delete(internal_keys.graph_incoming_ready_key);
+    _ = try db.runStandaloneGraphEndpointCleanupStep();
+    try std.testing.expect(try db.core.store.graphIncomingDirectoryReady());
 }
 
 test "db graph endpoint cleanup pages ordinary writes do not drain directory migration" {
