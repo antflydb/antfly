@@ -3198,8 +3198,15 @@ pub fn metadataApplyStoreProjection(
                     };
                     break :blk metadataProjectionJson(alloc, out_json, true);
                 },
-                .native_primary_verify_retirement_applied => |proof| {
-                    handle.store.verifyNativePrimaryRetirementApplied(a, group_id, proof) catch |err| break :blk storageOwnerStatusFromError(err);
+                .native_primary_fenced_range => |data_group| {
+                    const receipt = handle.store.nativePrimaryFencedRange(a, group_id, data_group) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, receipt);
+                },
+                .native_primary_fenced_range_control => |input| {
+                    handle.store.nativePrimaryFencedRangeControl(group_id, input.bytes, input.observe) catch |err| {
+                        if (err == error.MetadataMutationOutcomeUnknown) break :blk metadataProjectionJson(alloc, out_json, false);
+                        break :blk storageOwnerStatusFromError(err);
+                    };
                     break :blk metadataProjectionJson(alloc, out_json, true);
                 },
                 .native_primary_verify_retirement_support => |proof| {

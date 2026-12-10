@@ -1478,9 +1478,14 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
-    pub fn verifyNativePrimaryRetirementApplied(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, proof: @import("../metadata/native_primary_readiness.zig").RetirementApplied) !void {
-        const ok = try self.catalogProjection(bool, a, group, .{ .native_primary_verify_retirement_applied = proof });
-        if (!ok) return error.InvalidNativePrimaryReadiness;
+    pub fn nativePrimaryFencedRange(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) !?@import("../metadata/native_primary_readiness.zig").RetirementFenceReceipt {
+        const Receipt = @import("../metadata/native_primary_readiness.zig").RetirementFenceReceipt;
+        return self.catalogProjection(?Receipt, a, group, .{ .native_primary_fenced_range = data_group });
+    }
+
+    pub fn nativePrimaryFencedRangeControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_fenced_range_control = .{ .bytes = bytes, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
     pub fn verifyNativePrimaryRetirementSupport(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, proof: @import("../metadata/native_primary_readiness.zig").RetirementSupport) !void {

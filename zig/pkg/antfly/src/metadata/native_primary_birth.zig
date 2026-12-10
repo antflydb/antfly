@@ -226,6 +226,55 @@ pub const Retirement = struct {
         return hash.finalResult();
     }
 
+    /// A compact record of the exact fence verified against every voter
+    /// during metadata Raft apply. Its plan and intent bind the record to
+    /// the retained range admission and retirement publication.
+    pub const FencedRange = struct {
+        table_id: u64,
+        data_group: u64,
+        plan: readiness.Digest,
+        fence: readiness.RetirementFenceReceipt,
+
+        pub const encoded_size = 112;
+
+        pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+            return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_fenced_range:{d}:", .{group});
+        }
+
+        pub fn key(buf: []u8, group: u64, data_group: u64) ![]const u8 {
+            return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_fenced_range:{d}:{d}", .{ group, data_group });
+        }
+
+        pub fn encode(self: FencedRange) [encoded_size]u8 {
+            var bytes: [encoded_size]u8 = undefined;
+            std.mem.writeInt(u64, bytes[0..8], self.table_id, .big);
+            std.mem.writeInt(u64, bytes[8..16], self.data_group, .big);
+            bytes[16..64].* = self.plan;
+            std.mem.writeInt(u64, bytes[64..72], self.fence.term, .big);
+            std.mem.writeInt(u64, bytes[72..80], self.fence.index, .big);
+            bytes[80..112].* = self.fence.intent;
+            return bytes;
+        }
+
+        pub fn decode(bytes: []const u8) !FencedRange {
+            if (bytes.len != encoded_size) return error.InvalidCatalogRecord;
+            const record: FencedRange = .{
+                .table_id = std.mem.readInt(u64, bytes[0..8], .big),
+                .data_group = std.mem.readInt(u64, bytes[8..16], .big),
+                .plan = bytes[16..64].*,
+                .fence = .{
+                    .term = std.mem.readInt(u64, bytes[64..72], .big),
+                    .index = std.mem.readInt(u64, bytes[72..80], .big),
+                    .intent = bytes[80..112].*,
+                },
+            };
+            record.fence.validate() catch return error.InvalidCatalogRecord;
+            if (record.table_id == 0 or !@import("antfly_local_sources").common_group_ids.isDataGroupId(record.data_group) or
+                std.mem.allEqual(u8, &record.plan, 0)) return error.InvalidCatalogRecord;
+            return record;
+        }
+    };
+
     pub const Route = struct {
         point: PointRoute,
         intent: [32]u8,

@@ -439,6 +439,15 @@ pub const RetirementApplied = struct {
             self.receipts.len == 0 or self.receipts.len > max_receipts)
             return error.InvalidNativePrimaryReadiness;
     }
+
+    pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(RetirementApplied) {
+        if (bytes.len == 0 or bytes.len > max_mount_command_bytes) return error.CatalogCommandTooLarge;
+        const parsed = std.json.parseFromSlice(RetirementApplied, a, bytes, .{}) catch |err|
+            return if (err == error.OutOfMemory) err else error.InvalidNativePrimaryReadiness;
+        errdefer parsed.deinit();
+        try parsed.value.validate();
+        return parsed;
+    }
 };
 
 pub const RetirementAppliedPort = struct {

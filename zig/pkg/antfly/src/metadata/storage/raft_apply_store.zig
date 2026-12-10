@@ -13811,6 +13811,7 @@ pub const TransitionCommand = union(enum) {
     confirm_native_primary_mount: []const u8,
     publish_native_primary_routes: native_birth.Publication,
     begin_native_primary_retirement: native_birth.Publication,
+    confirm_native_primary_fenced_range: []const u8,
     reserve_native_primary_table: []const u8,
     reserve_managed_table: []const u8,
     apply_managed_replica_cohort: []const u8,
@@ -13995,7 +13996,7 @@ pub const TransitionCommand = union(enum) {
             .mutate_lake_index_lifecycle => |*command| command.mutation.deinitOwned(alloc),
             .apply_changefeed_control, .apply_pg_publication, .apply_source_control, .apply_restore_staging, .reserve_sql_catalog_restore, .accept_sql_catalog_progress, .update_sql_selinux_authority, .apply_relation_reconciliation => |bytes| alloc.free(bytes),
             .upsert_schema_progress_batch => |records| alloc.free(records),
-            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .apply_managed_table_file, .admit_native_primary, .confirm_native_primary_mount, .reserve_native_primary_table, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline => |bytes| alloc.free(bytes),
+            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .apply_managed_table_file, .admit_native_primary, .confirm_native_primary_mount, .confirm_native_primary_fenced_range, .reserve_native_primary_table, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline => |bytes| alloc.free(bytes),
             .upsert_node, .register_node => |*record| {
                 metadata_table_manager.freeNode(alloc, record.*);
             },
@@ -14175,7 +14176,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
         .apply_fk_initial_create => |bytes| if (bytes.len == 0 or bytes.len > fk_generation_publication.max_bytes) return error.InvalidGenerationPublication,
         .apply_managed_table_file => |bytes| if (bytes.len == 0 or bytes.len > managed_file.max_command_bytes) return error.CatalogCommandTooLarge,
         .publish_native_primary_routes, .begin_native_primary_retirement => |publication| try publication.validate(),
-        .confirm_native_primary_mount => |bytes| if (bytes.len == 0 or bytes.len > native_readiness.max_mount_command_bytes) return error.CatalogCommandTooLarge,
+        .confirm_native_primary_mount, .confirm_native_primary_fenced_range => |bytes| if (bytes.len == 0 or bytes.len > native_readiness.max_mount_command_bytes) return error.CatalogCommandTooLarge,
         .admit_native_primary => |bytes| if (bytes.len == 0 or bytes.len > native_readiness.max_command_bytes) return error.CatalogCommandTooLarge,
         .reserve_native_primary_table => |bytes| if (bytes.len == 0 or bytes.len > native_birth.max_command_bytes) return error.CatalogCommandTooLarge,
         .reserve_managed_table => |bytes| if (bytes.len == 0 or bytes.len > managed_birth.max_command_bytes) return error.CatalogCommandTooLarge,
@@ -20570,7 +20571,7 @@ pub const RaftApplyStore = struct {
                 .adopt, .foreign_keys => true,
             },
             .apply_changefeed_control => false,
-            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .admit_native_primary, .confirm_native_primary_mount, .reserve_native_primary_table, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table, .publish_native_primary_routes, .begin_native_primary_retirement, .update_sql_selinux_authority => false,
+            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .admit_native_primary, .confirm_native_primary_mount, .confirm_native_primary_fenced_range, .reserve_native_primary_table, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table, .publish_native_primary_routes, .begin_native_primary_retirement, .update_sql_selinux_authority => false,
             else => true,
         });
         try self.stageStandaloneHotStandby(&txn, &capture, group_id);
@@ -26969,16 +26970,80 @@ pub const RaftApplyStore = struct {
         try scope.plan.verifyRetirementSupport(a, &txn, proof);
     }
 
-    pub fn verifyNativePrimaryRetirementApplied(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, proof: native_readiness.RetirementApplied) !void {
-        try proof.validate();
+    fn verifyNativePrimaryRetirementAppliedTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, proof: native_readiness.RetirementApplied) !native_birth.Retirement.FencedRange {
+        const scope = (try self.nativePrimaryRetirementScopeTxn(a, txn, group, proof.data_group)) orelse return error.CatalogGenerationChanged;
+        if (!std.crypto.timing_safe.eql([32]u8, scope.route.intent, proof.binding.fence.intent))
+            return error.CatalogGenerationChanged;
+        try scope.plan.verifyRetirementApplied(a, txn, proof);
+        return .{ .table_id = scope.route.point.publication.table_id, .data_group = proof.data_group, .plan = proof.plan, .fence = proof.binding.fence };
+    }
+
+    fn verifyNativePrimaryFencedRecord(a: std.mem.Allocator, reader: anytype, group: u64, record: native_birth.Retirement.FencedRange) !void {
+        var key: [256]u8 = undefined;
+        const shard_bytes = try reader.get(try native_birth.groupKey(&key, group, record.data_group));
+        const shard = try std.json.parseFromSliceLeaky(native_birth.Shard, a, shard_bytes, .{ .allocate = .alloc_always });
+        if (shard.table_id != record.table_id) return error.InvalidCatalogRecord;
+
+        const header_bytes = try reader.get(try native_birth.tableKey(&key, group, record.table_id));
+        const header = try std.json.parseFromSliceLeaky(native_birth.Header, a, header_bytes, .{ .allocate = .alloc_always });
+        const cluster = try decodeMetadataIncarnationRecord(try reader.get(try metadataIncarnationKeyForGroup(&key, group)));
+        if (header.table.table_id != record.table_id or header.authority.metadata_group_id != group or
+            !std.mem.eql(u8, &header.authority.metadata_incarnation, &cluster.incarnation))
+            return error.InvalidCatalogRecord;
+        const publication = try native_birth.Publication.decode(try reader.get(try native_birth.Publication.key(&key, group, record.table_id)));
+        const retiring = try native_birth.Publication.decode(try reader.get(try native_birth.Retirement.key(&key, group, record.table_id)));
+        if (!publication.matches(header) or !std.meta.eql(publication, retiring)) return error.InvalidCatalogRecord;
+        const intent = native_birth.Retirement.intent(header.authority, publication);
+        if (!std.crypto.timing_safe.eql([32]u8, intent, record.fence.intent)) return error.InvalidCatalogRecord;
+        const admitted = try native_readiness.decodeDigest(try reader.get(try native_readiness.key(&key, group, record.data_group)));
+        if (!std.crypto.timing_safe.eql(native_readiness.Digest, admitted, record.plan)) return error.InvalidCatalogRecord;
+    }
+
+    fn nativePrimaryFencedRangeTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, data_group: u64) !?native_birth.Retirement.FencedRange {
+        if (!group_ids.isDataGroupId(data_group)) return error.InvalidNativePrimaryReadiness;
+        var key: [256]u8 = undefined;
+        const bytes = (try stagingGet(txn, try native_birth.Retirement.FencedRange.key(&key, group, data_group))) orelse return null;
+        const record = try native_birth.Retirement.FencedRange.decode(bytes);
+        if (record.data_group != data_group) return error.InvalidCatalogRecord;
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_primary_fenced_range_version);
+        try verifyNativePrimaryFencedRecord(a, txn, group, record);
+        return record;
+    }
+
+    pub fn nativePrimaryFencedRange(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) !?native_readiness.RetirementFenceReceipt {
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const scope = (try self.nativePrimaryRetirementScopeTxn(arena.allocator(), &txn, group, proof.data_group)) orelse return error.CatalogGenerationChanged;
-        if (!std.crypto.timing_safe.eql([32]u8, scope.route.intent, proof.binding.fence.intent))
-            return error.CatalogGenerationChanged;
-        try scope.plan.verifyRetirementApplied(a, &txn, proof);
+        const record = (try self.nativePrimaryFencedRangeTxn(arena.allocator(), &txn, group, data_group)) orelse return null;
+        return record.fence;
+    }
+
+    pub fn nativePrimaryFencedRangeControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        try self.confirmNativePrimaryFencedRangeTxn(&txn, group, bytes, if (observe) .observe else .preflight);
+    }
+
+    fn confirmNativePrimaryFencedRangeTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8, mode: NativePrimaryAdmissionMode) !void {
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_primary_fenced_range_version);
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const parsed = try native_readiness.RetirementApplied.parse(a, bytes);
+        defer parsed.deinit();
+        const proof = parsed.value;
+        if (try self.nativePrimaryFencedRangeTxn(a, txn, group, proof.data_group)) |record| {
+            if (!std.crypto.timing_safe.eql(native_readiness.Digest, record.plan, proof.plan) or
+                !std.meta.eql(record.fence, proof.binding.fence)) return error.CatalogGenerationChanged;
+            return;
+        }
+        if (mode == .observe) return error.MetadataMutationOutcomeUnknown;
+        const record = try self.verifyNativePrimaryRetirementAppliedTxn(a, txn, group, proof);
+        if (mode == .apply) {
+            var key: [256]u8 = undefined;
+            try txn.put(try native_birth.Retirement.FencedRange.key(&key, group, record.data_group), &record.encode());
+        }
     }
 
     fn publishNativePrimaryRoutesTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, publication: native_birth.Publication, mode: NativePrimaryAdmissionMode) !void {
@@ -40863,6 +40928,7 @@ pub const RaftApplyStore = struct {
         native_primary_mount,
         native_primary_publication,
         native_primary_retirement,
+        native_primary_fenced_range,
         native_primary_birth,
         range,
         reconcile_lease,
@@ -41003,6 +41069,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .native_primary_mount, .key = .{ .prefix = native_readiness.mountPrefix } },
         .{ .projection = .native_primary_publication, .key = .{ .prefix = native_birth.Publication.prefix } },
         .{ .projection = .native_primary_retirement, .key = .{ .prefix = native_birth.Retirement.prefix } },
+        .{ .projection = .native_primary_fenced_range, .key = .{ .prefix = native_birth.Retirement.FencedRange.prefix } },
         .{ .projection = .native_primary_birth, .key = .{ .prefix = native_birth.prefix } },
         .{ .projection = .managed_table_birth, .key = .{ .prefix = managed_birth.prefix } },
         .{ .projection = .managed_table_publication, .key = .{ .prefix = managed_birth.Publication.prefix } },
@@ -41059,6 +41126,7 @@ pub const RaftApplyStore = struct {
             .confirm_native_primary_mount => metadataSnapshotProjectionBit(.native_primary_mount),
             .publish_native_primary_routes => metadataSnapshotProjectionBit(.native_primary_publication),
             .begin_native_primary_retirement => metadataSnapshotProjectionBit(.native_primary_retirement),
+            .confirm_native_primary_fenced_range => metadataSnapshotProjectionBit(.native_primary_fenced_range),
             .reserve_native_primary_table => metadataSnapshotProjectionBit(.native_primary_birth),
             .apply_managed_replica_cohort => metadataSnapshotProjectionBit(.managed_replica_cohort),
             .apply_managed_checkpoint_policy => metadataSnapshotProjectionBit(.managed_checkpoint_policy) | metadataSnapshotProjectionBit(.managed_checkpoint_rollout),
@@ -44379,6 +44447,10 @@ pub const RaftApplyStore = struct {
             },
             .reserve_native_primary_table => |bytes| self.reserveNativePrimaryTableTxn(txn, group_id, bytes, .apply) catch |err| switch (err) {
                 error.InvalidNativePrimaryReadiness, error.CatalogAlreadyExists, error.CatalogGenerationChanged, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => {},
+                else => return err,
+            },
+            .confirm_native_primary_fenced_range => |bytes| self.confirmNativePrimaryFencedRangeTxn(txn, group_id, bytes, .apply) catch |err| switch (err) {
+                error.CatalogGenerationChanged, error.InvalidNativePrimaryReadiness, error.StorageOwnerAdmissionPending, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => {},
                 else => return err,
             },
             .begin_native_primary_retirement => |publication| self.beginNativePrimaryRetirementTxn(txn, group_id, publication, .apply) catch |err| switch (err) {
@@ -59446,6 +59518,7 @@ const TransitionTag = enum(u8) {
     confirm_native_primary_mount = 118,
     publish_native_primary_routes = 119,
     begin_native_primary_retirement = 120,
+    confirm_native_primary_fenced_range = 121,
     seal_managed_table = 112,
     publish_managed_table = 114,
     advance_managed_table_grants = 113,
@@ -59771,6 +59844,12 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
             const tag: TransitionTag = if (command == .publish_native_primary_routes) .publish_native_primary_routes else .begin_native_primary_retirement;
             try out.append(alloc, @backingInt(tag));
             try appendRequiredString(alloc, &out, &publication.encode());
+        },
+        .confirm_native_primary_fenced_range => |bytes| {
+            const parsed = try native_readiness.RetirementApplied.parse(alloc, bytes);
+            defer parsed.deinit();
+            try out.append(alloc, @backingInt(TransitionTag.confirm_native_primary_fenced_range));
+            try appendRequiredString(alloc, &out, bytes);
         },
         .confirm_native_primary_mount => |bytes| {
             const parsed = try native_readiness.MountedRange.parse(alloc, bytes);
@@ -60471,6 +60550,11 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
         .begin_native_primary_retirement => blk: {
             const bytes = try borrowRequiredString(encoded, &pos);
             break :blk .{ .begin_native_primary_retirement = try native_birth.Publication.decode(bytes) };
+        },
+        .confirm_native_primary_fenced_range => blk: {
+            const bytes = try borrowRequiredString(encoded, &pos);
+            if (bytes.len == 0 or bytes.len > native_readiness.max_mount_command_bytes) return error.CatalogCommandTooLarge;
+            break :blk .{ .confirm_native_primary_fenced_range = try alloc.dupe(u8, bytes) };
         },
         .confirm_native_primary_mount => blk: {
             const bytes = try borrowRequiredString(encoded, &pos);
@@ -66284,6 +66368,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     const published_prefix = try native_birth.Publication.prefix(&published_buf, group_id);
     var retiring_prefix_buf: [256]u8 = undefined;
     const retiring_prefix = try native_birth.Retirement.prefix(&retiring_prefix_buf, group_id);
+    var fenced_prefix_buf: [256]u8 = undefined;
+    const fenced_prefix = try native_birth.Retirement.FencedRange.prefix(&fenced_prefix_buf, group_id);
     var birth_buf: [192]u8 = undefined;
     const birth_prefix = try native_birth.prefix(&birth_buf, group_id);
     var expected_birth_rows: usize = 0;
@@ -66438,6 +66524,16 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                 };
             }
             required_version = @max(required_version, topology_protocol.native_primary_birth_version);
+        } else if (std.mem.startsWith(u8, row.key, fenced_prefix)) {
+            const record = native_birth.Retirement.FencedRange.decode(row.value) catch return error.InvalidMetadataSnapshot;
+            var key: [256]u8 = undefined;
+            if (!std.mem.eql(u8, row.key, try native_birth.Retirement.FencedRange.key(&key, group_id, record.data_group)))
+                return error.InvalidMetadataSnapshot;
+            var fenced_arena = std.heap.ArenaAllocator.init(alloc);
+            defer fenced_arena.deinit();
+            RaftApplyStore.verifyNativePrimaryFencedRecord(fenced_arena.allocator(), ManagedRangeReader{ .values_by_key = values }, group_id, record) catch |err|
+                return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
+            required_version = @max(required_version, topology_protocol.native_primary_fenced_range_version);
         } else if (std.mem.startsWith(u8, row.key, retiring_prefix)) {
             const publication = native_birth.Publication.decode(row.value) catch return error.InvalidMetadataSnapshot;
             var key: [256]u8 = undefined;
@@ -68217,18 +68313,39 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         .binding = applied_binding,
         .receipts = &applied_receipts,
     };
-    try source.verifyNativePrimaryRetirementApplied(a, group, applied);
+    const applied_bytes = try std.json.Stringify.valueAlloc(a, applied, .{});
+    try std.testing.expect((try source.nativePrimaryFencedRange(a, group, first_private_group)) == null);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.nativePrimaryFencedRangeControl(group, applied_bytes, false));
+    const legacy_retirement_image = try source.snapshotBuilder().buildSnapshot(a, group);
+    upgraded.version = topology_protocol.native_primary_fenced_range_version;
+    try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+    try source.nativePrimaryFencedRangeControl(group, applied_bytes, false);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.nativePrimaryFencedRangeControl(group, applied_bytes, true));
+
     var invalid_applied = applied;
     invalid_applied.receipts = applied_receipts[0 .. nodes.len - 1];
-    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementApplied(a, group, invalid_applied));
+    const incomplete_fence_proof = try std.json.Stringify.valueAlloc(a, invalid_applied, .{});
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.nativePrimaryFencedRangeControl(group, incomplete_fence_proof, false));
+    try Apply.command(&source, a, group, 16, .{ .confirm_native_primary_fenced_range = incomplete_fence_proof });
+    try std.testing.expect((try source.nativePrimaryFencedRange(a, group, first_private_group)) == null);
     invalid_applied.receipts = &support_receipts;
-    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementApplied(a, group, invalid_applied));
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.nativePrimaryFencedRangeControl(group, try std.json.Stringify.valueAlloc(a, invalid_applied, .{}), false));
     invalid_applied = applied;
     invalid_applied.binding.fence.index += 1;
-    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementApplied(a, group, invalid_applied));
+    const different_fence = try std.json.Stringify.valueAlloc(a, invalid_applied, .{});
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.nativePrimaryFencedRangeControl(group, different_fence, false));
     invalid_applied = applied;
     invalid_applied.binding.nonce[0] ^= 1;
-    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryRetirementApplied(a, group, invalid_applied));
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.nativePrimaryFencedRangeControl(group, try std.json.Stringify.valueAlloc(a, invalid_applied, .{}), false));
+
+    try Apply.command(&source, a, group, 17, .{ .confirm_native_primary_fenced_range = applied_bytes });
+    try source.nativePrimaryFencedRangeControl(group, applied_bytes, true);
+    try std.testing.expectError(error.CatalogGenerationChanged, source.nativePrimaryFencedRangeControl(group, different_fence, false));
+    try Apply.command(&source, a, group, 18, .{ .confirm_native_primary_fenced_range = different_fence });
+    try Apply.command(&source, a, group, 19, .{ .confirm_native_primary_fenced_range = applied_bytes });
+    const recorded_fence = (try source.nativePrimaryFencedRange(a, group, first_private_group)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(applied_binding.fence, recorded_fence);
+    try std.testing.expect((try source.nativePrimaryFencedRange(a, group, second_group)) == null);
 
     const retirement_image = try source.snapshotBuilder().buildSnapshot(a, group);
     {
@@ -68246,13 +68363,34 @@ test "native primary readiness commits exact enrolled voters through Raft and su
             break;
         } else return error.TestUnexpectedResult;
     }
+    {
+        const rows = try decodeMetadataSnapshotAlloc(a, retirement_image);
+        defer freeMetadataSnapshotRows(a, rows);
+        var key: [256]u8 = undefined;
+        const expected_key = try native_birth.Retirement.FencedRange.key(&key, group, first_private_group);
+        for (rows) |*row| {
+            if (!std.mem.eql(u8, row.key, expected_key)) continue;
+            var record = try native_birth.Retirement.FencedRange.decode(row.value);
+            record.plan[0] ^= 1;
+            var corrupt = record.encode();
+            const original = row.value;
+            defer row.value = original;
+            row.value = &corrupt;
+            try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, rows));
+            break;
+        } else return error.TestUnexpectedResult;
+    }
     const retired_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/retiring", .{tmp.sub_path});
     var retiring_store = try RaftApplyStore.init(alloc, .{ .root_dir = retired_path });
     defer retiring_store.deinit();
-    try std.testing.expect(try retiring_store.snapshotBuilder().installSnapshot(a, group, 15, retirement_image));
+    try std.testing.expect(try retiring_store.snapshotBuilder().installSnapshot(a, group, 15, legacy_retirement_image));
+    try std.testing.expect((try retiring_store.nativePrimaryFencedRange(a, group, first_private_group)) == null);
+    try std.testing.expect(try retiring_store.snapshotBuilder().installSnapshot(a, group, 19, retirement_image));
     try retiring_store.nativePrimaryRetirementControl(group, publication, true);
     try retiring_store.verifyNativePrimaryRetirementSupport(a, group, support);
-    try retiring_store.verifyNativePrimaryRetirementApplied(a, group, applied);
+    try retiring_store.nativePrimaryFencedRangeControl(group, applied_bytes, true);
+    try std.testing.expectEqual(@as(?native_readiness.RetirementFenceReceipt, applied_binding.fence), try retiring_store.nativePrimaryFencedRange(a, group, first_private_group));
+    try std.testing.expect((try retiring_store.nativePrimaryFencedRange(a, group, second_group)) == null);
     try std.testing.expectEqualStrings("null", try retiring_store.nativePrimaryPointRouteJson(a, group, low));
     try std.testing.expectEqualStrings(retiring_low, try retiring_store.nativePrimaryRetirementRouteJson(a, group, first_private_group));
     try std.testing.expectEqualStrings(retiring_high, try retiring_store.nativePrimaryRetirementRouteJson(a, group, second_group));
