@@ -1339,6 +1339,7 @@ pub fn validateStoreAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !void
 
 const IdentityValidation = struct {
     canonical_complete: bool = false,
+    state_rows: u64 = 0,
     live_ordinals: u64 = 0,
 };
 
@@ -1405,6 +1406,7 @@ fn validateStoreIdentityAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !
             const id = (try lookupDocIdTxn(self.alloc, self.txn, ordinal)) orelse return error.InvalidDocIdentity;
             defer self.alloc.free(id);
             if (try lookupOrdinalTxn(self.alloc, self.txn, id) != ordinal) return error.InvalidDocIdentity;
+            self.result.state_rows += 1;
             if (state.isLive()) self.result.live_ordinals += 1;
             return .@"continue";
         }
@@ -1424,7 +1426,7 @@ fn validateStoreIdentityAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !
         try store.scanWithContext(&lower, &upper, .{}, &scan, entry[1]);
     }
 
-    try validateVisibilityChunksAlloc(alloc, store, &txn);
+    try validateVisibilityChunksAlloc(alloc, store, &txn, scan.result.state_rows);
     try validateLiveDirectoryAlloc(alloc, store, &txn);
     return scan.result;
 }
@@ -1495,25 +1497,19 @@ fn validateLiveDirectoryAlloc(alloc: Allocator, store: *docstore_mod.DocStore, t
     try store.scanWithContext(&lower, &upper, .{}, &scan, Scan.visit);
 }
 
-fn validateVisibilityChunksAlloc(alloc: Allocator, store: *docstore_mod.DocStore, txn: anytype) !void {
+fn validateVisibilityChunksAlloc(alloc: Allocator, store: *docstore_mod.DocStore, txn: *docstore_mod.DocStore.Txn, state_rows: u64) !void {
     const manifest_exists = try readVisibilityManifestTxn(txn);
-    const ChunkScan = struct {
+    const Scan = struct {
         alloc: Allocator,
-        txn: @TypeOf(txn),
-        seen_ordinals: std.AutoHashMapUnmanaged(DocOrdinal, void) = .empty,
-        seen_chunks: std.AutoHashMapUnmanaged(u32, void) = .empty,
-        chunk_count: u64 = 0,
+        txn: *docstore_mod.DocStore.Txn,
+        saw_chunk: bool = false,
+        covered_states: u64 = 0,
 
-        pub fn deinit(self: *@This()) void {
-            self.seen_ordinals.deinit(self.alloc);
-            self.seen_chunks.deinit(self.alloc);
-        }
-
-        fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+        fn visitChunk(ctx: ?*anyopaque, key: []const u8, value: []const u8) !docstore_mod.DocStore.ScanAction {
             const scan: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
             const chunk_id = internal_keys.parseIdentityVisibilityChunkKey(key) orelse return .@"continue";
-            scan.chunk_count += 1;
-            try scan.seen_chunks.put(scan.alloc, chunk_id, {});
+            if (chunk_id > visibilityChunkId(std.math.maxInt(DocOrdinal))) return error.InvalidDocIdentity;
+            scan.saw_chunk = true;
             var chunk = try VisibilityChunk.decodeAlloc(scan.alloc, value);
             defer chunk.deinit(scan.alloc);
 
@@ -1535,46 +1531,38 @@ fn validateVisibilityChunksAlloc(alloc: Allocator, store: *docstore_mod.DocStore
                 const state = (try lookupStateTxn(scan.txn, ordinal)) orelse return error.InvalidDocIdentity;
                 if (state.created_generation != entry.value_ptr.created_generation) return error.InvalidDocIdentity;
                 if (state.deleted_generation != entry.value_ptr.deleted_generation) return error.InvalidDocIdentity;
-                try scan.seen_ordinals.put(scan.alloc, ordinal, {});
+                scan.covered_states += 1;
             }
             return .@"continue";
         }
-    };
 
-    const chunk_lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_chunk_kind };
-    const chunk_upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_chunk_kind + 1 };
-    var chunk_scan = ChunkScan{ .alloc = alloc, .txn = txn };
-    defer chunk_scan.deinit();
-    try store.scanWithContext(chunk_lower[0..], chunk_upper[0..], .{}, &chunk_scan, ChunkScan.scanEntry);
-
-    var state_ordinals = std.ArrayListUnmanaged(DocOrdinal).empty;
-    defer state_ordinals.deinit(alloc);
-    try collectStateOrdinalsAlloc(alloc, store, &state_ordinals);
-    if (!manifest_exists and chunk_scan.chunk_count == 0) return;
-    for (state_ordinals.items) |ordinal| {
-        if (!chunk_scan.seen_ordinals.contains(ordinal)) return error.InvalidDocIdentity;
-    }
-
-    const DeletedScan = struct {
-        alloc: Allocator,
-        chunks: *std.AutoHashMapUnmanaged(u32, void),
-
-        fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+        fn visitDeleted(ctx: ?*anyopaque, key: []const u8, _: []const u8) !docstore_mod.DocStore.ScanAction {
             const scan: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
             const chunk_id = internal_keys.parseIdentityVisibilityDeletedChunkKey(key) orelse return .@"continue";
-            if (!scan.chunks.contains(chunk_id)) return error.InvalidDocIdentity;
-            var discard = std.ArrayListUnmanaged(DocOrdinal).empty;
-            defer discard.deinit(scan.alloc);
-            var overflow = false;
-            _ = try appendDeletedChunkOrdinalsFromEncoded(scan.alloc, value, &discard, chunk_id, std.math.maxInt(usize), &overflow);
-            if (overflow) return error.InvalidDocIdentity;
+            const chunk_key = internal_keys.identityVisibilityChunkKey(chunk_id);
+            // visitChunk already compared each attached deleted projection
+            // with its canonical encoding. Check for unattached projections.
+            _ = scan.txn.get(&chunk_key) catch |err| switch (err) {
+                error.NotFound => return error.InvalidDocIdentity,
+                else => return err,
+            };
             return .@"continue";
         }
     };
+
+    var scan: Scan = .{ .alloc = alloc, .txn = txn };
+    const chunk_lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_chunk_kind };
+    const chunk_upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_chunk_kind + 1 };
+    try store.scanWithContext(&chunk_lower, &chunk_upper, .{}, &scan, Scan.visitChunk);
+    if (!manifest_exists and !scan.saw_chunk) return;
+    // Chunk IDs represent disjoint ordinal ranges and decoding rejects
+    // repeated offsets. Every entry names an existing state, so matching
+    // cardinalities proves that no state is missing from visibility.
+    if (scan.covered_states != state_rows) return error.InvalidDocIdentity;
+
     const deleted_lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_deleted_chunk_kind };
     const deleted_upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_visibility_deleted_chunk_kind + 1 };
-    var deleted_scan = DeletedScan{ .alloc = alloc, .chunks = &chunk_scan.seen_chunks };
-    try store.scanWithContext(deleted_lower[0..], deleted_upper[0..], .{}, &deleted_scan, DeletedScan.scanEntry);
+    try store.scanWithContext(&deleted_lower, &deleted_upper, .{}, &scan, Scan.visitDeleted);
 }
 
 pub fn liveDocSetFromStoreAlloc(alloc: Allocator, store: *docstore_mod.DocStore) !doc_set.ResolvedDocSet {
@@ -2062,26 +2050,6 @@ fn collectOrdinalDocRowsAlloc(alloc: Allocator, store: *docstore_mod.DocStore, r
     const lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_to_doc_kind };
     const upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_to_doc_kind + 1 };
     var state = State{ .alloc = alloc, .rows = rows };
-    try store.scanWithContext(lower[0..], upper[0..], .{}, &state, State.scanEntry);
-}
-
-fn collectStateOrdinalsAlloc(alloc: Allocator, store: *docstore_mod.DocStore, ordinals: *std.ArrayListUnmanaged(DocOrdinal)) !void {
-    const State = struct {
-        alloc: Allocator,
-        ordinals: *std.ArrayListUnmanaged(DocOrdinal),
-
-        fn scanEntry(ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
-            _ = try decodeOrdinalState(value);
-            const state: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-            const ordinal = internal_keys.parseIdentityOrdinalKey(key, internal_keys.identity_ordinal_state_kind) orelse return error.InvalidDocIdentity;
-            try state.ordinals.append(state.alloc, ordinal);
-            return .@"continue";
-        }
-    };
-
-    const lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind };
-    const upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind + 1 };
-    var state = State{ .alloc = alloc, .ordinals = ordinals };
     try store.scanWithContext(lower[0..], upper[0..], .{}, &state, State.scanEntry);
 }
 
@@ -4270,6 +4238,29 @@ test "visibility deleted side index removes stale live chunks" {
     var current_live = (try nonVisibleDocSetFromStoreAlloc(alloc, &store, null, 16)) orelse return error.TestUnexpectedResult;
     defer current_live.deinit(alloc);
     try std.testing.expectEqual(@as(?usize, 0), current_live.estimatedCardinality());
+    try validateStoreAlloc(alloc, &store);
+
+    const chunk_key = internal_keys.identityVisibilityChunkKey(0);
+    const saved_chunk = try store.get(alloc, &chunk_key);
+    defer alloc.free(saved_chunk);
+    const empty: VisibilityChunk = .{};
+    const empty_chunk = try empty.encodeAlloc(alloc);
+    defer alloc.free(empty_chunk);
+    try store.put(&chunk_key, empty_chunk);
+    try std.testing.expectError(error.InvalidDocIdentity, validateStoreAlloc(alloc, &store));
+    try store.put(&chunk_key, saved_chunk);
+
+    const oversized_chunk_key = internal_keys.identityVisibilityChunkKey(visibilityChunkId(std.math.maxInt(DocOrdinal)) + 1);
+    try store.put(&oversized_chunk_key, saved_chunk);
+    try std.testing.expectError(error.InvalidDocIdentity, validateStoreAlloc(alloc, &store));
+    try store.delete(&oversized_chunk_key);
+
+    const orphaned_deleted_key = internal_keys.identityVisibilityDeletedChunkKey(1);
+    const empty_deleted = try empty.encodeDeletedOffsetsAlloc(alloc);
+    defer alloc.free(empty_deleted);
+    try store.put(&orphaned_deleted_key, empty_deleted);
+    try std.testing.expectError(error.InvalidDocIdentity, validateStoreAlloc(alloc, &store));
+    try store.delete(&orphaned_deleted_key);
     try validateStoreAlloc(alloc, &store);
 }
 
