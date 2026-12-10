@@ -226,6 +226,43 @@ pub fn decodeDigest(raw: []const u8) !Digest {
     return raw[0..@sizeOf(Digest)].*;
 }
 
+pub const TableStatus = struct {
+    table_id: u64,
+    transition_generation: u64,
+    range_count: u32,
+    pending_groups: []const u64,
+    /// Publication must recheck this digest inside its write transaction.
+    plan: ?Digest,
+
+    pub fn deinit(self: *TableStatus, a: std.mem.Allocator) void {
+        a.free(self.pending_groups);
+        self.* = undefined;
+    }
+};
+
+pub const TablePlan = struct {
+    hash: Sha384,
+
+    pub fn init(authority: placement.Authority, table_id: u64, transition_generation: u64, range_count: u64) TablePlan {
+        var hash = Sha384.init(.{});
+        hash.update("antfly/native-primary-readiness/table/v1\x00");
+        hash.update(&authority.metadata_incarnation);
+        for ([_]u64{ authority.metadata_group_id, table_id, transition_generation, range_count }) |value|
+            hashInt(&hash, u64, value);
+        return .{ .hash = hash };
+    }
+
+    /// Add range groups in numeric order.
+    pub fn add(self: *TablePlan, group: u64, verified: Digest) void {
+        hashInt(&self.hash, u64, group);
+        self.hash.update(&verified);
+    }
+
+    pub fn finish(self: *TablePlan) Digest {
+        return self.hash.finalResult();
+    }
+};
+
 fn hashInt(hash: *Sha384, comptime T: type, value: T) void {
     var encoded: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(T, &encoded, value, .big);

@@ -3285,9 +3285,13 @@ Metadata decoder 290 can commit the verified plan through Raft. At
 application it reads the current range, table, voter assignments and
 enrollments from the same transaction. A stale or incomplete submission
 leaves the recorded readiness unchanged. Metadata snapshots retain the
-verified plan digest. The distributed table workflow still needs to
-collect receipts and use the recorded readiness to admit its serving
-route before enabling writes.
+verified plan digest. After restart, the coordinator can read readiness
+by table ID without retransmitting receipts. Metadata checks the table's
+durable range membership and reports which ranges still need valid
+receipts. The table plan digest is available only when every current
+range has a matching admission. The distributed table workflow still
+needs to collect receipts and recheck the table plan when it admits
+the serving route.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

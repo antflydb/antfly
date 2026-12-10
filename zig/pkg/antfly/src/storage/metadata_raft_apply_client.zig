@@ -1460,6 +1460,11 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.MetadataMutationOutcomeUnknown;
     }
 
+    pub fn nativePrimaryTableReadiness(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table_id: u64) !@import("../metadata/native_primary_readiness.zig").TableStatus {
+        const Status = @import("../metadata/native_primary_readiness.zig").TableStatus;
+        return self.catalogProjection(Status, a, group, .{ .native_primary_table_readiness = table_id });
+    }
+
     pub fn nativePrimaryReadinessControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
         const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_readiness_control = .{ .bytes = bytes, .observe = observe } });
         if (!ok) return error.MetadataMutationOutcomeUnknown;
@@ -2269,6 +2274,7 @@ fn consumerTests() type {
             var reopened = try RaftApplyStore.init(a, .{ .root_dir = path });
             defer reopened.deinit();
             try std.testing.expectError(error.InvalidArgument, reopened.nativePrimaryReadinessControl(group, "{}", false));
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, reopened.nativePrimaryTableReadiness(a, group, 7));
             for ([_]@FieldType(@import("../metadata/api.zig").RaftSnapshotPolicy, "format"){ .ordinary, .unassigned }, 27..) |format, target| {
                 const policy = try reopened.raftSnapshotPolicy(a, group, target);
                 try policy.validate(target);

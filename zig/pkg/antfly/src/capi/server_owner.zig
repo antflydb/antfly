@@ -3179,6 +3179,14 @@ pub fn metadataApplyStoreProjection(
                     handle.store.managedReplicaCohortControl(group_id, input.bytes, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, true);
                 },
+                .native_primary_table_readiness => |table_id| {
+                    var status = handle.store.nativePrimaryTableReadiness(a, group_id, table_id) catch |err| break :blk switch (err) {
+                        error.InvalidNativePrimaryReadiness => .invalid_argument,
+                        else => storageOwnerStatusFromError(err),
+                    };
+                    defer status.deinit(a);
+                    break :blk metadataProjectionJson(alloc, out_json, status);
+                },
                 .native_primary_readiness_control => |input| {
                     handle.store.nativePrimaryReadinessControl(group_id, input.bytes, input.observe) catch |err| break :blk switch (err) {
                         error.InvalidNativePrimaryReadiness, error.InvalidPrimaryKeyPolicyBinding, error.ManagedPrimaryKeyPolicyUnavailable => .invalid_argument,

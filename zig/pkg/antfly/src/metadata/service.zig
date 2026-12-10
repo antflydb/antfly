@@ -5334,6 +5334,13 @@ pub fn reserveManagedCohortFiles(service: anytype, a: std.mem.Allocator, input: 
     return std.json.Stringify.valueAlloc(a, progress, .{});
 }
 
+pub fn nativePrimaryTableReadiness(service: *MetadataService, a: std.mem.Allocator, context: api_operation.RequestContext, table_id: u64) !@import("native_primary_readiness.zig").TableStatus {
+    if (!context.setting_admin) return error.Forbidden;
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    return store.nativePrimaryTableReadiness(a, service.metadata_group_id, table_id);
+}
+
 /// Record verified native storage readiness using the normal metadata Raft
 /// path. Serving and table publication consume a separate admission decision.
 pub fn admitNativePrimary(service: *MetadataService, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("native_primary_readiness.zig").Admission) !void {

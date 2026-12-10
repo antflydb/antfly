@@ -26307,41 +26307,63 @@ pub const RaftApplyStore = struct {
         };
     }
 
-    /// Resolve each authority from the same committed transaction as the file
-    /// journal. The request supplies selectors, never the current reporter or
-    /// storage generation. Only an encrypted primary in initial placement is
-    /// eligible until migration and relocation can transfer field ownership.
     const NativePrimaryAdmissionMode = enum { apply, preflight, observe };
+    const NativePrimaryAuthority = @import("../managed_primary_placement.zig").Authority;
+    const NativePrimaryCut = struct {
+        authority: NativePrimaryAuthority,
+        epoch: u64,
 
-    /// Rebuild the signed plan from one transaction. The range, table, and
-    /// stores are point reads, and the placement cursor visits just this group.
-    fn nativePrimaryPlanTxn(
+        fn read(txn: *docstore.DocStore.Txn, group: u64) !NativePrimaryCut {
+            var buf: [256]u8 = undefined;
+            const cluster = (try stagingGet(txn, try metadataIncarnationKeyForGroup(&buf, group))) orelse
+                return error.InvalidNativePrimaryReadiness;
+            const incarnation = (try decodeMetadataIncarnationRecord(cluster)).incarnation;
+            const revision = (try stagingGet(txn, try catalogRevisionKeyForGroup(&buf, group))) orelse
+                return error.InvalidNativePrimaryReadiness;
+            if (revision.len != 8) return error.InvalidCatalogRecord;
+            const epoch = std.mem.readInt(u64, revision[0..8], .little);
+            if (epoch == 0 or try stagingGet(txn, try reallocationRequestKeyForGroup(&buf, group)) != null)
+                return error.InvalidNativePrimaryReadiness;
+            return .{ .authority = .{ .metadata_group_id = group, .metadata_incarnation = incarnation }, .epoch = epoch };
+        }
+    };
+
+    fn readNativePrimaryRangeTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, data_group: u64) !metadata.RangeRecord {
+        if (!group_ids.isDataGroupId(data_group)) return error.InvalidNativePrimaryReadiness;
+        var buf: [256]u8 = undefined;
+        const raw = (try stagingGet(txn, try rangeKeyForGroup(&buf, group, data_group))) orelse
+            return error.InvalidNativePrimaryReadiness;
+        const range = try decodeRangeRecord(a, raw);
+        errdefer metadata_table_manager.freeRange(a, range);
+        if (range.group_id != data_group) return error.InvalidCatalogRecord;
+        return range;
+    }
+
+    fn nativePrimaryPlanTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, data_group: u64) !native_readiness.Plan {
+        const cut = try NativePrimaryCut.read(txn, group);
+        const range = try readNativePrimaryRangeTxn(a, txn, group, data_group);
+        defer metadata_table_manager.freeRange(a, range);
+        const table = (try self.getTableTxn(a, txn, group, range.table_id)) orelse return error.InvalidNativePrimaryReadiness;
+        defer metadata_table_manager.freeTable(a, table);
+        if ((try self.loadTableTransitionFenceTxn(txn, group, table.table_id)).active())
+            return error.InvalidNativePrimaryReadiness;
+        return self.nativePrimaryRangePlanTxn(a, txn, cut, table, range);
+    }
+
+    /// Rebuild the signed plan. Stores are point reads and the placement
+    /// cursor visits just this range's group.
+    fn nativePrimaryRangePlanTxn(
         self: *RaftApplyStore,
         a: std.mem.Allocator,
         txn: *docstore.DocStore.Txn,
-        group: u64,
-        data_group: u64,
+        cut: NativePrimaryCut,
+        table: metadata.TableRecord,
+        range: metadata.RangeRecord,
     ) !native_readiness.Plan {
+        const group = cut.authority.metadata_group_id;
+        const data_group = range.group_id;
+        if (try managedRangeReservedTxn(txn, group, data_group)) return error.InvalidNativePrimaryReadiness;
         var key_buf: [256]u8 = undefined;
-        const cluster = (try stagingGet(txn, try metadataIncarnationKeyForGroup(&key_buf, group))) orelse
-            return error.InvalidNativePrimaryReadiness;
-        const incarnation = (try decodeMetadataIncarnationRecord(cluster)).incarnation;
-        const revision = (try stagingGet(txn, try catalogRevisionKeyForGroup(&key_buf, group))) orelse
-            return error.InvalidNativePrimaryReadiness;
-        if (revision.len != 8) return error.InvalidCatalogRecord;
-        const epoch = std.mem.readInt(u64, revision[0..8], .little);
-        if (try stagingGet(txn, try reallocationRequestKeyForGroup(&key_buf, group)) != null or
-            try managedRangeReservedTxn(txn, group, data_group)) return error.InvalidNativePrimaryReadiness;
-
-        const raw_range = (try stagingGet(txn, try rangeKeyForGroup(&key_buf, group, data_group))) orelse
-            return error.InvalidNativePrimaryReadiness;
-        var ranges = [_]metadata.RangeRecord{try decodeRangeRecord(a, raw_range)};
-        if (ranges[0].group_id != data_group) return error.InvalidCatalogRecord;
-        var tables = [_]metadata.TableRecord{(try self.getTableTxn(a, txn, group, ranges[0].table_id)) orelse
-            return error.InvalidNativePrimaryReadiness};
-        if ((try self.loadTableTransitionFenceTxn(txn, group, tables[0].table_id)).active())
-            return error.InvalidNativePrimaryReadiness;
-
         var prefix_buf: [160]u8 = undefined;
         const prefix = try std.fmt.bufPrint(&prefix_buf, "{s}{d}:", .{ try placementPrefixForGroup(&key_buf, group), data_group });
         var cursor = try txn.openCursor();
@@ -26366,17 +26388,84 @@ pub const RaftApplyStore = struct {
             try stores.append(a, try decodeStoredHeader(a, raw_store));
         }
 
-        const cut: @import("../api.zig").AdminSnapshot = .{
-            .status = .{ .metadata_group_id = group, .metadata_incarnation = incarnation, .metadata_epoch = epoch, .metrics = .{} },
+        var tables = [_]metadata.TableRecord{table};
+        var ranges = [_]metadata.RangeRecord{range};
+        const snapshot: @import("../api.zig").AdminSnapshot = .{
+            .status = .{ .metadata_group_id = group, .metadata_incarnation = cut.authority.metadata_incarnation, .metadata_epoch = cut.epoch, .metrics = .{} },
             .tables = &tables,
             .ranges = &ranges,
             .stores = stores.items,
             .placement_intents = placements.items,
-            // The durable table fence above covers split and merge admission.
+            // The caller checks the durable table fence for splits and merges.
             .split_transitions = &.{},
             .merge_transitions = &.{},
         };
-        return native_readiness.Plan.fromCatalog(a, .{ .metadata_group_id = group, .metadata_incarnation = incarnation }, &cut, data_group);
+        return native_readiness.Plan.fromCatalog(a, cut.authority, &snapshot, data_group);
+    }
+
+    fn nativePrimaryTableReadinessTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, table_id: u64) !native_readiness.TableStatus {
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_primary_readiness_version);
+        const cut = try NativePrimaryCut.read(txn, group);
+        const table = (try self.getTableTxn(a, txn, group, table_id)) orelse return error.InvalidNativePrimaryReadiness;
+        defer metadata_table_manager.freeTable(a, table);
+        if (table.table_id != table_id or table.storage.primary_key_policy_id == null or table.storage.engine != .local)
+            return error.InvalidNativePrimaryReadiness;
+        const fence = try self.loadTableTransitionFenceTxn(txn, group, table_id);
+        const membership = fence.membership(table_id);
+        if (fence.active() or fence.generation == 0 or membership.count == 0 or
+            membership.count < table.min_ranges or membership.count > topology_protocol.max_initial_ranges)
+            return error.InvalidNativePrimaryReadiness;
+        const ids = self.indexedTableRangeIdsBoundedTxn(a, txn, group, table_id, @intCast(membership.count)) catch |err| switch (err) {
+            error.GenerationPublicationChanged => return error.InvalidDerivedCatalogIndex,
+            else => return err,
+        };
+        defer a.free(ids);
+        if (ids.len != membership.count) return error.InvalidDerivedCatalogIndex;
+        std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+
+        var pending: std.ArrayList(u64) = .empty;
+        errdefer pending.deinit(a);
+        var builder = native_readiness.TablePlan.init(cut.authority, table_id, fence.generation, membership.count);
+        var actual: topology_protocol.RangeMembershipAccumulator = .{};
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const range_alloc = scratch.allocator();
+        for (ids, 0..) |data_group, index| {
+            if (index != 0 and data_group == ids[index - 1]) return error.InvalidDerivedCatalogIndex;
+            const range = try readNativePrimaryRangeTxn(range_alloc, txn, group, data_group);
+            if (range.table_id != table_id) return error.InvalidDerivedCatalogIndex;
+            try actual.add(data_group);
+            var buf: [256]u8 = undefined;
+            const recorded = try stagingGet(txn, try native_readiness.key(&buf, group, data_group));
+            const matches = if (recorded) |raw| blk: {
+                const digest = try native_readiness.decodeDigest(raw);
+                const plan = self.nativePrimaryRangePlanTxn(range_alloc, txn, cut, table, range) catch |err| switch (err) {
+                    error.InvalidNativePrimaryReadiness, error.InvalidPrimaryKeyPolicyBinding, error.ManagedPrimaryKeyPolicyUnavailable, error.DuplicateTopologyNodeId, error.InvalidTopologyNodeId => break :blk false,
+                    else => return err,
+                };
+                if (!std.crypto.timing_safe.eql(native_readiness.Digest, digest, plan.digest)) break :blk false;
+                builder.add(data_group, digest);
+                break :blk true;
+            } else false;
+            if (!matches) try pending.append(a, data_group);
+            _ = scratch.reset(.retain_capacity);
+        }
+        if (!actual.finish(table_id).eql(membership)) return error.InvalidDerivedCatalogIndex;
+        return .{
+            .table_id = table_id,
+            .transition_generation = fence.generation,
+            .range_count = @intCast(ids.len),
+            .plan = if (pending.items.len == 0) builder.finish() else null,
+            .pending_groups = try pending.toOwnedSlice(a),
+        };
+    }
+
+    /// A restarted coordinator needs only the table ID to resume. The status
+    /// comes from one metadata transaction, with no receipts to retransmit.
+    pub fn nativePrimaryTableReadiness(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, table_id: u64) !native_readiness.TableStatus {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        return self.nativePrimaryTableReadinessTxn(a, &txn, group, table_id);
     }
 
     fn admitNativePrimaryTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, bytes: []const u8, mode: NativePrimaryAdmissionMode) !void {
@@ -66584,6 +66673,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     defer source.deinit();
     const group = group_ids.main_metadata_group_id;
     const data_group = 301;
+    const other_group = 42;
     const cluster = "0123456789abcdef0123456789abcdef".*;
     try source.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
     const activation: topology_protocol.Activation = .{ .version = topology_protocol.replication_bootstrap_mldsa87_version, .incarnation = cluster, .member_count = 1, .membership_fingerprint = @splat(7) };
@@ -66628,8 +66718,12 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         .name = "encrypted",
         .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(3) } },
         .desired_replica_count = @intCast(nodes.len),
+        .min_ranges = 2,
     };
-    const range: metadata.RangeRecord = .{ .group_id = data_group, .range_id = 17, .table_id = table.table_id, .start_key = "", .doc_identity_shard_id = data_group, .doc_identity_range_id = 17 };
+    const ranges = [_]metadata.RangeRecord{
+        .{ .group_id = data_group, .range_id = 17, .table_id = table.table_id, .start_key = "", .end_key = "m", .doc_identity_shard_id = data_group, .doc_identity_range_id = 17 },
+        .{ .group_id = other_group, .range_id = 18, .table_id = table.table_id, .start_key = "m", .doc_identity_shard_id = other_group, .doc_identity_range_id = 18 },
+    };
     var intents: [nodes.len]raft_reconciler.PlacementIntent = undefined;
     {
         // Seed the pre-serving catalog an encrypted CREATE workflow would
@@ -66638,8 +66732,11 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         errdefer txn.abort();
         var buf: [256]u8 = undefined;
         try txn.put(try tableKeyForGroup(&buf, group, table.table_id), try encodeTableRecord(a, table));
-        try txn.put(try rangeKeyForGroup(&buf, group, data_group), try encodeRangeRecord(a, range));
-        try source.putTableRangeIndexTxn(&txn, group, table.table_id, data_group);
+        for (ranges) |range| {
+            try txn.put(try rangeKeyForGroup(&buf, group, range.group_id), try encodeRangeRecord(a, range));
+            try source.putTableRangeIndexTxn(&txn, group, table.table_id, range.group_id);
+        }
+        try source.advanceTableTransitionGenerationWithRangeChangesTxn(&txn, group, table.table_id, &.{ data_group, other_group }, &.{});
         var revision: [8]u8 = undefined;
         std.mem.writeInt(u64, &revision, 1, .little);
         try txn.put(try catalogRevisionKeyForGroup(&buf, group), &revision);
@@ -66652,24 +66749,42 @@ test "native primary readiness commits exact enrolled voters through Raft and su
             };
             try txn.put(try placementKeyForGroup(&buf, group, data_group, node), try encodePlacementIntent(a, intent.*));
             try source.writePlacementVersionFenceTxn(&txn, group, data_group, node, intent.record.metadata_version);
+            var other = intent.*;
+            other.record.group_id = other_group;
+            try txn.put(try placementKeyForGroup(&buf, group, other_group, node), try encodePlacementIntent(a, other));
+            try source.writePlacementVersionFenceTxn(&txn, group, other_group, node, other.record.metadata_version);
         }
         try txn.commit();
     }
-    const plan = blk: {
+    const plans = blk: {
         var txn = try source.store.beginReadTxn();
         defer txn.abort();
-        break :blk try source.nativePrimaryPlanTxn(a, &txn, group, data_group);
+        break :blk [_]native_readiness.Plan{
+            try source.nativePrimaryPlanTxn(a, &txn, group, data_group),
+            try source.nativePrimaryPlanTxn(a, &txn, group, other_group),
+        };
     };
-    var receipts: [nodes.len]native_readiness.Receipt = undefined;
-    for (&receipts, nodes, store_ids, roots, &pq_roots) |*receipt, node, store_id, root, *pq| {
-        receipt.* = try plan.signPrepared(node, store_id, root, pq);
+    var receipts: [plans.len][nodes.len]native_readiness.Receipt = undefined;
+    for (plans, &receipts) |plan, *group_receipts| {
+        for (group_receipts, nodes, store_ids, roots, &pq_roots) |*receipt, node, store_id, root, *pq|
+            receipt.* = try plan.signPrepared(node, store_id, root, pq);
     }
-    var admission: native_readiness.Admission = .{ .data_group = data_group, .plan = plan.digest, .receipts = &receipts };
+    var admission: native_readiness.Admission = .{ .data_group = data_group, .plan = plans[0].digest, .receipts = &receipts[0] };
     const valid = try std.json.Stringify.valueAlloc(a, admission, .{});
+    const other_valid = try std.json.Stringify.valueAlloc(a, native_readiness.Admission{
+        .data_group = other_group,
+        .plan = plans[1].digest,
+        .receipts = &receipts[1],
+    }, .{});
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.nativePrimaryReadinessControl(group, valid, false));
     var upgraded = activation;
     upgraded.version = topology_protocol.native_primary_readiness_version;
     try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+
+    const initial = try source.nativePrimaryTableReadiness(a, group, table.table_id);
+    try std.testing.expectEqual(@as(u32, 2), initial.range_count);
+    try std.testing.expectEqualSlices(u64, &.{ other_group, data_group }, initial.pending_groups);
+    try std.testing.expect(initial.plan == null);
 
     const Apply = struct {
         fn command(store: *RaftApplyStore, scratch: std.mem.Allocator, group_id: u64, index: u64, bytes: []const u8) !void {
@@ -66678,7 +66793,7 @@ test "native primary readiness commits exact enrolled voters through Raft and su
             try store.snapshotBuilder().applyBatch(.{ .group_id = group_id, .commit_index = index, .entries_bytes = batch });
         }
     };
-    admission.receipts = receipts[0..2];
+    admission.receipts = receipts[0][0..2];
     const incomplete = try std.json.Stringify.valueAlloc(a, admission, .{});
     try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.nativePrimaryReadinessControl(group, incomplete, false));
     try Apply.command(&source, a, group, 1, incomplete);
@@ -66688,12 +66803,23 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try Apply.command(&source, a, group, 2, valid);
     try Apply.command(&source, a, group, 3, valid);
     try source.nativePrimaryReadinessControl(group, valid, true);
+    const partial = try source.nativePrimaryTableReadiness(a, group, table.table_id);
+    try std.testing.expectEqualSlices(u64, &.{other_group}, partial.pending_groups);
+    try std.testing.expect(partial.plan == null);
+    try Apply.command(&source, a, group, 4, other_valid);
+    const complete = try source.nativePrimaryTableReadiness(a, group, table.table_id);
+    try std.testing.expectEqual(@as(u32, 2), complete.range_count);
+    try std.testing.expectEqual(@as(usize, 0), complete.pending_groups.len);
+    const accepted_plan = complete.plan orelse return error.TestUnexpectedResult;
 
     const image = try source.snapshotBuilder().buildSnapshot(a, group);
     var restored = try RaftApplyStore.init(alloc, .{ .root_dir = restored_path });
     defer restored.deinit();
-    try std.testing.expect(try restored.snapshotBuilder().installSnapshot(a, group, 3, image));
+    try std.testing.expect(try restored.snapshotBuilder().installSnapshot(a, group, 4, image));
     try restored.nativePrimaryReadinessControl(group, valid, true);
+    const recovered = try restored.nativePrimaryTableReadiness(a, group, table.table_id);
+    try std.testing.expectEqualDeep(complete, recovered);
+    try std.testing.expectEqual(accepted_plan, recovered.plan.?);
     {
         var txn = try restored.store.beginWriteTxn();
         errdefer txn.abort();
@@ -66703,8 +66829,19 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         try restored.writePlacementVersionFenceTxn(&txn, group, data_group, nodes[0], intents[0].record.metadata_version);
         try txn.commit();
     }
-    try Apply.command(&restored, a, group, 4, valid);
+    try Apply.command(&restored, a, group, 5, valid);
     try std.testing.expectError(error.InvalidNativePrimaryReadiness, restored.nativePrimaryReadinessControl(group, valid, true));
+    const changed = try restored.nativePrimaryTableReadiness(a, group, table.table_id);
+    try std.testing.expectEqualSlices(u64, &.{data_group}, changed.pending_groups);
+    try std.testing.expect(changed.plan == null);
+    {
+        var txn = try restored.store.beginWriteTxn();
+        errdefer txn.abort();
+        var buf: [256]u8 = undefined;
+        try txn.delete(try tableRangeIndexKey(&buf, group, table.table_id, other_group));
+        try txn.commit();
+    }
+    try std.testing.expectError(error.InvalidDerivedCatalogIndex, restored.nativePrimaryTableReadiness(a, group, table.table_id));
 }
 
 test "metadata raft apply store snapshot key registry covers every durable projection class" {
