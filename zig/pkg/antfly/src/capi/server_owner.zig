@@ -4165,7 +4165,9 @@ pub fn storageOwnerReconcile(
     request: *const kernel_owner_abi.ReconcileRequest,
     out_result: *kernel_owner_abi.ReconcileResult,
 ) callconv(.c) kernel_owner_abi.Status {
-    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const staged = request.version == kernel_owner_abi.staged_reconcile_version;
+    if (staged and (request.repair_controls.activation_allowed == null or request.repair_only != 0)) return .invalid_argument;
+    if (!staged and request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     out_result.* = .{};
     const handle = asHandle(owner) orelse return .invalid_argument;
     _ = storageOwnerTableName(handle, request.table_name) orelse return .invalid_argument;
@@ -4173,7 +4175,7 @@ pub fn storageOwnerReconcile(
     const reconciled = if (request.repair_only != 0)
         local_write.repairStorageKernelOwnerDb(handle.alloc, &handle.db, if (request.target_index_name.slice().len == 0) null else request.target_index_name.slice(), request.advance_index_repair != 0, controls.options()) catch |err| return storageOwnerStatusFromError(err)
     else
-        local_write.reconcileStorageKernelOwnerDb(
+        local_write.reconcileStorageKernelOwnerDbStaged(
             handle.alloc,
             &handle.db,
             request.table_name.slice(),
@@ -4185,6 +4187,7 @@ pub fn storageOwnerReconcile(
             if (asStorageOwnerContext(handle.storage_owner_context)) |context| context.antflyProvider() else null,
             if (asStorageOwnerContext(handle.storage_owner_context)) |context| context.inferenceDefaults() else .{},
             &handle.storage_owner_managed_config,
+            if (staged) controls.options().activation_check else null,
         ) catch |err| return storageOwnerStatusFromError(err);
     if (reconciled.state != .busy) handle.db.enqueueGeneratedArtifactCatalog() catch |err| switch (err) {
         error.NotLeader, error.ResourceLimitExceeded, error.ResourceBudgetExceeded, error.ResourceTemporarilyUnavailable => {},

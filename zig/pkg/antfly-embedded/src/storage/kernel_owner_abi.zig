@@ -1310,6 +1310,10 @@ pub const ReconcileState = enum(u32) {
 
 /// Advance one bounded schema/index/restore desired-state quantum. The target
 /// index is optional; an empty slice reconciles the complete table contract.
+/// A staged request requires a successful publication callback before any
+/// mutation. Older owners reject this request version before inspecting it.
+pub const staged_reconcile_version = abi_version ^ 0x4000_0000;
+
 pub const ReconcileRequest = extern struct {
     version: u32 = abi_version,
     advance_index_repair: u8 = 0,

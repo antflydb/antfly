@@ -25851,19 +25851,19 @@ pub const DB = struct {
 
     /// Borrows the descriptor bytes and pins the source schema and index generations.
     /// The owner pin must outlive this candidate, including its destruction.
-    const PreparedSchemaRehydration = struct {
+    pub const PreparedSchemaRehydration = struct {
         db: *DB,
         schema: db_core.PreparedSchemaMetadata,
         recovery: ?db_core.PreparedRecoveryRelationalState,
         writes: [2]docstore_mod.KVPair,
 
-        fn deinit(candidate: *@This()) void {
+        pub fn deinit(candidate: *@This()) void {
             if (candidate.recovery) |*prepared| prepared.deinit();
             candidate.schema.deinit();
             candidate.db.alloc.free(candidate.writes[1].key);
         }
 
-        fn publish(candidate: *@This(), try_apply: bool) !bool {
+        pub fn publish(candidate: *@This(), try_apply: bool) !bool {
             const db = candidate.db;
             if (try_apply) try db.tryLockApplyForPortableRuntime() else try db.lockApplyForPortableRuntime();
             defer db.core.unlockApply();
@@ -25873,7 +25873,7 @@ pub const DB = struct {
         }
     };
 
-    fn prepareSchemaRehydration(self: *DB, schema_json: []const u8) !PreparedSchemaRehydration {
+    pub fn prepareSchemaRehydration(self: *DB, schema_json: []const u8) !PreparedSchemaRehydration {
         var parsed_schema = try public_table_schema.parseValidatedTableSchema(self.alloc, schema_json);
         defer parsed_schema.deinit(self.alloc);
         const runtime_schema = try public_table_schema.deriveRuntimeTableSchema(self.alloc, parsed_schema);
@@ -146295,16 +146295,32 @@ test "prepared owner schema permits a durable vector write and rejects stale pub
         const initial = "{\"version\":1}";
         try db.setSchemaJson(a, initial);
         try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" });
-        {
-            var candidate = try db.prepareSchemaRehydration(initial);
-            defer candidate.deinit();
-            try db.batch(.{ .writes = &.{.{ .key = "passage", .value = "{\"title\":\"ack\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .write });
-            try std.testing.expect(try candidate.publish(true));
-        }
-        var stale = try db.prepareSchemaRehydration(initial);
-        defer stale.deinit();
-        try db.setSchemaJson(a, "{\"version\":2}");
-        try std.testing.expectError(error.PreparedGenerationChanged, stale.publish(true));
+        const Publication = struct {
+            db: *DB,
+            change_catalog: bool,
+            calls: usize = 0,
+
+            fn enter(ptr: *anyopaque) anyerror!bool {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                self.calls += 1;
+                if (self.change_catalog) {
+                    try self.db.setSchemaJson(std.testing.allocator, "{\"version\":2}");
+                } else {
+                    try self.db.batch(.{ .writes = &.{.{ .key = "passage", .value = "{\"title\":\"ack\",\"_embeddings\":{\"vec\":[0,1]}}" }}, .sync_level = .write });
+                }
+                return true;
+            }
+        };
+        const write = @import("../write.zig");
+        var fence = Publication{ .db = &db, .change_catalog = false };
+        const gate = types.RepairActivationCheck{ .ptr = &fence, .is_current_owner = Publication.enter };
+        const first = try write.reconcileStorageKernelOwnerDbStaged(a, &db, "docs", initial, "", null, false, null, null, .{}, null, gate);
+        try std.testing.expectEqual(.complete, first.state);
+        fence.change_catalog = true;
+        const stale = try write.reconcileStorageKernelOwnerDbStaged(a, &db, "docs", initial, "", null, false, null, null, .{}, null, gate);
+        try std.testing.expectEqual(.busy, stale.state);
+        try std.testing.expectEqual(@as(usize, 2), fence.calls);
+        try std.testing.expectEqual(@as(u32, 2), db.core.schema.?.version);
     }
     var reopened = try DB.open(a, path, options);
     defer reopened.close();
