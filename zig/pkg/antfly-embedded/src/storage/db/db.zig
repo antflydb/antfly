@@ -49988,11 +49988,13 @@ pub const DB = struct {
             }
             return declineDenseSnapshot("request");
         }
+        const admission_started = if (include_profile) platform_time.monotonicNs() else 0;
         lockApplyShared(self);
         var apply_held = true;
         defer if (apply_held) self.core.unlockApplyShared();
         if (!self.beginPublishedDenseSearch()) return declineDenseSnapshot("catalog");
         defer self.endPublishedDenseSearch();
+        const admitted = if (include_profile) platform_time.monotonicNs() else 0;
         // Publication can close admission while this query waits for apply.
         // Recheck under the same fence as the ordinary dense search path.
         try self.enforcePortableRuntimeGate();
@@ -50041,6 +50043,7 @@ pub const DB = struct {
                 else => return err,
             };
             errdefer result.result.deinit();
+            const finalize_started = platform_time.monotonicNs();
             if (snapshot_req.document_authority_mode != .none) {
                 try externalizeSearchResultArtifactIds(alloc, &result.result);
                 self.attachDistributedDocumentAuthorityAtSnapshot(alloc, snapshot_req, &result.result, try captured.documentReadTxn(), schema_view) catch |err| switch (err) {
@@ -50051,6 +50054,9 @@ pub const DB = struct {
                     else => return err,
                 };
             }
+            result.profile.db_access_wait_ns = admitted -| admission_started;
+            result.profile.request_prepare_ns = started -| admitted;
+            result.profile.result_finalize_ns = platform_time.monotonicNs() -| finalize_started;
             result.profile.search_route = if (captured.source.snapshot_native_only) "hbc_snapshot_native" else "hbc_snapshot";
             return .{ .request = snapshot_req, .result = result.result, .dense_profile = result.profile };
         }
