@@ -533,8 +533,9 @@ The deployed hybrid TLS profile uses ECDHE and ML-KEM. ML-KEM and
 ML-DSA both use module lattices. A deployment that needs coverage
 against a future weakness in that construction needs an additional
 algorithm with different assumptions. Keep the existing IETF TLS
-profiles for interoperability and qualify alternatives at boundaries
-where both endpoints can upgrade together.
+profiles for interoperability. Start qualification at the offline backup
+and checkpoint boundary, where Antfly controls the writer and recovery
+reader and can sign once per manifest.
 [IETF hybrid TLS groups](https://www.rfc-editor.org/rfc/rfc10024.html) · [NIST ML-KEM](https://csrc.nist.gov/pubs/fips/203/final) · [NIST ML-DSA](https://csrc.nist.gov/pubs/fips/204/final) · [Soghoian's analysis](https://soghoian.net/blog/internet-needs-new-locks/)
 
 | Boundary | Candidate and rollout |
@@ -554,6 +555,32 @@ require both encapsulated secrets. For a signature policy with that
 goal, require both signatures over the same bound content. Exercise
 decoder upgrades, minimum-algorithm persistence across restore, and
 recovery with historical keys after signer or recipient rotation.
+
+For the first independent-signature profile, use separately controlled
+SLH-DSA and ML-DSA keys to sign the same versioned manifest. Bind the
+deployment or repository identity, the policy generation, both signer
+identities, and the authenticated artifact inventory. Configure recovery
+with an independently trusted minimum policy so a retained, older
+manifest cannot lower the requirement for newly produced backups. A
+valid historical signature remains usable only for archives explicitly
+covered by the historical policy.
+
+Run a recovery drill from a fresh destination using the packaged recovery
+reader and independently provisioned trust roots. Restore a valid backup,
+then repeat with each signature removed, each key substituted, and a
+modified manifest or artifact. Confirm every invalid case fails before
+the restored state is published. Repeat across signer rotation using a
+retained archive and record manifest size, sign and verify cost, and
+end-to-end restore time. The standalone OpenSSL check above qualifies
+the primitive only. A release claim requires the full writer and
+recovery drill.
+
+For recipient encryption, treat FrodoKEM as a diversification candidate
+within lattice cryptography and HQC as the candidate from a separate
+family. Exercise archival recovery and algorithm retirement before
+enabling a public-key recipient profile. Keep algorithm negotiation at
+connection and key-envelope boundaries so these evaluations carry no
+per-page or per-row public-key cost. [FrodoKEM specification draft](https://datatracker.ietf.org/doc/html/draft-longa-cfrg-frodokem-04) · [NIST HQC selection](https://www.nist.gov/news-events/news/2025/03/nist-selects-hqc-fifth-algorithm-post-quantum-encryption)
 
 #### Deployment qualification
 
