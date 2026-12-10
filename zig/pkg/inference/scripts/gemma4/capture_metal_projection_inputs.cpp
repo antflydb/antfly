@@ -13,39 +13,93 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Capture the two inputs to the grouped projection replay with b1b770d90.
+// Capture layer-15 expert operands during prefill or forced-history decode with
+// b1b770d90.
 #include <ggml-backend.h>
+#include <gguf.h>
 #include <llama.h>
 
-#include <array>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace {
-constexpr size_t rows = 896;
+constexpr size_t chunk = 896;
 constexpr size_t topk = 8;
 constexpr size_t width = 2816;
 
 struct Capture {
   std::filesystem::path dir;
+  size_t rows = chunk;
+  bool enabled = true;
   bool ids = false;
   bool hidden = false;
   bool activated = false;
   bool failed = false;
+  bool head = false;
+  bool gate_up = false;
+  bool down = false;
+  bool router = false;
 };
 
 bool collect(ggml_tensor *tensor, bool ask, void *user_data) {
   auto &capture = *static_cast<Capture *>(user_data);
+  if (!capture.enabled)
+    return false;
+  const auto rows = capture.rows;
   const char *name = ggml_get_name(tensor);
   const bool ids = std::strcmp(name, "ffn_moe_topk-15") == 0;
   const bool hidden = std::strcmp(name, "ffn_norm_2-15") == 0;
   const bool activated = std::strcmp(name, "ffn_moe_geglu-15") == 0;
-  if (ask || !(ids || hidden || activated))
-    return ids || hidden || activated;
+  const bool head =
+      rows == 1 && tensor->op == GGML_OP_MUL_MAT && tensor->src[0] &&
+      std::strcmp(ggml_get_name(tensor->src[0]), "token_embd.weight") == 0;
+  const char *weights = tensor->src[0] ? ggml_get_name(tensor->src[0]) : "";
+  const bool indexed = rows == 1 && tensor->op == GGML_OP_MUL_MAT_ID;
+  const bool gate_up =
+      indexed && std::strcmp(weights, "blk.15.ffn_gate_up_exps.weight") == 0;
+  const bool down =
+      indexed && std::strcmp(weights, "blk.15.ffn_down_exps.weight") == 0;
+  const bool router = rows == 1 && tensor->op == GGML_OP_MUL_MAT &&
+                      std::strcmp(weights, "blk.15.ffn_gate_inp.weight") == 0;
+  const bool wanted =
+      ids || hidden || activated || head || gate_up || down || router;
+  if (ask || !wanted)
+    return wanted;
+  if (head || gate_up || down || router) {
+    const auto *value = (head || router) ? tensor->src[1] : tensor;
+    const size_t count =
+        (head || router) ? width : topk * (gate_up ? 1408 : width);
+    if (!value || value->type != GGML_TYPE_F32 ||
+        ggml_nelements(value) != int64_t(count) || !ggml_is_contiguous(value)) {
+      capture.failed = true;
+      return false;
+    }
+    std::vector<float> data(count);
+    ggml_backend_tensor_get(value, data.data(), 0, count * sizeof(float));
+    const char *file = head      ? "reference-head-input.f32"
+                       : router  ? "reference-router-input.f32"
+                       : gate_up ? "reference-gate-up.f32"
+                                 : "reference-down.f32";
+    std::ofstream out(capture.dir / file, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(data.data()),
+              count * sizeof(float));
+    out.close();
+    if (head)
+      capture.head = out.good();
+    else if (router)
+      capture.router = out.good();
+    else if (gate_up)
+      capture.gate_up = out.good();
+    else
+      capture.down = out.good();
+    return out.good();
+  }
   const size_t values = ids ? topk : (activated ? 704u : width);
   const size_t row_bytes = values * sizeof(float);
   const size_t lanes = activated ? topk : 1u;
@@ -81,19 +135,65 @@ bool collect(ggml_tensor *tensor, bool ask, void *user_data) {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc != 4) {
+  // The optional history ends with the forced token whose one-row expert
+  // inputs we capture. All preceding tokens only populate the KV cache.
+  if (argc != 4 && argc != 5) {
     std::fprintf(stderr,
-                 "usage: %s MODEL.gguf FIRST_896_TOKENS.i32 OUTPUT_DIR\n",
+                 "usage: %s MODEL.gguf PROMPT.i32 OUTPUT_DIR [HISTORY.i32]\n",
                  argv[0]);
     return 2;
   }
-  std::array<llama_token, rows> tokens{};
-  std::ifstream prompt(argv[2], std::ios::binary);
-  if (!prompt.read(reinterpret_cast<char *>(tokens.data()), sizeof(tokens)) ||
-      prompt.peek() != std::char_traits<char>::eof())
+  const bool decode = argc == 5;
+  std::vector<llama_token> tokens;
+  auto append = [&](const char *path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = file.tellg();
+    if (size <= 0 || size % sizeof(llama_token) != 0 ||
+        size_t(size) / sizeof(llama_token) >
+            size_t(std::numeric_limits<int32_t>::max()) - tokens.size())
+      return false;
+    const size_t start = tokens.size();
+    tokens.resize(start + size_t(size) / sizeof(llama_token));
+    file.seekg(0);
+    return bool(
+        file.read(reinterpret_cast<char *>(tokens.data() + start), size));
+  };
+  if (!append(argv[2]))
     return 2;
-  Capture capture{argv[3]};
+  const size_t prompt_size = tokens.size();
+  if (decode ? !append(argv[4]) : prompt_size != chunk)
+    return 2;
+  Capture capture{argv[3], decode ? 1u : chunk, !decode};
   std::filesystem::create_directories(capture.dir);
+  if (decode) {
+    gguf_init_params params{};
+    params.no_alloc = true;
+    auto *meta = gguf_init_from_file(argv[1], params);
+    if (!meta)
+      return 1;
+    std::ofstream offsets(capture.dir / "weight-offsets.tsv");
+    for (auto name :
+         {"blk.15.ffn_gate_up_exps.weight", "blk.15.ffn_down_exps.weight",
+          "token_embd.weight", "blk.15.ffn_gate_inp.weight"}) {
+      const auto idx = gguf_find_tensor(meta, name);
+      const auto type = std::strcmp(name, "token_embd.weight") == 0
+                            ? GGML_TYPE_Q6_K
+                        : std::strcmp(name, "blk.15.ffn_gate_inp.weight") == 0
+                            ? GGML_TYPE_F32
+                            : GGML_TYPE_Q4_0;
+      if (idx < 0 || gguf_get_tensor_type(meta, idx) != type) {
+        gguf_free(meta);
+        return 1;
+      }
+      offsets << name << '\t'
+              << gguf_get_data_offset(meta) + gguf_get_tensor_offset(meta, idx)
+              << '\n';
+    }
+    gguf_free(meta);
+    offsets.close();
+    if (!offsets.good())
+      return 1;
+  }
   ggml_backend_load_all();
   llama_backend_init();
   auto mp = llama_model_default_params();
@@ -102,23 +202,43 @@ int main(int argc, char **argv) {
   if (!model)
     return 1;
   auto cp = llama_context_default_params();
-  cp.n_ctx = 1024;
-  cp.n_batch = cp.n_ubatch = rows;
+  cp.n_ctx = uint32_t(std::max(size_t(1024), tokens.size()));
+  cp.n_batch = cp.n_ubatch = chunk;
   cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
   cp.cb_eval = collect;
   cp.cb_eval_user_data = &capture;
   auto *ctx = llama_init_from_model(model, cp);
   bool ok = false;
   if (ctx) {
-    auto batch = llama_batch_get_one(tokens.data(), tokens.size());
-    ok = llama_decode(ctx, batch) == 0;
+    ok = true;
+    if (decode) {
+      for (size_t offset = 0; ok && offset < prompt_size; offset += chunk) {
+        auto batch =
+            llama_batch_get_one(tokens.data() + offset,
+                                int32_t(std::min(chunk, prompt_size - offset)));
+        ok = llama_decode(ctx, batch) == 0;
+      }
+      for (size_t i = prompt_size; ok && i + 1 < tokens.size(); ++i) {
+        auto batch = llama_batch_get_one(tokens.data() + i, 1);
+        ok = llama_decode(ctx, batch) == 0;
+      }
+      llama_synchronize(ctx);
+      capture.enabled = true;
+    }
+    if (ok) {
+      auto batch = llama_batch_get_one(decode ? &tokens.back() : tokens.data(),
+                                       int32_t(capture.rows));
+      ok = llama_decode(ctx, batch) == 0;
+    }
     llama_synchronize(ctx);
     llama_free(ctx);
   }
   llama_model_free(model);
   llama_backend_free();
   return ok && !capture.failed && capture.ids && capture.hidden &&
-                 capture.activated
+                 capture.activated &&
+                 (!decode || (capture.head && capture.gate_up && capture.down &&
+                              capture.router))
              ? 0
              : 1;
 }

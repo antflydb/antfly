@@ -8906,13 +8906,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    const uint2 pair = short_rows[tg.y];\n"
            "    project_q4_indexed_row(input, weight, output, p, pair.x, p.reserved ? routes[pair.x] / p.reserved : pair.x, pair.y, lane, sgitg, tg);\n"
            "}\n"
-           // tile-codegen:end quant_metal.gemv_q1_0.0 family
-           // Exact Gemma4 26B-A4B decode shapes. Keeping the route count,
-           // dimensions, row strides, and shared-input rule compile-time
-           // constant removes the dynamic address arithmetic from the two
-           // bandwidth-dominant MUL_MV_ID dispatches. These kernels are
-           // selected only by the high-memory A4B feature gate and retain the
-           // generic kernel as an immediate rollback.
+           "\n"
            "template<uint ROW_BLOCKS, uint OUT_DIM, bool PerRouteInput> __attribute__((always_inline)) inline void antfly_q4_0_a4b_projection_impl(device const float *input, device const uchar *weight, device float *output, device const uint *expert_ids, constant antfly_metal_linear_id_params &p, ushort lane, ushort sgitg, uint3 tg, uint groups) {\n"
            "    const uint NR0 = 4u; const uint NQ = 16u; const uint NW = 32u; const uint EXPERTS = 128u; uint first_o = (tg.x * groups + uint(sgitg)) * NR0; uint route = tg.y; if (route >= 8u || lane >= NW) return; uint expert = expert_ids[route];\n"
            "    if (expert >= EXPERTS) { if (lane == 0u) { uint idx = route * OUT_DIM + first_o; ANTFLY_FOR_UNROLL (uint row = 0u; row < NR0; ++row) output[idx + row] = 0.0f; } return; }\n"
@@ -8920,6 +8914,7 @@ static NSString *antfly_metal_shader_source(void) {
            "    for (uint b = ix; b < ROW_BLOCKS; b += NQ) { float yl[16]; float sumy = 0.0f; uint in_off = (PerRouteInput ? route * ROW_BLOCKS * 32u : 0u) + b * 32u + il; ANTFLY_FOR_UNROLL (uint i = 0u; i < 8u; i += 2u) { float x0 = input[in_off + i]; float x1 = input[in_off + i + 1u]; float x16 = input[in_off + 16u + i]; float x17 = input[in_off + 16u + i + 1u]; sumy += x0 + x1 + x16 + x17; yl[i] = x0; yl[i + 1u] = x1 / 256.0f; yl[i + 8u] = x16 / 16.0f; yl[i + 9u] = x17 / 4096.0f; } ANTFLY_FOR_UNROLL (uint row = 0u; row < NR0; ++row) { uint off = (expert_row + first_o + row) * (ROW_BLOCKS * 18u) + b * 18u; ushort bits = (ushort(weight[off + 1u]) << 8) | ushort(weight[off]); float d = float(as_type<half>(bits)); const device ushort *qs = reinterpret_cast<const device ushort *>(weight + off + 2u) + (il >> 1); float qacc[4] = {0.0f, 0.0f, 0.0f, 0.0f}; ANTFLY_FOR_UNROLL (uint i = 0u; i < 8u; i += 2u) { uint packed = uint(qs[i >> 1]); qacc[0] += yl[i] * float(packed & 0x000Fu); qacc[1] += yl[i + 1u] * float(packed & 0x0F00u); qacc[2] += yl[i + 8u] * float(packed & 0x00F0u); qacc[3] += yl[i + 9u] * float(packed & 0xF000u); } acc[row] += d * (qacc[0] + qacc[1] + qacc[2] + qacc[3] - 8.0f * sumy); } }\n"
            "    ANTFLY_FOR_UNROLL (uint row = 0u; row < NR0; ++row) acc[row] = simd_sum(acc[row]); if (lane == 0u) { uint idx = route * OUT_DIM + first_o; ANTFLY_FOR_UNROLL (uint row = 0u; row < NR0; ++row) output[idx + row] = acc[row]; }\n"
            "}\n"
+           // tile-codegen:end quant_metal.gemv_q1_0.0 family
            // tile-codegen:begin quant_metal.gemv_q1_0.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            ANTFLY_MSL_ABI_QUANT_EXPERT_SIMD_GROUPS(antfly_q4_0_linear_id_a4b_gate_up) "\n"
            "    antfly_q4_0_a4b_projection_impl<88u, 1408u, false>(input, weight, output, expert_ids, p, lane, sgitg, tg, groups);\n"
@@ -13324,6 +13319,18 @@ static NSString *antfly_metal_shader_source(void) {
            "    if (gid >= p.out_dim) return; antfly_dense_scalar(input, weight, bias, output, p.in_dim, p.out_dim, 0u, gid);\n"
            "}\n"
            "kernel void antfly_apply_linear_1x_reduce(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant antfly_metal_apply_linear_params &p [[buffer(4)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "#ifdef ANTFLY_F32_VECTOR_DOT_2816_128\n"
+           "    if (p.in_dim == 2816u && p.out_dim == 128u) {\n"
+           "        if (group >= 128u) return;\n"
+           "        device const packed_float4 *x = reinterpret_cast<device const packed_float4 *>(input);\n"
+           "        device const packed_float4 *w = reinterpret_cast<device const packed_float4 *>(weight + group * 2816u);\n"
+           "        float acc = lane == 0u ? bias[group] : 0.0f;\n"
+           "        for (uint i = lane; i < 704u; i += 32u) acc += dot(float4(x[i]), float4(w[i]));\n"
+           "        float total = simd_sum(acc);\n"
+           "        if (lane == 0u) output[group] = total;\n"
+           "        return;\n"
+           "    }\n"
+           "#endif\n"
            "    if (group >= p.out_dim) return; threadgroup float partials[32]; antfly_dense_reduce(input, weight, bias, output, partials, p.in_dim, p.out_dim, 0u, group, lane);\n"
            "}\n"
            // tile-codegen:end quant_metal.dense_f32_1x family
@@ -27713,6 +27720,10 @@ static id<MTLLibrary> antfly_metal_make_library(id<MTLDevice> device, BOOL preci
         if (options.mathMode != MTLMathModeSafe) return nil;
     }
     NSMutableDictionary<NSString *, NSObject *> *macros = [NSMutableDictionary dictionary];
+    if (!precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_F32_VECTOR_DOT_2816_128",
+        false)) {
+        macros[@"ANTFLY_F32_VECTOR_DOT_2816_128"] = @1;
+    }
     if (!precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_F32_PROJECTION_16X32_SIMDGROUP",
         [device.name isEqualToString:@"Apple M4 Max"])) {
         macros[@"ANTFLY_F32_PROJECTION_16X32_SIMDGROUP"] = @1;
