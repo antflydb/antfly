@@ -24,6 +24,7 @@ const signing = local.storage_db_root_signing_identity;
 const Sha384 = std.crypto.hash.sha2.Sha384;
 const Base64 = std.base64.standard_no_pad;
 const proof_context = "antfly/native-primary-readiness/receipt/v1";
+const mount_context = "antfly/native-primary-readiness/mount/v1";
 pub const Digest = [Sha384.digest_length]u8;
 
 const Member = struct {
@@ -105,11 +106,20 @@ pub const Plan = struct {
 
     /// Receipts are minted only after the three owners have become durable.
     pub fn signPrepared(self: *const Plan, node_id: u64, store_id: u64, root: signing.State, pq: *const signing.PqIdentity) !Receipt {
+        return self.signProof(node_id, store_id, root, pq, null);
+    }
+
+    pub fn signMounted(self: *const Plan, node_id: u64, store_id: u64, root: signing.State, pq: *const signing.PqIdentity, binding: MountBinding) !Receipt {
+        try self.validateMount(binding);
+        return self.signProof(node_id, store_id, root, pq, binding);
+    }
+
+    fn signProof(self: *const Plan, node_id: u64, store_id: u64, root: signing.State, pq: *const signing.PqIdentity, mount: ?MountBinding) !Receipt {
         const member = self.memberForNode(node_id) orelse return error.InvalidNativePrimaryReadiness;
         if (store_id != member.store_id or root.root_incarnation != member.root_incarnation or pq.root_incarnation != member.root_incarnation or
             !std.crypto.timing_safe.eql([32]u8, root.public_key, member.public_key)) return error.InvalidNativePrimaryReadiness;
-        const msg = self.message(node_id, pq.key_id);
-        const raw = try pq.sign(&msg, proof_context);
+        const msg = self.message(node_id, pq.key_id, mount);
+        const raw = try pq.sign(&msg, if (mount == null) proof_context else mount_context);
         var receipt: Receipt = .{
             .node_id = node_id,
             .pq_key_id = pq.key_id,
@@ -124,13 +134,30 @@ pub const Plan = struct {
     /// plan and its enrollments. The caller can retain the returned plan digest
     /// with its activation decision. Receipt order is immaterial.
     pub fn verifyAll(self: *const Plan, a: std.mem.Allocator, reader: anytype, receipts: []const Receipt) !Digest {
+        return self.verifyRoster(a, reader, receipts, null);
+    }
+
+    pub fn verifyMounted(self: *const Plan, a: std.mem.Allocator, reader: anytype, proof: MountedRange) !MountPosition {
+        if (!std.crypto.timing_safe.eql(Digest, self.digest, proof.plan)) return error.InvalidNativePrimaryReadiness;
+        try self.validateMount(proof.binding);
+        _ = try self.verifyRoster(a, reader, proof.receipts, proof.binding);
+        return proof.binding.position;
+    }
+
+    fn validateMount(self: *const Plan, binding: MountBinding) !void {
+        if (std.mem.allEqual(u8, &binding.nonce, 0) or binding.position.term == 0 or binding.position.index == 0 or
+            self.memberForNode(binding.position.leader_id) == null)
+            return error.InvalidNativePrimaryReadiness;
+    }
+
+    fn verifyRoster(self: *const Plan, a: std.mem.Allocator, reader: anytype, receipts: []const Receipt, mount: ?MountBinding) !Digest {
         if (receipts.len != self.members.len) return error.InvalidNativePrimaryReadiness;
         for (receipts, 0..) |*receipt, index| {
             for (receipts[0..index]) |*previous| {
                 if (previous.node_id == receipt.node_id) return error.InvalidNativePrimaryReadiness;
             }
             const member = self.memberForNode(receipt.node_id) orelse return error.InvalidNativePrimaryReadiness;
-            try self.verifyMember(a, reader, member, receipt);
+            try self.verifyMember(a, reader, member, receipt, mount);
         }
         return self.digest;
     }
@@ -142,7 +169,7 @@ pub const Plan = struct {
         return null;
     }
 
-    fn verifyMember(self: *const Plan, a: std.mem.Allocator, reader: anytype, member: *const Member, receipt: *const Receipt) !void {
+    fn verifyMember(self: *const Plan, a: std.mem.Allocator, reader: anytype, member: *const Member, receipt: *const Receipt, mount: ?MountBinding) !void {
         const group = self.authority.metadata_group_id;
         var buf: [256]u8 = undefined;
         const raw = reader.get(try enrollment.key(&buf, group, member.store_id, member.root_incarnation)) catch |err| switch (err) {
@@ -166,17 +193,23 @@ pub const Plan = struct {
         if (!std.crypto.timing_safe.eql([32]u8, receipt.pq_key_id, signing.pqKeyId(verifier))) return error.InvalidNativePrimaryReadiness;
         var signature: signing.PqSignature = undefined;
         Base64.Decoder.decode(&signature, &receipt.mldsa87) catch return error.InvalidNativePrimaryReadiness;
-        const msg = self.message(receipt.node_id, receipt.pq_key_id);
+        const msg = self.message(receipt.node_id, receipt.pq_key_id, mount);
         signing.verify(member.public_key, &msg, receipt.ed25519) catch return error.InvalidNativePrimaryReadiness;
-        signing.verifyPq(verifier, &msg, proof_context, &signature) catch return error.InvalidNativePrimaryReadiness;
+        signing.verifyPq(verifier, &msg, if (mount == null) proof_context else mount_context, &signature) catch return error.InvalidNativePrimaryReadiness;
     }
 
-    fn message(self: *const Plan, node_id: u64, pq_key_id: [32]u8) Digest {
+    fn message(self: *const Plan, node_id: u64, pq_key_id: [32]u8, mount: ?MountBinding) Digest {
         var hash = Sha384.init(.{});
-        hash.update(proof_context ++ "\x00");
+        hash.update(if (mount == null) proof_context ++ "\x00" else mount_context ++ "\x00");
         hash.update(&self.digest);
         hashInt(&hash, u64, node_id);
         hash.update(&pq_key_id);
+        if (mount) |binding| {
+            hash.update(&binding.nonce);
+            hashInt(&hash, u64, binding.position.leader_id);
+            hashInt(&hash, u64, binding.position.term);
+            hashInt(&hash, u64, binding.position.index);
+        }
         return hash.finalResult();
     }
 };
@@ -201,6 +234,46 @@ pub const PreparePort = struct {
     ptr: *anyopaque,
     prepare: *const fn (*anyopaque, std.mem.Allocator, PrepareRequest, local.api_operation.RequestContext) anyerror!Receipt,
 };
+
+pub const MountPosition = struct {
+    leader_id: u64,
+    term: u64,
+    index: u64,
+};
+
+pub const MountBinding = struct {
+    nonce: [32]u8,
+    position: MountPosition,
+};
+
+pub const MountRequest = struct {
+    placement: PrepareRequest,
+    nonce: [32]u8,
+
+    pub fn validate(self: MountRequest) !void {
+        try self.placement.validate();
+        if (std.mem.allEqual(u8, &self.nonce, 0)) return error.InvalidNativePrimaryReadiness;
+    }
+};
+
+pub const MountReceipt = struct {
+    position: MountPosition,
+    proof: Receipt,
+};
+
+pub const MountPort = struct {
+    ptr: *anyopaque,
+    attest: *const fn (*anyopaque, std.mem.Allocator, MountRequest, local.api_operation.RequestContext) anyerror!MountReceipt,
+};
+
+pub const MountedRange = struct {
+    data_group: u64,
+    plan: Digest,
+    binding: MountBinding,
+    receipts: []const Receipt,
+};
+
+pub const max_mount_request_bytes = 2 * max_prepare_request_bytes;
 
 pub const Receipt = struct {
     node_id: u64,

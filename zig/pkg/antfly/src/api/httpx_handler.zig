@@ -2004,6 +2004,11 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(internal_routes.native_primary_prepare, prepare_limit, httpx.Handler.bind(self, internalNativePrimaryPrepare))
         else
             try server.post(internal_routes.native_primary_prepare, httpx.Handler.bind(self, internalNativePrimaryPrepare));
+        const mount_limit = @import("../metadata/native_primary_readiness.zig").max_mount_request_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_mount, mount_limit, httpx.Handler.bind(self, internalNativePrimaryMount))
+        else
+            try server.post(internal_routes.native_primary_mount, httpx.Handler.bind(self, internalNativePrimaryMount));
         const offer_limit = @import("../metadata/managed_table_file.zig").max_offer_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.managed_file_offer, offer_limit, httpx.Handler.bind(self, internalManagedFileOffer))
@@ -4890,6 +4895,31 @@ pub const AntflyApiHandler = struct {
         const receipt = port.prepare(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
             error.InvalidNativePrimaryReadiness, error.InvalidPrimaryKeyPolicyBinding, error.StoreRootEnrollmentChanged, error.InvalidReplicaState => return textResponse(ctx, 409, @errorName(err)),
             error.MetadataUnavailable, error.BackendRuntimeUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(receipt);
+    }
+
+    fn internalNativePrimaryMount(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../metadata/native_primary_readiness.zig");
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_primary_mount orelse return textResponse(ctx, 503, "native primary mount proof unavailable");
+        @import("../request_deadline.zig").tighten(ctx, wire.prepare_timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary mount request required");
+        if (body.len > wire.max_mount_request_bytes) return textResponse(ctx, 413, "native primary mount request exceeds byte limit");
+        const parsed = std.json.parseFromSlice(wire.MountRequest, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native primary mount request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary mount request");
+        const receipt = port.attest(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
         };
         return ctx.json(receipt);
@@ -29381,6 +29411,54 @@ test "native primary preparation requires an authenticated internal request" {
         }
     }
     try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+}
+
+test "native primary mount proof requires a service credential and a challenge" {
+    const a = std.testing.allocator;
+    const wire = @import("../metadata/native_primary_readiness.zig");
+    const Fixture = struct {
+        calls: usize = 0,
+        fn attest(ptr: *anyopaque, _: std.mem.Allocator, request: wire.MountRequest, _: operation_contract.RequestContext) !wire.MountReceipt {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return .{
+                .position = .{ .leader_id = request.placement.node_id, .term = 1, .index = 1 },
+                .proof = .{ .node_id = request.placement.node_id, .pq_key_id = @splat(1), .ed25519 = @splat(2), .mldsa87 = @splat('A') },
+            };
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    const issuer = "native-mount-test";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = issuer,
+        .internal_service_accept_legacy_unauthenticated = true,
+        .native_primary_mount = .{ .ptr = &fixture, .attest = Fixture.attest },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = issuer }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+    const path = internal_routes.native_primary_mount;
+    try std.testing.expect(requiresInternalServicePrincipal(path));
+    for ([_]u16{ 401, 400, 200 }, 0..) |status, index| {
+        const body = try std.json.Stringify.valueAlloc(a, wire.MountRequest{
+            .placement = .{ .data_group = 33, .node_id = 4, .store_id = 7, .plan = @splat(9) },
+            .nonce = @splat(if (index == 1) 0 else 7),
+        }, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ path);
+        defer request.deinit();
+        request.body = body;
+        if (index != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var result = try handler.internalNativePrimaryMount(&ctx);
+        defer result.deinit();
+        try std.testing.expectEqual(status, result.status.code);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }
 
 test "managed cohort attestation requires a service credential" {

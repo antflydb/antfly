@@ -5370,6 +5370,8 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     defer a.free(root);
     var identity = try @import("antfly_local_sources").storage_db_root_signing_identity.loadOrCreate(a, io, root);
     defer std.crypto.secureZero(u8, &identity.seed);
+    var pq = try @import("antfly_local_sources").storage_db_root_signing_identity.preparePqIdentity(a, io, root);
+    defer std.crypto.secureZero(u8, &pq.seed);
     const group = 31;
     const authority: replica.Authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') };
     var stores = [_]antfly.metadata.table_manager.StoreRecord{.{
@@ -5377,6 +5379,7 @@ test "native primary startup sweep mounts only a locally prepared admitted range
         .node_id = 4,
         .replica_root_incarnation = identity.root_incarnation,
         .replica_root_public_key = identity.public_key,
+        .api_url = "https://store.test",
     }};
     var placements = [_]antfly.raft.reconciler.PlacementIntent{.{
         .record = .{ .group_id = group, .replica_id = 1, .local_node_id = 4, .bootstrap_mode = .empty, .metadata_version = 1 },
@@ -5460,7 +5463,46 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     try sweep.run(&ranges, cfg, authority, source, 16 * 1024 * 1024, .{});
     try std.testing.expectEqual(@as(usize, 2), fixture.reads);
     try std.testing.expectEqual(@as(usize, 1), ranges.native_mounts.count());
-    try ranges.runRound(true);
+    var request: readiness.MountRequest = .{
+        .placement = .{ .data_group = group, .node_id = node.node_id, .store_id = node.store_id, .plan = plan.digest },
+        .nonce = @splat(7),
+    };
+    try std.testing.expectError(error.ReadUnavailable, ranges.attestNativeMount(node, authority, a, request));
+    const host = ranges.native_mounts.get(group).?.host;
+    try host.raft.host.campaignGroup(group);
+    for (0..16) |_| try ranges.runRound(true);
+    const observation = try ranges.attestNativeMount(node, authority, a, request);
+    try std.testing.expectEqual(node.node_id, observation.position.leader_id);
+    try std.testing.expectEqual(node.node_id, observation.proof.node_id);
+    try std.testing.expect(observation.position.term != 0 and observation.position.index != 0);
+    const http = @import("../raft/transport/http_common.zig");
+    const Executor = struct {
+        ranges: *ManagedRaftRanges,
+        node: replica.Node,
+        calls: usize = 0,
+        fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, outgoing: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("https://store.test" ++ @import("../internal/routes.zig").native_primary_mount, outgoing.uri);
+            try std.testing.expect(outgoing.header(@import("../api/internal_service_auth.zig").header_name) != null);
+            const parsed = try std.json.parseFromSlice(readiness.MountRequest, allocator, outgoing.body, .{});
+            defer parsed.deinit();
+            const proof = try self.ranges.attestNativeMount(self.node, authority, allocator, parsed.value);
+            self.calls += 1;
+            return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(allocator, proof, .{}) };
+        }
+    };
+    var executor: Executor = .{ .ranges = &ranges, .node = node };
+    const collected = try @import("../metadata/native_primary_coordinator.zig").collectMountedRange(a, .{}, .{
+        .executor = .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } },
+        .secret = "0123456789abcdef0123456789abcdef",
+        .issuer = "native-mount",
+    }, authority, &cut, group, request.nonce);
+    defer a.free(collected.receipts);
+    try std.testing.expectEqual(@as(usize, 1), executor.calls);
+    try std.testing.expectEqual(observation.position, collected.binding.position);
+    try std.testing.expectEqual(plan.digest, collected.plan);
+    request.placement.plan[0] ^= 1;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, ranges.attestNativeMount(node, authority, a, request));
 }
 
 test "native primary preparation rejects invalid selectors before reading the catalog" {
@@ -5622,6 +5664,41 @@ pub const ManagedRaftRanges = struct {
         defer self.mutex.unlock(self.io);
         const mount = self.native_mounts.get(group) orelse return null;
         return mount.host.replica.nativePlanDigest();
+    }
+
+    fn attestNativeMount(self: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, authority: @import("managed_replica.zig").Authority, a: std.mem.Allocator, request: @import("../metadata/native_primary_readiness.zig").MountRequest) !@import("../metadata/native_primary_readiness.zig").MountReceipt {
+        const readiness = @import("../metadata/native_primary_readiness.zig");
+        try request.validate();
+        if (request.placement.node_id != node.node_id or request.placement.store_id != node.store_id)
+            return error.InvalidNativePrimaryReadiness;
+        const group = request.placement.data_group;
+        const sample = observed: {
+            if (!self.mutex.tryLock()) return error.ReadUnavailable;
+            defer self.mutex.unlock(self.io);
+            const mount = self.native_mounts.get(group) orelse return error.StorageOwnerAdmissionPending;
+            if (!std.meta.eql(mount.host.replica.placement.authority, authority)) return error.InvalidNativePrimaryReadiness;
+            const plan = mount.host.replica.nativePlanDigest() orelse return error.InvalidNativePrimaryReadiness;
+            if (!std.crypto.timing_safe.eql(readiness.Digest, plan, request.placement.plan))
+                return error.InvalidNativePrimaryReadiness;
+            const status = mount.host.raft.host.raftStatus(group) orelse return error.ReadUnavailable;
+            const leader = status.soft.leader_id orelse return error.ReadUnavailable;
+            const expected: @TypeOf(status.soft.role) = if (leader == node.node_id) .leader else .follower;
+            const term = status.hard.current_term;
+            const index = status.hard.commit_index;
+            const voters = mount.host.replica.voterIds() orelse return error.InvalidNativePrimaryReadiness;
+            const conf = status.conf_state;
+            if (leader == 0 or status.soft.role != expected or term == 0 or index == 0 or
+                std.mem.indexOfScalar(u64, voters, leader) == null or !std.mem.eql(u64, conf.voters, voters) or
+                conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0)
+                return error.ReadUnavailable;
+            const wal = &mount.host.replica.wal;
+            if (!try wal.ensureDurablyAppliedThrough(term, index) or try wal.store.storage().term(index) != term)
+                return error.ReadUnavailable;
+            break :observed .{ .owner = &mount.host.replica, .position = readiness.MountPosition{ .leader_id = leader, .term = term, .index = index } };
+        };
+        // A native mount's plan is immutable. Shutdown drains the request
+        // before closing the controlled host, so signing can run unlocked.
+        return sample.owner.signNativeMount(a, self.io, node, request, sample.position);
     }
 
     /// The native control lane serializes mounts. Opening and registering a
@@ -10972,6 +11049,17 @@ pub const DataServer = struct {
         });
     }
 
+    fn nativePrimaryMountOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../metadata/native_primary_readiness.zig").MountRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").MountReceipt {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try request.validate();
+        try context.ensureActive();
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        const setup = try self.managedReplicaSetup();
+        const receipt = try ranges.attestNativeMount(setup.node, setup.authority, a, request);
+        try context.ensureActive();
+        return receipt;
+    }
+
     fn nativePrimaryPrepareOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../metadata/native_primary_readiness.zig").PrepareRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").Receipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try request.validate();
@@ -11812,6 +11900,10 @@ pub const DataServer = struct {
         api_server_cfg.native_history_page = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPageOperation } else null;
         api_server_cfg.native_primary_prepare = if (self.data_raft != null and self.primary_key_registry.directory != null)
             .{ .ptr = self, .prepare = nativePrimaryPrepareOperation }
+        else
+            null;
+        api_server_cfg.native_primary_mount = if (self.data_raft != null and self.primary_key_registry.directory != null)
+            .{ .ptr = self, .attest = nativePrimaryMountOperation }
         else
             null;
         api_server_cfg.managed_file_offer = if (self.data_raft != null and (self.managed_range_keys != null or self.managed_file_provisioning != null))

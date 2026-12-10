@@ -26702,6 +26702,32 @@ pub const RaftApplyStore = struct {
         return bytes;
     }
 
+    pub fn verifyNativePrimaryMount(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, nonce: [32]u8, proof: native_readiness.MountedRange) !native_readiness.MountPosition {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        return self.verifyNativePrimaryMountTxn(alloc, &txn, group, nonce, proof);
+    }
+
+    /// Publication can call this in its own transaction to recheck the
+    /// reserved roster, committed admission, and enrollment together.
+    fn verifyNativePrimaryMountTxn(self: *RaftApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, nonce: [32]u8, proof: native_readiness.MountedRange) !native_readiness.MountPosition {
+        if (!group_ids.isDataGroupId(proof.data_group) or !std.crypto.timing_safe.eql([32]u8, nonce, proof.binding.nonce))
+            return error.InvalidNativePrimaryReadiness;
+        var key: [256]u8 = undefined;
+        const admitted = (try stagingGet(txn, try native_readiness.key(&key, group, proof.data_group))) orelse
+            return error.StorageOwnerAdmissionPending;
+        const digest = try native_readiness.decodeDigest(admitted);
+        if (!std.crypto.timing_safe.eql(native_readiness.Digest, proof.plan, digest)) return error.InvalidNativePrimaryReadiness;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var cut = (try self.nativePrimaryBirthCutTxn(a, txn, group, proof.data_group)) orelse
+            return error.InvalidNativePrimaryReadiness;
+        cut.admitted_plan = digest;
+        const plan = try cut.admittedPlan(a, cut.authority, proof.data_group);
+        return plan.verifyMounted(a, txn, proof);
+    }
+
     fn nativePrimaryBirthStatusTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, header: native_birth.Header) !native_readiness.TableStatus {
         const table = header.table;
         try native_birth.validateTable(table);
@@ -67318,6 +67344,31 @@ test "native primary readiness commits exact enrolled voters through Raft and su
         .receipts = &private_receipts,
     }, .{});
     try Apply.command(&source, a, group, 6, .{ .admit_native_primary = private_proof });
+    const binding: native_readiness.MountBinding = .{
+        .nonce = @splat(12),
+        .position = .{ .leader_id = private_receipts[0].node_id, .term = 4, .index = 8 },
+    };
+    var mounted_receipts = private_receipts;
+    var mounted: native_readiness.MountedRange = .{
+        .data_group = first_private_group,
+        .plan = private_plan.digest,
+        .binding = binding,
+        .receipts = &mounted_receipts,
+    };
+    // Prepared receipts must never authorize publication.
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryMount(a, group, binding.nonce, mounted));
+    for (private_plan.members, &mounted_receipts) |member, *signed| {
+        const ordinal = std.mem.indexOfScalar(u64, &nodes, member.node_id).?;
+        signed.* = try private_plan.signMounted(member.node_id, member.store_id, roots[ordinal], &pq_roots[ordinal], binding);
+    }
+    try std.testing.expectEqual(binding.position, try source.verifyNativePrimaryMount(a, group, binding.nonce, mounted));
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryMount(a, group, @splat(13), mounted));
+    mounted.binding.position.index += 1;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryMount(a, group, binding.nonce, mounted));
+    mounted.binding = binding;
+    mounted_receipts[0].mldsa87[0] ^= 1;
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, source.verifyNativePrimaryMount(a, group, binding.nonce, mounted));
+
     const admitted_bytes = try source.nativePrimaryWriterCutJson(a, group, first_private_group);
     const preparation_only = try source.nativePrimaryPreparationCutJson(a, group, first_private_group);
     try std.testing.expect(std.mem.indexOf(u8, preparation_only, "admitted_plan") == null);

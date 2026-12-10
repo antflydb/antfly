@@ -3354,9 +3354,14 @@ entry digests and the encrypted Raft WAL retains the payloads. At startup
 and after preparation, a registered WAL data server discovers its prepared
 directories and checks the writer cut against its independently pinned
 metadata identity before mounting. Pending ranges stay eligible for retry.
-Mounted ranges advance through the private Raft progress lane. Public
-CREATE still needs a publication transaction and serving routes that
-require evidence from the mounted writers.
+Mounted ranges advance through the private Raft progress lane. Before
+publication, the coordinator can challenge the admitted voters to attest
+the same leader, term, and index. Each voter checks that the current-term
+entry has been durably applied and signs the challenge and plan with its
+enrolled Ed25519 and ML-DSA-87 keys. Metadata rechecks the current roster
+and both signatures against the committed admission. Public CREATE
+still needs to consume that evidence in an atomic publication
+transaction and activate its serving routes.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

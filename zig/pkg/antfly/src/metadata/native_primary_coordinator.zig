@@ -54,3 +54,30 @@ pub fn collectRange(
     }
     return .{ .data_group = group, .plan = plan.digest, .receipts = receipts };
 }
+
+/// Ask the exact admitted voters for an observation in the same challenge
+/// round. Election churn and a lagging voter leave the range unpublished.
+pub fn collectMountedRange(a: std.mem.Allocator, context: Context, transport: transport_mod.ReplicaTransport, authority: placement.Authority, cut: *@import("native_primary_birth.zig").PreparationCut, group: u64, nonce: [32]u8) !wire.MountedRange {
+    var plan = try cut.admittedPlan(a, authority, group);
+    defer plan.deinit(a);
+    if (plan.members.len == 0 or plan.members.len > wire.max_receipts) return error.InvalidNativePrimaryReadiness;
+    const receipts = try a.alloc(wire.Receipt, plan.members.len);
+    errdefer a.free(receipts);
+    var position: ?wire.MountPosition = null;
+    for (plan.members, receipts) |member, *receipt| {
+        try context.ensureActive();
+        const url = for (cut.stores) |store| {
+            if (store.store_id == member.store_id) break store.api_url;
+        } else return error.StoreRootEnrollmentChanged;
+        const observed = try transport.attestNativePrimaryMount(a, context, url, .{
+            .placement = .{ .data_group = group, .node_id = member.node_id, .store_id = member.store_id, .plan = plan.digest },
+            .nonce = nonce,
+        });
+        if (observed.proof.node_id != member.node_id) return error.StoreRootEnrollmentChanged;
+        if (position) |current| {
+            if (!std.meta.eql(current, observed.position)) return error.StorageOwnerAdmissionPending;
+        } else position = observed.position;
+        receipt.* = observed.proof;
+    }
+    return .{ .data_group = group, .plan = plan.digest, .binding = .{ .nonce = nonce, .position = position.? }, .receipts = receipts };
+}
