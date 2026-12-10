@@ -43734,6 +43734,30 @@ test "HTTP managed table principal issues live document and typed SQL point gran
 
     fixture.route.sql_authority.?.roles = &.{ reader, decryptor };
     const before = fixture.decrypted;
+    for ([_]struct { statement: []const u8, rows: usize }{
+        .{ .statement = "SELECT visits FROM research.records WHERE _id = 'row' AND visits > 2", .rows = 1 },
+        .{ .statement = "SELECT visits FROM research.records WHERE _id = 'row' AND visits < 2", .rows = 0 },
+        .{ .statement = "SELECT visits FROM research.records WHERE _id = 'row' AND visits IS NULL", .rows = 0 },
+        .{ .statement = "SELECT visits FROM research.records WHERE _id = 'row' AND visits IS NOT NULL", .rows = 1 },
+    }) |example| {
+        req.statement = example.statement;
+        var result = pg_backend.vtable.execute(pg_backend.context, ra, login, req) catch |err| return fixture.transport_error orelse err;
+        defer result.deinit();
+        try std.testing.expectEqual(example.rows, result.rowCount());
+    }
+    req.statement = "SELECT visits FROM research.records WHERE _id = 'row' AND visits >= $1";
+    {
+        var parameterized = req;
+        parameterized.parameters = &.{.{ .integer = 3 }};
+        parameterized.parameter_types = &.{.integer};
+        const live = (try pg_backend.vtable.open_stream.?(pg_backend.context, ra, login, parameterized)).?;
+        defer live.close(live.context);
+        var page = try live.next(live.context, ra, parameterized, 1);
+        defer page.result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), page.result.rowCount());
+        try std.testing.expectEqual(@as(i64, 3), (try page.result.cell(ra, 0, 0)).value.integer);
+    }
+    try std.testing.expectEqual(before, fixture.decrypted);
     req.statement = "SELECT * FROM research.records WHERE _id = 'row'";
     {
         var result = pg_backend.vtable.execute(pg_backend.context, ra, login, req) catch |err| return fixture.transport_error orelse err;
@@ -43745,6 +43769,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     for ([_][]const u8{
         "SELECT length(notes) FROM research.records WHERE _id = 'row'",
         "SELECT notes FROM research.records WHERE _id = 'row' ORDER BY notes",
+        "SELECT visits FROM research.records WHERE _id = 'row' AND notes IS NOT NULL",
     }) |statement| {
         const calls_before = fixture.delivered;
         req.statement = statement;

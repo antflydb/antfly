@@ -538,11 +538,40 @@ const Point = struct {
     columns: []const catalog.Column,
     private_names: []const []const u8,
     public_preimage: bool,
+    condition_arena: std.heap.ArenaAllocator,
+    conditions: []const PublicCondition,
     cursor: catalog.Cursor,
+
+    const PublicCondition = struct {
+        column: []const u8,
+        op: catalog.Condition.Op,
+        operand: local.sql_scalar.Datum,
+
+        fn matches(self: PublicCondition, row: std.json.ObjectMap) !bool {
+            const cell = local.sql_scalar.Datum.fromJson(row.get(self.column) orelse return error.InvalidManagedReadResult);
+            switch (self.op) {
+                .is_null => return cell.sql_null,
+                .is_not_null => return !cell.sql_null,
+                else => {},
+            }
+            if (cell.sql_null or self.operand.sql_null) return false;
+            const order = try local.sql_scalar.compareDatums(cell, self.operand);
+            return switch (self.op) {
+                .eq => order == .eq,
+                .neq => order != .eq,
+                .lt => order == .lt,
+                .lte => order != .gt,
+                .gt => order == .gt,
+                .gte => order != .lt,
+                .is_null, .is_not_null => unreachable,
+            };
+        }
+    };
 
     fn close(raw: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         if (self.result) |*result| result.deinit();
+        self.condition_arena.deinit();
         self.alloc.free(self.key);
         self.alloc.destroy(self);
     }
@@ -576,6 +605,14 @@ const Point = struct {
                 else => unreachable,
             };
             if (!valid) return error.InvalidManagedReadResult;
+        }
+        for (self.conditions) |condition| {
+            if (!try condition.matches(value.object)) {
+                self.result.?.deinit();
+                self.result = null;
+                owned.deinit();
+                return .{ .rows = &.{} };
+            }
         }
         const rows = try a.alloc(catalog.Row, 1);
         rows[0] = .{ .id = try a.dupe(u8, self.key), .version = row.version orelse return error.InvalidManagedReadResult, .value = value };
@@ -614,7 +651,7 @@ pub fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.Stateme
     const key = request.primary_key orelse return error.SqlStatementSnapshotRequired;
     const mutation_preimage = request.include_primary_digest and entry.table.storage_mode == .relational and
         (root.managed_point_write == .update or root.managed_point_write == .delete);
-    if (request.conditions.len != 0 or request.index_equality != null or request.index_range != null or
+    if ((request.conditions.len != 0 and root.managed_point_write != null) or request.index_equality != null or request.index_range != null or
         request.search != null or request.graph != null or request.text_predicate != null or
         (request.include_primary_digest and !mutation_preimage) or request.include_document or request.row_refs != null or
         request.physical_selection != null or request.after != null or request.before != null)
@@ -622,6 +659,21 @@ pub fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.Stateme
     const identity = if (root.identity.*) |*value| value else return error.Forbidden;
     const scope = entry.table.scope orelse return error.InvalidSqlBackendResponse;
     const expected = entry.table.managed_relational orelse return error.InvalidSqlBackendResponse;
+    var condition_arena = std.heap.ArenaAllocator.init(a);
+    errdefer condition_arena.deinit();
+    const condition_alloc = condition_arena.allocator();
+    const conditions = try condition_alloc.alloc(Point.PublicCondition, request.conditions.len);
+    for (request.conditions, conditions) |condition, *bound| {
+        const column = for (entry.table.columns) |column| {
+            if (std.mem.eql(u8, column.path, condition.column)) break column;
+        } else return error.UnsupportedSqlExecution;
+        if (column.type == .bytea) return error.Forbidden;
+        bound.* = .{
+            .column = try condition_alloc.dupe(u8, column.path),
+            .op = condition.op,
+            .operand = try local.sql_operators.cloneDatum(condition_alloc, condition.datum()),
+        };
+    }
     const wire = @import("../../../metadata/managed_table_birth.zig").PointRouteRequest;
     const key_hex = try wire.keyHexAlloc(a, key);
     defer a.free(key_hex);
@@ -658,6 +710,8 @@ pub fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.Stateme
         .columns = entry.table.columns,
         .private_names = entry.table.managed_private_columns,
         .public_preimage = mutation_preimage and root.managed_point_write == .update,
+        .condition_arena = condition_arena,
+        .conditions = conditions,
         .cursor = .{ .ptr = point, .next = Point.next, .close = Point.closeCursor, .order_satisfied = true },
     };
     return .{ .ptr = point, .cursors = @as(*const [1]catalog.Cursor, &point.cursor), .close = Point.close };
