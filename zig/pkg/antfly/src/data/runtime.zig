@@ -7121,7 +7121,7 @@ pub const DataServer = struct {
         table: []const u8,
         group_id: u64,
         route: []const u8,
-        deadline_ns: u64 = 0,
+        budget: antfly.public_api.table_catalog.RoutingBudget = .{},
         definition: ?@import("antfly_local_sources").storage_db_group_source_worker.Definition = null,
     };
     /// One bounded background slice per server. The control/Raft loops retain
@@ -7169,7 +7169,7 @@ pub const DataServer = struct {
     fn checkGroupSourceJob(job: *GroupSourceJob) !void {
         const server = job.server;
         if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
-        if (platform_time.monotonicNs() >= job.deadline_ns) return error.Timeout;
+        if (job.budget.nowNs() >= job.budget.deadline_ns.?) return error.Timeout;
         if (server.hotStandbyWriteGate()) |gate| try gate.check();
         if (server.group_leadership_source) |leadership| if (!leadership.isLocalLeader(job.group_id)) return error.NotLeader;
     }
@@ -7178,7 +7178,8 @@ pub const DataServer = struct {
         const server = job.server;
         _ = server.group_source_attempts.fetchAdd(1, .monotonic);
         if (server.background_jobs_shutdown.load(.acquire)) return;
-        job.deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+        job.budget = .initIo(null, server.dataRaftIo());
+        job.budget.deadline_ns = job.budget.nowNs() +| 5 * std.time.ns_per_s;
         try checkGroupSourceJob(job);
         var budget = resource_manager_mod.BudgetedAllocator.init(&server.provisioned_storage.resource_manager, .shard_transition_working_set, server.alloc, 1);
         defer budget.deinit();
@@ -7213,11 +7214,11 @@ pub const DataServer = struct {
         const job: *GroupSourceJob = @ptrCast(@alignCast(ptr));
         try checkGroupSourceJob(job);
         const catalog = @import("../api/table_catalog.zig");
-        const route = try catalog.routedGroupSnapshotUntil(a, job.server.write_source.catalog, job.table, logical, job.server.write_source.catalog.deadlineFrom(.{ .deadline_ns = job.deadline_ns }));
+        const route = try catalog.routedGroupSnapshotUntil(a, job.server.write_source.catalog, job.table, logical, job.server.write_source.catalog.deadlineFrom(job.budget));
         const selected = route.route orelse return error.TopologyChanged;
         var source = job.server.read_source.source();
         source.route_fence = route.fence();
-        var response = (try source.lookupGroupLocal(a, selected.group_id, job.table, logical, .{ .group_source_query_json = request, .execution_deadline_ns = job.deadline_ns, .cancellation = .fromAtomic(&job.server.background_jobs_shutdown) }, .read_index)) orelse return error.NotFound;
+        var response = (try source.lookupGroupLocal(a, selected.group_id, job.table, logical, .{ .group_source_query_json = request, .execution_deadline_ns = job.budget.deadline_ns, .execution_io = job.budget.io, .cancellation = .fromAtomic(&job.server.background_jobs_shutdown) }, .read_index)) orelse return error.NotFound;
         defer response.deinit(a);
         if (response.json.len > 8 * 1024 * 1024) return error.ResourceBudgetExceeded;
         return a.dupe(u8, response.json);
@@ -7230,7 +7231,7 @@ pub const DataServer = struct {
         const a = arena.allocator();
         const logical = try command.routeAlloc(a);
         const catalog = @import("../api/table_catalog.zig");
-        const route = try catalog.routedGroupSnapshotUntil(a, job.server.write_source.catalog, job.table, logical, job.server.write_source.catalog.deadlineFrom(.{ .deadline_ns = job.deadline_ns }));
+        const route = try catalog.routedGroupSnapshotUntil(a, job.server.write_source.catalog, job.table, logical, job.server.write_source.catalog.deadlineFrom(job.budget));
         const selected = route.route orelse return error.TopologyChanged;
         var namespace: [24]u8 = undefined;
         std.mem.writeInt(u64, namespace[0..8], selected.identity_namespace.table_id, .big);
@@ -7243,20 +7244,20 @@ pub const DataServer = struct {
             if (applied == null) return error.StorageKernelOwnerUnavailable;
             return;
         }
-        const remaining_ns = job.deadline_ns -| platform_time.monotonicNs();
+        const remaining_ns = job.budget.deadline_ns.? -| job.budget.nowNs();
         try job.server.proposeRaftBatchGroupWithLeaderWait(a, selected.group_id, job.table, .{ .group_source = command, .sync_level = .write }, .{ .discovery = .cached, .allow_remote_forward = true, .admission_deadline_ns = job.server.dataRaftMonotonicNs() +| remaining_ns, .write_route_fence = route.fence(), .visibility_cancellation = .fromAtomic(&job.server.background_jobs_shutdown) }, remaining_ns);
     }
     fn groupSourceFanIn(ptr: *anyopaque, a: std.mem.Allocator, definition: @import("antfly_local_sources").storage_db_group_source_worker.Definition, partition: @import("antfly_local_sources").storage_db_group_source_index.Partition, ordinal: i64) !@import("antfly_local_sources").storage_db_group_source_worker.FanIn {
         const job: *GroupSourceJob = @ptrCast(@alignCast(ptr));
         try checkGroupSourceJob(job);
         const catalog = @import("../api/table_catalog.zig");
-        var routes = try catalog.routedSpanSnapshotUntil(a, job.server.write_source.catalog, job.table, "", "", job.server.write_source.catalog.deadlineFrom(.{ .deadline_ns = job.deadline_ns }));
+        var routes = try catalog.routedSpanSnapshotUntil(a, job.server.write_source.catalog, job.table, "", "", job.server.write_source.catalog.deadlineFrom(job.budget));
         defer routes.deinit(a);
         if (routes.routes.len == 0 or routes.routes.len > 256 or routes.table_id != definition.definition.table_incarnation) return error.GroupedSourceTopologyUnavailable;
         const collected = try @import("group_source_fan_in.zig").collect(job, a, definition, partition, ordinal, routes, job.server.dataRaftIo() orelse return error.BackendRuntimeUnavailable, checkGroupSourceJob);
         // A topology replacement during the scatter invalidates even a
         // successful set of pages; absence is certified by every current owner.
-        var after = try catalog.routedSpanSnapshotUntil(a, job.server.write_source.catalog, job.table, "", "", job.server.write_source.catalog.deadlineFrom(.{ .deadline_ns = job.deadline_ns }));
+        var after = try catalog.routedSpanSnapshotUntil(a, job.server.write_source.catalog, job.table, "", "", job.server.write_source.catalog.deadlineFrom(job.budget));
         defer after.deinit(a);
         if (after.topology_epoch != routes.topology_epoch or after.table_id != routes.table_id or after.routes.len != routes.routes.len) return error.TopologyChanged;
         for (routes.routes, after.routes) |before, current| if (!std.meta.eql(before, current)) return error.TopologyChanged;
@@ -8864,18 +8865,19 @@ pub const DataServer = struct {
         // Keep planning until nothing is pending (each committed record
         // applies before the next plan), within a budget, so `full_index`
         // writers waiting on graph coverage are not paced by control rounds.
-        const budget_end = platform_time.monotonicNs() +| 2 * std.time.ns_per_s;
+        const budget_end = server.dataRaftMonotonicNs() +| 2 * std.time.ns_per_s;
         for (0..leann_replication_max_plans_per_job) |_| {
             if (server.group_leadership_source) |leadership| if (!leadership.isLocalLeader(job.group_id)) return error.NotLeader;
             if (!try runLeannReplicationPlan(server, job)) return;
-            if (platform_time.monotonicNs() >= budget_end) return;
+            if (server.dataRaftMonotonicNs() >= budget_end) return;
         }
     }
     const leann_replication_max_plans_per_job = 256;
     /// Plans and proposes one round of records. Returns false when nothing
     /// was pending.
     fn runLeannReplicationPlan(server: *DataServer, job: *LeannReplicationJob) !bool {
-        var response = (try server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"leann_plan\"}", .execution_deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease)) orelse return false;
+        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, server.dataRaftIo());
+        var response = (try server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"leann_plan\"}", .execution_deadline_ns = clock.nowNs() +| 5 * std.time.ns_per_s, .execution_io = clock.io, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease)) orelse return false;
         defer response.deinit(server.alloc);
         var plan = try std.json.parseFromSlice(antfly.db.types.LeannPlanStatus, server.alloc, response.json, .{});
         defer plan.deinit();

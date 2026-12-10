@@ -58,7 +58,7 @@ pub fn collect(job: anytype, a: A, definition: work.Definition, partition: nativ
             while (true) {
                 try check(self.job);
                 const request = try std.json.Stringify.valueAlloc(owned, query, .{});
-                var response = (try source.lookupGroupLocal(owned, route.group_id, self.job.table, "", .{ .group_source_query_json = request, .execution_deadline_ns = self.job.deadline_ns, .cancellation = .fromAtomic(&self.job.server.background_jobs_shutdown) }, .read_index)) orelse return error.NotFound;
+                var response = (try source.lookupGroupLocal(owned, route.group_id, self.job.table, "", .{ .group_source_query_json = request, .execution_deadline_ns = self.job.budget.deadline_ns, .execution_io = self.job.budget.io, .cancellation = .fromAtomic(&self.job.server.background_jobs_shutdown) }, .read_index)) orelse return error.NotFound;
                 defer response.deinit(owned);
                 const page = try std.json.parseFromSliceLeaky(reads.SourcePage, owned, response.json, .{ .allocate = .alloc_always });
                 var namespace: [24]u8 = undefined;
