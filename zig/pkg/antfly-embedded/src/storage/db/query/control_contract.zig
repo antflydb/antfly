@@ -314,17 +314,15 @@ pub fn pagingPlanInput(req: types.SearchRequest) @import("paging_plan.zig").Inpu
 }
 
 /// The candidates each shard returns for a distributed search: the window
-/// the coordinator's later stages (hit evaluation, the graph metric blend, a
-/// model reranker) consume, otherwise the caller's page.
+/// of the first coordinator stage (hit evaluation, the graph metric blend, a
+/// model reranker, in the request's order), otherwise the caller's page.
 pub fn distributedShardLimit(req: types.SearchRequest) u32 {
-    if (req.hasHitEvaluation()) return req.evaluation_limit;
-    if (req.graph_metric_rerank) |rerank| {
-        return types.graphMetricRerankCandidateCount(rerank, req.offset, req.limit);
-    }
-    if (req.reranker) |reranker| {
-        if (reranker.candidate_count) |candidate_count| return candidate_count;
-        return req.limit +| req.offset;
-    }
+    // The first rerank stage's window; later stages narrow its output.
+    var staged = req;
+    if (req.evaluation_graph) staged.evaluation_limit = 0;
+    var window_buf: [3]u32 = undefined;
+    const windows = req.rerank_order.windows(staged, &window_buf);
+    if (windows.len > 0) return windows[0];
     if (req.search_after.len > 0 or req.search_before.len > 0) return req.limit;
     const shard_limit = req.limit +| req.offset;
     return if (shard_limit == 0) req.limit else shard_limit;

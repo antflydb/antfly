@@ -1914,6 +1914,10 @@ fn appendGraphRetrieverSets(
             },
             else => {},
         }
+        // Reached nodes take the retriever's `score`, seeded by the start list.
+        const scoring = try @import("../../../api/traverse_score.zig").NodeScoring.create(alloc, retriever.score_json, start.hits);
+        defer scoring.destroy(alloc);
+        query.retriever_score = scoring.callback();
         var result = try search_graph(executor.ctx, alloc, graph_req, query, start.hits);
         errdefer result.deinit();
         var kept = std.ArrayListUnmanaged(types.SearchHit).empty;
@@ -1931,7 +1935,6 @@ fn appendGraphRetrieverSets(
                 hit.deinit(result.alloc);
                 continue;
             }
-            hit.score = 1.0 / (1.0 + @max(hit.score orelse 0, 0));
             kept.appendAssumeCapacity(hit.*);
         }
         // Every hit moved into `kept` or was released; retire the old array.

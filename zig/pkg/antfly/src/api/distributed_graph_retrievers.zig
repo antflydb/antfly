@@ -484,6 +484,7 @@ pub fn executeCoordinatorFusion(
             stamp,
             retriever.query,
             retriever.name,
+            retriever.score_json,
             start.hits,
             consistency,
         );

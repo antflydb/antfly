@@ -60,6 +60,7 @@ var restore_staging_diagnostic_gate: @import("antfly_local_sources").api_bounded
 const batch_api = @import("antfly_local_sources").api_internal_batch;
 const cluster_api_http = @import("cluster_api_http.zig");
 const public_table_http = @import("public_table_http.zig");
+const index_selection = @import("antfly_local_sources").api_index_selection;
 const query_request_diagnostics = @import("query_request_diagnostics.zig");
 const graph_query_diagnostic = @import("graph_query_diagnostic.zig");
 const linear_merge_api = @import("linear_merge.zig");
@@ -2076,18 +2077,25 @@ pub const SemanticStatusResolver = struct {
             })) orelse return null;
             break :table_indexes table.indexes_json;
         };
+        // A semantic retriever without `index` binds the table's only
+        // eligible embedding index before anything reads the request.
+        const selected_body: ?[]u8 = if (index_selection.mentionsAuto(body)) try bindAutoSemanticIndex(alloc, a, indexes_json, body) else null;
+        const effective_body = selected_body orelse body;
+        errdefer if (selected_body) |owned| alloc.free(owned);
         const aliases = @import("antfly_local_sources").api_index_metadata.aliases;
-        if (std.mem.indexOf(u8, indexes_json, "_index_aliases") == null and std.mem.indexOfScalar(u8, indexes_json, '\\') == null) return null;
+        if (std.mem.indexOf(u8, indexes_json, "_index_aliases") == null and std.mem.indexOfScalar(u8, indexes_json, '\\') == null) {
+            return if (selected_body) |owned| .{ .body = owned, .indexes_json = null } else null;
+        }
         const compact = try server.index_alias_cache.project(server.alloc, owner, indexes_json);
         const owned_compact = self.catalog_resolver == null;
         errdefer if (owned_compact) alloc.free(compact);
         const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, compact, .{});
         if (!catalog.object.contains(aliases.key)) {
             if (owned_compact) alloc.free(compact);
-            return null;
+            return if (selected_body) |owned| .{ .body = owned, .indexes_json = null } else null;
         }
         self.pinned_indexes_json = compact;
-        var query = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .allocate = .alloc_always });
+        var query = try std.json.parseFromSliceLeaky(std.json.Value, a, effective_body, .{ .allocate = .alloc_always });
         try aliases.bindQuery(a, catalog, &query);
         if (query.object.getPtr("_index_alias_fences")) |fences| for (fences.array.items) |*fence| {
             if (fence.object.get("incarnation").?.integer != 0) continue;
@@ -2095,7 +2103,35 @@ pub const SemanticStatusResolver = struct {
             const identity = (try indexes_api.indexRuntimeIdentity(a, name, catalog.object.get(name) orelse return error.InvalidTableIndexMetadata)) orelse return error.InvalidTableIndexMetadata;
             try fence.object.put(a, "incarnation", .{ .integer = @intCast(identity.incarnation) });
         };
-        return .{ .body = try std.json.Stringify.valueAlloc(alloc, query, .{}), .indexes_json = if (owned_compact) compact else null };
+        const bound = try std.json.Stringify.valueAlloc(alloc, query, .{});
+        if (selected_body) |owned| alloc.free(owned);
+        return .{ .body = bound, .indexes_json = if (owned_compact) compact else null };
+    }
+    /// Binds the placeholder index of a semantic retriever that named none to
+    /// the table's only eligible embedding index (`index_selection.choose`).
+    fn bindAutoSemanticIndex(alloc: std.mem.Allocator, a: std.mem.Allocator, indexes_json: []const u8, body: []const u8) ![]u8 {
+        const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, indexes_json, .{});
+        if (catalog != .object) return error.InvalidTableIndexMetadata;
+        var query = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .allocate = .alloc_always });
+        if (query != .object) return error.InvalidQueryRequest;
+        var need: index_selection.Need = .{};
+        if (query.object.get("semantic_search")) |text| need.text = text == .string and text.string.len > 0;
+        if (query.object.get("embeddings")) |embeddings| if (embeddings == .object) {
+            if (embeddings.object.get(index_selection.auto_index)) |vector| if (vector == .array) {
+                need.vector_len = vector.array.items.len;
+            };
+        };
+        switch (try index_selection.choose(a, catalog.object, need)) {
+            .index => |name| {
+                try index_selection.bindAuto(a, &query, name);
+                return try std.json.Stringify.valueAlloc(alloc, query, .{});
+            },
+            .none => return error.SemanticIndexRequired,
+            .ambiguous => |names| {
+                query_request_diagnostics.recordIndexCandidates(names);
+                return error.AmbiguousSemanticIndex;
+            },
+        }
     }
 
     fn resolveDenseQuery(
@@ -17531,6 +17567,9 @@ pub const ApiHttpServer = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityUnavailable,
             error.IndexRebuilding => return error.IndexRebuilding,
             error.QueryIndexNotFound => return error.QueryIndexNotFound,
+            error.SemanticIndexRequired => return error.SemanticIndexRequired,
+            error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
+            error.AmbiguousTextIndex => return error.AmbiguousTextIndex,
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
             error.HAReadWaitForApply,
             error.HAReadWaitForMetadata,
@@ -17982,6 +18021,9 @@ pub const ApiHttpServer = struct {
                 error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
                 error.IndexRebuilding => return error.IndexRebuilding,
                 error.QueryIndexNotFound => return error.QueryIndexNotFound,
+                error.SemanticIndexRequired => return error.SemanticIndexRequired,
+                error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
+                error.AmbiguousTextIndex => return error.AmbiguousTextIndex,
                 error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
                 error.HAReadWaitForApply,
                 error.HAReadWaitForMetadata,
@@ -18072,6 +18114,9 @@ pub const ApiHttpServer = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
             error.QueryIndexNotFound => return error.QueryIndexNotFound,
+            error.SemanticIndexRequired => return error.SemanticIndexRequired,
+            error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
+            error.AmbiguousTextIndex => return error.AmbiguousTextIndex,
             error.TableNotFound, error.NotFound => return error.NotFound,
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
             error.HAReadWaitForApply,
@@ -18199,6 +18244,9 @@ pub const ApiHttpServer = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
             error.QueryIndexNotFound => return error.QueryIndexNotFound,
+            error.SemanticIndexRequired => return error.SemanticIndexRequired,
+            error.AmbiguousSemanticIndex => return error.AmbiguousSemanticIndex,
+            error.AmbiguousTextIndex => return error.AmbiguousTextIndex,
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
             error.HAReadWaitForApply,
             error.HAReadWaitForMetadata,
@@ -28016,6 +28064,21 @@ pub const ApiHttpServer = struct {
                 defer response.deinit(self.alloc);
                 break :blk try contextualResponseFromPublicTable(self.alloc, response);
             },
+            error.SemanticIndexRequired => blk: {
+                var response = try public_table_http.semanticIndexRequiredOwnedResponse(self.alloc);
+                defer response.deinit(self.alloc);
+                break :blk try contextualResponseFromPublicTable(self.alloc, response);
+            },
+            error.AmbiguousSemanticIndex => blk: {
+                var response = try public_table_http.ambiguousSemanticIndexOwnedResponse(self.alloc);
+                defer response.deinit(self.alloc);
+                break :blk try contextualResponseFromPublicTable(self.alloc, response);
+            },
+            error.AmbiguousTextIndex => blk: {
+                var response = try public_table_http.ambiguousTextIndexOwnedResponse(self.alloc);
+                defer response.deinit(self.alloc);
+                break :blk try contextualResponseFromPublicTable(self.alloc, response);
+            },
             error.ReembedBudgetExceeded => try contextualCodedErrorResponse(true, self.alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
             error.ReembedSetupRetry => try contextualCodedErrorResponse(true, self.alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
             error.IncompletePublishedSnapshot => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),
@@ -35260,6 +35323,9 @@ pub fn normalizeQueryOperationalError(err: anyerror) ?anyerror {
 
 fn normalizePublicQueryParseError(err: anyerror) anyerror {
     if (err == error.QueryIndexNotFound or
+        err == error.SemanticIndexRequired or
+        err == error.AmbiguousSemanticIndex or
+        err == error.AmbiguousTextIndex or
         err == error.EmbeddingIndexNotFound or
         err == error.ModelNotFound or
         err == error.OutOfMemory or

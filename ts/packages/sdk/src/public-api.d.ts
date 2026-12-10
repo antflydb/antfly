@@ -14705,8 +14705,16 @@ export interface components {
             /**
              * @description Ranked traversal: GraphTraversal fields plus `index`. `start` must be
              *     `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever,
-             *     including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop
-             *     count for unweighted traversals, and the list fuses with the others. Nodes keep
+             *     including another traversal (cycles are rejected). `score` orders the list,
+             *     which then fuses with the others: `path_cost` (the default, 1 / (1 + path
+             *     distance), the hop count for unweighted traversals), `inverse_depth`
+             *     (1 / (1 + hops)), or `{"expression": ...}`, a pure computed value over
+             *     `_traverse.depth`, `_traverse.path_cost`, `_traverse.edge_weight` (the edge
+             *     that reached the node) and `_traverse.seed_score` (the score of the start node
+             *     it came from), for example
+             *     `{"expression": {"divide": [{"field": "_traverse.seed_score"}, {"add": [{"literal": 1}, {"field": "_traverse.depth"}]}]}}`.
+             *     `edge_weight` and `seed_score` need `include_paths: true` and are null without it;
+             *     an expression that yields null scores 0. Nodes keep
              *     the request's `query` membership filter; nodes in other tables are dropped.
              *     On a multi-shard table the coordinator runs it across every shard from the
              *     global list and fuses once.
@@ -14768,8 +14776,42 @@ export interface components {
             weights?: {
                 [key: string]: number;
             };
+            sources?: components["schemas"]["QuerySourceFusion"];
         };
-        /** @description Exactly one of `graph_metric`, `model` or `evaluate`. */
+        /**
+         * @description Global queries over composed `source` lists only. Each source table fuses its
+         *     own retrievers with the rest of `fusion` and keeps its own ranking, because a
+         *     retriever names that table's index and its scores mean nothing to another
+         *     table. This stage then interleaves the per-source lists by reciprocal rank,
+         *     weight / (60 + rank), where rank counts visible hits in that source. Replaces
+         *     `source_ranking: "rrf"` (equal weights), which may not be combined with it.
+         */
+        QuerySourceFusion: {
+            /** @enum {string} */
+            method?: "rrf";
+            /**
+             * @description Weights keyed by source table; unlisted sources weigh 1.
+             * @example {
+             *       "current": 2,
+             *       "history": 1
+             *     }
+             */
+            weights?: {
+                [key: string]: number;
+            };
+        };
+        /**
+         * @description Exactly one of `graph_metric`, `model` or `evaluate`. Stages run in list order and
+         *     each one's `candidate_count` is its window: the first stage's window is the
+         *     retrieval window, and each later stage reranks the top `candidate_count` of the
+         *     previous stage's output, dropping the rest. A first stage without
+         *     `candidate_count` covers what the stages after it need (a model before `evaluate`
+         *     orders every evaluated candidate); a later one reranks everything its predecessor
+         *     kept. A later stage whose
+         *     `candidate_count` exceeds its predecessor's window is rejected, so a cascade such
+         *     as `[{"evaluate": {"candidate_count": 100, ...}}, {"model": {"candidate_count": 20}}]`
+         *     is always explicit.
+         */
         QueryRerankStage: {
             graph_metric?: components["schemas"]["GraphMetricRerank"];
             model?: components["schemas"]["RerankerConfig"];
@@ -14973,6 +15015,30 @@ export interface components {
             query?: {
                 [key: string]: unknown;
             };
+            /**
+             * @description Shorthand for one text retriever named `text`: `{"text": "raft snapshots"}`
+             *     is `{"retrievers": {"text": {"text": {"query": {"match": {"text": "raft snapshots"}}}}}}`.
+             *     Context sources spell their shorthand the same way. May not be combined
+             *     with `retrievers`; with `vector`, the two lists are fused like any two
+             *     retrievers.
+             * @example raft snapshots
+             */
+            text?: string;
+            /**
+             * @description Field the `text` shorthand matches. Omit it to match every text field.
+             * @example body
+             */
+            text_field?: string;
+            /**
+             * @description Shorthand for one semantic retriever named `vector` over `vector_index`:
+             *     a precomputed query vector. May not be combined with `retrievers`.
+             */
+            vector?: number[];
+            /**
+             * @description Embedding index the `vector` shorthand searches. Required with `vector`.
+             * @example body_embedding
+             */
+            vector_index?: string;
             /**
              * @description Named ranked sources. Each retriever produces one ranked list; with several,
              *     `fusion` combines them. When retrievers are present, `query` decides
@@ -15680,7 +15746,7 @@ export interface components {
             table?: string;
             source?: components["schemas"]["ComposedQuerySource"];
             /**
-             * @description Explicit reciprocal rank scoring across source lists after visibility resolution. Required for score ordering; shared corpus BM25 is not implemented. Constant 60, equal source weights.
+             * @description Explicit reciprocal rank scoring across source lists after visibility resolution, with constant 60 and equal source weights. Alias of `fusion.sources` with method rrf, which also takes per-source weights; the two may not be combined. Shared corpus BM25 is not implemented.
              * @enum {string}
              */
             source_ranking?: "rrf";

@@ -3137,6 +3137,9 @@ pub fn parseQueryRequestWithDeadline(
 ) !OwnedQueryRequest {
     const bound = if (semantic_resolver) |resolver| if (resolver.vtable.bind_index_aliases) |bind| try bind(resolver.ptr, alloc, table_name, body) else null else null;
     defer if (bound) |value| value.deinit(alloc);
+    // A catalog binds a semantic retriever's missing index; without one (no
+    // resolver, or Lite) the request must name it.
+    if (@import("index_selection.zig").mentionsAuto(if (bound) |value| value.body else body)) return error.SemanticIndexRequired;
     var owned = try parseQueryRequestWithDeadlineCore(alloc, semantic_resolver, table_name, if (bound) |value| value.body else body, execution_deadline_ns);
     errdefer owned.deinit(alloc);
     const effective_body = if (bound) |value| value.body else body;
@@ -3421,6 +3424,27 @@ fn parseQueryRequestWithDeadlineCore(
     req.graph_metric_rerank = try parseGraphMetricRerankAlloc(alloc, request.graph_metric_rerank, effective_body);
     if (req.graph_metric_rerank) |rerank| {
         try db_mod.types.validateGraphMetricRerankWindow(rerank, req.offset, req.limit);
+    }
+    {
+        // Each rerank stage reranks the top of its predecessor's output.
+        var staged = req;
+        if (req.evaluation_graph) staged.evaluation_limit = 0;
+        try req.rerank_order.validateWindows(staged);
+        // A model that inherits a window must still fit its provider.
+        if (req.reranker) |cfg| {
+            var stage_buf: [3]db_mod.types.RerankStage = undefined;
+            var window_buf: [3]u32 = undefined;
+            const stages = req.rerank_order.present(staged, &stage_buf);
+            const windows = req.rerank_order.windows(staged, &window_buf);
+            for (stages, windows) |stage, window| if (stage == .model) {
+                var effective = cfg;
+                effective.candidate_count = window;
+                reranking_mod.validateQueryWindow(effective, 0, 0) catch |err| switch (err) {
+                    error.InvalidRerankerConfig => return error.InvalidQueryRequest,
+                    else => return err,
+                };
+            };
+        }
     }
     if (req.graph_queries.len > 0) {
         req.graph_query_transport = try captureGraphQueryTransportAlloc(alloc, effective_body, req.graph_queries);
@@ -12038,7 +12062,14 @@ fn parseGraphRetrieversAlloc(alloc: std.mem.Allocator, body: []const u8) !struct
         errdefer alloc.free(name);
         const owned_start = try alloc.dupe(u8, start_set.string);
         errdefer alloc.free(owned_start);
-        try out.append(alloc, .{ .name = name, .start_set = owned_start, .query = query });
+        const score_json: []const u8 = if (spec.object.get("score")) |score| blk: {
+            var scratch = std.heap.ArenaAllocator.init(alloc);
+            defer scratch.deinit();
+            _ = try @import("traverse_score.zig").parse(scratch.allocator(), score);
+            break :blk try std.json.Stringify.valueAlloc(alloc, score, .{});
+        } else "";
+        errdefer if (score_json.len > 0) alloc.free(score_json);
+        try out.append(alloc, .{ .name = name, .start_set = owned_start, .query = query, .score_json = score_json });
     }
     const json = try std.json.Stringify.valueAlloc(alloc, retrievers, .{});
     errdefer alloc.free(json);
@@ -12049,6 +12080,7 @@ fn freeNamedGraphRetrievers(alloc: std.mem.Allocator, items: []const db_mod.type
     for (items) |item| {
         alloc.free(item.name);
         alloc.free(item.start_set);
+        if (item.score_json.len > 0) alloc.free(item.score_json);
         freeGraphQuery(alloc, item.query);
     }
     if (items.len > 0) alloc.free(items);

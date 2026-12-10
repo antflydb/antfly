@@ -178,9 +178,9 @@ for the contract and execution constraints.
 A query request has one key per stage:
 
 - `query` decides which documents may appear: `bool.filter` and `bool.must` narrow the set, `bool.must_not` excludes.
-- `retrievers` are named ranked lists: `text` (full-text), `semantic` (vector), `graph_metric`, and `traverse` (graph neighbors of another list).
-- `fusion` combines several lists into one ranking.
-- `rerank` reorders the fused candidates in stages: `graph_metric`, `model` (a cross-encoder), `evaluate`; `pruner` drops the weak tail.
+- `retrievers` are named ranked lists: `text` (full-text), `semantic` (vector), `graph_metric`, and `traverse` (graph neighbors of another list). A `traverse` list's `score` is `path_cost` (the default), `inverse_depth`, or an `expression` over `_traverse.depth`, `_traverse.path_cost`, `_traverse.edge_weight` and `_traverse.seed_score`.
+- `fusion` combines several lists into one ranking. On the global endpoint, `fusion.sources` interleaves composed source tables with per-table weights.
+- `rerank` reorders the fused candidates in stages, in list order: `graph_metric`, `model` (a cross-encoder), `evaluate`. Each stage's `candidate_count` is its window: the first sets the retrieval window and each later stage reranks the top of its predecessor's output, so `[{"evaluate": {"candidate_count": 100, ...}}, {"model": {"candidate_count": 20, ...}}]` is an explicit cascade. `pruner` drops the weak tail.
 - `graph` runs graph traversals or patterns alongside document search.
 - `aggregations` compute bucket and metric aggregations over the matching documents.
 - `hierarchy` returns direct chunk matches or groups them under their parent documents.
@@ -205,7 +205,11 @@ The planner normalizes the request into one execution shape. Retrievers produce 
 }
 ```
 
-The older top-level fields (`full_text_search`, `semantic_search`, `filter_query`, `exclusion_query`, `merge_config`, `reranker`, `graph_queries`) keep working through the v0.4 series.
+For one ranked list there is a shorthand: `{"text": "database"}` is a text retriever named `text` over every text field, and `{"vector": [...]}` is a semantic retriever named `vector` over the table's only embeddings index of that dimension. Both together fuse like any two retrievers. The shorthand takes no options; to scope a field, name an index, or set `k` or a filter, use the `retrievers` form.
+
+A `semantic` retriever may leave out its index when the table has exactly one that fits: for query text, the only embeddings index that can embed it; for a vector, the only index of that dimension. When none fits, the response is 400 `semantic_index_required`; when several do, 400 `ambiguous_semantic_index` lists them in `candidates`. Semantic retrieval never falls back to full-text scoring.
+
+The older top-level fields (`full_text_search`, `semantic_search`, `filter_query`, `exclusion_query`, `merge_config`, `reranker`, `graph_queries`, and the global endpoint's `source_ranking`) keep working through the v0.4 series.
 
 ### Named Relations
 

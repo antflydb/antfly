@@ -855,18 +855,52 @@ Fixed in the PR that adds this document:
   `full_text_search`.
 - `reranker` and `pruner` document that embedded storage queries reject them.
 
-Remaining: most `QueryRequest` examples use Lucene strings in `filter_query` and
-`full_text_search`; they move to structured queries with step 1.
+`QueryRequest` examples in the specs lead with the stage shape and structured queries;
+the alias fields appear only where they document themselves.
 
-## Open questions
+## Decisions
 
-- Whether `retrievers` and composed `source` leaves should share one fusion stage when
-  both are present, or fuse per source first.
-- Whether `rerank` `evaluate` stages may precede a `model` stage, given that the window
-  each one sees then differs.
-- Whether `traverse` scoring should be fixed rules or a `computed` expression over depth
-  and edge weights.
-- Whether a `retrievers.text` with one entry should be spellable inline as
-  `"retrievers": {"text": "raft snapshots"}`. Context sources already accept `text` and
-  `vector` shorthands; any new shorthand should reuse that spelling rather than add a
-  third.
+The four questions this design left open are settled:
+
+- **Retrievers and composed sources fuse at two levels.** Each source table fuses its
+  own retriever lists with `fusion`, because a retriever names that table's index and
+  its scores mean nothing to another table; `fusion.sources` (`{"method": "rrf",
+  "weights": {<table>: n}}`) then interleaves the per-source lists by weight / (60 +
+  rank). It replaces `source_ranking: "rrf"`, which stays as its equal-weight alias
+  and may not be combined with it (`composed_query.parseSourceFusion`).
+- **Rerank stages run in list order and each `candidate_count` is a window.** The first
+  stage's window is the retrieval window (`control_contract.distributedShardLimit`),
+  and each later stage reranks the top of its predecessor's output, dropping the rest.
+  A first stage without a count covers what later stages need (a model before
+  `evaluate` orders every evaluated candidate); a later one inherits its predecessor's
+  window. A later stage asking for more than its predecessor kept is a 400, so a
+  cascade is always explicit (`RerankOrder.windows`/`validateWindows`); a model that
+  inherits a window must still fit its provider's ceiling.
+- **`traverse` scoring is fixed by default, with an expression escape hatch.**
+  `score` is `path_cost` (the default, 1 / (1 + path distance)), `inverse_depth`, or
+  `{"expression": ...}`, a pure computed value over `_traverse.depth`,
+  `_traverse.path_cost`, `_traverse.edge_weight` and `_traverse.seed_score`
+  (`api/traverse_score.zig`). The last two need `include_paths`; an expression that
+  yields null scores 0. Both the storage path and the coordinator score through the
+  same `NodeScoring`.
+- **One-line retrievers are values only, at the top level.** `{"text": "raft
+  snapshots"}` is a text retriever named `text` over every text field (`_all`), and
+  `{"vector": [...]}` a semantic retriever named `vector` over the table's only
+  eligible index (`query_shape.lowerShorthand`); together they are a hybrid request.
+  They take no qualifiers: a field, an index, `k` or a filter uses the `retrievers`
+  form, so every option has one spelling and the top level stays one key per stage.
+  Inside `retrievers` a shorthand would be ambiguous with a retriever named `text`.
+  Context sources still spell theirs `text` + `text_field` and `vector` +
+  `vector_index`; they should move to the same retriever-shaped query as `/query`,
+  keeping those keys as v0.4 aliases, so both share one grammar.
+- **An unnamed index is inferred only when exactly one fits.** An explicit `index`
+  always wins. Otherwise lowering emits the placeholder `$auto` and the
+  coordinator binds it before parsing (`index_selection.zig`, from
+  `bindIndexAliases`): for query text, the table's only managed embeddings index (dense
+  before sparse); for a vector, the only index of its dimension. None is 400
+  `semantic_index_required`; several are 400 `ambiguous_semantic_index` with
+  `candidates`; a text retriever without `index` on a table with several full-text
+  indexes and none active is 400 `ambiguous_text_index`. Semantic retrieval never falls
+  back to BM25, and an index that is rebuilding or whose embedder is down keeps its own
+  error rather than handing over to another candidate. Embedded Lite still requires the
+  index.

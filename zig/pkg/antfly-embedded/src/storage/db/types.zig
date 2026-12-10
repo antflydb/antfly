@@ -3167,6 +3167,55 @@ pub const RerankOrder = struct {
         return out[0..n];
     }
 
+    /// Each present stage's window: how many of its input it reranks. The
+    /// first stage's window is the retrieval window, and each later stage
+    /// reranks the top of its predecessor's output. A first stage without a
+    /// `candidate_count` covers what the stages after it need (so a model
+    /// reranker before `evaluate` orders every evaluated candidate); a later
+    /// one reranks everything its predecessor kept.
+    pub fn windows(self: RerankOrder, req: anytype, out: *[3]u32) []const u32 {
+        var stage_buf: [3]RerankStage = undefined;
+        const stages = self.present(req, &stage_buf);
+        var i = stages.len;
+        while (i > 0) {
+            i -= 1;
+            out[i] = explicitStageWindow(req, stages[i]) orelse blk: {
+                const own = defaultStageWindow(req, stages[i]);
+                break :blk if (i + 1 < stages.len) @max(own, out[i + 1]) else own;
+            };
+        }
+        if (stages.len > 1) for (stages[1..], 1..) |stage, j| {
+            if (explicitStageWindow(req, stage) == null) out[j] = out[j - 1];
+        };
+        return out[0..stages.len];
+    }
+
+    /// A later stage cannot rerank candidates an earlier stage dropped.
+    pub fn validateWindows(self: RerankOrder, req: anytype) !void {
+        var stage_buf: [3]RerankStage = undefined;
+        const stages = self.present(req, &stage_buf);
+        var window_buf: [3]u32 = undefined;
+        const counts = self.windows(req, &window_buf);
+        if (stages.len > 1) for (stages[1..], 1..) |stage, j| {
+            if (explicitStageWindow(req, stage)) |count| if (count > counts[j - 1]) return error.InvalidQueryRequest;
+        };
+    }
+
+    fn explicitStageWindow(req: anytype, stage: RerankStage) ?u32 {
+        return switch (stage) {
+            .graph_metric => req.graph_metric_rerank.?.candidate_count,
+            .model => if (req.reranker.?.candidate_count) |count| std.math.cast(u32, count) orelse std.math.maxInt(u32) else null,
+            .evaluate => req.evaluation_limit,
+        };
+    }
+
+    fn defaultStageWindow(req: anytype, stage: RerankStage) u32 {
+        return switch (stage) {
+            .graph_metric => graphMetricRerankCandidateCount(req.graph_metric_rerank.?, req.offset, req.limit),
+            .model, .evaluate => req.offset +| req.limit,
+        };
+    }
+
     /// Whether retrieval applies the graph metric blend (it is first).
     pub fn graphMetricInRetrieval(self: RerankOrder, req: anytype) bool {
         if (self.graph_metric_at_coordinator) return false;
@@ -3197,6 +3246,9 @@ pub const NamedGraphRetriever = struct {
     /// Executor name of the ranked list the traversal starts from.
     start_set: []const u8,
     query: graph_query_mod.GraphQuery,
+    /// The retriever's `score` as JSON (`api/traverse_score.zig`); empty
+    /// for the default `path_cost`.
+    score_json: []const u8 = "",
 };
 
 pub const GraphMetricFreshness = enum {

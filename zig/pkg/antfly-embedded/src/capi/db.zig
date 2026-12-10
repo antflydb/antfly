@@ -7112,7 +7112,10 @@ fn liteQueryAggregationsAlloc(handle: *Handle, req: db_mod.types.SearchRequest, 
             full.captured_relations = &.{};
             full.relation_aggregation_sources = .{};
             full.graph_queries = &.{};
-            var source = try plan.collectFullResult(a, source_req, full, plan.SearchCapability.borrow(h.database()), "lite");
+            // The rerun loads the paths these aggregations read.
+            var original = source_req;
+            original.aggregations_json = aggregations_json;
+            var source = try plan.collectFullResult(a, original, full, plan.SearchCapability.borrow(h.database()), "lite");
             defer source.deinit();
             const requests = try query_api.parseAggregationRequestsJson(a, aggregations_json);
             defer query_api.freeAggregationRequests(a, requests);

@@ -37,6 +37,28 @@ pub const Context = struct {
 
 threadlocal var active_context: ?*Context = null;
 
+threadlocal var index_candidates_buf: [1024]u8 = undefined;
+threadlocal var index_candidates_len: usize = 0;
+
+/// The indexes an unnamed retriever could use, for an ambiguity response.
+pub fn recordIndexCandidates(names: []const []const u8) void {
+    var len: usize = 0;
+    for (names, 0..) |name, i| {
+        const separator: []const u8 = if (i == 0) "" else ",";
+        if (len + separator.len + name.len > index_candidates_buf.len) break;
+        @memcpy(index_candidates_buf[len..][0..separator.len], separator);
+        len += separator.len;
+        @memcpy(index_candidates_buf[len..][0..name.len], name);
+        len += name.len;
+    }
+    index_candidates_len = len;
+}
+
+/// Comma-separated candidates last recorded on this thread.
+pub fn indexCandidates() []const u8 {
+    return index_candidates_buf[0..index_candidates_len];
+}
+
 pub fn recordMissingIndex(alloc: std.mem.Allocator, name: []const u8) !void {
     const context = active_context orelse return;
     context.clearMissingIndex();

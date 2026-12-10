@@ -99,6 +99,8 @@ export function fixedDurationNanoseconds(text: string): bigint {
   return total;
 }
 
+// Series membership stays a `filter_query` date range: the server's temporal
+// materializations recognize that shape, not yet a canonical `query` range.
 function rangeFilter(range: SeriesRange) {
   if (!range.timestamp || instant(range.start) >= instant(range.end))
     throw new TypeError("A timestamp field and increasing [start, end) range are required");
