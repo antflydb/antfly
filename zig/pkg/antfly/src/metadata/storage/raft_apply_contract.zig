@@ -601,6 +601,7 @@ pub const CatalogProjectionRequest = union(enum) {
     native_primary_fenced_range: u64,
     native_primary_drain_endpoints: @import("../native_primary_birth.zig").Publication,
     native_primary_drained_store_control: struct { bytes: []const u8, observe: bool },
+    native_primary_release_control: struct { publication: @import("../native_primary_birth.zig").Publication, observe: bool },
     native_primary_drain_scope: @import("../native_primary_birth.zig").Retirement.DrainRequest,
     native_primary_retirement_progress: @import("../native_primary_birth.zig").Publication,
     native_primary_fenced_range_control: struct { bytes: []const u8, observe: bool },

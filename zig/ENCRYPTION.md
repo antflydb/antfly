@@ -3465,8 +3465,13 @@ and the request challenge with Ed25519 and ML-DSA-87. Metadata verifies
 both signatures against the current enrollment during metadata Raft apply
 at protocol floor 298. It records the store root and its exact coverage
 in a compact entry that survives snapshots. Retries send requests only
-to stores without a committed acknowledgement. Public DROP still needs
-to release the name and reclaim storage after every store is recorded.
+to stores without a committed acknowledgement. At metadata protocol floor
+299, a private release command checks every committed acknowledgement
+before removing the exact table name from the catalog. The original
+publication and range claims stay available for cleanup. Recreating the
+name uses a new table identity and generation, and an old release retry
+cannot remove the new reservation. Public DROP still needs to invoke this
+sequence and reclaim the retired storage.
 Public backup and restore integration, cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 

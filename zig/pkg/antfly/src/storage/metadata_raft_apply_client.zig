@@ -1482,6 +1482,11 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_drain_endpoints = serving });
     }
 
+    pub fn nativePrimaryReleaseControl(self: *RaftApplyStore, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_release_control = .{ .publication = serving, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
     pub fn nativePrimaryDrainedStoreControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
         const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_drained_store_control = .{ .bytes = bytes, .observe = observe } });
         if (!ok) return error.MetadataMutationOutcomeUnknown;

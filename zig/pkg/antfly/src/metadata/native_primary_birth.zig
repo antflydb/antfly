@@ -435,6 +435,44 @@ pub const Retirement = struct {
         drain: *const fn (*anyopaque, std.mem.Allocator, DrainRequest, @import("antfly_local_sources").api_operation.RequestContext) anyerror!readiness.Receipt,
     };
 
+    pub const Released = struct {
+        publication: Publication,
+        successor_table_id: u64,
+
+        pub const encoded_size = Publication.encoded_size + 8;
+
+        pub fn successor(authority: primary_placement.Authority, publication: Publication) u64 {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update("antfly/native-primary-retirement/successor/v1\x00");
+            hash.update(&Retirement.intent(authority, publication));
+            const id = hash.finalResult();
+            return std.mem.readInt(u64, id[0..8], .big);
+        }
+
+        pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+            return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_released:{d}:", .{group});
+        }
+
+        pub fn key(buf: []u8, group: u64, table_id: u64) ![]const u8 {
+            return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_released:{d}:{d}", .{ group, table_id });
+        }
+
+        pub fn encode(self: Released) [encoded_size]u8 {
+            var bytes: [encoded_size]u8 = undefined;
+            bytes[0..Publication.encoded_size].* = self.publication.encode();
+            std.mem.writeInt(u64, bytes[Publication.encoded_size..][0..8], self.successor_table_id, .big);
+            return bytes;
+        }
+
+        pub fn decode(bytes: []const u8) !Released {
+            if (bytes.len != encoded_size) return error.InvalidCatalogRecord;
+            const publication = try Publication.decode(bytes[0..Publication.encoded_size]);
+            const id = std.mem.readInt(u64, bytes[Publication.encoded_size..][0..8], .big);
+            if (id == 0 or id == publication.table_id) return error.InvalidCatalogRecord;
+            return .{ .publication = publication, .successor_table_id = id };
+        }
+    };
+
     pub const Progress = struct {
         publication: Publication,
         intent: [32]u8,

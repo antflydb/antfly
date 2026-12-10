@@ -13813,6 +13813,7 @@ pub const TransitionCommand = union(enum) {
     begin_native_primary_retirement: native_birth.Publication,
     confirm_native_primary_fenced_range: []const u8,
     confirm_native_primary_drained_store: []const u8,
+    release_native_primary_name: native_birth.Publication,
     reserve_native_primary_table: []const u8,
     reserve_managed_table: []const u8,
     apply_managed_replica_cohort: []const u8,
@@ -14176,7 +14177,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
         .complete_relational_index_source => |bytes| if (bytes.len == 0 or bytes.len > index_delivery.max_completion_bytes) return error.InvalidGenerationPublication,
         .apply_fk_initial_create => |bytes| if (bytes.len == 0 or bytes.len > fk_generation_publication.max_bytes) return error.InvalidGenerationPublication,
         .apply_managed_table_file => |bytes| if (bytes.len == 0 or bytes.len > managed_file.max_command_bytes) return error.CatalogCommandTooLarge,
-        .publish_native_primary_routes, .begin_native_primary_retirement => |publication| try publication.validate(),
+        .publish_native_primary_routes, .begin_native_primary_retirement, .release_native_primary_name => |publication| try publication.validate(),
         .confirm_native_primary_drained_store => |bytes| if (bytes.len == 0 or bytes.len > native_birth.Retirement.DrainProof.max_encoded_bytes) return error.CatalogCommandTooLarge,
         .confirm_native_primary_mount, .confirm_native_primary_fenced_range => |bytes| if (bytes.len == 0 or bytes.len > native_readiness.max_mount_command_bytes) return error.CatalogCommandTooLarge,
         .admit_native_primary => |bytes| if (bytes.len == 0 or bytes.len > native_readiness.max_command_bytes) return error.CatalogCommandTooLarge,
@@ -20573,7 +20574,7 @@ pub const RaftApplyStore = struct {
                 .adopt, .foreign_keys => true,
             },
             .apply_changefeed_control => false,
-            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .admit_native_primary, .confirm_native_primary_mount, .confirm_native_primary_fenced_range, .confirm_native_primary_drained_store, .reserve_native_primary_table, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table, .publish_native_primary_routes, .begin_native_primary_retirement, .update_sql_selinux_authority => false,
+            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .admit_native_primary, .confirm_native_primary_mount, .confirm_native_primary_fenced_range, .confirm_native_primary_drained_store, .reserve_native_primary_table, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table, .publish_native_primary_routes, .begin_native_primary_retirement, .release_native_primary_name, .update_sql_selinux_authority => false,
             else => true,
         });
         try self.stageStandaloneHotStandby(&txn, &capture, group_id);
@@ -22864,6 +22865,7 @@ pub const RaftApplyStore = struct {
     /// Reservations can retain native-loss pins or the exact replacement
     /// transaction's SQL lock pins. Final publication retains the full guard.
     fn relationTopologyMutationAllowedTxnMode(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, table_id: u64, retaining_participants: bool, replacement_owner: ?PreparedTransactions.Identity) !bool {
+        if (try nativePrimaryReleasedTxn(txn, group_id, table_id) != null) return error.TableTransitionActive;
         if (try scope_retirement.member(txn, group_id, .table, table_id) != null) return error.TableTransitionActive;
         // An admitted external cohort pins physical owners and definitions
         // until every native terminal handoff is durable. This is a point
@@ -26894,6 +26896,69 @@ pub const RaftApplyStore = struct {
         return publication;
     }
 
+    fn nativePrimaryReleasedTxn(txn: *docstore.DocStore.Txn, group: u64, table_id: u64) !?native_birth.Retirement.Released {
+        var key: [256]u8 = undefined;
+        const bytes = (try stagingGet(txn, try native_birth.Retirement.Released.key(&key, group, table_id))) orelse return null;
+        const released = try native_birth.Retirement.Released.decode(bytes);
+        if (released.publication.table_id != table_id) return error.InvalidCatalogRecord;
+        return released;
+    }
+
+    pub fn nativePrimaryReleaseControl(self: *RaftApplyStore, group: u64, publication: native_birth.Publication, observe: bool) !void {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        try self.releaseNativePrimaryNameTxn(&txn, group, publication, if (observe) .observe else .preflight);
+    }
+
+    fn releaseNativePrimaryNameTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, publication: native_birth.Publication, mode: NativePrimaryAdmissionMode) !void {
+        try publication.validate();
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.native_primary_name_release_version);
+        if (try nativePrimaryReleasedTxn(txn, group, publication.table_id)) |current| {
+            if (!std.meta.eql(current.publication, publication)) return error.CatalogGenerationChanged;
+            return;
+        }
+        if (mode == .observe) return error.MetadataMutationOutcomeUnknown;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const header = try nativePrimaryHeader(a, txn, group, publication.table_id);
+        const inventory = try nativePrimaryDrainInventory(a, txn, group, publication);
+        const intent = native_birth.Retirement.intent(header.authority, publication);
+        try requireAllNativeStoresDrained(txn, group, publication.table_id, &inventory, intent);
+        var name_buffer: [catalog_name_key_buffer_bytes]u8 = undefined;
+        const name = try native_birth.nameKey(&name_buffer, group, header.table.name);
+        const owner = (try stagingGet(txn, name)) orelse return error.CatalogGenerationChanged;
+        if (owner.len != 8 or std.mem.readInt(u64, owner[0..8], .big) != publication.table_id or
+            (try nativeListingIdTxn(a, txn, group, header.table.name)) != publication.table_id)
+            return error.CatalogGenerationChanged;
+
+        const successor = native_birth.Retirement.Released.successor(header.authority, publication);
+        var key: [256]u8 = undefined;
+        if (successor == 0 or successor == publication.table_id or
+            try stagingGet(txn, try native_birth.tableKey(&key, group, successor)) != null or
+            try stagingGet(txn, try tableKeyForGroup(&key, group, successor)) != null or
+            try stagingGet(txn, try tableTransitionFenceKeyForGroup(&key, group, successor)) != null or
+            try stagingGet(txn, try restore_staging.identityKey(&key, group, .table, successor)) != null or
+            try stagingGet(txn, try restore_staging.identityKey(&key, group, .old_table, successor)) != null)
+            return error.CatalogAlreadyExists;
+        const generation = try self.loadTableTransitionFenceTxn(txn, group, publication.table_id);
+        if (generation.generation != publication.transition_generation or generation.active() or generation.range_membership.count != 0)
+            return error.CatalogGenerationChanged;
+        if (generation.generation >= std.math.maxInt(u64) - 1) return error.TableTransitionGenerationExhausted;
+        if (mode == .preflight) return;
+
+        // Keep the original claims for cleanup and stale-route rejection.
+        // The successor starts at the next generation with a distinct ID.
+        const released: native_birth.Retirement.Released = .{ .publication = publication, .successor_table_id = successor };
+        try txn.delete(name);
+        try removeNativeListingTxn(a, txn, group, header.table);
+        try txn.put(try native_birth.Retirement.Released.key(&key, group, publication.table_id), &released.encode());
+        var fence: [table_transition_fence_encoded_len]u8 = undefined;
+        encodeTableTransitionFence(&fence, .{ .generation = generation.generation + 1 });
+        try txn.put(try tableTransitionFenceKeyForGroup(&key, group, publication.table_id), &fence);
+        try txn.put(try tableTransitionFenceKeyForGroup(&key, group, successor), &fence);
+    }
+
     fn nativePrimaryRetirementTxn(txn: *docstore.DocStore.Txn, group: u64, publication: native_birth.Publication) !bool {
         var key: [256]u8 = undefined;
         const raw = (try stagingGet(txn, try native_birth.Retirement.key(&key, group, publication.table_id))) orelse return false;
@@ -27108,6 +27173,17 @@ pub const RaftApplyStore = struct {
             !std.crypto.timing_safe.eql([32]u8, intent, record.intent) or
             !std.crypto.timing_safe.eql(native_readiness.Digest, covered.coverage.digest(), record.coverage))
             return error.InvalidCatalogRecord;
+    }
+
+    fn requireAllNativeStoresDrained(reader: anytype, group: u64, table_id: u64, inventory: *const NativeDrainInventory, intent: [32]u8) !void {
+        var key: [256]u8 = undefined;
+        for (inventory.values()) |entry| {
+            const raw = reader.get(try native_birth.Retirement.DrainedStore.key(&key, group, table_id, entry.target.store_id)) catch |err|
+                return if (err == error.NotFound) error.StorageOwnerAdmissionPending else err;
+            const record = try native_birth.Retirement.DrainedStore.decode(raw);
+            if (record.table_id != table_id or record.target.store_id != entry.target.store_id) return error.InvalidCatalogRecord;
+            try requireNativePrimaryDrainedRecord(inventory, record, intent);
+        }
     }
 
     pub fn nativePrimaryDrainEndpointsJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, publication: native_birth.Publication) ![]u8 {
@@ -37345,6 +37421,10 @@ pub const RaftApplyStore = struct {
             const entry = try seen.getOrPut(self.alloc, id);
             if (entry.found_existing) return error.InvalidRestoreStaging;
             var key_buf: [256]u8 = undefined;
+            if (try nativePrimaryReleasedTxn(&txn, group_id, id)) |released| {
+                id = released.successor_table_id;
+                continue;
+            }
             const retired = (try stagingGet(&txn, try restore_staging.identityKey(&key_buf, group_id, .old_table, id))) orelse return id;
             if (retired.len == 16) return error.RestoreStagingInProgress;
             if (retired.len != 24) return error.InvalidRestoreStaging;
@@ -38683,13 +38763,23 @@ pub const RaftApplyStore = struct {
             if (!std.mem.eql(u8, previous, &id_bytes)) return error.InvalidDerivedCatalogIndex;
             return;
         }
+        try txn.put(key, &id_bytes);
+        try flipNativeListingMembershipTxn(a, txn, group, table);
+    }
+
+    fn removeNativeListingTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, table: metadata.TableRecord) !void {
+        const key = try std.mem.concat(a, u8, &.{ try nativeListingPrefix(a, group), table.name });
+        try txn.delete(key);
+        try flipNativeListingMembershipTxn(a, txn, group, table);
+    }
+
+    fn flipNativeListingMembershipTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, table: metadata.TableRecord) !void {
         var fingerprint = try nativeListingMembershipTxn(a, txn, group);
         const legacy_id = @import("../../system_catalog/projection.zig").legacyIdentity(table.table_id, table.name);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("antfly/native-primary-listing/v1");
         hash.update(&legacy_id);
         for (&fingerprint, hash.finalResult()) |*byte, identity| byte.* ^= identity;
-        try txn.put(key, &id_bytes);
         try txn.put(try nativeListingMembershipKey(a, group), &fingerprint);
     }
 
@@ -38701,6 +38791,7 @@ pub const RaftApplyStore = struct {
         const publications = try docstore.DocStore.scanPrefixTxn(a, txn, prefix);
         for (publications) |row| {
             const publication = try native_birth.Publication.decode(row.value);
+            if (try nativePrimaryReleasedTxn(txn, group, publication.table_id) != null) continue;
             const header = try nativePrimaryHeader(a, txn, group, publication.table_id);
             if (!publication.matches(header)) return error.InvalidCatalogRecord;
             try putNativeListingTxn(a, txn, group, header.table);
@@ -41163,6 +41254,7 @@ pub const RaftApplyStore = struct {
         native_primary_retirement,
         native_primary_fenced_range,
         native_primary_drained_store,
+        native_primary_released,
         native_primary_birth,
         range,
         reconcile_lease,
@@ -41305,6 +41397,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .native_primary_retirement, .key = .{ .prefix = native_birth.Retirement.prefix } },
         .{ .projection = .native_primary_fenced_range, .key = .{ .prefix = native_birth.Retirement.FencedRange.prefix } },
         .{ .projection = .native_primary_drained_store, .key = .{ .prefix = native_birth.Retirement.DrainedStore.prefix } },
+        .{ .projection = .native_primary_released, .key = .{ .prefix = native_birth.Retirement.Released.prefix } },
         .{ .projection = .native_primary_birth, .key = .{ .prefix = native_birth.prefix } },
         .{ .projection = .managed_table_birth, .key = .{ .prefix = managed_birth.prefix } },
         .{ .projection = .managed_table_publication, .key = .{ .prefix = managed_birth.Publication.prefix } },
@@ -41363,6 +41456,7 @@ pub const RaftApplyStore = struct {
             .begin_native_primary_retirement => metadataSnapshotProjectionBit(.native_primary_retirement),
             .confirm_native_primary_fenced_range => metadataSnapshotProjectionBit(.native_primary_fenced_range),
             .confirm_native_primary_drained_store => metadataSnapshotProjectionBit(.native_primary_drained_store),
+            .release_native_primary_name => metadataSnapshotProjectionBit(.native_primary_released) | metadataSnapshotProjectionBit(.native_primary_birth) | metadataSnapshotProjectionBit(.table_transition_fence),
             .reserve_native_primary_table => metadataSnapshotProjectionBit(.native_primary_birth),
             .apply_managed_replica_cohort => metadataSnapshotProjectionBit(.managed_replica_cohort),
             .apply_managed_checkpoint_policy => metadataSnapshotProjectionBit(.managed_checkpoint_policy) | metadataSnapshotProjectionBit(.managed_checkpoint_rollout),
@@ -44683,6 +44777,10 @@ pub const RaftApplyStore = struct {
             },
             .reserve_native_primary_table => |bytes| self.reserveNativePrimaryTableTxn(txn, group_id, bytes, .apply) catch |err| switch (err) {
                 error.InvalidNativePrimaryReadiness, error.CatalogAlreadyExists, error.CatalogGenerationChanged, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => {},
+                else => return err,
+            },
+            .release_native_primary_name => |publication| self.releaseNativePrimaryNameTxn(txn, group_id, publication, .apply) catch |err| switch (err) {
+                error.CatalogAlreadyExists, error.CatalogGenerationChanged, error.StorageOwnerAdmissionPending, error.TableTopologyProtocolUpgradeRequired, error.TableTransitionGenerationExhausted => {},
                 else => return err,
             },
             .confirm_native_primary_drained_store => |bytes| self.confirmNativePrimaryDrainedStoreTxn(txn, group_id, bytes, .apply) catch |err| switch (err) {
@@ -59760,6 +59858,7 @@ const TransitionTag = enum(u8) {
     begin_native_primary_retirement = 120,
     confirm_native_primary_fenced_range = 121,
     confirm_native_primary_drained_store = 122,
+    release_native_primary_name = 123,
     seal_managed_table = 112,
     publish_managed_table = 114,
     advance_managed_table_grants = 113,
@@ -60080,9 +60179,14 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
             try out.append(alloc, @backingInt(TransitionTag.reserve_native_primary_table));
             try appendRequiredString(alloc, &out, bytes);
         },
-        .publish_native_primary_routes, .begin_native_primary_retirement => |publication| {
+        .publish_native_primary_routes, .begin_native_primary_retirement, .release_native_primary_name => |publication| {
             try publication.validate();
-            const tag: TransitionTag = if (command == .publish_native_primary_routes) .publish_native_primary_routes else .begin_native_primary_retirement;
+            const tag: TransitionTag = switch (command) {
+                .publish_native_primary_routes => .publish_native_primary_routes,
+                .begin_native_primary_retirement => .begin_native_primary_retirement,
+                .release_native_primary_name => .release_native_primary_name,
+                else => unreachable,
+            };
             try out.append(alloc, @backingInt(tag));
             try appendRequiredString(alloc, &out, &publication.encode());
         },
@@ -60797,6 +60901,10 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
         .begin_native_primary_retirement => blk: {
             const bytes = try borrowRequiredString(encoded, &pos);
             break :blk .{ .begin_native_primary_retirement = try native_birth.Publication.decode(bytes) };
+        },
+        .release_native_primary_name => blk: {
+            const bytes = try borrowRequiredString(encoded, &pos);
+            break :blk .{ .release_native_primary_name = try native_birth.Publication.decode(bytes) };
         },
         .confirm_native_primary_drained_store => blk: {
             const bytes = try borrowRequiredString(encoded, &pos);
@@ -66538,8 +66646,12 @@ fn validateNativePrimaryBirthSnapshotTable(
     const cluster = try decodeMetadataIncarnationRecord(values.get(try metadataIncarnationKeyForGroup(&key, group)) orelse
         return error.InvalidMetadataSnapshot);
     if (!std.mem.eql(u8, &cluster.incarnation, &header.authority.metadata_incarnation)) return error.InvalidMetadataSnapshot;
-    const owner = values.get(try native_birth.nameKey(&key, group, header.table.name)) orelse return error.InvalidMetadataSnapshot;
-    if (owner.len != 8 or std.mem.readInt(u64, owner[0..8], .big) != header.table.table_id) return error.InvalidMetadataSnapshot;
+    const released = values.contains(try native_birth.Retirement.Released.key(&key, group, header.table.table_id));
+    const owner = values.get(try native_birth.nameKey(&key, group, header.table.name));
+    if (owner) |value| {
+        if (value.len != 8 or (std.mem.readInt(u64, value[0..8], .big) == header.table.table_id) == released)
+            return error.InvalidMetadataSnapshot;
+    } else if (!released) return error.InvalidMetadataSnapshot;
 
     const voters = try a.alloc([]const native_birth.Target, header.table.min_ranges);
     for (voters, 0..) |*targets, ordinal| {
@@ -66559,7 +66671,7 @@ fn validateNativePrimaryBirthSnapshotTable(
     };
     if (!std.crypto.timing_safe.eql(native_readiness.Digest, header.reservation, try reservation.digest(a)))
         return error.InvalidMetadataSnapshot;
-    return 2 + voters.len;
+    return 1 + @as(usize, @intFromBool(!released)) + voters.len;
 }
 
 fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows: []const docstore.OwnedKVPair, values: *const std.StringHashMapUnmanaged([]const u8), cancelled: ?*const std.atomic.Value(bool)) !void {
@@ -66624,6 +66736,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     const fenced_prefix = try native_birth.Retirement.FencedRange.prefix(&fenced_prefix_buf, group_id);
     var drained_prefix_buf: [256]u8 = undefined;
     const drained_prefix = try native_birth.Retirement.DrainedStore.prefix(&drained_prefix_buf, group_id);
+    var released_prefix_buf: [256]u8 = undefined;
+    const released_prefix = try native_birth.Retirement.Released.prefix(&released_prefix_buf, group_id);
     var drain_arena = std.heap.ArenaAllocator.init(alloc);
     defer drain_arena.deinit();
     const drain_alloc = drain_arena.allocator();
@@ -66785,6 +66899,29 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                 };
             }
             required_version = @max(required_version, topology_protocol.native_primary_birth_version);
+        } else if (std.mem.startsWith(u8, row.key, released_prefix)) {
+            const released = native_birth.Retirement.Released.decode(row.value) catch return error.InvalidMetadataSnapshot;
+            const original = released.publication;
+            var key: [256]u8 = undefined;
+            if (!std.mem.eql(u8, row.key, try native_birth.Retirement.Released.key(&key, group_id, original.table_id)))
+                return error.InvalidMetadataSnapshot;
+            const cluster = try decodeMetadataIncarnationRecord(values.get(try metadataIncarnationKeyForGroup(&key, group_id)) orelse return error.InvalidMetadataSnapshot);
+            const authority: RaftApplyStore.NativePrimaryAuthority = .{ .metadata_group_id = group_id, .metadata_incarnation = cluster.incarnation };
+            if (released.successor_table_id != native_birth.Retirement.Released.successor(authority, original))
+                return error.InvalidMetadataSnapshot;
+            var release_arena = std.heap.ArenaAllocator.init(alloc);
+            defer release_arena.deinit();
+            const reader = ManagedRangeReader{ .values_by_key = values };
+            const inventory = RaftApplyStore.nativePrimaryDrainInventory(release_arena.allocator(), reader, group_id, original) catch |err|
+                return if (err == error.OutOfMemory) err else error.InvalidMetadataSnapshot;
+            RaftApplyStore.requireAllNativeStoresDrained(reader, group_id, original.table_id, &inventory, native_birth.Retirement.intent(authority, original)) catch
+                return error.InvalidMetadataSnapshot;
+            for ([_]u64{ original.table_id, released.successor_table_id }) |id| {
+                const fence_bytes = values.get(try tableTransitionFenceKeyForGroup(&key, group_id, id)) orelse return error.InvalidMetadataSnapshot;
+                const fence = decodeTableTransitionFence(fence_bytes) catch return error.InvalidMetadataSnapshot;
+                if (fence.generation <= original.transition_generation) return error.InvalidMetadataSnapshot;
+            }
+            required_version = @max(required_version, topology_protocol.native_primary_name_release_version);
         } else if (std.mem.startsWith(u8, row.key, drained_prefix)) {
             const record = native_birth.Retirement.DrainedStore.decode(row.value) catch return error.InvalidMetadataSnapshot;
             var key: [256]u8 = undefined;
@@ -68796,6 +68933,62 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     try std.testing.expect(try drain_restored.snapshotBuilder().installSnapshot(a, group, 23, drain_image));
     try drain_restored.nativePrimaryDrainedStoreControl(group, drain_bytes, true);
     try std.testing.expectEqualStrings(remaining_drain_json, try drain_restored.nativePrimaryDrainEndpointsJson(a, group, publication));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, drain_restored.nativePrimaryReleaseControl(group, publication, false));
+    upgraded.version = topology_protocol.native_primary_name_release_version;
+    try drain_restored.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
+    try std.testing.expectError(error.StorageOwnerAdmissionPending, drain_restored.nativePrimaryReleaseControl(group, publication, false));
+    try Apply.command(&drain_restored, a, group, 24, .{ .release_native_primary_name = publication });
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, drain_restored.nativePrimaryReleaseControl(group, publication, true));
+    try std.testing.expectEqual(publication.table_id, try drain_restored.resolveTableCreateIdentity(group, publication.table_id));
+    for (remaining_drains, 25..) |endpoint, index| {
+        const remaining_request: native_birth.Retirement.DrainRequest = .{ .publication = publication, .target = endpoint.target, .nonce = @splat(37) };
+        const remaining_scope = try std.json.parseFromSliceLeaky(native_birth.Retirement.DrainScope, a, try drain_restored.nativePrimaryDrainScopeJson(a, group, remaining_request), .{});
+        const ordinal = std.mem.indexOfScalar(u64, &nodes, endpoint.target.node_id) orelse return error.TestUnexpectedResult;
+        const final_receipt: native_birth.Retirement.DrainProof = .{
+            .request = remaining_request,
+            .receipt = try native_readiness.Receipt.sign(endpoint.target.node_id, roots[ordinal], &pq_roots[ordinal], remaining_scope.message(pq_roots[ordinal].key_id), native_birth.Retirement.drain_context),
+        };
+        try Apply.command(&drain_restored, a, group, @intCast(index), .{ .confirm_native_primary_drained_store = try std.json.Stringify.valueAlloc(a, final_receipt, .{}) });
+    }
+    const release_index = 25 + remaining_drains.len;
+    try drain_restored.nativePrimaryReleaseControl(group, publication, false);
+    try Apply.command(&drain_restored, a, group, @intCast(release_index), .{ .release_native_primary_name = publication });
+    try drain_restored.nativePrimaryReleaseControl(group, publication, true);
+    try std.testing.expectError(error.CatalogGenerationChanged, drain_restored.nativePrimaryReleaseControl(group, wrong, true));
+    try std.testing.expectError(error.TableNotFound, drain_restored.listPublishedSystemCatalogTables(a, group, status_request));
+    {
+        var txn = try drain_restored.store.beginReadTxn();
+        defer txn.abort();
+        try std.testing.expect(!try system_catalog_storage.nativePrimaryNameReserved(a, &txn, group, system_catalog.default_namespace_id, private_table.name));
+        try std.testing.expect(!try drain_restored.committedTopologyMutationAllowedTxn(&txn, group, publication.table_id));
+    }
+    const successor_id = try drain_restored.resolveTableCreateIdentity(group, publication.table_id);
+    try std.testing.expect(successor_id != publication.table_id);
+    var recreate_definition = private_table;
+    recreate_definition.table_id = successor_id;
+    const recreate = try std.json.parseFromSliceLeaky(native_birth.CreatePlan, a, try drain_restored.nativePrimaryCreatePlanJson(a, group, recreate_definition), .{});
+    try std.testing.expect(recreate == .reserve);
+    try std.testing.expectEqual(publication.transition_generation + 1, recreate.reserve.transition_generation);
+    const fresh_group = try @import("../../api/tables.zig").deriveInitialRangeGroupIdForGeneration(recreate.reserve.table.name, 0, recreate.reserve.table.min_ranges, recreate.reserve.transition_generation);
+    try std.testing.expect(fresh_group != first_private_group and fresh_group != second_group);
+    const recreate_bytes = try std.json.Stringify.valueAlloc(a, recreate.reserve, .{});
+    try Apply.command(&drain_restored, a, group, @intCast(release_index + 1), .{ .reserve_native_primary_table = recreate_bytes });
+    try Apply.command(&drain_restored, a, group, @intCast(release_index + 2), .{ .release_native_primary_name = publication });
+    {
+        var txn = try drain_restored.store.beginReadTxn();
+        defer txn.abort();
+        var key: [512]u8 = undefined;
+        const reused_name = try txn.get(try native_birth.nameKey(&key, group, private_table.name));
+        try std.testing.expectEqual(successor_id, std.mem.readInt(u64, reused_name[0..8], .big));
+    }
+    const released_image = try drain_restored.snapshotBuilder().buildSnapshot(a, group);
+    const released_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/release-restored", .{tmp.sub_path});
+    var release_restored = try RaftApplyStore.init(alloc, .{ .root_dir = released_path });
+    defer release_restored.deinit();
+    try std.testing.expect(try release_restored.snapshotBuilder().installSnapshot(a, group, @intCast(release_index + 2), released_image));
+    try release_restored.nativePrimaryReleaseControl(group, publication, true);
+    try std.testing.expectEqual(successor_id, try release_restored.resolveTableCreateIdentity(group, publication.table_id));
+    try std.testing.expectError(error.TableNotFound, release_restored.listPublishedSystemCatalogTables(a, group, status_request));
     drain_request.target.root_incarnation += 1;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, retiring_store.nativePrimaryDrainScopeJson(a, group, drain_request));
 }

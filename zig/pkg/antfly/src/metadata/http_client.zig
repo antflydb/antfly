@@ -5927,7 +5927,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .managed_cohort_attestation_scope => @import("managed_replica_cohort.zig").max_attestation_bytes,
         .native_primary_preparation_cut, .native_primary_writer_cut => @import("native_primary_birth.zig").max_cut_bytes,
         .prepare_native_primary_create, .prepare_native_primary_mounts => 64 * 1024,
-        .publish_native_primary_routes, .begin_native_primary_retirement, .fence_native_primary_range, .verify_native_primary_retirement_support => 1024,
+        .publish_native_primary_routes, .begin_native_primary_retirement, .fence_native_primary_range, .release_native_primary_name, .verify_native_primary_retirement_support => 1024,
         .advance_native_primary_retirement => @import("native_primary_birth.zig").Retirement.Progress.max_encoded_bytes,
         .drain_native_primary_table => @import("native_primary_birth.zig").Retirement.DrainProgress.max_encoded_bytes,
         .native_primary_retirement_route => @import("native_primary_birth.zig").Retirement.Route.max_encoded_bytes,

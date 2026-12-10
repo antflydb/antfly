@@ -3091,6 +3091,13 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
                 break :blk services.beginNativePrimaryRetirement(svc, alloc, context, publication);
             return error.UnsupportedOperation;
         },
+        .release_native_primary_name => |publication| blk: {
+            const services = @import("../metadata/service.zig");
+            const Service = @TypeOf(svc.*);
+            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
+                break :blk services.releaseNativePrimaryName(svc, alloc, context, publication);
+            return error.UnsupportedOperation;
+        },
         .drain_native_primary_table => |publication| blk: {
             const services = @import("../metadata/service.zig");
             const Service = @TypeOf(svc.*);
