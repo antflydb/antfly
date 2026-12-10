@@ -199,7 +199,7 @@ def test_semantic_retrievers_bind_the_only_eligible_index(stateful_api):
             {"name": name, "type": "embeddings", "external": True, "dimension": 3},
         ).raise_for_status()
 
-    add("first")
+    add("_first")
     stateful_api.batch_write(
         table, inserts={"a": {"body": "x"}}, sync_level="full_index"
     )
@@ -222,7 +222,7 @@ def test_semantic_retrievers_bind_the_only_eligible_index(stateful_api):
         {
             "retrievers": {
                 "automatic": {"semantic": {"vector": [1, 0, 0]}},
-                "named": {"semantic": {"index": "first", "vector": [0, 1, 0]}},
+                "named": {"semantic": {"index": "_first", "vector": [0, 1, 0]}},
             }
         },
     )
@@ -233,7 +233,7 @@ def test_semantic_retrievers_bind_the_only_eligible_index(stateful_api):
     assert ambiguous.status_code == 400, ambiguous.text
     error = ambiguous.json()
     assert error["code"] == "ambiguous_semantic_index", error
-    assert sorted(error["candidates"]) == ["first", "second"], error
+    assert sorted(error["candidates"]) == ["_first", "second"], error
     named = _query(
         stateful_api,
         table,
@@ -287,7 +287,8 @@ def test_join_right_filters_take_the_structured_query(stateful_api):
     stateful_api.batch_write(
         customers,
         inserts={
-            "c1": {"id": "c1", "tier": "premium"},
+            "c1": {"id": "c1", "tier": "premium", "region": "north"},
+            "c3": {"id": "c3", "tier": "premium", "region": "south"},
             "c2": {"id": "c2", "tier": "free"},
         },
         sync_level="full_index",
@@ -297,6 +298,7 @@ def test_join_right_filters_take_the_structured_query(stateful_api):
         inserts={
             "o1": {"customer_id": "c1", "amount": 5},
             "o2": {"customer_id": "c2", "amount": 7},
+            "o3": {"customer_id": "c3", "amount": 9},
         },
         sync_level="full_index",
     )
@@ -309,7 +311,12 @@ def test_join_right_filters_take_the_structured_query(stateful_api):
                 "join_type": "inner",
                 "on": {"left_field": "customer_id", "right_field": "id"},
                 "right_filters": {
-                    "query": {"term": {"field": "tier", "value": "premium"}}
+                    "query": {
+                        "bool": {
+                            "must": [{"match": "north", "field": "region"}],
+                            "filter": [{"term": {"field": "tier", "value": "premium"}}],
+                        }
+                    }
                 },
             },
             "limit": 10,

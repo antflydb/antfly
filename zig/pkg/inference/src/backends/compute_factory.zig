@@ -32,6 +32,7 @@ pub const NativePolicy = struct {
     observe_allocations: bool = false,
     quantized_activations: native.QuantizedActivationPolicy = .automatic,
     borrow_bf16_linear_weights: bool = false,
+    bf16_decoder_prefill: bool = false,
     decoder_weight_prefix: []const u8 = "model",
     cache_bf16_weight_mirrors: bool = false,
     prepare_native_weight_matrices: bool = true,
@@ -76,6 +77,7 @@ pub fn createNative(allocator: std.mem.Allocator, weights: *native.WeightStore, 
     compute.quantized_activation_policy = policy.quantized_activations;
     compute.prepare_native_weight_matrices = policy.prepare_native_weight_matrices;
     compute.borrow_bf16_linear_weights = policy.borrow_bf16_linear_weights;
+    compute.bf16_decoder_prefill = policy.bf16_decoder_prefill;
     compute.decoder_weight_prefix = policy.decoder_weight_prefix;
     compute.cache_embeddinggemma2_bf16_weights = policy.cache_bf16_weight_mirrors;
     return compute.computeBackend();

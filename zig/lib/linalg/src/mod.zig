@@ -21,6 +21,8 @@ pub const prepared_gemm = @import("packed_gemm.zig");
 pub const gemm = @import("gemm_dispatch.zig");
 pub const pool = @import("pool.zig");
 pub const attention = @import("attention.zig");
+pub const bf16_gemm = @import("bf16_gemm.zig");
+pub const attention_bf16 = @import("attention_bf16.zig");
 pub const layout = @import("attention_layout.zig");
 
 const vec_len = primitives.vec_len;
@@ -800,6 +802,8 @@ test {
     std.testing.refAllDecls(x86);
     std.testing.refAllDecls(@import("cpu_budget.zig"));
     std.testing.refAllDecls(attention);
+    std.testing.refAllDecls(attention_bf16);
+    std.testing.refAllDecls(bf16_gemm);
     std.testing.refAllDecls(primitives);
     std.testing.refAllDecls(layout);
 }

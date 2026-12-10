@@ -2197,6 +2197,7 @@ pub const ComputeBackend = struct {
     /// Synchronous attribution on the media producer's local header. Model
     /// storage and the admitting request outlive every weight lookup.
     mapped_auxiliary_weights: ?*const AuxiliaryWeights.Store = null,
+    session_projector: ?*const @import("../architectures/qwen3vl_projector.zig").SharedGgufWeights = null,
     call_context: ?*const @import("../execution/invocation_context.zig").Context = null,
     embedding_stage: ?*const EmbeddingStageControl = null,
     native_weight_cache: ?*const NativeWeightCacheControl = null,

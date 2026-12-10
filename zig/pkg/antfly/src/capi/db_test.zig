@@ -5772,7 +5772,7 @@ test "capi Lite binds an unnamed semantic index like the server" {
     defer resolver_state.deinit();
     const resolver = resolver_state.resolver();
     const bind = resolver.vtable.bind_index_aliases.?;
-    const vector_request = "{\"indexes\":[\"$auto\"],\"embeddings\":{\"$auto\":[1,0]}}";
+    const vector_request = "{\"indexes\":[\"$auto/index\"],\"embeddings\":{\"$auto/index\":[1,0]}}";
     try std.testing.expectError(error.SemanticIndexRequired, bind(resolver.ptr, alloc, "t", vector_request));
     try handle.db.addIndex(.{ .name = "first", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\"}" });
     // A request that names its index is left alone.
@@ -5780,9 +5780,9 @@ test "capi Lite binds an unnamed semantic index like the server" {
     const bound = (try bind(resolver.ptr, alloc, "t", vector_request)).?;
     defer bound.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, bound.body, "\"first\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bound.body, "$auto") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bound.body, "$auto/index") == null);
     // A raw vector index has no embedder, so query text has nothing to bind.
-    try std.testing.expectError(error.SemanticIndexRequired, bind(resolver.ptr, alloc, "t", "{\"indexes\":[\"$auto\"],\"semantic_search\":\"raft\"}"));
+    try std.testing.expectError(error.SemanticIndexRequired, bind(resolver.ptr, alloc, "t", "{\"indexes\":[\"$auto/index\"],\"semantic_search\":\"raft\"}"));
     try handle.db.addIndex(.{ .name = "second", .kind = .dense_vector, .config_json = "{\"field\":\"other\",\"dims\":2,\"metric\":\"l2_squared\"}" });
     try std.testing.expectError(error.AmbiguousSemanticIndex, bind(resolver.ptr, alloc, "t", vector_request));
     try std.testing.expectEqualStrings("first, second", resolver_state.candidates.items);

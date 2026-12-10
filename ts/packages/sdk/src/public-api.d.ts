@@ -1271,8 +1271,7 @@ export interface paths {
          *     {
          *       "table": "articles",
          *       "retrievers": {
-         *         "meaning": {"semantic": {"index": "title_body_embedding", "text": "artificial intelligence
-         *     applications"}}
+         *         "meaning": {"semantic": {"index": "title_body_embedding", "text": "artificial intelligence applications"}}
          *       },
          *       "limit": 20
          *     }
@@ -19699,7 +19698,7 @@ export interface components {
             /** @description Namespace used to resolve unqualified table names (default `public`). */
             namespace?: string;
         };
-        /** @description A filter (tracked live) or a ranked retrieval (a snapshot), in the same stage shape as `/query`: `query` decides membership, `retrievers` rank (with `fusion`, `rerank`, `post_filter`, `graph`). Any ranking clause makes the whole query a public QueryRequest executed by the table's query engine, with `{"$source":"/pointer"}` bindings anywhere; `limit` (at most 1000) is then the member count, and paging (`offset`, `search_after`, `search_before`), `count`, `aggregations`, and a top-N `order_by` are rejected. Distributed tables refuse query text embedded at query time (a semantic retriever's `text`, or `semantic_search`; data servers have no query embedder); bind a precomputed vector instead. A semantic retriever must name its `index` here. `text` with `text_field` and `vector` with `vector_index` are v0.4 aliases for a single text or vector retriever. */
+        /** @description A filter (tracked live) or a ranked retrieval (a snapshot), in the same stage shape as `/query`: `query` decides membership, `retrievers` rank (with `fusion`, `rerank`, `post_filter`, `graph`). Any ranking clause makes the whole query a public QueryRequest executed by the table's query engine, with `{"$source":"/pointer"}` bindings anywhere; `limit` (at most 1000) is then the member count, and paging (`offset`, `search_after`, `search_before`), `count`, `aggregations`, and a top-N `order_by` are rejected. Distributed tables refuse query text embedded at query time (a semantic retriever's `text`, or `semantic_search`; data servers have no query embedder); bind a precomputed vector instead. Omit `index` to select the only eligible embeddings index. `text` with `text_field` and `vector` with `vector_index` are v0.4 aliases for a single text or vector retriever. */
         EnrichmentContextQuery: {
             /** @description Table queried; omitted means the enrichment's own table. */
             table?: string;

@@ -1481,7 +1481,7 @@ test "api query contract shape lowers text and vector shorthands to named retrie
         },
         .{
             .short = "{\"text\":\"raft\",\"vector\":[1,0]}",
-            .long = "{\"retrievers\":{\"text\":{\"text\":{\"query\":{\"match\":{\"text\":\"raft\",\"field\":\"_all\"}}}},\"vector\":{\"semantic\":{\"index\":\"$auto\",\"vector\":[1,0]}}}}",
+            .long = "{\"retrievers\":{\"text\":{\"text\":{\"query\":{\"match\":{\"text\":\"raft\",\"field\":\"_all\"}}}},\"vector\":{\"semantic\":{\"vector\":[1,0]}}}}",
         },
     }) |case| {
         const short = (try lowerAlloc(a, case.short)).?;
