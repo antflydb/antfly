@@ -435,9 +435,12 @@ twice is not yet reached.
 
 The point-read retry loop carries its absolute deadline with the request
 executor's clock. The privacy-policy check used to convert that deadline to
-native monotonic time, then convert it again for the catalog. Host time could
-elapse between those conversions and alter the remaining milliseconds sent
-on the metadata HTTP request during exact replay.
+native monotonic time, then convert it again for the catalog. The relational
+generation garbage-collection lookup also created its two-second budget
+directly from the host clock. Host time spent on routing or owner admission
+could alter the remaining milliseconds sent on the metadata HTTP request
+during exact replay. The maintenance lookup now takes its budget from the
+shared API executor.
 
 The policy callback now receives the original routing budget and converts
 once at the catalog boundary. When request and catalog share a clock, the

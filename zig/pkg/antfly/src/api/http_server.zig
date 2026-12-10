@@ -1602,6 +1602,7 @@ test "session maintenance activation follows current range leadership without fo
         activation_reads: [2]usize = .{ 0, 0 },
         generation_gc_reads: [2]usize = .{ 0, 0 },
         gc_batches: usize = 0,
+        gc_clock: ?std.Io = null,
         fn owns(ptr: *anyopaque, group: u64) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.leader == group;
@@ -1635,6 +1636,14 @@ test "session maintenance activation follows current range leadership without fo
                 self.activation_reads[range] += 1;
             } else if (options.relational_topology_json.len != 0 and options.relational_activation_json.len == 0) {
                 try std.testing.expectEqual(raft_mod.ReadConsistency.stale, consistency);
+                if (self.gc_clock) |io| {
+                    const budget: table_catalog.RoutingBudget = .{ .deadline_ns = options.execution_deadline_ns, .io = options.execution_io };
+                    try std.testing.expect(budget.io != null);
+                    try std.testing.expectEqual(@as(?u64, platform_time.awakeNs(io) + 2 * std.time.ns_per_s), budget.deadline_ns);
+                } else {
+                    try std.testing.expect(options.execution_io == null);
+                    try std.testing.expect(options.execution_deadline_ns != null);
+                }
                 self.generation_gc_reads[range] += 1;
                 // The lookup now routes to group 20 for both start keys.
                 return .{ .version = 0, .json = try alloc.dupe(u8,
@@ -1650,6 +1659,8 @@ test "session maintenance activation follows current range leadership without fo
             return {};
         }
     };
+    var sim = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 17 * std.time.ns_per_ms });
+    defer sim.deinit();
     var fake: Fake = .{};
     var server = ApiHttpServer.init(std.testing.allocator, .{
         .relational_maintenance_leadership = .{ .ptr = &fake, .vtable = &.{ .is_local_leader = Fake.owns } },
@@ -1671,7 +1682,12 @@ test "session maintenance activation follows current range leadership without fo
     try std.testing.expectEqual([2]usize{ 1, 1 }, fake.generation_gc_reads);
     server.cfg.relational_maintenance_leadership = null;
     fake.leader = 0;
-    for (0..2) |_| try server.advanceRelationalActivationOnce();
+    fake.gc_clock = sim.io();
+    server.cfg.imported_runtime_io = .{ .api = fake.gc_clock };
+    for (0..2) |_| {
+        sim.monotonic_ns += 33 * std.time.ns_per_ms;
+        try server.advanceRelationalActivationOnce();
+    }
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.activation_reads);
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.generation_gc_reads);
     try std.testing.expectEqual(@as(usize, 2), fake.gc_batches);
@@ -7073,9 +7089,11 @@ pub const ApiHttpServer = struct {
         // This read only proposes a GC page. Owner apply rechecks namespace,
         // progress and scanned values before deleting anything. A stale empty
         // response simply leaves discovery to the next scheduled pass.
+        const gc_clock = table_catalog.RoutingBudget.initIo(null, self.sharedApiIo());
         var page_response = (reader.lookup(self.alloc, table.name, owner.start_key, .{
             .relational_topology_json = "{\"mode\":\"generation_gc\"}",
-            .execution_deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s,
+            .execution_deadline_ns = gc_clock.nowNs() +| 2 * std.time.ns_per_s,
+            .execution_io = gc_clock.io,
         }, .stale) catch |err| switch (err) {
             error.UnsupportedOperation => return,
             else => return err,
