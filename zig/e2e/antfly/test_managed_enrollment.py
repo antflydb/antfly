@@ -1171,6 +1171,140 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             cluster.stop(test_failed=bool(report and report.failed))
 
 
+def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
+    cluster = managed_enrollment_cluster
+    cluster._enroll_store_roots(prepare_pq=True)
+    policy = secrets.token_hex(16)
+    _write_keyring(cluster.primary_keyrings / f"{policy}.json")
+    name = "native_encrypted_documents"
+    table = (
+        cluster.data_api_urls[0] + f"/databases/default/namespaces/public/tables/{name}"
+    )
+    document = table + "/documents/account"
+    definition = {"storage": {"primary_key_policy_id": policy}, "num_shards": 1}
+
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        last_read = None
+
+        def create():
+            response = session.post(table, json=definition, timeout=22)
+            if response.status_code == 503:
+                return None
+            assert response.status_code == 201, response.text
+            return response.json()
+
+        def read():
+            nonlocal last_read
+            response = session.get(document, timeout=5)
+            last_read = (response.status_code, response.text[:160])
+            if response.status_code in (404, 503):
+                return None
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def write(marker):
+            row = {"secret": marker}
+            response = session.post(
+                table + "/batch", json={"inserts": {"account": row}}, timeout=12
+            )
+            assert response.status_code == 201, response.text
+            assert wait_until(read, timeout_s=30) == row, cluster.debug_logs()
+
+        def replica_dirs(group):
+            return [
+                cluster.data_volumes[index]
+                / f"data-{node}-replicas"
+                / f"group-{group}"
+                / f"node-{node}"
+                for index, node in enumerate((4, 5, 6))
+            ]
+
+        original = wait_until(create, timeout_s=90)
+        assert original is not None, cluster.debug_logs()
+        original_publication = wait_until(
+            lambda: cluster.catalog_read({"native_primary_drop_target": name}),
+            timeout_s=30,
+        )
+        assert original_publication is not None, cluster.debug_logs()
+        assert int(original_publication["table_id"]) == int(original["table_id"])
+        (old_group,) = original["shards"]
+        old_dirs = replica_dirs(old_group)
+        assert all((path / "native-primary").is_dir() for path in old_dirs)
+        private_value = secrets.token_hex(32)
+        write(private_value)
+        cluster.cold_restart_data_voters()
+        assert wait_until(read, timeout_s=45) == {"secret": private_value}, (
+            last_read,
+            cluster.catalog_read({"native_primary_writer_cut": int(old_group)}),
+            cluster.catalog_read(
+                {
+                    "native_primary_point_route": {
+                        "table": name,
+                        "key_hex": "account".encode().hex(),
+                    }
+                }
+            ),
+            cluster.debug_logs(),
+        )
+        markers = (private_value.encode(), base64.b64encode(private_value.encode()))
+        for path in old_dirs:
+            assert_no_cleartext(path, markers)
+
+        # A live majority can fence the Raft log, but DELETE must still
+        # wait for the outstanding voter's durable apply and store drain.
+        offline = 2
+        cluster.data_procs[offline].kill()
+        cluster.data_procs[offline].wait(timeout=10)
+        try:
+            pending = session.delete(table, timeout=22)
+            assert pending.status_code == 409, pending.text
+            assert pending.headers["X-Antfly-Raft-Mutation-Outcome"] == "unknown-v1"
+            assert all(path.is_dir() for path in old_dirs)
+        finally:
+            cluster.restart_crashed_node(metadata=False, index=offline)
+
+        def drop():
+            response = session.delete(table, timeout=22)
+            if response.status_code in (409, 503):
+                return None
+            assert response.status_code == 204, response.text
+            return True
+
+        assert wait_until(drop, timeout_s=90), cluster.debug_logs()
+        recreated = wait_until(create, timeout_s=90)
+        assert recreated is not None, cluster.debug_logs()
+        assert recreated["table_id"] != original["table_id"]
+        (new_group,) = recreated["shards"]
+        assert new_group != old_group
+        assert session.get(document, timeout=5).status_code == 404
+        successor_value = secrets.token_hex(32)
+        write(successor_value)
+        assert (
+            wait_until(
+                lambda: cluster.catalog_read(
+                    {"drop_native_primary_table": original_publication}
+                ),
+                timeout_s=30,
+            )
+            == original_publication
+        ), cluster.debug_logs()
+        assert wait_until(
+            lambda: all(
+                not path.exists()
+                and not list(path.parent.glob(f".{path.name}.native-retired-*"))
+                for path in old_dirs
+            ),
+            timeout_s=45,
+        ), cluster.debug_logs()
+        assert all(
+            (path / "native-primary").is_dir() for path in replica_dirs(new_group)
+        )
+        assert wait_until(read, timeout_s=30) == {"secret": successor_value}, (
+            cluster.debug_logs()
+        )
+
+
 def _strict_tls_enrollment_cluster(tmp_path, resources):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
