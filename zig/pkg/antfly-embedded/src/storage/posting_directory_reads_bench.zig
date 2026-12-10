@@ -99,6 +99,8 @@ test "cold posting directory traversal benchmark" {
     };
     const Mode = enum { random, normal, checksum };
     const sparse = std.c.getenv("ANTFLY_BENCH_POSTING_SPARSE") != null;
+    const mixed = std.c.getenv("ANTFLY_BENCH_POSTING_MIXED") != null;
+    if (mixed and sparse) return error.ConflictingBenchShapes;
     for ([_]Mode{ .random, .checksum, .normal, .normal, .checksum, .random }) |mode| {
         try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
         const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
@@ -128,7 +130,7 @@ test "cold posting directory traversal benchmark" {
                     for (threads[0..started]) |thread| thread.join();
                 }
                 for (&callers, 0..) |*caller, id| {
-                    caller.* = .{ .id = id, .sparse = sparse };
+                    caller.* = .{ .id = id, .sparse = sparse or (mixed and id % 2 == 1) };
                     threads[id] = try std.Thread.spawn(.{}, Caller.run, .{ caller, &q, &v, &gate, &ready });
                     started += 1;
                 }
@@ -137,10 +139,14 @@ test "cold posting directory traversal benchmark" {
             var after: std.c.rusage = undefined;
             try std.testing.expectEqual(@as(c_int, 0), std.c.getrusage(std.c.rusage.SELF, &after));
             var slowest: u64 = 0;
+            var slowest_sparse: u64 = 0;
+            var slowest_broad: u64 = 0;
             for (callers) |c| {
                 if (c.failure) |err| return err;
                 slowest = @max(slowest, c.elapsed);
+                if (c.sparse) slowest_sparse = @max(slowest_sparse, c.elapsed) else slowest_broad = @max(slowest_broad, c.elapsed);
             }
+            if (mixed) std.debug.print("POSTING_MIXED advice={s} warm={} broad_clients=4 sparse_clients=4 broad_max_ns={d} sparse_max_ns={d}\n", .{ @tagName(mode), warm, slowest_broad, slowest_sparse });
             if (device_start) |begin| {
                 const end = (try Device.sample()).?;
                 std.debug.print("POSTING_IO mode={s} sparse={} warm={} reads={d} bytes={d}\n", .{ @tagName(mode), sparse, warm, end.reads - begin.reads, end.bytes - begin.bytes });
