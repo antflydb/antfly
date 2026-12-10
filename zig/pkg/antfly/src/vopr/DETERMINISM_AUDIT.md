@@ -444,6 +444,8 @@ shared API executor.
 
 The policy callback now receives the original routing budget and converts
 once at the catalog boundary. When request and catalog share a clock, the
-catalog sees the original deadline. The production-cluster baseline and active
+catalog sees the original deadline. The metadata privacy endpoint keeps its
+own ingress clock through ReadIndex admission and converts at the native
+projection boundary. The production-cluster baseline and active
 split histories exercise the callback through the metadata HTTP facade. The
 lookup transport and catalog tests also cover clock propagation and expiry.
