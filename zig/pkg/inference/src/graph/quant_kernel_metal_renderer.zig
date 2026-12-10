@@ -428,7 +428,7 @@ fn renderAttentionBody(
 ) !void {
     try validateAttentionSchedule(kind, schedule);
     switch (kind) {
-        .decode_1x => try renderPagedAttention1xBody(allocator, out, kernel_id, schedule, .standalone),
+        .decode_1x => try renderPagedAttention1xBody(allocator, out, kernel_id, schedule, .standalone, false),
         .prefill_flash => if (schedule.threads_per_threadgroup == 256)
             try renderPrefillFlashHd512Body(allocator, out, kernel_id)
         else
@@ -453,10 +453,11 @@ fn renderPagedAttention1xBody(
     kernel_id: []const u8,
     schedule: KernelSchedule,
     abi: AttentionSourceAbi,
+    window_scratch: bool,
 ) !void {
     const params_name = if (abi == .runtime) "antfly_metal_paged_attention_params" else "antfly_paged_attention_1x_params";
     try appendFmt(allocator, out, "kernel void {s}(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant {s} &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {{\n", .{ kernel_id, params_name });
-    try appendFmt(allocator, out, "    antfly_paged_decode_body<{s}, {d}u>(q, encoded_key, v_bytes, block_table, sinks, output, p, shmem, tid, lane, sgitg, tg);\n", .{ params_name, schedule.threads_per_threadgroup });
+    try appendFmt(allocator, out, "    antfly_paged_decode_body<{s}, {d}u{s}>(q, encoded_key, v_bytes, block_table, sinks, output, p, shmem, tid, lane, sgitg, tg);\n", .{ params_name, schedule.threads_per_threadgroup, if (window_scratch) ", true" else "" });
     try out.appendSlice(allocator, "}\n");
 }
 
@@ -483,7 +484,7 @@ pub fn renderCompatibilityAttention(allocator: std.mem.Allocator, kernel_id: []c
     var names = EmittedNames{};
     for (attentionHelpers(kind)) |helper| try emitHelper(allocator, &out, &names, helper);
     switch (kind) {
-        .decode_1x => try renderPagedAttention1xBody(allocator, &out, kernel_id, .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .standalone),
+        .decode_1x => try renderPagedAttention1xBody(allocator, &out, kernel_id, .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .standalone, false),
         .prefill_flash => try renderCompatibilityPrefillBody(allocator, &out, kernel_id, .standalone),
     }
     return out.toOwnedSlice(allocator);
@@ -492,8 +493,9 @@ pub fn renderCompatibilityAttention(allocator: std.mem.Allocator, kernel_id: []c
 pub fn renderCompatibilityRuntimeAttention(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
-    try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_kv_1x", .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime);
-    try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_f16_1x_nt1024", .{ .threads_per_threadgroup = 1024, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime);
+    try renderPagedAttention1xBody(allocator, &out, "paged_attention_f16_compact_window", .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime, true);
+    try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_kv_1x", .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime, false);
+    try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_f16_1x_nt1024", .{ .threads_per_threadgroup = 1024, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime, false);
     try out.appendSlice(allocator,
         \\kernel void antfly_paged_prefill_f16_hd256_ordered_query_pair(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
         \\    threadgroup float4 scores[870];
