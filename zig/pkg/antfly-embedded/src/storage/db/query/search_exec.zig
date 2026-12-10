@@ -321,19 +321,27 @@ pub const SearchTextQueryExecutor = struct {
         alloc: Allocator,
         generation: ?u64,
     ) anyerror!?doc_set.ResolvedDocSet = null,
-    postprocess_controlled: ?*const fn (?*anyopaque, Allocator, types.SearchRequest, types.SearchResult, bool, *const std.atomic.Value(bool)) anyerror!types.SearchResult = null,
-    postprocess: *const fn (
+    postprocess_with_visibility: ?*const fn (
+        ?*anyopaque,
+        Allocator,
+        types.SearchRequest,
+        types.SearchResult,
+        bool,
+        ?*const std.atomic.Value(bool),
+        bool,
+    ) anyerror!types.SearchResult = null,
+    postprocess: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
         req: types.SearchRequest,
         raw: types.SearchResult,
         chunk_backed: bool,
-    ) anyerror!types.SearchResult,
+    ) anyerror!types.SearchResult = null,
 
-    fn postprocessResult(self: @This(), a: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool) !types.SearchResult {
-        if (self.worker_stop) |stop| if (self.postprocess_controlled) |run|
-            return run(self.ctx, a, req, raw, chunk_backed, stop);
-        return self.postprocess(self.ctx, a, req, raw, chunk_backed);
+    fn postprocessResult(self: @This(), a: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool, identity_visibility_proven: bool) !types.SearchResult {
+        if (self.postprocess_with_visibility) |run|
+            return run(self.ctx, a, req, raw, chunk_backed, self.worker_stop, identity_visibility_proven);
+        return self.postprocess.?(self.ctx, a, req, raw, chunk_backed);
     }
 };
 
@@ -17298,6 +17306,33 @@ const ProvenTextPage = struct {
     }
 };
 
+/// Keep the ranked prefix and its boundary ties. The DB sort resolves public
+/// IDs within each tie. An unordered scorer result takes the full sort path.
+fn scoreWindowCandidates(
+    hits: []const search_mod.ScoredHit,
+    window: usize,
+    req: types.SearchRequest,
+    worker_stop: ?*const std.atomic.Value(bool),
+) ![]const search_mod.ScoredHit {
+    if (hits.len <= window) return hits;
+    const control: QueryExecutionControl = .{
+        .worker_stop = worker_stop,
+        .cancellation = req.cancellation,
+        .deadline_ns = req.execution_deadline_ns,
+    };
+    const boundary = hits[window - 1].score;
+    var kept = window;
+    var previous = hits[0].score;
+    for (hits, 0..) |hit, i| {
+        if (i % 1024 == 0) try control.check();
+        // Leave invalid scores to the same validation as an untrimmed page.
+        if (!std.math.isFinite(hit.score) or hit.score > previous) return hits;
+        if (i >= window and hit.score == boundary) kept = i + 1;
+        previous = hit.score;
+    }
+    return hits[0..kept];
+}
+
 pub fn searchTextQuery(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -17389,6 +17424,9 @@ pub fn searchTextQuery(
     var apply_broad_live_all_docs = can_apply_live_all_docs;
     var live_visibility: ?TextLiveVisibilityProducer = null;
     defer if (live_visibility) |*visibility| visibility.deinit();
+    // Identity proves every candidate visible at the read generation: all
+    // documents are visible, or the live identity filter constrains scoring.
+    var identity_visibility_proven = false;
     if (can_apply_live_all_docs and executor.live_filter_doc_set != null and !executor.native_count_visibility_exact) {
         const needs_full_visibility = if (executor.requires_full_candidate_visibility_filter) |requires|
             try requires(executor.ctx, effective_req.identity_read_generation)
@@ -17401,7 +17439,9 @@ pub fn searchTextQuery(
                 false;
             if (all_visible) {
                 apply_broad_live_all_docs = false;
+                identity_visibility_proven = true;
             } else if (try snapshot.hasDocOrdinalCoverage()) {
+                identity_visibility_proven = true;
                 live_visibility = .{
                     .alloc = alloc,
                     .snapshot = snapshot,
@@ -17607,7 +17647,7 @@ pub fn searchTextQuery(
             .total_hits = 0,
             .sort_profile = score_profile,
             .graph_results = &.{},
-        }, chunk_backed);
+        }, chunk_backed, false);
     }
     const late_visibility_paginate = try searchTextNeedsLateVisibilityFilter(
         executor,
@@ -17882,8 +17922,13 @@ pub fn searchTextQuery(
         else
             null;
 
+        const candidate_hits = if (score_only_window and effective_req.search_after.len == 0 and effective_req.search_before.len == 0)
+            try scoreWindowCandidates(result.hits, score_window, effective_req, executor.worker_stop)
+        else
+            result.hits;
+
         const hits_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
-        var hits = try alloc.alloc(types.SearchHit, result.hits.len);
+        var hits = try alloc.alloc(types.SearchHit, candidate_hits.len);
         var initialized: usize = 0;
         var owns_hits = true;
         errdefer {
@@ -17893,7 +17938,7 @@ pub fn searchTextQuery(
             }
         }
 
-        for (result.hits, 0..) |hit, i| {
+        for (candidate_hits, 0..) |hit, i| {
             if (i % 256 == 0) {
                 try (QueryExecutionControl{ .worker_stop = executor.worker_stop }).check();
             }
@@ -17965,7 +18010,7 @@ pub fn searchTextQuery(
             window_req.offset = 0;
             window_req.limit = score_window;
             try sortAndPageSearchResultInPlace(&window, window_req, executor.ctx, executor.load_stored, field_sort_plan, null);
-            skipped_score_candidates = window.hits.len < hits.len;
+            skipped_score_candidates = window.hits.len < result.hits.len;
             score_window_full = window.hits.len >= score_window;
             hits = window.hits;
         }
@@ -17985,7 +18030,7 @@ pub fn searchTextQuery(
                 .gte => .gte,
             },
             .graph_results = &.{},
-        }, chunk_backed);
+        }, chunk_backed, identity_visibility_proven and effective_req.aggregation_doc_value_scan and !chunk_backed);
         errdefer out.deinit();
         if (collect_score_timing) postprocess_ns += platform_time.monotonicNs() - postprocess_start_ns;
 

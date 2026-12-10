@@ -2547,6 +2547,9 @@ pub const SearchRequest = struct {
     /// as their stored body instead of the stored document
     /// (`aggregation_doc_values.zig`); otherwise stored documents load as usual.
     doc_value_aggregations_json: []const u8 = "",
+    /// Set by the local storage owner after selecting a column-backed
+    /// aggregation plan. Derived membership may then rely on live identity.
+    aggregation_doc_value_scan: bool = false,
     count_only: bool = false,
     profile: bool = false,
     full_text: ?TextQuery = null,
@@ -2780,6 +2783,7 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "lake_read",
     "aggregations_json",
     "doc_value_aggregations_json",
+    "aggregation_doc_value_scan",
     "count_only",
     "profile",
     "full_text",

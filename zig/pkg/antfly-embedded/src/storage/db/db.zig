@@ -54198,6 +54198,7 @@ pub const DB = struct {
         var lean = req;
         lean.include_stored = false;
         lean.doc_value_aggregations_json = "";
+        lean.aggregation_doc_value_scan = true;
         var result = try runner.run(alloc, lean);
         errdefer result.deinit();
         var lease = (try manager.acquireTextQueryLease(alloc, req.index_name, &.{})) orelse {
@@ -57669,8 +57670,7 @@ pub const DB = struct {
             .all_docs_visible = allDocsVisibleFastCallback,
             .requires_full_candidate_visibility_filter = requiresFullCandidateVisibilityFilterCallback,
             .nonvisible_doc_set = nonVisibleDocSetCallback,
-            .postprocess = postprocessTextSearchResultCallback,
-            .postprocess_controlled = postprocessControlledTextSearchResultCallback,
+            .postprocess_with_visibility = postprocessTextSearchResultCallback,
         });
         db_query_metrics.observeSortProfile(metric_name, .search, platform_time.monotonicNs() -| start_ns, result.sort_profile);
         return result;
@@ -57992,20 +57992,15 @@ pub const DB = struct {
         req: types.SearchRequest,
         raw: types.SearchResult,
         chunk_backed: bool,
+        stop: ?*const std.atomic.Value(bool),
+        identity_visibility_proven: bool,
     ) anyerror!types.SearchResult {
-        return postprocessControlledTextSearchResult(ctx, alloc, req, raw, chunk_backed, null);
-    }
-
-    fn postprocessControlledTextSearchResultCallback(ctx: ?*anyopaque, alloc: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool, stop: *const std.atomic.Value(bool)) anyerror!types.SearchResult {
-        return postprocessControlledTextSearchResult(ctx, alloc, req, raw, chunk_backed, stop);
-    }
-
-    fn postprocessControlledTextSearchResult(ctx: ?*anyopaque, alloc: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool, stop: ?*const std.atomic.Value(bool)) !types.SearchResult {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
         return try db_query_result_shape.postprocessTextSearchResult(alloc, req, raw, chunk_backed, .{
             .worker_stop = stop,
             .ctx = self,
             .is_visible = isVisibleSearchHitCallback,
+            .visibility_proven = identity_visibility_proven and ttlDurationNs(self) == 0,
             .filter_visible_many = if (chunk_backed) filterStoredArtifactCandidatesManyCallback else filterStoredSearchCandidatesManyCallback,
             .filter_visible_many_controlled = if (!chunk_backed) filterStoredSearchCandidatesManyControlled else null,
             .resolve_parent_id = resolveChunkParentIdCallback,
@@ -107859,7 +107854,7 @@ test "db text totals require presence proof beyond the requested page" {
     var writes: [24]types.BatchWrite = undefined;
     for (&writes, 0..) |*write, i| write.* = .{
         .key = try std.fmt.allocPrint(arena.allocator(), "window-{d:0>2}", .{i}),
-        .value = "{\"body\":\"window\"}",
+        .value = if (i < 16) "{\"body\":\"window\",\"rank\":\"high\"}" else "{\"body\":\"window\"}",
     };
     try db.batch(.{ .writes = &writes, .sync_level = .full_index });
     const missing = try internal_keys.documentKeyAlloc(arena.allocator(), writes[23].key);
@@ -107888,6 +107883,31 @@ test "db text totals require presence proof beyond the requested page" {
     try std.testing.expectEqual(@as(usize, 0), end.hits.len);
     try std.testing.expectEqual(@as(u32, 23), end.total_hits);
     try std.testing.expectEqual(types.TotalHitsRelation.exact, end.total_hits_relation);
+
+    // Exactly 16 candidates rank above the remaining matches, so the raw
+    // prefix ends at the initial window with no ties across the boundary.
+    var boosted = ranked;
+    boosted.full_text = .{ .bool_query = .{
+        .must = &.{ranked.full_text.?},
+        .should = &.{.{ .term = .{ .field = "rank", .term = "high" } }},
+    } };
+    var prefix = try db.search(alloc, boosted);
+    defer prefix.deinit();
+    try std.testing.expectEqual(@as(usize, 1), prefix.hits.len);
+    try std.testing.expectEqualStrings(writes[0].key, prefix.hits[0].id);
+    try std.testing.expectEqual(@as(u32, 16), prefix.total_hits);
+    try std.testing.expectEqual(types.TotalHitsRelation.gte, prefix.total_hits_relation);
+
+    for (writes[0..16]) |write| {
+        const key = try internal_keys.documentKeyAlloc(arena.allocator(), write.key);
+        try db.core.store.delete(key);
+    }
+    var widened = try db.search(alloc, boosted);
+    defer widened.deinit();
+    try std.testing.expectEqual(@as(usize, 1), widened.hits.len);
+    try std.testing.expectEqualStrings(writes[16].key, widened.hits[0].id);
+    try std.testing.expectEqual(@as(u32, 7), widened.total_hits);
+    try std.testing.expectEqual(types.TotalHitsRelation.exact, widened.total_hits_relation);
 }
 
 test "db materialized dense enrichment survives artifact write list growth" {
@@ -173409,11 +173429,36 @@ test "db aggregation reruns read declared doc-value columns instead of stored do
         };
         try std.testing.expectEqual(@as(f64, if (a_hit) 1.5 else 2), number);
     }
-    // An aggregation the columns cannot reproduce keeps the stored documents.
+    const column_aggregations = req.doc_value_aggregations_json;
+    const missing = try internal_keys.documentKeyAlloc(a, "b");
+    defer a.free(missing);
+    try db.core.store.delete(missing);
+
+    // A column-backed rerun may use the live identity of an orphaned posting.
+    var column_matches = try db.search(a, req);
+    defer column_matches.deinit();
+    try std.testing.expectEqual(@as(usize, 2), column_matches.hits.len);
+    try std.testing.expectEqual(@as(u32, 2), column_matches.total_hits);
+
+    // The stored-document fallback verifies candidates before filling its
+    // page, so the higher-scoring orphan cannot displace the surviving row.
     req.doc_value_aggregations_json = "{\"tags\":{\"type\":\"terms\",\"field\":\"tag\"}}";
+    req.limit = 1;
     var stored = try db.search(a, req);
     defer stored.deinit();
-    for (stored.hits) |hit| try std.testing.expect(std.mem.indexOf(u8, hit.stored_data.?, "needle") != null);
+    try std.testing.expectEqual(@as(usize, 1), stored.hits.len);
+    try std.testing.expectEqualStrings("a", stored.hits[0].id);
+    try std.testing.expect(std.mem.indexOf(u8, stored.hits[0].stored_data.?, "needle") != null);
+
+    // Tombstones prevent the all-visible shortcut. The native live filter
+    // still lets the column rerun use the surviving orphan’s live identity.
+    try db.batch(.{ .deletes = &.{"a"}, .sync_level = .full_index });
+    req.doc_value_aggregations_json = column_aggregations;
+    req.limit = 10;
+    var live_filtered = try db.search(a, req);
+    defer live_filtered.deinit();
+    try std.testing.expectEqual(@as(usize, 1), live_filtered.hits.len);
+    try std.testing.expectEqualStrings("b", live_filtered.hits[0].id);
 }
 
 test "db document SQL sessions deliver typed timestamp cells and compare pushed conditions" {
