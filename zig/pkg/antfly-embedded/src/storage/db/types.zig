@@ -4477,6 +4477,8 @@ pub const ArtifactRepairRunOptions = struct {
     startup_publication: ?struct {
         ptr: *anyopaque,
         try_begin: *const fn (*anyopaque) bool,
+        /// Release any acquired publication admission before retiring an unpublished owner.
+        abandon: ?*const fn (*anyopaque) void = null,
         cold_open: ?struct {
             try_begin: *const fn (*anyopaque) bool,
             end: *const fn (*anyopaque) void,
