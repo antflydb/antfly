@@ -5551,9 +5551,9 @@ pub fn beginNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, inpu
     return std.json.Stringify.valueAlloc(a, publication, .{});
 }
 
-/// Collect capability evidence without submitting a data fence. The two
-/// linearizable cuts bracket collection and keep it on one current roster.
-pub fn qualifyNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, data_group: u64) !@import("native_primary_readiness.zig").RetirementSupport {
+/// Qualify the current roster, then send the proof only to its observed
+/// leader. A retry can observe the same fence after a leadership change.
+pub fn fenceNativePrimaryRange(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, data_group: u64) ![]u8 {
     if (!input.setting_admin) return error.Forbidden;
     const coordinator = @import("managed_cohort_coordinator.zig");
     const context = try coordinator.setupDeadline(input);
@@ -5576,10 +5576,22 @@ pub fn qualifyNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, in
     var nonce: [32]u8 = undefined;
     try std.Io.Threaded.global_single_threaded.io().randomSecure(&nonce);
     const proof = try @import("native_primary_coordinator.zig").collectRetirementSupport(a, context, transport, scope, nonce);
-    errdefer a.free(proof.receipts);
+    defer a.free(proof.receipts);
     try service.ensureLinearizableReadWithContext(context);
     try store.verifyNativePrimaryRetirementSupport(a, service.metadata_group_id, proof);
-    return proof;
+    const leader = proof.binding.mount.position.leader_id;
+    for (scope.point.endpoints) |endpoint| {
+        if (endpoint.target.node_id != leader) continue;
+        const uri = endpoint.api_url orelse return error.StoreRootEnrollmentChanged;
+        try context.ensureActive();
+        context.markSQLSubmission();
+        const receipt = (transport.submitNativeRetirementFence(a, context, uri, proof) catch return error.MetadataMutationOutcomeUnknown) orelse
+            return error.MetadataMutationOutcomeUnknown;
+        if (receipt.term == 0 or receipt.index == 0 or !std.crypto.timing_safe.eql([32]u8, receipt.intent, scope.intent))
+            return error.MetadataMutationOutcomeUnknown;
+        return std.json.Stringify.valueAlloc(a, receipt, .{});
+    }
+    return error.StoreRootEnrollmentChanged;
 }
 
 test "native primary preparation coordinator requires setting authority" {
@@ -5591,7 +5603,7 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expectError(error.Forbidden, prepareNativePrimaryMounts(&service, std.testing.allocator, .{}, 7));
     try std.testing.expectError(error.Forbidden, publishNativePrimaryRoutes(&service, std.testing.allocator, .{}, 7));
     try std.testing.expectError(error.Forbidden, beginNativePrimaryRetirement(&service, std.testing.allocator, .{}, undefined));
-    try std.testing.expectError(error.Forbidden, qualifyNativePrimaryRetirement(&service, std.testing.allocator, .{}, 31));
+    try std.testing.expectError(error.Forbidden, fenceNativePrimaryRange(&service, std.testing.allocator, .{}, 31));
     const request: @import("native_primary_birth.zig").CreateRequest = .{
         .name = "encrypted-docs",
         .definition = .{ .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(41) } }, .num_shards = 2 },
@@ -5607,6 +5619,10 @@ test "native primary preparation coordinator requires setting authority" {
     const retirement_route: @TypeOf(call) = .{ .native_primary_retirement_route = 0 };
     try std.testing.expect(retirement_call.requiresAdministrativeGrant() and retirement_call.isMutation() and retirement_call.tracksSQLSubmission());
     try std.testing.expect(!retirement_route.requiresAdministrativeGrant() and !retirement_route.isMutation());
+    const verify_support: @TypeOf(call) = .{ .verify_native_primary_retirement_support = undefined };
+    const fence: @TypeOf(call) = .{ .fence_native_primary_range = 31 };
+    try std.testing.expect(!verify_support.requiresAdministrativeGrant() and !verify_support.isMutation());
+    try std.testing.expect(fence.requiresAdministrativeGrant() and fence.isMutation() and fence.tracksSQLSubmission());
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_retirement_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .begin_native_primary_retirement = undefined }));
 
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_birth_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .reserve_native_primary_table = "{}" }));

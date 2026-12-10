@@ -3438,10 +3438,13 @@ checks that the intent still matches the original publication. The private
 support probe challenges every admitted voter. Each voter signs the same
 nonce, retirement intent and observed Raft position with its enrolled
 Ed25519 and ML-DSA-87 keys. Metadata verifies both signatures for every
-voter against the current plan and the durable intent. The public DROP
-coordinator still needs to confirm the live Raft term and roster before
-proposing the fence, collect durable apply receipts, drain owners and
-release the name before reclaiming storage.
+voter against the current plan and the durable intent. The private
+coordinator sends the proof to the observed leader. The leader verifies
+it with metadata and checks the live term and roster under the same lock
+it uses to submit the fence. An accepted proposal can be retried for its
+durable range receipt. Public DROP still needs to coordinate every range,
+confirm the required applied receipts, drain owners and release the name
+before reclaiming storage.
 Public backup and restore integration, cross-range batches, policy-aware
 mutations, search, and typed relational serving remain open.
 

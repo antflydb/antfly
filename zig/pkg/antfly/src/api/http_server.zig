@@ -1791,6 +1791,7 @@ pub const ApiHttpServerConfig = struct {
     native_history_page: ?@import("history_page_operations.zig").Port = null,
     native_primary_prepare: ?@import("../metadata/native_primary_readiness.zig").PreparePort = null,
     native_primary_mount: ?@import("../metadata/native_primary_readiness.zig").MountPort = null,
+    native_primary_retirement_fence: ?@import("../metadata/native_primary_readiness.zig").RetirementFencePort = null,
     native_primary_retirement_support: ?@import("../metadata/native_primary_readiness.zig").RetirementSupportPort = null,
     managed_file_offer: ?@import("../metadata/managed_table_file.zig").OfferPort = null,
     managed_cohort_attest: ?@import("../metadata/managed_replica_cohort.zig").AttestationPort = null,

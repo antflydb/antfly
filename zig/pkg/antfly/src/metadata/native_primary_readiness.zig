@@ -373,6 +373,17 @@ pub const RetirementSupport = struct {
     }
 };
 
+pub const RetirementFenceReceipt = struct {
+    term: u64,
+    index: u64,
+    intent: [32]u8,
+};
+
+pub const RetirementFencePort = struct {
+    ptr: *anyopaque,
+    submit: *const fn (*anyopaque, std.mem.Allocator, RetirementSupport, local.api_operation.RequestContext) anyerror!?RetirementFenceReceipt,
+};
+
 pub const RetirementSupportPort = struct {
     ptr: *anyopaque,
     attest: *const fn (*anyopaque, std.mem.Allocator, RetirementSupportRequest, local.api_operation.RequestContext) anyerror!MountReceipt,

@@ -4870,6 +4870,7 @@ pub const NativeRaftMount = struct {
     link: cohort.Link,
     host: *ControlledRaftHost,
     owner_epoch: u64 = 0,
+    retirement_proposal: ?struct { term: u64, intent: [32]u8 } = null,
 
     pub fn open(a: std.mem.Allocator, io: std.Io, cfg: DataServerConfig, authority: replica.Authority, cut: *@import("../metadata/native_primary_birth.zig").PreparationCut, router: *cohort.Router, executor: antfly.raft.transport.http_common.RequestExecutor, max_bytes: usize, observer: ?antfly.raft.state_machine.ReadStateObserver) !*NativeRaftMount {
         const node = try cfg.controlledReplicaNode();
@@ -4879,6 +4880,7 @@ pub const NativeRaftMount = struct {
         mount.alloc = a;
         mount.router = router;
         mount.owner_epoch = 0;
+        mount.retirement_proposal = null;
         mount.link = try cohort.Link.initNative(a, io, node.replica_root_dir, authority, cut, node.node_id, node.store_id, executor, .{ .ptr = mount, .accept = accept }, max_bytes);
         errdefer mount.link.deinit();
         const transport = if (mount.link.voter_ids.len > 1) peer: {
@@ -5449,6 +5451,7 @@ test "native primary startup sweep mounts only a locally prepared admitted range
         reads: usize = 0,
         route: ?native_birth.PointRoute = null,
         retirement_route: ?native_birth.Retirement.Route = null,
+        verify_retirement: bool = false,
         fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
             return error.UnexpectedStatusRead;
         }
@@ -5467,6 +5470,13 @@ test "native primary startup sweep mounts only a locally prepared admitted range
                 .native_primary_retirement_route => |selected| {
                     try std.testing.expectEqual(@as(u64, group), selected);
                     return std.json.Stringify.valueAlloc(allocator, self.retirement_route, .{});
+                },
+                .verify_native_primary_retirement_support => |proof| {
+                    const scope = self.retirement_route orelse return error.UnexpectedStatusRead;
+                    try std.testing.expectEqual(scope.point.group_id, proof.data_group);
+                    try std.testing.expectEqual(scope.point.plan, proof.plan);
+                    try std.testing.expectEqual(scope.intent, proof.binding.intent);
+                    return allocator.dupe(u8, if (self.verify_retirement) "true" else "false");
                 },
                 else => return error.UnexpectedStatusRead,
             }
@@ -5525,6 +5535,12 @@ test "native primary startup sweep mounts only a locally prepared admitted range
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expect(outgoing.header(@import("../api/internal_service_auth.zig").header_name) != null);
             const routes = @import("../internal/routes.zig");
+            if (std.mem.eql(u8, "https://store.test" ++ routes.native_primary_retirement_fence, outgoing.uri)) {
+                const parsed = try std.json.parseFromSlice(readiness.RetirementSupport, allocator, outgoing.body, .{});
+                defer parsed.deinit();
+                const receipt = try DataServer.submitNativeRetirementFence(self.ranges, self.source, allocator, self.node.node_id, authority, parsed.value, .{});
+                return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(allocator, receipt, .{}) };
+            }
             const proof = proof: {
                 if (std.mem.eql(u8, "https://store.test" ++ routes.native_primary_retirement_support, outgoing.uri)) {
                     const parsed = try std.json.parseFromSlice(readiness.RetirementSupportRequest, allocator, outgoing.body, .{});
@@ -5658,24 +5674,24 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     // read, complete an older barrier, or submit writes after retirement.
     var stale_read = try ranges.beginNativePointRead(route, cut.table.name, "new", receipt.index);
     defer ranges.cancelRead(stale_read);
-    var retirement_index: ?u64 = null;
-    {
-        try ranges.mutex.lock(io);
-        defer ranges.mutex.unlock(io);
-        try host.proposeNativeRetirement(retirement_intent, &retirement_index);
-    }
+    try std.testing.expectError(error.InvalidNativePrimaryReadiness, DataServer.submitNativeRetirementFence(&ranges, source, a, node.node_id, authority, support, .{}));
+    fixture.verify_retirement = true;
+    var stale_support = support;
+    stale_support.binding.mount.position.term += 1;
+    try std.testing.expectError(error.NotLeader, DataServer.submitNativeRetirementFence(&ranges, source, a, node.node_id, authority, stale_support, .{}));
+    try std.testing.expect((try transport.submitNativeRetirementFence(a, .{}, stores[0].api_url, support)) == null);
     const fenced = settled: {
         for (0..200) |_| {
-            {
-                try ranges.mutex.lock(io);
-                defer ranges.mutex.unlock(io);
-                if (try host.durableNativeRetirement(retirement_intent)) |durable| break :settled durable;
-            }
+            if (try transport.submitNativeRetirementFence(a, .{}, stores[0].api_url, support)) |durable| break :settled durable;
             try io.sleep(.fromMilliseconds(5), .awake);
         }
         return error.TestUnexpectedResult;
     };
-    try std.testing.expectEqual(retirement_index.?, fenced.index);
+    try std.testing.expect(fenced.index > receipt.index);
+    try std.testing.expectEqual(support.binding.mount.position.term, fenced.term);
+    try std.testing.expectEqual(retirement_intent, fenced.intent);
+    const durable = (try transport.submitNativeRetirementFence(a, .{}, stores[0].api_url, support)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(fenced, durable);
     try std.testing.expectError(error.NativePrimaryRetired, ranges.qualifyNativePointRead(route, cut.table.name, "new", &stale_read));
     try std.testing.expectError(error.NativePrimaryRetired, DataServer.readNativePrimaryPoint(&ranges, source, a, authority, lookup, .{}));
     try std.testing.expectError(error.NativePrimaryRetired, DataServer.writeNativePrimaryPoint(&ranges, source, a, authority, mutation, .{}));
@@ -5856,34 +5872,80 @@ pub const ManagedRaftRanges = struct {
         owner: *const @import("managed_replica.zig").Replica,
         position: @import("../metadata/native_primary_readiness.zig").MountPosition,
     } {
-        const readiness = @import("../metadata/native_primary_readiness.zig");
         if (placement.node_id != node.node_id or placement.store_id != node.store_id)
             return error.InvalidNativePrimaryReadiness;
-        const group = placement.data_group;
-        return observed: {
-            if (!self.mutex.tryLock()) return error.ReadUnavailable;
-            defer self.mutex.unlock(self.io);
-            const mount = self.native_mounts.get(group) orelse return error.StorageOwnerAdmissionPending;
-            if (!std.meta.eql(mount.host.replica.placement.authority, authority)) return error.InvalidNativePrimaryReadiness;
-            const plan = mount.host.replica.nativePlanDigest() orelse return error.InvalidNativePrimaryReadiness;
-            if (!std.crypto.timing_safe.eql(readiness.Digest, plan, placement.plan))
-                return error.InvalidNativePrimaryReadiness;
-            const status = mount.host.raft.host.raftStatus(group) orelse return error.ReadUnavailable;
-            const leader = status.soft.leader_id orelse return error.ReadUnavailable;
-            const expected: @TypeOf(status.soft.role) = if (leader == node.node_id) .leader else .follower;
-            const term = status.hard.current_term;
-            const index = status.hard.commit_index;
-            const voters = mount.host.replica.voterIds() orelse return error.InvalidNativePrimaryReadiness;
-            const conf = status.conf_state;
-            if (leader == 0 or status.soft.role != expected or term == 0 or index == 0 or
-                std.mem.indexOfScalar(u64, voters, leader) == null or !std.mem.eql(u64, conf.voters, voters) or
-                conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0)
-                return error.ReadUnavailable;
-            const wal = &mount.host.replica.wal;
-            if (!try wal.ensureDurablyAppliedThrough(term, index) or try wal.store.storage().term(index) != term)
-                return error.ReadUnavailable;
-            break :observed .{ .owner = &mount.host.replica, .position = readiness.MountPosition{ .leader_id = leader, .term = term, .index = index } };
+        if (!self.mutex.tryLock()) return error.ReadUnavailable;
+        defer self.mutex.unlock(self.io);
+        const mount = try self.nativeProofMountLocked(placement.data_group, authority, placement.plan);
+        const position = try nativeMountPositionLocked(mount, placement.data_group, node.node_id);
+        try requireDurableNativePositionLocked(mount, position);
+        return .{ .owner = &mount.host.replica, .position = position };
+    }
+
+    fn nativeProofMountLocked(self: *ManagedRaftRanges, group: u64, authority: @import("managed_replica.zig").Authority, plan: @import("../metadata/native_primary_readiness.zig").Digest) !*NativeRaftMount {
+        const readiness = @import("../metadata/native_primary_readiness.zig");
+        const mount = self.native_mounts.get(group) orelse return error.StorageOwnerAdmissionPending;
+        if (!std.meta.eql(mount.host.replica.placement.authority, authority)) return error.InvalidNativePrimaryReadiness;
+        const mounted = mount.host.replica.nativePlanDigest() orelse return error.InvalidNativePrimaryReadiness;
+        if (!std.crypto.timing_safe.eql(readiness.Digest, mounted, plan)) return error.InvalidNativePrimaryReadiness;
+        return mount;
+    }
+
+    fn nativeMountPositionLocked(mount: *NativeRaftMount, group: u64, node_id: u64) !@import("../metadata/native_primary_readiness.zig").MountPosition {
+        const status = mount.host.raft.host.raftStatus(group) orelse return error.ReadUnavailable;
+        const leader = status.soft.leader_id orelse return error.ReadUnavailable;
+        const expected: @TypeOf(status.soft.role) = if (leader == node_id) .leader else .follower;
+        const term = status.hard.current_term;
+        const index = status.hard.commit_index;
+        const voters = mount.host.replica.voterIds() orelse return error.InvalidNativePrimaryReadiness;
+        const conf = status.conf_state;
+        if (leader == 0 or status.soft.role != expected or term == 0 or index == 0 or
+            std.mem.indexOfScalar(u64, voters, leader) == null or !std.mem.eql(u64, conf.voters, voters) or
+            conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0)
+            return error.ReadUnavailable;
+        return .{ .leader_id = leader, .term = term, .index = index };
+    }
+
+    fn requireDurableNativePositionLocked(mount: *NativeRaftMount, position: @import("../metadata/native_primary_readiness.zig").MountPosition) !void {
+        const wal = &mount.host.replica.wal;
+        if (!try wal.ensureDurablyAppliedThrough(position.term, position.index) or try wal.store.storage().term(position.index) != position.term)
+            return error.ReadUnavailable;
+    }
+
+    /// Caller verified this exact proof with the metadata authority.
+    /// Hold the Raft lock from the live term and roster check to submission.
+    fn submitNativeRetirementFence(self: *ManagedRaftRanges, node_id: u64, authority: @import("managed_replica.zig").Authority, proof: @import("../metadata/native_primary_readiness.zig").RetirementSupport, context: antfly.public_api.operation.RequestContext) !?@import("../metadata/native_primary_readiness.zig").RetirementFenceReceipt {
+        const group = proof.data_group;
+        const intent = proof.binding.intent;
+        const attested = proof.binding.mount.position;
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        try context.ensureActive();
+        const mount = try self.nativeProofMountLocked(group, authority, proof.plan);
+        const live = try nativeMountPositionLocked(mount, group, node_id);
+        if (live.leader_id != node_id or attested.leader_id != node_id or live.term != attested.term or live.index < attested.index)
+            return error.NotLeader;
+        // The proof covers this prefix. The latest committed entry can still
+        // be applying, including the fence from the previous request.
+        try requireDurableNativePositionLocked(mount, attested);
+
+        if (mount.host.replica.nativeRetirement() != null) {
+            const durable = (try mount.host.durableNativeRetirement(intent)) orelse return null;
+            return .{ .term = durable.term, .index = durable.index, .intent = durable.intent };
+        }
+        if (mount.retirement_proposal) |pending| {
+            if (pending.term == live.term) {
+                if (!std.crypto.timing_safe.eql([32]u8, pending.intent, intent)) return error.CatalogGenerationChanged;
+                return null;
+            }
+        }
+        var index: ?u64 = null;
+        mount.host.proposeNativeRetirement(intent, &index) catch |err| {
+            if (index == null) return err;
         };
+        if (index == null) return error.ReadUnavailable;
+        mount.retirement_proposal = .{ .intent = intent, .term = live.term };
+        return null;
     }
 
     /// The native control lane serializes mounts. Opening and registering a
@@ -11389,6 +11451,23 @@ pub const DataServer = struct {
         return sample.owner.signNativeRetirementSupport(a, ranges.io, node, request, sample.position);
     }
 
+    fn nativePrimaryRetirementFenceOperation(ptr: *anyopaque, a: std.mem.Allocator, proof: @import("../metadata/native_primary_readiness.zig").RetirementSupport, context: antfly.public_api.operation.RequestContext) !?@import("../metadata/native_primary_readiness.zig").RetirementFenceReceipt {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        const setup = try self.managedReplicaSetup();
+        return submitNativeRetirementFence(ranges, self.status_source, a, setup.node.node_id, setup.authority, proof, context);
+    }
+
+    fn submitNativeRetirementFence(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, node_id: u64, authority: @import("managed_replica.zig").Authority, proof: @import("../metadata/native_primary_readiness.zig").RetirementSupport, context: antfly.public_api.operation.RequestContext) !?@import("../metadata/native_primary_readiness.zig").RetirementFenceReceipt {
+        try proof.validate();
+        try context.ensureActive();
+        if (proof.binding.mount.position.leader_id != node_id) return error.NotLeader;
+        const verdict = try source.systemCatalog(a, context, .{ .verify_native_primary_retirement_support = proof });
+        defer a.free(verdict);
+        if (!std.mem.eql(u8, verdict, "true")) return error.InvalidNativePrimaryReadiness;
+        return ranges.submitNativeRetirementFence(node_id, authority, proof, context);
+    }
+
     fn nativePrimaryPrepareOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../metadata/native_primary_readiness.zig").PrepareRequest, context: antfly.public_api.operation.RequestContext) !@import("../metadata/native_primary_readiness.zig").Receipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try request.validate();
@@ -12285,6 +12364,10 @@ pub const DataServer = struct {
             null;
         api_server_cfg.native_primary_mount = if (self.data_raft != null and self.primary_key_registry.directory != null)
             .{ .ptr = self, .attest = nativePrimaryMountOperation }
+        else
+            null;
+        api_server_cfg.native_primary_retirement_fence = if (self.data_raft != null and self.primary_key_registry.directory != null)
+            .{ .ptr = self, .submit = nativePrimaryRetirementFenceOperation }
         else
             null;
         api_server_cfg.native_primary_retirement_support = if (self.data_raft != null and self.primary_key_registry.directory != null)

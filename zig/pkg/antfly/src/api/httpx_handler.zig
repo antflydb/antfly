@@ -2014,6 +2014,11 @@ pub const AntflyApiHandler = struct {
             try server.postWithBodyLimit(internal_routes.native_primary_retirement_support, retirement_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementSupport))
         else
             try server.post(internal_routes.native_primary_retirement_support, httpx.Handler.bind(self, internalNativePrimaryRetirementSupport));
+        const retirement_fence_limit = @import("../metadata/native_primary_readiness.zig").max_mount_command_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.native_primary_retirement_fence, retirement_fence_limit, httpx.Handler.bind(self, internalNativePrimaryRetirementFence))
+        else
+            try server.post(internal_routes.native_primary_retirement_fence, httpx.Handler.bind(self, internalNativePrimaryRetirementFence));
         const native_point = @import("native_point_operations.zig");
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(native_point.read_path, native_point.max_request_bytes, httpx.Handler.bind(self, internalNativePointRead))
@@ -4957,6 +4962,31 @@ pub const AntflyApiHandler = struct {
         defer parsed.deinit();
         parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary retirement challenge");
         const receipt = port.attest(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+            error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
+            error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
+            else => return managedPointFailure(ctx, err),
+        };
+        return ctx.json(receipt);
+    }
+
+    fn internalNativePrimaryRetirementFence(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const wire = @import("../metadata/native_primary_readiness.zig");
+        const token = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(token) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const port = self.api_server.cfg.native_primary_retirement_fence orelse return textResponse(ctx, 503, "native primary retirement fence unavailable");
+        @import("../request_deadline.zig").tighten(ctx, wire.prepare_timeout_ms);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native primary retirement proof required");
+        if (body.len > wire.max_mount_command_bytes) return textResponse(ctx, 413, "native primary retirement proof exceeds byte limit");
+        const parsed = std.json.parseFromSlice(wire.RetirementSupport, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native primary retirement proof"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native primary retirement proof");
+        const receipt = port.submit(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
             error.InvalidNativePrimaryReadiness, error.StoreRootEnrollmentChanged => return textResponse(ctx, 409, @errorName(err)),
             error.MetadataUnavailable, error.ReadUnavailable, error.StorageOwnerAdmissionPending => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
