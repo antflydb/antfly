@@ -105,6 +105,9 @@ pub const AtomicWriteSink = struct {
         finish_source: ?*const fn (*anyopaque) anyerror!@import("../../segment_source.zig").Source = null,
         finish_mapped: ?*const fn (*anyopaque) anyerror!@import("../../segment_source.zig").MappedArtifact = null,
         abort: *const fn (*anyopaque) void,
+        /// Begin syncing the completed inode. Only finishBeforeParentSync or
+        /// abort may follow. Both join the sync and consume the sink.
+        start_file_sync: ?*const fn (*anyopaque) void = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
 
@@ -156,6 +159,11 @@ pub const AtomicWriteSink = struct {
 
     pub fn finish(self: *AtomicWriteSink) !void {
         try BoundaryAbi.call("finish", self.boundary_dispatch, self.vtable.finish, .{self.ptr});
+    }
+
+    pub fn startFileSync(self: *AtomicWriteSink) !void {
+        const start = self.vtable.start_file_sync.?;
+        try BoundaryAbi.call("start_file_sync", self.boundary_dispatch, start, .{self.ptr});
     }
 
     /// Returns true if the caller still owes a parent-directory sync. Sinks
@@ -4202,6 +4210,7 @@ const NativeAtomicWriteSink = struct {
     bytes_written: usize = 0,
     cache_intent: AtomicWriteCacheIntent = .normal,
     last_writeback_bytes: usize = 0,
+    file_sync: ?std.Io.Future(anyerror!void) = null,
 
     fn create(allocator: Allocator, path: []const u8, state: *NativeStorageState) !AtomicWriteSink {
         if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) {
@@ -4358,27 +4367,19 @@ const NativeAtomicWriteSink = struct {
         const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
         defer self.deinit();
 
-        fs_paths.syncFileFdPortable(self.fd) catch |err| {
-            closeFd(self.fd);
-            self.fd = -1;
-            self.state.invalidatePath(self.tmp_path);
-            deleteFilePathPosix(self.tmp_path) catch {};
-            self.state.invalidatePath(self.tmp_path);
-            return err;
-        };
-        if (self.cache_intent == .cold_sequential and builtin.os.tag == .linux) {
-            // Dirty pages become discardable only after the durability sync.
-            // Bound each completed compaction/checkpoint output rather than
-            // retaining every prior output until global memory pressure.
-            _ = std.os.linux.fadvise(self.fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+        if (self.file_sync) |*pending| {
+            std.debug.assert(!sync_parent);
+            pending.await(self.state.threaded.io()) catch |err| {
+                self.discardTemporary();
+                return err;
+            };
+        } else {
+            self.syncAndClose() catch |err| {
+                self.discardTemporary();
+                return err;
+            };
+            // Keep the permit through any parent sync on the synchronous path.
         }
-        closeFd(self.fd);
-        self.fd = -1;
-        // The data-file descriptor is closed, so its existing admission slot
-        // can be transferred directly to the parent-directory descriptor.
-        // Do not relinquish and reacquire it here: another opener could claim
-        // the slot and make finish fail after the rename has already published
-        // the destination.
 
         self.state.invalidateRename(self.tmp_path, self.final_path);
         defer self.state.invalidateRename(self.tmp_path, self.final_path);
@@ -4389,15 +4390,60 @@ const NativeAtomicWriteSink = struct {
         if (sync_parent) try syncParentDirectoryPosix(self.final_path);
     }
 
+    fn discardTemporary(self: *NativeAtomicWriteSink) void {
+        self.state.invalidatePath(self.tmp_path);
+        deleteFilePathPosix(self.tmp_path) catch {};
+        self.state.invalidatePath(self.tmp_path);
+    }
+
+    fn syncAndClose(self: *NativeAtomicWriteSink) !void {
+        defer {
+            closeFd(self.fd);
+            self.fd = -1;
+        }
+        try fs_paths.syncFileFdPortable(self.fd);
+        if (self.cache_intent == .cold_sequential and builtin.os.tag == .linux)
+            _ = std.os.linux.fadvise(self.fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+    }
+
+    fn syncCheckpointFile(self: *NativeAtomicWriteSink) anyerror!void {
+        // Release admission independently of the checkpoint builder. It may
+        // already be waiting for a descriptor to open the next shard.
+        defer self.fd_permit.release();
+        return self.syncAndClose();
+    }
+
+    // A separate store may be checkpointing for every active tenant. Bound
+    // the additional sync workers across stores as well as per checkpoint.
+    var checkpoint_sync_workers: std.atomic.Value(usize) = .init(0);
+    fn syncOnWorker(self: *NativeAtomicWriteSink) anyerror!void {
+        defer _ = checkpoint_sync_workers.fetchSub(1, .release);
+        return self.syncCheckpointFile();
+    }
+
+    fn startFileSync(ptr: *anyopaque) void {
+        const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
+        std.debug.assert(self.file_sync == null);
+        // Only this inode's fsync and close leave the owner thread. Keep sink
+        // allocation, rename, and all writer/manifest state on the builder.
+        if (checkpoint_sync_workers.fetchAdd(1, .acquire) < 8) {
+            if (self.state.threaded.io().concurrent(syncOnWorker, .{self})) |future| {
+                self.file_sync = future;
+                return;
+            } else |_| {}
+        }
+        _ = checkpoint_sync_workers.fetchSub(1, .release);
+        self.file_sync = .{ .any_future = null, .result = self.syncCheckpointFile() };
+    }
+
     fn abort(ptr: *anyopaque) void {
         const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
+        if (self.file_sync) |*pending| pending.await(self.state.threaded.io()) catch {};
         if (self.fd >= 0) {
             closeFd(self.fd);
             self.fd = -1;
         }
-        self.state.invalidatePath(self.tmp_path);
-        deleteFilePathPosix(self.tmp_path) catch {};
-        self.state.invalidatePath(self.tmp_path);
+        self.discardTemporary();
         self.deinit();
     }
 };
@@ -4411,6 +4457,7 @@ const native_atomic_write_sink_vtable: AtomicWriteSink.VTable = .{
     .set_cache_intent = NativeAtomicWriteSink.setCacheIntent,
     .finish = NativeAtomicWriteSink.finish,
     .finish_before_parent_sync = NativeAtomicWriteSink.finishBeforeParentSync,
+    .start_file_sync = NativeAtomicWriteSink.startFileSync,
     .abort = NativeAtomicWriteSink.abort,
 };
 

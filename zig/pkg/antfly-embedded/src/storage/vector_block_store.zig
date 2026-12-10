@@ -215,6 +215,46 @@ pub const SealedBlock = struct {
     }
 };
 
+// At most eight inode syncs per builder. Manifest publication accepts only
+// the receipts verified after the original writer descriptors have synced.
+const CheckpointSyncBatch = struct {
+    const Pending = struct { sink: lsm_backend.storage_io.AtomicWriteSink, sealed: SealedBlock };
+    entries: [8]Pending = undefined,
+    len: usize = 0,
+
+    fn append(self: *@This(), sink: lsm_backend.storage_io.AtomicWriteSink, sealed: SealedBlock) void {
+        self.entries[self.len] = .{ .sink = sink, .sealed = sealed };
+        self.len += 1;
+    }
+
+    fn full(self: *const @This()) bool {
+        return self.len == self.entries.len;
+    }
+
+    fn abort(self: *@This()) void {
+        for (self.entries[0..self.len]) |*entry| entry.sink.abort();
+        self.len = 0;
+    }
+
+    fn finish(self: *@This(), store: *Store, staged: *std.ArrayListUnmanaged(StagedBlock), parent_pending: *bool, profile: bool, seal_ns: *u64, verify_ns: *u64) !void {
+        try staged.ensureUnusedCapacity(store.alloc, self.len);
+        const entries = self.entries[0..self.len];
+        self.len = 0;
+        for (entries, 0..) |*entry, i| {
+            errdefer for (entries[i + 1 ..]) |*remaining| remaining.sink.abort();
+            const clock = @import("antfly_platform").time.monotonicNs;
+            const begin = if (profile) clock() else 0;
+            if (try entry.sink.finishBeforeParentSync()) parent_pending.* = true;
+            const durable = if (profile) clock() else 0;
+            staged.appendAssumeCapacity(try entry.sealed.verify(store, .none));
+            if (profile) {
+                seal_ns.* += durable -| begin;
+                verify_ns.* += clock() -| durable;
+            }
+        }
+    }
+};
+
 /// A projection consumes one vector space within an artifact family. Names
 /// alone are insufficient after dimension changes, or when consumers share a
 /// family with different dimensions. Coverage hashes are opaque manifest keys;
@@ -956,11 +996,16 @@ pub const Store = struct {
         }
 
         fn sealForGeneration(self: *StreamingBlock, pending_parent: ?*bool) !SealedBlock {
-            const result = try self.writer.finish(&self.sink);
+            const sealed = try self.encodeReceipt();
             self.active = false; // finish consumes the sink on failure as well
             if (pending_parent) |pending| {
                 if (try self.sink.finishBeforeParentSync()) pending.* = true;
             } else try self.sink.finish();
+            return sealed;
+        }
+
+        fn encodeReceipt(self: *StreamingBlock) !SealedBlock {
+            const result = try self.writer.finish(&self.sink);
             const page = &self.writer.page;
             return .{
                 .receipt = .{
@@ -3157,6 +3202,9 @@ pub const Opened = struct {
         var seal_ns: u64 = 0;
         var verify_ns: u64 = 0;
         var parent_pending = false;
+        const serial_control = builtin.is_test and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_SERIAL_CHECKPOINT_SYNC");
+        var syncing: CheckpointSyncBatch = .{};
+        defer syncing.abort();
         for (0..shard_count) |shard| {
             const begin = if (profile) clock() else 0;
             var merge = try CompactionMerge.initSelected(self, shard, wal_by_shard[shard].items, generation, input_selection);
@@ -3182,18 +3230,33 @@ pub const Opened = struct {
                 try latest.appendTo(&output.writer.page, self.store.alloc, &scratch);
                 try output.flushIfNeeded();
             }
-            try staged.ensureUnusedCapacity(self.store.alloc, 1);
             const encoded = if (profile) clock() else 0;
-            const sealed = try output.sealForGeneration(if (self.store.storage.vtable.sync_parent_absolute != null) &parent_pending else null);
-            const durable = if (profile) clock() else 0;
-            staged.appendAssumeCapacity(try sealed.verify(&self.store, .none));
-            if (profile) {
-                encode_ns += encoded -| begin;
-                seal_ns += durable -| encoded;
-                verify_ns += clock() -| durable;
+            if (profile) encode_ns += encoded -| begin;
+            if (!serial_control and self.store.storage.vtable.sync_parent_absolute != null and
+                output.sink.vtable.start_file_sync != null and output.sink.vtable.finish_before_parent_sync != null)
+            {
+                const receipt = try output.encodeReceipt();
+                try output.sink.startFileSync();
+                syncing.append(output.sink, receipt);
+                output.active = false;
+                if (profile) seal_ns += clock() -| encoded;
+                if (syncing.full()) try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns);
+            } else {
+                // A provider may choose a different sink per file. Preserve
+                // manifest shard order when switching back to serial output.
+                try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns);
+                try staged.ensureUnusedCapacity(self.store.alloc, 1);
+                const sealed = try output.sealForGeneration(if (self.store.storage.vtable.sync_parent_absolute != null) &parent_pending else null);
+                const durable = if (profile) clock() else 0;
+                staged.appendAssumeCapacity(try sealed.verify(&self.store, .none));
+                if (profile) {
+                    seal_ns += durable -| encoded;
+                    verify_ns += clock() -| durable;
+                }
             }
             if (compact_existing) self.discardShardResidentPages(shard, input_selection);
         }
+        try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns);
         // Every shard file is verified and data-synced. Persist all its names
         // in the common block directory before a caller can publish CURRENT.
         if (parent_pending) {
@@ -7274,6 +7337,47 @@ fn warmVectorWritePolicy(policy: []const u8) bool {
     return std.mem.eql(u8, std.mem.span(value), policy);
 }
 
+test "vector block tiered checkpoints preserve descriptor progress before joining file sync" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const name = try std.fs.path.join(a, &.{ path, "unpublished" });
+    defer a.free(name);
+
+    var pool = lsm_backend.storage_io.NativeStoragePool.initWithCapacityForTest(a, 2);
+    defer pool.deinit();
+    var native = try lsm_backend.NativeStorage.initWithPool(a, .threaded, &pool);
+    defer native.deinit();
+    for ([_]bool{ true, false }) |abandon| {
+        var sink = try native.storage().beginAtomicWrite(a, name);
+        var owned = true;
+        defer if (owned) sink.abort();
+        try sink.appendSlice("durable payload");
+        try sink.startFileSync();
+        // A builder can need a descriptor before it drains its pending wave.
+        // Completion must release the permit even if nobody has joined yet.
+        for (0..5000) |_| {
+            if (pool.snapshotStats().fd_admitted_descriptors == 0) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual(@as(usize, 0), pool.snapshotStats().fd_admitted_descriptors);
+        try std.testing.expectError(error.FileNotFound, native.storage().fileSize(name));
+        if (abandon) continue;
+        owned = false;
+        try std.testing.expect(try sink.finishBeforeParentSync());
+        try native.storage().syncParentAbsolute(name);
+        const file = try tmp.dir.openFile(io, "unpublished", .{});
+        defer file.close(io);
+        var buf: [15]u8 = undefined;
+        try std.testing.expectEqual(buf.len, try file.readPositionalAll(io, &buf, 0));
+        try std.testing.expectEqualStrings("durable payload", &buf);
+    }
+}
+
 test "vector block tiered checkpoints preserve WAL authority on shared directory sync failure" {
     const a = std.testing.allocator;
     const Probe = struct {
@@ -7281,26 +7385,46 @@ test "vector block tiered checkpoints preserve WAL authority on shared directory
         var vtable: Sink.VTable = undefined;
         var sealed: usize = 0;
         var barriers: usize = 0;
-        var fail: bool = true;
+        var fail_parent: bool = true;
+        var fail_file: ?usize = null;
+        var started: usize = 0;
+        var aborted: usize = 0;
+        var base_abort: *const fn (*anyopaque) void = undefined;
+
+        fn start(_: *anyopaque) void {
+            started += 1;
+        }
+        fn abortPending(ptr: *anyopaque) void {
+            aborted += 1;
+            base_abort(ptr);
+        }
         fn begin(ptr: *anyopaque, alloc: Allocator, path: []const u8) !Sink {
             const memory: *lsm_backend.MemoryStorage = @ptrCast(@alignCast(ptr));
             var sink = try memory.storage().beginAtomicWrite(alloc, path);
             if (std.mem.endsWith(u8, path, ".afvb")) {
                 vtable = sink.vtable.*;
+                base_abort = vtable.abort;
+                vtable.abort = abortPending;
+                vtable.start_file_sync = start;
                 vtable.finish_before_parent_sync = finish;
                 sink.vtable = &vtable;
             }
             return sink;
         }
         fn finish(ptr: *anyopaque) !void {
-            try vtable.finish(ptr);
+            const index = sealed;
             sealed += 1;
+            if (fail_file == index) {
+                base_abort(ptr);
+                return error.InjectedFileSyncFailure;
+            }
+            try vtable.finish(ptr);
         }
         fn syncParent(ptr: *anyopaque, path: []const u8) !void {
             if (std.mem.endsWith(u8, path, ".afvb")) {
                 barriers += 1;
                 try std.testing.expectEqual(@as(usize, 2), sealed);
-                if (fail) return error.InjectedDirectorySyncFailure;
+                if (fail_parent) return error.InjectedDirectorySyncFailure;
             }
             const memory: *lsm_backend.MemoryStorage = @ptrCast(@alignCast(ptr));
             try memory.storage().syncParentAbsolute(path);
@@ -7322,7 +7446,7 @@ test "vector block tiered checkpoints preserve WAL authority on shared directory
             .{ .kind = .upsert, .key = second, .source_sequence = 1, .revision = 1, .vector = &.{2} },
         }, 1, .{});
     }
-    for ([_]bool{ true, false }) |fail| {
+    for ([_]?usize{ 0, 1, null, null }, [_]bool{ false, false, true, false }) |fail_file, fail_parent| {
         var storage = memory.storage();
         var vtable = storage.vtable.*;
         vtable.begin_atomic_write = Probe.begin;
@@ -7331,13 +7455,33 @@ test "vector block tiered checkpoints preserve WAL authority on shared directory
         var opened = try Store.openWithBlocks(a, storage, root);
         defer opened.deinit();
         try std.testing.expectEqual(@as(u64, 1), opened.store.manifest.?.latest_generation);
-        Probe.fail = fail;
+        Probe.fail_file = fail_file;
+        Probe.fail_parent = fail_parent;
+        Probe.started = 0;
+        Probe.aborted = 0;
         Probe.sealed = 0;
         Probe.barriers = 0;
-        if (fail) {
+        if (fail_file) |index| {
+            try std.testing.expectError(error.InjectedFileSyncFailure, opened.checkpointWalToDelta(true));
+            try std.testing.expectEqual(1 - index, Probe.aborted);
+            try std.testing.expectEqual(@as(usize, 0), Probe.barriers);
+        } else if (fail_parent) {
             try std.testing.expectError(error.InjectedDirectorySyncFailure, opened.checkpointWalToDelta(true));
         } else try std.testing.expect(try opened.checkpointWalToDelta(true));
-        try std.testing.expectEqual(@as(usize, 1), Probe.barriers);
+        try std.testing.expectEqual(@as(usize, 2), Probe.started);
+        if (fail_file == null) try std.testing.expectEqual(@as(usize, 1), Probe.barriers);
+        if (fail_parent or fail_file != null) {
+            var recovered = try Store.openWithBlocks(a, memory.storage(), root);
+            defer recovered.deinit();
+            try std.testing.expectEqual(@as(u64, 1), recovered.store.manifest.?.latest_generation);
+            try std.testing.expectEqualSlices(f32, &.{1}, (try recovered.get(first, 1, 1)).vector.vectorView().?);
+            try std.testing.expectEqualSlices(f32, &.{2}, (try recovered.get(second, 1, 1)).vector.vectorView().?);
+            for (0..2) |shard| {
+                const path = try recovered.store.blockPathAlloc(2, @intCast(shard));
+                defer a.free(path);
+                try std.testing.expectError(error.FileNotFound, memory.storage().fileSize(path));
+            }
+        }
     }
     var reopened = try Store.openWithBlocks(a, memory.storage(), root);
     defer reopened.deinit();
