@@ -45,12 +45,90 @@ struct Capture {
   bool gate_up = false;
   bool down = false;
   bool router = false;
+  bool capture_phases = false;
+  unsigned phase_mask = 0;
 };
+
+// ggml attention inputs are views. Preserve strides, masked padding and
+// physical bytes so the pinned backend can recreate its original graph.
+bool write_phase_tensor(const std::filesystem::path &path,
+                        ggml_tensor *tensor) {
+  std::vector<char> data(ggml_nbytes(tensor));
+  ggml_backend_tensor_get(tensor, data.data(), 0, data.size());
+  std::ofstream bytes(path, std::ios::binary);
+  bytes.write(data.data(), data.size());
+  bytes.close();
+  std::ofstream meta(path.string() + ".meta");
+  meta << tensor->type;
+  for (auto dim : tensor->ne)
+    meta << ' ' << dim;
+  for (auto stride : tensor->nb)
+    meta << ' ' << stride;
+  meta << '\n';
+  meta.close();
+  return bytes.good() && meta.good();
+}
+
+int decode_phase(ggml_tensor *tensor) {
+  if (!tensor->src[0])
+    return -1;
+  const std::string source = ggml_get_name(tensor->src[0]);
+  if (tensor->op == GGML_OP_FLASH_ATTN_EXT) {
+    if (source == "Qcur_pos-0 (view) (permuted)")
+      return 0;
+    if (source == "Qcur_pos-5 (view) (permuted)")
+      return 1;
+  }
+  if (tensor->op == GGML_OP_MUL_MAT) {
+    if (source == "blk.15.ffn_gate.weight")
+      return 2;
+    if (source == "blk.15.ffn_up.weight")
+      return 3;
+    if (source == "blk.15.ffn_down.weight")
+      return 4;
+  }
+  return -1;
+}
+
+bool write_phase(Capture &capture, ggml_tensor *tensor, unsigned phase) {
+  const auto name = phase == 0   ? "local"
+                    : phase == 1 ? "global"
+                                 : ggml_get_name(tensor->src[0]);
+  const auto prefix = capture.dir / name;
+  const auto output = prefix.string() + ".-1";
+  if (!write_phase_tensor(output, tensor))
+    return false;
+  std::ofstream params(output + ".params", std::ios::binary);
+  params.write(reinterpret_cast<const char *>(tensor->op_params),
+               sizeof(tensor->op_params));
+  params.close();
+  if (!params.good())
+    return false;
+  const int inputs = phase < 2 ? 4 : 2;
+  for (int i = 0; i < inputs; ++i) {
+    if (!tensor->src[i] ||
+        !write_phase_tensor(prefix.string() + "." + std::to_string(i),
+                            tensor->src[i]))
+      return false;
+  }
+  capture.phase_mask |= 1u << phase;
+  return true;
+}
 
 bool collect(ggml_tensor *tensor, bool ask, void *user_data) {
   auto &capture = *static_cast<Capture *>(user_data);
   if (!capture.enabled)
     return false;
+  if (capture.capture_phases) {
+    const int phase = decode_phase(tensor);
+    if (phase >= 0) {
+      if (ask)
+        return true;
+      if (!write_phase(capture, tensor, static_cast<unsigned>(phase)))
+        capture.failed = true;
+      return !capture.failed;
+    }
+  }
   const auto rows = capture.rows;
   const char *name = ggml_get_name(tensor);
   const bool ids = std::strcmp(name, "ffn_moe_topk-15") == 0;
@@ -137,13 +215,15 @@ bool collect(ggml_tensor *tensor, bool ask, void *user_data) {
 int main(int argc, char **argv) {
   // The optional history ends with the forced token whose one-row expert
   // inputs we capture. All preceding tokens only populate the KV cache.
-  if (argc != 4 && argc != 5) {
+  const bool phases = argc == 6 && std::strcmp(argv[5], "--phase-inputs") == 0;
+  if (argc != 4 && argc != 5 && !phases) {
     std::fprintf(stderr,
-                 "usage: %s MODEL.gguf PROMPT.i32 OUTPUT_DIR [HISTORY.i32]\n",
+                 "usage: %s MODEL.gguf PROMPT.i32 OUTPUT_DIR [HISTORY.i32 "
+                 "[--phase-inputs]]\n",
                  argv[0]);
     return 2;
   }
-  const bool decode = argc == 5;
+  const bool decode = argc >= 5;
   std::vector<llama_token> tokens;
   auto append = [&](const char *path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -164,6 +244,7 @@ int main(int argc, char **argv) {
   if (decode ? !append(argv[4]) : prompt_size != chunk)
     return 2;
   Capture capture{argv[3], decode ? 1u : chunk, !decode};
+  capture.capture_phases = phases;
   std::filesystem::create_directories(capture.dir);
   if (decode) {
     gguf_init_params params{};
@@ -235,8 +316,8 @@ int main(int argc, char **argv) {
   }
   llama_model_free(model);
   llama_backend_free();
-  return ok && !capture.failed && capture.ids && capture.hidden &&
-                 capture.activated &&
+  return ok && (!phases || capture.phase_mask == 31u) && !capture.failed &&
+                 capture.ids && capture.hidden && capture.activated &&
                  (!decode || (capture.head && capture.gate_up && capture.down &&
                               capture.router))
              ? 0

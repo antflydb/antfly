@@ -1,0 +1,907 @@
+{
+  "device": "Wolfspider",
+  "fixture": "Original 3750 prompt, 32 forced history tokens, chunk 896. Single-token decode at position 3781. Capture taken at pinned graph evaluation callback. Local attention layer 0, global attention layer 5, shared FFN layer 15.",
+  "pinned": "b1b770d90d94cad9e9ea5b993bdbc383a522fb28",
+  "native_package_sha256": "770ba1c68363ce1a3b457ce4d88e7515493c760fd4a6779b4cc7db2c9f123a76",
+  "method": "Complete two-dispatch native attention stage/merge or fused gate/up/GELU and down, compared with a ggml Metal flash-attention or GEGLU graph rebuilt using the captured strides and weights. Includes cache reads and final output write. Query scaling reconciled outside timing by multiplying the native query by sqrt(head dimension) because the pinned flash graph uses scale 1. Operand preparation, shader compilation and correctness reads excluded. Precision modes match the serving libraries. Both arms alternate first position. First six pairs discarded. GPU metric sums GPUStartTime to GPUEndTime across all command buffers for one operation. Separate warm repeated-operand probe, one captured layer of each kind. Absolute times and layer-count extrapolation do not represent production-token latency.",
+  "raw_directory": "~/antfly/.benchmark-results/a4b/goal-same-phase-replay",
+  "hashes": {
+    "local.0": "4565bbb5fc923b2e16cb060cb576064d42dc1931e915119317a6a179653694b5",
+    "local.1": "8f815ce9b5f6aabdaa64e47f81e4b074c868874c9d0ea68d06f2b372acdc4c07",
+    "local.2": "d67b097f7cc7726db250375c6ca2d0ad191b9c8be51db65b4ebb8f5b2d5273f6",
+    "local.3": "b7fc399fa2c4712c11189f3d063ab05481efc615992d2cb6020ee33f552a0872",
+    "global.0": "c4ce9ac077c6bc036dcd82a3c08e0bb732aa448246ed8d5df085506ccaecbd68",
+    "global.1": "50ae792e5fe343efffced58dd3ec66990d3a9d4c757644608749729006ecc905",
+    "global.2": "4b836156adf7175edd81b1a77c155171e88074f4d8b3b89e2800a93f8e5d49a1",
+    "global.3": "eef89d811d00de136b8fa08b6741b715f6d906adef5f1fc18d328e8da5e34fbb",
+    "blk.15.ffn_gate.weight.0": "ebeb1615f02f6b86c732ed4040c66d35ad491f37dc27301123ab7fbd6cc06203",
+    "blk.15.ffn_gate.weight.1": "887277dcdf1d02b87d278881b078750053cad2b114f6053d3fdf10c008b65598",
+    "blk.15.ffn_up.weight.0": "089f4ee2a2be0ae39a503835c3e0dc3f325b525280bf7c013398cccd86a8965b",
+    "blk.15.ffn_up.weight.1": "887277dcdf1d02b87d278881b078750053cad2b114f6053d3fdf10c008b65598",
+    "blk.15.ffn_down.weight.0": "4f2815239a509df828af21da3da93e22e2d7b6ba767dbcbbd70b5e54a8c1878f",
+    "blk.15.ffn_down.weight.1": "9590471c2a78924f0c09e038e9a22ed31f8ee7d46b6f300cea66ebd03d17302f",
+    "../goal-metal-gap-screen-dec09/replay-original/prompt.i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+    "../goal-matched-metal-ops/dec10-original-expert-3750-32-896/history.i32": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+    "lib-0.msl": "ccf471b9595098a2264779253b54ae99b8d4d58147910a13e0b6d06e9080791e",
+    "lib-1.msl": "ccf471b9595098a2264779253b54ae99b8d4d58147910a13e0b6d06e9080791e"
+  },
+  "trials": {
+    "ffn0": {
+      "kernels": [
+        "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4",
+        "antfly_q4_0_linear_1x_reduce_small"
+      ],
+      "stage_grid": [
+        132,
+        1,
+        1,
+        128,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 63.104,
+        "pinned": 46.563
+      },
+      "median_paired_native_minus_pinned_us": 16.646,
+      "native_max_relative_l2": 4.58305424e-07,
+      "pinned_max_relative_l2": 0.0
+    },
+    "ffn1": {
+      "kernels": [
+        "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg2",
+        "antfly_q4_0_linear_1x_reduce_small"
+      ],
+      "stage_grid": [
+        264,
+        1,
+        1,
+        64,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 61.479,
+        "pinned": 46.104
+      },
+      "median_paired_native_minus_pinned_us": 15.083,
+      "native_max_relative_l2": 4.58305424e-07,
+      "pinned_max_relative_l2": 0.0
+    },
+    "ffn2": {
+      "kernels": [
+        "antfly_q4_0_pair_activation_1x_reduce_nr8_nsg2",
+        "antfly_q4_0_linear_1x_reduce_small"
+      ],
+      "stage_grid": [
+        132,
+        1,
+        1,
+        64,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 75.521,
+        "pinned": 49.208
+      },
+      "median_paired_native_minus_pinned_us": 27.125,
+      "native_max_relative_l2": 4.58305424e-07,
+      "pinned_max_relative_l2": 0.0
+    },
+    "ffn3": {
+      "kernels": [
+        "antfly_q4_0_pair_activation_1x_reduce_nr8_nsg4",
+        "antfly_q4_0_linear_1x_reduce_small"
+      ],
+      "stage_grid": [
+        66,
+        1,
+        1,
+        128,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 74.625,
+        "pinned": 45.667
+      },
+      "median_paired_native_minus_pinned_us": 28.917,
+      "native_max_relative_l2": 4.58305424e-07,
+      "pinned_max_relative_l2": 0.0
+    },
+    "ffn4": {
+      "kernels": [
+        "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4",
+        "antfly_q4_0_linear_1x_reduce_nr4_nsg4"
+      ],
+      "stage_grid": [
+        132,
+        1,
+        1,
+        128,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 56.812,
+        "pinned": 46.125
+      },
+      "median_paired_native_minus_pinned_us": 11.021,
+      "native_max_relative_l2": 4.58305424e-07,
+      "pinned_max_relative_l2": 0.0
+    },
+    "ffn5": {
+      "kernels": [
+        "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4",
+        "antfly_q4_0_linear_1x_reduce_nr8_nsg4"
+      ],
+      "stage_grid": [
+        132,
+        1,
+        1,
+        128,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 36.813,
+        "pinned": 26.229
+      },
+      "median_paired_native_minus_pinned_us": 9.292,
+      "native_max_relative_l2": 4.58305424e-07,
+      "pinned_max_relative_l2": 0.0
+    },
+    "ffn6": {
+      "kernels": [
+        "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4",
+        "antfly_q4_0_linear_1x_reduce_small"
+      ],
+      "stage_grid": [
+        132,
+        1,
+        1,
+        128,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 33.104,
+        "pinned": 26.292
+      },
+      "median_paired_native_minus_pinned_us": 6.562,
+      "native_max_relative_l2": 4.58305424e-07,
+      "pinned_max_relative_l2": 0.0
+    },
+    "global16": {
+      "kernels": [
+        "antfly_paged_attention_kv_decode_gqa_split_stage",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        2,
+        16,
+        256,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 186.396,
+        "pinned": 96.396
+      },
+      "median_paired_native_minus_pinned_us": 86.999,
+      "native_max_relative_l2": 4.82365014e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "global32": {
+      "kernels": [
+        "antfly_paged_attention_kv_decode_gqa_split_stage",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        2,
+        32,
+        256,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 118.125,
+        "pinned": 96.75
+      },
+      "median_paired_native_minus_pinned_us": 19.417,
+      "native_max_relative_l2": 4.82466407e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "global32r": {
+      "kernels": [
+        "antfly_paged_attention_kv_decode_gqa_split_stage",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        2,
+        32,
+        256,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 114.479,
+        "pinned": 94.646
+      },
+      "median_paired_native_minus_pinned_us": 19.812,
+      "native_max_relative_l2": 4.82466407e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "global8": {
+      "kernels": [
+        "antfly_paged_attention_kv_decode_gqa_split_stage",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        2,
+        8,
+        256,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 324.125,
+        "pinned": 95.458
+      },
+      "median_paired_native_minus_pinned_us": 229.75,
+      "native_max_relative_l2": 4.8210019e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "global_one_head": {
+      "kernels": [
+        "global_one_head_replay",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        16,
+        32,
+        32,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 190.813,
+        "pinned": 174.73
+      },
+      "median_paired_native_minus_pinned_us": 19.354,
+      "native_max_relative_l2": 4.70517483e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "local16": {
+      "kernels": [
+        "antfly_paged_gqa_f16_pair_hd256_sg2",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        8,
+        16,
+        64,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 78.375,
+        "pinned": 35.875
+      },
+      "median_paired_native_minus_pinned_us": 42.437,
+      "native_max_relative_l2": 2.40155809e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "local32": {
+      "kernels": [
+        "antfly_paged_gqa_f16_pair_hd256_sg2",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        8,
+        32,
+        64,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 53.354,
+        "pinned": 35.125
+      },
+      "median_paired_native_minus_pinned_us": 18.25,
+      "native_max_relative_l2": 2.39546432e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "local32r": {
+      "kernels": [
+        "antfly_paged_gqa_f16_pair_hd256_sg2",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        8,
+        32,
+        64,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 31.709,
+        "pinned": 23.896
+      },
+      "median_paired_native_minus_pinned_us": 7.833,
+      "native_max_relative_l2": 2.39546432e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "local8": {
+      "kernels": [
+        "antfly_paged_gqa_f16_pair_hd256_sg2",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        8,
+        8,
+        64,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 132.146,
+        "pinned": 35.625
+      },
+      "median_paired_native_minus_pinned_us": 96.313,
+      "native_max_relative_l2": 2.36866523e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "local_one_head": {
+      "kernels": [
+        "local_one_head_replay",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        16,
+        32,
+        32,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 54.521,
+        "pinned": 33.833
+      },
+      "median_paired_native_minus_pinned_us": 20.604,
+      "native_max_relative_l2": 2.39546432e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "warm-ffn0": {
+      "kernels": [
+        "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4",
+        "antfly_q4_0_linear_1x_reduce_small"
+      ],
+      "stage_grid": [
+        132,
+        1,
+        1,
+        128,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 35.125,
+        "pinned": 32.625
+      },
+      "median_paired_native_minus_pinned_us": 2.792,
+      "native_max_relative_l2": 4.58305424e-07,
+      "pinned_max_relative_l2": 0.0
+    },
+    "warm-ffn4": {
+      "kernels": [
+        "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4",
+        "antfly_q4_0_linear_1x_reduce_nr4_nsg4"
+      ],
+      "stage_grid": [
+        132,
+        1,
+        1,
+        128,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 32.792,
+        "pinned": 32.271
+      },
+      "median_paired_native_minus_pinned_us": 0.542,
+      "native_max_relative_l2": 4.58305424e-07,
+      "pinned_max_relative_l2": 0.0
+    },
+    "warm-ffn5": {
+      "kernels": [
+        "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4",
+        "antfly_q4_0_linear_1x_reduce_nr8_nsg4"
+      ],
+      "stage_grid": [
+        132,
+        1,
+        1,
+        128,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 38.146,
+        "pinned": 31.875
+      },
+      "median_paired_native_minus_pinned_us": 7.645,
+      "native_max_relative_l2": 4.58305424e-07,
+      "pinned_max_relative_l2": 0.0
+    },
+    "warm-ffn6": {
+      "kernels": [
+        "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4",
+        "antfly_q4_0_linear_1x_reduce_small"
+      ],
+      "stage_grid": [
+        132,
+        1,
+        1,
+        128,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 35.125,
+        "pinned": 32.416
+      },
+      "median_paired_native_minus_pinned_us": 2.854,
+      "native_max_relative_l2": 4.58305424e-07,
+      "pinned_max_relative_l2": 0.0
+    },
+    "warm-global32": {
+      "kernels": [
+        "antfly_paged_attention_kv_decode_gqa_split_stage",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        2,
+        32,
+        256,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 120.75,
+        "pinned": 97.208
+      },
+      "median_paired_native_minus_pinned_us": 26.625,
+      "native_max_relative_l2": 4.82466407e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "warm-global32r": {
+      "kernels": [
+        "antfly_paged_attention_kv_decode_gqa_split_stage",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        2,
+        32,
+        256,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 117.813,
+        "pinned": 95.229
+      },
+      "median_paired_native_minus_pinned_us": 22.25,
+      "native_max_relative_l2": 4.82466407e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "warm-global_one_head": {
+      "kernels": [
+        "global_one_head_replay",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        16,
+        32,
+        32,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 119.021,
+        "pinned": 96.834
+      },
+      "median_paired_native_minus_pinned_us": 22.396,
+      "native_max_relative_l2": 4.70517483e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "warm-local32": {
+      "kernels": [
+        "antfly_paged_gqa_f16_pair_hd256_sg2",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        8,
+        32,
+        64,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 54.209,
+        "pinned": 35.104
+      },
+      "median_paired_native_minus_pinned_us": 18.834,
+      "native_max_relative_l2": 2.39546432e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "warm-local32r": {
+      "kernels": [
+        "antfly_paged_gqa_f16_pair_hd256_sg2",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        8,
+        32,
+        64,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 33.104,
+        "pinned": 24.521
+      },
+      "median_paired_native_minus_pinned_us": 10.625,
+      "native_max_relative_l2": 2.39546432e-05,
+      "pinned_max_relative_l2": 0.0
+    },
+    "warm-local_one_head": {
+      "kernels": [
+        "local_one_head_replay",
+        "antfly_paged_attention_kv_decode_gqa_split_reduce"
+      ],
+      "stage_grid": [
+        1,
+        16,
+        32,
+        32,
+        1,
+        1
+      ],
+      "command_buffer_counts": {
+        "native": [
+          1
+        ],
+        "pinned": [
+          2
+        ]
+      },
+      "median_gpu_us": {
+        "native": 46.75,
+        "pinned": 29.208
+      },
+      "median_paired_native_minus_pinned_us": 17.98,
+      "native_max_relative_l2": 2.39546432e-05,
+      "pinned_max_relative_l2": 0.0
+    }
+  },
+  "pinned_in_graph_cross_check": {
+    "frames": 31,
+    "scope": "separate pinned in-graph 3750/32 attention trace, 896 prefill chunks; stage counter spans in microseconds",
+    "per_layer_median_us": [
+      35.916,
+      35.583,
+      35.75,
+      35.458,
+      35.5,
+      99.334,
+      35.834,
+      35.458,
+      35.5,
+      35.333,
+      35.833,
+      99.167,
+      35.958,
+      35.375,
+      35.375,
+      36.0,
+      35.417,
+      100.208,
+      38.458,
+      38.542,
+      38.667,
+      38.584,
+      38.584,
+      102.084,
+      38.875,
+      39.0,
+      38.667,
+      38.709,
+      38.542,
+      102.125
+    ],
+    "native_neighboring_trace_per_layer_median_us": [
+      38.354,
+      37.7505,
+      40.729,
+      40.896,
+      37.396,
+      123.521,
+      40.646,
+      40.0415,
+      37.396,
+      37.583,
+      41.1045,
+      122.1875,
+      37.375,
+      40.6875,
+      40.937,
+      40.896,
+      37.458,
+      121.833,
+      40.021,
+      40.646,
+      37.3335,
+      40.7285,
+      38.3955,
+      120.625,
+      37.1665,
+      39.6045,
+      41.167,
+      38.708,
+      37.833,
+      120.6665
+    ],
+    "native_trace_scope": "Independent earlier Wolfspider trace of 10 sampled native frames, indices 8 to 53 of 63. Source a4b-metal-decode-phase-spans.json. Timing boundaries and sampling differ across engines."
+  },
+  "capture_verification": "Optional --phase-inputs mode reproduced all 51 compared capture files byte for byte. Existing projection-only decode reproduced all eight compared files. Probe files and binaries are retained in raw_directory on Wolfspider.",
+  "thermal_control": "Independent processes showed material shifts in both engines. Entries prefixed warm- use the same fixed Metal FMA workload completed before each timed arm. Its command buffer is outside the recorded sample. Control schedules were run at the start and end. GPU frequency was not locked. Use each paired comparator and the actual packaged screen.",
+  "candidate_words_changed_vs_native_control": {
+    "local_one_head": "0/4096",
+    "global_one_head": "7890/8192",
+    "ffn4": "0/2816",
+    "ffn5": "0/2816"
+  },
+  "package_screen": {
+    "workload": "Original 3750 input / 128 generated outputs, same vector-router package and residency profile as a4b-metal-decode-vector-router.json, temperature zero, F16 KV. All four runs matched the frozen 128 IDs. Separate four-output roofline trace confirmed down projection kernel antfly_q4_0_linear_1x_reduce_nr4_nsg4.",
+    "switch": "ANTFLY_METAL_Q4_0_MMV_FFN_DOWN_VARIANT=nr4-nsg4",
+    "trial_order": [
+      "control",
+      "override",
+      "override",
+      "control"
+    ],
+    "decode_inner_ms": [
+      1462,
+      1452,
+      1457,
+      1503
+    ],
+    "conclusion": "Pilot only. Variability in the two control times exceeds the difference in medians. No default change or full 512-token qualification."
+  }
+}
