@@ -16,9 +16,49 @@
 const std = @import("std");
 const lock = @import("antfly_platform").sync.lockYielding;
 
+pub fn Reservations(comptime Lookup: type) type {
+    return struct {
+        // Protected by state. The second reservation is for a foreground
+        // reader of a different physical root during ordinary startup repair.
+        openings: [2]?Opening = @splat(null),
+
+        pub const Opening = struct {
+            group: u64,
+            path: []const u8,
+            background_inspection: bool,
+            lookup: ?*Lookup = null,
+        };
+
+        pub fn forGroup(self: *@This(), group: u64) ?*Opening {
+            for (&self.openings) |*slot| if (slot.*) |*opened| {
+                if (opened.group == group) return opened;
+            };
+            return null;
+        }
+
+        pub fn first(self: *@This()) ?Opening {
+            return self.openings[0] orelse self.openings[1];
+        }
+
+        pub fn freeSlot(self: *@This()) *?Opening {
+            for (&self.openings) |*slot| if (slot.* == null) return slot;
+            unreachable;
+        }
+
+        pub fn blocker(self: *@This(), group: u64, path: []const u8, ordinary_reader: bool) ?u64 {
+            for (self.openings) |slot| if (slot) |peer| {
+                if (peer.group == group or std.mem.eql(u8, peer.path, path) or
+                    !ordinary_reader or !peer.background_inspection) return peer.group;
+            };
+            if (self.openings[0] != null and self.openings[1] != null) return self.openings[1].?.group;
+            return null;
+        }
+    };
+}
+
 pub const ColdOwnerOpen = struct {
     mutex: std.atomic.Mutex = .unlocked,
-    active_group: ?u64 = null,
+    active: [2]?u64 = @splat(null),
     pending_rechecks: usize = 0,
     waiters: std.DoublyLinkedList = .{},
 
@@ -27,35 +67,49 @@ pub const ColdOwnerOpen = struct {
         done: std.Io.Event = .unset,
         io: std.Io,
         pending: bool = false,
+        group: u64 = 0,
         point_read: bool = false,
     };
 
     pub fn begin(self: *@This(), group: u64) void {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        std.debug.assert(self.active_group == null);
-        self.active_group = group;
+        std.debug.assert(!self.contains(group));
+        for (&self.active) |*slot| if (slot.* == null) {
+            slot.* = group;
+            return;
+        };
+        unreachable;
     }
 
-    pub fn finish(self: *@This()) void {
+    fn contains(self: *@This(), group: u64) bool {
+        for (self.active) |slot| if (slot == group) return true;
+        return false;
+    }
+
+    pub fn finish(self: *@This(), group: u64) void {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        self.active_group = null;
-        self.signalLocked(false);
+        for (&self.active) |*slot| if (slot.* == group) {
+            slot.* = null;
+            self.signalLocked(group, false);
+            return;
+        };
+        unreachable;
     }
 
-    pub fn primaryAvailable(self: *@This()) void {
+    pub fn primaryAvailable(self: *@This(), group: u64) void {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        self.signalLocked(true);
+        self.signalLocked(group, true);
     }
 
-    fn signalLocked(self: *@This(), points_only: bool) void {
+    fn signalLocked(self: *@This(), group: u64, points_only: bool) void {
         var next = self.waiters.first;
         while (next) |node| {
             next = node.next;
             const waiter: *Waiter = @fieldParentPtr("node", node);
-            if (points_only and !waiter.point_read) continue;
+            if (waiter.group != group or (points_only and !waiter.point_read)) continue;
             self.waiters.remove(node);
             waiter.done.set(waiter.io);
         }
@@ -64,10 +118,11 @@ pub const ColdOwnerOpen = struct {
     pub fn subscribe(self: *@This(), waiter: *Waiter, group: u64) bool {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        if (self.active_group != group) return false;
+        if (!self.contains(group)) return false;
         // A different foreground query may already be opening another
         // owner. Keep one admission claim while joining its completion.
         if (!waiter.pending) self.pending_rechecks += 1;
+        waiter.group = group;
         waiter.pending = true;
         waiter.done.reset();
         self.waiters.append(&waiter.node);
@@ -102,7 +157,7 @@ test "a cold owner signals point readers at primary readiness and all readers at
             try std.testing.expect(gate.subscribe(waiter, 7));
         }
         try std.testing.expectEqual(width, gate.pending_rechecks);
-        gate.primaryAvailable();
+        gate.primaryAvailable(7);
         for (waiters[0..width]) |*waiter| {
             try std.testing.expectEqual(waiter.point_read, waiter.done.isSet());
         }
@@ -110,7 +165,7 @@ test "a cold owner signals point readers at primary readiness and all readers at
         // still need the index. Finishing must never revisit its event.
         const cancelled = &waiters[width - 1];
         gate.unsubscribe(cancelled);
-        gate.finish();
+        gate.finish(7);
         for (waiters[0 .. width - 1]) |*waiter| {
             try std.testing.expect(waiter.done.isSet());
             gate.unsubscribe(waiter);
@@ -118,4 +173,41 @@ test "a cold owner signals point readers at primary readiness and all readers at
         try std.testing.expectEqual(cancelled.point_read, cancelled.done.isSet());
         try std.testing.expect(!gate.hasPendingRechecks());
     }
+}
+
+test "completing an unrelated foreground open leaves recovering readers parked" {
+    var gate: ColdOwnerOpen = .{};
+    gate.begin(17);
+    gate.begin(23);
+    var recovery: ColdOwnerOpen.Waiter = .{ .io = std.testing.io, .point_read = true };
+    var foreground: ColdOwnerOpen.Waiter = .{ .io = std.testing.io };
+    try std.testing.expect(gate.subscribe(&recovery, 17));
+    try std.testing.expect(gate.subscribe(&foreground, 23));
+    gate.primaryAvailable(23);
+    try std.testing.expect(!recovery.done.isSet());
+    gate.finish(23);
+    try std.testing.expect(foreground.done.isSet());
+    try std.testing.expect(!recovery.done.isSet());
+    gate.unsubscribe(&foreground);
+    gate.finish(17);
+    try std.testing.expect(recovery.done.isSet());
+    gate.unsubscribe(&recovery);
+    try std.testing.expect(!gate.hasPendingRechecks());
+}
+
+test "unrelated cold reads have one reserved slot during background inspection" {
+    var slots: Reservations(void) = .{};
+    const bg = slots.freeSlot();
+    bg.* = .{ .group = 9, .path = "replacement", .background_inspection = true };
+    try std.testing.expectEqual(@as(?u64, null), slots.blocker(1, "serving", true));
+    try std.testing.expectEqual(@as(?u64, 9), slots.blocker(9, "new-name", true));
+    try std.testing.expectEqual(@as(?u64, 9), slots.blocker(1, "replacement", true));
+    try std.testing.expectEqual(@as(?u64, 9), slots.blocker(1, "serving", false));
+    const fg = slots.freeSlot();
+    fg.* = .{ .group = 1, .path = "serving", .background_inspection = false };
+    try std.testing.expectEqual(@as(?u64, 1), slots.blocker(3, "third", true));
+    bg.* = null;
+    try std.testing.expectEqual(@as(?u64, 1), slots.blocker(3, "third", true));
+    fg.* = null;
+    try std.testing.expect(slots.first() == null);
 }
