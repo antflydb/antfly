@@ -572,5 +572,137 @@
     "native_normal_encoder_count_per_step": 1,
     "native_dispatches_per_step": 646,
     "native_separated_encoder_count_per_step": 522
+  },
+  "specialized_selector": {
+    "method": "Same package with the ordered dot already enabled. On each candidate run only the route selection shader was substituted. Controls and candidate all matched 512 frozen output IDs. The first prototype matched these trajectories but changed FP32 route weight words in a synthetic case. The corrected kernel explicitly contracts the logit scale and subtraction before its exponential.",
+    "hardware_oracle": {
+      "host": "Wolfspider",
+      "cases": 128,
+      "compared_ids": 1024,
+      "compared_fp32": 1024,
+      "mismatches": 0
+    },
+    "host": "stinkbug.local",
+    "package": "1fd14a5da9d76e85fcd09ba5a958cc866a0e5a99cddc068a5f03508f74e8e3d6",
+    "runs": [
+      {
+        "prompt": "medium",
+        "arm": "fma-base-a",
+        "exact": true,
+        "prefill_ms": 918,
+        "decode_ms": 6062,
+        "fresh_s": 7.40092583396472,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "select-fma",
+        "exact": true,
+        "prefill_ms": 918,
+        "decode_ms": 5850,
+        "fresh_s": 11.640531416982412,
+        "first_difference": null
+      },
+      {
+        "prompt": "medium",
+        "arm": "fma-base-b",
+        "exact": true,
+        "prefill_ms": 919,
+        "decode_ms": 6070,
+        "fresh_s": 11.799291249946691,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "fma-base-a",
+        "exact": true,
+        "prefill_ms": 3356,
+        "decode_ms": 6223,
+        "fresh_s": 10.025588000076823,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "select-fma",
+        "exact": true,
+        "prefill_ms": 3357,
+        "decode_ms": 6008,
+        "fresh_s": 14.17972491600085,
+        "first_difference": null
+      },
+      {
+        "prompt": "original",
+        "arm": "fma-base-b",
+        "exact": true,
+        "prefill_ms": 3357,
+        "decode_ms": 6230,
+        "fresh_s": 14.403234541998245,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "fma-base-a",
+        "exact": true,
+        "prefill_ms": 3350,
+        "decode_ms": 6234,
+        "fresh_s": 9.948115917039104,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "select-fma",
+        "exact": true,
+        "prefill_ms": 3358,
+        "decode_ms": 6020,
+        "fresh_s": 14.160283917095512,
+        "first_difference": null
+      },
+      {
+        "prompt": "alternate",
+        "arm": "fma-base-b",
+        "exact": true,
+        "prefill_ms": 3350,
+        "decode_ms": 6234,
+        "fresh_s": 14.390728332917206,
+        "first_difference": null
+      }
+    ]
+  },
+  "diffusion_invoice_loader_screen": {
+    "host": "Wolfspider",
+    "checkpoint_bytes_source": "BF16 on the external USB ExFAT T9",
+    "source_commit": "3fa9a220cd",
+    "native_binary_sha256": "1fd14a5da9d76e85fcd09ba5a958cc866a0e5a99cddc068a5f03508f74e8e3d6",
+    "max_measured_fresh_s": 727.758,
+    "warm_read_s": 104.172,
+    "completed": false,
+    "profile": "Sample at 8 min placed the main thread in uploadBf16AsSharedF32 for the tied embedding. The host had 36 GiB RAM, another VM with about 15 GiB RSS and 23 GiB swap in use. This interrupted diagnostic yielded no correctness or comparator result.",
+    "isolated_widen": {
+      "offset": 15827328,
+      "shape": [
+        262144,
+        2816
+      ],
+      "output_sha256": "1a91c3b6cd2051a6a8fc7858a1faf98afd111a18ef2cf36cf42e1b50c132722b",
+      "method": "Full tensor to fresh shared Metal storage, four consecutive processes in the specified order. Both read modes widened to identical bits. Cache warmth varies across processes.",
+      "seconds": [
+        [
+          "pread",
+          2.565919
+        ],
+        [
+          "mmap",
+          0.245992
+        ],
+        [
+          "mmap",
+          0.247934
+        ],
+        [
+          "pread",
+          0.21259
+        ]
+      ]
+    }
   }
 }
