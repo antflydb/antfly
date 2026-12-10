@@ -3533,6 +3533,12 @@ key. A data process that serves the public request uses its configured
 backup keyring for the catalog as well. The coordinator checks the
 catalog plan again before publishing a
 create-only backup reference.
+The packaged six-process lifecycle test published through both ingress
+paths. It verified the catalog and shard files with their respective
+keyrings, scanned the repository for the source document's plaintext,
+and checked that every backup scratch directory was removed.
+[Packaged lifecycle test](e2e/antfly/test_managed_enrollment.py)
+
 The recovery reader pins that reference, decrypts the catalog in
 memory, and checks the exact artifact inventory against its receipts.
 It verifies the stored ciphertext, authenticated portable data, source
