@@ -2416,6 +2416,7 @@ def test_clustered_relational_column_replacement(
     )
     assert route is not None, cluster.debug_logs()
     readback = "SELECT notes, attachment, visits FROM column_records WHERE _id = %s"
+    public_filter = "SELECT visits FROM column_records WHERE _id = %s AND visits >= %s"
     url = cluster.metadata_public_urls[origin - 1] + "/sql"
     update = "UPDATE column_records SET notes = $1::bytea WHERE _id = $2"
     params = ["\\x" + (notes_marker + bytes(34_000)).hex(), row_key]
@@ -2450,6 +2451,10 @@ def test_clustered_relational_column_replacement(
             ).statusmessage
             == "UPDATE 1"
         )
+        assert reads.execute(public_filter, (row_key, 2), prepare=True).fetchall() == [
+            (2,)
+        ]
+        assert reads.execute(public_filter, (row_key, 3), prepare=True).fetchall() == []
         if independent_roles:
             attachment_select = "SELECT attachment FROM column_records WHERE _id = %s"
             notes_select = "SELECT notes FROM column_records WHERE _id = %s"
@@ -2535,6 +2540,10 @@ def test_clustered_relational_column_replacement(
 
         recovered = wait_until(read_from_successor, timeout_s=20, interval_s=0.25)
         assert recovered == [(notes_marker, attachment, 2)], cluster.debug_logs()
+        assert reads.execute(public_filter, (row_key, 2), prepare=True).fetchall() == [
+            (2,)
+        ]
+        assert reads.execute(public_filter, (row_key, 3), prepare=True).fetchall() == []
         assert (
             sql("observe", ticket).json()["managed_write"]
             == decision.json()["managed_write"]
