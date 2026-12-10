@@ -864,57 +864,34 @@ tags:
       - How does hybrid search with RRF work?
       - How do I improve search relevance?
       - What's the difference between RAG and Retrieval Agent?
-    description: >
+    description: |
       Execute queries across tables with text retrieval, vector similarity, graph
-
       traversal, or several of them fused with Reciprocal Rank Fusion (RRF). A request
-
       is a pipeline: `query` decides which documents may match, `retrievers` rank them,
-
       `fusion` combines several rankings, `rerank` stages reorder the candidates, and
-
       `post_filter` narrows the returned page.
-
 
       ## Retrievers
 
-
       ### Text
-
       Structured text queries scored with BM25:
-
       ```json
-
       {"retrievers": {"text": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}}}}
-
       ```
-
       The shortest form is the `text` shorthand, which matches every text field:
-
       ```json
-
       {"text": "computer"}
-
       ```
-
 
       ### Semantic
-
       Natural-language queries ranked by vector similarity over an embedding index:
-
       ```json
-
       {"retrievers": {"meaning": {"semantic": {"index": "title_body_nomic", "text": "artificial intelligence"}}}}
-
       ```
 
-
       ### Hybrid Search (RRF)
-
       Several retrievers fuse into one ranking:
-
       ```json
-
       {
         "retrievers": {
           "keywords": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}},
@@ -922,19 +899,13 @@ tags:
         },
         "fusion": {"method": "rrf", "weights": {"keywords": 1, "meaning": 2}}
       }
-
       ```
-
 
       ## Membership
 
-
       `query` decides membership with structured predicates and never scores when
-
       retrievers are present:
-
       ```json
-
       {
         "query": {
           "bool": {
@@ -947,92 +918,56 @@ tags:
         },
         "text": "computer"
       }
-
       ```
-
 
       ### Key Prefix
-
       Only return documents whose keys start with a specific string:
-
       ```json
-
       {"query": {"prefix": {"field": "_id", "value": "user:"}}}
-
       ```
-
       Returns only keys like "user:123", "user:456".
-
 
       **Performance Note**: Membership is resolved before scoring and ranking.
 
-
       ## RAG (Retrieval-Augmented Generation)
 
-
       Execute queries and generate summaries using LLMs:
-
       - Supports multiple retrieval queries
-
       - Streams results as Server-Sent Events (SSE)
-
       - Returns markdown summaries with inline citations
-
       - Combines results from multiple tables
-
 
       ## Retrieval Agent
 
-
       Intelligent query routing with automatic query generation:
-
       - Classifies queries as "question" or "search"
-
       - Generates optimal search queries across tables
-
       - Returns generated responses (for questions) or document IDs (for searches)
-
       - Streams classification, keywords, queries, and results
-
 
       ## Improving Search Relevance
 
-
       ### 1. Hybrid Search
-
       Combine a text retriever and a semantic retriever. Their rankings fuse with RRF to
-
       balance keyword matching and semantic similarity.
 
-
       ### 2. Reranking
-
       A cross-encoder model re-scores the fused candidates. Rerankers are more accurate
-
       than embedding models but slower, so give them a bounded window:
-
       ```json
-
       {
         "retrievers": {"meaning": {"semantic": {"index": "description_embedding", "text": "gaming laptops"}}},
         "rerank": [
-          {"model": {"provider": "antfly", "model": "mixedbread-ai/mxbai-rerank-base-v1", "field": "description",
-      "candidate_count": 100}}
+          {"model": {"provider": "antfly", "model": "mixedbread-ai/mxbai-rerank-base-v1", "field": "description", "candidate_count": 100}}
         ],
         "limit": 10
       }
-
       ```
-
       Stages run in order; each one's `candidate_count` is the window it reranks.
 
-
       ### 3. Result Pruning
-
       Filter out low-quality results by detecting score gaps or setting minimum thresholds:
-
       ```json
-
       {
         "retrievers": {"meaning": {"semantic": {"index": "body_embedding", "text": "machine learning"}}},
         "pruner": {
@@ -1040,39 +975,24 @@ tags:
           "max_score_gap_percent": 30.0
         }
       }
-
       ```
 
-
       - `min_score_ratio`: Keep only results scoring at least X% of the top result
-
       - `max_score_gap_percent`: Stop when a consecutive score gap exceeds X% of the total score range
 
-
       ### 4. Fusion Methods
-
       Choose how retriever rankings combine with `fusion.method`:
-
       - `rrf` (default): Reciprocal Rank Fusion - balanced, works well in most cases
-
       - `rsf`: Relative Score Fusion - normalizes and weights scores differently
 
-
       ### 5. Membership First
-
       Use `query` to remove irrelevant documents before scoring, improving both
-
       performance and relevance.
 
-
       **Best Practice**: Combine techniques for optimal results:
-
       1. Start with hybrid retrieval (text + semantic)
-
       2. Narrow the domain with `query`
-
       3. Rerank the top candidates
-
       4. Prune outliers
   - name: index_management
     x-displayName: Index Management
@@ -5060,59 +4980,42 @@ paths:
       summary: Perform a global query
       tags:
         - query_operations
-      description: >
+      description: |
         Executes a query across all relevant tables and shards based on the query content.
-
 
         ## Query Examples
 
-
         **Text search** across every text field:
-
         ```json
-
         {
           "table": "wikipedia",
           "text": "computer",
           "limit": 10
         }
-
         ```
 
-
         **Text search in one field:**
-
         ```json
-
         {
           "table": "wikipedia",
           "retrievers": {"body": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}}},
           "limit": 10
         }
-
         ```
 
-
         **Semantic search:**
-
         ```json
-
         {
           "table": "articles",
           "retrievers": {
-            "meaning": {"semantic": {"index": "title_body_embedding", "text": "artificial intelligence
-        applications"}}
+            "meaning": {"semantic": {"index": "title_body_embedding", "text": "artificial intelligence applications"}}
           },
           "limit": 20
         }
-
         ```
 
-
         **Hybrid search (RRF):**
-
         ```json
-
         {
           "table": "products",
           "query": {
@@ -5130,14 +5033,10 @@ paths:
           "fields": ["name", "price", "description"],
           "limit": 15
         }
-
         ```
 
-
         **With filtering:**
-
         ```json
-
         {
           "table": "users",
           "query": {
@@ -5151,22 +5050,14 @@ paths:
           },
           "limit": 50
         }
-
         ```
-
 
         **NDJSON format:**
-
         For bulk queries, send multiple queries as NDJSON with `Content-Type: application/x-ndjson`.
-
         Each line must end with `\n`:
-
         ```
-
         {"table":"wiki","retrievers":{"meaning":{"semantic":{"index":"emb","text":"AI"}}},"limit":5}
-
         {"table":"docs","text":"tutorial","limit":10}
-
         ```
       operationId: globalQuery
       x-antfly-response-streaming: true
