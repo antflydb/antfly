@@ -22784,6 +22784,10 @@ pub const DataServer = struct {
             return;
         }
 
+        if (kind == .finalize) {
+            const ack = observation.acknowledgement orelse return error.TransitionOperationBusy;
+            if (ack.delta_sequence != observation.delta_sequence) return error.TransitionOperationBusy;
+        }
         if (kind == .prepare and try transitionHasCoordinatedConstraints(self.alloc, table_contract)) {
             _ = try self.ensureRelationalSplitFence(source_group_id, destination_group_id, transition_id, attempt_epoch, .split_source, table_contract);
         }
@@ -23139,7 +23143,10 @@ pub const DataServer = struct {
             var lane = self.replicated_transition_action_lanes.tryAcquire(op.source_group_id) orelse
                 return error.TransitionOperationBusy;
             defer lane.deinit();
-            try self.replicateSplitSourceTransition(op.transition_id, op.attempt_epoch, op.source_group_id, op.destination_group_id, .finalize, "", op.table_contract);
+            self.replicateSplitSourceTransition(op.transition_id, op.attempt_epoch, op.source_group_id, op.destination_group_id, .finalize, "", op.table_contract) catch |err| switch (err) {
+                error.IntegrityTopologyBusy => return error.TransitionOperationBusy,
+                else => return err,
+            };
         } else if (self.local_transition_runtime) |runtime| {
             try runtime.shardOperationAdapter().execute(.{ .finalize_split_source = op });
         } else {
