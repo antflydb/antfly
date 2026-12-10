@@ -8279,7 +8279,9 @@ fn decorateSortHitAlloc(
         keys_initialized += 1;
         try appendSortValueJson(alloc, &values, plan, field.field, sort_value);
     }
-    owned_hit.sort_values = try values.toOwnedSlice(alloc);
+    const sort_values = try values.toOwnedSlice(alloc);
+    types.freeJsonValues(alloc, owned_hit.sort_values);
+    owned_hit.sort_values = sort_values;
     return .{ .hit = owned_hit, .keys = keys };
 }
 
@@ -8340,14 +8342,14 @@ fn sortAndPageSearchResultInPlace(
     observeSortCandidateSource(if (collect_sort_profile) &profile else null, "existing_hits");
     const alloc = result.alloc;
     const input_hits = result.hits;
-    result.hits = &.{};
-    const window_capacity = sortWindowCapacity(effective_req);
+    const window_capacity = @min(input_hits.len, sortWindowCapacity(effective_req));
     if (collect_sort_profile) profile.window_capacity = window_capacity;
     const keep_previous_page = effective_req.search_before.len > 0;
     var window: []DecoratedSortHit = if (window_capacity > 0)
         try alloc.alloc(DecoratedSortHit, window_capacity)
     else
         &.{};
+    result.hits = &.{};
     var window_len: usize = 0;
     var processed_hits: usize = 0;
     var input_owned = true;
@@ -17821,7 +17823,7 @@ pub fn searchTextQuery(
     // presence for the requested window, growing it when rows are missing,
     // as the unordered top-k does, instead of for every candidate. Composed
     // reciprocal-rank fusion orders each source this way.
-    const score_only_window = requires_field_sort and orderIsScoreOnly(effective_req.order_by) and
+    var score_only_window = requires_field_sort and orderIsScoreOnly(effective_req.order_by) and
         !chunk_backed and !group_chunk_parents and !effective_req.count_only and effective_req.limit != 0 and
         effective_req.aggregations_json.len == 0 and effective_req.graph_queries.len == 0 and doc_predicate == null;
     var score_window: u32 = @max(@as(u32, 16), (requested_visible_end +| 1) *| 2);
@@ -17953,14 +17955,17 @@ pub fn searchTextQuery(
         if (collect_score_timing) hits_ns += platform_time.monotonicNs() - hits_start_ns;
 
         owns_hits = false;
+        var skipped_score_candidates = false;
         var score_window_full = false;
         if (score_only_window) {
             // Consumes `hits`: the cursor applies, then the window is kept.
             var window: types.SearchResult = .{ .alloc = alloc, .hits = hits, .total_hits = result.total_hits, .graph_results = &.{} };
+            errdefer window.deinit();
             var window_req = effective_req;
             window_req.offset = 0;
             window_req.limit = score_window;
             try sortAndPageSearchResultInPlace(&window, window_req, executor.ctx, executor.load_stored, field_sort_plan, null);
+            skipped_score_candidates = window.hits.len < hits.len;
             score_window_full = window.hits.len >= score_window;
             hits = window.hits;
         }
@@ -17985,11 +17990,17 @@ pub fn searchTextQuery(
         if (collect_score_timing) postprocess_ns += platform_time.monotonicNs() - postprocess_start_ns;
 
         const visible_candidate_count: u32 = @intCast(@min(out.hits.len, @as(usize, std.math.maxInt(u32))));
-        if (score_only_window and score_window_full and out.hits.len < requested_visible_end) {
-            // Missing rows emptied part of the window; widen it.
+        if (skipped_score_candidates and out.hits.len < requested_visible_end) {
+            // A short page needs an exhaustion proof. Grow while the limit
+            // cut the window. If only the cursor cut it, verify the corpus
+            // once so the final page reports a consistent total.
             out.deinit();
-            score_window = score_window *| 2;
+            if (score_window_full) score_window = score_window *| 2 else score_only_window = false;
             continue;
+        }
+        if (skipped_score_candidates) {
+            out.total_hits = visible_candidate_count;
+            out.total_hits_relation = .gte;
         }
         const grouped_page_is_stable = group_chunk_parents and groupedResultHasStableRequestedPage(
             paging,
@@ -32480,6 +32491,12 @@ test "score sort uses hit score and implicit id cursor" {
     defer first_page.deinit();
 
     const order_by = [_]types.SortField{.{ .field = "_score", .desc = true }};
+    try sortAndPageSearchResultInPlace(&first_page, .{
+        .order_by = &order_by,
+        .include_stored = false,
+        .limit = 2,
+    }, null, testUnexpectedLoadStoredCallback, .{ .kind = .score_top_k }, null);
+
     try sortAndPageSearchResultInPlace(&first_page, .{
         .order_by = &order_by,
         .include_stored = false,

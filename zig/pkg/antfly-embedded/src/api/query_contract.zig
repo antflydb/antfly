@@ -5849,8 +5849,9 @@ pub fn parseAggregationRequestsJson(
 ) ![]aggregations_mod.SearchAggregationRequest {
     if (aggregations_json.len == 0) return &.{};
 
-    var parsed = std.json.parseFromSlice(std.json.ArrayHashMap(metadata_openapi.AggregationRequest), alloc, aggregations_json, .{}) catch {
-        return error.InvalidQueryRequest;
+    var parsed = std.json.parseFromSlice(std.json.ArrayHashMap(metadata_openapi.AggregationRequest), alloc, aggregations_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidQueryRequest,
     };
     defer parsed.deinit();
     return try parseAggregationRequestsAlloc(alloc, parsed.value);

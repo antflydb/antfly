@@ -46,6 +46,8 @@ pub const Field = struct {
     logical: []const u8,
     /// The typed doc-value column holding it.
     physical: []const u8,
+    field_type: schema_mod.AntflyType,
+    term_key: bool,
 };
 
 pub const Plan = struct {
@@ -112,12 +114,16 @@ fn collect(alloc: Allocator, schema: schema_mod.TableSchema, requests: []const R
                 if (!std.mem.eql(u8, exact.source_field, request.field)) return false;
             }
             if (!fits(resolved.mapping.field_type, required)) return false;
-            if (!contains(fields.items, request.field)) {
+            for (fields.items) |*existing| {
+                if (!std.mem.eql(u8, existing.logical, request.field)) continue;
+                existing.term_key = existing.term_key or required == .term;
+                break;
+            } else {
                 const logical = try alloc.dupe(u8, request.field);
                 errdefer alloc.free(logical);
                 const physical = try alloc.dupe(u8, resolved.field);
                 errdefer alloc.free(physical);
-                try fields.append(alloc, .{ .logical = logical, .physical = physical });
+                try fields.append(alloc, .{ .logical = logical, .physical = physical, .field_type = resolved.mapping.field_type, .term_key = required == .term });
             }
         }
         if (!try collect(alloc, schema, request.aggregations, fields, depth + 1)) return false;
@@ -138,26 +144,25 @@ fn isOneOf(value: []const u8, comptime names: []const []const u8) bool {
     return false;
 }
 
-fn contains(fields: []const Field, logical: []const u8) bool {
-    for (fields) |field| if (std.mem.eql(u8, field.logical, logical)) return true;
-    return false;
-}
-
 /// Replaces every hit's stored body with its plan fields read from the
 /// snapshot's typed columns. False (and the hits untouched) when a hit has
 /// no ordinal, the snapshot cannot map ordinals, or a column is absent from
 /// a segment that holds a hit.
 pub fn projectHits(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, plan: Plan, hits: []types.SearchHit, control: @import("query/search_exec.zig").QueryExecutionControl) !bool {
     if (hits.len == 0) return true;
+    const scratch_allocator = @import("antfly_platform").allocator.reclaimingScratch(alloc);
     if (!(try snapshot.hasDocOrdinalCoverage())) return false;
-    var setup_state = std.heap.ArenaAllocator.init(alloc);
+    var setup_state = std.heap.ArenaAllocator.init(scratch_allocator);
     defer setup_state.deinit();
     const setup = setup_state.allocator();
 
     const ordinals = try setup.alloc(u32, hits.len);
-    for (hits, ordinals) |hit, *ordinal| ordinal.* = hit.doc_ordinal orelse return false;
+    for (hits, ordinals) |hit, *ordinal| {
+        if (hit.source_table != null or hit.artifact_ref != null) return false;
+        ordinal.* = hit.doc_ordinal orelse return false;
+    }
     var doc_by_ordinal: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    var matches = try snapshot.collectOrdinalSortFrontierAlloc(alloc, ordinals, control);
+    var matches = try snapshot.collectOrdinalSortFrontierAlloc(scratch_allocator, ordinals, control);
     defer matches.deinit();
     var pairs = matches.ordinals.iterator();
     while (pairs.next()) |pair| {
@@ -170,59 +175,122 @@ pub fn projectHits(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, p
         if (std.mem.indexOfScalar(u8, field.logical, '.') != null) break false;
     } else true;
 
-    var reads = segment_mod.TypedReadScope.init(alloc);
-    defer reads.deinit();
-    var per_hit_state = std.heap.ArenaAllocator.init(alloc);
+    const Location = struct {
+        index: usize,
+        segment: usize,
+        local: u32,
+
+        fn less(_: void, left: @This(), right: @This()) bool {
+            if (left.segment != right.segment) return left.segment < right.segment;
+            return left.local < right.local;
+        }
+    };
+    const locations = try setup.alloc(Location, hits.len);
+    for (ordinals, locations, 0..) |ordinal, *location, i| {
+        const doc = snapshot.resolveDocId(doc_by_ordinal.get(ordinal) orelse return false) orelse return false;
+        location.* = .{ .index = i, .segment = doc.seg_idx, .local = doc.local_id };
+    }
+    std.mem.sort(Location, locations, {}, Location.less);
+
+    var per_hit_state = std.heap.ArenaAllocator.init(scratch_allocator);
     defer per_hit_state.deinit();
     const bodies = try setup.alloc([]u8, hits.len);
     var filled: usize = 0;
-    errdefer for (bodies[0..filled]) |body| alloc.free(body);
-    var declined = false;
-    for (bodies, ordinals) |*body, ordinal| {
-        try control.check();
-        _ = per_hit_state.reset(.retain_capacity);
-        const scratch = per_hit_state.allocator();
-        body.* = (try hitBodyAlloc(alloc, scratch, &reads, snapshot, plan, flat, doc_by_ordinal.get(ordinal) orelse {
-            declined = true;
-            break;
-        })) orelse {
-            declined = true;
-            break;
+    var transferred = false;
+    defer if (!transferred) {
+        for (locations[0..filled]) |location| alloc.free(bodies[location.index]);
+    };
+    while (filled < locations.len) {
+        const segment = locations[filled].segment;
+        var lease = try snapshot.leaseSegment(segment);
+        defer lease.deinit();
+        var reads = segment_mod.TypedReadScope.init(scratch_allocator);
+        defer reads.deinit();
+        const columns = try scratch_allocator.alloc(Column, plan.fields.len);
+        defer scratch_allocator.free(columns);
+        var opened: usize = 0;
+        defer for (columns[0..opened]) |*col| switch (col.*) {
+            .source => |*cursor| cursor.deinit(),
+            .typed => {},
         };
-        filled += 1;
+        for (plan.fields, columns) |field, *column| {
+            column.* = openColumn(scratch_allocator, &reads, lease.entry.reader.encoded(), field) catch |err| switch (err) {
+                error.ColumnUnavailable, error.InvalidData, error.InvalidSegment, error.CorruptInput, error.CrcMismatch => return false,
+                else => return err,
+            };
+            opened += 1;
+        }
+        while (filled < locations.len and locations[filled].segment == segment) {
+            try control.check();
+            _ = per_hit_state.reset(.retain_capacity);
+            const location = locations[filled];
+            bodies[location.index] = (hitBodyAlloc(alloc, per_hit_state.allocator(), columns, plan, flat, location.local) catch |err| switch (err) {
+                error.ColumnUnavailable, error.InvalidData, error.InvalidSegment, error.CorruptInput, error.CrcMismatch => return false,
+                else => return err,
+            }) orelse return false;
+            filled += 1;
+        }
     }
-    if (declined) {
-        for (bodies[0..filled]) |body| alloc.free(body);
-        return false;
-    }
-    // Every hit projected: swap the bodies in, owned by the result.
     for (hits, bodies) |*hit, body| {
         if (hit.stored_data) |previous| alloc.free(previous);
         hit.stored_data = body;
     }
+    transferred = true;
     return true;
 }
 
-/// One hit's compact body, owned by `alloc`; null when a column is missing
-/// from its segment or cannot be decoded.
-fn hitBodyAlloc(alloc: Allocator, scratch: Allocator, reads: *segment_mod.TypedReadScope, snapshot: *const index_mod.IndexSnapshot, plan: Plan, flat: bool, doc_num: u32) !?[]u8 {
-    const resolved = snapshot.resolveDocId(doc_num) orelse return null;
-    var lease = try snapshot.leaseSegment(resolved.seg_idx);
-    defer lease.deinit();
-    try reads.retainSegment(lease);
+const Column = union(enum) {
+    typed: *@import("../../section/typed_doc_values.zig").TypedDocValuesReader,
+    source: @import("../../section/source_column.zig").Cursor,
+};
+
+fn openColumn(a: Allocator, reads: *segment_mod.TypedReadScope, segment: *const segment_mod.SegmentReader, field: Field) !Column {
+    if (std.mem.indexOfScalar(u8, field.logical, '.')) |dot| {
+        // Literal dotted keys and array parents can map to the same flattened
+        // column as a nested JSON value. An exact numeric witness excludes
+        // both. Otherwise read just the containing stored source column.
+        if (field.field_type != .numeric or (try segment.numericRangeCoverage(field.physical)) != .populated) {
+            const reader = (try segment.storedColumnScoped(a, field.logical[0..dot])) orelse return error.ColumnUnavailable;
+            return .{ .source = .init(reader) };
+        }
+    }
+    const reader = (try reads.get(segment, field.physical)) orelse return error.ColumnUnavailable;
+    const compatible = switch (reader.value_type) {
+        .numeric_val, .u64_val, .i64_val, .f64_val => field.field_type == .numeric,
+        .bool_val => field.field_type == .boolean,
+        .bytes_val => field.field_type == .keyword,
+        .datetime_ns => field.field_type == .datetime,
+        .geo_point => false,
+    };
+    return if (compatible) .{ .typed = reader } else error.ColumnUnavailable;
+}
+
+fn hitBodyAlloc(alloc: Allocator, scratch: Allocator, columns: []Column, plan: Plan, flat: bool, local: u32) !?[]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     var root: std.json.ObjectMap = .empty;
     if (flat) try out.writer.writeByte('{');
     var first = true;
-    for (plan.fields) |field| {
-        const value = (columnValueAlloc(scratch, reads, lease.entry.reader.encoded(), resolved.local_id, field.physical) catch |err| switch (err) {
-            error.ColumnUnavailable, error.InvalidData, error.InvalidSegment, error.CorruptInput, error.CrcMismatch => {
-                out.deinit();
-                return null;
+    for (plan.fields, columns) |field, *column| {
+        const value = switch (column.*) {
+            .source => |*cursor| source: {
+                const bytes = (try cursor.get(local)) orelse return error.ColumnUnavailable;
+                var current = try @import("../typed_json.zig").decodeBinaryBorrowed(scratch, bytes);
+                var parts = std.mem.splitScalar(u8, field.logical, '.');
+                _ = parts.next();
+                while (parts.next()) |part| {
+                    if (current != .object) break;
+                    current = current.object.get(part) orelse break;
+                } else break :source current;
+                continue;
             },
-            else => return err,
-        }) orelse continue;
+            .typed => |reader| (try columnValueAlloc(scratch, reader, local, field)) orelse {
+                // A missing typed value may mean an incompatible source
+                // type, which terms still groups under its original key.
+                if (field.term_key) return error.ColumnUnavailable;
+                continue;
+            },
+        };
         if (flat) {
             if (!first) try out.writer.writeByte(',');
             first = false;
@@ -240,22 +308,28 @@ fn hitBodyAlloc(alloc: Allocator, scratch: Allocator, reads: *segment_mod.TypedR
 
 /// The column value for one document, as the JSON the stored body would hold;
 /// null when the document has none. A segment without the column declines.
-fn columnValueAlloc(a: Allocator, reads: *segment_mod.TypedReadScope, segment: anytype, local: u32, field: []const u8) !?std.json.Value {
-    const reader = (try reads.get(segment, field)) orelse return error.ColumnUnavailable;
+fn columnValueAlloc(a: Allocator, reader: *@import("../../section/typed_doc_values.zig").TypedDocValuesReader, local: u32, field: Field) !?std.json.Value {
     return switch (reader.value_type) {
         .u64_val => if (try reader.getU64(local)) |value| try integerValue(a, value) else null,
         .i64_val => if (try reader.getI64(local)) |value| std.json.Value{ .integer = value } else null,
-        .f64_val => if (try reader.getF64(local)) |value| std.json.Value{ .float = value } else null,
+        .f64_val => if (try reader.getF64(local)) |value| try floatValue(value, field.term_key) else null,
         .numeric_val => if (try reader.getNumeric(local)) |value| switch (value) {
             .u64_val => |number| try integerValue(a, number),
             .i64_val => |number| std.json.Value{ .integer = number },
-            .f64_val => |number| std.json.Value{ .float = number },
+            .f64_val => |number| try floatValue(number, field.term_key),
         } else null,
         .bool_val => if (try reader.getBool(local)) |value| std.json.Value{ .bool = value } else null,
         .bytes_val => if (try reader.getBytesAllocWithAllocator(a, local)) |value| std.json.Value{ .string = value } else null,
         .datetime_ns => if (try reader.getDateTimeNs(local)) |value| std.json.Value{ .number_string = try std.fmt.allocPrint(a, "{d}", .{value}) } else null,
         .geo_point => error.ColumnUnavailable,
     };
+}
+
+fn floatValue(value: f64, term_key: bool) !std.json.Value {
+    // An integer outside the column's integer range is stored as a rounded
+    // float. Its original decimal term key cannot be reconstructed.
+    if (term_key and (value <= -0x1p63 or value >= 0x1p64)) return error.ColumnUnavailable;
+    return .{ .float = value };
 }
 
 fn integerValue(a: Allocator, value: u64) !std.json.Value {

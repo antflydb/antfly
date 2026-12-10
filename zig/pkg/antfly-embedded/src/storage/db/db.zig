@@ -54183,14 +54183,15 @@ pub const DB = struct {
             if (self.executor.appliedSequence(entry.config.name)) |live| applied = @max(applied, live);
             if (applied < self.core.nextDerivedSequence() and
                 applied < try self.managedIndexReplayTargetSequence(alloc, entry.config.name, .full_text, applied)) return null;
-            entry.lockAnalysisShared();
-            defer entry.unlockAnalysisShared();
-            const schema = entry.runtime_schema orelse return null;
-            const requests = @import("../../api/query_contract.zig").parseAggregationRequestsJson(alloc, req.doc_value_aggregations_json) catch |err| switch (err) {
+            var parse_arena = std.heap.ArenaAllocator.init(platform.allocator.reclaimingScratch(alloc));
+            defer parse_arena.deinit();
+            const requests = @import("../../api/query_contract.zig").parseAggregationRequestsJson(parse_arena.allocator(), req.doc_value_aggregations_json) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
             };
-            defer @import("../../api/query_contract.zig").freeAggregationRequests(alloc, requests);
+            entry.lockAnalysisShared();
+            defer entry.unlockAnalysisShared();
+            const schema = entry.runtime_schema orelse return null;
             break :plan (try doc_values.planAlloc(alloc, schema, requests)) orelse return null;
         };
         defer plan.deinit(alloc);
@@ -107852,6 +107853,41 @@ test "db text totals require presence proof beyond the requested page" {
             }
         }
     }
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var writes: [24]types.BatchWrite = undefined;
+    for (&writes, 0..) |*write, i| write.* = .{
+        .key = try std.fmt.allocPrint(arena.allocator(), "window-{d:0>2}", .{i}),
+        .value = "{\"body\":\"window\"}",
+    };
+    try db.batch(.{ .writes = &writes, .sync_level = .full_index });
+    const missing = try internal_keys.documentKeyAlloc(arena.allocator(), writes[23].key);
+    try db.core.store.delete(missing);
+    const ranked = types.SearchRequest{
+        .index_name = "ft_rows",
+        .full_text = .{ .match = .{ .field = "body", .text = "window" } },
+        .order_by = &.{.{ .field = "_score", .desc = true }},
+        .limit = 1,
+    };
+    var first = try db.search(alloc, ranked);
+    defer first.deinit();
+    try std.testing.expectEqualStrings(writes[0].key, first.hits[0].id);
+    try std.testing.expectEqual(types.TotalHitsRelation.gte, first.total_hits_relation);
+    try std.testing.expect(first.total_hits <= 23);
+
+    var after = ranked;
+    after.offset = 22;
+    var last = try db.search(alloc, after);
+    defer last.deinit();
+    try std.testing.expectEqualStrings(writes[22].key, last.hits[0].id);
+    after.offset = 0;
+    after.search_after = last.hits[0].sort_values;
+    var end = try db.search(alloc, after);
+    defer end.deinit();
+    try std.testing.expectEqual(@as(usize, 0), end.hits.len);
+    try std.testing.expectEqual(@as(u32, 23), end.total_hits);
+    try std.testing.expectEqual(types.TotalHitsRelation.exact, end.total_hits_relation);
 }
 
 test "db materialized dense enrichment survives artifact write list growth" {

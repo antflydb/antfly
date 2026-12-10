@@ -366,6 +366,18 @@ def test_aggregations_read_declared_columns_like_stored_documents(stateful_api):
                             "type": "number",
                             "x-antfly-field": {"type": "numeric", "sortable": True},
                         },
+                        "attrs": {
+                            "type": "object",
+                            "properties": {
+                                "amount": {
+                                    "type": "number",
+                                    "x-antfly-field": {
+                                        "type": "numeric",
+                                        "sortable": True,
+                                    },
+                                },
+                            },
+                        },
                         "at": {
                             "type": "string",
                             "format": "date-time",
@@ -385,6 +397,7 @@ def test_aggregations_read_declared_columns_like_stored_documents(stateful_api):
             "body": "needle haystack" if i % 3 else "haystack",
             "tag": f"t{i % 4}",
             "n": i * 1.5,
+            **({"attrs.amount": 999} if i == 1 else {"attrs": {"amount": 1}}),
             "at": "2026-11-05" if i == 1 else f"2026-11-06T12:{i % 60:02d}:00Z",
         }
         for i in range(40)
@@ -419,3 +432,12 @@ def test_aggregations_read_declared_columns_like_stored_documents(stateful_api):
         results.append(response.json()["responses"][0]["aggregations"])
     assert results[0] == results[1]
     assert sum(bucket["doc_count"] for bucket in results[0]["tags"]["buckets"]) == 26
+
+    nested = {
+        **body,
+        "aggregations": {"s": {"type": "sum", "field": "attrs.amount"}},
+    }
+    for table in (typed, untyped):
+        response = _query(stateful_api, table, nested)
+        assert response.status_code == 200, response.text
+        assert response.json()["responses"][0]["aggregations"]["s"]["value"] == 25
