@@ -67,7 +67,7 @@ test "GLiDE CUDA offloaded NF4 expansion and adapter widening match the host dec
     const a = std.testing.allocator;
     var device = try @import("graph/resident_training_fixture.zig").CudaDevice.init(a);
     defer device.deinit();
-    if (device.backend.ctx.info.compute_major < 8) return error.SkipZigTest;
+    if (!@import("ops/cuda/offloaded_nf4.zig").supportsDevice(&device.backend.ctx.info)) return error.SkipZigTest;
     const cb = device.backend.computeBackend();
     // Cross a device tile, a quantization block and the final half2 store.
     const n = 4 * 1024 * 1024 + 65;
@@ -111,6 +111,36 @@ test "GLiDE CUDA offloaded NF4 expansion and adapter widening match the host dec
         try std.testing.expectError(error.NonFiniteWeight, device.backend.insertOffloadedNf4("invalid", &bad));
         try std.testing.expect(!device.backend.offloaded_nf4.contains("invalid"));
     }
+}
+
+test "GLiDE CUDA NF4 uses host conversion with a CUDA 12 driver" {
+    const std = @import("std");
+    const a = std.testing.allocator;
+    var device = try @import("graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    const driver_version = device.backend.ctx.info.driver_version;
+    device.backend.ctx.info.driver_version = 12080;
+    defer device.backend.ctx.info.driver_version = driver_version;
+    const cb = device.backend.computeBackend();
+    var raw = [_]u16{ 0xbf80, 0x0000, 0x3f80 };
+    const tensor = @import("backends/tensor.zig").Tensor{
+        .dtype = .bf16,
+        .shape = &.{ 1, 3 },
+        .name = "projection",
+        .data = std.mem.sliceAsBytes(&raw),
+        .allocator = a,
+        .owns_data = false,
+        .owns_shape = false,
+    };
+    const before = device.backend.stats.h2d_bytes;
+    _ = try device.backend.insertOffloadedNf4("projection", &tensor);
+    try std.testing.expectEqual(before, device.backend.stats.h2d_bytes);
+    const expanded = try cb.getWeight("projection");
+    defer cb.free(expanded);
+    try std.testing.expectEqual(@sizeOf(@TypeOf(raw)), device.backend.stats.h2d_bytes - before);
+    const actual = try cb.toFloat32(expanded, a);
+    defer a.free(actual);
+    try std.testing.expectEqualSlices(f32, &.{ -1, 0, 1 }, actual);
 }
 
 test "GLiDE CUDA cuDNN vision attention preserves BSHD positions and noncausal weights" {

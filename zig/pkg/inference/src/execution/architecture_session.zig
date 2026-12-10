@@ -10307,10 +10307,10 @@ fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").S
             const cfg = self.arch_config.gpt;
             const grid = try glide_decoder.imageGeometry(cfg, image.dtype, image.shape);
             const rows = grid.patchCount();
-            const tower = try attentionFfnWorkspace(1, rows, rows, cfg.vision_hidden_size, cfg.vision_num_attention_heads, cfg.vision_intermediate_size);
-            const vendor = try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(rows, cfg.vision_hidden_size);
+            const gb10 = build_options.enable_cuda and self.backend_data.cuda.compute.glide.gb10_vision_attention;
+            const tower = try glideImageTowerWorkspace(cfg, rows, gb10);
             const assembly = try std.math.mul(usize, try std.math.mul(usize, batch, input_seq), @as(usize, cfg.hidden_size) * @sizeOf(f32));
-            geometry.workspace_bytes = @max(geometry.workspace_bytes, try std.math.add(usize, assembly, @max(tower, vendor)));
+            geometry.workspace_bytes = @max(geometry.workspace_bytes, try std.math.add(usize, assembly, tower));
         }
         return geometry;
     }
@@ -10428,6 +10428,37 @@ fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").S
     const bytes = std.math.mul(usize, elements, @sizeOf(f32)) catch return error.ResourceLimitExceeded;
     const shape_elements: usize = if (self.arch_config == .modern_bert and self.arch_config.modern_bert.laya != null) 4 else 3;
     return .{ .sequence = sequence, .output_bytes = std.math.add(usize, bytes, shape_elements * @sizeOf(i64)) catch return error.ResourceLimitExceeded, .workspace_bytes = workspace_bytes };
+}
+
+fn glideImageTowerWorkspace(cfg: gpt_mod.Config, rows: usize, gb10: bool) !usize {
+    const hidden: usize = cfg.vision_hidden_size;
+    const heads: usize = cfg.vision_num_attention_heads;
+    const ffn: usize = cfg.vision_intermediate_size;
+    const vendor = try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(rows, hidden);
+    // The qualified tower's cuDNN workspace is capped in the dispatcher.
+    // Ordered CUDA attention adds one bounded score tile; if either path
+    // declines, sdpaLaunch's token-major kernel streams scores on chip.
+    if (gb10 and hidden == 1152 and heads == 16 and ffn <= hidden * 4 and
+        @import("../ops/cuda/cudnn_sdpa.zig").singleImageHd72Shape(1, rows, heads, hidden / heads))
+    {
+        const tile = try @import("../ops/kernel_geometry.zig").UnmaskedAttentionTile.cudaF32(1, rows, heads, hidden / heads);
+        return std.math.add(usize, vendor, tile.score_bytes);
+    }
+    return @max(vendor, try attentionFfnWorkspace(1, rows, rows, hidden, heads, ffn));
+}
+
+test "GLiDE CUDA image workspace includes the actual score tile and retains the generic bound outside the qualified route" {
+    const cfg = gpt_mod.Config{ .vision_hidden_size = 1152, .vision_num_attention_heads = 16, .vision_intermediate_size = 4304 };
+    const rows = 4096;
+    const linear = try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(rows, cfg.vision_hidden_size);
+    const bounded = try glideImageTowerWorkspace(cfg, rows, true);
+    try std.testing.expectEqual(linear + 64 * 1024 * 1024, bounded);
+    try std.testing.expect(bounded < 2 * 1024 * 1024 * 1024);
+    const generic = try attentionFfnWorkspace(1, rows, rows, 1152, 16, 4304);
+    try std.testing.expectEqual(generic, try glideImageTowerWorkspace(cfg, rows, false));
+    var different_tower = cfg;
+    different_tower.vision_num_attention_heads = 18;
+    try std.testing.expectEqual(try attentionFfnWorkspace(1, rows, rows, 1152, 18, 4304), try glideImageTowerWorkspace(different_tower, rows, true));
 }
 
 /// GLiDE runs return only [B, 255] readout logits. The backbone's activation

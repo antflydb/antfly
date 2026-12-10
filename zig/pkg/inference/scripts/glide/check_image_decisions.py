@@ -170,13 +170,17 @@ def check_mixed(args, cases):
     question = public_question("color", first["request"]["questions"]["color"])
     text = "The first image is red."
     singleton = post(args.url, args.model, {"input": text, "questions": [question]})
+    text_message = public_input([text])
+    message_result = post(args.url, args.model, {"input": text_message, "questions": [question]})
+    assert message_result["usage"]["input_tokens"] == singleton["usage"]["input_tokens"]
     answer = singleton["answers"][0]
     text_gold = {"color": {"type": "choice", "choice": answer["choice"], "probabilities": {
         p["value"]: p["probability"] for p in answer["probabilities"]
     }}}
+    check_answers(message_result["answers"], text_gold, args.max_dprob)
     inputs = [
         {"input": public_input(second["request"]["state"]), "id": "blue"},
-        {"input": text, "id": "text"},
+        {"input": text_message, "id": "text"},
         {"input": public_input(first["request"]["state"]), "id": "red"},
     ]
     result = post(args.url, args.model, {"inputs": inputs, "questions": [question]})
@@ -189,6 +193,21 @@ def check_mixed(args, cases):
     tokens = sum(case["publisher"]["usage"]["input_tokens"] for case in cases[:2])
     assert result["usage"]["input_tokens"] == tokens + singleton["usage"]["input_tokens"]
     print(json.dumps({"mixed_image_text_items": len(inputs), "max_dprob": max(errors)}), flush=True)
+
+
+def check_invalid_padding(args):
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YR=="}}
+    body = {"input": public_input([image]), "questions": [
+        {"name": "visible", "type": "predicate", "instructions": "Is an image visible?"}
+    ]}
+    try:
+        post(args.url, args.model, body)
+    except RuntimeError as exc:
+        if not isinstance(exc.__cause__, urllib.error.HTTPError) or exc.__cause__.code != 400:
+            raise
+        assert '"INVALID_IMAGE"' in str(exc), str(exc)
+    else:
+        raise AssertionError("Native server accepted malformed base64 padding")
 
 
 def main():
@@ -246,6 +265,7 @@ def main():
         print(json.dumps({"image_case": index, "native_http_ms": ms, "native_median_ms": statistics.median(ms),
                           "publisher_ms": case["publisher_ms"], "max_dprob": max_error}), flush=True)
     check_mixed(args, cases)
+    check_invalid_padding(args)
 
 
 if __name__ == "__main__":

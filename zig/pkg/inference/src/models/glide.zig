@@ -63,6 +63,8 @@ pub const trace = struct {
 
 pub const decision_config_file = "decision_config.json";
 pub const readout_file = "readout.safetensors";
+pub const metadata_budget_bytes = 2 * 1024 * 1024;
+pub const metadata_budget_tensors = 8192;
 pub const max_options: usize = 255;
 pub const supported_prompt_format = "quick-empty-think-medium-v1";
 

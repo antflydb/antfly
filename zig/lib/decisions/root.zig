@@ -30,6 +30,8 @@ pub const Kind = enum { choice, multi_choice, score, predicate };
 pub const Item = struct {
     input: []const u8,
     id: ?[]const u8 = null,
+    /// Preserved through model selection, including text-only message lists.
+    from_messages: bool = false,
     /// Validated inline image payloads, in their original order.
     images: []const evidence.InlineImage = &.{},
 };
@@ -325,7 +327,6 @@ fn readItem(a: A, value: V, allow_images: bool, serialized_bytes: *usize) !Item 
     }
     const source = try evidence.Input.fromJson(value);
     const count = source.imageCount();
-    if (count == 0) return error.UnsupportedInferenceFeature;
     if (count > 8) return error.DecideRequestLimitExceeded;
     serialized_bytes.* = try source.byteSize(a);
     if (serialized_bytes.* > max_item_evidence_bytes) return error.DecideRequestLimitExceeded;
@@ -349,7 +350,7 @@ fn readItem(a: A, value: V, allow_images: bool, serialized_bytes: *usize) !Item 
             }
         }
     }
-    return .{ .input = try std.mem.join(a, "\n", parts.items), .images = images };
+    return .{ .input = try std.mem.join(a, "\n", parts.items), .images = images, .from_messages = true };
 }
 
 /// Typed runtime parser. Only the GLiDE execution route consumes image evidence.
@@ -770,6 +771,22 @@ test "native GLiDE image evidence retains ordered images and text" {
     try std.testing.expectEqualStrings("AA==", parsed.items[0].images[0].encoded);
     try std.testing.expectEqualStrings("AQ==", parsed.items[0].images[1].encoded);
     try std.testing.expectEqualStrings("", parsed.items[1].input);
+    try std.testing.expectError(error.InvalidDecideRequest, parseValue(a, value));
+}
+
+test "native GLiDE accepts text messages in a uniform mixed evidence batch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const value = try std.json.parseFromSliceLeaky(V, a,
+        \\{"model":"glide","inputs":[{"input":[{"role":"user","content":"first"},{"role":"user","content":[{"type":"input_text","text":"second"}]}]},{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]},{"input":"plain"}],"questions":[{"name":"yes","type":"predicate","instructions":"Yes?"}]}
+    , .{});
+    const parsed = try parseValueWithImageEvidence(a, value);
+    try std.testing.expectEqualStrings("first\nsecond", parsed.items[0].input);
+    try std.testing.expectEqual(0, parsed.items[0].images.len);
+    try std.testing.expect(parsed.items[0].from_messages);
+    try std.testing.expect(parsed.items[1].from_messages);
+    try std.testing.expect(!parsed.items[2].from_messages);
     try std.testing.expectError(error.InvalidDecideRequest, parseValue(a, value));
 }
 

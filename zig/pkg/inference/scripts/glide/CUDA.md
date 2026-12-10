@@ -32,10 +32,10 @@ so both its input reads and packed writes are coalesced. K/V storage uses
 only the KV heads. Query heads sharing a KV head are flattened into GEMM
 rows, preserving head order without repeated K/V copies.
 Short rows use the existing recurrent CUDA implementation.
-The chunked path reuses consumed QKV projection storage for its workspace
-and shares the gate/core/output buffer across ordered kernel stages. This
-requires the GLiDE caller to grant input consumption explicitly; live input
-and output overlap is rejected before work begins.
+The smaller decoders can reuse consumed QKV projection storage for chunk
+workspace. The 27B grouped-head layout needs a separate allocation. The
+ordered kernel stages share the gate/core/output buffer when the caller grants
+input consumption and the live regions do not overlap.
 
 Decoder feed-forward layers use at most 4,096 rows of temporary storage.
 Gate and up projections share one input conversion, and SiLU/multiply writes
@@ -776,10 +776,11 @@ contiguous rows in descending warp-lane order for RMS normalization and its
 backward pass.
 
 QLoRA stores two-dimensional transformer-block projection weights as host-resident
-NF4 codes with one FP32 absmax per 64 elements. On SM80 or newer, CUDA packs
+NF4 codes with one FP32 absmax per 64 elements. On SM80 or newer with a CUDA 13-compatible driver, CUDA packs
 the BF16 checkpoint in tiles of up to 4,194,304 elements. Each frozen projection
 lookup transfers the packed bytes and scales, then CUDA expands them to F16.
 For a complete block the host-to-device transfer is 36 bytes per 64 weights.
+Older drivers use the host NF4 encoder and upload expanded F16 projections.
 The final feed-forward block widens its three matrices on device for FP32
 forward and backward products. Embeddings, normalization, recurrent convolutions
 and the readout retain their usual precision.

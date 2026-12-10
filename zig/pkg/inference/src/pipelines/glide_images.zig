@@ -62,7 +62,7 @@ pub fn prepare(a: std.mem.Allocator, scratch: std.mem.Allocator, session: sessio
             defer encoded_permit.deinit();
             const bytes = try scratch.alloc(u8, size);
             defer scratch.free(bytes);
-            try std.base64.standard.Decoder.decode(bytes, encoded);
+            std.base64.standard.Decoder.decode(bytes, encoded) catch return error.ImageDecodeFailed;
             const inspected = try projector.PromptImages.inspect(&.{bytes}, decoder.image_limits);
             try @import("image.zig").validateEncodedMimeEssence(image.mime, bytes);
             pixels = try std.math.add(u64, pixels, try inspected.dimensions[0].pixels());

@@ -71,7 +71,10 @@ PYIMAGE
 antfly inference decisions ./models --request image-decision.json --backend cuda
 ```
 
-Each input can contain up to eight inline still images. Its serialized evidence,
+Text-only items can use a string or a user-message list, including in a batch
+where other items contain images. Each input can contain up to eight inline
+still images. The default formats are PNG, JPEG, and WebP. Additional formats
+must appear in the model's accepted MIME types. Each item's serialized evidence,
 including base64 data and any shared context, must fit in 1 MiB. Together the
 expanded inputs can use up to 16 MiB. GLiDE keeps the
 images in order, places their visual tokens before the input text, and uses

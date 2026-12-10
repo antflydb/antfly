@@ -22,6 +22,11 @@ const platform = @import("antfly_platform");
 
 const tile_elements: usize = 4 * 1024 * 1024;
 
+/// The embedded NF4 converters target SM80 and use PTX ISA 9.0.
+pub fn supportsDevice(info: *const @import("context.zig").DeviceInfo) bool {
+    return info.compute_major >= 8 and info.driver_version >= 13000;
+}
+
 pub fn compress(self: *cuda.CudaCompute, tensor: *const tensor_mod.Tensor) !nf4.NF4Tensor {
     const n = try cuda.elementCountFromShape(tensor.shape);
     if (tensor.dtype != .bf16 or n == 0 or try std.math.mul(usize, n, 2) != tensor.data.len) return error.InvalidTensorShape;

@@ -1428,7 +1428,7 @@ paths:
     post:
       operationId: decide
       summary: Answer named decision questions
-      description: Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items. Hosted typed deciders and qualified constrained generators accept text and images per batch item. Generated native models must support both images and constrained output. Native trained and embedding deciders require text. Embedding similarity supports choice and multi_choice;
+      description: Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items. Hosted typed deciders and qualified constrained generators accept text and images per batch item. Generated native models must support both images and constrained output. Direct GLiDE-27B CUDA inference accepts text strings and ordered user messages with text or up to eight inline still images per item. Other native trained and embedding deciders require text strings. Embedding similarity supports choice and multi_choice;
         trained decision models support choice, score and predicate. Answer variants distinguish trained
         probabilities from raw cosine similarities.
       tags:

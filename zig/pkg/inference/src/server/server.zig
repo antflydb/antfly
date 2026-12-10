@@ -28386,9 +28386,7 @@ pub const Node = struct {
             try self.loadBoundManifest(a, path, true, selected_control);
         defer manifest.deinit();
         glide_trace.mark("manifest");
-        if (!manifest.glide_declared) for (public_request.items) |item| {
-            if (item.images.len != 0) return error.UnsupportedInferenceFeature;
-        };
+        try validateDecisionMessageEvidence(&manifest, public_request.items);
         if (manifest.embedding_style == .embedding_gemma2) {
             if (request.long_document.mode == .window) return error.UnsupportedDecisionWindowing;
             return self.decideEmbeddingSimilarity(allocator, a, path, public_request, owner, selected_control);
@@ -35093,6 +35091,32 @@ fn executorMaxImages(resolved_task: []const u8) usize {
     if (std.mem.eql(u8, resolved_task, "embed")) return 64;
     if (std.mem.eql(u8, resolved_task, "extract")) return max_serial_family_batch_items;
     return 1;
+}
+
+/// Direct typed decisions accept message evidence only with a vision-capable GLiDE model.
+fn validateDecisionMessageEvidence(manifest: *const manifest_mod.ModelManifest, items: []const @import("antfly_decisions").Item) !void {
+    for (items) |item| {
+        if (!item.from_messages) continue;
+        if (!manifest.glide_vision) return error.UnsupportedInferenceFeature;
+        for (item.images) |image| {
+            if (!manifestAcceptsExecutorMime(manifest, image.mime)) return error.UnsupportedInferenceMimeType;
+        }
+    }
+}
+
+test "direct GLiDE decision messages require the appropriate model and media capabilities" {
+    var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .classifier };
+    const Item = @import("antfly_decisions").Item;
+    const text_messages = Item{ .input = "hello", .from_messages = true };
+    try validateDecisionMessageEvidence(&manifest, &.{.{ .input = "hello" }});
+    try std.testing.expectError(error.UnsupportedInferenceFeature, validateDecisionMessageEvidence(&manifest, &.{text_messages}));
+    manifest.glide_vision = true;
+    try validateDecisionMessageEvidence(&manifest, &.{text_messages});
+    const gif = Item{ .input = "", .images = &.{.{ .mime = "image/gif", .encoded = "AA==" }}, .from_messages = true };
+    try std.testing.expectError(error.UnsupportedInferenceMimeType, validateDecisionMessageEvidence(&manifest, &.{gif}));
+    var caps = [_][]const u8{"inference.mime_type=image/gif"};
+    manifest.capabilities = &caps;
+    try validateDecisionMessageEvidence(&manifest, &.{gif});
 }
 
 fn manifestAcceptsExecutorMime(

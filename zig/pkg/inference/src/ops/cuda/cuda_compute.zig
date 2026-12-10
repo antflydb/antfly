@@ -69,6 +69,7 @@ const lightOnGatedFfnNoBias = lightonocr_family.lightOnGatedFfnNoBias;
 const tryLightOnBatchedAttention = lightonocr_family.tryLightOnBatchedAttention;
 
 const std = @import("std");
+const offloaded_nf4_ops = @import("offloaded_nf4.zig");
 const structured_encoder_binding = @import("../../backends/structured_encoder_cuda.zig");
 const cuda_enabled = @import("build_options").enable_cuda;
 const ops = @import("../ops.zig");
@@ -7308,8 +7309,8 @@ pub const CudaCompute = struct {
     const OffloadedWeight = struct { compressed: NF4.NF4Tensor, shape: [2]i64 };
     pub fn insertOffloadedNf4(self: *CudaCompute, name: []const u8, tensor: *const tensor_mod.Tensor) !usize {
         if (tensor.shape.len != 2 or self.offloaded_nf4.contains(name) or self.resident_weights.contains(name)) return error.InvalidShape;
-        var compressed = if (tensor.dtype == .bf16 and self.ctx.info.compute_major >= 8)
-            try @import("offloaded_nf4.zig").compress(self, tensor)
+        var compressed = if (tensor.dtype == .bf16 and offloaded_nf4_ops.supportsDevice(&self.ctx.info))
+            try offloaded_nf4_ops.compress(self, tensor)
         else init: {
             var converted = try weight_source_mod.denseF32View(self.allocator, tensor);
             defer converted.deinit();
@@ -17018,7 +17019,7 @@ pub fn getWeight(ctx: *anyopaque, name: []const u8) anyerror!CT {
         return tensor;
     }
     if (self.offloaded_nf4.getPtr(name)) |entry| {
-        if (self.ctx.info.compute_major >= 8) return @import("offloaded_nf4.zig").expand(self, entry.compressed, entry.shape);
+        if (offloaded_nf4_ops.supportsDevice(&self.ctx.info)) return offloaded_nf4_ops.expand(self, entry.compressed, entry.shape);
         const values = try self.allocator.alloc(f16, entry.compressed.num_elements);
         defer self.allocator.free(values);
         CudaCompute.NF4.dequantizeAs(f16, &entry.compressed, values);
@@ -30224,7 +30225,7 @@ pub fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct
     // denominator and value products in increasing key order. Preserve that
     // association for 72-wide heads, including the final division.
     if (dim == 72 and ((!single_image_hd72 and sequence <= 512) or sequence > 4096 or self.kernels.sdpa_f32_hd72_scores_q8k32 == null or self.kernels.sdpa_f32_hd72_values_ordered == null)) return null;
-    const plan = kernel_geometry.UnmaskedAttentionTile.init(batch, sequence, heads, dim, if (dim == 72) 256 else 512, 64 * 1024 * 1024) catch return null;
+    const plan = kernel_geometry.UnmaskedAttentionTile.cudaF32(batch, sequence, heads, dim) catch return null;
     if (sequence >= 512 and plan.tile_rows < 32) return null;
     const q = tensorFromCt(q_ct);
     const k = tensorFromCt(k_ct);
