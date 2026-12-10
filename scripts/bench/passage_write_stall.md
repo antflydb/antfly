@@ -430,3 +430,32 @@ After the timed phase, 62 scoped reads succeeded while the replacement advanced 
 The slowest profiled cold request took 41.687 s; the 42.310 s maximum had no request profile. All 521 rerank mappings missed the row cache. Metadata took 21.418 s, vector artifact reads 5.625 s and child expansion 0.336 s. Of 285 major-fault samples across the process in that interval, 176 fell in replacement vector blocks, 56 in serving postings, 30 in serving segments, 15 in replacement postings and eight in serving vector blocks. These samples include concurrent requests and background work.
 
 A separate request waited 6.015 s for DB access. The symbolized acquisition trace identified artifact-repair metadata maintenance queued behind six readers. Writer preference held up a later query until maintenance acquired and released the lock. The exclusive work took under 1 ms. The subsequent fix lets scheduled maintenance inspect outstanding work under shared access when the exclusive lock is busy. Durable repair and aged collection audits retain fair admission. The focused regression holds one reader open through an idle maintenance turn and admits a second reader. The corpus timings above precede this follow-up.
+
+### Scoped dense admission and cold payload placement
+
+The scoped Zig regression pauses an alpha query after it captures the primary transaction, algebraic tenant filter, ANN generation and exact-vector source. An exclusive checkpoint installs a freshly opened source at the same logical sequence. A beta query using the same query vector returns only its own document before the alpha query resumes and returns its original result. An explicit document exclusion returns zero hits. Two distinct source/ANN bundles may be pinned per index. Concurrent readers share each bundle; a third distinct bundle falls back to synchronized search. For overlapping bundles the earlier bundle's counted file extents must fit within the incoming bundle's extent size. This accounts for vector blocks, posting segments and their committed WAL extents. It is a logical file-retention bound, separate from RSS and primary-store snapshot accounting.
+
+Eligible document-scoped dense queries use this path by default. Setting `ANTFLY_EXPERIMENT_QUERY_SNAPSHOT=0` disables it, and `1` also enables eligible unfiltered queries. A store with an incomplete generation, residual filter, unavailable ordinal proof, or an unsupported visibility policy uses synchronized execution. The catalog lease continues to protect the lifetime of the index.
+
+Run `zig build install-source-vector-checkpoint-bench --release=fast` from `zig/` for a native build. On Linux, pass that binary to `sh scripts/bench/dense-layout-matrix.sh` from the repository root. For comparable device receipts, put the runner in a disposable cgroup capped at 300 read IOPS and set `ANTFLY_BENCH_DENSE_IO_DEVICE` to the backing device's major:minor. This local trial used four virtual CPUs, 512 MiB and one fresh file per arm. Eight fixed callers each queried one member or 709 members drawn from neighboring lists. Every returned coordinate and exact L2 score was checked. The narrow fixture has one primary placement per member and overlapping query windows. Production multi-list membership and shortlist dispersion can reduce locality.
+
+| Competing scan | Candidates per caller | Payload order / directory | Cold slowest / wave (ms) | Physical reads / MiB | Warm slowest (ms) |
+|---|---:|---|---:|---:|---:|
+| off | 709 | member / separate | 11,514.42 / 11,514.68 | 3,478 / 14.01 | 1.046 |
+| off | 709 | member / compact | 11,406.72 / 11,406.96 | 3,462 / 13.57 | 0.528 |
+| off | 709 | posting / compact | 1,351.70 / 1,351.94 | 445 / 12.99 | 0.439 |
+| off | 1 | member / separate | 13.31 / 14.15 | 11 / 0.48 | 0.015 |
+| off | 1 | member / compact | 21.97 / 22.17 | 10 / 0.04 | 0.002 |
+| off | 1 | posting / compact | 14.88 / 17.62 | 17 / 0.07 | 0.005 |
+| on | 709 | member / separate | 12,140.51 / 12,141.40 | 3,634 / 35.38 | 1.914 |
+| on | 709 | member / compact | 12,087.32 / 12,087.71 | 3,630 / 34.57 | 3.074 |
+| on | 709 | posting / compact | 2,042.28 / 2,042.46 | 606 / 33.24 | 0.494 |
+| on | 1 | member / separate | 61.49 / 62.59 | 30 / 2.36 | 0.013 |
+| on | 1 | member / compact | 57.11 / 58.02 | 29 / 2.41 | 0.006 |
+| on | 1 | posting / compact | 92.31 / 92.55 | 23 / 0.82 | 0.011 |
+
+The compact ordinal plane occupied 128 KiB for 16,384 vectors. The standalone hashed-ID variant needs 16 bytes per entry. Cold compact-plane open took 1.13–77.70 ms. The vector artifact was 51,920,996 bytes in every arm and its build took 42.55–84.54 s. The scan-on device counters include both the measured wave and an independent direct sequential reader. Each cell represents one cold wave and one warm wave. The warm pass and the later trials can experience different host scheduling.
+
+A compact directory alone removed little of the broad I/O. Posting-order payloads plus adjacent-range read-ahead reduced broad physical operations at a similar byte count. One-candidate requests did not consistently improve. Production now merges adjacent advice ranges within its existing request waves and preserves source generation, slot identity, and ranking. The compact directory and posting-order writer are benchmark variants. Adoption of a new disk layout requires a representative membership distribution and the cost of duplicating or relocating shared members. The retained-corpus measurements above came from the earlier revision.
+
+All twelve timed Zig processes completed their correctness checks. The shell runner reported a syntax error after the last result because the repository header tool rewrote its bind-mounted script during execution. The final script subsequently completed all twelve dispatches and cleanup in the same Linux image with a no-op benchmark.
