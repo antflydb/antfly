@@ -1995,8 +1995,10 @@ corresponding role for every protected column it selects. The ordinary
 table write role still governs writes. Public SQL projections can combine
 an exact-key predicate with comparisons or null tests on public columns.
 The coordinator evaluates these conditions on the authorized row returned
-by the same replica read. Protected-column predicates, distributed scans
-and derived search artifacts need separate support.
+by the same replica read. On package `daf989517d`, six-process tests with
+shared and separate decrypt roles checked prepared public comparisons before
+and after data leader replacement. Protected-column predicates, distributed
+scans and derived search artifacts need separate support.
 
 For independently assigned decryption roles, the SQL coordinator delegates
 only the roles needed by the selected columns. It checks every required
