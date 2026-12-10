@@ -1724,7 +1724,9 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
 
         public_restore_name = name + "_job_restored"
         public_policy = secrets.token_hex(16)
-        _write_keyring(cluster.primary_keyrings / f"{public_policy}.json")
+        public_keyring = cluster.primary_keyrings / f"{public_policy}.json"
+        staged_keyring = public_keyring.with_suffix(".staged")
+        _write_keyring(staged_keyring)
         public_request = {
             "backup_id": "metadata",
             "location": repository.as_uri(),
@@ -1752,6 +1754,11 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
 
         accepted_job = wait_until(admit_public_restore, timeout_s=65)
         assert accepted_job is not None, cluster.debug_logs()
+        backup_ref = repository / "refs" / "metadata"
+        source_digest = json.loads(backup_ref.read_bytes())["manifest_sha256"]
+        (lease_path,) = (repository / "leases").glob("restore-*")
+        assert json.loads(lease_path.read_bytes())["manifest_sha256"] == source_digest
+        displaced_ref = repository / "stored-metadata-ref"
 
         def observe_public_restore():
             leader = cluster.metadata_leader_id_once(request_timeout_s=2)
@@ -1772,8 +1779,20 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
             )
             return job if job["phase"] == "succeeded" else None
 
-        completed_job = wait_until(observe_public_restore, timeout_s=100)
-        assert completed_job is not None, cluster.debug_logs()
+        # Keep the destination key unavailable through admission so the job
+        # cannot finish before its source loses the mutable repository ref.
+        backup_ref.rename(displaced_ref)
+        try:
+            staged_keyring.rename(public_keyring)
+            completed_job = wait_until(observe_public_restore, timeout_s=100)
+            assert completed_job is not None, cluster.debug_logs()
+            retried_job = wait_until(admit_public_restore, timeout_s=40)
+            assert retried_job is not None, cluster.debug_logs()
+            assert retried_job["job_id"] == accepted_job["job_id"]
+            assert retried_job["phase"] == "succeeded"
+        finally:
+            displaced_ref.rename(backup_ref)
+
         assert completed_job["result"] == {
             "restore": "committed",
             "durability": "durable",
@@ -1790,17 +1809,6 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
         public_response.raise_for_status()
         assert public_response.json() == {"secret": private_value}
         assert int(public_response.headers["X-Antfly-Version"]) == source_version
-
-        backup_ref = repository / "refs" / "metadata"
-        displaced_ref = repository / "stored-metadata-ref"
-        backup_ref.rename(displaced_ref)
-        try:
-            retried_job = wait_until(admit_public_restore, timeout_s=40)
-            assert retried_job is not None, cluster.debug_logs()
-            assert retried_job["job_id"] == accepted_job["job_id"]
-            assert retried_job["phase"] == "succeeded"
-        finally:
-            displaced_ref.rename(backup_ref)
 
         assert wait_until(read, timeout_s=45) == {"secret": private_value}, (
             last_read,
