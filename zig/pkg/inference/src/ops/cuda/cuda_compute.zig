@@ -11168,6 +11168,10 @@ fn cudaQ4WeightBf16MirrorPolicyEnabled(name: []const u8, storage: weight_source_
     if (cudaShouldDequantizeWeightOnUpload(name, storage)) return false;
     if (storage.shape.len != 2) return false;
     if (storage.shape[0] <= 0 or storage.shape[1] <= 0) return false;
+    // Shapes outside the HMMA contract normally use Q8_1 activations.
+    // A mirror here would change the shared FFN down projection's arithmetic.
+    if (load_plan.tensorCoreShapeMirrorsOnly() and
+        !isQ4_0TcHmmaShape(@intCast(storage.shape[1]), @intCast(storage.shape[0]))) return false;
     if (isLmHeadOrTiedTokenEmbeddingWeightName(name)) return false;
     if (std.mem.indexOf(u8, name, "token_embd") != null) return false;
     if (std.mem.indexOf(u8, name, "embed_tokens") != null) return false;
