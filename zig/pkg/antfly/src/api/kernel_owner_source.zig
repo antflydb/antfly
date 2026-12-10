@@ -5623,8 +5623,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
         input: ReadControls,
     ) !Lease {
-        var controls = input;
-        return self.acquireWithQueryTrace(group_id, table_name, controls, null);
+        return self.acquireWithQueryTrace(group_id, table_name, input, null);
     }
 
     fn acquireWithQueryTrace(
@@ -5632,6 +5631,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         group_id: u64,
         table_name: []const u8,
         input: ReadControls,
+        query_id: ?u64,
     ) !Lease {
         var controls = input;
         try controls.check();
