@@ -321,6 +321,12 @@ python3 scripts/bench/lite_backup_encryption.py --rotation \
 - **Object storage.** Apply provider-side encryption and access policies to every configured bucket or prefix containing artifacts, manifests, WAL, progress or catalog state. Include replicas and backup destinations. Verify which key protects a newly written object and which identities can download it. An authorized download can produce a plaintext copy. [Object storage configuration](../docs/reference/s3-storage.md)
 - **Backups.** Protect staging, transfer and destination independently. Give the backup writer and recovery operator the permissions each needs, and keep recovery keys available through the full retention period. Exercise a restore into an isolated deployment with its own identity. For a retained AFB that must stay confidential after download, use `antfly backup encrypt` while the plaintext archive is still on trusted storage. Track any surviving plaintext copies through their retention period.
 
+The packaged standalone server ran an aggregate through HTTP and pgwire
+using the configured spill directory. Both requests failed when the
+directory was moved away and succeeded when it was restored. Both paths
+removed their spill files after use.
+[SQL spill regression](e2e/antfly/test_encrypted_volume_recovery.py)
+
 ### Exercise failover with an encrypted data volume offline
 
 Run the recovery drill from the repository root with the built CLI and Python
@@ -2537,8 +2543,10 @@ test exchanged text and binary values with PostgreSQL 18.7 in both
 directions, using AES-128 for the session and AES-256 for wrapping,
 and with the algorithms reversed.
 Antfly can also read integrity-protected AES messages that PostgreSQL
-created with simple or salted S2K (modes 0 and 1). New encryption uses
-iterated and salted S2K (mode 3).
+created with simple or salted S2K (modes 0 and 1). The packaged pgwire
+test read text and binary values from PostgreSQL 18.7 in both modes,
+including messages with an independently wrapped session key. New
+encryption uses iterated and salted S2K (mode 3).
 [Pgcrypto interoperability test](e2e/antfly/test_pgcrypto.py)
 
 Keep two explicit interfaces. Offer PostgreSQL function names only for a documented subset with compatible argument types, return types, options and OpenPGP ciphertext. Test PostgreSQL-to-Antfly and Antfly-to-PostgreSQL decryption, including binary values, wrong passphrases and damaged input. Expose Antfly-managed keys and decrypt grants through a separate policy interface shared by SQL and document clients. Keep passphrases, keys and decrypted values out of query logs, traces and error messages.
