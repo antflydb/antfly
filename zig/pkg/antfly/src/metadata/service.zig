@@ -4588,6 +4588,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         .admit_native_primary => return metadata_topology_protocol.native_primary_readiness_version,
         .confirm_native_primary_mount => return metadata_topology_protocol.native_primary_mount_version,
         .publish_native_primary_routes => return metadata_topology_protocol.native_primary_publication_version,
+        .begin_native_primary_retirement => return metadata_topology_protocol.native_primary_retirement_version,
         .reserve_native_primary_table => return metadata_topology_protocol.native_primary_birth_version,
         .apply_managed_table_file => |bytes| {
             const parsed = std.json.parseFromSlice(@import("managed_table_file.zig").Command, a, bytes, .{}) catch |err| switch (err) {
@@ -5522,6 +5523,34 @@ pub fn publishNativePrimaryRoutes(service: anytype, a: std.mem.Allocator, input:
     return std.json.Stringify.valueAlloc(a, publication, .{});
 }
 
+/// Withdraw the exact publication in metadata before asking data voters to
+/// fence it. An exact retry recovers the same intent while routes stay closed.
+pub fn beginNativePrimaryRetirement(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, publication: @import("native_primary_birth.zig").Publication) ![]u8 {
+    if (!input.setting_admin) return error.Forbidden;
+    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
+    try publication.validate();
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.native_primary_retirement_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const group = service.metadata_group_id;
+    const receipt = blk: {
+        service.lockCatalogMutation();
+        defer service.unlockCatalogMutation();
+        if (store.nativePrimaryRetirementControl(group, publication, true)) |_| {
+            return std.json.Stringify.valueAlloc(a, publication, .{});
+        } else |err| switch (err) {
+            error.MetadataMutationOutcomeUnknown => {},
+            else => return err,
+        }
+        try store.nativePrimaryRetirementControl(group, publication, false);
+        break :blk try proposeCatalogWithContext(service, context, .{ .begin_native_primary_retirement = publication });
+    };
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    store.nativePrimaryRetirementControl(group, publication, true) catch return error.MetadataMutationOutcomeUnknown;
+    return std.json.Stringify.valueAlloc(a, publication, .{});
+}
+
 test "native primary preparation coordinator requires setting authority" {
     var service: MetadataService = undefined;
     try std.testing.expectError(error.Forbidden, advanceNativePrimaryTable(&service, std.testing.allocator, .{}, 7));
@@ -5530,6 +5559,7 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expectError(error.Forbidden, prepareNativePrimaryCreate(&service, std.testing.allocator, .{}, undefined));
     try std.testing.expectError(error.Forbidden, prepareNativePrimaryMounts(&service, std.testing.allocator, .{}, 7));
     try std.testing.expectError(error.Forbidden, publishNativePrimaryRoutes(&service, std.testing.allocator, .{}, 7));
+    try std.testing.expectError(error.Forbidden, beginNativePrimaryRetirement(&service, std.testing.allocator, .{}, undefined));
     const request: @import("native_primary_birth.zig").CreateRequest = .{
         .name = "encrypted-docs",
         .definition = .{ .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(41) } }, .num_shards = 2 },
@@ -5541,6 +5571,11 @@ test "native primary preparation coordinator requires setting authority" {
     try std.testing.expectEqual(@as(u32, 2), table.min_ranges);
     const call: @import("../system_catalog/server_call.zig").Call = .{ .prepare_native_primary_create = request };
     try std.testing.expect(call.requiresAdministrativeGrant() and call.isMutation());
+    const retirement_call: @TypeOf(call) = .{ .begin_native_primary_retirement = undefined };
+    const retirement_route: @TypeOf(call) = .{ .native_primary_retirement_route = 0 };
+    try std.testing.expect(retirement_call.requiresAdministrativeGrant() and retirement_call.isMutation() and retirement_call.tracksSQLSubmission());
+    try std.testing.expect(!retirement_route.requiresAdministrativeGrant() and !retirement_route.isMutation());
+    try std.testing.expectEqual(metadata_topology_protocol.native_primary_retirement_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .begin_native_primary_retirement = undefined }));
 
     try std.testing.expectEqual(metadata_topology_protocol.native_primary_birth_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .reserve_native_primary_table = "{}" }));
 }

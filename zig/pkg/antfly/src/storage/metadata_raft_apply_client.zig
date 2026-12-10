@@ -1473,6 +1473,15 @@ pub const RaftApplyStore = struct {
         if (!ok) return error.InvalidNativePrimaryReadiness;
     }
 
+    pub fn nativePrimaryRetirementControl(self: *RaftApplyStore, group: u64, serving: @import("../metadata/native_primary_birth.zig").Publication, observe: bool) !void {
+        const ok = try self.catalogProjection(bool, self.alloc, group, .{ .native_primary_retirement_control = .{ .publication = serving, .observe = observe } });
+        if (!ok) return error.MetadataMutationOutcomeUnknown;
+    }
+
+    pub fn nativePrimaryRetirementRouteJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, data_group: u64) ![]u8 {
+        return self.catalogProjection([]u8, a, group, .{ .native_primary_retirement_route = data_group });
+    }
+
     pub fn nativePrimaryPointRouteJson(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, request: @import("../metadata/native_primary_birth.zig").PointRouteRequest) ![]u8 {
         return self.catalogProjection([]u8, a, group, .{ .native_primary_point_route = request });
     }

@@ -3084,6 +3084,19 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
                 break :blk services.publishNativePrimaryRoutes(svc, alloc, context, table_id);
             return error.UnsupportedOperation;
         },
+        .begin_native_primary_retirement => |publication| blk: {
+            const services = @import("../metadata/service.zig");
+            const Service = @TypeOf(svc.*);
+            if (comptime Service == services.MetadataService or Service == services.MetadataHttpService)
+                break :blk services.beginNativePrimaryRetirement(svc, alloc, context, publication);
+            return error.UnsupportedOperation;
+        },
+        .native_primary_retirement_route => |data_group| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.nativePrimaryRetirementRouteJson(alloc, svc.metadata_group_id, data_group);
+        },
         .native_primary_point_route => |request| blk: {
             try context.ensureActive();
             try svc.ensureLinearizableReadWithContext(context);

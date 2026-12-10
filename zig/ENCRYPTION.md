@@ -3420,11 +3420,16 @@ The first fence binds the range plan and retirement intent to a durable
 apply position. Earlier writes finish before the position is acknowledged.
 Later proposals already in the log record rejected outcomes without
 changing rows. Cold reopen verifies the fence against the retained WAL
-and encrypted apply projection. The metadata coordinator still needs to
-authorize and collect these receipts, retire the published routes and
-drain owners before releasing the name or reclaiming encrypted storage.
-Public drop, backup and restore integration, cross-range batches,
-policy-aware mutations, search, and typed relational serving remain open.
+and encrypted apply projection. Metadata protocol floor 295 can commit
+an exact retirement intent and withdraw the table's point routes in the
+same mutation. Its private range lookup derives the fence intent from the
+original publication and metadata incarnation. The reservation and writer
+cut stay available for restart and retirement recovery. Snapshot install
+checks that the intent still matches the original publication. The public
+DROP coordinator still needs to verify voter support, collect fence
+receipts, drain owners and release the name before reclaiming storage.
+Public backup and restore integration, cross-range batches, policy-aware
+mutations, search, and typed relational serving remain open.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

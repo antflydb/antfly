@@ -459,7 +459,9 @@ pub const native_primary_mount_version: u16 = 292;
 pub const native_primary_publication_version: u16 = 293;
 /// Public catalog mutations and native encrypted reservations share the default namespace.
 pub const native_primary_public_create_version: u16 = 294;
-pub const current_version: u16 = native_primary_public_create_version;
+/// Durable retirement intents withdraw published native primary routes.
+pub const native_primary_retirement_version: u16 = 295;
+pub const current_version: u16 = native_primary_retirement_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});

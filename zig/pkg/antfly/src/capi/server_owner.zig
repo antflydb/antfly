@@ -3191,6 +3191,17 @@ pub fn metadataApplyStoreProjection(
                     handle.store.nativePrimaryPublicationControl(group_id, input.publication, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, true);
                 },
+                .native_primary_retirement_control => |input| {
+                    handle.store.nativePrimaryRetirementControl(group_id, input.publication, input.observe) catch |err| {
+                        if (err == error.MetadataMutationOutcomeUnknown) break :blk metadataProjectionJson(alloc, out_json, false);
+                        break :blk storageOwnerStatusFromError(err);
+                    };
+                    break :blk metadataProjectionJson(alloc, out_json, true);
+                },
+                .native_primary_retirement_route => |data_group| {
+                    const value = handle.store.nativePrimaryRetirementRouteJson(a, group_id, data_group) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .native_primary_point_route => |lookup| {
                     const route = handle.store.nativePrimaryPointRouteJson(a, group_id, lookup) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, route);

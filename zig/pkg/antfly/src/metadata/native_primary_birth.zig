@@ -204,6 +204,36 @@ pub const Publication = struct {
     }
 };
 
+/// Metadata retains the original publication while its ranges retire. The
+/// fence intent is derived from that publication and its catalog authority.
+pub const Retirement = struct {
+    pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_retirement:{d}:", .{group});
+    }
+
+    pub fn key(buf: []u8, group: u64, table_id: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:native_primary_retirement:{d}:{d}", .{ group, table_id });
+    }
+
+    pub fn intent(authority: primary_placement.Authority, publication: Publication) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/native-primary-retirement/v1\x00");
+        var group_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &group_bytes, authority.metadata_group_id, .big);
+        hash.update(&group_bytes);
+        hash.update(&authority.metadata_incarnation);
+        hash.update(&publication.encode());
+        return hash.finalResult();
+    }
+
+    pub const Route = struct {
+        point: PointRoute,
+        intent: [32]u8,
+
+        pub const max_encoded_bytes = PointRoute.max_encoded_bytes + 256;
+    };
+};
+
 pub const PointRouteRequest = struct {
     table: []const u8,
     key_hex: []const u8,
