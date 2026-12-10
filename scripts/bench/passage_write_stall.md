@@ -86,7 +86,7 @@ The adaptive read regression models a warm pair of mapped vectors followed by a 
 
 The writer spent 173.176 seconds between source checkpoint admission and reacquiring the primary apply lock. The retained build-table directory identifies the checkpoint. Source-vector generation 72 consists of 128 shard files totaling 51,084,800 bytes. Shards 10 through 127 have consecutive modification times spanning 0.756 to 173.049 seconds after client dispatch. The prior generation of the same byte size completed its shard writes in 3.316 seconds in a different run. File timestamps establish which generation was being built. They cannot separate writing, file sync, and verification within an individual shard.
 
-Across the 174.25 seconds of guest kernel samples bracketing the write, Linux reported full I/O pressure for 93.3% of the interval, 46,272 major page faults and zero swap-ins or swap-outs. Full memory pressure rounded to 0.0%. Sampled faults occurred across both tables. These counters describe the entire guest.
+Across the 174.25 seconds of guest kernel samples bracketing the write, Linux reported full I/O pressure for 93.3% of the interval, 46,272 major page faults and zero swap-ins or swap-outs. Full memory pressure rounded to 0.0%. Of 2,887 sampled Antfly major faults in this interval, 716 mapped to the new build-table generation 72 and 1,556 mapped to serving-table source generation 23. Sampling recorded every sixteenth major fault. The writer used cold sequential output and immediately read each new block for verification. These counters describe the entire guest.
 
 ## Reproducing WAL capacity contention independently
 
@@ -108,3 +108,5 @@ The fixture preloads 16,384 generated 768-dimensional vectors, sets the WAL admi
 | One directory sync per generation, `9893be86ab`, trial 2 | 3.338 s | 389 ms | 3.770 s |
 
 Each candidate shard still receives a data-file sync and readback verification. All shard names pass the directory barrier before manifest publication. The failure regression injects an error at that barrier, reopens the preceding generation, retries the checkpoint and verifies both vectors after restart. These small trials measure write-side capacity contention. A serving read workload and the historical guest-wide I/O pressure can add substantial latency.
+
+Among 42 profiled during-write dense reads on the same revision, the slowest took 17.667 s. It rescored 709 candidates and spent 17.466 s reading vector artifacts, including 17.358 s on the calling thread. Admission took less than 1 ms. Its 705 mapped projection reads returned 2,165,760 bytes. The 80.109 s serving-only request also spent 34.416 s resolving rerank metadata. The two tails exercise different parts of the read path.
