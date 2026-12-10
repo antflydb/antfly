@@ -2005,7 +2005,8 @@ pub fn reconcileStorageKernelOwnerDb(
     report(reconcile_id, db, "schema");
     if (target_index_name == null and schema_json.len > 0) {
         applyLocalTableSchemaJsonMode(alloc, db, schema_json, true) catch |err| switch (err) {
-            error.WriterLocked => return .{ .state = .busy },
+            // Retry from a fresh descriptor if publication raced a catalog change.
+            error.WriterLocked, error.PreparedGenerationChanged => return .{ .state = .busy },
             else => return err,
         };
     }
