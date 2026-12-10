@@ -207,6 +207,7 @@ pub const TableApi = struct {
         TopologyChanged,
         QueryEmbeddingInputTooLarge,
         EmbeddingIndexNotFound,
+        QueryIndexNotFound,
         QueryEmbeddingOverloaded,
         EmbedRateLimited,
         EmbedTransientFailure,
@@ -978,6 +979,20 @@ pub fn foreignSourceFailureOwnedResponse(alloc: std.mem.Allocator, source: []con
             .message = message,
             .retryable = false,
         }, .{}),
+        .json = true,
+    };
+}
+
+/// 404 `index_not_found` naming the index; never retryable, since the request
+/// names an index the table does not declare.
+pub fn queryIndexNotFoundOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    const name = query_request_diagnostics.missingIndex() orelse
+        return queryDependencyErrorOwnedResponse(alloc, 404, "index_not_found", "index not found", false);
+    const message = try std.fmt.allocPrint(alloc, "index {s} not found", .{name});
+    defer alloc.free(message);
+    return .{
+        .status = 404,
+        .body = try std.json.Stringify.valueAlloc(alloc, .{ .code = "index_not_found", .message = message, .index = name, .retryable = false }, .{}),
         .json = true,
     };
 }
@@ -2165,6 +2180,7 @@ pub fn handleTableQueryRequest(
             error.EmbeddingIndexNotFound => {
                 return try queryDependencyErrorOwnedResponse(alloc, 422, "embedding_index_not_found", "embedding index not found", false);
             },
+            error.QueryIndexNotFound => return try queryIndexNotFoundOwnedResponse(alloc),
             error.QueryEmbeddingOverloaded => {
                 return try queryDependencyErrorOwnedResponse(alloc, 429, "query_embedding_overloaded", "query embedding overloaded", true);
             },

@@ -237,7 +237,7 @@ Each stage produces a relation that later parts of the request can name, the way
 }
 ```
 
-A field aggregation reads `$matches` by default. An aggregation over `_computed.<name>` reads `$candidates`, where computed values are available. `post_filter` narrows `$candidates` into `$hits` without changing what `$candidates` aggregations count. Managed table queries support the named sources above. PostgreSQL foreign queries and published serverless searches use `$matches`.
+A field aggregation reads `$matches` by default. An aggregation over `_computed.<name>` reads `$candidates`, where computed values are available, or `$hits` with `"from": "$hits"`; it takes `terms`, `count`, `sum`, `avg`, `min` and `max`. `post_filter` narrows `$candidates` into `$hits` without changing what `$candidates` aggregations count. A graph operation can start from any relation except `$matches`, which has no ranked list to seed from. Managed table queries on any number of shards and Lite clients using `antfly_db_search_json` support the named sources above. PostgreSQL foreign queries and published serverless searches use `$matches`.
 
 ## Scoring Order Versus Exact Order
 

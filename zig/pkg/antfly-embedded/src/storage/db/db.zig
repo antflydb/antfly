@@ -37970,6 +37970,14 @@ pub const DB = struct {
             if (command.mode == .activate) self.local_execution.producer_catalog_generation.store(0, .release);
             self.core.unlockApply();
             apply_held = false;
+            if (command.mode == .census or command.mode == .complete_streams or command.mode == .reconcile_units) {
+                // Receiver acceptance drives the document's next completion
+                // prefix. Waiting for the producer cadence would hold it up
+                // to a readiness backoff whenever unrelated work is pending,
+                // such as a later unit blocked on its provider.
+                self.artifact_producer_scheduler.wake();
+                self.independent_maintenance.notify();
+            }
             if (replication_payload != null) try self.flushDurableReplicationOutboxes();
             return;
         }
@@ -38167,6 +38175,10 @@ pub const DB = struct {
         // otherwise the last publication waits forever for another base write.
         notifyResolverReplayRuntimesForCatalog(batch_ctx.index_manager, batch_ctx.resolution_runtime, batch_ctx.promotion_runtime, sequence);
         if (command.producer_kind == .resolver) if (self.enrichment_runtime) |runtime| runtime.notifySequence(sequence);
+        // The accepted output is what the document's readiness and
+        // completion verify next; do not leave them to the producer cadence.
+        self.artifact_producer_scheduler.wake();
+        self.independent_maintenance.notify();
         if (self.executor.hasWorkers()) self.executor.forceSequence(sequence) else {
             prepared_value.batch.sequence = sequence;
             try self.lockApplyForPortableRuntime();
@@ -54752,7 +54764,11 @@ pub const DB = struct {
         const conditional_source = @import("../../api/field_projection.zig").storageEligible(req) and
             (if (self.core.schema) |current| current.external_base_source == null and current.storage_mode != .relational else true);
         if (conditional_source) request.include_stored = false;
-        var result = try self.searchLockedWithExecutionContextRaw(alloc, request, exec_ctx, externalize_artifact_ids, dense_profile_sink);
+        var result = if (request.graph_metric_rerank != null and request.rerank_order.graphMetricInRetrieval(request) and
+            (request.captured_relations.len != 0 or request.graph_queries.len != 0))
+            try self.searchMetricRelationWindow(alloc, request, exec_ctx, externalize_artifact_ids, dense_profile_sink)
+        else
+            try self.searchLockedWithExecutionContextRaw(alloc, request, exec_ctx, externalize_artifact_ids, dense_profile_sink);
         errdefer result.deinit();
         if (conditional_source) try self.hydrateFieldProjection(alloc, req, &result);
         if (req.profile and req.value_search_work == null) {
@@ -55020,6 +55036,54 @@ pub const DB = struct {
         if (scalar_plan != null and benchQueryProfileEnabled()) std.log.info("antfly_bench_projection metadata_rows={d} fallback_rows={d} certificate_rows={d}", .{ scalar_metadata_rows, scalar_fallback_rows, scalar_certificate_rows });
     }
 
+    /// Keep the retrieval lists and fused order before the metric blend, then
+    /// expose the reordered candidate window and the final page to graph readers.
+    fn searchMetricRelationWindow(
+        self: *DB,
+        alloc: Allocator,
+        req: types.SearchRequest,
+        exec_ctx: types.ExecutionContext,
+        externalize_artifact_ids: bool,
+        dense_profile_sink: ?*db_query_search.DenseSearchProfile,
+    ) !types.SearchResult {
+        const metric = req.graph_metric_rerank.?;
+        try types.validateGraphMetricRerankWindow(metric, req.offset, req.limit);
+        var retrieval = req;
+        retrieval.offset = 0;
+        retrieval.limit = types.graphMetricRerankCandidateCount(metric, req.offset, req.limit);
+        retrieval.graph_queries = &.{};
+        retrieval.graph_metric_rerank = null;
+        var lists = std.ArrayListUnmanaged([]const u8).empty;
+        defer lists.deinit(alloc);
+        for (req.captured_relations) |name| {
+            if (types.isRetrieverListRelation(name)) try lists.append(alloc, name);
+        }
+        retrieval.captured_relations = lists.items;
+        retrieval.relation_aggregation_sources = .{ .retrievers = lists.items.len != 0 };
+        var result = try self.searchLockedWithExecutionContextRaw(alloc, retrieval, exec_ctx, false, dense_profile_sink);
+        errdefer result.deinit();
+        if (req.relation_aggregation_sources.fused) try result.recordRelationMembers("$fused_results", result.hits);
+        var ranking = req;
+        ranking.offset = 0;
+        ranking.limit = retrieval.limit;
+        try self.applyGraphMetricRerank(&result, ranking);
+        if (req.relation_aggregation_sources.candidates) try result.recordRelationMembers("$candidates", result.hits);
+        const start = @min(req.offset, result.hits.len);
+        const end = @min(start +| req.limit, result.hits.len);
+        if (end - start != result.hits.len) try db_query_search.pageCapturedWindow(&result, start, end);
+        if (req.graph_queries.len > 0) {
+            const sets = try alloc.alloc(NamedResultSet, result.relation_members.len + 1);
+            defer alloc.free(sets);
+            sets[0] = .{ .name = "$query_results", .hits = result.hits, .total_hits = @intCast(result.hits.len) };
+            for (sets[1..], result.relation_members) |*set, relation| {
+                set.* = .{ .name = relation.name, .hits = &.{}, .member_ids = relation.ids, .total_hits = @intCast(relation.ids.len) };
+            }
+            result.graph_results = try self.executeGraphQueriesWithSets(alloc, req, req.graph_queries, sets);
+        }
+        if (externalize_artifact_ids) try externalizeSearchResultArtifactIds(alloc, &result);
+        return result;
+    }
+
     fn searchLockedWithExecutionContextRaw(
         self: *DB,
         alloc: Allocator,
@@ -55059,7 +55123,12 @@ pub const DB = struct {
             return composed;
         }
 
-        const has_primary = selection_req.full_text != null or selection_req.dense != null or selection_req.sparse != null or !db_query_search.isDefaultMatchAll(selection_req.query) or (selection_req.graph_queries.len == 0 and selection_req.graph_metric_queries.len == 0);
+        const capture = selection_req.captured_relations.len > 0 and !selection_req.fusion_union;
+        if (capture) {
+            selection_req.limit +|= selection_req.offset;
+            selection_req.offset = 0;
+        }
+        const has_primary = capture or selection_req.full_text != null or selection_req.dense != null or selection_req.sparse != null or !db_query_search.isDefaultMatchAll(selection_req.query) or (selection_req.graph_queries.len == 0 and selection_req.graph_metric_queries.len == 0);
 
         var base = if (!has_primary and (selection_req.graph_queries.len > 0 or selection_req.graph_metric_queries.len > 0))
             try db_query_search.emptySearchResult(alloc)
@@ -55103,6 +55172,26 @@ pub const DB = struct {
             base.graph_metric_results = try self.executeGraphMetricQueries(alloc, execution_req.graph_metric_queries, execution_req.cancellation);
         }
         try self.applyGraphMetricRerank(&base, execution_req);
+
+        if (capture) {
+            const window = base.hits[0..@min(base.hits.len, selection_req.limit)];
+            const start = @min(execution_req.offset, window.len);
+            const page = window[start..];
+            var sets = std.ArrayListUnmanaged(NamedResultSet).empty;
+            defer sets.deinit(alloc);
+            for (execution_req.captured_relations) |name| {
+                const members = if (types.isRetrieverListRelation(name)) base.hits else window;
+                try base.recordRelationMembers(name, members);
+                if (execution_req.graph_queries.len > 0) try sets.append(alloc, .{ .name = name, .hits = members, .total_hits = @intCast(members.len) });
+            }
+            if (execution_req.graph_queries.len > 0) {
+                try sets.append(alloc, .{ .name = "$query_results", .hits = page, .total_hits = @intCast(page.len) });
+                base.graph_results = try self.executeGraphQueriesWithSets(alloc, execution_req, execution_req.graph_queries, sets.items);
+            }
+            if (page.len != base.hits.len) try db_query_search.pageCapturedWindow(&base, start, window.len);
+            if (externalize_artifact_ids) try externalizeSearchResultArtifactIds(alloc, &base);
+            return base;
+        }
 
         if (execution_req.graph_queries.len == 0) {
             if (externalize_artifact_ids) try externalizeSearchResultArtifactIds(alloc, &base);
@@ -61815,6 +61904,72 @@ pub const DB = struct {
         return out;
     }
 
+    /// Every document visible at `generation`, read from the identity
+    /// directory: the anchor relation of a MATCH over the whole table. It
+    /// stops before exceeding the anchors the request may still scan; the
+    /// matcher charges the anchors it receives.
+    fn enumerateVisibleDocIdsForGraphCallback(
+        ctx: ?*anyopaque,
+        alloc: Allocator,
+        request: *const types.SearchRequest,
+        budget: *graph_pattern_mod.WorkBudget,
+    ) anyerror![][]u8 {
+        const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+        const Scan = struct {
+            alloc: Allocator,
+            request: *const types.SearchRequest,
+            budget: *graph_pattern_mod.WorkBudget,
+            visited: usize = 0,
+            ordinals: std.ArrayListUnmanaged(doc_set.DocOrdinal) = .empty,
+
+            fn visit(raw: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+                const anchor_scan: *@This() = @ptrCast(@alignCast(raw.?));
+                if (anchor_scan.visited % 128 == 0) try db_query_search.checkSearchRequestDeadline(anchor_scan.request.*);
+                anchor_scan.visited += 1;
+                const state = try doc_identity.decodeOrdinalState(value);
+                if (!(if (anchor_scan.request.identity_read_generation) |at| state.isVisibleAt(at) else state.isLive())) return .@"continue";
+                if (anchor_scan.ordinals.items.len >= anchor_scan.budget.remaining_anchors) return anchor_scan.budget.exhaust(.scanned_anchors, anchor_scan.budget.max_anchors);
+                const ordinal = internal_keys.parseIdentityOrdinalKey(key, internal_keys.identity_ordinal_state_kind) orelse return error.InvalidDocIdentity;
+                try anchor_scan.ordinals.append(anchor_scan.alloc, ordinal);
+                return .@"continue";
+            }
+        };
+        var anchor_scan = Scan{ .alloc = alloc, .request = request, .budget = budget };
+        defer anchor_scan.ordinals.deinit(alloc);
+        const lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind };
+        const upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind + 1 };
+        // The search lease holds the generation across the range scan and
+        // point lookups. Release the cursor before opening the point probe.
+        {
+            var scan_txn = try self.core.store.beginCurrentScanTxn();
+            defer scan_txn.abort();
+            try self.core.store.scanReadTxnWithContext(&scan_txn, &lower, &upper, .{}, &anchor_scan, Scan.visit);
+        }
+        var txn = try self.core.store.beginProbeTxn();
+        defer txn.abort();
+        var out = std.ArrayListUnmanaged([]u8).empty;
+        errdefer {
+            for (out.items) |id| alloc.free(id);
+            out.deinit(alloc);
+        }
+        try out.ensureTotalCapacity(alloc, anchor_scan.ordinals.items.len);
+        const duration = ttlDurationNs(self);
+        const now = currentTimeNs();
+        for (anchor_scan.ordinals.items, 0..) |ordinal, i| {
+            if (i % 128 == 0) try db_query_search.checkSearchRequestDeadline(request.*);
+            const id = (try doc_identity.lookupDocIdTxn(alloc, &txn, ordinal)) orelse return error.InvalidDocIdentity;
+            errdefer alloc.free(id);
+            if (duration != 0 and !internal_keys.isInternalUserKey(id)) {
+                if (try lookupSnapshotTtlTimestamp(alloc, id, &txn)) |ts| if (ttl_mod.isExpired(ts, duration, now)) {
+                    alloc.free(id);
+                    continue;
+                };
+            }
+            out.appendAssumeCapacity(id);
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
     fn executeSingleGraphQueryWithSetsCallback(
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -61884,6 +62039,7 @@ pub const DB = struct {
             .load_projected_document = loadPatternProjectedDocumentCallback,
             .load_projected_documents = loadPatternProjectedDocumentsCallback,
             .resolve_doc_set_doc_ids = resolveDocSetDocIdsForGraphCallback,
+            .enumerate_visible_doc_ids = enumerateVisibleDocIdsForGraphCallback,
             .lookup_doc_ordinal = lookupLiveDocOrdinalNoLockCallback,
             .filter_keys = filterGraphKeysCallback,
         }, budgets);
@@ -119585,7 +119741,7 @@ test "db preflightSearchRequest validates live lane bindings" {
     try std.testing.expectEqual(@as(?u64, null), cost_summary.effective_stored_projection_doc_estimate_total);
     try std.testing.expectEqual(@as(u64, 8), cost_summary.effective_stored_projection_doc_upper_bound_total);
     try std.testing.expectEqual(@as(?u32, null), cost_summary.effective_rerank_doc_estimate);
-    try std.testing.expectEqual(@as(u32, 4), cost_summary.effective_rerank_doc_upper_bound);
+    try std.testing.expectEqual(@as(u32, 8), cost_summary.effective_rerank_doc_upper_bound);
     try std.testing.expectEqual(@as(?u32, null), cost_summary.aggregation_second_pass_doc_estimate);
     try std.testing.expectEqual(@as(?u32, null), cost_summary.aggregation_second_pass_doc_upper_bound);
 

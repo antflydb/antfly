@@ -760,6 +760,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "WS5 runUntilIdle drains journal retirement to completion at credit capacity",
     });
     const lib_db_enrichment_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = compileFiltersWithAnchors(b, &.{"api module compiles"}, db_enrichment_filters),
     });
@@ -909,7 +910,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const logical_db_step = b.step("logical-field-db-test", "Run logical-field native primary and indexed query contracts");
     logical_db_step.dependOn(&addFilteredTestRunArtifact(b, logical_db_tests).step);
-    const source_proof_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const source_proof_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/storage/source_proof_registry.zig"),
         .target = antfly_test_mod.resolved_target,
         .optimize = antfly_test_mod.optimize,
@@ -956,6 +957,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     lib_db_text_query_step.dependOn(&run_lib_db_text_query_tests.step);
 
     const native_artifact_stream_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = &.{ "native asset members hydrate source authority and revision identity", "native unit ancestry uses its configured producer name", "native member logical filters use parent values and shared verification budgets", "missing modality producers and transcription failures remain incomplete" },
     });
@@ -1021,6 +1023,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&alias_provenance_run.step);
 
     const lib_db_reopen_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = &.{
             "storage.db.db.test.db reopens persisted",
@@ -1042,6 +1045,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     lib_db_reopen_step.dependOn(&run_lib_db_reopen_tests.step);
 
     const lib_db_txn_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = selectTestFilters(b, &.{
             "storage.db.db.test.db writes and reads timestamp",

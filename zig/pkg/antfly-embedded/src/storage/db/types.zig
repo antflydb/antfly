@@ -2607,6 +2607,9 @@ pub const SearchRequest = struct {
     /// object `{name: {"from": <result set>, "aggregation": {...}}}`.
     relation_aggregations_json: []const u8 = "",
     relation_aggregation_sources: RelationAggregationSources = .{},
+    /// Coordinator only: every relation beyond the page an aggregation `from`
+    /// or a graph `result_ref` reads, by result set name.
+    captured_relations: []const []const u8 = &.{},
     pruner: ?fusion_mod.Pruner = null,
     return_mode: ReturnMode = .parent,
     max_chunks_per_parent: u32 = 0,
@@ -2795,6 +2798,7 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "fusion_union",
     "relation_aggregations_json",
     "relation_aggregation_sources",
+    "captured_relations",
     "reranker_query_text",
     "inference_binding",
     "pruner",
@@ -3901,6 +3905,20 @@ pub const RelationAggregationSources = packed struct {
     fused: bool = false,
     retrievers: bool = false,
 };
+
+/// A retriever's list: `$full_text_results[.name]`, `$embeddings_results`,
+/// `$aknn_results.<index>` or `$retriever_results.<name>`.
+pub fn isRetrieverListRelation(name: []const u8) bool {
+    return std.mem.eql(u8, name, "$full_text_results") or std.mem.eql(u8, name, "$embeddings_results") or
+        std.mem.startsWith(u8, name, "$full_text_results.") or std.mem.startsWith(u8, name, "$aknn_results.") or
+        std.mem.startsWith(u8, name, "$retriever_results.");
+}
+
+/// Relations the coordinator captures for later readers: retriever lists,
+/// the fused window and the candidate window.
+pub fn isCapturedRelationName(name: []const u8) bool {
+    return isRetrieverListRelation(name) or std.mem.eql(u8, name, "$fused_results") or std.mem.eql(u8, name, "$candidates");
+}
 
 pub const RelationMembers = struct {
     name: []u8,

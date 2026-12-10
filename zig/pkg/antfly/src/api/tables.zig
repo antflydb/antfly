@@ -1981,16 +1981,44 @@ fn applySchemaRecord(alloc: std.mem.Allocator, table: *const metadata_table_mana
     return applySchemaRecordWithEpoch(alloc, table, schema_json, rewrite, fk_publication, pinned_incarnation, format, false);
 }
 
+fn hasRelationalContract(alloc: std.mem.Allocator, schema_json: []const u8) !bool {
+    if (schema_json.len == 0) return false;
+    var parsed = parseValidatedTableSchema(alloc, schema_json) catch |err| switch (err) {
+        error.InvalidSchemaUpdateRequest => return declaresRelationalStorage(alloc, schema_json),
+        else => return err,
+    };
+    defer parsed.deinit(alloc);
+    const runtime_schema = deriveRuntimeTableSchema(alloc, parsed) catch |err| switch (err) {
+        error.InvalidSchemaUpdateRequest => return declaresRelationalStorage(alloc, schema_json),
+        else => return err,
+    };
+    runtime_schema_mod.freeSchema(alloc, runtime_schema);
+    return true;
+}
+
+fn declaresRelationalStorage(alloc: std.mem.Allocator, schema_json: []const u8) !bool {
+    var raw = std.json.parseFromSlice(std.json.Value, alloc, schema_json, .{}) catch return true;
+    defer raw.deinit();
+    if (raw.value != .object) return true;
+    const mode = raw.value.object.get("storage_mode") orelse return false;
+    return mode != .string or !std.mem.eql(u8, mode.string, "document");
+}
+
 fn applySchemaRecordWithEpoch(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, schema_json: []const u8, rewrite: bool, fk_publication: bool, pinned_incarnation: ?u64, format: SchemaRecordFormat, force_epoch: bool) !metadata_table_manager.TableRecord {
     try @import("../system_catalog/native_indexes.zig").validateStoredGinBindings(alloc, schema_json, table.indexes_json, table.sql_native_indexes_json);
     try @import("antfly_local_sources").schema_relational_index_namespace.validate(alloc, schema_json, table.indexes_json);
     const current_version = try schemaVersion(table.schema_json);
     const comparison = try compareSchemaDefinitions(alloc, table.schema_json, schema_json);
     const schema_changed = force_epoch or !comparison.equal;
-    if (schema_changed and !rewrite) {
+    // A legacy document schema that cannot derive runtime mappings has no
+    // relational contract to preserve; repairing it validates only the
+    // replacement. A declared relational schema always keeps the checks.
+    if (schema_changed and !rewrite and try hasRelationalContract(alloc, table.schema_json)) {
         try @import("antfly_local_sources").schema_column_nullability.validateSchemaUpdate(alloc, table.schema_json, schema_json);
         try @import("antfly_local_sources").schema_relational_expression.validateSchemaUpdate(alloc, table.schema_json, schema_json);
         try @import("antfly_local_sources").schema_relational_checks.validateSchemaUpdate(alloc, table.schema_json, schema_json);
+    }
+    if (schema_changed and !rewrite) {
         if (!fk_publication and !try foreignKeyDefinitionsUnchanged(alloc, table.schema_json, schema_json))
             return error.ForeignKeyGenerationPublicationRequired;
     }
@@ -2350,7 +2378,12 @@ fn validateNamedFullTextQueryIndexes(
     };
     for (queries) |query| {
         if (query.index_name.len == 0) return error.InvalidQueryRequest;
-        const config = indexes.get(query.index_name) orelse return error.InvalidQueryRequest;
+        // An absent name is the request's missing index, which callers
+        // report by name; a present index of another type is malformed.
+        const config = indexes.get(query.index_name) orelse {
+            try @import("query_request_diagnostics.zig").recordMissingIndex(alloc, query.index_name);
+            return error.IndexNotFound;
+        };
         const index_type = inferIndexType(query.index_name, config) orelse return error.InvalidQueryRequest;
         if (index_type != .full_text) return error.InvalidQueryRequest;
     }
@@ -6978,7 +7011,7 @@ test "metadata.query routing validates named full text retrieval and keeps schem
     );
     queries[0].index_name = "missing_text";
     try std.testing.expectError(
-        error.InvalidQueryRequest,
+        error.IndexNotFound,
         routeQueryRequestToActiveReadIndex(std.testing.allocator, &table, &req),
     );
 }
