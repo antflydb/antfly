@@ -1238,8 +1238,10 @@ On package `e6280dd55b`, document, graph traversal and filter-query artifacts
 were withheld after a source-row image changed. A fresh publication
 restored eligible access, and a historical dependency report remained
 withheld from the row-filtered reader. The document case also verified
-inherited row evidence for a descendant artifact. Transitive graph and
-query membership proof remains open. [Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
+inherited row evidence for a descendant artifact. Package tests also
+verified that filter-query and Cypher producers apply the declarer's row
+policy before sending inputs to the generator. Transitive graph and query
+membership proof remains open. [Artifact source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 Forward artifact dependency reports require read access to the configured
 source tables and the sources in retained manifests. They also check the
