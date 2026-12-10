@@ -376,6 +376,11 @@ class SplitAuthServer:
     def debug_logs(self) -> str:
         return self._server.debug_logs()
 
+    def restart(self) -> None:
+        self._server.restart()
+        if not _wait_for_admin_auth(AuthApi._auth_url_from_db_url(self.api_url)):
+            raise RuntimeError(self.debug_logs())
+
     def stop(self) -> None:
         self._server.stop()
 

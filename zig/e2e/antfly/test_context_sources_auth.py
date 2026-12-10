@@ -942,6 +942,18 @@ def test_artifact_row_filter_checks_bound_source_image(
     assert missing_grant.status_code in (403, 404), missing_grant.text
 
     if source_kind == "query":
+        api._server.restart()
+        _as(api, "row_downstream_reader", "row_downstream_reader")
+
+        def reopened_descendant_visible():
+            response = api.request_raw("GET", descendant_projection)
+            return response.status_code == 200 and "digest" in response.json().get(
+                "_artifacts", {}
+            )
+
+        assert _wait_until(reopened_descendant_visible, timeout=30), (
+            api._server.debug_logs()
+        )
         filter_path = "/auth/v1/users/row_downstream_reader/row-filters/row_sources"
         _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
         api.put(filter_path, {"term": {"visibility": "public"}})
