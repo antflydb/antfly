@@ -86,6 +86,61 @@ def keyring(path, key_id):
 
 
 @pytest.mark.e2e_resource("antfly_process")
+def test_native_sql_spill_uses_configured_volume_for_http_and_pgwire(
+    tmp_path, monkeypatch
+):
+    psycopg = pytest.importorskip("psycopg")
+    spill = tmp_path / "sql-spill"
+    spill.mkdir()
+    monkeypatch.setenv("ANTFLY_SQL_SPILL_DIR", str(spill))
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    server = StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    statement = "SELECT COUNT(*) FROM spill_events"
+
+    def http_count():
+        return requests.post(
+            server.api_url + "/sql",
+            json={"statement": statement},
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=30,
+        )
+
+    def check_count(pg):
+        response = http_count()
+        response.raise_for_status()
+        assert int(response.json()["rows"][0][0]) == 1
+        assert pg.execute(statement).fetchone() == (1,)
+        assert not any(spill.iterdir())
+
+    try:
+        with psycopg.connect(
+            host="127.0.0.1",
+            port=server.pgwire_port,
+            dbname="default",
+            user="admin",
+            password=AUTH_BOOTSTRAP_PASSWORD,
+            sslmode="disable",
+            autocommit=True,
+        ) as pg:
+            pg.execute("CREATE TABLE spill_events (id BIGINT PRIMARY KEY)")
+            pg.execute("INSERT INTO spill_events (id) VALUES (1)")
+            check_count(pg)
+            offline = spill.rename(tmp_path / "offline-spill")
+            response = http_count()
+            assert response.status_code >= 400, response.text
+            with pytest.raises(psycopg.Error):
+                pg.execute(statement).fetchone()
+            assert not spill.exists()
+            offline.rename(spill)
+            check_count(pg)
+    except BaseException as exc:
+        exc.add_note(_bounded_failure_log_tail(server.debug_logs()))
+        raise
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
 def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
     keys = [
         keyring(tmp_path / f"{name}.json", name)
