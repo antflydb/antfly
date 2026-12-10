@@ -247,6 +247,61 @@ pub fn sgemmAddSlice(
     }
 }
 
+/// `C[0..m, n_start..n_end] += alpha * A * B` for few rows of A, with
+/// `B[k, n]` rows: each pass adds four rows of B into the output rows, so
+/// an output vector is loaded and stored once per four FMAs per row of A
+/// and B streams once per group of rows. Column ranges let callers split a
+/// bandwidth-bound product across threads.
+pub fn sgemmFewRowsColumns(m: usize, n_start: usize, n_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const f32, c_out: []f32) void {
+    const group = if (vec_len >= 16) 4 else 2;
+    var i: usize = 0;
+    while (i < m) {
+        const rows = @min(group, m - i);
+        inline for (1..group + 1) |R| if (rows == R) fewRowsColumns(R, i, n_start, n_end, n, k, alpha, a, b, c_out);
+        i += rows;
+    }
+}
+
+fn fewRowsColumns(comptime R: usize, i: usize, n_start: usize, n_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const f32, c_out: []f32) void {
+    const V = vec_len;
+    const Vec = @Vector(V, f32);
+    const Q = 4;
+    var l: usize = 0;
+    while (l < k) {
+        const depth = @min(Q, k - l);
+        if (depth == Q) {
+            var av: [R][Q]Vec = undefined;
+            inline for (0..R) |r| inline for (0..Q) |q| {
+                av[r][q] = @splat(alpha * a[(i + r) * k + l + q]);
+            };
+            var j = n_start;
+            while (j + V <= n_end) : (j += V) {
+                var bv: [Q]Vec = undefined;
+                inline for (0..Q) |q| bv[q] = b[(l + q) * n + j ..][0..V].*;
+                inline for (0..R) |r| {
+                    var cv: Vec = c_out[(i + r) * n + j ..][0..V].*;
+                    inline for (0..Q) |q| cv = primitives.mulAdd(Vec, av[r][q], bv[q], cv);
+                    c_out[(i + r) * n + j ..][0..V].* = cv;
+                }
+            }
+            while (j < n_end) : (j += 1) inline for (0..R) |r| {
+                var sum = c_out[(i + r) * n + j];
+                inline for (0..Q) |q| sum += alpha * a[(i + r) * k + l + q] * b[(l + q) * n + j];
+                c_out[(i + r) * n + j] = sum;
+            };
+        } else for (l..l + depth) |x| inline for (0..R) |r| {
+            const av: Vec = @splat(alpha * a[(i + r) * k + x]);
+            var j = n_start;
+            while (j + V <= n_end) : (j += V) {
+                const cv: Vec = c_out[(i + r) * n + j ..][0..V].*;
+                c_out[(i + r) * n + j ..][0..V].* = primitives.mulAdd(Vec, av, b[x * n + j ..][0..V].*, cv);
+            }
+            while (j < n_end) : (j += 1) c_out[(i + r) * n + j] += alpha * a[(i + r) * k + x] * b[x * n + j];
+        };
+        l += depth;
+    }
+}
+
 // --- sgemmTransB: C = alpha * A @ B^T + beta * C --------------------------
 //
 // One generic kernel parametrized by `BT` (the storage type of B) covers
@@ -272,6 +327,70 @@ fn sgemmTransBAddSliceGeneric(comptime BT: type, m_start: usize, m_end: usize, n
     sgemmTransBAddSliceTiled(BT, transb_vector_width, transb_tile.MR, transb_tile.NR, m_start, m_end, n, k, alpha, a, b, c_out);
 }
 
+fn few_rows_columns(comptime R: usize) usize {
+    return @max(2, @min(8, 12 / R));
+}
+
+/// `C[0..m, n_start..n_end] += alpha * A * B^T` for few rows of A: groups
+/// of up to `transb_tile.MR - 1` rows stream each row of B once, so callers
+/// can split a bandwidth-bound product by columns.
+pub fn sgemmTransBFewRowsColumns(comptime BT: type, m: usize, n_start: usize, n_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const BT, c_out: []f32) void {
+    const group = transb_tile.MR - 1;
+    var i: usize = 0;
+    while (i < m) {
+        const rows = @min(group, m - i);
+        inline for (1..group + 1) |R| if (rows == R) transBFewRows(BT, transb_vector_width, R, few_rows_columns(R), i, n_start, n_end, n, k, alpha, a, b, c_out);
+        i += rows;
+    }
+}
+
+/// Fewer rows of A than a register tile (decoder steps, short batches):
+/// `R` rows against `C` columns of B at once keep `R * C` independent
+/// accumulator chains in flight, where one row per column would wait on
+/// FMA latency.
+fn transBFewRows(comptime BT: type, comptime V: usize, comptime R: usize, comptime C: usize, i: usize, j_start: usize, j_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const BT, c_out: []f32) void {
+    const Vec = @Vector(V, f32);
+    var j: usize = j_start;
+    while (j < j_end) : (j += C) {
+        if (j + C > j_end) {
+            // Column tail: one column at a time.
+            while (j < j_end) : (j += 1) inline for (0..R) |r| {
+                var acc: Vec = @splat(0.0);
+                var l: usize = 0;
+                while (l + V <= k) : (l += V) acc = primitives.mulAdd(Vec, a[(i + r) * k + l ..][0..V].*, loadBVecAsF32(BT, V, b, j * k + l), acc);
+                var sum: f32 = @reduce(.Add, acc);
+                while (l < k) : (l += 1) sum += a[(i + r) * k + l] * loadBScalarAsF32(BT, b, j * k + l);
+                c_out[(i + r) * n + j] += alpha * sum;
+            };
+            return;
+        }
+        var acc: [R][C]Vec = undefined;
+        inline for (0..R) |r| inline for (0..C) |c| {
+            acc[r][c] = @splat(0.0);
+        };
+        var l: usize = 0;
+        while (l + V <= k) : (l += V) {
+            var av: [R]Vec = undefined;
+            inline for (0..R) |r| av[r] = a[(i + r) * k + l ..][0..V].*;
+            inline for (0..C) |c| {
+                const bv = loadBVecAsF32(BT, V, b, (j + c) * k + l);
+                inline for (0..R) |r| acc[r][c] = primitives.mulAdd(Vec, av[r], bv, acc[r][c]);
+            }
+        }
+        var sum: [R][C]f32 = undefined;
+        inline for (0..R) |r| inline for (0..C) |c| {
+            sum[r][c] = @reduce(.Add, acc[r][c]);
+        };
+        while (l < k) : (l += 1) inline for (0..R) |r| {
+            const a_val = a[(i + r) * k + l];
+            inline for (0..C) |c| sum[r][c] += a_val * loadBScalarAsF32(BT, b, (j + c) * k + l);
+        };
+        inline for (0..R) |r| inline for (0..C) |c| {
+            c_out[(i + r) * n + j + c] += alpha * sum[r][c];
+        };
+    }
+}
+
 /// Register-tile arithmetic shared by production dispatch and qualification.
 pub fn sgemmTransBAddSliceTiled(
     comptime BT: type,
@@ -288,7 +407,9 @@ pub fn sgemmTransBAddSliceTiled(
     c_out: []f32,
 ) void {
     const Vec = @Vector(V, f32);
-    const m_main = m_start + ((m_end - m_start) / MR) * MR;
+    const rows = m_end - m_start;
+    inline for (1..MR) |R| if (rows == R) return transBFewRows(BT, V, R, few_rows_columns(R), m_start, 0, n, n, k, alpha, a, b, c_out);
+    const m_main = m_start + (rows / MR) * MR;
     var j: usize = 0;
     while (j + NR <= n) : (j += NR) {
         var i: usize = m_start;
@@ -496,7 +617,7 @@ test "transposed GEMM candidate tiles match independent F64 across tails and row
     const alloc = std.testing.allocator;
     var random = std.Random.DefaultPrng.init(95703);
     inline for (.{ f32, f16 }) |BT| {
-        for ([_][3]usize{ .{ 7, 11, 5 }, .{ 64, 256, 64 }, .{ 63, 35, 257 }, .{ 17, 19, 65 }, .{ 64, 118, 64 } }) |shape| {
+        for ([_][3]usize{ .{ 7, 11, 5 }, .{ 64, 256, 64 }, .{ 63, 35, 257 }, .{ 17, 19, 65 }, .{ 64, 118, 64 }, .{ 3, 37, 41 }, .{ 6, 19, 33 }, .{ 4, 9, 17 }, .{ 2, 70, 300 } }) |shape| {
             const m, const n, const k = .{ shape[0], shape[1], shape[2] };
             const a = try alloc.alloc(f32, m * k);
             defer alloc.free(a);

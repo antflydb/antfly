@@ -17,14 +17,23 @@
 //! crosses targets. Selected at run time when `x86.selected() == .avx512`;
 //! the AVX2 object still serves every entry this file does not export.
 
-const panels = @import("packed_gemm.zig");
-
-fn antfly_x86_avx512_sgemm_transb_panels(encoding: u8, prepacked: bool, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const u8, c: [*]f32) callconv(.c) void {
+fn antfly_x86_avx512_sgemm_panels(encoding: u8, layout: u8, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const u8, c: [*]f32) callconv(.c) void {
+    const panels = @import("packed_gemm.zig");
     const e: panels.Encoding = @enumFromInt(encoding);
-    if (prepacked) return panels.transBPrepacked(e, n_start, n_end, m, n, k, alpha, a[0 .. m * k], b[0..panels.prepackedBytes(e, n, k).?], c[0 .. m * n]);
-    panels.transBColumns(e, n_start, n_end, m, n, k, alpha, a[0 .. m * k], b[0 .. n * e.rowBytes(k).?], c[0 .. m * n]);
+    const l: panels.Layout = @enumFromInt(layout);
+    const b_bytes: usize = switch (l) {
+        .n_by_k => n * e.rowBytes(k).?,
+        .prepacked => panels.prepackedBytes(e, n, k).?,
+        .k_by_n => k * n * 4,
+    };
+    panels.panelColumns(e, l, n_start, n_end, m, n, k, alpha, a[0 .. m * k], b[0..b_bytes], c[0 .. m * n]);
+}
+
+fn antfly_x86_avx512_sgemm_few_rows(m: usize, n_start: usize, n_end: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const f32, c: [*]f32) callconv(.c) void {
+    @import("gemm.zig").sgemmFewRowsColumns(m, n_start, n_end, n, k, alpha, a[0 .. m * k], b[0 .. k * n], c[0 .. m * n]);
 }
 
 comptime {
-    @export(&antfly_x86_avx512_sgemm_transb_panels, .{ .name = "antfly_x86_avx512_sgemm_transb_panels", .visibility = .hidden });
+    @export(&antfly_x86_avx512_sgemm_few_rows, .{ .name = "antfly_x86_avx512_sgemm_few_rows", .visibility = .hidden });
+    @export(&antfly_x86_avx512_sgemm_panels, .{ .name = "antfly_x86_avx512_sgemm_panels", .visibility = .hidden });
 }
