@@ -673,15 +673,20 @@ fn sliceAttentionKeys(cb: *const ComputeBackend, input: CT, start: usize, keys: 
 
 fn scoreLogMass(cb: *const ComputeBackend, scores: CT, heads: usize, queries: usize, keys: usize) !CT {
     const shape = shapeI64(.{ heads, queries, keys });
-    const maximum = try cb.primReduceMax(scores, &.{2}, &shape);
+    const mass_shape = shapeI64(.{ heads, queries });
+    const maximum_raw = try cb.primReduceMax(scores, &.{2}, &shape);
+    defer cb.free(maximum_raw);
+    const maximum = try cb.primReshape(maximum_raw, &mass_shape);
     defer cb.free(maximum);
-    const wide = try cb.primBroadcastInDim(maximum, &shape, &.{ 0, 1 }, &shapeI64(.{ heads, queries }));
+    const wide = try cb.primBroadcastInDim(maximum, &shape, &.{ 0, 1 }, &mass_shape);
     defer cb.free(wide);
     const diff = try cb.primSubtract(scores, wide);
     defer cb.free(diff);
     const exp = try cb.primExp(diff);
     defer cb.free(exp);
-    const sum = try cb.primReduceSum(exp, &.{2}, &shape);
+    const sum_raw = try cb.primReduceSum(exp, &.{2}, &shape);
+    defer cb.free(sum_raw);
+    const sum = try cb.primReshape(sum_raw, &mass_shape);
     defer cb.free(sum);
     const log = try cb.primLog(sum);
     defer cb.free(log);
@@ -1352,6 +1357,30 @@ test "parakeet batched relative shift matches per-head reference" {
     var compute = native.NativeCompute.init(a, &store, null);
     defer compute.deinit();
     const cb = compute.computeBackend();
+    try checkRelativeAttention(&cb);
+}
+
+test "parakeet Metal relative tiling works without generated score kernels" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const metal = @import("../ops/metal_compute.zig");
+    const a = std.testing.allocator;
+    var store = metal.testMetalWeightStoreInit(a);
+    defer store.lazy_weights.deinit(a);
+    var compute = try metal.MetalCompute.init(a, &store, null);
+    defer compute.deinit();
+    compute.upload_f32_inputs = true;
+    compute.prefer_vendor_batched_f32 = true;
+    var cb = compute.computeBackend();
+    var vtable = cb.vtable.*;
+    vtable.relativeScoreSoftmaxF32 = null;
+    vtable.mergeRelativeAttentionF32 = null;
+    cb.vtable = &vtable;
+    try checkRelativeAttention(&cb);
+}
+
+fn checkRelativeAttention(cb: *const ComputeBackend) !void {
+    const a = std.testing.allocator;
     const heads = 2;
     const width = 3;
     for ([_]usize{ 1, 5, 9 }) |t| {
@@ -1366,14 +1395,14 @@ test "parakeet batched relative shift matches per-head reference" {
         defer cb.free(q);
         const r = try cb.fromFloat32Shape(r_values, &shapeI32(.{ p, heads * width }));
         defer cb.free(r);
-        const oracle = try positionBias(&cb, a, q, r, t, heads, width);
+        const oracle = try positionBias(cb, a, q, r, t, heads, width);
         defer cb.free(oracle);
         const want = try cb.scaledDotProductAttention(q, q, q, &.{}, oracle, 1, t, heads, width);
         defer cb.free(want);
         const want_values = try cb.toFloat32(want, a);
         defer a.free(want_values);
         for ([_][2]usize{ .{ t, t }, .{ 3, t }, .{ 3, 4 } }) |tile| {
-            const got = try relativeAttentionTiled(&cb, a, q, q, q, q, r, t, heads, width, tile[0], tile[1], null, null);
+            const got = try relativeAttentionTiled(cb, a, q, q, q, q, r, t, heads, width, tile[0], tile[1], null, null);
             defer cb.free(got);
             const got_values = try cb.toFloat32(got, a);
             defer a.free(got_values);
