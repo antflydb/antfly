@@ -226,6 +226,8 @@ pub fn relativePositions(allocator: std.mem.Allocator, t: usize, dim: usize) ![]
 pub const PositionCache = struct {
     allocator: std.mem.Allocator,
     max_bytes: usize = 256 << 20,
+    /// Precompute the model's immutable short-clip position bank at load.
+    warm_frames: usize = 0,
     frames: usize = 0,
     layers: []?CT = &.{},
 
@@ -245,7 +247,7 @@ pub const PositionCache = struct {
         const max_frames = available_rows / 2 + available_rows % 2;
         if (t > max_frames) return false;
         const capacity = switch (cb.kind()) {
-            .cuda, .metal => @min(max_frames, std.mem.alignForward(usize, t, 64)),
+            .cuda, .metal => @min(max_frames, std.mem.alignForward(usize, @max(t, self.warm_frames), 64)),
             else => t,
         };
         const slots = try self.allocator.alloc(?CT, layers);

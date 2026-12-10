@@ -249,7 +249,11 @@ pub const Model = struct {
             .compute = opened.compute,
             .host_decoder = decoder,
             .weight_bytes = opened.weight_bytes + if (decoder) |host| host.weight_bytes else 0,
-            .positions = .{ .allocator = allocator, .max_bytes = if (backend == .native) 256 << 20 else 96 << 20 },
+            .positions = .{
+                .allocator = allocator,
+                .max_bytes = if (backend == .native) 256 << 20 else 96 << 20,
+                .warm_frames = if (backend == .native) 0 else 384,
+            },
             .profile_sections = profile_sections,
         };
         errdefer model.convolutions.deinit(&model.compute, allocator);
