@@ -82,7 +82,8 @@ __attribute__((constructor)) static void install(void) { @autoreleasepool {
     IMP prior = method_getImplementation(method);
     class_replaceMethod(cls, create, imp_implementationWithBlock(^void *(id self, id<MTLFunction> function, NSError *__autoreleasing *error) {
         void *result = ((void *(*)(id, SEL, id, NSError *__autoreleasing *))prior)(self, create, function, error);
-        if (result && [function.name isEqual:@"antfly_paged_attention_kv_decode_gqa_split_stage"])
+        if (result && ([function.name isEqual:@"antfly_paged_attention_kv_decode_gqa_split_stage"] ||
+                       [function.name isEqual:@"antfly_paged_gqa_f16_pair_hd256_sg2"]))
             objc_setAssociatedObject((__bridge id)result, &pipelinePhase, @(stage), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (result && [function.name isEqual:@"antfly_paged_attention_kv_decode_gqa_split_reduce"])
             objc_setAssociatedObject((__bridge id)result, &pipelinePhase, @(merge), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
