@@ -297,6 +297,20 @@ Add `--cipher aes256-gcm` to measure AES-256-GCM for AFE archives, mounted
 Lite files and local key wrappers. The source and restored Lite files use
 separate keys when running with `--encrypted-files`.
 
+Compare restore performance across builds with `--restore-baseline`. The
+candidate exports one encrypted archive. Both builds restore that archive
+in alternating order to fresh encrypted Lite files with an independent
+destination key and an unavailable scratch path. The benchmark verifies
+every restored value and checks that neither build can open its output
+without the destination key. Fixture setup and verification run outside
+the timed restore. The JSON includes each sample and each build's median.
+
+```sh
+python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
+  --restore-baseline /opt/previous/antfly --work-dir /mnt/encrypted/bench \
+  --cipher aes256-gcm --rows 1024 --value-bytes 32768 --repeats 2
+```
+
 Two macOS arm64 Debug runs used 1,024 documents with 32 KiB of seeded random
 input per document. Three alternating trials per format in each run verified
 the complete archive inventory and checked restored values at three row

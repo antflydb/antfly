@@ -116,7 +116,7 @@ def benchmark(args, root):
             )
         )
 
-    def verify_all_rows(database, file_credentials):
+    def verify_all_rows(database, file_credentials, *, cli=lite):
         outstanding = expected_hashes.copy()
         scan_file = root / "verify-scan.json"
         start = ""
@@ -134,7 +134,7 @@ def benchmark(args, root):
             )
             page = json.loads(
                 subprocess.check_output(
-                    [*lite, *file_credentials, "scan", database, "--file", scan_file]
+                    [*cli, *file_credentials, "scan", database, "--file", scan_file]
                 )
             )["documents"]
             for row in page:
@@ -163,10 +163,10 @@ def benchmark(args, root):
             ):
                 raise ValueError(f"document {index} differs from the generated fixture")
 
-    def verify_destination_key(database):
+    def verify_destination_key(database, *, cli=lite):
         for credentials in ([], source_credentials):
             probe = subprocess.run(
-                [*lite, *credentials, "lookup", database, "--key", "0", "--readonly"],
+                [*cli, *credentials, "lookup", database, "--key", "0", "--readonly"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -177,6 +177,79 @@ def benchmark(args, root):
 
     verify(source, source_credentials)
     samples = []
+    if args.restore_baseline:
+        archive = root / "retained.afe"
+        credentials = ["--keyring", key]
+        subprocess.run(
+            [
+                *lite,
+                *source_credentials,
+                "backup",
+                source,
+                "--out",
+                archive,
+                *credentials,
+                *cipher_flags,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+        def archive_digest():
+            digest = hashlib.sha256()
+            with archive.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            return digest.hexdigest()
+
+        before = archive_digest()
+        builds = (
+            ("baseline", [str(args.restore_baseline.resolve()), "lite"]),
+            ("candidate", lite),
+        )
+        for trial in range(args.repeats):
+            order = builds if trial % 2 == 0 else reversed(builds)
+            for build, cli in order:
+                with tempfile.TemporaryDirectory(dir=root) as folder:
+                    destination = Path(folder)
+                    restored = destination / "restored.aflite"
+                    scratch = destination / "unusable-scratch"
+                    scratch.touch()
+                    cost = measure(
+                        [
+                            *cli,
+                            *destination_credentials,
+                            "restore",
+                            archive,
+                            "--out",
+                            restored,
+                            "--staging-dir",
+                            scratch,
+                            *credentials,
+                            *file_cipher_flags,
+                        ]
+                    )
+                    verify_all_rows(restored, destination_credentials, cli=cli)
+                    verify_destination_key(restored, cli=cli)
+                    samples.append({"trial": trial + 1, "build": build, **cost})
+        if archive_digest() != before:
+            raise ValueError("restore changed the retained archive")
+        return {
+            "cipher": args.cipher,
+            "rows": args.rows,
+            "raw_value_bytes_per_row": args.value_bytes,
+            "verified_values_per_output": args.rows,
+            "archive_bytes": archive.stat().st_size,
+            "archive_sha256": before,
+            "samples": samples,
+            "median_restore_seconds": {
+                build: statistics.median(
+                    sample["seconds"] for sample in samples if sample["build"] == build
+                )
+                for build, _ in builds
+            },
+        }
+
     if args.rotation:
         target_key = root / "next.json"
         keyring(target_key, "next")
@@ -327,6 +400,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument(
+        "--restore-baseline",
+        type=Path,
+        help="Compare this earlier CLI with --binary on the same encrypted archive",
+    )
+    parser.add_argument(
         "--work-dir",
         required=True,
         type=Path,
@@ -363,6 +441,11 @@ def main():
     args = parser.parse_args()
     if args.rotation and args.inspect:
         parser.error("--inspect applies to portable archives")
+    if args.restore_baseline:
+        if args.rotation or args.inspect:
+            parser.error("--restore-baseline measures restore only")
+        args.encrypted_files = True
+        args.verify_all = True
     if min(args.rows, args.value_bytes, args.repeats) < 1:
         parser.error("rows, value bytes and repeats must be positive")
     with tempfile.TemporaryDirectory(dir=args.work_dir) as directory:
