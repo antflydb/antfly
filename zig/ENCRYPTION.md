@@ -3392,8 +3392,15 @@ deletes within one published range. It checks route, range bounds, and
 schema before proposing. A successful response confirms the exact
 term, index, and payload digest after durable apply. Errors after
 proposal without that confirmation report an unknown outcome.
-Public create, public batch writes, search, and typed relational reads
-still need to use the native owners.
+Public document batches in the default database and namespace use the
+published write route for unconditional puts and deletes in one range.
+The gateway requires table write permission and refuses writes when a
+caller row filter or catalog row policy applies. It tries another admitted
+voter only after the transport confirms the request was unsent or the
+peer confirms it was never proposed. A lost or invalid receipt is an
+unknown outcome and returns HTTP 409 for reconciliation. Public create,
+cross-range batches, policy-aware mutations, search, and typed relational
+reads still need native serving support.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

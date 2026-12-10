@@ -19,6 +19,7 @@ const birth = @import("../metadata/native_primary_birth.zig");
 const http = @import("../raft/transport/http_common.zig");
 const auth = @import("internal_service_auth.zig");
 const time = @import("antfly_platform").time;
+const wire = @import("../metadata/http_routes.zig").Routes;
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
 
 pub const OwnedRow = struct {
@@ -36,6 +37,77 @@ pub const Client = struct {
     executor: http.RequestExecutor,
     secret: []const u8,
     issuer: []const u8,
+
+    pub fn write(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: point.WriteRequest, input: Context) !point.WriteReceipt {
+        var context = try input.platformDeadline();
+        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), time.monotonicNs() +| 3 * std.time.ns_per_s);
+        context.deadline_io = null;
+        try context.ensureActive();
+        const body = try std.json.Stringify.valueAlloc(a, request, .{});
+        defer {
+            std.crypto.secureZero(u8, body);
+            a.free(body);
+        }
+        if (body.len > point.max_write_request_bytes) return error.DocumentTooLarge;
+        const now = self.executor.realtimeNs() orelse time.realtimeNs();
+        const token = try auth.tokenAlloc(a, .{ .secret = self.secret, .issuer = self.issuer }, @intCast(@divFloor(now, std.time.ns_per_s)));
+        defer {
+            std.crypto.secureZero(u8, token);
+            a.free(token);
+        }
+        const cancellation = http.RequestCancellation.fromToken(context.cancellation);
+        for ([_]bool{ true, false }) |use_hint| {
+            for (route.endpoints) |endpoint| {
+                if ((endpoint.target.node_id == route.mounted.leader_id) != use_hint) continue;
+                const base = endpoint.api_url orelse continue;
+                if (!@import("../metadata/managed_replica_cohort.zig").Candidate.validUrl(base)) continue;
+                try context.ensureActive();
+                const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, base, "/"), point.write_path });
+                defer a.free(uri);
+                var delivery: http.RequestDeliveryTracker = .{};
+                var response = self.executor.execute(a, .{
+                    .method = .POST,
+                    .uri = uri,
+                    .content_type = "application/json",
+                    .headers = &.{.{ .name = auth.header_name, .value = token }},
+                    .body = body,
+                    .timeout_ms = @min((try context.remainingTimeoutMs()).?, point.timeout_ms + 100),
+                    .max_response_bytes = 1024,
+                    .cancellation = &cancellation,
+                    .delivery_tracker = &delivery,
+                }) catch |err| {
+                    if (delivery.load() != .not_sent) return error.RaftBatchWriteOutcomeUnknown;
+                    switch (err) {
+                        error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded => return err,
+                        else => continue,
+                    }
+                };
+                defer response.deinit(a);
+                const outcome = response.header(wire.raft_mutation_outcome_header) orelse return error.RaftBatchWriteOutcomeUnknown;
+                if (response.status == 200 and std.mem.eql(u8, outcome, wire.raft_mutation_outcome_committed)) {
+                    const parsed = std.json.parseFromSlice(point.WriteReceipt, a, response.body, .{}) catch return error.RaftBatchWriteOutcomeUnknown;
+                    defer parsed.deinit();
+                    if (parsed.value.term < route.mounted.term or parsed.value.index <= route.mounted.index)
+                        return error.RaftBatchWriteOutcomeUnknown;
+                    return parsed.value;
+                }
+                if (!std.mem.eql(u8, outcome, wire.raft_mutation_outcome_not_proposed)) return error.RaftBatchWriteOutcomeUnknown;
+                switch (response.status) {
+                    400 => return error.InvalidBatchRequest,
+                    403 => return error.Forbidden,
+                    409 => {
+                        if (std.mem.eql(u8, response.body, "UnsupportedOperation")) return error.UnsupportedOperation;
+                        return error.CatalogGenerationChanged;
+                    },
+                    413 => return error.DocumentTooLarge,
+                    503, 504 => {},
+                    else => return error.RaftBatchWriteOutcomeUnknown,
+                }
+            }
+        }
+        try context.ensureActive();
+        return error.ReadUnavailable;
+    }
 
     pub fn read(self: Client, a: std.mem.Allocator, route: birth.PointRoute, lookup: birth.PointRouteRequest, input: Context) !?OwnedRow {
         var context = try input.platformDeadline();
