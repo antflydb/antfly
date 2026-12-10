@@ -711,12 +711,14 @@ and trust for every deployed client.
 With Go 1.27 or later, use
 `sdk.NewMLKEM1024MLDSA87TLSHTTPClient` with your post-quantum trust roots
 to require both ML-KEM-1024 key exchange and an ML-DSA-87 certificate
-chain for that SDK client. Tests with a Go TLS server verify that a
-fully ML-DSA-87 chain succeeds and that classical and mixed chains fail
-before the API receives a request. For affected OpenSSL 3.5
+chain for that SDK client. Pass the same HTTP client to
+`admin.NewStandbyClient` for the standby administration API. Tests on Go
+1.27.4 verified database table listings and standby replication slot
+listings over ML-DSA-87. Classical, mixed and ML-DSA-65 chains failed before
+either API received a request. For affected OpenSSL 3.5
 deployments, Go 1.27.5 and later also provide the process-wide
 `GODEBUG=tlsauth=pq` interoperability option.
-[Go SDK deployment notes](../go/pkg/sdk/README.md#require-hybrid-post-quantum-tls) · [Go TLS authentication policy](https://go.dev/doc/godebug#go-128)
+[Go SDK deployment notes](../go/pkg/sdk/README.md#require-hybrid-post-quantum-tls) · [Go SDK TLS tests](../go/pkg/sdk/tls_mldsa_test.go) · [Go TLS authentication policy](https://go.dev/doc/godebug#go-128)
 
 Set `require_mlkem1024_mldsa87` in the native HTTP client's TLS policy
 to require SecP384r1MLKEM1024 and ML-DSA-87 authentication on the same

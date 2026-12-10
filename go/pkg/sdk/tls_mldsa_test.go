@@ -15,7 +15,7 @@
 
 //go:build go1.27
 
-package sdk
+package sdk_test
 
 import (
 	"crypto"
@@ -35,6 +35,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/antflydb/antfly/go/pkg/sdk"
+	"github.com/antflydb/antfly/go/pkg/sdk/admin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -70,6 +72,10 @@ func TestMLKEM1024MLDSA87TLSHTTPClient(t *testing.T) {
 				}
 				requests.Add(1)
 				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/admin/v1/standby/replication-slots" {
+					_, _ = io.WriteString(w, `{"schema_version":1,"slots":[]}`)
+					return
+				}
 				_, _ = io.WriteString(w, "[]")
 			}))
 			server.TLS = &tls.Config{
@@ -80,25 +86,31 @@ func TestMLKEM1024MLDSA87TLSHTTPClient(t *testing.T) {
 			t.Cleanup(server.Close)
 
 			// Confirm Go accepts the chain with key-exchange-only enforcement.
-			hybridClient := NewMLKEM1024TLSHTTPClient(roots)
+			hybridClient := sdk.NewMLKEM1024TLSHTTPClient(roots)
 			t.Cleanup(hybridClient.CloseIdleConnections)
 			response, err := hybridClient.Get(server.URL)
 			require.NoError(t, err)
 			require.NoError(t, response.Body.Close())
 			require.EqualValues(t, 1, requests.Load())
 
-			strictHTTP := NewMLKEM1024MLDSA87TLSHTTPClient(roots)
+			strictHTTP := sdk.NewMLKEM1024MLDSA87TLSHTTPClient(roots)
 			t.Cleanup(strictHTTP.CloseIdleConnections)
-			client, err := NewClient(Config{BaseURL: server.URL, HTTPClient: strictHTTP})
+			client, err := sdk.NewClient(sdk.Config{BaseURL: server.URL, HTTPClient: strictHTTP})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = client.Close() })
-			_, err = client.Antfly().ListTables(t.Context())
+			standby, err := admin.NewStandbyClient(server.URL, strictHTTP)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = standby.Close() })
+			_, dbErr := client.Antfly().ListTables(t.Context())
+			_, standbyErr := standby.ListReplicationSlots(t.Context())
 			if test.allowed {
-				require.NoError(t, err)
-				require.EqualValues(t, 2, requests.Load())
+				require.NoError(t, dbErr)
+				require.NoError(t, standbyErr)
+				require.EqualValues(t, 3, requests.Load())
 				return
 			}
-			require.ErrorContains(t, err, "requires an ML-DSA-87 server certificate chain")
+			require.ErrorContains(t, dbErr, "requires an ML-DSA-87 server certificate chain")
+			require.ErrorContains(t, standbyErr, "requires an ML-DSA-87 server certificate chain")
 			require.EqualValues(t, 1, requests.Load())
 		})
 	}
