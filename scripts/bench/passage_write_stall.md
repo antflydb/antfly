@@ -326,3 +326,18 @@ On the serving shard of the `b853ec9614` replay, operation 374 queued behind thr
 A separate 22-second trace of the same executable on the stopped-and-restarted disposable copy recorded 495 entries into that wrapper without client traffic. Graph endpoint cleanup accounted for 335, artifact metadata repair for 154, schema publication for three and replication outbox flushing for three. These counts identify recurring callers during the diagnostic. They cannot distinguish which caller made the earlier operation 374.
 
 The focused regression deletes the incoming-directory ready marker on a table with no graph index. Standalone cleanup and replicated batch planning formerly requested exclusive apply admission once each to discover that no directory work existed. Both now discover index membership under shared admission before requesting exclusive access. Actual queued endpoint cleanup still runs even if the index is absent. The test then installs a graph index and verifies the same maintenance step completes directory backfill. The matched latency results above precede this change.
+
+### Isolating sorted metadata reads
+
+The frozen serving shard's base segment contains one 23,788,411-byte vector directory with 290,936 rows in 1,137 blocks. It was the only immutable posting segment on that shard in the frozen source. Three delta segments present after replay contained zero metadata values and zero metadata tombstones. During the 50.063-second request, 319 process-wide major-fault samples mapped to the serving base: 131 in base postings, 123 in the centroid directory, 64 in the vector directory and one in posting state. These samples span concurrent readers and maintenance.
+
+Set `ANTFLY_BENCH_POSTING_METADATA_ONLY=1` alongside `ANTFLY_BENCH_POSTING_READS=1` for the eight-caller base-directory fixture. Each caller resolves 521 deterministic IDs through the production sorted lookup in batches of at most 256. It checks every returned metadata byte. The benchmark evicts the synced file before each arm, reports opening I/O separately and repeats the lookups warm. The directory arm changes Linux advice on the pages containing the vector directory after opening the readers. The normal arm uses default Linux advice from open onward.
+
+| Advice | Open reads / bytes | Slowest cold caller, two trials | Query device reads | Query bytes |
+|---|---:|---:|---:|---:|
+| Random | 55 / 225,280 | 14.997–15.005 s | 4,492 | 18,399,232 |
+| Bounded checksum | 55–56 / 225,280 | 7.699–7.704 s | 2,306–2,318 | 18,399,232 |
+| Default on directory after open | 55 / 225,280 | 0.008–1.400 s | 15–448 | 33,468,416 |
+| Default on whole mapping | 13–18 / 20,975,616 | 0.002–0.007 s | 3 | 6,283,264 |
+
+These local Linux trials used four container CPUs, 512 MiB and a 300-read-IOPS cap. Whole-mapping advice moved substantial I/O into open. Directory-only advice also increased query bytes by 82% over the bounded checksum policy. The fixture measures a broad batch on an otherwise idle device. It does not measure contention with recovery or sparse-reader eviction.
