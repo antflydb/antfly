@@ -4199,6 +4199,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     dense_index_lifecycle_regression_step.dependOn(&run_dense_index_repair_status_tests.step);
     dense_index_lifecycle_regression_step.dependOn(&run_dense_index_repair_runtime_tests.step);
 
+    const passage_page_tests = b.addTest(.{
+        .root_module = antfly_test_mod,
+        .filters = &.{"filtered passage page projects top 100"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, passage_page_tests, "install-filtered-passage-bench", "Install the filtered passage query reproducer", "filtered-passage-bench");
+    b.step("antfly-filtered-passage-test", "Measure eight filtered dense page queries against a reopened database")
+        .dependOn(&addFilteredTestRunArtifact(b, passage_page_tests).step);
     const cold_split_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{ "replay matrix reads exact native base", "dense split matrix reads inline primary", "dense vector block physical order", "independent maintenance", "cold dense ordinal fills", "dense bulk-ingest populates primary ordinal", "dense mapping commit failure rolls back", "resident writer resumes derived embeddings", "document write progresses while vector writer waits for WAL capacity", "owner schema reconciliation yields group admission", "prepared owner schema permits a durable vector write", "dense replacement publishes a vector acknowledged", "native member bindings preserve updates deletes old readers and restart", "detached posting metadata batch survives mutations tombstones and index destruction", "adaptive reads detect cold pages", "read dispatch profiling preserves request ownership", "bounded read workers process every request once", "adaptive read cost and available work", "posting WAL restart replays repeated base and quantized patches", "partitioned posting WAL recovery preserves patch order", "immutable posting delta embeds exact centroid replacements", "native posting initial acceleration is distinct" },

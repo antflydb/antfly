@@ -18952,6 +18952,7 @@ fn searchDenseInternal(
     while (true) {
         var score_exactness = SortPlanExactness.approximate;
         var projected_source_profile = ProjectedSourceLoadProfile{};
+        defer profile.projected_document_batches +|= projected_source_profile.batch_count;
         const hbc_effective_k: u32 = if (full_candidate_window) candidate_window else score_order_k;
         // Adaptive hierarchy grouping can grow k well beyond the original
         // query page. Calibrate recall for the window actually sent to HBC on
