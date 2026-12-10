@@ -14503,6 +14503,21 @@ pub const ProvisionedTableWriteSource = struct {
         }
     };
 
+    const StartupPublication = struct {
+        source: *ProvisionedTableWriteSource,
+        table: []const u8,
+        group: u64,
+        repair: bool,
+        held: bool = false,
+
+        fn tryBegin(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(!self.held);
+            self.held = self.source.tryBeginStartupCatchUpGroupOperation(self.table, self.group, self.repair);
+            return self.held;
+        }
+    };
+
     fn catchUpKernelOwnerGroup(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -14518,10 +14533,10 @@ pub const ProvisionedTableWriteSource = struct {
             .index_repair_pending = metadata.advance_index_repairs,
         };
         self.invalidateRepairHandoffOwnerAuditBestEffort(table_name, group_id);
-        if (!self.tryBeginStartupCatchUpGroupOperation(table_name, group_id, metadata.advance_index_repairs)) {
+        var publication = StartupPublication{ .source = self, .table = table_name, .group = group_id, .repair = metadata.advance_index_repairs };
+        if (!local_source.stages_startup_reconciliation and !StartupPublication.tryBegin(&publication))
             return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
-        }
-        defer self.endGroupOperation(table_name, group_id);
+        defer if (publication.held) self.endGroupOperation(table_name, group_id);
         const publication_token = if (self.runtime_status_cache) |snapshot_cache|
             try snapshot_cache.capturePublicationToken(table_name)
         else
@@ -14530,6 +14545,7 @@ pub const ProvisionedTableWriteSource = struct {
         // candidate, but this outer group slot still excludes writers.
         // Honor both scheduling fences at durable repair page boundaries.
         var options = metadata.index_repair_options;
+        if (local_source.stages_startup_reconciliation) options.startup_publication = .{ .ptr = &publication, .try_begin = StartupPublication.tryBegin };
         var repair_yield = StartupCatchUpYield{ .source = self, .table_name = table_name, .group_id = group_id, .upstream = options.yield_check };
         // Ordinary startup inspection also checks this fence before loading
         // the descriptor and before opening the owner. A batch can arrive
@@ -14552,6 +14568,7 @@ pub const ProvisionedTableWriteSource = struct {
             // snapshot cannot retire a newly deferred attempt.
             return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
         }
+        if (!publication.held) return error.StorageKernelOwnerUnavailable;
         if (publication_token) |token| {
             if (observation.runtime_status) |status| {
                 _ = publishRuntimeStatusGroupAfterObservation(
@@ -34516,6 +34533,59 @@ test "cold serving startup inspection hands the group slot to a queued batch" {
     defer std.testing.allocator.free(retry);
     try std.testing.expectEqual(@as(usize, 1), retry.len);
     try std.testing.expectEqual(@as(u64, 7), retry[0].group_id);
+}
+
+test "cold serving document batch acknowledges during startup preparation" {
+    const Fixture = struct {
+        source: *ProvisionedTableWriteSource,
+        acknowledged: bool = false,
+
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) !?void {
+            return error.UnexpectedTopLevelBatch;
+        }
+        fn supports(_: *anyopaque) bool {
+            return true;
+        }
+        fn local(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, request: db_mod.types.BatchRequest) !?void {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 7), group);
+            try std.testing.expectEqualStrings("passages", table);
+            try std.testing.expectEqual(.write, request.sync_level);
+            f.acknowledged = true;
+            return {};
+        }
+        fn detectBlocked(ptr: *const anyopaque) !void {
+            const calls: *usize = @ptrCast(@alignCast(@constCast(ptr)));
+            calls.* += 1;
+            if (calls.* > 1) return error.DocumentWriteBlockedByStartupPreparation;
+        }
+        fn observe(ptr: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, _: ?[]const u8, _: bool, options: db_mod.types.ArtifactRepairRunOptions, _: bool) anyerror!?table_write_source.LocalStructuralReconcileObservation {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            // Keep preparation on the stack until the foreground batch returns.
+            // The cancellation probe makes an admission regression fail immediately.
+            var foreground: GroupBatch = .{ .group_id = group };
+            defer foreground.deinit(a);
+            try foreground.writes.append(a, .{ .key = "last-ack", .value = "{}" });
+            var checks: usize = 0;
+            try f.source.applyProvisionedGroupBatch(a, table, foreground, .{ .writes = foreground.writes.items, .sync_level = .write }, .{ .ptr = &checks, .check_fn = detectBlocked });
+            try std.testing.expect(f.acknowledged);
+            const publication = options.startup_publication orelse return error.MissingGroupPublicationFence;
+            try std.testing.expect(publication.try_begin(publication.ptr));
+            try std.testing.expect(!f.source.tryBeginDocumentBatch(table, group));
+            return .{ .result = .{ .state = .complete } };
+        }
+    };
+    var source = ProvisionedTableWriteSource.init("/unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    var f = Fixture{ .source = &source };
+    source.local_write_source = .{ .ptr = &f, .shares_group_owner_with_reads = true, .stages_startup_reconciliation = true, .vtable = &.{
+        .batch = Fixture.batch,
+        .batch_group_local = Fixture.local,
+        .concurrent_document_batches = Fixture.supports,
+        .reconcile_table_group_local_observed = Fixture.observe,
+    } };
+    _ = try source.catchUpKernelOwnerGroup(std.testing.allocator, 7, "passages", .{});
+    try std.testing.expect(f.acknowledged);
 }
 
 test "cold serving same group document batch proceeds during another batch's source wait" {

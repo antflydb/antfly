@@ -5108,6 +5108,9 @@ pub const RepairCapacityCheck = struct {
 };
 
 pub const ArtifactRepairRunOptions = struct {
+    /// Local control-plane fence. Providers supporting staged startup must
+    /// enter it before opening or mutating an owner. Never sent over the wire.
+    startup_publication: ?struct { ptr: *anyopaque, try_begin: *const fn (*anyopaque) bool } = null,
     /// Coordinator-only filter for already-dispatched index repair work.
     observe_index_groups: ?[]const u64 = null,
     expected_repair_groups: ?u64 = null,
