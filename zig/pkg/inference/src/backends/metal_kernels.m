@@ -13735,6 +13735,33 @@ static NSString *antfly_metal_shader_source(void) {
            // tile-codegen:begin quant_metal.dense_f16_multi_row.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            ANTFLY_MSL_ABI_DENSE_TILED(antfly_apply_linear_multi_row_tiled32_m16_f32) "\n"
            "    threadgroup float a_tile[16][32]; threadgroup float b_tile[32][32];\n"
+           "#ifdef ANTFLY_F32_PROJECTION_16X32_SIMDGROUP\n"
+           "    if (p.in_dim == 2816u && p.out_dim == 128u &&\n"
+           "        (p.rows == 896u || p.rows == 166u) && (tg.y + 1u) * 16u <= p.rows) {\n"
+           "        // Four SIMD groups each own eight columns and two eight-row tiles.\n"
+           "        const uint thread_index = uint(tid.y) * 8u + tid.x;\n"
+           "        const uint group_col = (thread_index / 32u) * 8u;\n"
+           "        const uint col = tg.x * 32u + group_col;\n"
+           "        const uint row = tg.y * 16u;\n"
+           "        for (uint i = thread_index; i < 256u; i += 128u)\n"
+           "            b_tile[i / 32u][i % 32u] = bias[tg.x * 32u + i % 32u];\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        simdgroup_float8x8 low, high;\n"
+           "        simdgroup_load(low, &b_tile[0][group_col], 32u);\n"
+           "        high = low;\n"
+           "        for (uint k = 0; k < 2816u; k += 8u) {\n"
+           "            simdgroup_float8x8 inputs, weights;\n"
+           "            simdgroup_load(weights, weight + col * 2816u + k, 2816u, ulong2(0, 0), true);\n"
+           "            simdgroup_load(inputs, input + row * 2816u + k, 2816u);\n"
+           "            simdgroup_multiply_accumulate(low, inputs, weights, low);\n"
+           "            simdgroup_load(inputs, input + (row + 8u) * 2816u + k, 2816u);\n"
+           "            simdgroup_multiply_accumulate(high, inputs, weights, high);\n"
+           "        }\n"
+           "        simdgroup_store(low, output + row * 128u + col, 128u);\n"
+           "        simdgroup_store(high, output + (row + 8u) * 128u + col, 128u);\n"
+           "        return;\n"
+           "    }\n"
+           "#endif\n"
            "    antfly_dense_tile<16u, 32u, false>(input, weight, bias, output, p, 0u, &a_tile[0][0], &b_tile[0][0], tid, tg);\n"
            "}\n"
            // tile-codegen:end quant_metal.dense_f16_multi_row.0 family
@@ -27686,6 +27713,10 @@ static id<MTLLibrary> antfly_metal_make_library(id<MTLDevice> device, BOOL preci
         if (options.mathMode != MTLMathModeSafe) return nil;
     }
     NSMutableDictionary<NSString *, NSObject *> *macros = [NSMutableDictionary dictionary];
+    if (!precise_math && antfly_metal_env_bool_default("ANTFLY_INFERENCE_METAL_F32_PROJECTION_16X32_SIMDGROUP",
+        [device.name isEqualToString:@"Apple M4 Max"])) {
+        macros[@"ANTFLY_F32_PROJECTION_16X32_SIMDGROUP"] = @1;
+    }
     if (precise_math && antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_FLASH_PAGE_BASES"))) {
         macros[@"ANTFLY_FLASH_PAGE_BASES"] = @1;
     }
