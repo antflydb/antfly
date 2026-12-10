@@ -52,7 +52,7 @@ fn enrollOwnedTestRoot(ctx: *Context, root_dir: []const u8, require_mldsa87: boo
     };
     const source = http_server.StatusSource.fromMetadataHttpService(ctx.metadata.server.svc);
     const context: local.api_operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform.time.monotonicNs() +| 15 * std.time.ns_per_s };
-    var request = try enrollment.Request.sign(identity, root.seed);
+    var approval = try enrollment.Request.sign(identity, root.seed);
     const enrollment_http = @import("../../store_root_enrollment_http.zig");
     var pq_envelope: ?std.json.Parsed(enrollment_http.Request) = null;
     defer if (pq_envelope) |*envelope| envelope.deinit();
@@ -62,19 +62,19 @@ fn enrollOwnedTestRoot(ctx: *Context, root_dir: []const u8, require_mldsa87: boo
         const encoded = try enrollment_http.encodePqEnrollmentAlloc(ctx.alloc, identity, root, pq);
         defer ctx.alloc.free(encoded);
         pq_envelope = try std.json.parseFromSlice(enrollment_http.Request, ctx.alloc, encoded, .{ .allocate = .alloc_always });
-        request = try pq_envelope.?.value.toDomain();
+        approval = try pq_envelope.?.value.toDomain();
     }
-    const response = source.systemCatalog(ctx.alloc, context, .{ .store_root_enroll = request }) catch |err| switch (err) {
+    const response = source.systemCatalog(ctx.alloc, context, .{ .store_root_enroll = approval }) catch |err| switch (err) {
         error.MetadataMutationOutcomeUnknown => null,
         else => return err,
     };
     if (response) |bytes| ctx.alloc.free(bytes);
     // Unknown admission is observed, not replayed or assumed successful.
-    const observed = try source.systemCatalog(ctx.alloc, context, .{ .store_root_enrollment_status = request.identity });
+    const observed = try source.systemCatalog(ctx.alloc, context, .{ .store_root_enrollment_status = approval.identity });
     defer ctx.alloc.free(observed);
     var confirmed = try std.json.parseFromSlice(enrollment.Identity, ctx.alloc, observed, .{});
     defer confirmed.deinit();
-    try std.testing.expectEqualDeep(request.identity, confirmed.value);
+    try std.testing.expectEqualDeep(approval.identity, confirmed.value);
 }
 
 /// Wait on the same read-only ownership proof ALTER consumes, never retry an
