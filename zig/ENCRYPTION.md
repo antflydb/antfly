@@ -3553,10 +3553,45 @@ metadata read. Each route carries the reservation, the current
 admitted owner roster, and the mounted Raft position. Before replay,
 the coordinator compares the destination key bounds with the
 authenticated archive shard at the same ordinal.
-Replay into newly admitted owners and publication based on durable
-replay receipts remain open, along with the public restore route.
-Cross-range batches, policy-aware
-mutations, search, and typed relational serving remain open.
+
+The private document replay path reads the verified ciphertext
+generation in bounded batches without staging plaintext. Each batch
+requires internal service authentication and a setting-admin grant
+bound to its request body. The restored documents receive new row
+versions under the fresh destination namespace. The receiving owner
+rechecks the hidden reservation with metadata and validates the admitted
+local range before proposing the batch through encrypted data Raft.
+It returns a receipt only after confirming durable application of the
+exact proposal.
+
+Resumable replay must commit the batch cursor and its row writes
+together in the destination range. Bind the cursor to the restore
+reservation, source shard digest, last archived key and batch digest.
+Record the next logical bundle object and row offset so recovery can
+seek to a committed boundary without decoding earlier document pages.
+After a lost response or leader change, the coordinator reads the
+durable cursor before sending more rows. The owner returns the same
+receipt for a byte-identical retry of the most recent batch and rejects
+conflicting rows at that cursor. An older retry must reconcile with the
+current cursor. Metadata publication requires a completed receipt for
+each archived range, including empty ranges.
+
+The existing restore-staging import transaction already commits the
+row effects, original row versions and expiration timestamps, and an
+expected-to-next progress transition together. Native encrypted range
+replay can reuse that transaction once its restore scope binds the
+verified archive shard and exact admitted destination. Preserve the
+archived row versions when enabling resumable restore.
+Before the first import command, verify the scope against the
+destination's empty primary and canonical schema digest. The ordered
+owner can then apply the scope and subsequent pages without fetching
+metadata during Raft replay. Compute the page's logical digest from
+the admitted rows and verify completion against the pinned archive
+before collecting a publication receipt.
+
+Resumable replay, completed range receipts, metadata publication and
+the public restore route remain open. Cross-range batches, policy-aware
+mutations, search and typed relational serving also remain open.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same

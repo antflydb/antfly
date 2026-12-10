@@ -2006,6 +2006,11 @@ pub const AntflyApiHandler = struct {
             try server.postResponseStreaming(internal_routes.native_primary_backup, httpx.Handler.bind(self, internalNativeBackup))
         else
             try server.post(internal_routes.native_primary_backup, httpx.Handler.bind(self, internalNativeBackup));
+        const replay = @import("native_restore_replay.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(replay.path, replay.max_request_bytes, httpx.Handler.bind(self, internalNativeRestoreReplay))
+        else
+            try server.post(replay.path, httpx.Handler.bind(self, internalNativeRestoreReplay));
         const prepare_limit = @import("../metadata/native_primary_readiness.zig").max_prepare_request_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.native_primary_prepare, prepare_limit, httpx.Handler.bind(self, internalNativePrimaryPrepare))
@@ -5123,6 +5128,46 @@ pub const AntflyApiHandler = struct {
         }
         try writer.close();
         return ctx.response.build();
+    }
+
+    fn internalNativeRestoreReplay(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const replay = @import("native_restore_replay.zig");
+        const authority = @import("../system_catalog/setting_authority.zig");
+        const wire = metadata_http_routes.Routes;
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+        try ctx.setHeader("Cache-Control", "no-store");
+        @import("../request_deadline.zig").tighten(ctx, replay.timeout_ms);
+        const port = self.api_server.cfg.native_restore_replay orelse return textResponse(ctx, 503, "native restore replay unavailable");
+        const keys = self.api_server.cfg.effectiveSettingAuthority() orelse return textResponse(ctx, 403, "restore authority unavailable");
+        const grant = ctx.header(authority.header_name) orelse return textResponse(ctx, 403, "restore authority grant required");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "native restore replay request required");
+        if (body.len > replay.max_request_bytes) return textResponse(ctx, 413, "native restore replay request exceeds byte limit");
+        authority.verify(keys.secret, keys.issuer, .admin, body, @intCast(@divFloor(self.api_server.internalAuthRealtimeNs(), std.time.ns_per_s)), grant) catch
+            return textResponse(ctx, 403, "invalid restore authority grant");
+        var parsed = std.json.parseFromSlice(replay.Request, ctx.allocator, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid native restore replay request"),
+        };
+        defer parsed.deinit();
+        parsed.value.validate() catch return textResponse(ctx, 400, "invalid native restore replay request");
+        try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
+        const receipt = port.apply(ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| {
+            if (err == error.RaftBatchWriteOutcomeUnknown or err == error.RuntimeBoundaryFailure)
+                return textResponse(ctx, 504, "native restore replay outcome unknown");
+            try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_not_proposed);
+            return switch (err) {
+                error.StorageOwnerAdmissionPending, error.MetadataUnavailable => textResponse(ctx, 503, @errorName(err)),
+                else => managedPointFailure(ctx, err),
+            };
+        };
+        var reply = try ctx.json(receipt);
+        errdefer reply.deinit();
+        try reply.headers.set(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_committed);
+        return reply;
     }
 
     fn internalNativePointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -30975,6 +31020,78 @@ test "native primary point write separates preproposal failure from ambiguous an
         }
     }
     try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+}
+
+test "native restore replay requires a service credential and a body-bound admin grant" {
+    const a = std.testing.allocator;
+    const replay = @import("native_restore_replay.zig");
+    const point = @import("native_point_operations.zig");
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const wire = metadata_http_routes.Routes;
+    const Fixture = struct {
+        calls: usize = 0,
+
+        fn apply(ptr: *anyopaque, _: std.mem.Allocator, request: replay.Request, _: operation_contract.RequestContext) !point.WriteReceipt {
+            const fixture: *@This() = @ptrCast(@alignCast(ptr));
+            fixture.calls += 1;
+            try std.testing.expectEqual(@as(u64, 7), request.expected.request.table_id);
+            try std.testing.expectEqualStrings("{}", request.rows[0].json);
+            return .{ .term = 2, .index = 6 };
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    const issuer = "native-restore-service";
+    const admin_secret = "abcdef0123456789abcdef0123456789";
+    const admin_issuer = "native-restore-authority";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = issuer,
+        .setting_authority_secret = admin_secret,
+        .setting_authority_issuer = admin_issuer,
+        .native_restore_replay = .{ .ptr = &fixture, .apply_fn = Fixture.apply },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const now: i64 = @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s));
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = issuer }, now);
+    defer a.free(token);
+    const body = try std.json.Stringify.valueAlloc(a, replay.Request{
+        .expected = .{
+            .request = .{ .table_id = 7, .ordinal = 0, .source = .{ .table_id = 5, .manifest_sha256 = @splat(1) } },
+            .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
+            .reservation = @splat(2),
+            .transition_generation = 1,
+            .group_id = 31,
+            .range_id = 9,
+            .plan = @splat(3),
+        },
+        .rows = &.{.{ .key = "a", .json = "{}" }},
+    }, .{});
+    defer a.free(body);
+    const grant = try authority.sign(a, admin_secret, admin_issuer, .admin, body, now);
+    defer a.free(grant);
+    const modified = try std.mem.concat(a, u8, &.{ body, "\n" });
+    defer a.free(modified);
+    for ([_]u16{ 401, 403, 403, 200 }, 0..) |code, i| {
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ replay.path);
+        defer request.deinit();
+        request.body = if (i == 2) modified else body;
+        if (i != 0) try request.headers.set(internal_service_auth.header_name, token);
+        if (i != 1) try request.headers.set(authority.header_name, grant);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var reply = try handler.internalNativeRestoreReplay(&ctx);
+        defer reply.deinit();
+        try std.testing.expectEqual(code, reply.status.code);
+        if (code == 200) {
+            try std.testing.expectEqualStrings(wire.raft_mutation_outcome_committed, reply.headers.get(wire.raft_mutation_outcome_header).?);
+            const receipt = try std.json.parseFromSlice(point.WriteReceipt, a, reply.body.?, .{});
+            defer receipt.deinit();
+            try std.testing.expectEqual(point.WriteReceipt{ .term = 2, .index = 6 }, receipt.value);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }
 
 test "managed cohort attestation requires a service credential" {

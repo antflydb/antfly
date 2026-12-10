@@ -1800,6 +1800,7 @@ pub const ApiHttpServerConfig = struct {
     managed_point_read: ?@import("managed_point_operations.zig").Port = null,
     native_point_read: ?@import("native_point_operations.zig").Port = null,
     native_point_write: ?@import("native_point_operations.zig").WritePort = null,
+    native_restore_replay: ?@import("native_restore_replay.zig").Port = null,
     native_backup: ?@import("native_backup_transfer.zig").Port = null,
     managed_point_write: ?@import("managed_point_operations.zig").WritePort = null,
     native_history_grant: ?@import("history_grant_operations.zig").Port = null,
@@ -6026,6 +6027,52 @@ pub const ApiHttpServer = struct {
         errdefer route.deinit();
         try prepared.validateDestinationRange(lookup, route.value);
         return route;
+    }
+
+    /// Replay one verified shard into its hidden Raft range. This returns
+    /// data write receipts, leaving table publication under metadata control.
+    pub fn replayNativeBackupDestinationRange(self: *ApiHttpServer, alloc: std.mem.Allocator, prepared: *const @import("native_backup_recovery.zig").Prepared, table_id: u64, ordinal: u32, shard_keyring: []const u8, request: api_operation.RequestContext) !@import("native_restore_replay.zig").Progress {
+        const replay = @import("native_restore_replay.zig");
+        const Client = @import("native_point_client.zig").Client;
+        const birth = @import("../metadata/native_primary_birth.zig");
+        if (!request.setting_admin) return error.Forbidden;
+        const context = try self.boundedBackupRequest(request);
+        const authority = self.cfg.effectiveSettingAuthority() orelse return error.SettingAuthorityUnavailable;
+        const client: Client = .{
+            .executor = self.cfg.session_executor orelse return error.HttpExecutorUnavailable,
+            .secret = self.cfg.internal_service_secret orelse return error.SettingAuthorityUnavailable,
+            .issuer = self.cfg.internal_service_issuer orelse return error.SettingAuthorityUnavailable,
+        };
+        var route = try self.resolveNativeBackupDestinationRange(alloc, prepared, table_id, ordinal, context);
+        defer route.deinit();
+        const Sink = struct {
+            alloc: std.mem.Allocator,
+            client: Client,
+            options: Client.WriteOptions,
+            route: birth.RestoreRoute,
+            context: api_operation.RequestContext,
+            progress: replay.Progress = .{},
+
+            pub fn write(state: *@This(), rows: []const replay.Put) !void {
+                const batch: replay.Request = .{ .expected = state.route.binding(), .rows = rows };
+                state.progress.last = try state.client.writeToOwners(state.alloc, state.route.endpoints, state.route.mounted, state.options, batch, state.context);
+                state.progress.rows += rows.len;
+            }
+        };
+        var sink: Sink = .{
+            .alloc = alloc,
+            .client = client,
+            .options = .{
+                .path = replay.path,
+                .max_bytes = replay.max_request_bytes,
+                .timeout_ms = replay.timeout_ms,
+                .authority = .{ .secret = authority.secret, .issuer = authority.issuer },
+            },
+            .route = route.value,
+            .context = context,
+        };
+        try prepared.visitReplayBatches(alloc, ordinal, shard_keyring, context, &sink);
+        return sink.progress;
     }
 
     pub fn joinContext(self: *ApiHttpServer) distributed_join.JoinContext {
@@ -71697,15 +71744,20 @@ test "native backup repository publishes only complete current encrypted capture
     const repository = @import("../storage/backup_repository.zig");
     const local = @import("antfly_local_sources");
     const http = @import("../raft/transport/http_common.zig");
+    const replay = @import("native_restore_replay.zig");
+    const setting_authority = @import("../system_catalog/setting_authority.zig");
     const Fixture = struct {
         plan_reads: usize = 0,
         streams: usize = 0,
+        replay_writes: usize = 0,
         restore_manifest: ?[32]u8 = null,
         wrong_restore_bounds: bool = false,
         change: bool = false,
         truncate: bool = false,
         wrong_range: bool = false,
         keyring_path: []const u8,
+        const grant_secret = "abcdef0123456789abcdef0123456789";
+        const grant_issuer = "native-repository-admin";
         const plan: birth.BackupPlan = .{
             .authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') },
             .publication = .{ .table_id = 7, .transition_generation = 0, .reservation = @splat(1), .mount_plan = @splat(2) },
@@ -71797,6 +71849,12 @@ test "native backup repository publishes only complete current encrypted capture
             const key = try local.storage_internal_keys.documentKeyAlloc(alloc, doc_key);
             defer alloc.free(key);
             try db.put(key, "{}");
+            const timestamp_key = try local.storage_internal_keys.ttlKeyAlloc(alloc, doc_key);
+            defer alloc.free(timestamp_key);
+            var timestamp: [24]u8 = undefined;
+            std.mem.writeInt(u64, timestamp[0..8], 4, .little);
+            std.mem.writeInt(i128, timestamp[8..24], 5, .little);
+            try db.put(timestamp_key, &timestamp);
             var output = std.Io.Writer.Allocating.init(alloc);
             defer output.deinit();
             var ring: local.common_secret_keyring.Keyring = .{ .alloc = alloc, .io = io, .path = self.keyring_path };
@@ -71828,8 +71886,32 @@ test "native backup repository publishes only complete current encrypted capture
             try writer.flush();
             return true;
         }
-        fn buffered(_: *anyopaque, _: std.mem.Allocator, _: http.HttpRequest) !http.HttpResponse {
-            return error.TestUnexpectedResult;
+        fn buffered(ptr: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const wire = @import("../metadata/http_routes.zig").Routes;
+            try std.testing.expectEqual(.POST, request.method);
+            try std.testing.expectEqualStrings("https://store.test" ++ replay.path, request.uri);
+            try std.testing.expect(request.header(@import("internal_service_auth.zig").header_name) != null);
+            const grant = request.header(setting_authority.header_name) orelse return error.TestUnexpectedResult;
+            const now = std.Io.Clock.real.now(io).nanoseconds;
+            try setting_authority.verify(grant_secret, grant_issuer, .admin, request.body, @intCast(@divFloor(now, std.time.ns_per_s)), grant);
+            const parsed = try std.json.parseFromSlice(replay.Request, alloc, request.body, .{});
+            defer parsed.deinit();
+            try parsed.value.validate();
+            try std.testing.expectEqual(self.restore_manifest.?, parsed.value.expected.request.source.manifest_sha256);
+            try std.testing.expectEqual(@as(u64, 20), parsed.value.expected.group_id);
+            try std.testing.expectEqual(@as(usize, 1), parsed.value.rows.len);
+            try std.testing.expectEqualStrings("01", parsed.value.rows[0].key);
+            try std.testing.expectEqualStrings("{}", parsed.value.rows[0].json);
+            const body = try alloc.dupe(u8, "{\"term\":2,\"index\":15}");
+            errdefer alloc.free(body);
+            const headers = try alloc.alloc(http.Header, 1);
+            errdefer alloc.free(headers);
+            const name = try alloc.dupe(u8, wire.raft_mutation_outcome_header);
+            errdefer alloc.free(name);
+            headers[0] = .{ .name = name, .value = try alloc.dupe(u8, wire.raft_mutation_outcome_committed) };
+            self.replay_writes += 1;
+            return .{ .status = 200, .headers = headers, .body = body };
         }
         fn publicBackup(server: *ApiHttpServer, uri: []const u8, body: []const u8) !u16 {
             var handler: @import("httpx_handler.zig").AntflyApiHandler = .{ .api_server = server };
@@ -71862,6 +71944,8 @@ test "native backup repository publishes only complete current encrypted capture
     var server = ApiHttpServer.init(a, .{
         .internal_service_secret = "0123456789abcdef0123456789abcdef",
         .internal_service_issuer = "native-repository-test",
+        .setting_authority_secret = Fixture.grant_secret,
+        .setting_authority_issuer = Fixture.grant_issuer,
         .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.buffered, .execute_stream = Fixture.stream } },
         .imported_runtime_io = .{ .api_network = io, .api_filesystem = io },
         .backup_staging_root = root,
@@ -71929,8 +72013,25 @@ test "native backup repository publishes only complete current encrypted capture
         var route = try server.resolveNativeBackupDestinationRange(a, &recovered, 8, 0, .{ .setting_admin = true });
         defer route.deinit();
         try std.testing.expectEqual(@as(u64, 20), route.value.range.group_id);
+        try std.testing.expectError(error.Forbidden, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{}));
+        const progress = try server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{ .setting_admin = true });
+        try std.testing.expectEqual(@as(u64, 1), progress.rows);
+        try std.testing.expectEqual(@as(u64, 15), progress.last.?.index);
         fixture.wrong_restore_bounds = true;
         try std.testing.expectError(error.CatalogGenerationChanged, server.resolveNativeBackupDestinationRange(a, &recovered, 8, 0, .{ .setting_admin = true }));
+        try std.testing.expectError(error.CatalogGenerationChanged, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{ .setting_admin = true }));
+        fixture.wrong_restore_bounds = false;
+        const shard = recovered.shards[0];
+        {
+            const file = try std.Io.Dir.openFileAbsolute(io, shard.ciphertext_path, .{ .mode = .read_write });
+            defer file.close(io);
+            const end = shard.receipt.artifact_size_bytes - 1;
+            var last: [1]u8 = undefined;
+            try std.testing.expectEqual(1, try file.readPositionalAll(io, &last, end));
+            try file.writePositionalAll(io, &.{last[0] ^ 1}, end);
+        }
+        try std.testing.expectError(error.InvalidEncryptedBackup, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{ .setting_admin = true }));
+        try std.testing.expectEqual(@as(usize, 1), fixture.replay_writes);
     }
     fixture = .{ .keyring_path = keyring_path, .wrong_range = true };
     _ = try server.publishNativeBackupToRepository("accounts", "wrong-range", &location, keyring_path, .{});

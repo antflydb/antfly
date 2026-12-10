@@ -1458,11 +1458,22 @@ pub const Replica = struct {
     pub const NativeDocument = @import("../api/native_point_operations.zig").Row;
 
     pub fn requireNativeDocumentRange(self: *const Replica, route: native_birth.PointRoute, table: []const u8) !void {
+        try self.requireNativeDocumentPlacement(route.authority, route.publication.table_id, route.group_id, route.range_id, route.plan, table);
+    }
+
+    pub fn requireNativeRestoreRange(self: *const Replica, route: native_birth.RestoreRoute) !void {
+        try self.requireNativeDocumentPlacement(route.authority, route.request.table_id, route.range.group_id, route.range.range_id, route.range.plan, route.table);
+        const bounds = self.native_writer.?.bounds;
+        if (!std.mem.eql(u8, bounds.start, route.range.start_key) or !std.mem.eql(u8, bounds.end, route.range.end_key orelse ""))
+            return error.CatalogGenerationChanged;
+    }
+
+    fn requireNativeDocumentPlacement(self: *const Replica, authority: Authority, table_id: u64, group_id: u64, range_id: u64, plan: native_readiness.Digest, table: []const u8) !void {
         const writer = if (self.native_writer) |*value| value else return error.StorageOwnerAdmissionPending;
         const placement = self.placement;
-        if (!std.meta.eql(placement.authority, route.authority) or placement.namespace.table_id != route.publication.table_id or
-            placement.record.group_id != route.group_id or placement.namespace.range_id != route.range_id or
-            !std.mem.eql(u8, writer.table, table) or !std.crypto.timing_safe.eql(native_readiness.Digest, writer.plan.digest, route.plan))
+        if (!std.meta.eql(placement.authority, authority) or placement.namespace.table_id != table_id or
+            placement.record.group_id != group_id or placement.namespace.range_id != range_id or
+            !std.mem.eql(u8, writer.table, table) or !std.crypto.timing_safe.eql(native_readiness.Digest, writer.plan.digest, plan))
             return error.CatalogGenerationChanged;
         if (writer.schema.storage_mode != .document) return error.UnsupportedOperation;
     }
@@ -1511,9 +1522,18 @@ pub const Replica = struct {
     }
 
     pub fn validateNativeDocumentBatch(self: *const Replica, a: std.mem.Allocator, route: native_birth.PointRoute, table: []const u8, request: local.storage_db_types.BatchRequest) !void {
-        const writer = if (self.native_writer) |*value| value else return error.StorageOwnerAdmissionPending;
+        try self.requireNativeDocumentRange(route, table);
+        try validateNativeDocumentKeys(&self.native_writer.?, a, request);
+    }
+
+    pub fn validateNativeRestoreBatch(self: *const Replica, a: std.mem.Allocator, route: native_birth.RestoreRoute, request: local.storage_db_types.BatchRequest) !void {
+        try self.requireNativeRestoreRange(route);
+        try validateNativeDocumentKeys(&self.native_writer.?, a, request);
+    }
+
+    fn validateNativeDocumentKeys(writer: *const NativeWriter, a: std.mem.Allocator, request: local.storage_db_types.BatchRequest) !void {
         for (request.writes) |write| {
-            try self.requireNativeDocumentPoint(route, table, write.key);
+            if (!writer.bounds.contains(write.key) or !std.unicode.utf8ValidateSlice(write.key)) return error.InvalidCatalogMutation;
             try validateNativeWriteKey(write.key);
             // Raw derived values have their own admission and publication
             // controls. Unconditional row writes cannot populate them.
@@ -1528,7 +1548,7 @@ pub const Replica = struct {
             }
         }
         for (request.deletes) |key| {
-            try self.requireNativeDocumentPoint(route, table, key);
+            if (!writer.bounds.contains(key) or !std.unicode.utf8ValidateSlice(key)) return error.InvalidCatalogMutation;
             try validateNativeWriteKey(key);
         }
         local.api_local_tables.validateWritesAgainstTableSchema(a, writer.schema, request.writes) catch |err| switch (err) {
@@ -3462,6 +3482,23 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         const untrusted = try host.replica.encodeNativeProposal(a, req);
         defer a.free(untrusted);
         try std.testing.expectError(error.Forbidden, host.raft.host.propose(31, untrusted));
+        const restore_route: native_birth.RestoreRoute = .{
+            .request = .{ .source = .{ .table_id = 2, .manifest_sha256 = @splat(5) }, .table_id = 7, .ordinal = 0 },
+            .authority = authority,
+            .reservation = @splat(6),
+            .transition_generation = 1,
+            .table = "accounts",
+            .range = .{ .group_id = 31, .range_id = 9, .start_key = "", .end_key = null, .plan = plan.digest },
+            .mounted = .{ .leader_id = 4, .term = 1, .index = 1 },
+            .endpoints = &.{},
+        };
+        try host.replica.validateNativeRestoreBatch(a, restore_route, req);
+        var stale = restore_route;
+        stale.range.end_key = "z";
+        try std.testing.expectError(error.CatalogGenerationChanged, host.replica.validateNativeRestoreBatch(a, stale, req));
+        stale = restore_route;
+        stale.request.table_id += 1;
+        try std.testing.expectError(error.CatalogGenerationChanged, host.replica.validateNativeRestoreBatch(a, stale, req));
         var accepted: ?u64 = null;
         try host.proposeNativeBatch(req, &accepted, null);
         index = accepted orelse return error.TestUnexpectedResult;

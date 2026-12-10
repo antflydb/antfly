@@ -16,6 +16,7 @@
 const std = @import("std");
 const transfer = @import("native_backup_transfer.zig");
 const native = @import("native_backup_repository.zig");
+const replay = @import("native_restore_replay.zig");
 const repository = @import("../storage/backup_repository.zig");
 const birth = @import("../metadata/native_primary_birth.zig");
 const local = @import("antfly_local_sources");
@@ -95,12 +96,83 @@ pub const Prepared = struct {
         } else if (route.range.end_key != null) return error.CatalogGenerationChanged;
     }
 
+    /// Read only the verified shard generation. Plaintext is borrowed from
+    /// the authenticated block and erased before moving to the next block.
+    pub fn visitReplayBatches(self: *const Prepared, alloc: Allocator, ordinal: u32, shard_keyring: []const u8, context: Context, sink: anytype) !void {
+        if (ordinal >= self.shards.len) return error.InvalidBackupRequest;
+        try context.ensureActive();
+        const shard = self.shards[ordinal];
+        const file = try std.Io.Dir.openFileAbsolute(self.io, shard.ciphertext_path, .{ .follow_symlinks = false });
+        defer file.close(self.io);
+        if (!try file.tryLock(self.io, .shared)) return error.WriterLocked;
+        defer file.unlock(self.io);
+        var keyring: local.common_secret_keyring.Keyring = .{ .alloc = alloc, .io = self.io, .path = shard_keyring };
+        var view = try afe.IndexedFile.initUnderSharedLock(alloc, self.io, file, keyring.provider(), shard.receipt.artifact_size_bytes, max_portable_bytes, context.cancellation);
+        defer view.deinit();
+        try requireReplayCiphertext(self.io, file, shard.receipt, context);
+        const Visitor = struct {
+            alloc: Allocator,
+            context: Context,
+            writer: @TypeOf(sink),
+
+            fn visit(state: @This(), payload: []const u8) anyerror!void {
+                try state.context.ensureActive();
+                const rows = try codec.decodeDocumentBatchBorrowed(state.alloc, payload);
+                defer state.alloc.free(rows);
+                var batch: [replay.max_rows]replay.Put = undefined;
+                var count: usize = 0;
+                var bytes: usize = 0;
+                for (rows) |row| {
+                    try requireReplayableDocument(row);
+                    const size = row.key.len + row.value.len;
+                    if (count == batch.len or (count != 0 and bytes + size > 512 * 1024)) {
+                        try state.writer.write(batch[0..count]);
+                        count = 0;
+                        bytes = 0;
+                    }
+                    batch[count] = .{ .key = row.key, .json = row.value };
+                    count += 1;
+                    bytes += size;
+                }
+                if (count != 0) try state.writer.write(batch[0..count]);
+            }
+        };
+        try portable.visitVerifiedEncryptedPortableDocuments(alloc, &view, context.cancellation, Visitor{ .alloc = alloc, .context = context, .writer = sink }, Visitor.visit);
+        try context.ensureActive();
+    }
+
     pub fn deinit(self: *Prepared) void {
         transfer.removeScratch(self.io, self.directory);
         self.arena.deinit();
         self.* = undefined;
     }
 };
+
+fn requireReplayCiphertext(io: std.Io, file: std.Io.File, receipt: birth.BackupReceipt, context: Context) !void {
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.size != receipt.artifact_size_bytes) return error.BackupArtifactIntegrityMismatch;
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    var buffer: [64 * 1024]u8 = undefined;
+    var position: u64 = 0;
+    while (position < receipt.artifact_size_bytes) {
+        try context.ensureActive();
+        const count: usize = @intCast(@min(buffer.len, receipt.artifact_size_bytes - position));
+        if (try file.readPositionalAll(io, buffer[0..count], position) != count)
+            return error.BackupArtifactIntegrityMismatch;
+        digest.update(buffer[0..count]);
+        position += count;
+    }
+    if (!std.mem.eql(u8, &digest.finalResult(), &receipt.artifact_sha256))
+        return error.BackupArtifactIntegrityMismatch;
+}
+
+fn requireReplayableDocument(row: codec.DocumentEntry) !void {
+    // The reserved native document schema has no TTL. This logical copy
+    // writes new row versions in the destination namespace. Source sidecars
+    // are valid archive metadata even for a table without expiration.
+    if (row.value_flags & ~codec.doc_value_flag_ttl_source != 0)
+        return error.UnsupportedBackupFormat;
+}
 
 pub fn prepare(alloc: Allocator, io: std.Io, backend: repository.Backend, staging_root: []const u8, backup_id: []const u8, keyrings: Keyrings, context: Context) !Prepared {
     try context.ensureActive();
@@ -278,6 +350,7 @@ const ShardVerifier = struct {
                 const rows = try codec.decodeDocumentBatchBorrowed(self.alloc, bytes);
                 defer self.alloc.free(rows);
                 for (rows) |row| {
+                    try requireReplayableDocument(row);
                     if (std.mem.lessThan(u8, row.key, self.range.start_key) or
                         (self.range.end_key != null and !std.mem.lessThan(u8, row.key, self.range.end_key.?)))
                         return error.BackupIntegrityFailure;

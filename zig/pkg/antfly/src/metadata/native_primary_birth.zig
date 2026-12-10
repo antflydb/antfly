@@ -74,6 +74,28 @@ pub const RestoreRoute = struct {
     endpoints: []const PointRoute.Endpoint,
 
     pub const max_encoded_bytes = PointRoute.max_encoded_bytes + 1024;
+
+    pub const Binding = struct {
+        request: RestoreRouteRequest,
+        authority: primary_placement.Authority,
+        reservation: readiness.Digest,
+        transition_generation: u64,
+        group_id: u64,
+        range_id: u64,
+        plan: readiness.Digest,
+    };
+
+    pub fn binding(self: RestoreRoute) Binding {
+        return .{
+            .request = self.request,
+            .authority = self.authority,
+            .reservation = self.reservation,
+            .transition_generation = self.transition_generation,
+            .group_id = self.range.group_id,
+            .range_id = self.range.range_id,
+            .plan = self.range.plan,
+        };
+    }
 };
 
 pub const Reserve = struct {

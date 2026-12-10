@@ -58,6 +58,29 @@ def _binary_hex(value: str | list[int]) -> str:
     return (value.encode() if isinstance(value, str) else bytes(value)).hex()
 
 
+def _setting_admin_headers(body: bytes) -> dict[str, str]:
+    expires = int(time.time()) + 60
+    key = hmac.digest(
+        os.environ["ANTFLY_SETTING_AUTHORITY_SECRET"].encode(),
+        b"antfly/sql-setting-authority/key/v1",
+        "sha256",
+    )
+    mac = hmac.digest(
+        key,
+        b"sql-setting-catalog-v1"
+        + os.environ["ANTFLY_SETTING_AUTHORITY_ISSUER"].encode()
+        + b"\0admin"
+        + struct.pack("<q", expires)
+        + hashlib.sha256(body).digest(),
+        "sha256",
+    ).hex()
+    return {
+        **internal_service_headers(),
+        "Content-Type": "application/json",
+        "x-antfly-setting-grant": f"v1:{expires}:{mac}",
+    }
+
+
 def _write_keyring(path: Path) -> None:
     pending = path.with_suffix(".tmp")
     pending.touch(mode=0o600, exist_ok=False)
@@ -343,29 +366,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         if leader is None:
             return None
         body = json.dumps(call).encode()
-        expires = int(time.time()) + 60
-        key = hmac.digest(
-            os.environ["ANTFLY_SETTING_AUTHORITY_SECRET"].encode(),
-            b"antfly/sql-setting-authority/key/v1",
-            "sha256",
-        )
-        mac = hmac.digest(
-            key,
-            b"sql-setting-catalog-v1"
-            + os.environ["ANTFLY_SETTING_AUTHORITY_ISSUER"].encode()
-            + b"\0admin"
-            + struct.pack("<q", expires)
-            + hashlib.sha256(body).digest(),
-            "sha256",
-        ).hex()
         try:
             response = requests.post(
                 self.metadata_admin_urls[leader - 1] + "/internal/v1/system-catalog",
                 data=body,
                 headers={
-                    **internal_service_headers(),
-                    "Content-Type": "application/json",
-                    "x-antfly-setting-grant": f"v1:{expires}:{mac}",
+                    **_setting_admin_headers(body),
                     "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
                     "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
                     "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
@@ -1307,7 +1313,155 @@ def test_native_encrypted_document_lifecycle(managed_enrollment_cluster):
             lambda: not any(cluster.root.rglob(".native-backup-*")),
             timeout_s=5,
         ), cluster.debug_logs()
+
+        restore_name = name + "_restored"
+        restore_policy = secrets.token_hex(16)
+        _write_keyring(cluster.primary_keyrings / f"{restore_policy}.json")
+        data_ref = json.loads((repository / "refs" / "data").read_bytes())
+        source = {
+            "table_id": int(original["table_id"]),
+            "manifest_sha256": list(bytes.fromhex(data_ref["manifest_sha256"])),
+        }
+
+        def prepare_restore():
+            status = cluster.catalog_read(
+                {
+                    "prepare_native_primary_create": {
+                        "name": restore_name,
+                        "definition": {
+                            "storage": {"primary_key_policy_id": restore_policy},
+                            "num_shards": 1,
+                        },
+                        "protect_public_name": True,
+                        "restore_source": source,
+                    }
+                }
+            )
+            if status is None or status["pending_groups"] or status["plan"] is None:
+                return None
+            return status
+
+        restored = wait_until(prepare_restore, timeout_s=60)
+        assert restored is not None, cluster.debug_logs()
+        target_id = restored["table_id"]
+        assert int(target_id) != int(original["table_id"])
+        lookup = {"table_id": target_id, "ordinal": 0, "source": source}
+
+        def mounted_restore_route():
+            cluster.catalog_read({"prepare_native_primary_mounts": target_id})
+            return cluster.catalog_read({"native_primary_restore_route": lookup})
+
+        route = wait_until(mounted_restore_route, timeout_s=60)
+        assert route is not None, cluster.debug_logs()
+        assert len(route["endpoints"]) == 3
+        assert all(owner["api_url"] for owner in route["endpoints"])
+
+        def send_replay(route, *, grant=True, stale=False):
+            expected = {
+                "request": route["request"],
+                "authority": route["authority"],
+                "reservation": route["reservation"],
+                "transition_generation": route["transition_generation"],
+                "group_id": route["range"]["group_id"],
+                "range_id": int(route["range"]["range_id"]) + int(stale),
+                "plan": route["range"]["plan"],
+            }
+            body = json.dumps(
+                {
+                    "expected": expected,
+                    "rows": [
+                        {
+                            "key": "account",
+                            "json": json.dumps({"secret": private_value}),
+                        }
+                    ],
+                }
+            ).encode()
+            leader = route["mounted"]["leader_id"]
+            endpoint = next(
+                item["api_url"]
+                for item in route["endpoints"]
+                if item["target"]["node_id"] == leader and item["api_url"]
+            )
+            headers = _setting_admin_headers(body)
+            if not grant:
+                del headers["x-antfly-setting-grant"]
+            return requests.post(
+                endpoint.rstrip("/") + "/internal/v1/native-primary/restore-replay-v1",
+                data=body,
+                headers=headers,
+                timeout=12,
+            )
+
+        assert send_replay(route, grant=False).status_code == 403
+        stale = send_replay(route, stale=True)
+        assert stale.status_code == 409, stale.text
+        assert stale.headers["X-Antfly-Raft-Mutation-Outcome"] == "not-proposed-v1"
+
+        def replay_once():
+            current = cluster.catalog_read({"native_primary_restore_route": lookup})
+            if current is None:
+                return None
+            response = send_replay(current)
+            outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
+            if response.status_code == 503 and outcome == "not-proposed-v1":
+                return None
+            assert response.status_code == 200, (response.text, cluster.debug_logs())
+            assert outcome == "committed-v1"
+            receipt = response.json()
+            assert receipt["term"] >= current["mounted"]["term"]
+            assert receipt["index"] > current["mounted"]["index"]
+            return receipt
+
+        replay_receipt = wait_until(replay_once, timeout_s=40)
+        assert replay_receipt is not None, cluster.debug_logs()
+        restore_url = table.removesuffix(name) + restore_name
+        response = session.get(restore_url + "/documents/account", timeout=8)
+        assert response.status_code == 404, response.text
+        for path in replica_dirs(route["range"]["group_id"]):
+            assert path.is_dir(), path
+            assert_no_cleartext(path, [private_value.encode()])
+
         cluster.cold_restart_data_voters()
+
+        def durable_after_restart(owner):
+            target = owner["target"]
+            try:
+                proof = requests.post(
+                    owner["api_url"].rstrip("/")
+                    + "/internal/v1/native-primary/mount-proof-v1",
+                    json={
+                        "placement": {
+                            "data_group": route["range"]["group_id"],
+                            "node_id": target["node_id"],
+                            "store_id": target["store_id"],
+                            "plan": route["range"]["plan"],
+                        },
+                        "nonce": list(secrets.token_bytes(32)),
+                    },
+                    headers=internal_service_headers(),
+                    timeout=5,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                return None
+            if proof.status_code == 503:
+                return None
+            proof.raise_for_status()
+            position = proof.json()["position"]
+            if (
+                position["index"] >= replay_receipt["index"]
+                and position["term"] >= replay_receipt["term"]
+            ):
+                return position
+            return None
+
+        for owner in route["endpoints"]:
+            assert wait_until(lambda: durable_after_restart(owner), timeout_s=40), (
+                owner["target"],
+                replay_receipt,
+                cluster.debug_logs(),
+            )
+
         assert wait_until(read, timeout_s=45) == {"secret": private_value}, (
             last_read,
             cluster.catalog_read({"native_primary_writer_cut": int(old_group)}),
