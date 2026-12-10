@@ -27,7 +27,8 @@ make tla-clean                      # remove generated configs and TLC state
 # Live trace validation (needs traces from a -Dwith_tla=true build)
 make tla-trace-raft TRACE_FILES="/tmp/traces/raft/*.ndjson"
 make tla-trace-txn  TRACE_FILES="/tmp/traces/txn/*.ndjson"
-# Replay NDJSON through any Trace* module, without filtering or segmentation
+# Replay NDJSON through any Trace* module that has a .cfgs file, without filtering
+# or segmentation (Traceetcdraft keeps a plain .cfg; use tla-trace-raft for it)
 make tla-trace TRACE_MODEL=TraceAntflyTransaction TRACE_FILES=segment.ndjson
 ```
 
@@ -256,8 +257,8 @@ make tla-trace-txn TRACE_FILES="/tmp/traces/txn/*.ndjson"
 key-connected transaction components whose whole lifecycle fits the model. A
 multi-shard or recovery lifecycle cannot be dropped alone, because its intents
 or writes could explain another transaction's observed conflict, so its whole
-component is dropped. Live traces therefore cover single-shard OCC and
-resolution, not recovery or cleanup. `scripts/tla-segment-txn-trace.py` then
+component is dropped. Live traces therefore cover single-shard OCC,
+resolution, and record cleanup after resolution, not recovery. `scripts/tla-segment-txn-trace.py` then
 splits the result into bounded segments.
 
 `scripts/ci/zig-tla-verify.sh` runs both pipelines in CI and keeps the traces,
