@@ -262,6 +262,10 @@ pub fn sgemmFewRowsColumns(m: usize, n_start: usize, n_end: usize, n: usize, k: 
     }
 }
 
+/// Rows of B ahead that `fewRowsColumns` prefetches: 1.14-1.29x at 1-8 rows
+/// over 1024 columns on 4 cores; 16 rows gained less (cpu-gemm-vs-openblas.md).
+const few_rows_prefetch_rows = 8;
+
 fn fewRowsColumns(comptime R: usize, i: usize, n_start: usize, n_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const f32, c_out: []f32) void {
     const V = vec_len;
     const Vec = @Vector(V, f32);
@@ -274,10 +278,15 @@ fn fewRowsColumns(comptime R: usize, i: usize, n_start: usize, n_end: usize, n: 
             inline for (0..R) |r| inline for (0..Q) |q| {
                 av[r][q] = @splat(alpha * a[(i + r) * k + l + q]);
             };
+            // Rows of B sit `n` apart, so a worker's column range touches a
+            // new page per row and the hardware prefetcher restarts on each.
+            // Fetch the same columns eight rows ahead.
+            const ahead = @min(l + few_rows_prefetch_rows, k - Q);
             var j = n_start;
             while (j + V <= n_end) : (j += V) {
                 var bv: [Q]Vec = undefined;
                 inline for (0..Q) |q| bv[q] = b[(l + q) * n + j ..][0..V].*;
+                inline for (0..Q) |q| @prefetch(b[(ahead + q) * n + j ..].ptr, .{ .locality = 3 });
                 inline for (0..R) |r| {
                     var cv: Vec = c_out[(i + r) * n + j ..][0..V].*;
                     inline for (0..Q) |q| cv = primitives.mulAdd(Vec, av[r][q], bv[q], cv);
