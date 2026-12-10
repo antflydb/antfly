@@ -523,9 +523,20 @@ pub const Reader = struct {
         if (previous_end != self.root_offset) return error.CorruptedVectorDirectory;
     }
     fn validateBlock(self: Reader, block_index: usize, descriptor_value: Descriptor, verify_data: ?Kind) !void {
+        var advised_metadata = false;
         if (!isVerified(self.verified_indexes, block_index)) {
             const index = self.indexBytes(descriptor_value);
-            if (self.mapped_checksum_reads) @import("mapped_checksum_read.zig").advise(index);
+            if (self.mapped_checksum_reads) {
+                // The metadata plane immediately precedes the row index. One
+                // bounded read covers both checksums on a first metadata hit.
+                const extent = descriptor_value.data_len + index.len;
+                if (verify_data == .metadata and descriptor_value.metadata_count != 0 and
+                    descriptor_value.count * @sizeOf(u64) <= extent / 4 and extent <= @import("mapped_checksum_read.zig").max_advice_bytes)
+                {
+                    @import("mapped_checksum_read.zig").advise(self.data[descriptor_value.data_offset..][0..extent]);
+                    advised_metadata = true;
+                } else @import("mapped_checksum_read.zig").advise(index);
+            }
             if (Crc32.hash(index) != descriptor_value.index_checksum) return error.VectorDirectoryChecksumMismatch;
             switch (descriptor_value.encoding) {
                 .raw => if (readU64(index, 0) != descriptor_value.first_id or
@@ -598,7 +609,7 @@ pub const Reader = struct {
                 },
                 .metadata => if (!isVerified(self.verified_metadata_data, block_index)) {
                     const bytes = self.metadataDataBytes(descriptor_value);
-                    if (self.mapped_checksum_reads) @import("mapped_checksum_read.zig").advise(bytes);
+                    if (self.mapped_checksum_reads and !advised_metadata) @import("mapped_checksum_read.zig").advise(bytes);
                     if (Crc32.hash(bytes) != descriptor_value.metadata_data_checksum)
                         return error.VectorDirectoryChecksumMismatch;
                     markVerified(self.verified_metadata_data, block_index);

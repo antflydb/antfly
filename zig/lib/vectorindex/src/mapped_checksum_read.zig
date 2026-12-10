@@ -15,6 +15,8 @@
 
 const std = @import("std");
 
+pub const max_advice_bytes = 256 * 1024;
+
 /// Only for bytes from a pinned immutable file mapping. A checksum consumes
 /// every requested byte. Submit a bounded prefix in one read-ahead request
 /// instead of taking a synchronous fault for each page on MADV_RANDOM maps.
@@ -23,6 +25,6 @@ pub fn advise(bytes: []const u8) void {
     const page = std.heap.pageSize();
     if (bytes.len < page) return;
     const start = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
-    const len = @intFromPtr(bytes.ptr) - start + @min(bytes.len, 256 * 1024);
+    const len = @intFromPtr(bytes.ptr) - start + @min(bytes.len, max_advice_bytes);
     std.posix.madvise(@ptrFromInt(start), len, std.posix.MADV.WILLNEED) catch {};
 }
