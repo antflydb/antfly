@@ -99,19 +99,11 @@ pub fn registerTensor(handle: u32, name: []const u8, shape: []const i64, tensor_
 /// Check that every tensor the architecture reads is present.
 pub fn finalize(handle: u32) !void {
     const model = try get(handle);
-    const config = model.config;
-    var buf: [128]u8 = undefined;
-    const required_global: []const []const u8 = switch (config.head) {
-        .ctc => &.{ "encoder.subsampling.linear.weight", "ctc_head.weight", "ctc_head.bias" },
-        .tdt => &.{ "encoder.subsampling.linear.weight", "encoder_projector.weight", "decoder.embedding.weight", "decoder.decoder_projector.weight", "joint.head.weight", "joint.head.bias" },
-    };
-    for (required_global) |name| if (!model.compute.weights.contains(name)) return error.MissingWeight;
-    for (0..config.num_hidden_layers) |layer| {
-        for ([_][]const u8{ "self_attn.q_proj.weight", "self_attn.relative_k_proj.weight", "self_attn.bias_u", "conv.depthwise_conv.weight", "conv.norm.running_var", "feed_forward2.linear2.weight", "norm_out.weight" }) |suffix| {
-            const name = try std.fmt.bufPrint(&buf, "encoder.layers.{d}.{s}", .{ layer, suffix });
-            if (!model.compute.weights.contains(name)) return error.MissingWeight;
+    try parakeet_arch.validateWeights(model.config, model, struct {
+        fn contains(m: *Model, name: []const u8) bool {
+            return m.compute.weights.contains(name);
         }
-    }
+    }.contains);
     model.finalized = true;
     model.pool.packing = false;
 }
@@ -133,6 +125,15 @@ pub const max_chunk_seconds: u32 = 20;
 
 /// Transcribe mono PCM. Writes UTF-8 text to `out` and returns its length.
 pub fn transcribe(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, sample_rate: u32, out: []u8) !u32 {
+    const text = try transcribeAlloc(allocator, handle, pcm, sample_rate);
+    defer allocator.free(text);
+    if (out.len < text.len) return error.OutputBufferTooSmall;
+    @memcpy(out[0..text.len], text);
+    return @intCast(text.len);
+}
+
+/// The caller owns the returned transcript.
+pub fn transcribeAlloc(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, sample_rate: u32) ![]u8 {
     const model = try get(handle);
     if (!model.finalized) return error.ModelNotFinalized;
     const config = model.config;
@@ -149,7 +150,7 @@ pub fn transcribe(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, s
         if (piece.len < features_mod.minChunkSamples(config)) continue;
         var features = try features_mod.compute(allocator, config, piece);
         defer features.deinit(allocator);
-        var transcript = try parakeet_arch.transcribeFeatures(&cb, allocator, config, features.data, features.frames, null);
+        var transcript = try parakeet_arch.transcribeFeatures(&cb, allocator, config, features.data, features.frames, null, null, false);
         defer transcript.deinit(allocator);
         const ids = try allocator.alloc(u32, transcript.tokens.len);
         defer allocator.free(ids);
@@ -162,10 +163,10 @@ pub fn transcribe(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, s
         if (text.items.len > 0) try text.append(allocator, ' ');
         try text.appendSlice(allocator, piece_text);
     }
+    if (text.items.len > std.math.maxInt(u32)) return error.TranscriptTooLarge;
+    const result = try text.toOwnedSlice(allocator);
     model.last = stats;
-    if (out.len < text.items.len) return error.OutputBufferTooSmall;
-    @memcpy(out[0..text.items.len], text.items);
-    return @intCast(text.items.len);
+    return result;
 }
 
 pub fn lastStats(handle: u32, out: []f64) !u32 {
@@ -180,4 +181,3 @@ pub fn lastStats(handle: u32, out: []f64) !u32 {
 pub fn weightBytes(handle: u32) !u64 {
     return (try get(handle)).weight_bytes;
 }
-

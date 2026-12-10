@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Build and test baseline Linux kernels plus the isolated AVX2 object.
+"""Build and test baseline Linux kernels and isolated AVX2 and AVX-512 objects.
 
 No model downloads or full inference build required. Optional QEMU coverage
 executes the baseline binary with AVX disabled and checks forced-AVX rejection.
@@ -67,7 +67,9 @@ def main():
     qemu = shutil.which("qemu-x86_64")
     if args.require_qemu and not qemu:
         parser.error("--require-qemu needs qemu-x86_64")
-    with tempfile.TemporaryDirectory(prefix="antfly-x86-kernels-") as tmp:
+    fixture_root = root / ".zig-cache" / "x86-kernel-fixtures"
+    fixture_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="run-", dir=fixture_root) as tmp:
         out = Path(tmp)
         cache = ["--cache-dir", out / "cache", "--global-cache-dir", out / "global"]
         linalg_modules = [

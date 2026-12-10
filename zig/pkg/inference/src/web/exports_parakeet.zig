@@ -98,8 +98,24 @@ export fn parakeet_transcribe(
     ) catch |err| fail(err);
 }
 
-/// Writes [features_ms, encoder_ms, decode_ms, encoder_frames, tokens,
-/// audio_seconds] and returns the count.
+/// Returns the text length and stores its allocation address in `out_ptr`.
+/// The host releases nonempty results with `wasm_dealloc`.
+export fn parakeet_transcribe_alloc(
+    handle: u32,
+    pcm_ptr: [*]const f32,
+    pcm_len: Len,
+    sample_rate: u32,
+    out_ptr: *Len,
+) u32 {
+    diagnostics.clear();
+    out_ptr.* = 0;
+    const text = api.transcribeAlloc(ctx.allocator, handle, web_host.sliceConst(f32, pcm_ptr, pcm_len), sample_rate) catch |err| return fail(err);
+    if (text.len == 0) return 0;
+    out_ptr.* = @intFromPtr(text.ptr);
+    return @intCast(text.len);
+}
+
+/// Writes [encoder_frames, tokens, audio_seconds] and returns the count.
 export fn parakeet_last_stats(handle: u32, out_ptr: [*]f64, out_capacity: Len) u32 {
     diagnostics.clear();
     return api.lastStats(handle, web_host.sliceMut(f64, out_ptr, out_capacity)) catch |err| fail(err);

@@ -93,7 +93,7 @@ pub const Config = struct {
             self.subsampling_conv_kernel_size == 0 or self.subsampling_conv_stride == 0 or
             self.subsampling_factor < 2 or !std.math.isPowerOfTwo(self.subsampling_factor) or
             self.vocab_size == 0 or self.blank_token_id >= self.vocab_size or
-            self.n_fft == 0 or self.win_length == 0 or self.win_length > self.n_fft or self.hop_length == 0 or
+            self.sampling_rate == 0 or self.n_fft == 0 or self.win_length < 2 or self.win_length > self.n_fft or self.hop_length == 0 or
             self.subsampledMelBins() == 0)
             return error.InvalidParakeetConfig;
         if (self.head == .tdt and (self.decoder_hidden_size == 0 or self.num_decoder_layers == 0 or
@@ -182,6 +182,7 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8, process
     }
 
     setU32(root, "vocab_size", &config.vocab_size);
+    if (config.vocab_size == 0) return error.InvalidParakeetConfig;
     switch (config.head) {
         .ctc => {
             // The CTC blank is the pad token, the last vocabulary entry.
@@ -357,4 +358,17 @@ test "parakeet vocab decodes metaspace pieces, byte fallback and skips specials"
     const text = try vocab.decode(a, &.{ 1, 2, 0, 3, 4, 5, 99 });
     defer a.free(text);
     try std.testing.expectEqualStrings("hello world!", text);
+}
+
+test "parakeet rejects invalid vocabulary and feature dimensions" {
+    const a = std.testing.allocator;
+    const empty_vocab =
+        \\{"model_type":"parakeet_ctc","vocab_size":0,"encoder_config":{}}
+    ;
+    const config =
+        \\{"model_type":"parakeet_ctc","encoder_config":{}}
+    ;
+    try std.testing.expectError(error.InvalidParakeetConfig, parseConfig(a, empty_vocab, null));
+    try std.testing.expectError(error.InvalidParakeetConfig, parseConfig(a, config, "{\"sampling_rate\":0}"));
+    try std.testing.expectError(error.InvalidParakeetConfig, parseConfig(a, config, "{\"win_length\":1}"));
 }

@@ -124,13 +124,17 @@ const SpinPool = struct {
     workers: usize = 0,
     spin_ns: u64 = default_spin_ns,
     jobs: [max_workers - 1]Job = undefined,
-    /// Workers taking part in the current round; the rest only observe it.
-    active: usize = 0,
+    // Publish the participating worker count with the generation it belongs to.
+    // A worker skipped by one round can observe its publication after the
+    // next round starts. It must never read that next round's job early.
     generation: std.atomic.Value(u32) = .init(0),
     remaining: std.atomic.Value(u32) = .init(0),
     sleepers: std.atomic.Value(u32) = .init(0),
     caller_parked: std.atomic.Value(u32) = .init(0),
     owner: std.atomic.Value(bool) = .init(false),
+
+    const worker_count_bits = std.math.log2_int_ceil(u32, max_workers);
+    const worker_count_mask = (@as(u32, 1) << worker_count_bits) - 1;
 
     fn io() std.Io {
         return std.Io.Threaded.global_single_threaded.io();
@@ -151,7 +155,7 @@ const SpinPool = struct {
         var seen = start_generation;
         while (true) {
             seen = self.awaitGeneration(seen);
-            if (index >= self.active) continue;
+            if (index >= (seen & worker_count_mask)) continue;
             const job = self.jobs[index];
             job.fn_ptr(job.ctx);
             if (self.remaining.fetchSub(1, .seq_cst) == 1 and self.caller_parked.load(.seq_cst) != 0)
@@ -185,9 +189,10 @@ const SpinPool = struct {
         defer self.owner.store(false, .release);
         const helpers = jobs.len - 1;
         @memcpy(self.jobs[0..helpers], jobs[0..helpers]);
-        self.active = helpers;
         self.remaining.store(@intCast(helpers), .seq_cst);
-        _ = self.generation.fetchAdd(1, .seq_cst);
+        const previous = self.generation.load(.monotonic);
+        const next = ((previous & ~worker_count_mask) +% (worker_count_mask + 1)) | @as(u32, @intCast(helpers));
+        self.generation.store(next, .seq_cst);
         if (self.sleepers.load(.seq_cst) != 0) io().futexWake(u32, &self.generation.raw, std.math.maxInt(u32));
         jobs[helpers].fn_ptr(jobs[helpers].ctx);
         // Helpers usually finish with the inline job. Park only after a full
@@ -218,7 +223,7 @@ fn spinWindowNs() u64 {
     if (builtin.link_libc) {
         if (std.c.getenv("ANTFLY_INFERENCE_SPIN_US")) |raw| {
             const micros = std.fmt.parseUnsigned(u64, std.mem.span(raw), 10) catch return default_spin_ns;
-            return micros * std.time.ns_per_us;
+            return std.math.mul(u64, micros, std.time.ns_per_us) catch default_spin_ns;
         }
     }
     return default_spin_ns;
@@ -244,8 +249,9 @@ fn spinPool() ?*SpinPool {
         } else {
             var started: usize = 0;
             while (started < wanted) : (started += 1) {
-                // Workers live for the process; their handles are never joined.
-                _ = std.Thread.spawn(.{}, SpinPool.workerLoop, .{ &spin_storage, started, spin_storage.generation.load(.monotonic) }) catch break;
+                // Workers live for the process.
+                const worker = std.Thread.spawn(.{}, SpinPool.workerLoop, .{ &spin_storage, started, spin_storage.generation.load(.monotonic) }) catch break;
+                worker.detach();
             }
             spin_storage.workers = started;
             spin_state.store(if (started == 0) 2 else 1, .release);
@@ -440,12 +446,12 @@ test "spinning pool runs every job once across bursts, parks, and busy fallbacks
     var jobs: [4]Job = undefined;
     for (&contexts, &jobs) |*ctx, *job| job.* = .{ .fn_ptr = TestCtx.run, .ctx = ctx };
     var expected: u32 = 0;
-    for (0..64) |round| {
+    for (0..4096) |round| {
         const count = 2 + round % 3;
         try dispatchKernelJobs(null, jobs[0..count]);
         expected += (@as(u32, 1) << @intCast(count)) - 1;
         // Let the workers pass their spin window and park now and then.
-        if (round % 16 == 15) try std.testing.io.sleep(.fromMilliseconds(2), .awake);
+        if (round % 512 == 511) try std.testing.io.sleep(.fromMilliseconds(2), .awake);
     }
     try std.testing.expectEqual(expected, counter.load(.acquire));
     try dispatchKernelJobs(std.testing.io, jobs[0..3]);

@@ -5058,6 +5058,8 @@ pub const CudaCompute = struct {
     shared_operation_owner: ?*@import("../../execution/operation_owner.zig").Owner = null,
     storage_retirement: ?*CudaStorageRetirement = null,
     strict_f32_weights: bool = false,
+    /// Admit the existing FP32 vendor route for wide short-row projections.
+    wide_f32_vendor: bool = false,
     gliner: gliner_family.State = .{},
     glide: glide_family.State = .{},
     /// Artifact-qualified specialty span models retain FP32 attention even
@@ -14897,7 +14899,7 @@ fn tryGliner25F32BiasLinear(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, in
 
 fn f32VendorRowsEligible(self: *const CudaCompute, rows: usize, in_dim: usize, out_dim: usize) bool {
     if (rows == 0 or in_dim < 64 or out_dim < 64) return false;
-    const short_rows = if (self.gemma4.native_plan) |plan| plan.wide_f32_vendor else false;
+    const short_rows = self.wide_f32_vendor or (if (self.gemma4.native_plan) |plan| plan.wide_f32_vendor else false);
     return self.strict_f32_weights or
         @import("../dense_projection_policy.zig").f32VendorRows(rows, in_dim, out_dim, short_rows);
 }

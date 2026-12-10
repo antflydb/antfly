@@ -54,7 +54,7 @@ const Options = struct {
 };
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
-    // Parakeet runs on its own CPU path with its own precision options.
+    // Parakeet has its own checkpoint formats and precision options.
     if (args.len >= 1 and native_parakeet.isModelDir(allocator, args[0])) return native_parakeet.transcribeMain(allocator, io, args);
     const opts = try parseArgs(args);
     try opts.pjrt.validateTask(.transcription);
