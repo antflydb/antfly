@@ -277,7 +277,9 @@ Parts a page or a shell uses beside its template:
   when that control is still on the page.
 - **`RecordsTable`'s `rowAction`** gives each row one plain button, for a list of things
   added to a parent whose rows have no page of their own ("Remove permission"). The
-  button is named for its row with `rowName`.
+  button is named for its row with `rowName`. The action's column stays at the right
+  edge of the table while the other columns scroll under it, so the action is in reach
+  at phone width.
 
 ### Connect your router
 

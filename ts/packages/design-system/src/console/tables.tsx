@@ -296,6 +296,12 @@ export interface RecordsTableProps<Row> {
   rowAction?: (row: Row) => RecordAction | null;
 }
 
+/**
+ * The column of the row action stays at the right edge of the table while the
+ * other columns scroll under it, so the action is in reach at any width.
+ */
+const RECORD_ACTION_COLUMN = "sticky right-0 bg-background pl-2";
+
 function RecordActionButton({ action }: { action: RecordAction }): React.JSX.Element {
   const reasonId = useId();
   const unavailable = Boolean(action.unavailableReason);
@@ -314,7 +320,10 @@ function RecordActionButton({ action }: { action: RecordAction }): React.JSX.Ele
         {action.label}
       </Button>
       {unavailable ? (
-        <p id={reasonId} className="max-w-xs text-xs whitespace-normal text-muted-foreground">
+        <p
+          id={reasonId}
+          className="max-w-40 text-xs whitespace-normal text-muted-foreground sm:max-w-xs"
+        >
           {action.unavailableReason}
         </p>
       ) : null}
@@ -349,7 +358,7 @@ export function RecordsTable<Row>({
             </TableHead>
           ))}
           {rowAction ? (
-            <TableHead scope="col">
+            <TableHead scope="col" className={RECORD_ACTION_COLUMN}>
               <span className="sr-only">Actions</span>
             </TableHead>
           ) : null}
@@ -369,7 +378,7 @@ export function RecordsTable<Row>({
                 </TableCell>
               ))}
               {rowAction ? (
-                <TableCell className="w-px text-right">
+                <TableCell className={cn("w-px text-right", RECORD_ACTION_COLUMN)}>
                   {action ? <RecordActionButton action={action} /> : null}
                 </TableCell>
               ) : null}
@@ -394,7 +403,7 @@ export function RecordsTable<Row>({
                 </TableCell>
               )
             )}
-            {rowAction ? <TableCell /> : null}
+            {rowAction ? <TableCell className={RECORD_ACTION_COLUMN} /> : null}
           </TableRow>
         </TableFooter>
       ) : null}

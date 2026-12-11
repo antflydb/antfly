@@ -80,4 +80,27 @@ describe("RecordsTable with a row action", () => {
     expect(screen.queryByRole("columnheader", { name: "Actions" })).toBeNull();
     expect(screen.queryByRole("button")).toBeNull();
   });
+
+  it("keeps the action at the right edge while the other columns scroll", () => {
+    render(
+      <RecordsTable
+        label="Permissions"
+        rows={grants}
+        rowKey={(grant) => grant.resource}
+        columns={columns}
+        rowAction={(grant) => ({
+          label: "Remove permission",
+          rowName: `${grant.type} on ${grant.resource}`,
+          onSelect: () => {},
+        })}
+      />
+    );
+
+    const cells = screen.getAllByRole("button").map((button) => button.closest("td"));
+    expect(cells).toHaveLength(2);
+    for (const cell of cells) expect(cell).toHaveClass("sticky", "right-0", "bg-background");
+    expect(screen.getByRole("columnheader", { name: "Actions" })).toHaveClass("sticky", "right-0");
+    // A column of data scrolls with the table.
+    expect(screen.getByRole("columnheader", { name: "Resource" })).not.toHaveClass("sticky");
+  });
 });

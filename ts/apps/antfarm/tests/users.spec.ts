@@ -255,6 +255,42 @@ test("an administrator who changes their own password stays signed in, and canno
   expect(api.errors()).toEqual([]);
 });
 
+test("at phone width, removing a permission is in reach without scrolling the table", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const api = await installApi(page);
+  await signIn(page, "admin", "admin-pass");
+  await page.getByRole("button", { name: "Toggle Sidebar" }).click();
+  await page.getByRole("link", { name: "Users", exact: true }).click();
+  // The sidebar stays open over the page until it is closed.
+  await page.keyboard.press("Escape");
+  await content(page).getByRole("link", { name: "reader" }).click();
+
+  const remove = content(page)
+    .getByRole("button", { name: /^Remove permission/ })
+    .first();
+  await expect(remove).toBeVisible();
+  const box = await remove.boundingBox();
+  expect(box).not.toBeNull();
+  expect(box?.x ?? -1).toBeGreaterThanOrEqual(0);
+  expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(390);
+  // The table has not been scrolled, and the page does not scroll sideways.
+  const scrolled = await content(page)
+    .locator('[data-slot="table-container"]')
+    .first()
+    .evaluate((container) => container.scrollLeft);
+  expect(scrolled).toBe(0);
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth
+  );
+  expect(overflow).toBe(0);
+
+  await remove.click();
+  await expect(page.getByRole("alertdialog")).toContainText("Remove");
+  expect(api.errors()).toEqual([]);
+});
+
 test("a person who is not an administrator sees one notice, and the sidebar still lists Users", async ({
   page,
 }) => {
