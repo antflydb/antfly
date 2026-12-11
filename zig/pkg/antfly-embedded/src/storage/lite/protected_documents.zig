@@ -1089,21 +1089,21 @@ pub const Table = opaque {
             const position = if (expected) |receipt| receipt.position else null;
             _ = try target.importReplicaRows(operator_secret, position, provider, identity, input, max_plaintext_bytes);
         }
-        const wrapping_ids: ?ReplicaCheckpointWrappingIds = if (wrapping) |keys| .{ .file = keys.file_key_id, .field = keys.field_key_id } else null;
+        const wrapping_ids: ReplicaCheckpointWrapping = if (wrapping) |keys| .{ .require_ids = .{ .file = keys.file_key_id, .field = keys.field_key_id } } else .none;
         if (!std.meta.eql(try verifyReplicaCheckpointWithConfig(owner, operator_secret, staging.path, successor_config, wrapping_ids), expected))
             return error.InvalidManagedApplyIdentity;
         try std.Io.Dir.cwd().renamePreserve(staging.path, .cwd(), destination, owner.io);
         fs.syncDirPortable(owner.io, parent) catch return error.OutcomeUnknown;
     }
 
-    pub fn verifyReplicaCheckpoint(self: *Table, operator_secret: []const u8, path: []const u8, wrapping: ?ReplicaCheckpointWrappingIds) !?ColumnTable.AppliedReceipt {
+    pub fn verifyReplicaCheckpoint(self: *Table, operator_secret: []const u8, path: []const u8, wrapping: ReplicaCheckpointWrapping) !?ColumnTable.AppliedReceipt {
         const owner = self.state();
         try requireOperator(owner.config.signing_secret, operator_secret);
         if (owner.config.replica == null or owner.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
         return verifyReplicaCheckpointWithConfig(owner, operator_secret, path, owner.config, wrapping);
     }
 
-    fn verifyReplicaCheckpointWithConfig(owner: *const State, operator_secret: []const u8, path: []const u8, config: Config, wrapping: ?ReplicaCheckpointWrappingIds) !?ColumnTable.AppliedReceipt {
+    fn verifyReplicaCheckpointWithConfig(owner: *const State, operator_secret: []const u8, path: []const u8, config: Config, wrapping: ReplicaCheckpointWrapping) !?ColumnTable.AppliedReceipt {
         const target = try openWithSchema(owner.alloc, owner.io, path, config, true, owner.schema_bytes);
         defer target.close();
         _ = try target.verifiedArchiveFileIdWithWrapping(operator_secret, wrapping);
@@ -1494,13 +1494,13 @@ pub const Table = opaque {
         return self.confirmEnrollmentWithWrapping(operator_secret, .none);
     }
 
-    const EnrollmentWrapping = union(enum) {
+    pub const ReplicaCheckpointWrapping = union(enum) {
         none,
         require_ids: ReplicaCheckpointWrappingIds,
         require_digest: [32]u8,
     };
 
-    fn confirmEnrollmentWithWrapping(self: *Table, operator_secret: []const u8, wrapping: EnrollmentWrapping) ![16]u8 {
+    fn confirmEnrollmentWithWrapping(self: *Table, operator_secret: []const u8, wrapping: ReplicaCheckpointWrapping) ![16]u8 {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
         var generation = try s.authenticatedGeneration();
@@ -1608,11 +1608,11 @@ pub const Table = opaque {
     }
 
     pub fn verifiedArchiveFileId(self: *Table, operator_secret: []const u8) ![16]u8 {
-        return self.verifiedArchiveFileIdWithWrapping(operator_secret, null);
+        return self.verifiedArchiveFileIdWithWrapping(operator_secret, .none);
     }
 
-    fn verifiedArchiveFileIdWithWrapping(self: *Table, operator_secret: []const u8, wrapping: ?ReplicaCheckpointWrappingIds) ![16]u8 {
-        const id = try self.confirmEnrollmentWithWrapping(operator_secret, if (wrapping) |ids| .{ .require_ids = ids } else .none);
+    fn verifiedArchiveFileIdWithWrapping(self: *Table, operator_secret: []const u8, wrapping: ReplicaCheckpointWrapping) ![16]u8 {
+        const id = try self.confirmEnrollmentWithWrapping(operator_secret, wrapping);
         const checked = try self.state().connection.backend.check();
         if (!checked.valid) return error.CorruptInput;
         return id;
@@ -1977,7 +1977,7 @@ pub const ColumnTable = opaque {
         try self.table().stageReplicaCheckpointWithKeys(operator_secret, expected, provider, identity, input, max_plaintext_bytes, destination, wrapping);
     }
 
-    pub fn verifyReplicaCheckpoint(self: *ColumnTable, operator_secret: []const u8, path: []const u8, wrapping: ?ReplicaCheckpointWrappingIds) !?AppliedReceipt {
+    pub fn verifyReplicaCheckpoint(self: *ColumnTable, operator_secret: []const u8, path: []const u8, wrapping: Table.ReplicaCheckpointWrapping) !?AppliedReceipt {
         return self.table().verifyReplicaCheckpoint(operator_secret, path, wrapping);
     }
 

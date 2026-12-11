@@ -98018,6 +98018,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     };
     var verified_receipt: abi.ManagedFileAppliedReceipt = .{};
     try std.testing.expectEqual(.ok, abi.antfly_managed_file_verify_rotation(rotation_handle, &verify_request, &verified_receipt));
+    try std.testing.expectEqual(.ok, abi.antfly_managed_file_verify_inherited_checkpoint(rotation_handle, &verify_request.checkpoint, &rotation.rotation.wrapping_sha256, &verified_receipt));
     try std.testing.expectEqual(receipt.index, verified_receipt.index);
     try std.testing.expectEqual(receipt.term, verified_receipt.term);
     if (receipt.proof) |proof| {
@@ -98198,6 +98199,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         .stage = stage_input,
         .rotation_root = rotation_root,
         .owner = rotation_owner,
+        .donor = &first_host.replica,
         .receipt = receipt,
     });
 
@@ -98222,6 +98224,7 @@ fn testResumeManagedRotationFence(a: std.mem.Allocator, scratch: std.mem.Allocat
     stage: @import("../../data/managed_replica.zig").Node.RotationStage,
     rotation_root: []const u8,
     owner: @import("../../data/managed_replica.zig").ManagedFileOwnerRef,
+    donor: *@import("../../data/managed_replica.zig").Replica,
     receipt: @import("../../data/managed_replica.zig").AppliedReceipt,
 }) !void {
     const provisioner = @import("../../data/managed_replica.zig");
@@ -98261,6 +98264,36 @@ fn testResumeManagedRotationFence(a: std.mem.Allocator, scratch: std.mem.Allocat
     changed_wrapping.cut.index += 1;
     changed_wrapping.rotation.?.wrapping_sha256[0] ^= 1;
     try std.testing.expectError(error.InvalidManagedApplyIdentity, fixture.node.writeCohortSelection(a, io, plan, changed_wrapping));
+
+    const later_index = fixture.donor.wal.completedAppliedIndex();
+    try std.testing.expect(later_index > selected.cut.index);
+    const later_term = try fixture.donor.wal.store.storage().term(later_index);
+    var later_checkpoint = try fixture.donor.pinCohortCheckpoint(.{ .term = later_term, .index = later_index });
+    defer later_checkpoint.deinit();
+    const later_archive = try std.fs.path.join(scratch, &.{ parent, "later-rotated-checkpoint.afe" });
+    var later = try later_checkpoint.materialize(a, io, keys.operator_secret, later_archive, stage.transfer_keys);
+    defer later.deinit(a, io);
+    var later_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(later.sealed_manifest, &later_digest, .{});
+    const later_input: provisioner.Replica.CohortGenerationInput = .{
+        .projection_path = later.projection.path,
+        .primary_path = later_archive,
+        .cut = later_checkpoint.cut,
+        .hard_state = reopened.wal.durable_hard_state,
+        .sealed_manifest = later.sealed_manifest,
+        .transfer = stage.transfer_keys,
+    };
+    // Both provider defaults still point at the retiring keys.
+    try std.testing.expectError(error.Forbidden, fixture.donor.publishReceivedCohortGeneration(a, io, fixture.node, plan, keys.operator_secret, later_input, later_digest));
+    const later_selection = try reopened.publishReceivedCohortGeneration(a, io, fixture.node, plan, keys.operator_secret, later_input, later_digest);
+    try std.testing.expectEqual(selected.rotation, later_selection.rotation);
+    try std.testing.expectEqual(later_selection, try reopened.publishReceivedCohortGeneration(a, io, fixture.node, plan, keys.operator_secret, later_input, later_digest));
+    try std.testing.expectEqual(selected, (try fixture.node.readCohortSelection(a, io, plan)).?);
+    try fixture.node.writeCohortSelection(a, io, plan, later_selection);
+    var recovered_later = try provisioner.Replica.openSelectedBootstrap(a, io, fixture.node, fixture.ticket.*, fixture.request.*, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, later_selection);
+    defer recovered_later.deinit();
+    try std.testing.expectEqual(later_index, recovered_later.wal.durableCompletedAppliedIndex());
+    try std.testing.expectEqual(try fixture.donor.row_owner.?.appliedReceipt(), try recovered_later.row_owner.?.appliedReceipt());
 }
 
 fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Allocator, fixture: struct {

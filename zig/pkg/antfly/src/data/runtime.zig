@@ -12892,7 +12892,6 @@ pub const DataServer = struct {
         const commitment = plan.cohort_digest orelse return error.InvalidManagedApplyIdentity;
         const group = plan.group.group_id;
         const checkpoint = @import("storage/managed_apply_snapshot.zig");
-        const managed_replica = @import("managed_replica.zig");
         const policy = @import("antfly_local_sources").common_config.primary_key_policy;
         var resolved = try node.snapshot_registry.resolve(ranges.alloc, io, .{ .bytes = plan.primary_policy }, plan.group);
         defer resolved.deinit(ranges.alloc);
@@ -12924,14 +12923,14 @@ pub const DataServer = struct {
         }, shutdown);
         const staged = received.staged orelse return error.InvalidSnapshotRetention;
         const hard_state = try ranges.recipientHardState(recipient);
-        const selection: managed_replica.CohortSelection = .{ .cut = cut, .manifest_sha256 = offer.manifest_sha256 };
-        const destination = try node.cohortGenerationPath(ranges.alloc, selection);
-        defer ranges.alloc.free(destination);
-        replica.publishCohortGeneration(ranges.alloc, io, node, keys.operator_secret, destination, projection_path, primary_path, cut, hard_state, staged.sealed_manifest, keyring) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return err,
-        };
-        try replica.verifyCohortGeneration(ranges.alloc, io, node, keys.operator_secret, destination, selection, hard_state, keyring);
+        const selection = try replica.publishReceivedCohortGeneration(ranges.alloc, io, node, plan, keys.operator_secret, .{
+            .projection_path = projection_path,
+            .primary_path = primary_path,
+            .cut = cut,
+            .hard_state = hard_state,
+            .sealed_manifest = staged.sealed_manifest,
+            .transfer = keyring,
+        }, offer.manifest_sha256);
         try credentials.verifyGrant(ranges.alloc, received.transfer, received.proof.slice(), .recipient);
         try ranges.retainPreparedCheckpoint(recipient, .{
             .source = recipient.incoming,

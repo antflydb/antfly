@@ -3253,8 +3253,12 @@ the predecessor used the original local owner, recovery clears the
 selection record. A newer reservation proves cancellation of an older
 sequence because a committed cutover cannot advance to a new sequence in
 this journal. An outstanding decision keeps the fence in place. The live
-worker still needs to submit the decision, and later checkpoints must
-carry the active wrapping policy forward.
+worker still needs to submit the decision. Later checkpoint receivers
+carry forward the selected rotation sequence and wrapping digest. The
+storage owner reads the wrapping IDs from the authenticated local
+primary and uses them explicitly when staging the replacement. Both a
+newly staged checkpoint and a retained candidate must pass the wrapping
+digest check before selection.
 The macOS arm64 Raft recovery runner at SHA-256 prefix `7ce08a633579`
 reopened all three components and verified the exact successor wrapping
 IDs and committed receipt. It rejected a cut behind the captured commit
@@ -3310,6 +3314,14 @@ rotation cleared the fence and returned to the original owner path. After
 metadata accepted a newer reservation, recovery of the superseded fence
 restored the recorded checkpoint selection. Ordinary staging continued
 to reject the cancelled sequence.
+
+The macOS arm64 Raft recovery runner at SHA-256 prefix `27a0c17cb289`
+staged and reopened a later checkpoint through a rotated owner while
+both keyring defaults still named the retiring keys. It rejected staging
+from the old owner, rechecked a retained candidate on retry, and recovered
+the later cut and primary receipt with the same rotation sequence and
+wrapping digest. The exported kernel verifier checked that digest on a
+checkpoint opened through the linked storage owner.
 
 A named protected table in an embedded directory can replace its file and field
 data keys together. The operator records a random operation ID and the current

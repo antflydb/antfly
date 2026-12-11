@@ -36,6 +36,7 @@ const OrderedApplyReceipt = local.storage_db_types.OrderedApplyReceipt;
 const checkpoint_wire = @import("storage/managed_apply_snapshot.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 pub const ReplicaCheckpointWrappingIds = local.storage_lite_protected_documents.ReplicaCheckpointWrappingIds;
+pub const ReplicaCheckpointWrapping = local.storage_lite_protected_documents.Table.ReplicaCheckpointWrapping;
 
 const placement_mod = @import("../metadata/managed_primary_placement.zig");
 pub const StoragePlacement = placement_mod.StoragePlacement;
@@ -874,7 +875,7 @@ pub const ManagedFileOwner = struct {
         };
     }
 
-    pub fn verifyCheckpoint(self: *ManagedFileOwner, operator_secret: []const u8, path: []const u8, wrapping: ?ReplicaCheckpointWrappingIds) !?AppliedReceipt {
+    pub fn verifyCheckpoint(self: *ManagedFileOwner, operator_secret: []const u8, path: []const u8, wrapping: ReplicaCheckpointWrapping) !?AppliedReceipt {
         return switch (self.selected.owner) {
             inline else => |owner| convertNativeReceipt(try owner.verifyReplicaCheckpoint(operator_secret, path, wrapping)),
         };
@@ -914,8 +915,20 @@ pub const ManagedFileOwner = struct {
         }
     }
 
-    pub fn stageCheckpoint(self: *ManagedFileOwner, operator_secret: []const u8, destination: []const u8, primary_path: []const u8, primary: checkpoint_wire.CohortFile, receipt: ?checkpoint_wire.CohortPrimaryEvidence, cut: checkpoint_wire.CohortCut, keys: policy.SnapshotKeyring) !void {
-        try self.stageCheckpointWithKeys(operator_secret, destination, primary_path, primary, receipt, cut, keys, null);
+    pub fn stageCheckpoint(self: *ManagedFileOwner, operator_secret: []const u8, destination: []const u8, primary_path: []const u8, primary: checkpoint_wire.CohortFile, receipt: ?checkpoint_wire.CohortPrimaryEvidence, cut: checkpoint_wire.CohortCut, keys: policy.SnapshotKeyring, inherited_digest: ?[32]u8) !void {
+        const expected = inherited_digest orelse return self.stageCheckpointWithKeys(operator_secret, destination, primary_path, primary, receipt, cut, keys, null);
+        const a = self.fields.alloc;
+        const dependencies = switch (self.selected.owner) {
+            inline else => |owner| try owner.generationKeyDependencies(a, operator_secret),
+        };
+        defer a.free(dependencies.file_wrapping_key_id);
+        defer a.free(dependencies.field_wrapping_key_id);
+        const actual = try policy.managedReplicaWrappingDigest(dependencies.file_wrapping_key_id, dependencies.field_wrapping_key_id);
+        if (!std.crypto.timing_safe.eql([32]u8, actual, expected)) return error.Forbidden;
+        try self.stageCheckpointUsingIds(operator_secret, destination, primary_path, primary, receipt, cut, keys, .{
+            .file = dependencies.file_wrapping_key_id,
+            .field = dependencies.field_wrapping_key_id,
+        });
     }
 
     pub fn stageAuthorizedRotation(self: *ManagedFileOwner, operator_secret: []const u8, ticket_bytes: []const u8, input: Node.RotationStage) !void {
@@ -933,15 +946,22 @@ pub const ManagedFileOwner = struct {
         var transfer = try self.checkpointKeyring(null, input.cut, input.transfer_keys);
         const authority: checkpoint_wire.Authority = .{ .scope = input.transfer_keys.scope, .provider = transfer.provider() };
         const manifest = try authority.openCohortManifest(a, input.cut, input.sealed_manifest);
+        try self.stageCheckpointUsingIds(operator_secret, input.destination, input.primary_path, manifest.primary, manifest.primary_receipt, manifest.cut, input.transfer_keys, .{
+            .file = input.file_key_id,
+            .field = input.field_key_id,
+        });
+    }
+
+    fn stageCheckpointUsingIds(self: *ManagedFileOwner, operator_secret: []const u8, destination: []const u8, primary_path: []const u8, primary: checkpoint_wire.CohortFile, receipt: ?checkpoint_wire.CohortPrimaryEvidence, cut: checkpoint_wire.CohortCut, keys: policy.SnapshotKeyring, wrapping: ReplicaCheckpointWrappingIds) !void {
         var file_keys = self.selected.keyring;
-        file_keys.wrapping_key_id = input.file_key_id;
+        file_keys.wrapping_key_id = wrapping.file;
         var field_keys = self.fields;
-        field_keys.wrapping_key_id = input.field_key_id;
-        try self.stageCheckpointWithKeys(operator_secret, input.destination, input.primary_path, manifest.primary, manifest.primary_receipt, manifest.cut, input.transfer_keys, .{
+        field_keys.wrapping_key_id = wrapping.field;
+        try self.stageCheckpointWithKeys(operator_secret, destination, primary_path, primary, receipt, cut, keys, .{
             .file = file_keys.provider(),
             .field = field_keys.provider(),
-            .file_key_id = input.file_key_id,
-            .field_key_id = input.field_key_id,
+            .file_key_id = wrapping.file,
+            .field_key_id = wrapping.field,
         });
     }
 
@@ -1228,7 +1248,7 @@ pub const ManagedFileOwnerRef = struct {
         };
     }
 
-    pub fn verifyCheckpoint(self: ManagedFileOwnerRef, operator_secret: []const u8, path: []const u8, wrapping: ?ReplicaCheckpointWrappingIds) !?AppliedReceipt {
+    pub fn verifyCheckpoint(self: ManagedFileOwnerRef, operator_secret: []const u8, path: []const u8, wrapping: ReplicaCheckpointWrapping) !?AppliedReceipt {
         if (!linked) return self.native.verifyCheckpoint(operator_secret, path, wrapping);
         const abi = @import("kernel_owner_abi");
         var result: abi.ManagedFileAppliedReceipt = .{};
@@ -1236,14 +1256,15 @@ pub const ManagedFileOwnerRef = struct {
             .path = .fromSlice(path),
             .operator_secret = .fromSlice(operator_secret),
         };
-        const status = if (wrapping) |ids|
-            abi.antfly_managed_file_verify_rotation(self.native, &.{
+        const status = switch (wrapping) {
+            .none => abi.antfly_managed_file_verify_checkpoint(self.native, &request, &result),
+            .require_ids => |ids| abi.antfly_managed_file_verify_rotation(self.native, &.{
                 .checkpoint = request,
                 .file_key_id = .fromSlice(ids.file),
                 .field_key_id = .fromSlice(ids.field),
-            }, &result)
-        else
-            abi.antfly_managed_file_verify_checkpoint(self.native, &request, &result);
+            }, &result),
+            .require_digest => |digest| abi.antfly_managed_file_verify_inherited_checkpoint(self.native, &request, &digest, &result),
+        };
         try kernel_errors.statusToError(status);
         return decodeCheckpointReceipt(result);
     }
@@ -1291,10 +1312,14 @@ pub const ManagedFileOwnerRef = struct {
     }
 
     pub fn stageCheckpoint(self: ManagedFileOwnerRef, operator_secret: []const u8, destination: []const u8, primary_path: []const u8, manifest: checkpoint_wire.CohortManifest, keys: policy.SnapshotKeyring) !void {
+        try self.stageCheckpointWithPolicy(operator_secret, destination, primary_path, manifest, keys, null);
+    }
+
+    fn stageCheckpointWithPolicy(self: ManagedFileOwnerRef, operator_secret: []const u8, destination: []const u8, primary_path: []const u8, manifest: checkpoint_wire.CohortManifest, keys: policy.SnapshotKeyring, inherited_digest: ?[32]u8) !void {
         const receipt = manifest.primary_receipt;
-        if (!linked) return self.native.stageCheckpoint(operator_secret, destination, primary_path, manifest.primary, receipt, manifest.cut, keys);
+        if (!linked) return self.native.stageCheckpoint(operator_secret, destination, primary_path, manifest.primary, receipt, manifest.cut, keys, inherited_digest);
         const abi = @import("kernel_owner_abi");
-        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_stage_checkpoint(self.native, &.{
+        const request: abi.ManagedFileStageCheckpointRequest = .{
             .checkpoint = .{
                 .archive = .{
                     .destination = .fromSlice(destination),
@@ -1317,7 +1342,12 @@ pub const ManagedFileOwnerRef = struct {
                 .digest = item.command_digest,
                 .outcome = if (item.conditional_outcome) |outcome| @backingInt(outcome) else 0,
             } else .{},
-        }));
+        };
+        const status = if (inherited_digest) |digest|
+            abi.antfly_managed_file_stage_inherited_checkpoint(self.native, &request, &digest)
+        else
+            abi.antfly_managed_file_stage_checkpoint(self.native, &request);
+        try kernel_errors.statusToError(status);
     }
 
     pub fn stageRotation(self: ManagedFileOwnerRef, operator_secret: []const u8, ticket_bytes: []const u8, input: Node.RotationStage) !void {
@@ -2650,6 +2680,37 @@ pub const Replica = struct {
         context: RequestContext,
     };
 
+    const CohortCandidateWrapping = union(enum) {
+        ordinary,
+        inherited: [32]u8,
+        rotation: CohortRotation,
+    };
+
+    /// Carry the current recipient's wrapping policy to the offered cut.
+    /// A pre-existing candidate is cold-verified before reuse.
+    pub fn publishReceivedCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, plan: managed_file.Plan, secret: []const u8, input: CohortGenerationInput, manifest_sha256: [32]u8) !CohortSelection {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(input.sealed_manifest, &digest, .{});
+        if (!std.crypto.timing_safe.eql([32]u8, digest, manifest_sha256)) return error.InvalidManagedApplyIdentity;
+        const current = try node.readCohortSelection(a, io, plan);
+        const selection: CohortSelection = .{
+            .cut = input.cut,
+            .manifest_sha256 = digest,
+            .rotation = if (current) |selected| selected.rotation else null,
+        };
+        try Node.validateSelection(plan, selection);
+        if (current) |selected| try Node.requireSelectionAdvance(selected, selection);
+        const destination = try node.selectedCohortPath(a, selection);
+        defer a.free(destination);
+        const wrapping: CohortCandidateWrapping = if (selection.rotation) |pin| .{ .inherited = pin.wrapping_sha256 } else .ordinary;
+        self.publishCohortCandidate(a, io, node, secret, destination, input, wrapping) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        try self.verifyCohortGeneration(a, io, node, secret, destination, selection, input.hard_state, input.transfer);
+        return selection;
+    }
+
     /// Prepare a durable recovery generation in the ordinary checkpoint lane.
     pub fn publishCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, operator_secret: []const u8, destination: []const u8, projection_input: []const u8, primary_input: []const u8, expected: checkpoint_wire.CohortCut, hard_state: raft.HardState, sealed_manifest: []const u8, transfer: policy.SnapshotKeyring) !void {
         try self.publishCohortCandidate(a, io, node, operator_secret, destination, .{
@@ -2659,7 +2720,7 @@ pub const Replica = struct {
             .hard_state = hard_state,
             .sealed_manifest = sealed_manifest,
             .transfer = transfer,
-        }, null);
+        }, .ordinary);
     }
 
     /// Prepare a durable rotation generation with a primary resealed under
@@ -2673,11 +2734,11 @@ pub const Replica = struct {
         std.crypto.hash.sha2.Sha256.hash(input.sealed_manifest, &digest, .{});
         const destination = try node.cohortRotationPath(a, .{ .cut = input.cut, .manifest_sha256 = digest }, rotation.sequence);
         errdefer a.free(destination);
-        try self.publishCohortCandidate(a, io, node, operator_secret, destination, input, rotation);
+        try self.publishCohortCandidate(a, io, node, operator_secret, destination, input, .{ .rotation = rotation });
         return destination;
     }
 
-    fn publishCohortCandidate(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, operator_secret: []const u8, destination: []const u8, input: CohortGenerationInput, rotation: ?CohortRotation) !void {
+    fn publishCohortCandidate(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, operator_secret: []const u8, destination: []const u8, input: CohortGenerationInput, wrapping: CohortCandidateWrapping) !void {
         const expected = input.cut;
         const transfer = input.transfer;
         const group = self.placement.record.group_id;
@@ -2718,8 +2779,10 @@ pub const Replica = struct {
         defer a.free(primary_path);
         const apply_root = try std.fs.path.join(a, &.{ stage.path(), "managed-apply" });
         defer a.free(apply_root);
-        if (rotation) |request| {
-            try node.stageManagedFileRotation(a, io, primary, request.ticket, operator_secret, request.catalog, request.context, .{
+        switch (wrapping) {
+            .ordinary => try primary.stageCheckpoint(operator_secret, primary_path, input.primary_path, admitted, transfer),
+            .inherited => |digest| try primary.stageCheckpointWithPolicy(operator_secret, primary_path, input.primary_path, admitted, transfer, digest),
+            .rotation => |request| try node.stageManagedFileRotation(a, io, primary, request.ticket, operator_secret, request.catalog, request.context, .{
                 .sequence = request.sequence,
                 .cut = expected,
                 .sealed_manifest = input.sealed_manifest,
@@ -2728,9 +2791,7 @@ pub const Replica = struct {
                 .transfer_keys = transfer,
                 .file_key_id = request.file_key_id,
                 .field_key_id = request.field_key_id,
-            });
-        } else {
-            try primary.stageCheckpoint(operator_secret, primary_path, input.primary_path, admitted, transfer);
+            }),
         }
         {
             const cfg: apply.RaftApplyStoreConfig = if (linked) .{ .root_dir = apply_root, .context = node.storage_context } else .{ .root_dir = apply_root, .io = io };
@@ -2782,8 +2843,8 @@ pub const Replica = struct {
     /// The recipient's enrolled keys and the independently authorized cut
     /// must validate the primary, projection and WAL as one generation.
     pub fn verifyCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, root: []const u8, selection: CohortSelection, recipient_state: raft.HardState, transfer: policy.SnapshotKeyring) !void {
-        if (selection.rotation != null) return error.InvalidManagedApplyIdentity;
-        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, selection.cut, transfer, null);
+        const wrapping: ReplicaCheckpointWrapping = if (selection.rotation) |rotation| .{ .require_digest = rotation.wrapping_sha256 } else .none;
+        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, selection.cut, transfer, wrapping);
         defer opened.lease.deinit();
         defer opened.replica.deinit();
         try opened.requireSelection(selection, recipient_state);
@@ -2801,7 +2862,7 @@ pub const Replica = struct {
         const digest = try requireRotationTicket(a, encoded, plan, rotation.ticket.reporter, rotation.sequence, selection, wrapping);
         const root = try node.cohortRotationPath(a, selection, rotation.sequence);
         defer a.free(root);
-        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, selection.cut, transfer, wrapping);
+        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, selection.cut, transfer, .{ .require_ids = wrapping });
         defer opened.lease.deinit();
         defer opened.replica.deinit();
         try opened.requireSelection(selection, recipient_state);
@@ -2946,7 +3007,7 @@ pub const Replica = struct {
         if (expected.index < self.wal.store.hard_state.commit_index) return error.InvalidManagedApplyIdentity;
         const root = try node.cohortGenerationPath(a, selection);
         defer a.free(root);
-        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, expected, transfer, null);
+        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, expected, transfer, .none);
         defer opened.lease.deinit();
         defer opened.replica.deinit();
         try opened.requireSelection(selection, self.wal.store.hard_state);
@@ -2966,7 +3027,7 @@ pub const Replica = struct {
         const plan = ticket.entry.plan;
         if (plan.group.group_id != expected.group or plan.replica_id != self.placement.record.replica_id or
             !std.meta.eql(plan.cohort_digest, @as(?[32]u8, expected.cohort))) return error.InvalidManagedApplyIdentity;
-        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, expected, transfer, null);
+        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, expected, transfer, .none);
         errdefer {
             opened.replica.deinit();
             opened.lease.deinit();
@@ -3000,7 +3061,7 @@ pub const Replica = struct {
         return .{ .lease = opened.lease, .replica = opened.replica, .primary = primary };
     }
 
-    fn openCheckedCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, root: []const u8, expected: checkpoint_wire.CohortCut, transfer: policy.SnapshotKeyring, wrapping: ?ReplicaCheckpointWrappingIds) !CheckedCohortGeneration {
+    fn openCheckedCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, root: []const u8, expected: checkpoint_wire.CohortCut, transfer: policy.SnapshotKeyring, wrapping: ReplicaCheckpointWrapping) !CheckedCohortGeneration {
         const cohort = self.cohort orelse return error.InvalidManagedApplyIdentity;
         const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
         const owner = self.row_owner orelse return error.InvalidManagedApplyIdentity;
@@ -3008,7 +3069,7 @@ pub const Replica = struct {
     }
 
     const CheckpointPrimary = union(enum) {
-        mounted: struct { owner: ManagedFileOwnerRef, secret: []const u8, wrapping: ?ReplicaCheckpointWrappingIds },
+        mounted: struct { owner: ManagedFileOwnerRef, secret: []const u8, wrapping: ReplicaCheckpointWrapping },
         recovered: ManagedFileOwnerRef,
     };
 

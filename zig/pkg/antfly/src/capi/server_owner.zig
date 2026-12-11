@@ -4391,6 +4391,14 @@ pub fn managedFileExportCheckpoint(owner: ?*anyopaque, request: *const kernel_ow
 }
 
 pub fn managedFileStageCheckpoint(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileStageCheckpointRequest) callconv(.c) kernel_owner_abi.Status {
+    return managedFileStageCheckpointImpl(owner, request, null);
+}
+
+pub fn managedFileStageInheritedCheckpoint(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileStageCheckpointRequest, wrapping_digest: *const [32]u8) callconv(.c) kernel_owner_abi.Status {
+    return managedFileStageCheckpointImpl(owner, request, wrapping_digest.*);
+}
+
+fn managedFileStageCheckpointImpl(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileStageCheckpointRequest, inherited_digest: ?[32]u8) kernel_owner_abi.Status {
     const checkpoint = request.checkpoint;
     if (checkpointRequestError(checkpoint)) |status| return status;
     const archive = checkpoint.archive;
@@ -4414,7 +4422,7 @@ pub fn managedFileStageCheckpoint(owner: ?*anyopaque, request: *const kernel_own
     }, .{
         .scope = checkpoint.snapshot_scope,
         .keyring_path = checkpoint.snapshot_keyring.slice(),
-    }) catch |err| return storageOwnerStatusFromError(err);
+    }, inherited_digest) catch |err| return storageOwnerStatusFromError(err);
     return .ok;
 }
 
@@ -4447,7 +4455,11 @@ pub fn managedFileStageRotation(owner: ?*anyopaque, request: *const kernel_owner
 }
 
 pub fn managedFileVerifyCheckpoint(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileVerifyCheckpointRequest, out_receipt: *kernel_owner_abi.ManagedFileAppliedReceipt) callconv(.c) kernel_owner_abi.Status {
-    return managedFileVerifyCheckpointImpl(owner, request, null, out_receipt);
+    return managedFileVerifyCheckpointImpl(owner, request, .none, out_receipt);
+}
+
+pub fn managedFileVerifyInheritedCheckpoint(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileVerifyCheckpointRequest, wrapping_digest: *const [32]u8, out_receipt: *kernel_owner_abi.ManagedFileAppliedReceipt) callconv(.c) kernel_owner_abi.Status {
+    return managedFileVerifyCheckpointImpl(owner, request, .{ .require_digest = wrapping_digest.* }, out_receipt);
 }
 
 pub fn managedFileVerifyRotation(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileVerifyRotationRequest, out_receipt: *kernel_owner_abi.ManagedFileAppliedReceipt) callconv(.c) kernel_owner_abi.Status {
@@ -4459,10 +4471,10 @@ pub fn managedFileVerifyRotation(owner: ?*anyopaque, request: *const kernel_owne
         out_receipt.* = .{};
         return .invalid_argument;
     }
-    return managedFileVerifyCheckpointImpl(owner, &request.checkpoint, .{ .file = request.file_key_id.slice(), .field = request.field_key_id.slice() }, out_receipt);
+    return managedFileVerifyCheckpointImpl(owner, &request.checkpoint, .{ .require_ids = .{ .file = request.file_key_id.slice(), .field = request.field_key_id.slice() } }, out_receipt);
 }
 
-fn managedFileVerifyCheckpointImpl(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileVerifyCheckpointRequest, wrapping: ?managed_file_replica.ReplicaCheckpointWrappingIds, out_receipt: *kernel_owner_abi.ManagedFileAppliedReceipt) kernel_owner_abi.Status {
+fn managedFileVerifyCheckpointImpl(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileVerifyCheckpointRequest, wrapping: managed_file_replica.ReplicaCheckpointWrapping, out_receipt: *kernel_owner_abi.ManagedFileAppliedReceipt) kernel_owner_abi.Status {
     out_receipt.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     if (!validCheckpointPath(request.path) or request.operator_secret.ptr == null or request.operator_secret.len < 32 or request.operator_secret.len > 4096) return .invalid_argument;

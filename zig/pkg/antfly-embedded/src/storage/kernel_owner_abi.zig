@@ -2667,6 +2667,12 @@ pub extern fn antfly_managed_file_stage_checkpoint(
     request: *const ManagedFileStageCheckpointRequest,
 ) callconv(.c) Status;
 
+pub extern fn antfly_managed_file_stage_inherited_checkpoint(
+    owner: ?*anyopaque,
+    request: *const ManagedFileStageCheckpointRequest,
+    wrapping_digest: *const [32]u8,
+) callconv(.c) Status;
+
 pub extern fn antfly_managed_file_stage_rotation(
     owner: ?*anyopaque,
     request: *const ManagedFileStageRotationRequest,
@@ -2675,6 +2681,13 @@ pub extern fn antfly_managed_file_stage_rotation(
 pub extern fn antfly_managed_file_verify_checkpoint(
     owner: ?*anyopaque,
     request: *const ManagedFileVerifyCheckpointRequest,
+    out_receipt: *ManagedFileAppliedReceipt,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_verify_inherited_checkpoint(
+    owner: ?*anyopaque,
+    request: *const ManagedFileVerifyCheckpointRequest,
+    wrapping_digest: *const [32]u8,
     out_receipt: *ManagedFileAppliedReceipt,
 ) callconv(.c) Status;
 
