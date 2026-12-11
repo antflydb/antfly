@@ -121617,6 +121617,62 @@ test "db removing one repair pin preserves pressure gate for another index" {
     try std.testing.expect(!db.async_context.index_repair_replay_pinned.load(.acquire));
 }
 
+test "passage replacement distinguishes a prior primary acknowledgement from a searchable seed" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("passage-prior-row");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .table_storage = .{ .dense_embeddings = .vector_store }, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
+    const scoped = struct {
+        fn expectHit(database: *DB, id: []const u8, present: bool) !void {
+            var result = try database.search(a, .{
+                .index_name = "vec",
+                .primary_text_index_name = "text",
+                .filter_query_json = "{\"term\":{\"tenant\":\"archive\"}}",
+                .filter_doc_ids = &.{id},
+                .dense = .{ .vector = &.{ 1, 0 }, .k = 1 },
+                .limit = 1,
+                .fields = &.{ "page", "tenant" },
+            });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, @intFromBool(present)), result.hits.len);
+            if (present) {
+                try std.testing.expectEqualStrings(id, result.hits[0].id);
+                const parsed = try std.json.parseFromSlice(std.json.Value, a, result.hits[0].stored_data orelse return error.MissingPageProjection, .{});
+                defer parsed.deinit();
+                try std.testing.expectEqualStrings("archive", parsed.value.object.get("tenant").?.string);
+                try std.testing.expectEqualStrings(id, parsed.value.object.get("page").?.string);
+            }
+        }
+    };
+    try db.batch(.{ .writes = &.{
+        .{ .key = "ready", .value = "{\"page\":\"ready\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[1,0]}}" },
+        .{ .key = "foreign", .value = "{\"page\":\"foreign\",\"tenant\":\"other\",\"_embeddings\":{\"vec\":[1,0]}}" },
+    }, .sync_level = .full_index });
+    try scoped.expectHit(&db, "ready", true);
+    var paused = try db.executor.pauseWorker("vec");
+    defer if (paused) db.executor.resumeWorker("vec");
+    try std.testing.expect(paused);
+    try db.batch(.{ .writes = &.{.{ .key = "pending", .value = "{\"page\":\"pending\",\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[1,0]}}" }}, .sync_level = .write });
+    const primary = try db.get(a, "pending") orelse return error.MissingAcknowledgedWrite;
+    defer a.free(primary);
+    try db.executor.waitForIndexes(db.core.nextDerivedSequence(), &.{"text"});
+    try std.testing.expect((db.executor.appliedSequence("vec") orelse 0) < db.core.nextDerivedSequence());
+    try scoped.expectHit(&db, "pending", false);
+    try scoped.expectHit(&db, "ready", true);
+    try scoped.expectHit(&db, "foreign", false);
+    db.executor.resumeWorker("vec");
+    paused = false;
+    try waitForDerivedReplayTarget(&db);
+    try scoped.expectHit(&db, "pending", true);
+    try scoped.expectHit(&db, "foreign", false);
+}
+
 test "passage replacement times final acknowledgement through autonomous dense catch-up" {
     const require_write_latency = platform.env.getenvBool("ANTFLY_BENCH_REQUIRE_WRITE_LATENCY");
     const timing = benchMetricsEnabled() or platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null or require_write_latency;
