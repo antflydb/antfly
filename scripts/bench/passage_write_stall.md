@@ -1288,3 +1288,13 @@ first remains pinned. The cold storage suite checks that the same debt regains
 required admission once the checkpoint completes. This models one cause of
 unproductive exclusive admission. Attribution of an individual public retry
 requires a trace from that request.
+
+Removing the owner-fence admission check makes the DB regression time out
+while the original reader is held. The other 44 cold-split tests passed in
+that control. With the check present all 45 passed on both branches.
+
+The standalone replacement test emits `passage_active_reader` after joining
+the known-positive reader. It records completed queries, maximum service
+time, and the terminal error. The fixture checks the reader outcome before
+applying the write and replacement latency gates so a slow replacement cannot
+hide a concurrent reader failure.

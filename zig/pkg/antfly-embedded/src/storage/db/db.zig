@@ -135659,14 +135659,27 @@ test "passage replacement times final acknowledgement through autonomous dense c
         successes: std.atomic.Value(usize) = .init(0),
         ready: std.Io.Event = .unset,
         err: ?anyerror = null,
+        longest_service_ns: u64 = 0,
+
+        fn finish(self: *@This(), thread: std.Thread) void {
+            self.stop.store(true, .release);
+            thread.join();
+            std.debug.print("passage_active_reader successes={d} max_service_ns={d} error={s}\n", .{
+                self.successes.load(.acquire), self.longest_service_ns, if (self.err) |err| @errorName(err) else "none",
+            });
+        }
+
         fn run(self: *@This()) void {
             defer self.ready.set(std.testing.io);
             while (!self.stop.load(.acquire)) {
                 const during_dispatch = self.dispatch_started.load(.acquire);
+                const started = monotonicTimeNs();
                 const match = Fixture.lookup(self.db, .{ .text_index = "text", .key = "row-0", .page = "row-0", .vector = self.vector }, true, null) catch |err| {
+                    self.longest_service_ns = @max(self.longest_service_ns, monotonicTimeNs() - started);
                     self.err = err;
                     return;
                 };
+                self.longest_service_ns = @max(self.longest_service_ns, monotonicTimeNs() - started);
                 if (!match) {
                     self.err = error.MissingActivePassage;
                     return;
@@ -135787,10 +135800,8 @@ test "passage replacement times final acknowledgement through autonomous dense c
     var reader: Reader = .{ .db = &active, .vector = &marker_vector };
     const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
     {
-        defer {
-            reader.stop.store(true, .release);
-            thread.join();
-        }
+        var joined = false;
+        defer if (!joined) reader.finish(thread);
         reader.ready.waitUncancelable(std.testing.io);
         try std.testing.expect(reader.successes.load(.acquire) > 0);
         const device_before = try bench_io.Device.baseline();
@@ -135914,6 +135925,9 @@ test "passage replacement times final acknowledgement through autonomous dense c
                 if (reads < min_replay_reads) return error.ReplayDeviceReadSignatureMissing;
             } else if (min_replay_reads != 0) return error.MissingBenchmarkDevice;
         }
+        reader.finish(thread);
+        joined = true;
+        if (reader.err) |err| return err;
         try std.testing.expect(targeted != null and caught_up != null and broad != null);
         // The exact IDs and projected pages from the timed result are checked
         // against primary documents after closing the device measurement.
@@ -135929,7 +135943,6 @@ test "passage replacement times final acknowledgement through autonomous dense c
             if (broad.? > 10 * std.time.ns_per_s) return error.BroadRankOneExceededTenSeconds;
         }
     }
-    if (reader.err) |err| return err;
 }
 
 test "dense replacement publishes a vector acknowledged after its build snapshot" {
