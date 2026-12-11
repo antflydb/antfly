@@ -25,7 +25,11 @@ class ReplayCounterTest(unittest.TestCase):
         counters = "8:0 rios=1 rbytes=4096"
         result = parse_wave(wave + ["AFTER", counters, query], "8:0", 0)
         self.assertEqual((result["reads"], result["read_bytes"]), (1, 4096))
+        first_use = parse_wave(wave + ["8:0 ", "AFTER", counters, query], "8:0", 0)
+        self.assertEqual(first_use, result)
         for before, after in [
+            ([], ["8:0 "]),
+            (["8:0 rios=0"], [counters]),
             ([], []),
             ([counters], ["8:0 rios=1"]),
             ([counters], ["8:0 rios=0 rbytes=0"]),
