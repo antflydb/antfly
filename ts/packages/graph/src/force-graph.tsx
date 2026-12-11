@@ -201,6 +201,7 @@ function ForceGraphInner<M = Record<string, unknown>>({
   const minimapNodeColor = React.useCallback(
     (node: Node) => {
       const data = node.data as InternalNodeData | undefined;
+      // design-system: allow color-literal because the minimap paints its nodes in the fixed colors of utils.ts, and a token would change the published minimap in the dark theme
       if (!data?.graphNode) return "#6b7280";
       const idx = typeIndexMap.get(data.graphNode.type) ?? 0;
       return getFallbackColor(idx);
@@ -297,9 +298,11 @@ function ForceGraphInner<M = Record<string, unknown>>({
           <MiniMap
             position="top-right"
             nodeColor={minimapNodeColor}
+            // design-system: allow color-literal because the minimap mask is the same faint shade in both themes, and a token would change the published minimap in the dark theme
             maskColor="rgba(0,0,0,0.08)"
             pannable
             zoomable
+            // design-system: allow inline-style because the minimap reads its drawing size in pixels from style.width and style.height, and a class does not reach it
             style={{ width: 80, height: 56 }}
           />
         )}
