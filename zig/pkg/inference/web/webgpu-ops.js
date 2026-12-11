@@ -573,7 +573,8 @@ export class WebGPUOps {
     return true;
   }
 
-  createBuffer(sizeBytes) {
+  /** A worker assigns `assignedId` itself (from 2^30 up) to skip a round trip. */
+  createBuffer(sizeBytes, assignedId) {
     const size = toJsIndex(sizeBytes, 'GPU buffer size');
     if (this.maxBufferBytes !== undefined) {
       const live = [...this.buffers.values()].reduce((sum, buffer) => sum + buffer.size, 0);
@@ -583,7 +584,8 @@ export class WebGPUOps {
       size,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
-    const id = this.nextId++;
+    const id = assignedId ?? this.nextId++;
+    if (this.buffers.has(id)) throw new Error(`GPU buffer id ${id} is already in use`);
     this.buffers.set(id, buf);
     return id;
   }
@@ -1749,6 +1751,21 @@ export class WebGPUOps {
 
       case 'create_buffer': {
         result = this.createBuffer(msg.size);
+        break;
+      }
+
+      case 'create_buffer_id':
+        this.createBuffer(msg.size, msg.id);
+        break;
+
+      case 'write_buffer': {
+        const buf = this.buffers.get(msg.id);
+        const offset = toJsIndex(msg.offsetBytes, 'GPU buffer offset');
+        const size = msg.data.byteLength;
+        if (!buf || size % 4 !== 0 || offset % 4 !== 0 || offset > buf.size || size > buf.size - offset) {
+          throw new Error(`GPU upload of ${size} bytes at ${offset} does not fit buffer ${msg.id}`);
+        }
+        if (size > 0) this.device.queue.writeBuffer(buf, offset, msg.data);
         break;
       }
 

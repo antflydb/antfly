@@ -32,11 +32,12 @@ const INFERENCE_RUNTIME_ID = '__ANTFLY_RUNTIME_ID__';
 // thread performs the async staging buffer map.
 //
 // Protocol:
-//   Fire-and-forget GPU ops (upload, matmul, attention, free):
+//   Fire-and-forget GPU ops (create with a worker-assigned id, upload, matmul,
+//   attention, free):
 //     Worker sends postMessage({type:'gpu', ...})
 //     Worker continues immediately (no blocking)
 //
-//   Sync GPU ops (is_available, create_buffer, download):
+//   Sync GPU ops (is_available, download):
 //     Worker resets ctrl[0] = 0
 //     Worker sends postMessage({type:'gpu-sync', ...})
 //     Worker calls Atomics.wait(ctrl, 0, 0) → blocks
@@ -98,20 +99,30 @@ function gpuTransferChunkSize(byteLength) {
   return capacity;
 }
 
-function gpuWriteBufferAtOffsetSync(id, offsetBytes, srcBytes) {
-  const maxChunk = gpuTransferChunkSize(srcBytes.length);
+// Uploads post a transferred copy and do not wait: messages to the main thread
+// keep their order, so the write lands before any later dispatch or download.
+// Copies are capped so a large weight does not double in memory at once.
+const GPU_UPLOAD_CHUNK = 64 << 20;
+
+function gpuWriteBufferAtOffset(id, offsetBytes, srcBytes) {
+  if (srcBytes.length % 4 !== 0) throw new RangeError('GPU transfer length must be a nonnegative multiple of four bytes');
   if (!Number.isSafeInteger(offsetBytes) || offsetBytes < 0 || offsetBytes % 4 !== 0) {
     throw new RangeError('GPU upload offset must be a nonnegative multiple of four bytes');
   }
-  let offset = 0;
-  while (offset < srcBytes.length) {
-    const take = Math.min(maxChunk, srcBytes.length - offset);
-    const dst = new Uint8Array(sab, DATA_OFFSET, take);
-    dst.set(srcBytes.subarray(offset, offset + take));
-    const result = gpuSync({ cmd: 'write_buffer_at_offset', id, offsetBytes: offsetBytes + offset, sizeBytes: take });
-    if (result !== 0) throw Object.assign(new Error(`GPU upload failed at byte offset ${offsetBytes + offset}`), { fatal: true });
-    offset += take;
+  for (let offset = 0; offset < srcBytes.length; offset += GPU_UPLOAD_CHUNK) {
+    const data = srcBytes.slice(offset, Math.min(srcBytes.length, offset + GPU_UPLOAD_CHUNK));
+    gpuAsync({ cmd: 'write_buffer', id, offsetBytes: offsetBytes + offset, data }, [data.buffer]);
   }
+}
+
+// Buffer ids come from the worker, above the main thread's own, so creating
+// one does not wait for a reply either.
+let nextGpuBufferId = 0x40000000;
+
+function gpuCreateBuffer(size) {
+  const id = nextGpuBufferId++;
+  gpuAsync({ cmd: 'create_buffer_id', id, size });
+  return id;
 }
 
 function gpuReadBufferSync(id, dstBytes) {
@@ -164,7 +175,7 @@ function getGpuImports(memoryFn) {
   return {
     gpu_is_available: () => gpuSync({ cmd: 'is_available' }),
 
-    gpu_create_buffer: (size) => gpuSync({ cmd: 'create_buffer', size }),
+    gpu_create_buffer: (size) => gpuCreateBuffer(size),
 
     gpu_free_buffer: (id) => {
       gpuAsync({ cmd: 'free_buffer', id });
@@ -174,7 +185,7 @@ function getGpuImports(memoryFn) {
       const ptrIndex = toJsIndex(ptr, 'WASM pointer');
       const byteSize = toJsIndex(size, 'GPU upload size');
       const src = new Uint8Array(memoryFn().buffer, ptrIndex, byteSize);
-      gpuWriteBufferAtOffsetSync(id, 0, src);
+      gpuWriteBufferAtOffset(id, 0, src);
     },
 
     gpu_download: (id, ptr, size) => {
@@ -491,7 +502,7 @@ function getGpuImports(memoryFn) {
       const ptrIndex = toJsIndex(ptr, 'WASM pointer');
       const byteSize = toJsIndex(sizeBytes, 'GPU upload size');
       const src = new Uint8Array(memoryFn().buffer, ptrIndex, byteSize);
-      gpuWriteBufferAtOffsetSync(id, toJsIndex(offsetBytes, 'GPU buffer offset'), src);
+      gpuWriteBufferAtOffset(id, toJsIndex(offsetBytes, 'GPU buffer offset'), src);
     },
 
     gpu_cross_attention: (q, k, v, mask, out, batch, decSeq, encSeq, numHeads, headDim) => {
@@ -1776,7 +1787,7 @@ self.onmessage = async (e) => {
           const gpuResidency = typeof wasm.register_weight_gguf_gpu === 'function'
             ? {
                 createBuffer: (sizeBytes) => gpuSync({ cmd: 'create_buffer', size: sizeBytes }),
-                writeBufferAtOffset: (id, offsetBytes, srcBytes) => gpuWriteBufferAtOffsetSync(id, offsetBytes, srcBytes),
+                writeBufferAtOffset: (id, offsetBytes, srcBytes) => gpuWriteBufferAtOffset(id, offsetBytes, srcBytes),
                 freeBuffer: (id) => gpuAsync({ cmd: 'free_buffer', id }),
               }
             : null;
