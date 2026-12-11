@@ -5486,17 +5486,15 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (entry.group_id != group_id) continue;
             if (controls.startup_shared_open and (!std.mem.eql(u8, entry.table_name, table_name) or entry.retired or entry.closing or
                 entry.opened_for_historical_apply or !exactApplyDescriptor(entry, descriptor))) return error.StartupOwnerNeedsExclusiveReconcile;
-            // Teardown retains this group's entry until physical close completes.
-            // Retry its removal even when an unrelated cold open stays paused.
-            if (entry.closing) return error.StorageKernelOwnerTransitionRequired;
+            const peer = try self.mutex.reservations.peerForExistingOwner(entry.closing);
             if (!std.mem.eql(u8, entry.table_name, table_name)) continue;
             // During another group's recovery, only an exact warm lease may
             // bypass lifecycle serialization. Never initiate retirement or
             // reconfiguration through this path. All normal fences below apply.
-            if (self.mutex.reservations.first() != null and (entry.retired or
+            if (peer != null and (entry.retired or
                 controls.historical_raft_apply or
                 entry.opened_for_historical_apply or (controls.prepare_graph_indexes and !entry.graph_replay_indexes_prepared) or
-                !descriptorMatches(entry, descriptor, true))) return self.coldSlotBusyLocked(controls, self.mutex.reservations.first().?.group);
+                !descriptorMatches(entry, descriptor, true))) return self.coldSlotBusyLocked(controls, peer.?.group);
             // A cached owner opened before restore intent must drain as well.
             // Compare the admitted binding in memory; warm hits need no marker I/O.
             // Ordinary descriptor acquisition may inherit an admitted restore

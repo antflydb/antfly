@@ -40,6 +40,13 @@ pub fn Reservations(comptime Lookup: type) type {
             return self.openings[0] orelse self.openings[1];
         }
 
+        /// A closing owner stays registered until its physical teardown finishes.
+        /// Subscribing to a peer here would miss the serving owner's release.
+        pub fn peerForExistingOwner(self: *@This(), closing: bool) error{StorageKernelOwnerTransitionRequired}!?Opening {
+            if (closing) return error.StorageKernelOwnerTransitionRequired;
+            return self.first();
+        }
+
         pub fn freeSlot(self: *@This()) *?Opening {
             for (&self.openings) |*slot| if (slot.* == null) return slot;
             unreachable;
@@ -210,6 +217,16 @@ test "unrelated cold reads have one reserved slot during background inspection" 
     try std.testing.expectEqual(@as(?u64, 1), slots.blocker(3, "third", true));
     fg.* = null;
     try std.testing.expect(slots.first() == null);
+}
+
+test "closing serving owner retries teardown while an unrelated open stays paused" {
+    var slots: Reservations(void) = .{};
+    slots.freeSlot().* = .{ .group = 9, .path = "replacement", .background_inspection = true };
+    for (0..8) |_| try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, slots.peerForExistingOwner(true));
+    try std.testing.expectEqual(@as(u64, 9), (try slots.peerForExistingOwner(false)).?.group);
+    // With teardown complete the serving root can use its foreground reservation.
+    try std.testing.expectEqual(@as(?u64, null), slots.blocker(1, "serving", true));
+    try std.testing.expectEqual(@as(?u64, 9), slots.blocker(1, "replacement", true));
 }
 
 test "cold serving wave completes while unrelated replacement open stays paused" {
