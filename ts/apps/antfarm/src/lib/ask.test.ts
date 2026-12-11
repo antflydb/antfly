@@ -9,7 +9,6 @@ import {
   askErrorMessage,
   askFailureData,
   askHistory,
-  askOptionsKey,
   askRequest,
   confidenceStatus,
   defaultAskOptions,
@@ -127,16 +126,6 @@ describe("the request for a question", () => {
     expect(numberWithin("0", limits)).toBe(1);
     expect(numberWithin("900", limits)).toBe(50);
     expect(numberWithin("", limits)).toBe(10);
-  });
-
-  it("tells a change of the source from a change of any option", () => {
-    const base = defaultAskOptions("by_meaning");
-    const limited = { ...base, limit: "20" };
-    expect(askOptionsKey(limited, "source")).toBe(askOptionsKey(base, "source"));
-    expect(askOptionsKey(limited, "all")).not.toBe(askOptionsKey(base, "all"));
-    expect(askOptionsKey({ ...base, index: "titles" }, "source")).not.toBe(
-      askOptionsKey(base, "source")
-    );
   });
 });
 

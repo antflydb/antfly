@@ -567,7 +567,9 @@ them.
   document's own address when it has one, its key and its score) and its follow-up
   questions. A follow-up question, and an answer to a question the model asks back, is
   asked when it is chosen. "Clear conversation" empties it. A canceled turn keeps what
-  arrived. Choosing another index or generator starts a new conversation.
+  arrived. Choosing another index or generator keeps the conversation: a question that is
+  running goes on, and the next is asked with the options on the page. Each answer names the
+  model that gave it.
 - **Result bar:** the questions asked, the model and the time of the last answer, "Copy
   conversation", and Raw: the request the form holds before it is sent, then the request
   that was sent and the events of its response.

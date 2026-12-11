@@ -5,7 +5,7 @@ import {
   WorkbenchRequest,
   WorkbenchResult,
 } from "@antfly/design-system/console";
-import { useEffect, useId, useRef } from "react";
+import { useId } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useAsk } from "@/hooks/use-ask";
 import {
@@ -14,7 +14,6 @@ import {
   ASK_EMPTY,
   answerPipelinePath,
   askFailureData,
-  askOptionsKey,
   askPageHref,
   askRequest,
   conversationText,
@@ -41,16 +40,9 @@ function Ask({ table, indexes }: { table: string; indexes: SearchIndex[] }) {
   const questionId = useId();
   const [params] = useSearchParams();
 
-  // A conversation belongs to one index and one generator. Choosing another
-  // of either stops the question that is running and empties the conversation.
-  const source = askOptionsKey(options, "source");
-  const asked = useRef(source);
-  useEffect(() => {
-    if (asked.current === source) return;
-    asked.current = source;
-    clear();
-  }, [source, clear]);
-
+  // Choosing another index or generator keeps the conversation: a question that
+  // is running goes on, and the next is asked with the options on the page. Each
+  // answer names the model that gave it, and only "Clear conversation" empties it.
   const canAsk = !isRunning && generator !== null && !request.unavailableReason;
   const ask = async (text: string) => {
     const asking = text.trim();

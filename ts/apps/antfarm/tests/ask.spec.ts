@@ -157,8 +157,8 @@ test("the index a question is searched in is kept in the address", async ({ page
   await content(page).getByLabel("Index", { exact: true }).click();
   await page.getByRole("option", { name: /No vector index/ }).click();
   await expect(page).toHaveURL(/\/tables\/docs\/ask\?retrieval=planned$/);
-  // A conversation belongs to one index.
-  await expect(turns(page)).toHaveCount(0);
+  // The conversation stays when the index changes, until the person clears it.
+  await expect(turns(page)).toHaveCount(1);
   expect(api.errors).toEqual([]);
 });
 

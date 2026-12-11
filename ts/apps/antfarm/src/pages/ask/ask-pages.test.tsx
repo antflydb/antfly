@@ -460,7 +460,7 @@ describe("Ask", () => {
     expect(agent.asked[1]).toMatchObject({ query: "Chile" });
   });
 
-  it("keeps the index and a generator chosen here in the address, and starts a new conversation", async () => {
+  it("keeps the index and a generator chosen here in the address, and keeps the conversation", async () => {
     fakeTablesServer({ docs: DOCS });
     const agent = retrievalStream();
     renderConsole(ROUTES, "/tables/docs/ask?index=titles");
@@ -477,14 +477,15 @@ describe("Ask", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Choose OpenAI" }));
     expect(address()).toBe("/tables/docs/ask?index=titles&provider=openai&model=gpt-4.1");
-    // A conversation belongs to one generator.
-    await waitFor(() => expect(turns()).toHaveLength(0));
+    // The conversation stays, and the next question is asked with the generator chosen.
+    expect(turns()).toHaveLength(1);
+    expect(screen.getByText("The Cold river.")).toBeTruthy();
 
     typeQuestion("Again?");
     fireEvent.click(screen.getByRole("button", { name: "Ask question" }));
     await agent.latest();
     expect(agent.asked[1]).toMatchObject({ generator: { provider: "openai", model: "gpt-4.1" } });
-    expect(agent.asked[1]).not.toHaveProperty("messages");
+    expect(agent.asked[1]).toHaveProperty("messages");
   });
 
   it("has the model plan full-text searches for a table with no vector index", async () => {

@@ -118,15 +118,6 @@ export function numberWithin(
   return Math.min(limits.max, Math.max(limits.min, parsed));
 }
 
-/**
- * The parts of the options that change what a request asks. A conversation
- * belongs to one index and one generator, and a pipeline result to all of it.
- */
-export function askOptionsKey(options: AskOptions, parts: "source" | "all"): string {
-  if (parts === "source") return JSON.stringify([options.index, options.generator]);
-  return JSON.stringify(options);
-}
-
 // The indexes a question can be searched in.
 
 /** The vector indexes of a table, which a question can be searched in by meaning. */
