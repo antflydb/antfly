@@ -168,6 +168,43 @@ pub fn loadOutput(a: A, io: std.Io, path: []const u8, output: Output) ![]const u
     return formatCatalog(a, state, io, catalog.endpoint, catalog.sources, catalog.principals, output);
 }
 
+// Cloud can wrap the upstream error in an RFC 7807 detail and a gateway
+// envelope. Expose only bounded machine identifiers in CLI diagnostics.
+fn safeDiagnosticID(value: []const u8) ?[]const u8 {
+    if (value.len == 0 or value.len > 128) return null;
+    for (value) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-' and byte != '.') return null;
+    }
+    return value;
+}
+
+fn catalogErrorCode(a: A, body: []const u8, depth: u8) ?[]const u8 {
+    if (body.len == 0 or body.len > 16 * 1024 or depth > 2) return null;
+    const envelope = std.json.parseFromSliceLeaky(struct {
+        code: ?[]const u8 = null,
+        @"error": ?[]const u8 = null,
+        detail: ?[]const u8 = null,
+    }, a, body, .{ .ignore_unknown_fields = true }) catch return null;
+    if (envelope.code) |code| if (safeDiagnosticID(code)) |valid| return valid;
+    if (envelope.@"error") |value| {
+        if (safeDiagnosticID(value)) |code| return code;
+        if (catalogErrorCode(a, value, depth + 1)) |code| return code;
+    }
+    if (envelope.detail) |detail| return catalogErrorCode(a, detail, depth + 1);
+    return null;
+}
+
+test "catalog diagnostics preserve wrapped backend codes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const backend = try std.json.Stringify.valueAlloc(a, .{ .code = "index_rebuilding" }, .{});
+    const gateway = try std.json.Stringify.valueAlloc(a, .{ .@"error" = backend }, .{});
+    const problem = try std.json.Stringify.valueAlloc(a, .{ .detail = gateway }, .{});
+    try std.testing.expectEqualStrings("index_rebuilding", catalogErrorCode(a, problem, 0).?);
+    try std.testing.expect(safeDiagnosticID("invalid\nidentifier") == null);
+}
+
 /// Discover ordinary catalog-table rows through the caller's data-plane identity.
 /// Server authentication/RLS controls which catalog and content rows are visible.
 pub fn discover(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u8, credential: ?[]const u8, principals: []const []const u8, timeout_ms: u64) ![]const u8 {
@@ -196,6 +233,7 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
     var previous: ?[]const u8 = null;
     var wire_bytes: usize = 0;
     var policy: ?[]const u8 = null;
+    var managed_offset: ?usize = if (session != null and source_id == null and std.mem.eql(u8, catalog_table, "antfly_sources")) 0 else null;
     const query = if (source_id) |id|
         try std.json.Stringify.valueAlloc(state, .{ .doc_id = .{ .ids = [_][]const u8{id} } }, .{})
     else
@@ -220,6 +258,7 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
                 try headers.append(state, .{ "Prefer", "retained-snapshot" });
                 try headers.append(state, .{ "User-Agent", "grepaf/" ++ @import("grep_build_options").version });
                 if (auth) |value| try headers.append(state, .{ "Authorization", value });
+                if (managed_offset) |offset| try headers.append(state, .{ "X-Antfly-Catalog-Page", try std.fmt.allocPrint(state, "{d}", .{offset}) });
                 if (policy) |value| try headers.append(state, .{ "X-Antfly-Catalog-Access", value });
                 var result = try http.post(url, .{ .borrowed_body = body, .headers = headers.items, .timeout_ms = timeout_ms, .max_response_size = 1024 * 1024, .max_retries = 0, .follow_redirects = false, .cookies_enabled = false });
                 if (result.status.code == 401 and attempt == 0 and session != null) {
@@ -229,7 +268,12 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
                 }
                 errdefer result.deinit();
                 if (session != null and result.status.code == 409) return error.CloudDiscoveryChanged;
-                if (!result.ok()) return error.SourceCatalogUnavailable;
+                if (!result.ok()) {
+                    const code = catalogErrorCode(state, result.body orelse "", 0) orelse "unknown";
+                    const request_id = safeDiagnosticID(result.header("x-request-id") orelse "") orelse "unknown";
+                    std.debug.print("catalog query failed (HTTP {d}, code={s}, request_id={s})\n", .{ result.status.code, code, request_id });
+                    return error.SourceCatalogUnavailable;
+                }
                 break :response result;
             }
             return error.CloudLoginRequired;
@@ -250,15 +294,33 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
         const Hit = struct { _id: []const u8, _source: Record };
         const Envelope = struct { responses: []const struct { status: u32, live_read: bool = false, remote_snapshot: ?[]const u8 = null, @"error": ?std.json.Value = null, hits: struct { hits: []const Hit } } };
         const page = try std.json.parseFromSliceLeaky(Envelope, state, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-        if (page.responses.len == 1 and page.responses[0].status == 200 and page.responses[0].live_read)
-            return error.RetainedSnapshotUnavailable;
         if (page.responses.len != 1 or page.responses[0].status != 200 or page.responses[0].@"error" != null) return error.InvalidSourceCatalog;
         const result = page.responses[0];
-        const received = result.remote_snapshot orelse return error.InvalidSourceCatalog;
-        if (received.len == 0) return error.InvalidSourceCatalog;
-        if (snapshot) |pinned| {
-            if (!std.mem.eql(u8, pinned, received)) return error.SourceCatalogChanged;
-        } else snapshot = received;
+        var managed = false;
+        if (managed_offset) |offset| {
+            if (response.header("x-antfly-catalog-next")) |cursor| {
+                managed = true;
+                if (!result.live_read and (result.remote_snapshot == null or result.remote_snapshot.?.len == 0)) return error.InvalidSourceCatalog;
+                if (std.mem.eql(u8, cursor, "end")) {
+                    managed_offset = null;
+                } else {
+                    const next = std.fmt.parseInt(usize, cursor, 10) catch return error.InvalidSourceCatalog;
+                    if (next != offset + 64 or next >= 1000) return error.InvalidSourceCatalog;
+                    managed_offset = next;
+                }
+            } else {
+                if (offset != 0) return error.CloudDiscoveryChanged;
+                managed_offset = null;
+            }
+        }
+        if (!managed) {
+            if (result.live_read) return error.RetainedSnapshotUnavailable;
+            const received = result.remote_snapshot orelse return error.InvalidSourceCatalog;
+            if (received.len == 0) return error.InvalidSourceCatalog;
+            if (snapshot) |pinned| {
+                if (!std.mem.eql(u8, pinned, received)) return error.SourceCatalogChanged;
+            } else snapshot = received;
+        }
         if (result.hits.hits.len > 64) return error.InvalidSourceCatalog;
         for (result.hits.hits) |hit| {
             if (source_id) |id| if (!std.mem.eql(u8, id, hit._id)) return error.InvalidSourceCatalog;
@@ -275,7 +337,7 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
             try sources.append(state, binding);
             if (sources.items.len > 1000) return error.SourceCatalogBudgetExceeded;
         }
-        if (result.hits.hits.len < 64) {
+        if (if (managed) managed_offset == null else result.hits.hits.len < 64) {
             return formatCatalog(a, state, io, endpoint, sources.items, principals, output);
         }
     }
