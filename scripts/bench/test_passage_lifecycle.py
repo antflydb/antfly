@@ -155,7 +155,7 @@ class ProbeTest(unittest.TestCase):
         from urllib.error import HTTPError
 
         body = BytesIO(
-            b'{"error":"StorageReadTemporarilyUnavailable","doc":"private page"}'
+            b'{"code":"storage_read_temporarily_unavailable","message":"storage read temporarily unavailable","retryable":true,"doc":"private page"}'
         )
         http_error = HTTPError("http://localhost/query", 503, "busy", {}, body)
         outer = observe(Mock(side_effect=http_error), row, targeted=True)
@@ -173,7 +173,7 @@ class ProbeTest(unittest.TestCase):
         )
         self.assertTrue(body.closed)
         self.assertEqual(
-            outer["reported_error_tokens"], ["StorageReadTemporarilyUnavailable"]
+            outer["reported_error_tokens"], ["storage_read_temporarily_unavailable"]
         )
         self.assertEqual(
             inner["reported_error_tokens"], ["storage_descriptor_pressure"]
