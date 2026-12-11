@@ -6,12 +6,29 @@ import {
   WorkbenchResult,
 } from "@antfly/design-system/console";
 import { useEffect, useId, useRef } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useAsk } from "@/hooks/use-ask";
-import { ASK_BEFORE, ASK_DESCRIPTION, ASK_EMPTY, askOptionsKey, turnIsEmpty } from "@/lib/ask";
+import {
+  ASK_BEFORE,
+  ASK_DESCRIPTION,
+  ASK_EMPTY,
+  answerPipelinePath,
+  askFailureData,
+  askOptionsKey,
+  askPageHref,
+  askRequest,
+  conversationText,
+  NO_GENERATOR,
+  turnDuration,
+  turnHasNothing,
+  turnIsEmpty,
+  turnRaw,
+} from "@/lib/ask";
+import { PREFERENCES_PATH } from "@/lib/routes";
 import type { SearchIndex } from "@/lib/search";
 import { tableCrumb } from "../tables/use-table-page";
-import { AskOptionsFields } from "./ask-options";
-import { AskTurns } from "./ask-turns";
+import { AskInstructionsFields, AskSettingsFields } from "./ask-options";
+import { AskAnswer } from "./ask-turns";
 import { AskFrame, useAskRequest } from "./use-ask-request";
 
 const RUN = "Ask question";
@@ -22,6 +39,7 @@ function Ask({ table, indexes }: { table: string; indexes: SearchIndex[] }) {
   const conversation = useAsk(table, { exchange: true });
   const { turns, isRunning, clear } = conversation;
   const questionId = useId();
+  const [params] = useSearchParams();
 
   // A conversation belongs to one index and one generator. Choosing another
   // of either stops the question that is running and empties the conversation.
@@ -47,20 +65,46 @@ function Ask({ table, indexes }: { table: string; indexes: SearchIndex[] }) {
   const latest = turns.at(-1);
   const nothing = !isRunning && latest !== undefined && turnIsEmpty(latest);
   const answered = turns.filter((turn) => turn.status !== "running").length;
+  const latestTime = latest ? turnDuration(latest) : null;
+
+  // The Raw view shows the request the form holds before it is sent, and
+  // after a question the request that was sent with what came back.
+  const ended = turns.filter((turn) => turn.status !== "running");
+  const raw =
+    question.trim() && generator && !isRunning
+      ? {
+          request: JSON.stringify(
+            askRequest(table, question.trim(), options, generator, ended),
+            null,
+            2
+          ),
+          response: null,
+        }
+      : latest
+        ? turnRaw(latest)
+        : { request: null, response: null };
+
+  const failure = conversation.error && !isRunning ? conversation.error : null;
+  const serverMessage = failure ? askFailureData(failure) : null;
 
   return (
     <WorkbenchPage
       title="Ask"
       description={ASK_DESCRIPTION}
       parents={[tableCrumb(table)]}
+      layout="conversation"
+      reset={{
+        label: "Reset request",
+        // Resetting stops a question that is running. The conversation stays.
+        onSelect: () => {
+          conversation.cancel();
+          request.reset();
+        },
+      }}
       actions={[
         {
-          label: "Reset request",
-          // Resetting stops a question that is running. The conversation stays.
-          onSelect: () => {
-            conversation.cancel();
-            request.reset();
-          },
+          label: "Open answer pipeline",
+          href: askPageHref(answerPipelinePath(table), params),
         },
       ]}
       run={{
@@ -71,16 +115,18 @@ function Ask({ table, indexes }: { table: string; indexes: SearchIndex[] }) {
       }}
       onRun={() => void ask(question)}
       onCancel={conversation.cancel}
+      missing={
+        request.noGenerator
+          ? {
+              sentence: NO_GENERATOR,
+              action: { label: "Open Preferences", href: PREFERENCES_PATH },
+              keepsRequest: true,
+            }
+          : null
+      }
     >
       <WorkbenchRequest
-        options={
-          <AskOptionsFields
-            options={options}
-            onChange={request.setOptions}
-            indexes={indexes}
-            defaultGenerator={request.defaultGenerator}
-          />
-        }
+        options={<AskInstructionsFields options={options} onChange={request.setOptions} />}
       >
         <FormField label="Question" htmlFor={questionId}>
           <Textarea
@@ -90,27 +136,56 @@ function Ask({ table, indexes }: { table: string; indexes: SearchIndex[] }) {
             onChange={(event) => setQuestion(event.target.value)}
           />
         </FormField>
+        <AskSettingsFields
+          options={options}
+          onChange={request.setOptions}
+          indexes={indexes}
+          defaultGenerator={request.defaultGenerator}
+        />
       </WorkbenchRequest>
       <WorkbenchResult
         title="Conversation"
         before={ASK_BEFORE}
         summary={answered === 1 ? "1 question asked." : `${answered} questions asked.`}
+        ran={{
+          count: { label: "Questions", value: String(answered) },
+          model: latest?.generator ?? undefined,
+          time: latestTime ?? undefined,
+        }}
         empty={nothing ? ASK_EMPTY : null}
         error={
-          conversation.error && !isRunning
+          failure
             ? {
                 title: "Unable to answer this question",
-                message: request.errorMessage(conversation.error),
+                message: request.errorMessage(failure),
+                data: serverMessage ? { label: "Server message", value: serverMessage } : undefined,
               }
             : null
         }
+        raw={raw}
+        copy={
+          ended.some((turn) => turn.answer.trim())
+            ? { label: "Copy conversation", value: conversationText(ended) }
+            : undefined
+        }
         partial
-        conversation={{ onClear: clear }}
-      >
-        {turns.length > 0 ? (
-          <AskTurns turns={turns} onAsk={(text) => void ask(text)} canAsk={canAsk} />
-        ) : undefined}
-      </WorkbenchResult>
+        conversation={{
+          onClear: clear,
+          turns: turns.map((turn, at) => ({
+            id: turn.id,
+            asked: turn.question,
+            answer:
+              turn.status === "running" && turnHasNothing(turn) ? undefined : (
+                <AskAnswer
+                  turn={turn}
+                  last={at === turns.length - 1}
+                  onAsk={(text) => void ask(text)}
+                  canAsk={canAsk}
+                />
+              ),
+          })),
+        }}
+      />
     </WorkbenchPage>
   );
 }

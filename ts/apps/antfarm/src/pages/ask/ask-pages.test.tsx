@@ -181,6 +181,20 @@ async function ready(run: string) {
   return (await screen.findByRole("button", { name: run })) as HTMLButtonElement;
 }
 
+/** The turns of the conversation, as the template draws them. */
+function turns(): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>('[data-slot="workbench-turn"]'));
+}
+
+/** The turn that asked a question. */
+function turnOf(question: string): HTMLElement {
+  const found = turns().find((turn) =>
+    turn.querySelector('[data-slot="workbench-turn-asked"]')?.textContent?.includes(question)
+  );
+  if (!found) throw new Error(`No turn asked "${question}".`);
+  return found;
+}
+
 function typeQuestion(text: string) {
   fireEvent.change(screen.getByLabelText("Question"), { target: { value: text } });
 }
@@ -220,15 +234,25 @@ describe("Ask", () => {
     });
     expect(agent.asked[0]).not.toHaveProperty("messages");
 
-    await stream.send("hit", { _id: "river-1", _score: 0.91, _source: { title: "Cold river" } });
+    await stream.send("hit", {
+      _id: "river-1",
+      _score: 0.91,
+      _source: { title: "Cold river", url: "https://rivers.example/cold" },
+    });
     await stream.send("generation", "The Cold ");
     // The words that have arrived are shown while the rest is on its way.
-    const turn = screen.getByRole("article", { name: /Which rivers\?/ });
+    const turn = turnOf("Which rivers?");
     expect(within(turn).getByText("The Cold")).toBeTruthy();
     await stream.send("generation", "river.");
     await stream.send("done", {
       status: "completed",
-      hits: [{ _id: "river-1", _score: 0.91, _source: { title: "Cold river" } }],
+      hits: [
+        {
+          _id: "river-1",
+          _score: 0.91,
+          _source: { title: "Cold river", url: "https://rivers.example/cold" },
+        },
+      ],
       followup_questions: ["Which hills?"],
       generation_confidence: 0.82,
       context_relevance: 0.7,
@@ -239,10 +263,21 @@ describe("Ask", () => {
     expect(within(turn).getByText("The Cold river.")).toBeTruthy();
     expect(within(turn).getByText("1 source")).toBeTruthy();
     expect(within(turn).getByText("river-1")).toBeTruthy();
+    // A source with an address of its own opens it, under its title.
+    const link = within(turn).getByRole("link", { name: "Cold river" });
+    expect(link.getAttribute("href")).toBe("https://rivers.example/cold");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(within(turn).getByText(/^Answered by ollama\/llama3 in /)).toBeTruthy();
     expect(
-      within(turn).getByText("Confidence in the answer 82%. Relevance of the context 70%.")
+      within(turn).getByRole("progressbar", { name: "Confidence in the answer" })
     ).toBeTruthy();
+    expect(within(turn).getByText("82%")).toBeTruthy();
+    expect(within(turn).getByText("70%")).toBeTruthy();
     expect(screen.getAllByText("1 question asked.").length).toBeGreaterThan(0);
+    // The result bar says how many were asked, and which model answered last.
+    const facts = screen.getByRole("region", { name: "Conversation" });
+    expect(within(facts).getByText("Questions")).toBeTruthy();
+    expect(within(facts).getAllByText("ollama/llama3").length).toBeGreaterThan(0);
     // The field is ready for the next question.
     expect((screen.getByLabelText("Question") as HTMLTextAreaElement).value).toBe("");
 
@@ -261,14 +296,66 @@ describe("Ask", () => {
     await next.send("done", { status: "completed", hits: [], generation: "The Green hill." });
     await next.close();
     await ready("Ask question");
-    expect(screen.getAllByRole("article")).toHaveLength(2);
+    expect(turns()).toHaveLength(2);
     expect(screen.getAllByText("2 questions asked.").length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "Copy conversation" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Clear conversation" }));
-    expect(screen.queryByRole("article")).toBeNull();
+    expect(turns()).toHaveLength(0);
     expect(
       screen.getByText("Ask a question to see the answer and the documents it came from.")
     ).toBeTruthy();
+  });
+
+  it("sends on Enter, keeps the settings a person tunes out of Options, and links to the pipeline", async () => {
+    fakeTablesServer({ docs: DOCS });
+    const agent = retrievalStream();
+    renderConsole(ROUTES, "/tables/docs/ask?index=titles&provider=openai&model=gpt-4.1");
+    await ready("Ask question");
+    const options = document.querySelector('[data-slot="workbench-options"]') as HTMLElement;
+    for (const label of ["Index", "Result limit", "Classify the question"]) {
+      expect(options.contains(screen.getByLabelText(label))).toBe(false);
+    }
+    expect(options.contains(screen.getByRole("button", { name: "Choose OpenAI" }))).toBe(false);
+    expect(options.contains(screen.getByLabelText("System prompt"))).toBe(true);
+    expect(screen.getByRole("link", { name: "Open answer pipeline" }).getAttribute("href")).toBe(
+      "/tables/docs/ask/pipeline?index=titles&provider=openai&model=gpt-4.1"
+    );
+
+    typeQuestion("Which rivers?");
+    // Enter in the system prompt starts a new line, and Enter in the question sends it.
+    fireEvent.keyDown(screen.getByLabelText("System prompt"), { key: "Enter" });
+    expect(agent.asked).toHaveLength(0);
+    fireEvent.keyDown(screen.getByLabelText("Question"), { key: "Enter" });
+    await agent.latest();
+    expect(agent.asked[0]).toMatchObject({ query: "Which rivers?" });
+  });
+
+  it("shows the request before it is sent, and the request and response after, as Raw", async () => {
+    fakeTablesServer({ docs: DOCS });
+    const agent = retrievalStream();
+    renderConsole(ROUTES, "/tables/docs/ask");
+    await ready("Ask question");
+    typeQuestion("Which rivers?");
+    fireEvent.click(screen.getByRole("radio", { name: "Raw" }));
+    const request = screen.getByRole("group", { name: "Request" });
+    expect(request.textContent).toContain('"query": "Which rivers?"');
+    expect(screen.queryByRole("group", { name: "Response" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Ask question" }));
+    const stream = await agent.latest();
+    await stream.send("generation", "The Cold ");
+    await stream.send("generation", "river.");
+    await stream.send("done", { status: "completed", hits: [] });
+    await stream.close();
+    await ready("Ask question");
+    const response = screen.getByRole("group", { name: "Response" });
+    // The pieces of the answer are joined, as they were read.
+    expect(response.textContent).toContain('"data": "The Cold river."');
+    expect(response.textContent).toContain('"event": "done"');
+    expect(screen.getByRole("group", { name: "Request" }).textContent).toContain(
+      '"query": "Which rivers?"'
+    );
   });
 
   it("keeps what arrived and the question when the request is canceled", async () => {
@@ -306,8 +393,11 @@ describe("Ask", () => {
         "The server did not accept this question. Check the generator and the options, then retry."
       )
     ).toBeTruthy();
-    expect(screen.queryByText(/secret detail/)).toBeNull();
-    expect(screen.queryByRole("article")).toBeNull();
+    // What the server said is shown as data under the page's sentence.
+    expect(screen.getByRole("group", { name: "Server message" }).textContent).toContain(
+      "secret detail"
+    );
+    expect(turns()).toHaveLength(0);
     expect((screen.getByLabelText("Question") as HTMLTextAreaElement).value).toBe("Which rivers?");
 
     agent.accept();
@@ -332,7 +422,9 @@ describe("Ask", () => {
     expect(screen.getByRole("alert").textContent).toContain(
       "The generator stopped before the answer was complete."
     );
-    expect(screen.queryByText(/ConnectionRefused/)).toBeNull();
+    expect(screen.getByRole("group", { name: "Server message" }).textContent).toContain(
+      "ConnectionRefused"
+    );
   });
 
   it("says the model returned no answer", async () => {
@@ -386,7 +478,7 @@ describe("Ask", () => {
     fireEvent.click(screen.getByRole("button", { name: "Choose OpenAI" }));
     expect(address()).toBe("/tables/docs/ask?index=titles&provider=openai&model=gpt-4.1");
     // A conversation belongs to one generator.
-    await waitFor(() => expect(screen.queryByRole("article")).toBeNull());
+    await waitFor(() => expect(turns()).toHaveLength(0));
 
     typeQuestion("Again?");
     fireEvent.click(screen.getByRole("button", { name: "Ask question" }));
@@ -463,13 +555,19 @@ describe("Ask", () => {
     const run = await ready("Ask question");
     typeQuestion("Which rivers?");
     expect(run.disabled).toBe(true);
+    expect(screen.getByText("Choose a generator.")).toBeTruthy();
+    // The request stays usable under the sentence, so a generator can be chosen here.
     expect(
       screen.getByText(
-        "Choose a generator under Options, or set a default generator in Preferences."
+        "No generator is chosen. Choose one under Generator, or set a default generator in Preferences."
       )
     ).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Open Preferences" }).getAttribute("href")).toBe(
+      "/preferences"
+    );
     fireEvent.click(screen.getByRole("button", { name: "Choose OpenAI" }));
     expect(run.disabled).toBe(false);
+    expect(screen.queryByRole("link", { name: "Open Preferences" })).toBeNull();
   });
 
   it("says why a ChatGPT plan cannot be used", async () => {

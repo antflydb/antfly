@@ -139,8 +139,12 @@ export const PLANNED_RETRIEVAL_LABEL = "No vector index: the model plans full-te
 
 // The generator.
 
+/** Said above the request while no generator is chosen and none is set in Preferences. */
 export const NO_GENERATOR =
-  "Choose a generator under Options, or set a default generator in Preferences.";
+  "No generator is chosen. Choose one under Generator, or set a default generator in Preferences.";
+
+/** What the run button needs while no generator is chosen. */
+export const CHOOSE_GENERATOR = "Choose a generator.";
 
 /** "ollama/llama3", or null when no model is named. */
 export function generatorName(generator: GeneratorConfig | null): string | null {
@@ -177,6 +181,16 @@ export interface AskTurn {
   marks: Partial<Record<PipelineStepId, { start?: number; end?: number }>>;
   startedAt: number;
   endedAt: number | null;
+  /** The request as it was sent, or null before it is. */
+  request: RetrievalAgentRequest | null;
+  /** The events of the response as they arrived, with the pieces of text joined. */
+  received: AskReceived[];
+}
+
+/** One event of a streamed answer, named as the server names it. */
+export interface AskReceived {
+  event: string;
+  data: unknown;
 }
 
 export function newAskTurn(
@@ -184,7 +198,8 @@ export function newAskTurn(
   question: string,
   options: AskOptions,
   generator: GeneratorConfig | null,
-  now: number
+  now: number,
+  request: RetrievalAgentRequest | null = null
 ): AskTurn {
   return {
     id,
@@ -204,6 +219,8 @@ export function newAskTurn(
     marks: { [options.classification ? "classification" : "search"]: { start: now } },
     startedAt: now,
     endedAt: null,
+    request,
+    received: [],
   };
 }
 
@@ -289,8 +306,63 @@ function mark(
   return { ...marks, [step]: { ...held, [edge]: now } };
 }
 
+const RECEIVED_NAMES: Partial<Record<AskEvent["type"], string>> = {
+  classification: "classification",
+  hit: "hit",
+  reasoning: "reasoning",
+  "step-started": "step_started",
+  "step-completed": "step_completed",
+  answer: "generation",
+  confidence: "confidence",
+  "follow-up": "followup",
+  done: "done",
+};
+
+function receivedData(event: AskEvent): unknown {
+  switch (event.type) {
+    case "classification":
+    case "confidence":
+      return event.data;
+    case "hit":
+      return event.hit;
+    case "reasoning":
+    case "answer":
+      return event.text;
+    case "step-started":
+    case "step-completed":
+      return event.step;
+    case "follow-up":
+      return event.question;
+    case "done":
+      return event.result;
+    default:
+      return null;
+  }
+}
+
+/** The events received so far with one more, joining a piece of text to the one before. */
+function receive(received: AskReceived[], event: AskEvent): AskReceived[] {
+  const name = RECEIVED_NAMES[event.type];
+  if (!name) return received;
+  const data = receivedData(event);
+  const previous = received.at(-1);
+  if (
+    previous &&
+    previous.event === name &&
+    typeof previous.data === "string" &&
+    typeof data === "string"
+  ) {
+    return [...received.slice(0, -1), { event: name, data: previous.data + data }];
+  }
+  return [...received, { event: name, data }];
+}
+
 /** The turn after one more part of its answer has arrived. */
 export function applyAskEvent(turn: AskTurn, event: AskEvent, now: number): AskTurn {
+  return applyAskPart({ ...turn, received: receive(turn.received, event) }, event, now);
+}
+
+function applyAskPart(turn: AskTurn, event: AskEvent, now: number): AskTurn {
   switch (event.type) {
     case "classification":
       return {
@@ -378,6 +450,57 @@ export function applyAskEvent(turn: AskTurn, event: AskEvent, now: number): AskT
     case "failed":
       return { ...turn, status: "failed", activeSteps: [], endedAt: now };
   }
+}
+
+/** True while a turn has nothing of its answer to show. */
+export function turnHasNothing(turn: AskTurn): boolean {
+  return (
+    !turn.answer &&
+    turn.hits.length === 0 &&
+    turn.steps.length === 0 &&
+    turn.activeSteps.length === 0 &&
+    !turn.reasoning &&
+    !turn.classification &&
+    !turn.clarification
+  );
+}
+
+/** How long a turn took, once it has ended. */
+export function turnDuration(turn: AskTurn): string | null {
+  return turn.endedAt === null ? null : formatDuration(turn.endedAt - turn.startedAt);
+}
+
+/** The request and the response of a turn, as the Raw view shows them. */
+export function turnRaw(turn: AskTurn): { request: string | null; response: string | null } {
+  return {
+    request: turn.request ? JSON.stringify(turn.request, null, 2) : null,
+    response: turn.received.length > 0 ? JSON.stringify(turn.received, null, 2) : null,
+  };
+}
+
+/** A conversation as text: each question, then its answer. */
+export function conversationText(turns: AskTurn[]): string {
+  return turns
+    .map((turn) => `Question: ${turn.question}\n\nAnswer:\n${turn.answer.trim()}`)
+    .join("\n\n");
+}
+
+/** A source of an answer: its title, and the address of the document it came from, if it is a web address. */
+export function answerSource(hit: QueryHit): { title: string | null; href: string | null } {
+  const source = (hit._source ?? {}) as Record<string, unknown>;
+  const title =
+    typeof source.title === "string" && source.title.trim()
+      ? source.title
+      : typeof source.name === "string" && source.name.trim()
+        ? source.name
+        : null;
+  const address =
+    typeof source.url === "string"
+      ? source.url
+      : typeof source.link === "string"
+        ? source.link
+        : "";
+  return { title, href: /^https?:\/\//i.test(address) ? address : null };
 }
 
 /** True when a turn that ended holds no answer and asks nothing back. */
@@ -644,8 +767,41 @@ export function askErrorMessage(
     }
     if (status === 503) return "The model is busy. Try again in a moment.";
     if (status === null) {
-      return "The generator stopped before the answer was complete. Check that the generator under Options can be reached, then retry.";
+      return "The generator stopped before the answer was complete. Check that the generator can be reached, then retry.";
     }
   }
   return FALLBACK[action];
+}
+
+/**
+ * What the server said about a question it refused or could not finish, as
+ * text to show as data, or null when it said nothing of its own.
+ */
+export function askFailureData(error: unknown): string | null {
+  if (sharedRequestError(error)) return null;
+  const status = statusOfError(error);
+  if (status !== null) {
+    if (status === 401 || status === 403) return null;
+    const body = (error as { body?: unknown }).body;
+    if (body === undefined || body === null || body === "") return null;
+    return typeof body === "string" ? body : JSON.stringify(body, null, 2);
+  }
+  if (error instanceof Error && error.name !== "AbortError" && error.message.trim()) {
+    return error.message;
+  }
+  return null;
+}
+
+/**
+ * The address of Ask or Answer pipeline that asks with the same index and
+ * generator as the page it is opened from.
+ */
+export function askPageHref(path: string, params: URLSearchParams): string {
+  const kept = new URLSearchParams();
+  for (const name of ["index", "retrieval", "provider", "model"]) {
+    const value = params.get(name);
+    if (value) kept.set(name, value);
+  }
+  const query = kept.toString();
+  return query ? `${path}?${query}` : path;
 }

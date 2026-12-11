@@ -16,7 +16,11 @@ const DOCS = {
 };
 
 const HITS = [
-  { _id: "river-1", _score: 0.91, _source: { title: "Cold river" } },
+  {
+    _id: "river-1",
+    _score: 0.91,
+    _source: { title: "Cold river", url: "https://rivers.example/cold" },
+  },
   { _id: "hill-2", _score: 0.64, _source: { title: "Green hill" } },
 ];
 
@@ -79,6 +83,11 @@ function question(page: Page) {
   return content(page).getByLabel("Question", { exact: true });
 }
 
+/** The turns of the conversation, as the template draws them. */
+function turns(page: Page) {
+  return content(page).locator('[data-slot="workbench-turn"]');
+}
+
 test("a question is asked, answered with its sources, followed up and cleared", async ({
   page,
 }) => {
@@ -92,21 +101,26 @@ test("a question is asked, answered with its sources, followed up and cleared", 
   const run = content(page).getByRole("button", { name: "Ask question" });
   await expect(run).toBeDisabled();
 
-  await content(page).getByRole("button", { name: "Options", exact: true }).click();
+  // The steps of the pipeline are set beside the question, not under Options.
   await content(page).getByLabel("Suggest follow-up questions").click();
   await content(page).getByLabel("Rate confidence in the answer").click();
   await question(page).fill("Which rivers are cold?");
-  await question(page).press("ControlOrMeta+Enter");
+  // Enter in the question sends it.
+  await question(page).press("Enter");
 
-  const first = content(page).getByRole("article", { name: /Which rivers are cold\?/ });
+  const first = turns(page).filter({ hasText: "Which rivers are cold?" });
   await expect(
     first.getByText('Answer to "Which rivers are cold?": the Cold river.')
   ).toBeVisible();
-  await expect(
-    first.getByText("Confidence in the answer 82%. Relevance of the context 70%.")
-  ).toBeVisible();
+  await expect(first.getByText("Answered by ollama/llama3", { exact: false })).toBeVisible();
+  await expect(first.getByRole("progressbar", { name: "Confidence in the answer" })).toBeVisible();
+  await expect(first.getByText("82%")).toBeVisible();
   await first.getByText("2 sources").click();
   await expect(first.getByText("river-1")).toBeVisible();
+  await expect(first.getByRole("link", { name: "Cold river" })).toHaveAttribute(
+    "href",
+    "https://rivers.example/cold"
+  );
   await expect(question(page)).toHaveValue("");
   expect(api.asked[0]).toMatchObject({
     query: "Which rivers are cold?",
@@ -116,7 +130,7 @@ test("a question is asked, answered with its sources, followed up and cleared", 
 
   // A follow-up question is asked with the conversation so far.
   await content(page).getByRole("button", { name: "Which hills are green?" }).click();
-  await expect(content(page).getByRole("article")).toHaveCount(2);
+  await expect(turns(page)).toHaveCount(2);
   expect(api.asked[1]).toMatchObject({
     query: "Which hills are green?",
     messages: [
@@ -126,7 +140,7 @@ test("a question is asked, answered with its sources, followed up and cleared", 
   });
 
   await content(page).getByRole("button", { name: "Clear conversation" }).click();
-  await expect(content(page).getByRole("article")).toHaveCount(0);
+  await expect(turns(page)).toHaveCount(0);
   expect(api.errors).toEqual([]);
 });
 
@@ -135,17 +149,16 @@ test("the index a question is searched in is kept in the address", async ({ page
   await page.goto("/tables/docs/ask?index=titles");
   await question(page).fill("Which rivers?");
   await content(page).getByRole("button", { name: "Ask question" }).click();
-  await expect(content(page).getByRole("article")).toHaveCount(1);
+  await expect(turns(page)).toHaveCount(1);
   expect(api.asked[0]).toMatchObject({
     queries: [{ retrievers: { titles: { semantic: { index: "titles" } } } }],
   });
 
-  await content(page).getByRole("button", { name: "Options", exact: true }).click();
   await content(page).getByLabel("Index", { exact: true }).click();
   await page.getByRole("option", { name: /No vector index/ }).click();
   await expect(page).toHaveURL(/\/tables\/docs\/ask\?retrieval=planned$/);
   // A conversation belongs to one index.
-  await expect(content(page).getByRole("article")).toHaveCount(0);
+  await expect(turns(page)).toHaveCount(0);
   expect(api.errors).toEqual([]);
 });
 
@@ -163,12 +176,13 @@ test("a refused question says so, keeps the question, and is asked again on retr
       "The server did not accept this question. Check the generator and the options, then retry."
     )
   ).toBeVisible();
-  await expect(content(page).getByText("generator is not configured")).toHaveCount(0);
+  // What the server said is shown as data under the sentence.
+  await expect(content(page).getByText("generator is not configured")).toBeVisible();
   await expect(question(page)).toHaveValue("Which rivers are cold?");
 
   api.state.refuse = false;
   await content(page).getByRole("button", { name: "Retry" }).click();
-  await expect(content(page).getByRole("article")).toHaveCount(1);
+  await expect(turns(page)).toHaveCount(1);
   await expect(content(page).getByRole("alert")).toHaveCount(0);
 });
 
@@ -179,9 +193,10 @@ test("the run button is held until a generator is chosen", async ({ page }) => {
   await expect(content(page).getByRole("button", { name: "Ask question" })).toBeDisabled();
   await expect(
     content(page).getByText(
-      "Choose a generator under Options, or set a default generator in Preferences."
+      "No generator is chosen. Choose one under Generator, or set a default generator in Preferences."
     )
   ).toBeVisible();
+  await expect(content(page).getByRole("link", { name: "Open Preferences" })).toBeVisible();
   expect(api.asked).toEqual([]);
   expect(api.errors).toEqual([]);
 });
@@ -242,13 +257,11 @@ test("Ask and Answer pipeline fit a phone", async ({ page }) => {
     await content(page).getByLabel("Classify the question").click();
     await content(page).getByLabel("Rate confidence in the answer").click();
     await question(page).fill("Which rivers are cold?");
+    const before = api.asked.length;
     await content(page).getByRole("button", { name: run }).click();
-    // The answer has arrived when the result says how much it holds.
-    await expect(
-      content(page)
-        .getByText(/^(1 question asked\.|Answered in .*)$/)
-        .first()
-    ).toBeVisible();
+    // The answer has arrived when the request is no longer running.
+    await expect.poll(() => api.asked.length).toBeGreaterThan(before);
+    await expect(content(page).getByRole("button", { name: "Cancel request" })).toHaveCount(0);
     await expect(content(page).getByRole("button", { name: run })).toBeVisible();
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth

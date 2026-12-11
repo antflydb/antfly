@@ -128,11 +128,12 @@ function TextField({
 }
 
 /**
- * The options of a question, which Ask and Answer pipeline share: where the
- * question is searched, the generator, how many documents are read, the steps
- * of the pipeline, agentic mode and the instructions the model is given.
+ * The settings of a question a person tunes as they ask, which Ask and
+ * Answer pipeline share and show beside the question: where the question is
+ * searched, the generator, how many documents are read, the steps of the
+ * pipeline and agentic mode.
  */
-export function AskOptionsFields({
+export function AskSettingsFields({
   options,
   onChange,
   indexes,
@@ -268,7 +269,25 @@ export function AskOptionsFields({
           </div>
         ) : null}
       </Group>
+    </>
+  );
+}
 
+/**
+ * The instructions the model is given, which are set once and kept: the
+ * system prompt, what the model knows of the table, and the guidance for its
+ * answers. Ask and Answer pipeline keep them under Options.
+ */
+export function AskInstructionsFields({
+  options,
+  onChange,
+}: {
+  options: AskOptions;
+  onChange: (options: AskOptions) => void;
+}) {
+  const set = (patch: Partial<AskOptions>) => onChange({ ...options, ...patch });
+  return (
+    <>
       <TextField
         label="System prompt"
         help="Instructions the generator follows for every answer. Optional."
@@ -287,6 +306,21 @@ export function AskOptionsFields({
         value={options.generationContext}
         onChange={(generationContext) => set({ generationContext })}
       />
+    </>
+  );
+}
+
+/** Every option of a question, in one group. */
+export function AskOptionsFields(props: {
+  options: AskOptions;
+  onChange: (options: AskOptions) => void;
+  indexes: SearchIndex[];
+  defaultGenerator: { label: string; description: string };
+}) {
+  return (
+    <>
+      <AskSettingsFields {...props} />
+      <AskInstructionsFields options={props.options} onChange={props.onChange} />
     </>
   );
 }

@@ -83,15 +83,18 @@ export function useAsk(
       controller.current = request;
       const history = exchange ? held.current : [];
       count.current += 1;
-      const turn = newAskTurn(`turn-${count.current}`, question, options, generator, Date.now());
+      const sent = askRequest(table, question, options, generator, history);
+      const turn = newAskTurn(
+        `turn-${count.current}`,
+        question,
+        options,
+        generator,
+        Date.now(),
+        sent
+      );
       setTurns([...history, turn]);
       try {
-        await streamAnswer(
-          api,
-          askRequest(table, question, options, generator, history),
-          (event) => update(turn.id, event),
-          request.signal
-        );
+        await streamAnswer(api, sent, (event) => update(turn.id, event), request.signal);
         return "answered";
       } catch (cause) {
         if (request.signal.aborted) {

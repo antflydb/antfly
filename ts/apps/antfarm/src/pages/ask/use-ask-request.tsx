@@ -28,8 +28,8 @@ import {
   askAddressParams,
   askErrorMessage,
   askIndexes,
+  CHOOSE_GENERATOR,
   defaultAskOptions,
-  NO_GENERATOR,
   readAskGenerator,
   readAskIndex,
 } from "@/lib/ask";
@@ -57,6 +57,8 @@ export interface AskRequest {
   defaultGenerator: { label: string; description: string };
   /** What is still needed before the question can be asked, or null. */
   needs: string | null;
+  /** True when no generator is chosen on the page and none is set in Preferences. */
+  noGenerator: boolean;
   /** Why the chosen generator cannot be used right now, or undefined. */
   unavailableReason: string | undefined;
   /** Empties the question and puts every option back as it began. */
@@ -116,7 +118,7 @@ export function useAskRequest(indexes: SearchIndex[]): AskRequest {
     generator?.provider === "chatgpt" && !chatgpt.supported
       ? (chatgpt.unavailableMessage ?? "ChatGPT plans cannot be used on this server.")
       : undefined;
-  const needs = !generator ? NO_GENERATOR : !question.trim() ? "Enter a question." : null;
+  const needs = !generator ? CHOOSE_GENERATOR : !question.trim() ? "Enter a question." : null;
   const defaultGenerator = preferred
     ? {
         label: "The default generator",
@@ -141,6 +143,7 @@ export function useAskRequest(indexes: SearchIndex[]): AskRequest {
     generator,
     defaultGenerator,
     needs,
+    noGenerator: !generator,
     unavailableReason,
     reset,
     errorMessage: (error) => askErrorMessage("ask", error, chatGPTErrorMessage),

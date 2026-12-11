@@ -542,26 +542,34 @@ them.
 
 ### Ask (`T/ask`, Workbench, conversation)
 
-- **Request:** the question. Options: Index, Generator, Result limit, Pipeline steps
-  (classification and its reasoning, follow-up questions and how many, confidence),
-  Agentic mode (most tool rounds and the tools), System prompt, Agent knowledge,
-  Generation context.
+- **Request:** the question, then the settings a person tunes as they ask: Index,
+  Generator, Result limit, Pipeline steps (classification and its reasoning, follow-up
+  questions and how many, confidence) and Agentic mode (most tool rounds and the tools).
+  Options holds what is set once: System prompt, Agent knowledge, Generation context.
 - **Index:** a vector index of the table, which the question is searched in by meaning,
   or none, and then the model plans full-text searches. A table with no vector index has
   the second choice alone.
-- **Generator:** the default generator of Preferences, or one chosen on the page. The run
-  button is held until one of the two names a generator.
-- **Run:** "Ask question". The answer is shown as it arrives.
+- **Generator:** the default generator of Preferences, or one chosen on the page. While
+  neither names a generator, a sentence with "Open Preferences" stands above the request,
+  which stays usable, and the run button is held.
+- **Run:** "Ask question", or Enter in the question (Shift+Enter starts a new line). The
+  answer is shown as it arrives.
 - **Address:** the index (`index`, or `retrieval=planned` for none) and a generator chosen
   on the page (`provider`, `model`). A question is never run from the address.
-- **Result:** each turn is appended: the question, then the answer with its sources, the
-  steps the model took, its confidence and its follow-up questions. A follow-up question,
-  and an answer to a question the model asks back, is asked when it is chosen. "Clear
-  conversation" empties it. A canceled turn keeps what arrived. Choosing another index or
-  generator starts a new conversation.
-- **Header:** "Reset request" empties the question and puts the options back.
-- A refused question shows one sentence chosen by its status, and the question stays in
-  the form.
+- **Result:** the template draws each turn: the question, then the answer with the model
+  that answered and how long it took, the classification, the confidence as two bars with
+  their numbers, the steps the model took, its sources (each by its title, a link to the
+  document's own address when it has one, its key and its score) and its follow-up
+  questions. A follow-up question, and an answer to a question the model asks back, is
+  asked when it is chosen. "Clear conversation" empties it. A canceled turn keeps what
+  arrived. Choosing another index or generator starts a new conversation.
+- **Result bar:** the questions asked, the model and the time of the last answer, "Copy
+  conversation", and Raw: the request the form holds before it is sent, then the request
+  that was sent and the events of its response.
+- **Header:** "Reset request" empties the question and puts the options back. "Open
+  answer pipeline" opens Answer pipeline with the same index and generator.
+- A refused or failed question shows one sentence chosen by its status, with what the
+  server said as data under it, and the question stays in the form.
 - **Choices:** runs: on the button, and Enter / steps: one run, and a follow-up question
   or an answer to the model's question is asked when it is chosen / layout: conversation /
   first view: text / views: none but Raw / comparing: none / samples: none.

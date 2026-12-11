@@ -3,16 +3,57 @@ import {
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
+  Progress,
   Skeleton,
 } from "@antfly/design-system";
+import type { GenerationConfidence } from "@antfly/sdk";
 import { ChevronRight } from "lucide-react";
 import { useId } from "react";
 import { MessageResponse } from "@/components/ai-elements/message";
 import { ReasoningChainCollapsible } from "@/components/playground/ReasoningChainCollapsible";
-import { ASK_STOPPED, type AskTurn, formatPercent } from "@/lib/ask";
+import { ASK_STOPPED, type AskTurn, answerSource, formatPercent, turnDuration } from "@/lib/ask";
 import { formatScore, hitPreview, type SearchHit } from "@/lib/search";
 
-/** The documents an answer came from: each by its key, with its score and a line of what it holds. */
+/** A link to a document's own address, opened in a new tab. */
+export function SourceLink({ href, children }: { href: string; children: string }) {
+  return (
+    <a
+      className="text-primary underline-offset-4 hover:underline"
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      {children}
+    </a>
+  );
+}
+
+/**
+ * One document an answer came from: its title, a link to its own address
+ * when it has one, its key and its score, and a line of what it holds.
+ */
+export function AnswerSource({ hit }: { hit: SearchHit }) {
+  const { title, href } = answerSource(hit);
+  const preview = hitPreview(hit);
+  const score = formatScore(hit._score);
+  const name = title ?? hit._id;
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5 text-sm">
+      <span className="flex min-w-0 flex-wrap items-baseline gap-x-3">
+        <span className="min-w-0 break-words text-foreground">
+          {href ? <SourceLink href={href}>{name}</SourceLink> : name}
+        </span>
+        {title ? <span className="break-all font-mono text-xs">{hit._id}</span> : null}
+        {score ? <span className="text-xs text-muted-foreground">Score {score}</span> : null}
+      </span>
+      {preview && preview !== title ? (
+        <span className="text-muted-foreground">{preview}</span>
+      ) : null}
+    </div>
+  );
+}
+
+/** The documents an answer came from, in a list that opens. */
 export function AnswerSources({ hits }: { hits: SearchHit[] }) {
   if (hits.length === 0) return null;
   return (
@@ -29,25 +70,40 @@ export function AnswerSources({ hits }: { hits: SearchHit[] }) {
       {/* A closed list stays in the page, as a closed disclosure's content does. */}
       <CollapsibleContent asChild forceMount>
         <ol className="flex w-full flex-col divide-y divide-border pt-2 data-[state=closed]:hidden">
-          {hits.map((hit, at) => {
-            const preview = hitPreview(hit);
-            const score = formatScore(hit._score);
-            return (
-              // biome-ignore lint/suspicious/noArrayIndexKey: a document can be cited twice
-              <li key={`${hit._id}-${at}`} className="flex min-w-0 flex-col gap-0.5 py-2 text-sm">
-                <span className="flex flex-wrap items-baseline gap-x-3">
-                  <span className="break-all font-mono text-xs">{hit._id}</span>
-                  {score ? (
-                    <span className="text-xs text-muted-foreground">Score {score}</span>
-                  ) : null}
-                </span>
-                {preview ? <span className="text-muted-foreground">{preview}</span> : null}
-              </li>
-            );
-          })}
+          {hits.map((hit, at) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: a document can be cited twice
+            <li key={`${hit._id}-${at}`} className="py-2">
+              <AnswerSource hit={hit} />
+            </li>
+          ))}
         </ol>
       </CollapsibleContent>
     </Collapsible>
+  );
+}
+
+/** How sure the model is of its answer and of the documents it read, each as a bar and a number. */
+export function AnswerConfidence({ confidence }: { confidence: GenerationConfidence }) {
+  const rows = [
+    { label: "Confidence in the answer", value: confidence.generation_confidence },
+    { label: "Relevance of the context", value: confidence.context_relevance },
+  ];
+  return (
+    <dl className="flex flex-col gap-1.5 text-xs" data-slot="answer-confidence">
+      {rows.map((row) => (
+        <div key={row.label} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <dt className="w-44 text-muted-foreground">{row.label}</dt>
+          <dd className="flex items-center gap-2">
+            <Progress
+              value={Math.round(row.value * 100)}
+              aria-label={row.label}
+              className="h-1.5 w-28"
+            />
+            <span className="tabular-nums text-foreground">{formatPercent(row.value)}</span>
+          </dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
@@ -109,7 +165,49 @@ export function AnswerText({ turn }: { turn: AskTurn }) {
   );
 }
 
-function Turn({
+/** How the question was classified, and why. */
+export function ClassificationLine({ turn }: { turn: AskTurn }) {
+  const { classification } = turn;
+  if (!classification) return null;
+  return (
+    <p className="text-xs text-muted-foreground">
+      {`Classified as ${[classification.strategy, classification.semantic_mode].filter(Boolean).join(", ")}.`}
+      {classification.reasoning ? ` ${classification.reasoning}` : ""}
+    </p>
+  );
+}
+
+/** Which generator answered, and how long it took. */
+export function AnsweredBy({ turn }: { turn: AskTurn }) {
+  if (turn.status === "running" || !turn.generator) return null;
+  const took = turnDuration(turn);
+  return (
+    <p className="text-xs text-muted-foreground">
+      {`Answered by ${turn.generator}${took ? ` in ${took}` : ""}.`}
+    </p>
+  );
+}
+
+/** The steps the model took, its tool calls and its reasoning. */
+export function AnswerSteps({ turn }: { turn: AskTurn }) {
+  return (
+    <ReasoningChainCollapsible
+      chain={turn.steps}
+      activeSteps={turn.activeSteps}
+      toolCallsMade={turn.toolCalls}
+      reasoningText={turn.reasoning}
+      isStreaming={turn.status === "running"}
+    />
+  );
+}
+
+/**
+ * The answer of one turn of Ask, under the question the template draws: the
+ * text, which model answered it, how the question was classified, how sure
+ * the model is, the steps it took, the documents it came from, a question it
+ * asks back, and on the last turn the questions that follow it.
+ */
+export function AskAnswer({
   turn,
   last,
   onAsk,
@@ -117,94 +215,46 @@ function Turn({
 }: {
   turn: AskTurn;
   last: boolean;
-  onAsk: (question: string) => void;
-  canAsk: boolean;
-}) {
-  const questionId = useId();
-  const { confidence, classification, clarification } = turn;
-  return (
-    <li>
-      <article aria-labelledby={questionId} className="flex min-w-0 flex-col gap-3 py-4">
-        <h3 id={questionId} className="text-sm font-medium text-foreground">
-          <span className="sr-only">Question: </span>
-          {turn.question}
-        </h3>
-        <AnswerText turn={turn} />
-        {turn.status === "stopped" ? (
-          <p className="text-xs text-muted-foreground">{ASK_STOPPED}</p>
-        ) : null}
-        {turn.status === "failed" ? (
-          <p className="text-xs text-muted-foreground">This answer is incomplete.</p>
-        ) : null}
-        {classification ? (
-          <p className="text-xs text-muted-foreground">
-            {`Classified as ${[classification.strategy, classification.semantic_mode].filter(Boolean).join(", ")}.`}
-            {classification.reasoning ? ` ${classification.reasoning}` : ""}
-          </p>
-        ) : null}
-        {confidence && turn.status !== "running" ? (
-          <p className="text-xs text-muted-foreground">
-            {`Confidence in the answer ${formatPercent(confidence.generation_confidence)}. Relevance of the context ${formatPercent(confidence.context_relevance)}.`}
-          </p>
-        ) : null}
-        <ReasoningChainCollapsible
-          chain={turn.steps}
-          activeSteps={turn.activeSteps}
-          toolCallsMade={turn.toolCalls}
-          reasoningText={turn.reasoning}
-          isStreaming={turn.status === "running"}
-        />
-        <AnswerSources hits={turn.hits} />
-        {clarification && turn.status !== "running" ? (
-          <div className="flex flex-col gap-2">
-            <p className="text-sm text-foreground">{clarification.question}</p>
-            <QuestionButtons
-              title="Answers to choose from"
-              questions={clarification.options ?? []}
-              onChoose={onAsk}
-              disabled={!canAsk}
-            />
-          </div>
-        ) : null}
-        {last && turn.status !== "running" ? (
-          <QuestionButtons
-            title="Follow-up questions"
-            questions={turn.followUps}
-            onChoose={onAsk}
-            disabled={!canAsk}
-          />
-        ) : null}
-      </article>
-    </li>
-  );
-}
-
-/**
- * The turns of a conversation, oldest first: each question, then its answer
- * with the documents it came from and the questions that follow it.
- */
-export function AskTurns({
-  turns,
-  onAsk,
-  canAsk,
-}: {
-  turns: AskTurn[];
   /** Asks a question the answer offers: a follow-up, or an answer to a question it asked back. */
   onAsk: (question: string) => void;
   /** False while a question runs or the page cannot ask. */
   canAsk: boolean;
 }) {
+  const { confidence, clarification } = turn;
+  const ended = turn.status !== "running";
   return (
-    <ol aria-label="Conversation" className="flex flex-col divide-y divide-border">
-      {turns.map((turn, at) => (
-        <Turn
-          key={turn.id}
-          turn={turn}
-          last={at === turns.length - 1}
-          onAsk={onAsk}
-          canAsk={canAsk}
+    <div className="flex min-w-0 flex-col gap-3" data-slot="ask-answer">
+      <AnswerText turn={turn} />
+      {turn.status === "stopped" ? (
+        <p className="text-xs text-muted-foreground">{ASK_STOPPED}</p>
+      ) : null}
+      {turn.status === "failed" ? (
+        <p className="text-xs text-muted-foreground">This answer is incomplete.</p>
+      ) : null}
+      <AnsweredBy turn={turn} />
+      <ClassificationLine turn={turn} />
+      {confidence && ended ? <AnswerConfidence confidence={confidence} /> : null}
+      <AnswerSteps turn={turn} />
+      <AnswerSources hits={turn.hits} />
+      {clarification && ended ? (
+        <div className="flex flex-col gap-2">
+          <p className="text-sm text-foreground">{clarification.question}</p>
+          <QuestionButtons
+            title="Answers to choose from"
+            questions={clarification.options ?? []}
+            onChoose={onAsk}
+            disabled={!canAsk}
+          />
+        </div>
+      ) : null}
+      {last && ended ? (
+        <QuestionButtons
+          title="Follow-up questions"
+          questions={turn.followUps}
+          onChoose={onAsk}
+          disabled={!canAsk}
         />
-      ))}
-    </ol>
+      ) : null}
+    </div>
   );
 }

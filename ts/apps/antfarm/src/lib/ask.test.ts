@@ -7,6 +7,7 @@ import {
   applyAskEvent,
   askAddressParams,
   askErrorMessage,
+  askFailureData,
   askHistory,
   askOptionsKey,
   askRequest,
@@ -19,6 +20,7 @@ import {
   readAskIndex,
   readPipelineView,
   turnIsEmpty,
+  turnRaw,
 } from "./ask";
 
 const GENERATOR = { provider: "ollama", model: "llama3" } as GeneratorConfig;
@@ -292,7 +294,7 @@ describe("the address", () => {
 });
 
 describe("what a failed question says", () => {
-  it("chooses a sentence by status, and never shows the server's text", () => {
+  it("chooses a sentence by status, which never holds the server's text", () => {
     const refused = new ApiRequestError("HTTP 400", 400, { error: "secret detail" });
     expect(askErrorMessage("ask", refused)).toBe(
       "The server did not accept this question. Check the generator and the options, then retry."
@@ -304,16 +306,48 @@ describe("what a failed question says", () => {
       "The model is busy. Try again in a moment."
     );
     expect(askErrorMessage("ask", new Error("ConnectionRefused"))).toBe(
-      "The generator stopped before the answer was complete. Check that the generator under Options can be reached, then retry."
+      "The generator stopped before the answer was complete. Check that the generator can be reached, then retry."
     );
     expect(askErrorMessage("load", new ApiRequestError("HTTP 500", 500))).toBe(
       "The table's indexes could not be loaded. Retry in a moment."
     );
   });
 
+  it("gives what the server said as data, apart from the sentence", () => {
+    const refused = new ApiRequestError("HTTP 400", 400, { error: "secret detail" });
+    expect(askFailureData(refused)).toBe('{\n  "error": "secret detail"\n}');
+    expect(askFailureData(new ApiRequestError("HTTP 401", 401, { error: "x" }))).toBeNull();
+    expect(askFailureData(new ApiRequestError("HTTP 500", 500))).toBeNull();
+    expect(askFailureData(new Error("ConnectionRefused"))).toBe("ConnectionRefused");
+    expect(askFailureData(new DOMException("Aborted", "AbortError"))).toBeNull();
+  });
+
   it("uses the sentence of a ChatGPT plan for its failures", () => {
     expect(
       askErrorMessage("ask", new Error("ChatGPTDisabled"), () => "ChatGPT is off on this server.")
     ).toBe("ChatGPT is off on this server.");
+  });
+});
+
+describe("what a turn sent and received", () => {
+  it("keeps the request it was sent with, and joins the pieces of text that arrive", () => {
+    const options = defaultAskOptions("by_meaning");
+    const generator = { provider: "ollama", model: "llama3" } as GeneratorConfig;
+    const sent = askRequest("docs", "Which rivers?", options, generator);
+    let turn = newAskTurn("t", "Which rivers?", options, generator, 0, sent);
+    turn = applyAskEvent(turn, { type: "answer", text: "The Cold " }, 1);
+    turn = applyAskEvent(turn, { type: "answer", text: "river." }, 2);
+    turn = applyAskEvent(
+      turn,
+      { type: "done", result: { status: "completed" } as RetrievalAgentResult },
+      3
+    );
+    expect(turn.received).toEqual([
+      { event: "generation", data: "The Cold river." },
+      { event: "done", data: { status: "completed" } },
+    ]);
+    const raw = turnRaw(turn);
+    expect(JSON.parse(raw.request ?? "")).toMatchObject({ query: "Which rivers?" });
+    expect(JSON.parse(raw.response ?? "")).toHaveLength(2);
   });
 });
