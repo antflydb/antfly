@@ -140,7 +140,12 @@ fn exercise(s: *Server, catalog: *Writer, gmail: *Writer, start: *std.Io.Event, 
     var budget_rejections: usize = 0;
     var query_timeouts: usize = 0;
     var storage_refusals: usize = 0;
-    for (0..12) |_| {
+    for (0..12) |iteration| {
+        // Source provisioning and existing-table discovery overlap catalog
+        // queries and scoped imports in the hosted worker.
+        if (iteration == 1) try s.write("new_workspace_source", "{}");
+        const metadata = try s.request("gmail_replay", null, false);
+        if (metadata.status != 200) return error.SourceTableMetadataUnavailable;
         _ = try s.frontier("catalog_replay");
         const q = try s.request("catalog_replay/query",
             \\{"query":{"equals":"source_catalog","field":"doc_type"},"execution":{"value_verification":{"allow_scan":true,"max_documents":10000,"max_bytes":33554432,"max_regex_work":1000000}},"order_by":[{"field":"_id","desc":false}],"fields":["doc_type"],"limit":64}
