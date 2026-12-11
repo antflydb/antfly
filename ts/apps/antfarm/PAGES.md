@@ -780,11 +780,11 @@ All of it is kept in this browser. It is reached from the account menu.
   through query hooks over `@antfly/sdk` and passes `loading` and `error` to its
   template; mutations invalidate the queries they change. Each noun has a data module,
   `src/lib/{noun}.ts`, with its types, addresses, requests and sentences, and a hooks
-  file, `src/hooks/use-{noun}.ts`. Where the SDK has no method for an endpoint (secrets),
-  or its method does not keep the HTTP status of a refusal (listing and dropping tables
-  and indexes, replacing a schema, every request about artifacts and reprocess jobs),
-  the data module sends the request itself with `apiRequest`, since a page chooses its
-  sentence by that status.
+  file, `src/hooks/use-{noun}.ts`. A page chooses its sentence by the HTTP status of a
+  refusal. Requests about tables, indexes, documents, artifacts, reprocess jobs and
+  privacy go through the SDK, whose refusals carry that status. Where the SDK has no
+  method for an endpoint (secrets), or its method does not keep the status (users), the
+  data module sends the request itself with `apiRequest`.
 - **Breadcrumb.** A page built from a template publishes its own crumbs. Under a table,
   the pages built so far name the table and themselves, and the navigation names "Tables"
   before them. For a screen that is not rebuilt yet, the navigation names the table and
@@ -857,4 +857,3 @@ Until each exists, the page works as described in the right-hand column.
 | Eval sets and results stored by the server | Eval sets stay in the browser, and a result is kept only while Evaluate is open |
 | Tell a key the table does not hold from a document with no artifacts (`GET .../documents/{key}/artifacts` answers both with an empty list) | Artifacts names both in one sentence |
 | A count of a table's privacy findings (`POST .../privacy/findings` pages by cursor) | Privacy findings offers the next and the previous page, and no page numbers |
-| The HTTP status of a refusal in the SDK's methods for artifacts, and for listing and dropping tables and indexes and replacing a schema | Antfarm sends those requests with `apiRequest` |

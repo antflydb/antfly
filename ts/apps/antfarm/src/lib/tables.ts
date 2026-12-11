@@ -13,12 +13,7 @@ import {
   type TableSchema,
   type TableStatus,
 } from "@antfly/sdk";
-import {
-  type ApiConnection,
-  apiRequest,
-  sharedRequestError,
-  statusOfError,
-} from "@/lib/api-request";
+import { type ApiConnection, sharedRequestError, statusOfError } from "@/lib/api-request";
 import { CREATE_TABLE_PATH, TABLES_PATH, tablePagePath, tablePath } from "@/lib/routes";
 
 export type Table = TableStatus;
@@ -26,9 +21,9 @@ export type { CreateTableRequest, TableSchema };
 
 /**
  * What a request about tables is sent with. A request goes through the
- * client of `@antfly/sdk` where its method keeps the HTTP status of a
- * refusal, and through `apiRequest` where it does not, since the sentence a
- * page shows is chosen by that status.
+ * client of `@antfly/sdk`, whose refusals carry the HTTP status the sentence
+ * a page shows is chosen by, and through `apiRequest` with the connection
+ * where the client has no method for it.
  */
 export interface TablesApi {
   client: AntflyClient;
@@ -60,19 +55,9 @@ export function tableDocumentsQueryKey(apiUrl: string, table: string) {
   return [...tableQueryKey(apiUrl, table), "documents"] as const;
 }
 
-function tableAddress(table: string): string {
-  return `/tables/${encodeURIComponent(table)}`;
-}
-
 /** Every table this person may read, by name. */
-export async function listTables(api: TablesApi, signal?: AbortSignal): Promise<Table[]> {
-  const tables = await apiRequest<Table[] | null>(
-    api.connection,
-    "GET",
-    "/tables",
-    undefined,
-    signal
-  );
+export async function listTables(api: TablesApi): Promise<Table[]> {
+  const tables = await api.client.tables.list();
   return [...(tables ?? [])].sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -137,12 +122,12 @@ export function replaceTableSchema(
   table: string,
   schema: TableSchema
 ): Promise<unknown> {
-  return apiRequest(api.connection, "PUT", `${tableAddress(table)}/schema`, schema);
+  return api.client.tables.replaceSchema(table, schema);
 }
 
 /** Drops a table, with its documents and its indexes. */
-export function dropTable(api: TablesApi, table: string): Promise<void> {
-  return apiRequest<void>(api.connection, "DELETE", tableAddress(table));
+export async function dropTable(api: TablesApi, table: string): Promise<void> {
+  await api.client.tables.drop(table);
 }
 
 // How a table reads.

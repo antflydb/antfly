@@ -505,6 +505,23 @@ function queryError(prefix: string, error: unknown, response: Response | undefin
   return new Error(message);
 }
 
+/**
+ * The error for a request the server refused, with its HTTP status, or
+ * undefined for a request it accepted. A refusal without a body is still one.
+ */
+function refusal(
+  prefix: string,
+  error: unknown,
+  response: Response | undefined
+): AntflyHTTPError | undefined {
+  if (!error && (!response || response.ok)) return undefined;
+  return new AntflyHTTPError(
+    `${prefix}: ${apiErrorMessage(error, `HTTP ${response?.status ?? "unknown"}`)}`,
+    response?.status ?? 0,
+    error
+  );
+}
+
 function indexMutationError(prefix: string, error: unknown, response: Response | undefined): Error {
   const detail =
     error && typeof error === "object" ? (error as Record<string, unknown>) : undefined;
@@ -3127,9 +3144,11 @@ export class AntflyClient {
       const { data, error, response } = await this.client.GET("/db/v1/tables", {
         params: params ? { query: params } : undefined,
       });
-      if (error || data === undefined || (response && !response.ok)) {
+      const refused = refusal("Failed to list tables", error, response);
+      if (refused) throw refused;
+      if (data === undefined) {
         throw new Error(
-          `Failed to list tables: ${error?.error ?? `HTTP ${response?.status ?? "unknown"} without table data`}`
+          `Failed to list tables: HTTP ${response?.status ?? "unknown"} without table data`
         );
       }
       return data;
@@ -3196,7 +3215,8 @@ export class AntflyClient {
       const { data, error, response } = await this.client.DELETE("/db/v1/tables/{tableName}", {
         params: { path: { tableName } },
       });
-      if (error) throw new Error(`Failed to drop table: ${error.error}`);
+      const refused = refusal("Failed to drop table", error, response);
+      if (refused) throw refused;
       if (response.status === 202) {
         if (!data) throw new Error("Failed to drop table: unexpected empty pending response");
         return data as CommittedMutationOutcome;
@@ -3210,11 +3230,12 @@ export class AntflyClient {
       config: TableSchema,
       options?: SchemaMutationOptions
     ): Promise<Table | CommittedMutationOutcome | RestoreJob> => {
-      const { data, error } = await this.client.PUT("/db/v1/tables/{tableName}/schema", {
+      const { data, error, response } = await this.client.PUT("/db/v1/tables/{tableName}/schema", {
         ...schemaMutationParams(tableName, options),
         body: config,
       });
-      if (error) throw new Error(`Failed to replace table schema: ${error.error}`);
+      const refused = refusal("Failed to replace table schema", error, response);
+      if (refused) throw refused;
       if (!data) throw new Error("Failed to replace table schema: unexpected empty response");
       return data;
     },
@@ -3463,14 +3484,16 @@ export class AntflyClient {
       listEnrichments: async (
         tableName: string
       ): Promise<TableArtifactEnrichmentList | undefined> => {
-        const { data, error } = await this.client.GET("/db/v1/tables/{tableName}/artifacts", {
-          params: {
-            path: { tableName },
-          },
-        });
-        if (error) {
-          throw new Error(`Failed to list artifact enrichments: ${apiErrorMessage(error)}`);
-        }
+        const { data, error, response } = await this.client.GET(
+          "/db/v1/tables/{tableName}/artifacts",
+          {
+            params: {
+              path: { tableName },
+            },
+          }
+        );
+        const refused = refusal("Failed to list artifact enrichments", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3482,7 +3505,7 @@ export class AntflyClient {
         artifactName: string,
         config: EnrichmentConfig
       ): Promise<unknown> => {
-        const { data, error } = await this.client.PUT(
+        const { data, error, response } = await this.client.PUT(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment",
           {
             params: {
@@ -3491,9 +3514,8 @@ export class AntflyClient {
             body: config,
           }
         );
-        if (error) {
-          throw new Error(`Failed to put artifact enrichment: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to put artifact enrichment", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3501,7 +3523,7 @@ export class AntflyClient {
        * Delete a table-level generated artifact enrichment.
        */
       deleteEnrichment: async (tableName: string, artifactName: string): Promise<unknown> => {
-        const { data, error } = await this.client.DELETE(
+        const { data, error, response } = await this.client.DELETE(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment",
           {
             params: {
@@ -3509,9 +3531,8 @@ export class AntflyClient {
             },
           }
         );
-        if (error) {
-          throw new Error(`Failed to delete artifact enrichment: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to delete artifact enrichment", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3523,7 +3544,7 @@ export class AntflyClient {
         key: string,
         detail: "summary" | "raw" = "summary"
       ): Promise<DocumentArtifactManifestList | undefined> => {
-        const { data, error } = await this.client.GET(
+        const { data, error, response } = await this.client.GET(
           "/db/v1/tables/{tableName}/documents/{key}/artifacts",
           {
             params: {
@@ -3532,9 +3553,8 @@ export class AntflyClient {
             },
           }
         );
-        if (error) {
-          throw new Error(`Failed to list document artifacts: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to list document artifacts", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3547,7 +3567,7 @@ export class AntflyClient {
         artifactName: string,
         detail: "summary" | "raw" = "raw"
       ): Promise<DocumentArtifactManifest | undefined> => {
-        const { data, error } = await this.client.GET(
+        const { data, error, response } = await this.client.GET(
           "/db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}",
           {
             params: {
@@ -3556,9 +3576,8 @@ export class AntflyClient {
             },
           }
         );
-        if (error) {
-          throw new Error(`Failed to get document artifact: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to get document artifact", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3570,7 +3589,7 @@ export class AntflyClient {
         key: string,
         artifactName: string
       ): Promise<DocumentArtifactReprocessResponse | undefined> => {
-        const { data, error } = await this.client.POST(
+        const { data, error, response } = await this.client.POST(
           "/db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}/reprocess",
           {
             params: {
@@ -3578,9 +3597,8 @@ export class AntflyClient {
             },
           }
         );
-        if (error) {
-          throw new Error(`Failed to reprocess document artifact: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to reprocess document artifact", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3592,7 +3610,7 @@ export class AntflyClient {
         artifactName: string,
         request: DocumentArtifactTableReprocessRequest = {}
       ): Promise<DocumentArtifactTableReprocessResponse | undefined> => {
-        const { data, error } = await this.client.POST(
+        const { data, error, response } = await this.client.POST(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess",
           {
             params: {
@@ -3601,9 +3619,8 @@ export class AntflyClient {
             body: request,
           }
         );
-        if (error) {
-          throw new Error(`Failed to reprocess table artifact range: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to reprocess table artifact range", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3615,7 +3632,7 @@ export class AntflyClient {
         artifactName: string,
         request: DocumentArtifactReprocessJobStartRequest = {}
       ): Promise<DocumentArtifactReprocessJob | undefined> => {
-        const { data, error } = await this.client.POST(
+        const { data, error, response } = await this.client.POST(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs",
           {
             params: {
@@ -3624,9 +3641,8 @@ export class AntflyClient {
             body: request,
           }
         );
-        if (error) {
-          throw new Error(`Failed to start artifact reprocess job: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to start artifact reprocess job", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3635,7 +3651,7 @@ export class AntflyClient {
         artifactName: string,
         jobId: string
       ): Promise<DocumentArtifactReprocessJob | undefined> => {
-        const { data, error } = await this.client.GET(
+        const { data, error, response } = await this.client.GET(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}",
           {
             params: {
@@ -3643,9 +3659,8 @@ export class AntflyClient {
             },
           }
         );
-        if (error) {
-          throw new Error(`Failed to load artifact reprocess job: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to load artifact reprocess job", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3654,7 +3669,7 @@ export class AntflyClient {
         artifactName: string,
         jobId: string
       ): Promise<DocumentArtifactReprocessJob | undefined> => {
-        const { data, error } = await this.client.POST(
+        const { data, error, response } = await this.client.POST(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}/advance",
           {
             params: {
@@ -3662,9 +3677,8 @@ export class AntflyClient {
             },
           }
         );
-        if (error) {
-          throw new Error(`Failed to advance artifact reprocess job: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to advance artifact reprocess job", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3673,7 +3687,7 @@ export class AntflyClient {
         artifactName: string,
         jobId: string
       ): Promise<DocumentArtifactReprocessJob | undefined> => {
-        const { data, error } = await this.client.POST(
+        const { data, error, response } = await this.client.POST(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}/cancel",
           {
             params: {
@@ -3681,9 +3695,8 @@ export class AntflyClient {
             },
           }
         );
-        if (error) {
-          throw new Error(`Failed to cancel artifact reprocess job: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to cancel artifact reprocess job", error, response);
+        if (refused) throw refused;
         return data;
       },
     },
@@ -4790,7 +4803,7 @@ export class AntflyClient {
      * List all indexes for a table
      */
     list: async (tableName: string, scope?: { database: string; namespace: string }) => {
-      const { data, error } = scope
+      const { data, error, response } = scope
         ? await this.client.GET(
             "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes",
             {
@@ -4802,7 +4815,8 @@ export class AntflyClient {
         : await this.client.GET("/db/v1/tables/{tableName}/indexes", {
             params: { path: { tableName } },
           });
-      if (error) throw new Error(`Failed to list indexes: ${error.error}`);
+      const refused = refusal("Failed to list indexes", error, response);
+      if (refused) throw refused;
       if (!data) throw new Error("Failed to list indexes: unexpected empty response");
       return data;
     },
@@ -4883,10 +4897,14 @@ export class AntflyClient {
      * Drop an index
      */
     drop: async (tableName: string, indexName: string) => {
-      const { error } = await this.client.DELETE("/db/v1/tables/{tableName}/indexes/{indexName}", {
-        params: { path: { tableName, indexName } },
-      });
-      if (error) throw new Error(`Failed to drop index: ${error.error}`);
+      const { error, response } = await this.client.DELETE(
+        "/db/v1/tables/{tableName}/indexes/{indexName}",
+        {
+          params: { path: { tableName, indexName } },
+        }
+      );
+      const refused = refusal("Failed to drop index", error, response);
+      if (refused) throw refused;
       return true;
     },
   };

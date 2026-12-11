@@ -47,7 +47,7 @@ export function useIndexes(
   const api = useTablesApi();
   const query = useQuery({
     queryKey: indexesQueryKey(api.connection.apiUrl, table),
-    queryFn: ({ signal }) => listIndexes(api, table, signal),
+    queryFn: () => listIndexes(api, table),
     enabled: (options.enabled ?? true) && table !== "",
   });
   return { indexes: query.data ?? [], ...loaded(query) };

@@ -57,7 +57,7 @@ export function useTables(options: { enabled?: boolean } = {}): LoadedList & { t
   const api = useTablesApi();
   const query = useQuery({
     queryKey: tablesQueryKey(api.connection.apiUrl),
-    queryFn: ({ signal }) => listTables(api, signal),
+    queryFn: () => listTables(api),
     enabled: options.enabled ?? true,
   });
   return { tables: query.data ?? [], ...loaded(query) };

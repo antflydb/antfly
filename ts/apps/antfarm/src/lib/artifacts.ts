@@ -4,18 +4,16 @@
  * server builds from one document (its extracted text, its chunks, its
  * embeddings). Artifacts, Artifact and Reprocess table all describe an
  * artifact with what is here.
- *
- * The methods of `@antfly/sdk` for artifacts throw a refusal without its HTTP
- * status, so these requests are sent with `apiRequest`.
  */
 
 import { humanize, type StatusValue } from "@antfly/design-system/console";
 import type {
   DocumentArtifactManifest,
   DocumentArtifactReprocessJob,
+  DocumentArtifactTableReprocessRequest,
   DocumentArtifactTableReprocessResponse,
 } from "@antfly/sdk";
-import { apiRequest, sharedRequestError, statusOfError } from "@/lib/api-request";
+import { sharedRequestError, statusOfError } from "@/lib/api-request";
 import { tablePagePath, tablePath } from "@/lib/routes";
 import { type HasPermission, type TablesApi, tableQueryKey } from "@/lib/tables";
 
@@ -57,33 +55,13 @@ export function reprocessJobQueryKey(apiUrl: string, table: string, artifact: st
   return [...tableQueryKey(apiUrl, table), "reprocess-jobs", artifact, id] as const;
 }
 
-function tableAddress(table: string): string {
-  return `/tables/${encodeURIComponent(table)}`;
-}
-
-function artifactAddress(table: string, key: string, artifact?: string): string {
-  const document = `${tableAddress(table)}/documents/${encodeURIComponent(key)}/artifacts`;
-  return artifact ? `${document}/${encodeURIComponent(artifact)}` : document;
-}
-
-function reprocessAddress(table: string, artifact: string): string {
-  return `${tableAddress(table)}/artifacts/${encodeURIComponent(artifact)}`;
-}
-
 /** The artifacts built from one document, by name. A document with none has an empty list. */
 export async function listArtifacts(
   api: TablesApi,
   table: string,
-  key: string,
-  signal?: AbortSignal
+  key: string
 ): Promise<Artifact[]> {
-  const list = await apiRequest<{ artifacts?: Artifact[] | null } | null>(
-    api.connection,
-    "GET",
-    `${artifactAddress(table, key)}?detail=summary`,
-    undefined,
-    signal
-  );
+  const list = await api.client.tables.artifacts.list(table, key, "summary");
   return [...(list?.artifacts ?? [])].sort((a, b) =>
     a.artifact_name.localeCompare(b.artifact_name)
   );
@@ -99,18 +77,11 @@ export async function getArtifact(
   table: string,
   key: string,
   artifact: string,
-  raw: boolean,
-  signal?: AbortSignal
+  raw: boolean
 ): Promise<Artifact | null> {
   try {
     return (
-      (await apiRequest<Artifact | null>(
-        api.connection,
-        "GET",
-        `${artifactAddress(table, key, artifact)}?detail=${raw ? "raw" : "summary"}`,
-        undefined,
-        signal
-      )) ?? null
+      (await api.client.tables.artifacts.get(table, key, artifact, raw ? "raw" : "summary")) ?? null
     );
   } catch (cause) {
     if (statusOfError(cause) === 404) return null;
@@ -125,7 +96,7 @@ export function reprocessArtifact(
   key: string,
   artifact: string
 ): Promise<unknown> {
-  return apiRequest(api.connection, "POST", `${artifactAddress(table, key, artifact)}/reprocess`);
+  return api.client.tables.artifacts.reprocessDocument(table, key, artifact);
 }
 
 /** What part of a table is reprocessed. */
@@ -138,7 +109,7 @@ export interface ReprocessRange {
   limit: number | null;
 }
 
-function rangeBody(range: ReprocessRange): Record<string, unknown> {
+function rangeBody(range: ReprocessRange): DocumentArtifactTableReprocessRequest {
   return {
     ...(range.fromKey.trim() ? { from_key: range.fromKey.trim() } : {}),
     ...(range.toKey.trim() ? { to_key: range.toKey.trim() } : {}),
@@ -146,38 +117,37 @@ function rangeBody(range: ReprocessRange): Record<string, unknown> {
   };
 }
 
+/** The answer a request about reprocessing must carry. */
+function answered<T>(answer: T | undefined): T {
+  if (answer === undefined) throw new Error("The server answered without a body.");
+  return answer;
+}
+
 /** Runs one pass over the range, which stops at the pass limit. */
-export function runReprocessPass(
+export async function runReprocessPass(
   api: TablesApi,
   table: string,
   artifact: string,
   range: ReprocessRange
 ): Promise<ReprocessPass> {
-  return apiRequest<ReprocessPass>(
-    api.connection,
-    "POST",
-    `${reprocessAddress(table, artifact)}/reprocess`,
-    rangeBody(range)
+  return answered(
+    await api.client.tables.artifacts.reprocessRange(table, artifact, rangeBody(range))
   );
 }
 
 /** Starts a job that reprocesses the range until it is done, and runs its first pass. */
-export function startReprocessJob(
+export async function startReprocessJob(
   api: TablesApi,
   table: string,
   artifact: string,
   range: ReprocessRange
 ): Promise<ReprocessJob> {
-  return apiRequest<ReprocessJob>(
-    api.connection,
-    "POST",
-    `${reprocessAddress(table, artifact)}/reprocess-jobs`,
-    { ...rangeBody(range), advance: true }
+  return answered(
+    await api.client.tables.artifacts.startReprocessJob(table, artifact, {
+      ...rangeBody(range),
+      advance: true,
+    })
   );
-}
-
-function jobAddress(table: string, artifact: string, id: string): string {
-  return `${reprocessAddress(table, artifact)}/reprocess-jobs/${encodeURIComponent(id)}`;
 }
 
 /** One reprocess job, or null when the server has no such job. */
@@ -185,19 +155,10 @@ export async function getReprocessJob(
   api: TablesApi,
   table: string,
   artifact: string,
-  id: string,
-  signal?: AbortSignal
+  id: string
 ): Promise<ReprocessJob | null> {
   try {
-    return (
-      (await apiRequest<ReprocessJob | null>(
-        api.connection,
-        "GET",
-        jobAddress(table, artifact, id),
-        undefined,
-        signal
-      )) ?? null
-    );
+    return (await api.client.tables.artifacts.getReprocessJob(table, artifact, id)) ?? null;
   } catch (cause) {
     if (statusOfError(cause) === 404) return null;
     throw cause;
@@ -205,31 +166,23 @@ export async function getReprocessJob(
 }
 
 /** Runs the next pass of a job. */
-export function advanceReprocessJob(
+export async function advanceReprocessJob(
   api: TablesApi,
   table: string,
   artifact: string,
   id: string
 ): Promise<ReprocessJob> {
-  return apiRequest<ReprocessJob>(
-    api.connection,
-    "POST",
-    `${jobAddress(table, artifact, id)}/advance`
-  );
+  return answered(await api.client.tables.artifacts.advanceReprocessJob(table, artifact, id));
 }
 
 /** Stops a job. What it has reprocessed stays reprocessed. */
-export function cancelReprocessJob(
+export async function cancelReprocessJob(
   api: TablesApi,
   table: string,
   artifact: string,
   id: string
 ): Promise<ReprocessJob> {
-  return apiRequest<ReprocessJob>(
-    api.connection,
-    "POST",
-    `${jobAddress(table, artifact, id)}/cancel`
-  );
+  return answered(await api.client.tables.artifacts.cancelReprocessJob(table, artifact, id));
 }
 
 // How an artifact reads.

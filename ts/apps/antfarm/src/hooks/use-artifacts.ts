@@ -1,7 +1,6 @@
 /**
  * Every request the Artifacts, Artifact and Reprocess table pages make. A
- * refusal is thrown as an ApiRequestError, which carries the HTTP status the
- * page's sentence is chosen by.
+ * refusal is thrown with the HTTP status the page's sentence is chosen by.
  */
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -57,7 +56,7 @@ export function useArtifacts(
   const queryKey = artifactsQueryKey(api.connection.apiUrl, table, key);
   const query = useQuery({
     queryKey,
-    queryFn: ({ signal }) => listArtifacts(api, table, key, signal),
+    queryFn: () => listArtifacts(api, table, key),
     enabled: table !== "" && key !== "",
     // A look-up answers once. It is asked again when the person runs it again.
     staleTime: Number.POSITIVE_INFINITY,
@@ -80,7 +79,7 @@ export function useArtifact(
   const api = useTablesApi();
   const query = useQuery({
     queryKey: [...artifactQueryKey(api.connection.apiUrl, table, key, name), raw],
-    queryFn: ({ signal }) => getArtifact(api, table, key, name, raw, signal),
+    queryFn: () => getArtifact(api, table, key, name, raw),
     enabled: table !== "" && key !== "" && name !== "",
   });
   return { artifact: query.data ?? null, ...loaded(query) };
@@ -136,7 +135,7 @@ export function useReprocessJob(
   const api = useTablesApi();
   const query = useQuery({
     queryKey: reprocessJobQueryKey(api.connection.apiUrl, table, artifact, id),
-    queryFn: ({ signal }) => getReprocessJob(api, table, artifact, id, signal),
+    queryFn: () => getReprocessJob(api, table, artifact, id),
     enabled: table !== "" && artifact !== "" && id !== "",
     refetchInterval: (state) => (state.state.data && !isJobDone(state.state.data) ? 5000 : false),
   });

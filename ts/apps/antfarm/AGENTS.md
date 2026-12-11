@@ -49,9 +49,10 @@ information architecture is in `ANTFARM.md`, and workspace conventions are in
   a thing that exists once under a table, for a list the server pages by cursor, and
   for a settings section with a preview: `src/lib/privacy.ts`, `src/pages/privacy/`.
 - A request goes through `@antfly/sdk`, or through `apiRequest` in
-  `src/lib/api-request.ts` where the SDK has no method or its method throws a refusal
-  without its HTTP status. A refusal carries its HTTP status. `useApiConnection` supplies the API address and the signed-in person's
-  credentials, and a query key starts with the API address.
+  `src/lib/api-request.ts` where the SDK has no method (secrets) or its method throws a
+  refusal without its HTTP status (users). A refusal carries its HTTP status.
+  `useApiConnection` supplies the API address and the signed-in person's credentials, and
+  a query key starts with the API address.
 - Where Antfarm handles sign-in, `apiRequest` sends none of the browser's own credentials,
   so a refusal comes back to the page as a 401 and the browser does not ask for a password
   in a prompt of its own. A request sent any other way must do the same.

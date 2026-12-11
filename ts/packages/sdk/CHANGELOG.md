@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Refusals with their HTTP status
+
+- `tables.list`, `tables.drop`, `tables.replaceSchema`, `indexes.list`,
+  `indexes.drop` and every `tables.artifacts` method throw `AntflyHTTPError`
+  with the HTTP status and response body when the server refuses the request,
+  as `tables.get` and `indexes.get` do. The error messages are unchanged.
+
 ## 0.2.1
 
 ### LangChain integration foundations

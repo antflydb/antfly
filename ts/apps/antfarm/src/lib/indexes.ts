@@ -7,7 +7,7 @@
 
 import type { StatusValue } from "@antfly/design-system/console";
 import type { CreateIndexRequest, IndexConfig, IndexStatus } from "@antfly/sdk";
-import { apiRequest, sharedRequestError, statusOfError } from "@/lib/api-request";
+import { sharedRequestError, statusOfError } from "@/lib/api-request";
 import { tablePagePath } from "@/lib/routes";
 import { type TablesApi, tableQueryKey } from "@/lib/tables";
 
@@ -40,23 +40,9 @@ export function indexQueryKey(apiUrl: string, table: string, index: string) {
   return [...indexesQueryKey(apiUrl, table), index] as const;
 }
 
-function indexesAddress(table: string): string {
-  return `/tables/${encodeURIComponent(table)}/indexes`;
-}
-
 /** The indexes of a table, by name. */
-export async function listIndexes(
-  api: TablesApi,
-  table: string,
-  signal?: AbortSignal
-): Promise<Index[]> {
-  const indexes = await apiRequest<Index[] | null>(
-    api.connection,
-    "GET",
-    indexesAddress(table),
-    undefined,
-    signal
-  );
+export async function listIndexes(api: TablesApi, table: string): Promise<Index[]> {
+  const indexes = (await api.client.indexes.list(table)) as Index[] | null;
   return [...(indexes ?? [])].sort((a, b) => indexName(a).localeCompare(indexName(b)));
 }
 
@@ -84,12 +70,8 @@ export async function createIndex(
 }
 
 /** Drops an index. The table's documents stay. */
-export function dropIndex(api: TablesApi, table: string, index: string): Promise<void> {
-  return apiRequest<void>(
-    api.connection,
-    "DELETE",
-    `${indexesAddress(table)}/${encodeURIComponent(index)}`
-  );
+export async function dropIndex(api: TablesApi, table: string, index: string): Promise<void> {
+  await api.client.indexes.drop(table, index);
 }
 
 /** Whether this server builds indexes from artifacts: it can, it cannot yet, or it never does. */

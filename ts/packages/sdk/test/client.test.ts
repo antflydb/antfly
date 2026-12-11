@@ -1115,6 +1115,124 @@ describe("AntflyClient", () => {
   });
 
   describe("error handling", () => {
+    describe("refusals keep their HTTP status", () => {
+      const refusal = (status: number) => ({
+        data: undefined,
+        error: { error: "refused" },
+        response: new Response(null, { status }),
+      });
+      const cases: Array<{
+        name: string;
+        mock: typeof mockGet;
+        status: number;
+        call: () => Promise<unknown>;
+      }> = [
+        { name: "tables.list", mock: mockGet, status: 403, call: () => client.tables.list() },
+        { name: "tables.drop", mock: mockDelete, status: 404, call: () => client.tables.drop("t") },
+        {
+          name: "tables.replaceSchema",
+          mock: mockPut,
+          status: 400,
+          call: () => client.tables.replaceSchema("t", {} as TableSchema),
+        },
+        { name: "indexes.list", mock: mockGet, status: 403, call: () => client.indexes.list("t") },
+        {
+          name: "indexes.drop",
+          mock: mockDelete,
+          status: 404,
+          call: () => client.indexes.drop("t", "i"),
+        },
+        {
+          name: "tables.artifacts.listEnrichments",
+          mock: mockGet,
+          status: 403,
+          call: () => client.tables.artifacts.listEnrichments("t"),
+        },
+        {
+          name: "tables.artifacts.putEnrichment",
+          mock: mockPut,
+          status: 400,
+          call: () => client.tables.artifacts.putEnrichment("t", "a", {} as never),
+        },
+        {
+          name: "tables.artifacts.deleteEnrichment",
+          mock: mockDelete,
+          status: 404,
+          call: () => client.tables.artifacts.deleteEnrichment("t", "a"),
+        },
+        {
+          name: "tables.artifacts.list",
+          mock: mockGet,
+          status: 403,
+          call: () => client.tables.artifacts.list("t", "k"),
+        },
+        {
+          name: "tables.artifacts.get",
+          mock: mockGet,
+          status: 404,
+          call: () => client.tables.artifacts.get("t", "k", "a"),
+        },
+        {
+          name: "tables.artifacts.reprocessDocument",
+          mock: mockPost,
+          status: 404,
+          call: () => client.tables.artifacts.reprocessDocument("t", "k", "a"),
+        },
+        {
+          name: "tables.artifacts.reprocessRange",
+          mock: mockPost,
+          status: 400,
+          call: () => client.tables.artifacts.reprocessRange("t", "a"),
+        },
+        {
+          name: "tables.artifacts.startReprocessJob",
+          mock: mockPost,
+          status: 503,
+          call: () => client.tables.artifacts.startReprocessJob("t", "a"),
+        },
+        {
+          name: "tables.artifacts.getReprocessJob",
+          mock: mockGet,
+          status: 404,
+          call: () => client.tables.artifacts.getReprocessJob("t", "a", "7"),
+        },
+        {
+          name: "tables.artifacts.advanceReprocessJob",
+          mock: mockPost,
+          status: 409,
+          call: () => client.tables.artifacts.advanceReprocessJob("t", "a", "7"),
+        },
+        {
+          name: "tables.artifacts.cancelReprocessJob",
+          mock: mockPost,
+          status: 404,
+          call: () => client.tables.artifacts.cancelReprocessJob("t", "a", "7"),
+        },
+      ];
+
+      for (const { name, mock, status, call } of cases) {
+        it(`${name} throws AntflyHTTPError with the response status`, async () => {
+          mock.mockResolvedValueOnce(refusal(status));
+          await expect(call()).rejects.toMatchObject({
+            name: "AntflyHTTPError",
+            status,
+            body: { error: "refused" },
+          });
+        });
+      }
+
+      for (const { name, mock, status, call } of cases) {
+        it(`${name} keeps the status of a refusal that has no body`, async () => {
+          mock.mockResolvedValueOnce({
+            data: undefined,
+            error: undefined,
+            response: new Response(null, { status }),
+          });
+          await expect(call()).rejects.toMatchObject({ name: "AntflyHTTPError", status });
+        });
+      }
+    });
+
     it("should throw error when query fails", async () => {
       const mockError = {
         error: "Table not found",
