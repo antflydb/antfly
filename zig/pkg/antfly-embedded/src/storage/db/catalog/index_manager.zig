@@ -55793,39 +55793,65 @@ test "replay matrix reads exact native base across five qualification-sized leaf
         }
     };
     const ctx = entry.vector_loader_context.?;
-    var session: IndexManager.DenseVectorLoadSession = .{ .context = ctx };
-    defer session.deinit();
-    IndexManager.active_dense_vector_load_session = &session;
-    defer IndexManager.active_dense_vector_load_session = null;
-    const matrix = try alloc.alloc(f32, count * 768);
-    defer alloc.free(matrix);
-    @memset(matrix, -1);
-    var scratch: [768]f32 = undefined;
-    var offset: usize = 0;
-    var slowest_ns: u64 = 0;
-    const start_ns = platform_time.monotonicNs();
-    for ([_]usize{ 166, 167, 167, 167, 167 }) |members| {
-        const end = offset + members;
-        const leaf_start_ns = platform_time.monotonicNs();
-        try IndexManager.loadDenseVectorsForHbcBatchIntoTransformedMatrixWithReplay(ctx, ids[offset..end], metadata[offset..end], positions[offset..end], matrix, &scratch, 768, entry.index, Transform.copy, true);
-        slowest_ns = @max(slowest_ns, platform_time.monotonicNs() -| leaf_start_ns);
-        offset = end;
+    const benchmark_io = @import("../../benchmark_device_io.zig");
+    const cold = getenv("ANTFLY_BENCH_SPLIT_COLD") != null;
+    var evicted_pages: usize = 0;
+    if (cold) {
+        const generation = manager.acquireVectorBlockGeneration() orelse return error.MissingBenchmarkGeneration;
+        defer generation.release();
+        for (generation.opened.blocks, generation.opened.store.manifest_segments) |block, segment| {
+            if (block.shared.payload != .mapped) return error.ExpectedMappedFixture;
+            const file_path = try vector_block_store_mod.checkpointBlockPathAlloc(alloc, root, segment.generation, segment.shard_id);
+            defer alloc.free(file_path);
+            const file = try std.Io.Dir.cwd().openFile(std.testing.io, file_path, .{});
+            defer file.close(std.testing.io);
+            evicted_pages += try benchmark_io.evictMappedFile(alloc, file, block.shared.payload.mapped.bytes);
+        }
+        try std.testing.expect(evicted_pages != 0);
     }
-    const elapsed_ns = platform_time.monotonicNs() -| start_ns;
-    if (getenv("ANTFLY_BENCH_METRICS") != null) std.debug.print("split_matrix members={d} dims=768 leaves=5 elapsed_ns={d} slowest_leaf_ns={d} batch_reads={d} scalar_reads={d}\n", .{ count, elapsed_ns, slowest_ns, session.raw_batch_reads, session.raw_scalar_reads });
-    try std.testing.expectEqual(@as(usize, count), offset);
-    for (ids, positions) |id, position| {
-        const row = matrix[position * 768 ..][0..768];
-        try std.testing.expectEqual(@as(f32, @floatFromInt(id - 1)), row[0]);
-        try std.testing.expect(std.mem.allEqual(f32, row[1..767], 0));
-        try std.testing.expectEqual(@as(f32, 1), row[767]);
+    const waves: usize = if (cold) 2 else 1;
+    for (0..waves) |wave| {
+        var session: IndexManager.DenseVectorLoadSession = .{ .context = ctx };
+        defer session.deinit();
+        IndexManager.active_dense_vector_load_session = &session;
+        defer IndexManager.active_dense_vector_load_session = null;
+        const matrix = try alloc.alloc(f32, count * 768);
+        defer alloc.free(matrix);
+        @memset(matrix, -1);
+        var scratch: [768]f32 = undefined;
+        var offset: usize = 0;
+        var slowest_ns: u64 = 0;
+        const device_before = try benchmark_io.Device.sample();
+        const start_ns = platform_time.monotonicNs();
+        for ([_]usize{ 166, 167, 167, 167, 167 }) |members| {
+            const end = offset + members;
+            const leaf_start_ns = platform_time.monotonicNs();
+            try IndexManager.loadDenseVectorsForHbcBatchIntoTransformedMatrixWithReplay(ctx, ids[offset..end], metadata[offset..end], positions[offset..end], matrix, &scratch, 768, entry.index, Transform.copy, true);
+            slowest_ns = @max(slowest_ns, platform_time.monotonicNs() -| leaf_start_ns);
+            offset = end;
+        }
+        const elapsed_ns = platform_time.monotonicNs() -| start_ns;
+        const device_after = try benchmark_io.Device.sample();
+        if (device_before) |before| {
+            const after = device_after orelse return error.MissingBenchmarkDevice;
+            std.debug.print("split_matrix_io wave={d} reads={d} bytes={d}\n", .{ wave, after.reads - before.reads, after.bytes - before.bytes });
+        }
+        if (cold) std.debug.print("split_matrix_residency wave={d} initially_evicted_pages={d}\n", .{ wave, evicted_pages });
+        if (getenv("ANTFLY_BENCH_METRICS") != null) std.debug.print("split_matrix members={d} dims=768 leaves=5 elapsed_ns={d} slowest_leaf_ns={d} batch_reads={d} scalar_reads={d}\n", .{ count, elapsed_ns, slowest_ns, session.raw_batch_reads, session.raw_scalar_reads });
+        try std.testing.expectEqual(@as(usize, count), offset);
+        for (ids, positions) |id, position| {
+            const row = matrix[position * 768 ..][0..768];
+            try std.testing.expectEqual(@as(f32, @floatFromInt(id - 1)), row[0]);
+            try std.testing.expect(std.mem.allEqual(f32, row[1..767], 0));
+            try std.testing.expectEqual(@as(f32, 1), row[767]);
+        }
+        try std.testing.expectEqual(@as(u64, 5), session.matrix_generation_attempts);
+        try std.testing.expectEqual(@as(u64, 0), session.matrix_generation_rejections);
+        try std.testing.expectEqual(@as(u64, count), session.matrix_generation_vectors);
+        try std.testing.expectEqual(@as(u64, 0), session.matrix_fallback_vectors);
+        try std.testing.expectEqual(@as(u64, 0), session.raw_batch_reads);
+        try std.testing.expectEqual(@as(u64, 0), session.raw_scalar_reads);
     }
-    try std.testing.expectEqual(@as(u64, 5), session.matrix_generation_attempts);
-    try std.testing.expectEqual(@as(u64, 0), session.matrix_generation_rejections);
-    try std.testing.expectEqual(@as(u64, count), session.matrix_generation_vectors);
-    try std.testing.expectEqual(@as(u64, 0), session.matrix_fallback_vectors);
-    try std.testing.expectEqual(@as(u64, 0), session.raw_batch_reads);
-    try std.testing.expectEqual(@as(u64, 0), session.raw_scalar_reads);
 }
 
 test "dense split matrix reads inline primary vectors before artifact fallback" {
