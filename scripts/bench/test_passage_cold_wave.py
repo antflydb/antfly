@@ -348,6 +348,10 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             )
             for envelope, expected in (
                 (row["private_error_fields"], ["StorageReadTemporarilyUnavailable"]),
+                (
+                    {"code": "storage_read_temporarily_unavailable"},
+                    ["storage_read_temporarily_unavailable"],
+                ),
                 ({"error": "unknown private failure"}, []),
             ):
                 p.write_text(json.dumps(dict(row, private_error_fields=envelope)))

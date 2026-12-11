@@ -27,7 +27,7 @@ from pathlib import Path
 # tokens only. A token identifies the reported error, not the lock or phase.
 ERROR_TOKEN = re.compile(
     r"\b(?:StorageReadTemporarilyUnavailable|ResourceBudgetExceeded|DeadlineExceeded|"
-    r"StorageDescriptorPressure|storage_descriptor_pressure)\b"
+    r"StorageDescriptorPressure|storage_descriptor_pressure|storage_read_temporarily_unavailable)\b"
 )
 
 

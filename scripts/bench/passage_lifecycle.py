@@ -90,14 +90,16 @@ def reported_error_tokens(message):
     # The public receipt may leave the machine. Keep only recognized server
     # diagnostics, never document contents, raw error bodies or headers.
     if isinstance(message, dict):
-        message = json.dumps([message.get(k) for k in ("error", "errors", "message")])
+        message = json.dumps(
+            [message.get(k) for k in ("code", "error", "errors", "message")]
+        )
     if not isinstance(message, str):
         return []
     return sorted(
         set(
             re.findall(
                 r"\b(?:StorageReadTemporarilyUnavailable|ResourceBudgetExceeded|DeadlineExceeded|"
-                r"StorageDescriptorPressure|storage_descriptor_pressure)\b",
+                r"StorageDescriptorPressure|storage_descriptor_pressure|storage_read_temporarily_unavailable)\b",
                 message,
             )
         )
