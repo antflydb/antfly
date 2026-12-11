@@ -17,6 +17,7 @@ const server = @import("metadata/server.zig");
 
 test {
     _ = server;
+    _ = @import("metadata/agent_authority_test.zig");
 }
 
 /// Implementation source choices for this compilation root.
