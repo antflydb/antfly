@@ -14,6 +14,10 @@
 # limitations under the License.
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from passage_posting_waves import waves
 
 from passage_rerank_replay import OPENING_ARRIVALS_NS, parse_wave
 
@@ -36,6 +40,16 @@ class ReplayCounterTest(unittest.TestCase):
         ]:
             with self.subTest(after=after), self.assertRaises(ValueError):
                 parse_wave(wave + before + ["AFTER"] + after + [query], "8:0", 0)
+
+    def test_projection_wave_validates_first_device_activity(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wave.log"
+            prefix = "projection_query ordinal=0\nprojection_wave warm=false\nBEFORE\n"
+            path.write_text(prefix + "AFTER\n8:0 rios=1 rbytes=4096\n")
+            self.assertEqual(list(waves(path, "8:0"))[0][2], (1, 4096))
+            path.write_text(prefix + "8:0 rios=1\nAFTER\n8:0 rios=1 rbytes=4096\n")
+            with self.assertRaisesRegex(ValueError, "incomplete I/O counters"):
+                list(waves(path, "8:0"))
 
     def test_scheduled_latency_includes_dispatch_delay(self):
         wave = ["WAVE warm=false ns=100", "BEFORE", "AFTER", "8:0 rios=0 rbytes=0"]
