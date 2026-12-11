@@ -1035,3 +1035,9 @@ Starting the same historical binary from a copy-on-write view of the original pr
 Pass the independent source-oracle output as `--oracle shortlist-oracle.json` alongside `--zig-plan` and `--zig-input-receipt` when scoring the frozen opening wave. The scorer requires an exact match of ordinals and ordered digests before evaluating the timings.
 
 In the original a17ea4db15 qualification, the serving and replacement DB-open profiles both completed before the opening wave. The replacement completed 8.03 s before arrival zero. Its status immediately before serving reported an active backfill with applied sequence 8485 and target 8560. Startup activation timing from a separate run cannot attribute I/O in this historical search window.
+
+### Charge directory prewarming to cold open
+
+Use `ANTFLY_BENCH_PRIME_VECTOR_DIRECTORY=1` on the frozen Linux DB fixture to touch the mapped base vector directory in 512 KiB windows during open. The diagnostic rejects a directory larger than 32 MiB. Compare the default and prewarmed arms with primary eviction enabled, using the same scheduled wave. Include open time and device reads in both totals.
+
+On the matched VM at 320 read IOPS, priming the 23,788,411-byte directory cut opening query 0's metadata time from 8.11–8.38 s to 5.8–6.3 ms in the eight-reader runs. The full cold wave fell from 25.50–25.70 s to 23.01 s, and open plus wave fell from 53.32–53.62 s to 51.02–51.13 s. Each arm ran twice. Cold search still issued 7,373–7,383 device reads after priming. For a single reader, open plus wave improved from 36.92–37.02 s to 36.33–36.43 s while transferring an additional 13.8 MB and using about 13 MiB more peak RSS. These results cover one shard with a base directory under a calibrated device limit.

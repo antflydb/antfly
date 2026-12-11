@@ -60,3 +60,31 @@ pub const FrozenMappingAdvice = struct {
         }
     }
 };
+
+/// A diagnostic for an immutable file mapping. Charge faults to index open.
+pub fn primeFrozenDirectory(data: []const u8) !void {
+    if (data.len > 32 * 1024 * 1024) return error.FrozenDirectoryExceedsBudget;
+    if (data.len == 0) return;
+    const page = std.heap.pageSize();
+    const start = @intFromPtr(data.ptr);
+    const end = start + data.len;
+    var offset = std.mem.alignBackward(usize, start, page);
+    while (offset < end) {
+        const length = @min(end - offset, 512 * 1024);
+        try std.posix.madvise(@ptrFromInt(offset), length, std.posix.MADV.WILLNEED);
+        var step: usize = 0;
+        while (step < length) : (step += page) {
+            const ptr: *const volatile u8 = @ptrFromInt(@max(offset + step, start));
+            std.mem.doNotOptimizeAway(ptr.*);
+        }
+        offset += length;
+    }
+}
+
+test "frozen directory prime accepts unaligned endpoints across windows" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const bytes = try std.posix.mmap(null, 1024 * 1024, .{ .READ = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(bytes);
+    try primeFrozenDirectory(bytes[17 .. bytes.len - 73]);
+    try primeFrozenDirectory(bytes[0..0]);
+}
