@@ -429,6 +429,12 @@ CPU time was 3.91 s and 3.83 s, and the highest RSS was 109.8 MiB and
 111.5 MiB, respectively. Concurrent builds shared the host during the
 measurements.
 
+Five paired trials on a 126,112,085-byte archive with 1,440 documents
+returned identical complete reports with scratch unavailable to either
+build. Median elapsed times were 20.98 s before the change and 20.11 s with
+reuse. Median process CPU was about 19.8 s for both builds, and peak RSS
+was 104.7 MiB and 102.9 MiB, respectively.
+
 To compare inspection of a retained portable archive on two CLI builds, run
 the command below on the host that holds the recovery keyring. The earlier
 CLI receives a private scratch directory on the selected volume. The current

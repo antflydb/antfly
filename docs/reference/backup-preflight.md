@@ -194,8 +194,10 @@ and shards in a signed native repository backup. This option can run on its own
 or with `--retiring-key`. When selected, exit 1 also covers a verified copy that
 uses a listed cipher. The report includes the matching ciphers even when
 a wrapping key also matches. Older Lite inspectors that omit the cipher
-and directory key envelopes without payload evidence return exit 2 in a
-cipher audit.
+and directory key envelopes return exit 2 in a cipher audit. A directory
+can contain WAL records written under different suites after a restart.
+The current writer policy therefore cannot certify the historical contents
+of a retained directory.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before
