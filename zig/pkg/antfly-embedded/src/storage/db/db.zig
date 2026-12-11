@@ -135454,7 +135454,8 @@ test "passage replacement times final acknowledgement through autonomous dense c
     var active = try DB.open(a, active_dir.path(), options);
     defer active.close();
     var replacement = try DB.open(a, replacement_dir.path(), options);
-    defer replacement.close();
+    var replacement_open = true;
+    defer if (replacement_open) replacement.close();
     const dimensions = 768;
     const Fixture = struct {
         // The retained trial supplies normalized uniform vectors, including a
@@ -135559,6 +135560,34 @@ test "passage replacement times final acknowledgement through autonomous dense c
         seed_start += count;
     }
     try std.testing.expect(!try Fixture.lookup(&replacement, "row-1024", true, &marker_vector));
+    const bench_io = @import("../benchmark_device_io.zig");
+    const cold = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_COLD_REOPEN");
+    if (cold) {
+        if (builtin.os.tag != .linux) return error.RequiresLinux;
+        replacement.close();
+        replacement_open = false;
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, replacement_dir.path(), .{ .iterate = true });
+        defer dir.close(std.testing.io);
+        var walker = try dir.walk(a);
+        defer walker.deinit();
+        var pages: usize = 0;
+        while (try walker.next(std.testing.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const file = try dir.openFile(std.testing.io, entry.path, .{});
+            defer file.close(std.testing.io);
+            const size = std.math.cast(usize, try file.length(std.testing.io)) orelse return error.FileTooBig;
+            if (size == 0) continue;
+            try file.sync(std.testing.io);
+            const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+            defer std.posix.munmap(map);
+            pages += try bench_io.evictMappedFile(a, file, map);
+        }
+        try std.testing.expect(pages > 0);
+        const opened = monotonicTimeNs();
+        replacement = try DB.open(a, replacement_dir.path(), options);
+        replacement_open = true;
+        std.debug.print("passage_reopen evicted_pages={d} open_ns={d}\n", .{ pages, monotonicTimeNs() - opened });
+    }
     const writes = try arena.allocator().alloc(types.BatchWrite, 1024);
     for (writes, 1..) |*write, id| write.* = try Fixture.writeRow(arena.allocator(), id, id == writes.len, &marker_vector);
     const accumulate = platform.env.getenvBool("ANTFLY_BENCH_REPLACEMENT_BACKLOG");
@@ -135576,6 +135605,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         reader.ready.waitUncancelable(std.testing.io);
         const initial_reads = reader.successes.load(.acquire);
         try std.testing.expect(initial_reads > 0);
+        const device_before = try bench_io.Device.baseline();
         const started = monotonicTimeNs();
         for (0..32) |batch| {
             try replacement.batch(.{ .writes = writes[batch * 32 ..][0..32], .sync_level = .write });
@@ -135638,10 +135668,14 @@ test "passage replacement times final acknowledgement through autonomous dense c
             }
         }
         for (probes) |probe| if (probe.err) |err| return err;
+        if (device_before) |first| {
+            const last = try bench_io.Device.sample() orelse return error.MissingBenchmarkDevice;
+            std.debug.print("passage_replacement_io reads={d} bytes={d}\n", .{ last.reads - first.reads, last.bytes - first.bytes });
+        }
         const targeted = probes[0].first_ns;
         const caught_up = probes[1].first_ns;
         const broad = probes[2].first_ns;
-        std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 process_allocator={} accumulated={} applied_at_ack={d} extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ timing, accumulate, applied_at_ack, seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
+        std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 process_allocator={} cold_reopen={} accumulated={} applied_at_ack={d} extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ timing, cold, accumulate, applied_at_ack, seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
         try std.testing.expect(targeted != null and caught_up != null and broad != null);
         if (platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null) {
             if (targeted.? > 2 * std.time.ns_per_s) return error.TargetedVisibilityExceededTwoSeconds;
