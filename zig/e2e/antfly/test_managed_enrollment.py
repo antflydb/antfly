@@ -62,6 +62,47 @@ def _binary_hex(value: str | list[int]) -> str:
     return (value.encode() if isinstance(value, str) else bytes(value)).hex()
 
 
+def _reserve_enrollment_through_pgwire(conn, statement, enrollment_id):
+    psycopg = pytest.importorskip("psycopg")
+    assert conn.autocommit
+    preadmission_messages = (
+        "The relation catalog publication is not ready to authorize this DDL. "
+        "No schema change was admitted.",
+        "The metadata cluster is not yet ready for coordinated catalog publication. "
+        "No schema change was admitted.",
+    )
+    last_rejection = None
+
+    def reserve():
+        nonlocal last_rejection
+        try:
+            conn.execute(statement)
+        except psycopg.errors.TooManyConnections as error:
+            detail = json.loads(error.diag.message_detail or "{}")
+            if (
+                conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+                or not (error.diag.message_primary or "").startswith(
+                    preadmission_messages
+                )
+                or not isinstance(detail, dict)
+                or detail.keys() != {"retryable"}
+                or detail["retryable"] is not True
+            ):
+                raise
+            last_rejection = str(error)
+            return None
+        except psycopg.errors.ObjectNotInPrerequisiteState as pending:
+            receipt = json.loads(pending.diag.message_detail)
+            assert receipt["state"] == "pending"
+            assert receipt["idempotency_key"] == enrollment_id
+            return receipt
+        pytest.fail("Managed enrollment completed before its storage key was available")
+
+    receipt = wait_until(reserve, timeout_s=30, interval_s=0.25)
+    assert receipt is not None, last_rejection
+    return receipt
+
+
 def _enrollment_cluster_with_restore_gate(resources):
     class RestoreGateCluster(ManagedEnrollmentCluster):
         def __init__(self, *args, **kwargs):
@@ -2874,12 +2915,8 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
         cluster.upgrade_metadata_follower(origin)
 
-    with connect(origin) as conn, pytest.raises(psycopg.Error) as pending:
-        conn.execute(sql)
-    assert pending.value.sqlstate == "55000", str(pending.value)
-    receipt = json.loads(pending.value.diag.message_detail)
-    assert receipt["state"] == "pending"
-    assert receipt["idempotency_key"] == enrollment_id
+    with connect(origin) as conn:
+        receipt = _reserve_enrollment_through_pgwire(conn, sql, enrollment_id)
 
     def status_in(state):
         return wait_until(
@@ -4343,9 +4380,8 @@ def test_clustered_relational_column_replacement(
         assert "coordinated catalog publication" in str(blocked.value)
         assert cluster.catalog_read(enrollment) is None
         cluster.upgrade_metadata_follower(origin)
-    with connect(admin) as conn, pytest.raises(psycopg.Error) as pending:
-        conn.execute(statement)
-    assert pending.value.sqlstate == "55000", str(pending.value)
+    with connect(admin) as conn:
+        _reserve_enrollment_through_pgwire(conn, statement, policy_id)
     _write_keyring(cluster.primary_keyrings / f"{keyring_id}.json")
     if cluster.previous_data_package:
         progress = wait_until(

@@ -104,6 +104,20 @@ the preceding comparisons, with other builds running concurrently.
 | Complete-image validation reuse | 75.82 s, 70.63 s | 73.23 s | 650.8 MiB, 487.0 MiB |
 | `fc4aff6211` | 64.67 s, 66.91 s | 65.79 s | 670.3 MiB, 470.7 MiB |
 
+A macOS arm64 run compared the stripped package `a7123a4f1ca3`
+with predecessor `20d6d198278e`. Each size used one retained AES-256-GCM
+archive, 16 KiB of seeded input per document, and three alternating restore
+pairs. Each restore used an independent destination key with scratch
+unavailable. The validation read every document, checked that the output
+required its destination key, and verified that the retained archive
+digest stayed the same. The timings cover the restore process. Other jobs
+were active on the host. [Paired restore benchmark](../scripts/bench/lite_backup_encryption.py)
+
+| Documents | Archive bytes | Predecessor median | Stripped package median | Predecessor peak RSS | Stripped package peak RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 5,643,000 | 7.92 s | 6.74 s | 385.3 MiB | 313.8 MiB |
+| 1,024 | 22,556,627 | 33.03 s | 28.43 s | 680.5 MiB | 606.1 MiB |
+
 A separate Python SDK run exported an encrypted Lite database with records in
 both the root and a named table. Each record held 32 KiB of seeded random
 bytes encoded as hex. Four trials per format alternated order on macOS arm64
@@ -2751,6 +2765,14 @@ arm64 package with SHA-256 prefix `a13d48b78249` checked prepared public
 comparisons before and after data leader replacement, and rejected private
 comparisons and null tests under shared and separate decrypt roles.
 Distributed scans and derived search artifacts need separate support.
+
+The stripped macOS arm64 package at SHA-256 prefix `a7123a4f1ca3`
+passed three clustered field-policy cases in 142.85 seconds. They
+exercised independently authorized document fields and relational column
+replacement with a shared role and with separate decrypt roles. The
+tests verify role changes on existing connections and protect the
+remaining private values across selective writes.
+[Managed field-policy tests](e2e/antfly/test_managed_enrollment.py)
 
 For independently assigned decryption roles, the SQL coordinator delegates
 only the roles needed by the selected columns. It checks every required
