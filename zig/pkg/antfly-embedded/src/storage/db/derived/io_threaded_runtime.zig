@@ -1853,16 +1853,22 @@ fn waitForReplayWindow(runtime: *DerivedRuntime, worker: *Worker, from_sequence:
 fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker) !derived_worker.CatchUpStats {
     const policy = catch_up_policy.forIndex(worker.kind, runtime.backlog.resource_manager);
     const deferred_capture = catch_up_policy.deferSourceCapture(worker.kind, runtime.backlog.resource_manager);
-    if (worker.replay_cursor == null) {
-        try ensureWorkerCatchUpState(runtime, worker, worker.applied_sequence);
-    }
-    const max_windows_per_call: usize = blk: {
+    // Foreground writers can advance both watermarks during replay. Bind the
+    // cursor and window limit to one observation, then release the mutex
+    // before opening the cursor or invoking any storage callbacks.
+    const window = blk: {
         const io = runtime.ioContext();
         runtime.mutex.lockUncancelable(io);
         defer runtime.mutex.unlock(io);
-        if (runtime.force_catch_up_sequence >= worker.target_sequence) break :blk 0;
-        break :blk policy.max_windows_per_publish;
+        break :blk .{
+            .applied = worker.applied_sequence,
+            .target = worker.target_sequence,
+            .max_windows = if (runtime.force_catch_up_sequence >= worker.target_sequence) @as(usize, 0) else policy.max_windows_per_publish,
+        };
     };
+    if (worker.replay_cursor == null) {
+        try ensureWorkerCatchUpState(runtime, worker, window.applied);
+    }
     const ApplySession = struct {
         runtime: *DerivedRuntime,
         worker: *Worker,
@@ -1886,7 +1892,7 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker) !derived_worker.Catc
             .resource_manager = runtime.backlog.resource_manager,
             .window_ctx = worker,
             .begin_window_fn = if (deferred_capture) beginCollectedWindowCapture else null,
-            .max_windows_per_call = max_windows_per_call,
+            .max_windows_per_call = window.max_windows,
             .max_call_ns = policy.max_call_ns,
             .max_call_bytes = policy.max_call_bytes,
             .max_items_per_window = policy.max_items_per_window,
@@ -1894,7 +1900,7 @@ fn catchUpWorker(runtime: *DerivedRuntime, worker: *Worker) !derived_worker.Catc
             .estimated_dense_vector_bytes = policy.estimated_dense_vector_bytes,
             .max_work_chunk_bytes = policy.max_work_chunk_bytes,
             .dense_replay_working_set_factor = policy.dense_replay_working_set_factor,
-            .target_sequence = worker.target_sequence,
+            .target_sequence = window.target,
         },
     );
     if (worker.kind.kind == .dense_vector and @import("../../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_CAPTURE_STAGES"))
@@ -2065,6 +2071,54 @@ fn appendTestThreadedRuntimeRecord(log: *change_journal_mod.Journal, alloc: Allo
     const payload = try change_journal_mod.encodeRecord(alloc, record);
     defer alloc.free(payload);
     _ = try log.appendOpaque(payload);
+}
+
+test "io threaded replay keeps the target sampled before source capture" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/capture-target", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var journal = try change_journal_mod.Journal.open(path, testThreadedRuntimeJournalOpenOptions());
+    defer journal.close();
+    try appendTestThreadedRuntimeRecord(&journal, alloc, .{
+        .sequence = 1,
+        .changed_doc_keys = &.{"doc:a"},
+        .target_hints = &.{ .dense_vector, .full_text },
+    });
+    try appendTestThreadedRuntimeRecord(&journal, alloc, .{
+        .sequence = 2,
+        .changed_doc_keys = &.{"doc:b"},
+        .target_hints = &.{ .dense_vector, .full_text },
+    });
+    const change_target = struct {
+        fn begin(ctx: *anyopaque, index: index_manager_mod.ManagedIndexRef) !CatchUpSessionToken {
+            const capture: *TestThreadedRuntimeCapture = @ptrCast(@alignCast(ctx));
+            const worker = capture.require_capture_worker.?;
+            const io = worker.runtime.ioContext();
+            worker.runtime.mutex.lockUncancelable(io);
+            worker.target_sequence = 2;
+            worker.runtime.mutex.unlock(io);
+            return testThreadedRuntimeBeginCatchUp(ctx, index);
+        }
+    }.begin;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(alloc);
+    manager.dense_deferred_source_capture = false;
+    var capture: TestThreadedRuntimeCapture = .{};
+    var runtime = try DerivedRuntime.init(alloc, replay_source_mod.Source.fromJournal(&journal), &capture, testThreadedRuntimeApply, testThreadedRuntimePersist, testThreadedRuntimeTruncate, change_target, testThreadedRuntimeFinishCatchUp, null, null, &manager, null);
+    defer runtime.deinit();
+    var name = "dense".*;
+    var worker: Worker = .{ .runtime = &runtime, .name = &name, .kind = .{ .name = &name, .kind = .dense_vector }, .applied_sequence = 0, .persisted_sequence = 0, .target_sequence = 1 };
+    runtime.force_catch_up_sequence = 2; // Allow both records in a dispatch if the target fence is lost.
+    capture.require_capture_worker = &worker;
+    defer _ = closeWorkerCatchUpState(&runtime, &worker, 0, false) catch {};
+    const first = try catchUpWorker(&runtime, &worker);
+    try std.testing.expectEqual(@as(u64, 1), first.last_sequence);
+    _ = try closeWorkerCatchUpState(&runtime, &worker, first.last_sequence, true);
+    worker.applied_sequence = first.last_sequence;
+    const second = try catchUpWorker(&runtime, &worker);
+    try std.testing.expectEqual(@as(u64, 2), second.last_sequence);
 }
 
 test "io threaded deferred source capture excludes preparation and preserves failure ownership" {
