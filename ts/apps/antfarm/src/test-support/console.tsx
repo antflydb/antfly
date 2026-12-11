@@ -89,3 +89,20 @@ export function stubApi(
   vi.stubGlobal("fetch", fetch);
   return { fetch, requests };
 }
+
+/**
+ * A create page's button that would refuse to create: it stays pressable, and
+ * the sentence beside it says what is still needed.
+ */
+export function expectHeld(button: HTMLElement): void {
+  if (button.matches(":disabled") && button.getAttribute("aria-busy") === "true") {
+    throw new Error("The button is pending, not held.");
+  }
+  const described = (button.getAttribute("aria-describedby") ?? "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((id) => document.getElementById(id)?.textContent?.trim() ?? "")
+    .join(" ");
+  if (!described)
+    throw new Error(`"${button.textContent}" is not held: nothing says what is needed.`);
+}

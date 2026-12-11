@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { type FakeAnswer, renderConsole, stubApi } from "@/test-support/console";
+import { expectHeld, type FakeAnswer, renderConsole, stubApi } from "@/test-support/console";
 import { AddPermissionPage } from "./AddPermissionPage";
 import { CreateUserPage } from "./CreateUserPage";
 import { removalConsequence } from "./permissions";
@@ -266,7 +266,7 @@ describe("Create user", () => {
     fakeServer({ admin: [] });
     renderConsole(routes, "/users/new");
     const create = screen.getByRole("button", { name: "Create user" });
-    expect(create).toHaveProperty("disabled", true);
+    expectHeld(create);
     expect(screen.getByText("Enter a username.")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Username"), { target: { value: "alice" } });
     expect(screen.getByText("Enter a password.")).toBeTruthy();
@@ -298,7 +298,7 @@ describe("Create user", () => {
     fireEvent.blur(field);
     expect(field.getAttribute("aria-invalid")).toBe("true");
     expect(screen.getAllByText(/This username cannot be used\./).length).toBeGreaterThan(0);
-    expect(screen.getByRole("button", { name: "Create user" })).toHaveProperty("disabled", true);
+    expectHeld(screen.getByRole("button", { name: "Create user" }));
   });
 
   it("hides the password until asked to show it", () => {
@@ -529,7 +529,7 @@ describe("Add permission", () => {
     const server = fakeServer({ admin: [], reader: [] });
     renderConsole(routes, "/users/reader/permissions/new");
     const add = await screen.findByRole("button", { name: "Add permission" });
-    expect(add).toHaveProperty("disabled", true);
+    expectHeld(add);
     expect(screen.getByText("Enter a resource.")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Resource"), { target: { value: " orders " } });
     expect(add).toHaveProperty("disabled", false);

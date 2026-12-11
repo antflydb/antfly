@@ -119,6 +119,9 @@ Making a new object that has something to fill in is a full page with its own UR
 - One column. Steps are numbered sections on that one page, in the order they are filled
   in. Later steps are visible but inactive until earlier ones are done.
 - Cancel returns to the list. Success lands on the new object's detail page.
+- The button that creates can always be pressed, except while its request is out. Pressed
+  with something missing or wrong, it creates nothing: each field says what is wrong with
+  it, focus moves to the first of them, and the page announces how many need a change.
 - If the flow leaves for another site (signing in to a provider, installing an app
   there), it returns to the same page at the step it left.
 - Cost is stated on the page before the button that incurs it.

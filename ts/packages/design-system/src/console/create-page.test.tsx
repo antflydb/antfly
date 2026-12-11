@@ -1,9 +1,11 @@
 import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
   CreatePage,
+  FormField,
   Operation,
   type OperationProps,
   Step,
@@ -51,7 +53,10 @@ describe("CreatePage", () => {
     expect(screen.getByLabelText("Table")).toBeVisible();
     expect(screen.getByLabelText("Table")).toBeDisabled();
     expect(screen.getByLabelText("Key name")).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Create key" })).toBeDisabled();
+    // The button stays pressable, and pressing it says what is still needed.
+    fireEvent.click(screen.getByRole("button", { name: "Create key" }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByRole("status")).toHaveTextContent("Complete the steps above first.");
 
     rerender(page({ accessInactive: false, onSubmit }));
     expect(screen.getByLabelText("Table")).toBeEnabled();
@@ -102,7 +107,7 @@ describe("CreatePage", () => {
     expect(screen.getByRole("button", { name: "Create key" })).not.toHaveAccessibleDescription();
   });
 
-  it("holds the button on the page's own sentence, and tells the page when a submit is refused", () => {
+  it("keeps the button pressable on the page's own sentence, and tells the page when a submit is refused", () => {
     const onSubmit = vi.fn();
     const onIncomplete = vi.fn();
     render(
@@ -120,14 +125,57 @@ describe("CreatePage", () => {
     );
 
     const button = screen.getByRole("button", { name: "Create key" });
-    expect(button).toBeDisabled();
+    expect(button).toBeEnabled();
     expect(button).toHaveAccessibleDescription("Enter a key name.");
     expect(screen.getByText("Enter a key name.")).toBeVisible();
 
-    // On a page with one step, the Enter key submits the form even though the button is disabled.
-    fireEvent.submit(button.closest("form") as HTMLFormElement);
+    fireEvent.click(button);
     expect(onSubmit).not.toHaveBeenCalled();
     expect(onIncomplete).toHaveBeenCalledTimes(1);
+
+    // On a page with one step, the Enter key submits the form the same way.
+    fireEvent.submit(button.closest("form") as HTMLFormElement);
+    expect(onIncomplete).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the errors, moves focus to the first invalid field and announces the count", async () => {
+    function Form() {
+      const [name, setName] = useState("");
+      const [shown, setShown] = useState(false);
+      const nameError = shown && !name ? "Enter a key name." : null;
+      const tableError = shown ? "Choose a table." : null;
+      return (
+        <CreatePage
+          title="Create key"
+          cancelHref="/keys"
+          submit={{ label: "Create key", needs: name ? "Choose a table." : "Enter a key name." }}
+          onSubmit={vi.fn()}
+          onIncomplete={() => setShown(true)}
+        >
+          <Step title="Name">
+            <input aria-label="Description" />
+            <FormField label="Key name" error={nameError}>
+              {(control) => (
+                <input {...control} value={name} onChange={(e) => setName(e.target.value)} />
+              )}
+            </FormField>
+            <FormField label="Table" error={tableError}>
+              {(control) => <input {...control} />}
+            </FormField>
+          </Step>
+        </CreatePage>
+      );
+    }
+    render(<Form />);
+    await userEvent.click(screen.getByRole("button", { name: "Create key" }));
+    expect(screen.getByText("Choose a table.", { selector: "[data-slot=field-error]" })).toBeVisible();
+    expect(screen.getByLabelText("Key name")).toHaveFocus();
+    expect(screen.getByRole("status")).toHaveTextContent("Enter a key name. 2 fields need a change.");
+
+    await userEvent.type(screen.getByLabelText("Key name"), "reporting");
+    await userEvent.click(screen.getByRole("button", { name: "Create key" }));
+    expect(screen.getByLabelText("Table")).toHaveFocus();
+    expect(screen.getByRole("status")).toHaveTextContent("Choose a table. 1 field needs a change.");
   });
 
   it("submits on Enter in a text field when the page has a single step", async () => {

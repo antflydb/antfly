@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { type FakeAnswer, renderConsole, stubApi } from "@/test-support/console";
+import { expectHeld, type FakeAnswer, renderConsole, stubApi } from "@/test-support/console";
 import { AddSecretPage } from "./AddSecretPage";
 import { SecretPage } from "./SecretPage";
 import { SecretSettingsPage } from "./SecretSettingsPage";
@@ -238,7 +238,7 @@ describe("Add secret", () => {
     fakeServer([fromEnvironment]);
     renderConsole(routes, "/secrets/new");
     const button = await screen.findByRole("button", { name: "Add secret" });
-    expect(button).toHaveProperty("disabled", true);
+    expectHeld(button);
     expect(screen.getByText("Choose a provider, or a custom key.")).toBeTruthy();
     // The second step is visible and cannot be used until the first is done.
     expect(screen.getByLabelText("Value").matches(":disabled")).toBe(true);
@@ -274,7 +274,7 @@ describe("Add secret", () => {
     const key = screen.getByLabelText("Key");
     expect(screen.getByText("Use letters, numbers, dots, dashes or underscores.")).toBeTruthy();
     fireEvent.change(key, { target: { value: "has space" } });
-    expect(screen.getByRole("button", { name: "Add secret" })).toHaveProperty("disabled", true);
+    expectHeld(screen.getByRole("button", { name: "Add secret" }));
     expect(screen.getByLabelText("Value").matches(":disabled")).toBe(true);
     fireEvent.change(key, { target: { value: "internal.token" } });
     fireEvent.change(screen.getByLabelText("Value"), { target: { value: "abc" } });
@@ -290,7 +290,7 @@ describe("Add secret", () => {
     renderConsole(routes, "/secrets/new");
     await chooseProvider("Cohere");
     expect(screen.getAllByText(/already stores a value for this key/).length).toBeGreaterThan(0);
-    expect(screen.getByRole("button", { name: "Add secret" })).toHaveProperty("disabled", true);
+    expectHeld(screen.getByRole("button", { name: "Add secret" }));
     expect(server.requests.every((request) => request.method === "GET")).toBe(true);
   });
 

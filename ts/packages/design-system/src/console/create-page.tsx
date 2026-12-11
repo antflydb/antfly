@@ -615,17 +615,19 @@ export interface CreatePageProps {
     unavailableReason?: string;
     /**
      * What is still needed before the object can be created, as one sentence:
-     * "Enter a key name." While it is set the button is disabled and the
-     * sentence is shown beside it. Without it, a page with an inactive step
-     * shows a general sentence.
+     * "Enter a key name." While it is set the sentence is shown beside the
+     * button. The button stays pressable: pressing it calls `onIncomplete`,
+     * moves focus to the first field marked invalid and announces how many
+     * fields need a change. Without it, a page with an inactive step shows a
+     * general sentence.
      */
     needs?: string | null;
   };
   onSubmit: () => void;
   /**
-   * Called when the form is submitted while something is still needed, which
-   * the Enter key can do on a page with one step. The page uses it to show
-   * what is wrong in its fields.
+   * Called when the form is submitted while something is still needed, by the
+   * button or by the Enter key on a page with one step. The page uses it to
+   * show what is wrong in its fields, through `FormField`'s `error`.
    */
   onIncomplete?: () => void;
   /** Why the last attempt failed. Focus moves to it when it appears. */
@@ -660,6 +662,10 @@ const BLOCKED_ACTION_LIMIT = 2;
 
 /** The inputs Enter acts on by itself: it presses a button and has its own meaning on a choice. */
 const ENTER_ACTS_ON = new Set(["button", "submit", "reset", "checkbox", "radio", "file"]);
+
+/** The controls focus can move to inside a field marked invalid. */
+const FOCUSABLE =
+  'input:not([type="hidden"]):not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /** Making a new object: one column of numbered steps and one submit button. */
 export function CreatePage({
@@ -705,6 +711,34 @@ export function CreatePage({
   const incomplete = needs !== null;
   const pending = submit.pending === true;
   const needsId = useId();
+  const formRef = useRef<HTMLFormElement>(null);
+  // Each refused submit is counted, so the fields it marks are found after they are drawn.
+  const [refused, setRefused] = useState(0);
+  const [announcement, setAnnouncement] = useState("");
+  const needsRef = useRef(needs);
+  needsRef.current = needs;
+  useEffect(() => {
+    if (refused === 0) return;
+    const form = formRef.current;
+    if (!form) return;
+    const fields = Array.from(form.querySelectorAll<HTMLElement>('[data-invalid="true"]'));
+    const loose = Array.from(form.querySelectorAll<HTMLElement>('[aria-invalid="true"]')).filter(
+      (control) => !fields.some((field) => field.contains(control))
+    );
+    const first =
+      form.querySelector<HTMLElement>('[aria-invalid="true"]') ??
+      fields[0]?.querySelector<HTMLElement>(FOCUSABLE) ??
+      null;
+    first?.focus();
+    const count = fields.length + loose.length;
+    const needs = needsRef.current;
+    const sentence =
+      count === 0
+        ? (needs ?? "")
+        : `${needs ? `${needs} ` : ""}${count === 1 ? "1 field needs" : `${count} fields need`} a change.`;
+    // The same sentence twice is still announced the second time.
+    setAnnouncement(refused % 2 === 0 ? `${sentence}\u00a0` : sentence);
+  }, [refused]);
 
   // A failure appears below the fields the person was looking at, so focus
   // moves to it and it is brought into view.
@@ -721,6 +755,7 @@ export function CreatePage({
     if (pending || submit.unavailableReason) return;
     if (incomplete) {
       onIncomplete?.();
+      setRefused((count) => count + 1);
       return;
     }
     onSubmit();
@@ -740,7 +775,8 @@ export function CreatePage({
   const submitButton = (
     <Button
       type="submit"
-      disabled={incomplete || pending}
+      // Held only while the request is out, or while what it depends on could not load.
+      disabled={pending || !!loadError}
       aria-busy={pending || undefined}
       aria-describedby={incomplete && !submit.unavailableReason ? needsId : undefined}
     >
@@ -782,7 +818,14 @@ export function CreatePage({
         </div>
         <DashboardPageActions>{leave}</DashboardPageActions>
       </DashboardPageHeader>
-      <form onSubmit={handleSubmit} onKeyDown={handleKeyDown} className="flex flex-col gap-10">
+      <form
+        ref={formRef}
+        onSubmit={handleSubmit}
+        onKeyDown={handleKeyDown}
+        // The page says what is wrong with a field in its own words, at the field.
+        noValidate
+        className="flex flex-col gap-10"
+      >
         {steps.map((step, index) => (
           // biome-ignore lint/suspicious/noArrayIndexKey: a step is its place in the page
           <StepNumberContext.Provider key={index} value={index + 1}>
@@ -844,6 +887,9 @@ export function CreatePage({
                   {needs}
                 </p>
               ) : null}
+              <p role="status" className="sr-only">
+                {announcement}
+              </p>
             </div>
           )}
         </div>

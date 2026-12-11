@@ -2,7 +2,7 @@ import { AntflyClient } from "@antfly/sdk";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { readWriteRecord, writeRecordKey } from "@/lib/graph-query";
-import { renderConsole } from "@/test-support/console";
+import { expectHeld, renderConsole } from "@/test-support/console";
 import { fakeTablesServer } from "@/test-support/fake-tables";
 import { CreateGraphPage } from "./CreateGraphPage";
 import { GraphPage } from "./GraphPage";
@@ -210,7 +210,7 @@ describe("Create graph", () => {
     const create = (await screen.findByRole("button", {
       name: "Create graph",
     })) as HTMLButtonElement;
-    expect(create.disabled).toBe(true);
+    expectHeld(create);
     fireEvent.change(screen.getByLabelText("Graph name"), { target: { value: "citations" } });
     expect(screen.getByText("Enter the document table of Document.")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Label"), { target: { value: "Paper" } });

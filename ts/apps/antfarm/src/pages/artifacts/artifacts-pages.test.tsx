@@ -1,7 +1,7 @@
 import { AntflyClient } from "@antfly/sdk";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { renderConsole } from "@/test-support/console";
+import { expectHeld, renderConsole } from "@/test-support/console";
 import { fakeTablesServer } from "@/test-support/fake-tables";
 import { ArtifactPage } from "./ArtifactPage";
 import { ArtifactsPage } from "./ArtifactsPage";
@@ -432,7 +432,7 @@ describe("Reprocess table", () => {
     renderConsole(ROUTES, "/tables/docs/reprocess/new");
     const start = await screen.findByRole("button", { name: "Start reprocessing" });
     fireEvent.change(screen.getByLabelText("Pass limit"), { target: { value: "0" } });
-    expect(start).toHaveProperty("disabled", true);
+    expectHeld(start);
     fireEvent.change(screen.getByLabelText("Pass limit"), { target: { value: "10" } });
     fireEvent.change(screen.getByLabelText("Artifact name"), { target: { value: "nothing" } });
     fireEvent.click(start);

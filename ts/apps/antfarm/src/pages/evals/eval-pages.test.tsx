@@ -2,7 +2,7 @@ import { AntflyClient } from "@antfly/sdk";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEvalSet, readEvalSets, SAMPLE_EVAL_SET } from "@/lib/eval-sets";
-import { renderConsole } from "@/test-support/console";
+import { expectHeld, renderConsole } from "@/test-support/console";
 import { fakeTablesServer } from "@/test-support/fake-tables";
 import { AddEvalItemPage } from "./AddEvalItemPage";
 import { CreateEvalSetPage } from "./CreateEvalSetPage";
@@ -135,7 +135,7 @@ describe("Create eval set", () => {
     const create = (await screen.findByRole("button", {
       name: "Create eval set",
     })) as HTMLButtonElement;
-    expect(create.disabled).toBe(true);
+    expectHeld(create);
     fireEvent.change(screen.getByLabelText("Eval set name"), { target: { value: "Capitals" } });
     fireEvent.click(create);
     await waitFor(() => expect(address()).toBe("/tables/docs/evals/Capitals"));
@@ -151,9 +151,7 @@ describe("Create eval set", () => {
     fireEvent.change(screen.getByLabelText("Eval set name"), { target: { value: "Capitals" } });
     fireEvent.blur(screen.getByLabelText("Eval set name"));
     expect(screen.getAllByText(/already has an eval set with this name/).length).toBeGreaterThan(0);
-    expect(
-      (screen.getByRole("button", { name: "Create eval set" }) as HTMLButtonElement).disabled
-    ).toBe(true);
+    expectHeld(screen.getByRole("button", { name: "Create eval set" }));
   });
 });
 
@@ -189,9 +187,7 @@ describe("Import eval set", () => {
     await screen.findByRole("button", { name: "Import eval set" });
     choose("not json", "bad.json");
     expect((await screen.findByRole("alert")).textContent).toBe("This file is not JSON.");
-    expect(
-      (screen.getByRole("button", { name: "Import eval set" }) as HTMLButtonElement).disabled
-    ).toBe(true);
+    expectHeld(screen.getByRole("button", { name: "Import eval set" }));
   });
 });
 
@@ -272,7 +268,7 @@ describe("Add eval item", () => {
     createEvalSet("Capitals");
     renderConsole(ROUTES, "/tables/docs/evals/Capitals/items/new");
     const add = (await screen.findByRole("button", { name: "Add item" })) as HTMLButtonElement;
-    expect(add.disabled).toBe(true);
+    expectHeld(add);
     fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Capital of Peru?" } });
     fireEvent.change(screen.getByLabelText("Expected answer"), { target: { value: "Lima." } });
     fireEvent.click(add);

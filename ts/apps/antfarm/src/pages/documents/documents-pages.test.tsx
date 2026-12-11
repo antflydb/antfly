@@ -1,7 +1,7 @@
 import { AntflyClient } from "@antfly/sdk";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { renderConsole } from "@/test-support/console";
+import { expectHeld, renderConsole } from "@/test-support/console";
 import { fakeTablesServer } from "@/test-support/fake-tables";
 import { AddDocumentPage } from "./AddDocumentPage";
 import { UploadDocumentsPage } from "./UploadDocumentsPage";
@@ -111,7 +111,7 @@ describe("Upload documents", () => {
     renderConsole(ROUTES, "/tables/orders/documents/upload");
 
     const upload = await screen.findByRole("button", { name: "Upload documents" });
-    expect(upload).toHaveProperty("disabled", true);
+    expectHeld(upload);
     expect(screen.getByText("Choose a file.")).toBeTruthy();
     expect(screen.getByText("A file can be up to 32 MB.")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Cancel" }).getAttribute("href")).toBe(
@@ -153,10 +153,7 @@ describe("Upload documents", () => {
     expect(
       screen.getAllByText('Document 2: A document has no value in the field "id".').length
     ).toBeGreaterThan(0);
-    expect(screen.getByRole("button", { name: "Upload documents" })).toHaveProperty(
-      "disabled",
-      true
-    );
+    expectHeld(screen.getByRole("button", { name: "Upload documents" }));
   });
 
   it("starts from the key field of the default document type", async () => {
@@ -221,7 +218,7 @@ describe("Add document", () => {
     renderConsole(ROUTES, "/tables/orders/documents/new");
 
     const add = await screen.findByRole("button", { name: "Add document" });
-    expect(add).toHaveProperty("disabled", true);
+    expectHeld(add);
     expect(screen.getByText("Enter the document key.")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Document key"), { target: { value: "a-1" } });
     fireEvent.change(screen.getByLabelText("title"), { target: { value: "Rivers" } });
@@ -242,7 +239,7 @@ describe("Add document", () => {
     fireEvent.change(screen.getByLabelText("Document key"), { target: { value: "a-1" } });
     fireEvent.change(screen.getByLabelText("words"), { target: { value: "many" } });
     expect(screen.getAllByText('Enter a whole number in "words".').length).toBeGreaterThan(0);
-    expect(screen.getByRole("button", { name: "Add document" })).toHaveProperty("disabled", true);
+    expectHeld(screen.getByRole("button", { name: "Add document" }));
   });
 
   it("shows the same document as JSON, and refuses to switch back with a field the form lacks", async () => {

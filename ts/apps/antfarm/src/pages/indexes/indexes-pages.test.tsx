@@ -1,7 +1,7 @@
 import { AntflyClient } from "@antfly/sdk";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { renderConsole } from "@/test-support/console";
+import { expectHeld, renderConsole } from "@/test-support/console";
 import { type FakeTable, fakeTablesServer } from "@/test-support/fake-tables";
 import { CreateIndexPage } from "./CreateIndexPage";
 import { IndexesPage } from "./IndexesPage";
@@ -228,7 +228,7 @@ describe("Create index", () => {
     fakeTablesServer({ orders: ORDERS });
     renderConsole(ROUTES, "/tables/orders/indexes/new");
     const create = await screen.findByRole("button", { name: "Create index" });
-    expect(create).toHaveProperty("disabled", true);
+    expectHeld(create);
     expect(screen.getByText("Enter an index name.")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("radio", { name: "Full-text" }));
@@ -236,7 +236,7 @@ describe("Create index", () => {
     expect(screen.getByText(/This name cannot be used/)).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Index name"), { target: { value: "by_title" } });
     await waitFor(() => expect(screen.getByText("Field is required.")).toBeTruthy());
-    expect(create).toHaveProperty("disabled", true);
+    expectHeld(create);
   });
 
   it("creates a full-text index over the whole document, and lands on the index", async () => {
@@ -285,7 +285,7 @@ describe("Create index", () => {
     renderConsole(ROUTES, "/tables/orders/indexes/new");
     await editAsJson({ name: "x", type: "nonsense" });
     expect(screen.getAllByText(/Index configuration type must be/).length).toBeGreaterThan(0);
-    expect(screen.getByRole("button", { name: "Create index" })).toHaveProperty("disabled", true);
+    expectHeld(screen.getByRole("button", { name: "Create index" }));
   });
 
   it("refuses to return to the form with JSON the form cannot show, and asks nothing in a dialog", async () => {
@@ -367,7 +367,7 @@ describe("Create index", () => {
     });
 
     expect(await screen.findByText(/until the server has finished upgrading/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Create index" })).toHaveProperty("disabled", true);
+    expectHeld(screen.getByRole("button", { name: "Create index" }));
     expect(screen.getByPlaceholderText("document_chunks_v1").getAttribute("value")).toBe(
       "document_units_v1"
     );

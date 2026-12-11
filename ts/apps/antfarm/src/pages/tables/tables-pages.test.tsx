@@ -1,7 +1,7 @@
 import { AntflyClient } from "@antfly/sdk";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { renderConsole } from "@/test-support/console";
+import { expectHeld, renderConsole } from "@/test-support/console";
 import { fakeTablesServer } from "@/test-support/fake-tables";
 import { CreateTablePage } from "./CreateTablePage";
 import { TablePage } from "./TablePage";
@@ -180,16 +180,31 @@ describe("Tables", () => {
 });
 
 describe("Create table", () => {
+  it("shows what is wrong when the button is pressed on an empty form, and moves focus there", async () => {
+    const server = fakeTablesServer();
+    renderConsole(ROUTES, "/tables/new");
+    const create = screen.getByRole("button", { name: "Create table" });
+    expect(create).toHaveProperty("disabled", false);
+    fireEvent.click(create);
+    const name = screen.getByLabelText("Table name");
+    await waitFor(() => expect(document.activeElement).toBe(name));
+    expect(name.getAttribute("aria-invalid")).toBe("true");
+    expect(document.querySelector('form p[role="status"]')?.textContent).toMatch(
+      /1 field needs a change\./
+    );
+    expect(server.requests.every((request) => request.method === "GET")).toBe(true);
+  });
+
   it("holds the button until the table has a name it can use", async () => {
     fakeTablesServer();
     renderConsole(ROUTES, "/tables/new");
     const create = screen.getByRole("button", { name: "Create table" });
-    expect(create).toHaveProperty("disabled", true);
+    expectHeld(create);
     expect(screen.getByText("Enter a table name.")).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText("Table name"), { target: { value: "has space" } });
     expect(screen.getAllByText(/This name cannot be used/).length).toBeGreaterThan(0);
-    expect(create).toHaveProperty("disabled", true);
+    expectHeld(create);
 
     fireEvent.change(screen.getByLabelText("Table name"), { target: { value: "orders" } });
     await waitFor(() => expect(create).toHaveProperty("disabled", false));
@@ -310,7 +325,7 @@ describe("Create table", () => {
     fireEvent.change(screen.getByLabelText("Table name"), { target: { value: "readings" } });
     fireEvent.change(screen.getByLabelText("Dimension"), { target: { value: "observed_at" } });
     expect(screen.getAllByText(/three different names/).length).toBeGreaterThan(0);
-    expect(screen.getByRole("button", { name: "Create table" })).toHaveProperty("disabled", true);
+    expectHeld(screen.getByRole("button", { name: "Create table" }));
   });
 
   it("says a table of that name exists, and keeps the form", async () => {
