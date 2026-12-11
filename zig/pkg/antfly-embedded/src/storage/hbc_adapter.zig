@@ -32628,16 +32628,24 @@ test "coalesced batch insert routes writes with quantized child scores" {
         }
     }
 
-    var idx = try HBCIndex.open(alloc, path, .{
+    const config: HBCConfig = .{
         .dims = @intCast(dims),
         .leaf_size = if (scaled) 32 else 4,
         .branching_factor = if (scaled) 16 else 2,
         .search_width = 8,
         .use_quantization = true,
-    });
+    };
+    var idx = try HBCIndex.open(alloc, path, config);
+    {
+        errdefer idx.close();
+        try idx.bulkBuildWithMetadata(base_items);
+    }
+    const reopened = scaled and platform.env.getenvBool("ANTFLY_BENCH_HBC_INSERT_REOPEN");
+    if (reopened) {
+        idx.close();
+        idx = try HBCIndex.open(alloc, path, config);
+    }
     defer idx.close();
-
-    try idx.bulkBuildWithMetadata(base_items);
     try std.testing.expect(idx.stats().node_count > 1);
 
     idx.resetWriteProfile();
@@ -32670,10 +32678,11 @@ test "coalesced batch insert routes writes with quantized child scores" {
                 digest.update(&id);
             }
         }
-        std.debug.print("hbc_insert_route base={d} inserted={d} dims={d} find_leaf_ns={d} quantized={d} exact={d} child_handles={d} placement_and_ranking={x}\n", .{ base_count, insert_count, dims, profile.insert_find_leaf_ns, profile.batch_route_quantized_nodes, profile.batch_route_exact_child_scores, profile.batch_route_child_handle_loads, &digest.finalResult() });
+        std.debug.print("hbc_insert_route base={d} inserted={d} dims={d} reopened={} find_leaf_ns={d} quantized={d} exact={d} child_handles={d} quantized_handles={d} placement_and_ranking={x}\n", .{ base_count, insert_count, dims, reopened, profile.insert_find_leaf_ns, profile.batch_route_quantized_nodes, profile.batch_route_exact_child_scores, profile.batch_route_child_handle_loads, profile.batch_route_quantized_handle_loads, &digest.finalResult() });
     }
     try std.testing.expectEqual(@as(u64, 0), profile.batch_route_exact_child_scores);
     try std.testing.expectEqual(@as(u64, 0), profile.batch_route_child_handle_loads);
+    try std.testing.expectEqual(profile.batch_route_internal_nodes, profile.batch_route_quantized_handle_loads);
     try std.testing.expectEqual(@as(u64, 1), profile.batch_route_calls);
     try std.testing.expect(profile.batch_route_internal_nodes > 0);
     try std.testing.expect(profile.batch_route_quantized_nodes > 0);

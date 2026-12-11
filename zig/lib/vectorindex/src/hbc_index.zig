@@ -9981,6 +9981,7 @@ const BatchRouteProfile = struct {
     leaf_groups: u64 = 0,
     routed_items: u64 = 0,
     quantized_nodes: u64 = 0,
+    quantized_handle_loads: u64 = 0,
     child_handle_loads: u64 = 0,
     exact_child_scores: u64 = 0,
     fallback_nodes: u64 = 0,
@@ -10085,6 +10086,7 @@ fn chooseInsertChildForVectorQuantized(
     txn: anytype,
     node: *const types.Node,
     child_ids: []const u64,
+    retained: *?CachedQuantizedReadHandle(@TypeOf(self)),
     query: []const f32,
     query_measure: f32,
     allow_quantized: bool,
@@ -10098,22 +10100,20 @@ fn chooseInsertChildForVectorQuantized(
     }
     if (scratch.distances.len < child_ids.len or scratch.error_bounds.len < child_ids.len) return null;
 
-    var quantized_handle = (try loadQuantizedReadHandle(
-        self,
-        txn,
-        node.id,
-        usesNonQuantizedPayload(node),
-        child_ids.len,
-        isNotFoundGeneric,
-    )) orelse {
+    if (retained.* == null) {
+        profile.quantized_handle_loads += 1;
+        retained.* = try loadQuantizedReadHandle(self, txn, node.id, usesNonQuantizedPayload(node), child_ids.len, isNotFoundGeneric);
+    }
+    const quantized_handle = if (retained.*) |*handle| handle else {
         profile.fallback_nodes += 1;
         return null;
     };
-    defer quantized_handle.deinit(self.alloc);
 
     const distances = scratch.distances[0..child_ids.len];
     const error_bounds = scratch.error_bounds[0..child_ids.len];
     self.estimateQuantizedDistances(quantized_handle.ptr(), query, query_measure, distances, error_bounds, &scratch.estimate) catch {
+        quantized_handle.deinit(self.alloc);
+        retained.* = null;
         self.invalidateQuantizedCache(node.id);
         profile.fallback_nodes += 1;
         return null;
@@ -10168,6 +10168,8 @@ fn routeBatchNodeToLeaves(
     {
         // Quantized routing uses the parent's child scores. Fetch child
         // centroids only when exact routing is required at this node.
+        var quantized: ?CachedQuantizedReadHandle(@TypeOf(self)) = null;
+        defer if (quantized) |*handle| handle.deinit(self.alloc);
         var child_handles: std.ArrayList(CachedNodeReadHandle(@TypeOf(self))) = .empty;
         defer {
             for (child_handles.items) |*handle| handle.deinit(self.alloc);
@@ -10181,6 +10183,7 @@ fn routeBatchNodeToLeaves(
                 txn,
                 node,
                 child_ids,
+                &quantized,
                 transformed,
                 query_measures[item_index],
                 allow_quantized,
@@ -10617,6 +10620,7 @@ fn batchInsertAssumeAbsentGroupedTxnOptions(
     self.write_profile.batch_route_leaf_groups += route_profile.leaf_groups;
     self.write_profile.batch_route_items += route_profile.routed_items;
     self.write_profile.batch_route_quantized_nodes += route_profile.quantized_nodes;
+    self.write_profile.batch_route_quantized_handle_loads += route_profile.quantized_handle_loads;
     self.write_profile.batch_route_child_handle_loads += route_profile.child_handle_loads;
     self.write_profile.batch_route_exact_child_scores += route_profile.exact_child_scores;
     self.write_profile.batch_route_fallback_nodes += route_profile.fallback_nodes;
