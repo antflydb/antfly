@@ -19229,6 +19229,66 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(u64, 0), cache_stats.run_table_block.inserts);
         }
 
+        test "sorted local passage probes reuse a compressed block within the batch" {
+            const alloc = std.testing.allocator;
+            var storage = storage_io.MemoryStorage.init(alloc);
+            defer storage.deinit();
+
+            const root_dir = "/lsm-local-batch-read-once";
+            const count = 24;
+            var keys: [count][64]u8 = undefined;
+            var key_views: [count][]const u8 = undefined;
+            {
+                var backend = try Backend.open(alloc, root_dir, .{
+                    .storage = storage.storage(),
+                    .flush_threshold = count + 1,
+                    .table_block_compression = .snappy_adaptive,
+                });
+                defer backend.close();
+
+                var txn = try backend.beginWrite();
+                for (&keys, &key_views, 0..) |*key_buf, *key_view, i| {
+                    key_view.* = try std.fmt.bufPrint(
+                        key_buf,
+                        "artifact:shared-prefix:{d:0>8}:dense",
+                        .{i},
+                    );
+                    if (i != 6) try txn.put(.{ .name = "docs" }, key_view.*, key_view.*);
+                }
+                try txn.commit();
+                try backend.sync(true);
+            }
+
+            var backend = try Backend.open(alloc, root_dir, .{
+                .storage = storage.storage(),
+                .flush_threshold = count + 1,
+                .table_block_compression = .snappy_adaptive,
+                .local_block_cache_enabled = false,
+            });
+            defer backend.close();
+            var update = try backend.beginWrite();
+            try update.delete(.{ .name = "docs" }, key_views[10]);
+            try update.put(.{ .name = "docs" }, key_views[11], "new");
+            try update.commit();
+            var runtime = try backend.runtimeStore(alloc, .{ .name = "docs" });
+            defer runtime.deinit();
+
+            var values: [count]?[]const u8 = @as([count]?[]const u8, @splat(null));
+            var probe = try runtime.beginProbe();
+            defer probe.abort();
+            const before = backend.snapshotReadStats();
+            try probe.getManySortedWithBlockCacheAdmission(&key_views, &values, .transient);
+            for (values, 0..) |value, i| switch (i) {
+                6, 10 => try std.testing.expect(value == null),
+                11 => try std.testing.expectEqualStrings("new", value.?),
+                else => try std.testing.expectEqualStrings(key_views[i], value.?),
+            };
+
+            const loads = backend.snapshotReadStats().table_block_loads - before.table_block_loads;
+            std.debug.print("local_batch_reads keys={d} loads={d}\n", .{ count, loads });
+            try std.testing.expect(loads > 0 and loads <= 2);
+        }
+
         test "lsm backend erased probe honors transient block cache admission" {
             const alloc = std.testing.allocator;
             var storage = storage_io.MemoryStorage.init(alloc);
