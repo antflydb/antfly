@@ -59,6 +59,16 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
             self.assertEqual(stats["wave_s"], 102e-9)
             self.assertEqual(stats["slowest_service_s"], 80e-9)
             self.assertEqual(stats["completion_spread_s"], 0)
+            profile = 'passage_frozen_phases ordinal=288 warm=false profile={"artifact_ns":32}\n'
+            path.write_text(profile + event + receipt)
+            _, _, stats = db_wave(path, scheduled, 1)
+            self.assertEqual(stats["slowest_service_ordinal"], 288)
+            self.assertEqual(stats["slowest_service_profile"], {"artifact_ns": 32})
+            path.write_text(
+                profile.replace("ordinal=288", "ordinal=8") + event + receipt
+            )
+            with self.assertRaisesRegex(ValueError, "phase profiles"):
+                db_wave(path, scheduled, 1)
             for bad in (
                 "",
                 event.replace("actual_ns=15", "actual_ns=25"),
