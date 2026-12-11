@@ -133,6 +133,19 @@ absolute path or a path relative to the profile file. An unknown profile
 makes the copy unverified. Entries without a profile still use the keyring
 specified for their format on the command line.
 
+Keep confirmed destructions in the inventory with `disposition` set to
+`destroyed`. Supply a separately trusted `--destruction-records` JSON
+file keyed by inventory `ref`. Each record contains the copy's `format`
+and `sha256`, a UTC `confirmed_at` timestamp such as `2026-12-10T08:00:00Z`,
+the `receipt` file path relative to the records file or absolute, and the
+`receipt_sha256` of that file. The operator provisions records after verifying
+the provider's confirmation for the exact immutable copy. The audit checks
+the pinned receipt bytes and that the staged copy is absent. For a native
+repository entry it checks absence of the named manifest within the
+repository. A missing copy with no valid record remains unverified even
+after the retention deadline. The report records both the receipt digest and
+the digest of the supplied records file.
+
 A single directory envelope can be checked directly with
 `antfly storage verify-directory-key <directory.key> <owner-id> <keyring>`.
 The JSON report includes the authenticated store ID, wrapping key ID, index
@@ -201,8 +214,9 @@ Run the check under the recovery identity while historical keys are still
 available. Set `--max-input-bytes`, `--max-expanded-bytes` or `--timeout` for
 copies that exceed the default limits. The check binds its native evidence
 to the inventory's SHA-256 digest. The managed restore shares the time budget
-with its preceding archive verification. Exit 0 means each digest matched
-and all copies authenticated under key IDs outside the retirement list.
+with its preceding archive verification. Exit 0 means every listed copy
+either authenticated without a dependency on the retirement list or had
+a verified record of destruction.
 Exit 1 means at least one verified
 copy still needs a listed retiring key. Exit 2 means the inventory is invalid
 or at least one copy could not be verified. The check revalidates each

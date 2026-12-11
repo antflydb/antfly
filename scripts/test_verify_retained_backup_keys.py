@@ -688,6 +688,104 @@ def test_per_copy_keyring_profile_checks_only_its_selected_keyring(
     assert missing["reason"] == "missing_recovery_configuration"
 
 
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("verified", None),
+        ("native", None),
+        ("missing", "missing_destruction_record"),
+        ("wrong_copy", "invalid_destruction_record"),
+        ("future", "invalid_destruction_record"),
+        ("changed_receipt", "destruction_receipt_digest_mismatch"),
+        ("still_present", "copy_still_present"),
+        ("reappeared", "source_changed"),
+    ],
+)
+def test_destruction_records_require_matching_stable_evidence(
+    tmp_path, monkeypatch, capsys, mode, reason
+):
+    source = tmp_path / "copy"
+    digest = "01" * 32
+    fmt = "native_repository" if mode == "native" else "afe"
+    if mode == "native":
+        (source / "manifests").mkdir(parents=True)
+    if mode == "still_present":
+        source.write_bytes(b"still here")
+    receipt = tmp_path / "receipt.txt"
+    receipt.write_text("confirmed destruction")
+    record = dict(
+        sha256=digest,
+        format=fmt,
+        receipt=receipt.name,
+        receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
+        confirmed_at="2001-01-01T00:00:00Z",
+    )
+    if mode == "wrong_copy":
+        record["sha256"] = "02" * 32
+    if mode == "future":
+        record["confirmed_at"] = "2099-01-01T00:00:00Z"
+    if mode == "changed_receipt":
+        receipt.write_text("different receipt")
+    records = tmp_path / "trusted-destruction.json"
+    records.write_text(
+        json.dumps({"other" if mode == "missing" else "removed": record})
+    )
+    copies = [
+        dict(
+            ref="removed",
+            format=fmt,
+            path=source.name,
+            sha256=digest,
+            disposition="destroyed",
+        )
+    ]
+    if mode == "reappeared":
+        later = tmp_path / "later.afe"
+        later.write_bytes(b"another retained backup")
+        later_digest = hashlib.sha256(later.read_bytes()).hexdigest()
+        copies.append(
+            dict(ref="later", format="afe", path=later.name, sha256=later_digest)
+        )
+
+    def native_scan(command, **kwargs):
+        assert mode == "reappeared"
+        source.write_bytes(b"copy reappeared during verification")
+        report = dict(
+            format="afe",
+            sha256=later_digest,
+            stream_id="ab" * 16,
+            wrapping_key_id="active",
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    catalog = tmp_path / "retention.json"
+    catalog.write_text(json.dumps(dict(version=1, copies=copies)))
+    assert retention.main(
+        [
+            str(catalog),
+            "--destruction-records",
+            str(records),
+            "--archive-keyring",
+            "recovery",
+            "--retiring-key",
+            "historic",
+        ]
+    ) == (0 if reason is None else 2)
+    report = json.loads(capsys.readouterr().out)
+    assert (
+        report["destruction_records_sha256"]
+        == hashlib.sha256(records.read_bytes()).hexdigest()
+    )
+    evidence = report["copies"][0]
+    if reason is None:
+        assert evidence["status"] == "destruction_confirmed"
+        assert evidence["destruction_receipt_sha256"] == record["receipt_sha256"]
+    else:
+        assert evidence["status"] == "unverified" and evidence["reason"] == reason
+        assert "destruction_receipt" not in evidence
+
+
 @pytest.mark.parametrize("fmt", ["directory_key", "afe", "aflite"])
 def test_native_result_cannot_certify_a_replaced_file(tmp_path, monkeypatch, fmt):
     source = tmp_path / "copy"

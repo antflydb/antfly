@@ -860,6 +860,9 @@ archive identifier, recipient key identifier, confidentiality deadline
 and last confirmed copy status in the inventory. The retirement drill
 must account for each copy as verified replacement, confirmed
 destruction or possible exposure until its confidentiality deadline.
+Keep confirmed destructions in the audit inventory and record independently
+verified provider receipts. A retention deadline alone supplies no evidence
+that an immutable copy was removed. [Retention evidence](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 Require the recovery policy to reject a withdrawn envelope for current
 recovery even if its original signatures still verify. Exercise this
 with a valid older envelope for the same archive and a trusted policy

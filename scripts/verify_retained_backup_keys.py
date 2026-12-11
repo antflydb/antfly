@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -66,6 +67,13 @@ def inventory(raw):
             "native_repository",
         ) or not re.fullmatch("[0-9a-f]{64}", copy["sha256"]):
             raise ValueError(f"invalid format or SHA-256 at index {i}")
+        if copy["ref"] in seen:
+            raise ValueError(f"duplicate retention reference at index {i}")
+        seen.add(copy["ref"])
+        if "disposition" in copy:
+            if copy["disposition"] != "destroyed" or "recovery_profile" in copy:
+                raise ValueError(f"invalid destruction disposition at index {i}")
+            continue
         profile = copy.get("recovery_profile")
         if "recovery_profile" in copy and (
             not isinstance(profile, str) or not profile.strip()
@@ -95,9 +103,6 @@ def inventory(raw):
             raise ValueError(
                 f"native recovery profile supplies the policy at index {i}"
             )
-        if copy["ref"] in seen:
-            raise ValueError(f"duplicate retention reference at index {i}")
-        seen.add(copy["ref"])
     return copies
 
 
@@ -128,8 +133,21 @@ def append_limits(command, args):
         command.extend(("--max-expanded-bytes", str(args.max_expanded_bytes)))
 
 
+def path_absent(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def current_generations(sources):
-    return all(file_generation(path.stat()) == observed for path, observed in sources)
+    return all(
+        path_absent(path)
+        if observed is None
+        else file_generation(path.stat()) == observed
+        for path, observed in sources
+    )
 
 
 def retirement_result(args, keys, ciphers):
@@ -368,6 +386,68 @@ def recovery_generation(path):
     return path, file_generation(info)
 
 
+def load_destruction_records(path):
+    path = path.absolute()
+    observed = recovery_generation(path)
+    raw = path.read_bytes()
+    records = json.loads(raw, object_pairs_hook=unique_fields)
+    if not isinstance(records, dict) or not records:
+        raise ValueError("expected an object of destruction records")
+    if not current_generations([observed]):
+        raise ValueError("destruction records changed while loading")
+    return records, observed, hashlib.sha256(raw).hexdigest()
+
+
+def verify_destruction(copy, args, source_path, verified_sources):
+    record = args.destruction_records.get(copy["ref"])
+    if record is None:
+        return {"status": "unverified", "reason": "missing_destruction_record"}
+    if (
+        not isinstance(record, dict)
+        or record.get("sha256") != copy["sha256"]
+        or record.get("format") != copy["format"]
+        or not isinstance(record.get("receipt"), str)
+        or not record["receipt"].strip()
+        or not isinstance(record.get("receipt_sha256"), str)
+        or not re.fullmatch("[0-9a-f]{64}", record["receipt_sha256"])
+    ):
+        return {"status": "unverified", "reason": "invalid_destruction_record"}
+    try:
+        confirmed = datetime.strptime(record.get("confirmed_at"), "%Y-%m-%dT%H:%M:%SZ")
+        if confirmed.replace(tzinfo=timezone.utc) > datetime.now(timezone.utc):
+            raise ValueError("future confirmation")
+    except (ValueError, TypeError):
+        return {"status": "unverified", "reason": "invalid_destruction_record"}
+    if copy["format"] == "native_repository":
+        source_path = source_path / "manifests" / copy["sha256"]
+    try:
+        if not path_absent(source_path):
+            return {"status": "unverified", "reason": "copy_still_present"}
+        registry = args.destruction_records_generation
+        receipt = registry[0].parent / record["receipt"]
+        sources = [registry, (source_path, None), recovery_generation(receipt)]
+        receipt_hash = hashlib.sha256()
+        with receipt.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                receipt_hash.update(chunk)
+        if receipt_hash.hexdigest() != record["receipt_sha256"]:
+            return {
+                "status": "unverified",
+                "reason": "destruction_receipt_digest_mismatch",
+            }
+        if not current_generations(sources):
+            return {"status": "unverified", "reason": "source_changed"}
+    except OSError:
+        return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = sources
+    return {
+        "status": "destruction_confirmed",
+        "destruction_receipt": record["receipt"],
+        "destruction_receipt_sha256": record["receipt_sha256"],
+        "destruction_confirmed_at": record["confirmed_at"],
+    }
+
+
 def load_recovery_profiles(path, field_names):
     path = path.absolute()
     observed = recovery_generation(path)
@@ -452,6 +532,8 @@ def managed_dependencies(copy, args, source, deadline, profile):
 def verify(copy, args, verified_sources, blob_reports=None):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
+    if copy.get("disposition") == "destroyed":
+        return verify_destruction(copy, args, source_path, verified_sources)
     if fmt == "native_repository":
         if blob_reports is None:
             blob_reports = {}
@@ -610,6 +692,11 @@ def main(argv=None):
         "inventory", type=Path, help="JSON inventory of immutable retained copies"
     )
     parser.add_argument(
+        "--destruction-records",
+        type=Path,
+        help="independently trusted JSON records for confirmed copy destruction",
+    )
+    parser.add_argument(
         "--retiring-key",
         dest="retiring_keys",
         action="append",
@@ -691,6 +778,18 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"Invalid retention inventory ({exc})", file=sys.stderr)
         return 2
+    records_path = args.destruction_records
+    args.destruction_records = {}
+    if records_path is not None:
+        try:
+            (
+                args.destruction_records,
+                args.destruction_records_generation,
+                records_digest,
+            ) = load_destruction_records(records_path)
+        except (OSError, ValueError) as exc:
+            print(f"Invalid destruction records ({exc})", file=sys.stderr)
+            return 2
     args.managed_profiles, args.native_profiles, args.keyring_profiles = {}, {}, {}
     try:
         if args.managed_recovery_profiles is not None:
@@ -752,11 +851,16 @@ def main(argv=None):
             "tables",
             "archive_cipher",
             "matched_archive_ciphers",
+            "destruction_receipt",
+            "destruction_receipt_sha256",
+            "destruction_confirmed_at",
         ):
             result.pop(field, None)
 
     statuses = {r["status"] for r in results}
     report = {"inventory_sha256": hashlib.sha256(raw).hexdigest(), "copies": results}
+    if records_path is not None:
+        report["destruction_records_sha256"] = records_digest
     if len(retiring_keys) == 1:
         report["retiring_key"] = retiring_keys[0]
     elif retiring_keys:
