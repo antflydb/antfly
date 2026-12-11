@@ -3139,6 +3139,17 @@ time totaled 2.71 s for documents and 1.91 s for relational rows. These
 measurements exclude fixture creation and the subsequent read verification.
 [Managed table tests](../py/packages/embedded/tests/test_protected_tables.py)
 
+A second macOS arm64 Debug trial rekeyed 1,024 documents with 32 KiB
+private values in eight 128-row calls. After a cold reopen, each run
+verified every private value, its original version and both successor
+wrapping keys. Copy time was 15.89–16.58 s with library SHA-256 prefix
+`3104e8881a58` and 15.68–16.05 s with version-only lookups in
+`5bce4f129dbb`, with two runs per build. Whole-process peak RSS,
+including fixture creation and read verification, was 332–385 MiB and
+431–436 MiB, respectively. The copy-time ranges overlap. Isolate
+copy-phase memory in further benchmarks before attributing the RSS
+difference to the lookup change.
+
 Five Python SDK cases using the macOS arm64 library with SHA-256 prefix
 `ad62b54ed90b` restored a rekeyed document or relational table after removing
 the predecessor wrappers. They removed the successor archive and its
