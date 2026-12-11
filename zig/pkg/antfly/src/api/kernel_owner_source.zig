@@ -5502,6 +5502,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     const ReadControls = struct {
+        trace_query_id: ?u64 = null,
         startup_shared_open: bool = false,
         // Auxiliary query reads can reuse warm owners while retaining their
         // bounded transition timeout. Foreground searches and document lookups join cold recovery.
@@ -5680,7 +5681,9 @@ pub const ProvisionedKernelOwnerSource = struct {
                 view.initial_range = null;
             }
             if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=acquire_descriptor at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
-            return self.acquireDescriptorWithMode(group_id, table_name, descriptor.path, view, false, .resident, descriptor.readControls(controls)) catch |err| {
+            var admission_controls = descriptor.readControls(controls);
+            admission_controls.trace_query_id = query_id;
+            return self.acquireDescriptorWithMode(group_id, table_name, descriptor.path, view, false, .resident, admission_controls) catch |err| {
                 if (err != error.StorageKernelOwnerStaleDescriptor or refreshed or !has_point_projection) return err;
                 refreshed = true;
                 continue;
@@ -9310,6 +9313,8 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // the observed recovery wait from the ordinary contention
                 // budget. The request's own deadline runs throughout.
                 const start = platform_time.monotonicNs();
+                if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=cold_wait_begin blocker={d} reason={s} at_ns={d}", .{ id, group_id, waiter.group, @errorName(reason), start });
+                defer if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=cold_wait_end blocker={d} at_ns={d}", .{ id, group_id, waiter.group, platform_time.monotonicNs() });
                 try waitForColdOpen(&waiter, controls);
                 deadline_ns +|= platform_time.monotonicNs() -| start;
             } else {
@@ -10014,6 +10019,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (@import("builtin").is_test) if (self.test_apply_control_hooks) |hooks| {
                 if (hooks.in_recovery) |pause| pause(hooks.ptr, group_id);
             };
+            const trace_open = db_types.write_stall_trace.enabled();
+            if (trace_open) std.log.info("antfly_stall_owner_open group={d} admission={s} recovery={s} residency={s} startup_shared={} historical_apply={} ordinary={} phase=begin at_ns={d}", .{
+                group_id,                       @tagName(admission),                    @tagName(controls.recovery), @tagName(residency), controls.startup_shared_open,
+                controls.historical_raft_apply, OpeningLookup.ordinary(raw_descriptor), platform_time.monotonicNs(),
+            });
+            defer if (trace_open) std.log.info("antfly_stall_owner_open group={d} phase=end at_ns={d}", .{ group_id, platform_time.monotonicNs() });
             break :opened try client.Owner.open(open_request);
         };
         errdefer owner.deinit();
