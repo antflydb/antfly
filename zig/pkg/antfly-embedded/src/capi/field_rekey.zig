@@ -102,6 +102,12 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
         }
         return .{ .cancelled = true, .file_id = active };
     }
+    var file_wrapping = authority.disk;
+    var field_wrapping = authority.field orelse return error.ProtectedFieldKeyRequired;
+    file_wrapping.wrapping_key_id = request.file_key_id;
+    field_wrapping.wrapping_key_id = request.field_key_id;
+    try file_wrapping.validate();
+    try field_wrapping.validate();
     if (!matching) {
         var admitted = entry.value;
         admitted.enrolled_file_id = active;
@@ -123,7 +129,10 @@ pub fn advance(handle: *h.Handle, name: []const u8, secret: []const u8, request:
     }
     var destination = destinationRecord(entry.value, job);
     {
-        const target = try protected.mountNamed(handle, destination, .{ .provision = job.successor });
+        const target = try protected.mountNamed(handle, destination, .{ .provision = .{
+            .reservation = job.successor,
+            .wrappers = .{ .file = &file_wrapping, .field = &field_wrapping },
+        } });
         defer target.close();
         const progress = switch (source) {
             inline else => |t, kind| page: {

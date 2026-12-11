@@ -3089,8 +3089,9 @@ created. The option requires metadata decoder 306 and upgraded data owners.
 
 A named protected table in an embedded directory can replace its file and field
 data keys together. The operator records a random operation ID and the current
-file ID, installs the intended active wrapping keys and advances the copy one
-page per call. Retain the same request across process restarts.
+file ID, stages the intended wrapping keys and advances the copy one page per
+call. The operation uses the requested key IDs independently of the keyring
+defaults. Retain the same request across process restarts.
 
 ```python
 import uuid

@@ -844,12 +844,13 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
-        # Admission with unavailable active wrappers keeps the verified source available for cancellation.
+        # Admission with missing successor wrappers leaves the verified source available.
         with pytest.raises(af.errors.AntflyError):
             table.rekey_field(**request)
+        assert table.key_dependencies(operator_secret=secret) == original
         assert table.rekey_field(**request, cancel=True)["cancelled"]
         request["operation_id"] = secrets.token_hex(16)
-        deploy("new", ["old", "new"])
+        deploy("old", ["old", "new"])
         with pytest.raises(af.errors.AntflyError):
             table.rekey_field(**{**request, "operator_secret": secrets.token_bytes(32)})
         assert table.rekey_field(**request) == dict(

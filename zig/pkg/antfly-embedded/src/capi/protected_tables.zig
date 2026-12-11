@@ -129,7 +129,13 @@ pub fn reserve(handle: *h.Handle, protection: catalog.Protection) !catalog.Reser
     return .{ .protection = protection, .reservation = try values.EnrollmentReservation.create(handle.alloc, io, cfg.policy, cfg.issuer, protection.relational_schema, cfg.signing_secret) };
 }
 
-pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: union(enum) { provision: values.EnrollmentReservation, open }) !Owner {
+const Provision = struct {
+    reservation: values.EnrollmentReservation,
+    // Borrowed by the provisioned owner until it closes.
+    wrappers: ?struct { file: *values.Keyring, field: *values.Keyring } = null,
+};
+
+pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: union(enum) { provision: Provision, open }) !Owner {
     if (handle.owned_lite_backend != null) return error.UnsupportedSqlExecution;
     const authority = handle.protected_authority orelse return error.Forbidden;
     const protection = record.protection orelse return error.InvalidEmbeddedTableCatalog;
@@ -138,7 +144,11 @@ pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: union(enum) {
     const path = try pathAlloc(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, record);
     defer handle.alloc.free(path);
     if (mode == .provision) {
-        cfg.enrollment = .{ .reserved = mode.provision };
+        cfg.enrollment = .{ .reserved = mode.provision.reservation };
+        if (mode.provision.wrappers) |wrappers| {
+            cfg.file_keys = wrappers.file.provider();
+            cfg.field_keys = wrappers.field.provider();
+        }
         if (protection.field_rekey) |job| cfg.provision_field_wrapping_key_id = job.field_key_id;
         const dir = std.fs.path.dirname(path).?;
         const embedded = std.fs.path.dirname(dir).?;

@@ -387,7 +387,7 @@ fn finishProtected(handle: *h.Handle, reservation: catalog.Reservation) !void {
     const description = reservation.protection;
     const id = description.policy.table_id;
     const record: Record = .{ .id = id, .name = description.policy.table, .protection = description };
-    const owner = try protected.mountNamed(handle, record, .{ .provision = reservation.reservation });
+    const owner = try protected.mountNamed(handle, record, .{ .provision = .{ .reservation = reservation.reservation } });
     errdefer owner.close();
     var confirmed = description;
     const secret = handle.protected_authority.?.secret;
