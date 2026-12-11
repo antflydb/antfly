@@ -1688,7 +1688,9 @@ counts and requires the physical extent to end at the recorded commit
 length, including when formats coexist after a change of writer cipher.
 The corresponding encrypted `CURRENT` files have their own retention
 evidence, including the control cipher and the authenticated lengths and
-generations used to verify each extent.
+generations used to verify each extent. Retirement checks reconcile this
+inventory against the verified WAL files linked to the control and reject
+missing, duplicate or mismatched committed extents.
 
 For a local hex-key entry in a mounted keyring, set
 `"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and

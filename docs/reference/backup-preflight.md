@@ -295,12 +295,16 @@ committed byte count for each sealed extent and the active extent.
 For a nonempty exact-vector or native HBC posting WAL extent, run
 `antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|hbc_posting> <generation> <committed-bytes>`.
 Add `--index-name N` for an HBC posting extent. Use the physical WAL
-generation and that extent's committed plaintext byte count from the
-retained checkpoint. For an active extent, subtract the bytes in
-sealed extents from the total committed byte count. Record a
+generation and committed plaintext byte count reported by the retained
+control verifier. Record a
 `directory_index_wal` inventory entry with `kind`, `generation`,
 `committed_bytes`, `owner`, `envelope`, both reported digests and, for
-HBC, `index_name`. The verifier authenticates every frame at its
+HBC, `index_name`. Set `control_ref` to the corresponding control's
+inventory `ref`. Retirement requires exactly one verified WAL entry
+for each nonempty committed extent in that control, with matching
+length, generation, store, envelope and index identity. Verify any
+remaining historical extents independently without a `control_ref`.
+The verifier authenticates every frame at its
 logical offset and requires the entire file to end at the supplied
 commit length. A torn or extra tail fails verification.
 

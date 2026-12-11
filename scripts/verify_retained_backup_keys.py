@@ -97,6 +97,13 @@ def inventory(raw):
         if copy["ref"] in seen:
             raise ValueError(f"duplicate retention reference at index {i}")
         seen.add(copy["ref"])
+        if "control_ref" in copy and (
+            fmt != "directory_index_wal"
+            or "disposition" in copy
+            or not isinstance(copy["control_ref"], str)
+            or not copy["control_ref"].strip()
+        ):
+            raise ValueError(f"invalid index WAL control reference at index {i}")
         if "disposition" in copy:
             if copy["disposition"] != "destroyed" or "recovery_profile" in copy:
                 raise ValueError(f"invalid destruction disposition at index {i}")
@@ -232,6 +239,14 @@ def inventory(raw):
             raise ValueError(
                 f"native recovery profile supplies the policy at index {i}"
             )
+    controls = {
+        copy["ref"]
+        for copy in copies
+        if copy["format"] == "directory_index_control" and "disposition" not in copy
+    }
+    for copy in copies:
+        if "control_ref" in copy and copy["control_ref"] not in controls:
+            raise ValueError(f"unknown index WAL control reference for {copy['ref']}")
     return copies
 
 
@@ -1128,6 +1143,52 @@ def verify(copy, args, verified_sources, blob_reports=None):
     return result
 
 
+def mark_unverified(result, reason):
+    identity = {
+        field: result[field]
+        for field in ("ref", "format", "expected_sha256", "recovery_profile")
+        if field in result
+    }
+    result.clear()
+    result.update(identity, status="unverified", reason=reason)
+
+
+def reconcile_index_control_extents(copies, results):
+    linked = {}
+    for copy, result in zip(copies, results, strict=True):
+        if "control_ref" in copy:
+            linked.setdefault(copy["control_ref"], []).append((copy, result))
+
+    identity_fields = ("kind", "index_name", "envelope_sha256", "object_id")
+    for copy, control in zip(copies, results, strict=True):
+        if copy["format"] != "directory_index_control" or "disposition" in copy:
+            continue
+        extents = linked.get(copy["ref"], ())
+        if control["status"] != "unverified":
+            expected = {
+                e["generation"]: e["committed_bytes"]
+                for e in [*control["sealed_extents"], control["active_extent"]]
+                if e["committed_bytes"]
+            }
+            actual = {
+                wal["generation"]: wal["committed_bytes"]
+                for inventory_entry, wal in extents
+                if wal["status"] != "unverified"
+                and inventory_entry["owner"] == copy["owner"]
+                and all(
+                    wal.get(field) == control.get(field) for field in identity_fields
+                )
+            }
+            if expected == actual and len(actual) == len(extents):
+                for _, wal in extents:
+                    wal["control_ref"] = copy["ref"]
+                continue
+            mark_unverified(control, "index_control_extent_mismatch")
+        for _, wal in extents:
+            if wal["status"] != "unverified":
+                mark_unverified(wal, "index_control_unverified")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1281,43 +1342,8 @@ def main(argv=None):
                 continue
         except OSError:
             pass
-        result.update(status="unverified", reason="source_changed")
-        for field in (
-            "wrapping_key_id",
-            "object_id",
-            "scope",
-            "manifest_sha256",
-            "manifest_policy_generation",
-            "verified_object_count",
-            "wrappers",
-            "tables",
-            "archive_cipher",
-            "matched_archive_ciphers",
-            "manifest_cipher",
-            "run_cipher_counts",
-            "wal_cipher_counts",
-            "manifest_cipher_counts",
-            "lane",
-            "segment",
-            "generation",
-            "committed_bytes",
-            "control_cipher",
-            "active_extent",
-            "sealed_extents",
-            "kind",
-            "manifest_id",
-            "sequence",
-            "index_cipher",
-            "artifact_id",
-            "index_name",
-            "shard",
-            "lsm_scope",
-            "envelope_sha256",
-            "destruction_receipt",
-            "destruction_receipt_sha256",
-            "destruction_confirmed_at",
-        ):
-            result.pop(field, None)
+        mark_unverified(result, "source_changed")
+    reconcile_index_control_extents(copies, results)
 
     statuses = {r["status"] for r in results}
     report = {"inventory_sha256": hashlib.sha256(raw).hexdigest(), "copies": results}

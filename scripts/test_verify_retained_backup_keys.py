@@ -511,9 +511,23 @@ def test_directory_checkpoint_audits_manifest_and_runs(
 
 
 @pytest.mark.parametrize("kind", ["exact_vector", "hbc_posting"])
-@pytest.mark.parametrize("valid", [True, False])
+@pytest.mark.parametrize(
+    ("mode", "failure"),
+    [
+        ("complete", None),
+        ("empty_active", None),
+        ("missing_active", "index_control_extent_mismatch"),
+        ("wrong_length", "index_control_extent_mismatch"),
+        ("wrong_store", "index_control_extent_mismatch"),
+        ("duplicate_extent", "index_control_extent_mismatch"),
+        ("extra_extent", "index_control_extent_mismatch"),
+        ("unlinked_extent", "index_control_extent_mismatch"),
+        ("invalid_metadata", "invalid_identity"),
+        ("changed_control", "source_changed"),
+    ],
+)
 def test_index_control_requires_authenticated_extent_inventory(
-    tmp_path, monkeypatch, capsys, kind, valid
+    tmp_path, monkeypatch, capsys, kind, mode, failure
 ):
     control = tmp_path / "CURRENT"
     envelope = tmp_path / "directory.key"
@@ -521,52 +535,101 @@ def test_index_control_requires_authenticated_extent_inventory(
     for path in (control, envelope, keyring):
         path.write_bytes(b"retained")
     index = {"index_name": "profiles"} if kind == "hbc_posting" else {}
-    inventory = tmp_path / "inventory.json"
-    inventory.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "copies": [
-                    {
-                        "ref": "control",
-                        "path": control.name,
-                        "format": "directory_index_control",
-                        "owner": "primary",
-                        "envelope": envelope.name,
-                        "sha256": "aa" * 32,
-                        "envelope_sha256": "bb" * 32,
-                        "kind": kind,
-                        **index,
-                    }
-                ],
-            }
+    identity = {
+        "kind": kind,
+        "owner": "primary",
+        "envelope": envelope.name,
+        "sha256": "aa" * 32,
+        "envelope_sha256": "bb" * 32,
+        **index,
+    }
+    copies = [
+        dict(
+            identity, ref="control", path=control.name, format="directory_index_control"
         )
-    )
+    ]
+    sealed = {
+        "generation": 3 if mode != "invalid_metadata" else 4,
+        "committed_bytes": 20,
+    }
+    active = {"generation": 4, "committed_bytes": 0 if mode == "empty_active" else 10}
+    entries = [(3, 21 if mode == "wrong_length" else 20)]
+    if mode not in ("empty_active", "missing_active"):
+        entries.append((4, 10))
+    if mode == "duplicate_extent":
+        entries.append((3, 20))
+    if mode == "extra_extent":
+        entries.append((5, 10))
+    wal_copies = {}
+    for number, (generation, committed_bytes) in enumerate(entries):
+        segment = tmp_path / f"{number}.log"
+        segment.write_bytes(b"retained")
+        copy = dict(
+            identity,
+            ref=f"wal-{number}",
+            path=segment.name,
+            format="directory_index_wal",
+            generation=generation,
+            committed_bytes=committed_bytes,
+        )
+        if mode != "unlinked_extent" or number != 0:
+            copy["control_ref"] = "control"
+        copies.append(copy)
+        wal_copies[segment] = copy
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": copies}))
 
     def scan(command, **kwargs):
-        expected = [
-            "storage",
-            "verify-directory-index-control",
-            control,
-            envelope,
-            "primary",
-            str(keyring),
-            kind,
-        ]
+        source = command[3]
+        if source == control:
+            expected = [
+                "storage",
+                "verify-directory-index-control",
+                control,
+                envelope,
+                "primary",
+                str(keyring),
+                kind,
+            ]
+            report = dict(
+                format="directory_index_control",
+                control_cipher="aes256-gcm",
+                active_extent=active,
+                sealed_extents=[sealed],
+            )
+        else:
+            copy = wal_copies[source]
+            expected = [
+                "storage",
+                "verify-directory-index-wal",
+                source,
+                envelope,
+                "primary",
+                str(keyring),
+                kind,
+                str(copy["generation"]),
+                str(copy["committed_bytes"]),
+            ]
+            report = dict(
+                format="directory_index_wal",
+                generation=copy["generation"],
+                committed_bytes=copy["committed_bytes"],
+                aes256_gcm_records=0,
+                xchacha20_poly1305_records=1,
+            )
+            if mode == "changed_control":
+                control.write_bytes(b"changed control")
         if index:
             expected.extend(("--index-name", index["index_name"]))
         assert command[1:] == expected
-        report = dict(
-            format="directory_index_control",
+        report.update(
             kind=kind,
             size_bytes=8,
-            store_id="cc" * 16,
+            store_id=("dd" if mode == "wrong_store" and source != control else "cc")
+            * 16,
             wrapping_key_id="key",
             sha256="aa" * 32,
             envelope_sha256="bb" * 32,
-            control_cipher="aes256-gcm",
-            active_extent={"generation": 4, "committed_bytes": 0},
-            sealed_extents=[{"generation": 3 if valid else 4, "committed_bytes": 20}],
             **index,
         )
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
@@ -580,14 +643,24 @@ def test_index_control_requires_authenticated_extent_inventory(
             "--retiring-archive-cipher",
             "aes256-gcm",
         ]
-    ) == (1 if valid else 2)
-    result = json.loads(capsys.readouterr().out)["copies"][0]
-    if valid:
-        assert result["status"] == "uses_retiring_archive_cipher"
-        assert result["active_extent"] == {"generation": 4, "committed_bytes": 0}
-        assert result["sealed_extents"] == [{"generation": 3, "committed_bytes": 20}]
+    ) == (2 if failure else 1)
+    result, *wal_results = json.loads(capsys.readouterr().out)["copies"]
+    if failure:
+        assert result["reason"] == failure
+        assert "active_extent" not in result
+        assert all(
+            wal["reason"] == "index_control_unverified"
+            for wal, copy in zip(wal_results, copies[1:])
+            if "control_ref" in copy
+        )
     else:
-        assert result["reason"] == "invalid_identity"
+        assert result["status"] == "uses_retiring_archive_cipher"
+        assert result["active_extent"] == active
+        assert result["sealed_extents"] == [sealed]
+        assert all(
+            wal["status"] == "verified" and wal["control_ref"] == "control"
+            for wal in wal_results
+        )
 
 
 @pytest.mark.parametrize(
