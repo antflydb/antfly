@@ -79,6 +79,42 @@ class ColdWaveTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different frozen queries"):
                 compare(control, candidate)
 
+    def test_warm_repeat_requires_same_queries_and_source_ranking(self):
+        with TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / str(i) for i in range(4)]
+            digest = "a" * 64
+            oracle = {"0": digest}
+
+            def receipt(path, seconds, warm_digest):
+                row = dict(
+                    ordinal=0,
+                    seconds=seconds,
+                    completed_from_wave_start_s=seconds,
+                    status=200,
+                    rank_and_scope_match=True,
+                    ordered_digest=digest,
+                )
+                path.write_text(
+                    json.dumps(dict(row, warm=False))
+                    + "\n"
+                    + json.dumps(dict(row, warm=True, ordered_digest=warm_digest))
+                )
+
+            for i, path in enumerate(paths):
+                receipt(path, 2 if i < 2 else 1, digest)
+
+            def score():
+                return compare(paths[:2], paths[2:], oracle, 1, check_warm=True)
+
+            self.assertTrue(score()["warm_repeats_correct"])
+            receipt(paths[-1], 1, "b" * 64)
+            result = score()
+            self.assertTrue(result["cold_latency_passed"])
+            self.assertFalse(result["warm_repeats_correct"])
+            paths[-1].write_text(paths[-1].read_text().splitlines()[0])
+            with self.assertRaisesRegex(ValueError, "distinct warm ordinals"):
+                score()
+
     def test_fast_failures_keep_http_query_and_ranking_distinct(self):
         from passage_cold_wave import wave
 

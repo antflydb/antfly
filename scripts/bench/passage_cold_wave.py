@@ -21,19 +21,21 @@ import math
 from pathlib import Path
 
 
-def wave(path, oracle=None, width=8):
+def wave(path, oracle=None, width=8, *, warm=False):
     with path.open() as f:
-        rows = [r for r in map(json.loads, f) if r["warm"] is False]
+        rows = [r for r in map(json.loads, f) if r["warm"] is warm]
     ids = [r["ordinal"] for r in rows]
     if width not in (1, 8):
         raise ValueError("expected one or eight callers")
     if len(ids) != width or len(set(ids)) != width:
-        raise ValueError(f"{path.name} requires {width} distinct cold ordinals")
+        raise ValueError(
+            f"{path.name} requires {width} distinct {'warm' if warm else 'cold'} ordinals"
+        )
     expected = {str(i) for i in ids}
     if oracle is not None and (
         not expected.issubset(oracle) or (width == 8 and set(oracle) != expected)
     ):
-        raise ValueError("oracle and cold wave ordinals differ")
+        raise ValueError("oracle and wave ordinals differ")
     if oracle is not None and any(
         not isinstance(digest, str)
         or len(digest) != 64
@@ -95,7 +97,7 @@ def wave(path, oracle=None, width=8):
     )
 
 
-def compare(control, candidate, oracle=None, width=8):
+def compare(control, candidate, oracle=None, width=8, *, check_warm=False):
     if min(len(control), len(candidate)) < 2:
         raise ValueError("need at least two independent cold starts per revision")
     canonical = None
@@ -103,16 +105,27 @@ def compare(control, candidate, oracle=None, width=8):
     for paths in (control, candidate):
         timings = []
         waves = []
+        warm_repeats = []
         for path in paths:
             ids, elapsed, metrics = wave(path, oracle, width)
             if canonical is None:
                 canonical = ids
             elif ids != canonical:
                 raise ValueError("cold waves used different frozen queries")
+            if check_warm:
+                warm_ids, _, repeat = wave(path, oracle, width, warm=True)
+                if warm_ids != ids:
+                    raise ValueError(
+                        "cold and warm waves used different frozen queries"
+                    )
+                warm_repeats.append(repeat)
             timings.extend(elapsed)
             waves.append(metrics)
         p95 = sorted(timings)[math.ceil(0.95 * len(timings)) - 1]
-        groups.append(dict(waves=waves, p95_s=p95))
+        group = dict(waves=waves, p95_s=p95)
+        if check_warm:
+            group["warm_repeats"] = warm_repeats
+        groups.append(group)
     old, new = groups
     correct = all(w["correct"] == width for w in new["waves"])
     limits = (
@@ -133,6 +146,11 @@ def compare(control, candidate, oracle=None, width=8):
         cold_latency_passed=limits,
         all_waves_correct=comparable,
         candidate_below_control_range=improved,
+        warm_repeats_correct=(
+            all(w["correct"] == width for g in groups for w in g["warm_repeats"])
+            if check_warm
+            else None
+        ),
     )
 
 
@@ -144,6 +162,11 @@ if __name__ == "__main__":
         "--oracle", type=Path, help="source-derived ordinal to ordered digest map"
     )
     parser.add_argument("--width", type=int, choices=(1, 8), default=8)
+    parser.add_argument(
+        "--check-warm",
+        action="store_true",
+        help="require a complete oracle-checked warm repeat for every cold wave",
+    )
     args = parser.parse_args()
     paths = [p.resolve() for p in args.control + args.candidate]
     if len(set(paths)) != len(paths):
@@ -153,7 +176,10 @@ if __name__ == "__main__":
         args.candidate,
         json.loads(args.oracle.read_text()) if args.oracle else None,
         args.width,
+        check_warm=args.check_warm,
     )
     print(json.dumps(result, indent=2))
     if not (result["cold_latency_passed"] and result["candidate_below_control_range"]):
+        raise SystemExit(1)
+    if result["warm_repeats_correct"] is False:
         raise SystemExit(1)
