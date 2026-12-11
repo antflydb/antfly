@@ -26279,7 +26279,7 @@ pub const DB = struct {
             return null;
         }
         if (std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}") and
-            (key.len != 0 or opts.include_primary_digest or opts.relational_integrity_catalog or opts.relational_integrity_action or
+            (key.len != 0 or opts.include_primary_digest or opts.include_primary_version or opts.relational_integrity_catalog or opts.relational_integrity_action or
                 opts.relational_integrity_jobs_json.len != 0 or opts.relational_index_status_json.len != 0 or
                 opts.relational_activation_json.len != 0 or opts.fields.len != 0 or opts.generation_handoff_install_read_index_certified)) return error.RestoreStagingScopeChanged;
         if (opts.row_policy_receipt) |request| {
@@ -26347,7 +26347,7 @@ pub const DB = struct {
         if (opts.relational_integrity_catalog) return self.lookupRelationalIntegrityCatalog(alloc);
         if (opts.relational_integrity_action) return self.lookupRelationalIntegrityAction(alloc, key);
         if (opts.relational_integrity_jobs_json.len != 0) return self.lookupRelationalIntegrityJobs(alloc, opts.relational_integrity_jobs_json, opts);
-        var probe = if (opts.include_primary_digest)
+        var probe = if (opts.include_primary_digest or opts.include_primary_version)
             try self.core.store.beginReadTxn()
         else
             try self.core.store.beginProbeTxn();
@@ -26401,13 +26401,14 @@ pub const DB = struct {
             error.NotFound => null,
             else => return err,
         };
-        if (stored_primary == null and opts.include_primary_digest) return null;
+        const require_primary = opts.include_primary_digest or opts.include_primary_version;
+        if (stored_primary == null and require_primary) return null;
         if (!opts.privacy_original) try privacy.requireExpected(privacy_arena.allocator(), opts.privacy_policy_version, policy);
         const page = if (stored_primary == null) try virtualPdfPageUnit(self, alloc, probe, store_key, if (protected) policy else null) else null;
         defer if (page) |bytes| alloc.free(bytes);
         const raw = stored_primary orelse page orelse return null;
         if (protected) {
-            if (opts.include_primary_digest) return error.PrivacyUnsupportedMutation;
+            if (require_primary) return error.PrivacyUnsupportedMutation;
             const special = db_query_projection.buildLookupFieldSelectionPlan(opts).special;
             if (special.all_artifacts or special.all_chunks or special.all_embeddings) return error.PrivacyUnsupportedProjection;
         }
@@ -26519,9 +26520,9 @@ pub const DB = struct {
             var primary_digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(raw, &primary_digest, .{});
             digest = primary_digest;
-            if (version == null) {
-                version = (if (pinned == null) primary_timestamp else null) orelse try lookupSnapshotTimestamp(alloc, key, probe);
-            }
+        }
+        if (require_primary and version == null) {
+            version = (if (pinned == null) primary_timestamp else null) orelse try lookupSnapshotTimestamp(alloc, key, probe);
         }
         try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         const json_null_fields = if (opts.include_json_null_fields)

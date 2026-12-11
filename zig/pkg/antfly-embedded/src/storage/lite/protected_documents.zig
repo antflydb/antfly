@@ -1115,7 +1115,7 @@ pub const Table = opaque {
             .include_all_fields = true,
             // Document lookups return their stored version with the primary
             // observation. The relational path reads the version itself.
-            .include_primary_digest = source.schema_bytes == null,
+            .include_primary_version = source.schema_bytes == null,
             .prefer_stored_relational_version = source.schema_bytes != null,
         };
         var saved = (try source.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
@@ -1380,7 +1380,11 @@ pub const Table = opaque {
     fn copyRekeyRow(source: *State, pending: *RekeyBatch, row: []const u8, already_copied: bool) !void {
         const target = pending.target;
         const a = source.alloc;
-        const options: @import("../db/types.zig").LookupOptions = .{ .include_all_fields = true, .include_primary_digest = true, .prefer_stored_relational_version = source.schema_bytes != null and source.config.replica != null };
+        const options: @import("../db/types.zig").LookupOptions = .{
+            .include_all_fields = true,
+            .include_primary_version = true,
+            .prefer_stored_relational_version = source.schema_bytes != null and source.config.replica != null,
+        };
         var saved = (try source.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
         defer saved.deinit(a);
         const version = saved.version orelse return error.CorruptInput;
@@ -3114,6 +3118,17 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             try std.testing.expectError(error.AuthenticationFailed, reports.get(a, doctor, "row", true));
         }
         try table.put(put, "one", patient);
+        {
+            const database = &table.state().connection.db;
+            var hashed = (try database.lookup(a, "one", .{ .include_primary_digest = true })).?;
+            defer hashed.deinit(a);
+            var versioned = (try database.lookup(a, "one", .{ .include_primary_version = true })).?;
+            defer versioned.deinit(a);
+            try std.testing.expect(hashed.expected_content_digest != null);
+            try std.testing.expect(versioned.expected_content_digest == null);
+            try std.testing.expectEqual(hashed.version, versioned.version);
+            try std.testing.expectEqualSlices(u8, hashed.json, versioned.json);
+        }
         const pair: []const Table.Mutation = &.{ .{ .key = "two", .document = patient }, .{ .key = "three", .document = patient } };
         try std.testing.expectError(error.Forbidden, table.batch(read, pair));
         try table.batch(put, pair);

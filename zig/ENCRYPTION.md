@@ -2604,10 +2604,12 @@ corresponding role for every protected column it selects. The ordinary
 table write role still governs writes. Public SQL projections can combine
 an exact-key predicate with comparisons or null tests on public columns.
 The coordinator evaluates these conditions on the authorized row returned
-by the same replica read. On package `daf989517d`, six-process tests with
-shared and separate decrypt roles checked prepared public comparisons before
-and after data leader replacement. Protected-column predicates, distributed
-scans and derived search artifacts need separate support.
+by the same replica read. It rejects predicates on protected columns during
+table binding, before requesting plaintext. Six-process tests on the macOS
+arm64 package with SHA-256 prefix `a13d48b78249` checked prepared public
+comparisons before and after data leader replacement, and rejected private
+comparisons and null tests under shared and separate decrypt roles.
+Distributed scans and derived search artifacts need separate support.
 
 For independently assigned decryption roles, the SQL coordinator delegates
 only the roles needed by the selected columns. It checks every required
@@ -3089,6 +3091,8 @@ replica before enrolling. The replica selects them independently of the
 keyring defaults. Each owner checks the wrappers before it
 acknowledges installation, including when it resumes a file it already
 created. The option requires metadata decoder 306 and upgraded data owners.
+The macOS arm64 package with SHA-256 prefix `a13d48b78249` completed staged
+AES-256-GCM document enrollment after the issuing pgwire client disconnected.
 
 A named protected table in an embedded directory can replace its file and field
 data keys together. The operator records a random operation ID and the current
@@ -3124,7 +3128,9 @@ the private value, seals it under the new field key, and rebuilds the supported
 public relational indexes through the ordinary storage write path.
 
 The copier batches up to 2 MiB of resealed values per storage commit and
-restores each row’s original version and TTL source timestamp. A document
+restores each row’s original version and TTL source timestamp. It reads
+the stored version from the same authenticated snapshot as the row and
+omits the extra SHA-256 pass used by optimistic mutation proofs. A document
 written later can sort earlier by primary key. The managed-table regression
 checks that each original optimistic-write version survives this ordering,
 a cold restart and an archive restore. A local Debug qualification copied
