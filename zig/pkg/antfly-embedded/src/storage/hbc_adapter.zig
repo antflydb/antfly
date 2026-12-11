@@ -18903,7 +18903,11 @@ pub const HBCIndex = struct {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
-        return try self.nativeLeafScanView(try directory.getAt(handle.entry_index, node_id));
+        const view = try self.nativeLeafScanView(try directory.getAt(handle.entry_index, node_id));
+        if (builtin.is_test) if (test_rerank_capture_ordinal) |ordinal| {
+            std.debug.print("passage_leaf ordinal={d} slot={d} posting={d} directory_rows={d}\n", .{ ordinal, handle.entry_index, node_id, directory.reader.posting_count });
+        };
+        return view;
     }
 
     pub fn nativeCompactSubgroups(self: *HBCIndex, txn: anytype, plan: @import("antfly_vectorindex").posting_subgroups.View) ?@import("antfly_vectorindex").compact_subgroups.View {

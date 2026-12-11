@@ -20,6 +20,8 @@ const leaves = 2624;
 const rows = 112;
 const dims = 768;
 const a = std.heap.smp_allocator;
+const opening_leaves = 1212;
+const OpeningPlan = [8][opening_leaves]u16;
 
 const Plane = enum { original, posting, centroid, together };
 
@@ -70,6 +72,8 @@ const Caller = struct {
     elapsed: u64 = 0,
     failure: ?anyerror = null,
     sparse: bool,
+    opening_effort: bool = false,
+    opening_plan: ?*const OpeningPlan = null,
     metadata_only: bool,
     plane: Plane,
     segment: *vi.posting_segment.VerifiedReader,
@@ -139,10 +143,23 @@ const Caller = struct {
             }
             return;
         }
-        for (0..if (self.sparse) @as(usize, 1) else 64) |_| {
-            const leaf = 1 + random.uintLessThan(usize, leaves);
-            const view = (try q.get(leaf)) orelse return error.MissingPosting;
-            if (view.count != rows or view.codes[0] != leaf) return error.WrongPosting;
+        if (self.opening_plan) |plan| {
+            const slots = &plan[self.id];
+            for (slots[0..if (self.sparse) 1 else slots.len]) |slot| try checkPosting(q, @as(usize, slot) + 1);
+        } else if (self.opening_effort and !self.sparse) {
+            // Each frozen query visits 1,212 leaves. A flat frontier visits
+            // each leaf at most once. Use a private, repeatable permutation.
+            var order: [leaves]usize = undefined;
+            for (&order, 0..) |*leaf, i| leaf.* = i + 1;
+            for (0..opening_leaves) |i| {
+                const j = i + random.uintLessThan(usize, leaves - i);
+                std.mem.swap(usize, &order[i], &order[j]);
+                try checkPosting(q, order[i]);
+            }
+        } else {
+            for (0..if (self.sparse) @as(usize, 1) else 64) |_| {
+                try checkPosting(q, 1 + random.uintLessThan(usize, leaves));
+            }
         }
         if (self.plane == .posting) return;
         for (0..if (self.sparse) @as(usize, 1) else 701) |_| {
@@ -151,6 +168,11 @@ const Caller = struct {
             if (std.mem.readInt(u64, value[0..8], .little) != id) return error.WrongMetadata;
         }
     }
+    fn checkPosting(q: *vi.quantized_directory.VerifiedReader, leaf: usize) !void {
+        const view = (try q.get(leaf)) orelse return error.MissingPosting;
+        if (view.count != rows or view.codes[0] != leaf) return error.WrongPosting;
+    }
+
     fn run(self: *Caller, q: *vi.quantized_directory.VerifiedReader, v: *vi.hbc_vector_directory.Reader, gate: *std.Io.Event, ready: *std.atomic.Value(usize)) void {
         _ = ready.fetchAdd(1, .release);
         gate.waitUncancelable(std.testing.io);
@@ -183,9 +205,39 @@ test "cold posting directory traversal benchmark" {
     };
     const Mode = enum { random, normal, checksum, directory };
     const sparse = std.c.getenv("ANTFLY_BENCH_POSTING_SPARSE") != null;
+    const Verification = enum { fresh, fresh_demand, validated };
+    const verification = if (std.c.getenv("ANTFLY_BENCH_POSTING_VERIFICATION")) |value|
+        std.meta.stringToEnum(Verification, std.mem.span(value)) orelse return error.InvalidVerificationMode
+    else
+        null;
+    const width = if (std.c.getenv("ANTFLY_BENCH_POSTING_CALLERS")) |value|
+        try std.fmt.parseInt(usize, std.mem.span(value), 10)
+    else
+        8;
+    const opening_effort = std.c.getenv("ANTFLY_BENCH_POSTING_OPENING_EFFORT") != null;
+    const opening = if (std.c.getenv("ANTFLY_BENCH_POSTING_OPENING_PLAN")) |path| blk: {
+        if (!opening_effort) return error.InvalidVerificationWorkload;
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, std.mem.span(path), a, .limited(256 * 1024));
+        defer a.free(raw);
+        const parsed = try std.json.parseFromSlice(OpeningPlan, a, raw, .{});
+        errdefer parsed.deinit();
+        for (&parsed.value) |*slots| {
+            var seen: [leaves]bool = @splat(false);
+            for (slots) |slot| {
+                if (slot >= leaves or seen[slot]) return error.InvalidPostingSlot;
+                seen[slot] = true;
+            }
+        }
+        break :blk parsed;
+    } else null;
+    defer if (opening) |plan| plan.deinit();
+    const opening_plan = if (opening) |*plan| &plan.value else null;
+    if (opening_effort and verification == null) return error.InvalidVerificationWorkload;
     const mixed = std.c.getenv("ANTFLY_BENCH_POSTING_MIXED") != null;
     const metadata_only = std.c.getenv("ANTFLY_BENCH_POSTING_METADATA_ONLY") != null;
     if (metadata_only and (mixed or sparse)) return error.ConflictingBenchShapes;
+    if (width != 8 and (width != 1 or verification == null)) return error.InvalidCallerCount;
+    if (verification != null and (plane != .posting or metadata_only or mixed)) return error.InvalidVerificationWorkload;
     if (mixed and sparse) return error.ConflictingBenchShapes;
     const depth = if (std.c.getenv("ANTFLY_BENCH_POSTING_DELTAS")) |raw| try std.fmt.parseInt(usize, std.mem.span(raw), 10) else 0;
     if (depth > 4 or (depth != 0 and !metadata_only)) return error.InvalidDeltaDepth;
@@ -245,13 +297,31 @@ test "cold posting directory traversal benchmark" {
         var v = try vi.hbc_vector_directory.Reader.init(a, (try segment.getNestedContainer(0, .vector_directory)).?);
         defer v.deinit();
         v.mapped_checksum_reads = mode == .checksum;
-        q.mapped_checksum_reads = mode == .checksum;
+        q.mapped_checksum_reads = mode == .checksum and verification != .fresh_demand;
         if (mode == .directory) {
             // Start all three readers with random advice. Isolate changing
             // the nested metadata mapping after opening and validating roots.
             const page = std.heap.pageSize();
             const start = std.mem.alignBackward(usize, @intFromPtr(v.data.ptr), page);
             try std.posix.madvise(@ptrFromInt(start), @intFromPtr(v.data.ptr) - start + v.data.len, std.posix.MADV.NORMAL);
+        }
+        if (verification) |state| {
+            const start = clock.monotonicNs();
+            const before = try Device.baseline();
+            if (state == .validated) {
+                for (0..width) |id| {
+                    var caller = Caller{ .id = id, .plane = plane, .segment = &segment, .deltas = &.{}, .metadata_only = false, .sparse = sparse };
+                    try caller.read(&q, &v);
+                }
+            }
+            const elapsed = clock.monotonicNs() - start;
+            // Keep the verified reader and its heap state. Drop all clean
+            // file pages in both arms, including pages touched by validation.
+            const pages = try @import("benchmark_device_io.zig").evictMappedFile(a, file, map);
+            if (before) |first| {
+                const last = (try Device.sample()).?;
+                std.debug.print("POSTING_VERIFICATION state={s} callers={d} leaves_per_caller={d} captured_slots={} prepare_ns={d} setup_reads={d} setup_bytes={d} evicted_pages={d}\n", .{ @tagName(state), width, if (sparse) @as(usize, 1) else if (opening_effort) opening_leaves else @as(usize, 64), opening_plan != null, elapsed, last.reads - first.reads, last.bytes - first.bytes, pages });
+            }
         }
         if (open_device) |begin| {
             const end = (try Device.sample()).?;
@@ -272,8 +342,8 @@ test "cold posting directory traversal benchmark" {
                     gate.set(io);
                     for (threads[0..started]) |thread| thread.join();
                 }
-                for (&callers, 0..) |*caller, id| {
-                    caller.* = .{ .id = id, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .sparse = sparse or (mixed and id % 2 == 1) };
+                for (callers[0..width], 0..) |*caller, id| {
+                    caller.* = .{ .id = id, .opening_effort = opening_effort, .opening_plan = opening_plan, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .sparse = sparse or (mixed and id % 2 == 1) };
                     threads[id] = try std.Thread.spawn(.{}, Caller.run, .{ caller, &q, &v, &gate, &ready });
                     started += 1;
                 }
@@ -286,7 +356,7 @@ test "cold posting directory traversal benchmark" {
             var slowest: u64 = 0;
             var slowest_sparse: u64 = 0;
             var slowest_broad: u64 = 0;
-            for (callers) |c| {
+            for (callers[0..width]) |c| {
                 if (c.failure) |err| return err;
                 slowest = @max(slowest, c.elapsed);
                 if (c.sparse) slowest_sparse = @max(slowest_sparse, c.elapsed) else slowest_broad = @max(slowest_broad, c.elapsed);
@@ -298,7 +368,7 @@ test "cold posting directory traversal benchmark" {
                 const end = (try Device.sample()).?;
                 std.debug.print("POSTING_IO mode={s} sparse={} warm={} reads={d} bytes={d}\n", .{ @tagName(mode), sparse, warm, end.reads - begin.reads, end.bytes - begin.bytes });
             }
-            std.debug.print("POSTING_DIRECTORY bytes={d} clients=8 advice={s} warm={} slowest_ns={d} input_blocks={d} major_faults={d}\n", .{ size, @tagName(mode), warm, slowest, after.inblock - before.inblock, after.majflt - before.majflt });
+            std.debug.print("POSTING_DIRECTORY bytes={d} clients={d} advice={s} warm={} slowest_ns={d} input_blocks={d} major_faults={d}\n", .{ size, width, @tagName(mode), warm, slowest, after.inblock - before.inblock, after.majflt - before.majflt });
         }
     }
 }

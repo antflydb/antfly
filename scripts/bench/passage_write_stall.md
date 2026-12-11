@@ -1132,3 +1132,19 @@ On the matched 4-vCPU/8-GiB VM, one ReleaseFast standalone binary ran the eight 
 | Separate scan and rerank admission | 26.29 / 27.10 | 26.90 / 27.60 | 3.28 / 3.21 | 7.99 / 9.00 | 8,069 / 8,272 |
 
 All cold and warm top-100 rankings matched the independent scoped oracle. Warm repeats issued zero device reads. The solo default request took 9.80 s and issued 2,947 reads with no scan-bandwidth queue wait. The phase counters identify two distinct costs. Separating admission shortened the scan queue, but both candidate waves took longer to finish than either control. Keep the default admission policy. At this cap, 8,000 operations consume about 27 seconds of device budget. Reaching a five-second wave requires substantially fewer operations under the same cap. Both controls missed the historical 40-second tail threshold. This fixture isolates the storage and admission costs of executing the queries after database open.
+
+### Reproduce opening-query posting traversal without the server
+
+Each of the eight frozen opening queries reported 1,212 native leaf hits. The earlier broad storage fixture drew 64 leaves with replacement. Set `ANTFLY_BENCH_POSTING_PLANE=posting`, `ANTFLY_BENCH_POSTING_OPENING_EFFORT=1`, and `ANTFLY_BENCH_POSTING_CALLERS=1|8` on the standalone posting benchmark above. The synthetic opening case draws 1,212 distinct leaves from 2,624 per caller. The sparse control draws one. The captured-order option below also preserves the order and overlap between callers.
+
+Use `ANTFLY_BENCH_POSTING_VERIFICATION=fresh|fresh_demand|validated`. Each arm verifies zero resident file pages with mincore before first access. The fresh arm uses production bounded read-ahead while verifying checksums. Fresh demand performs the same verification with demand paging. The validated arm first reads and checks the exact request sequence, then evicts the file again while retaining the generation's verification state. The receipt reports preparation time and device I/O separately. All arms check the posting code against the requested leaf on cold and warm reads.
+
+| Local Linux fixture, 300 read IOPS | One caller, cold wave | Eight callers, cold wave | Device reads, one / eight |
+|---|---:|---:|---:|
+| Fresh | 4.10–4.21 s | 8.80–8.81 s | 1,246 / 2,643 |
+| Fresh demand | 17.70–17.82 s | 33.39–33.51 s | 5,328 / 10,034 |
+| Validated, then evicted | 4.20–4.29 s | 9.80 s | 1,276 / 2,955–2,961 |
+
+With fresh verification, both paging policies read identical bytes at each width (21,823,488 / 41,099,264). All immediate warm repeats issued zero device reads. The fresh sparse eight-caller wave issued 26 reads and completed in 101–108 ms. The retained solo DB search spent 4.27 s loading native leaves. These synthetic runs reproduce its traversal width and latency scale. They isolate the benefit of coalescing reads and show the cost of serving cold data even after integrity verification.
+
+For a private capture, enable `ANTFLY_BENCH_CAPTURE_SHORTLIST=1` on the untimed eight-query frozen DB diagnostic. Run `python3 scripts/bench/passage_posting_plan.py capture.log slots.json`, then mount the resulting plan and set `ANTFLY_BENCH_POSTING_OPENING_PLAN=/path/to/slots.json`. The extractor checks each ordered visit count against the cold query profile, requires eight successful cold and warm queries and rejects contradictory slot assignments. The small benchmark uses those slots in its generated directory. Actual payload sizes and physical addresses remain properties of the retained data.
