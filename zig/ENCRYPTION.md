@@ -1612,6 +1612,26 @@ this profile. Selecting `xchacha20-poly1305` changes subsequent WAL and
 manifest writes. Keep upgraded readers while any AES WAL, manifest
 edits or version 6 checkpoints remain in use or are retained for recovery.
 
+To require AES-256-GCM for a fresh managed directory, set
+`ANTFLY_LSM_REQUIRED_WAL_CIPHER=aes256-gcm` or supply
+`.required_wal_cipher = .aes256_gcm` in its managed options. The new
+directory binds the suite in its authenticated key envelope and its
+durable WAL protection marker. Future writable mounts enforce that suite
+with or without the original process setting. Rewrapping preserves the
+enrollment. Cross-owner physical checkpoint transfer inherits the source
+enrollment when the destination has no explicit requirement. Upgrade all
+readers before creating an enrolled directory because the envelope has a
+new payload length.
+
+With the process requirement set, an unenrolled directory can still be
+opened read-only. To cut over a live directory, restore into a fresh
+owner with the required suite, verify its rows and indexes, then switch
+writers. Keep the old directory and its historical keys available for
+the retention window. The selected cipher covers the formats driven by
+the directory WAL profile described above. The envelope's requirement
+records writer policy. A retained directory's cipher inventory still
+requires evidence from its actual files.
+
 For a local hex-key entry in a mounted keyring, set
 `"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and
 the AFSE records they seal. The local wrapper derives a one-time AES

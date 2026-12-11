@@ -59,12 +59,42 @@ fn verified(alloc: Allocator, managed: envelope.Managed, encoded: []const u8, ma
     if (!std.crypto.timing_safe.eql([64]u8, scope.runMarker(), marker)) return error.AuthenticationFailed;
 }
 
-pub fn configuredWalCipher(managed: envelope.Managed) !envelope.WalCipher {
-    if (managed.wal_cipher) |suite| return suite;
-    const value = @import("antfly_platform").env.getenvSlice("ANTFLY_LSM_WAL_CIPHER") orelse return .xchacha20_poly1305;
-    if (std.mem.eql(u8, value, "aes256-gcm")) return .aes256_gcm;
-    if (std.mem.eql(u8, value, "xchacha20-poly1305")) return .xchacha20_poly1305;
+fn environmentCipher(variable: [:0]const u8) !?envelope.WalCipher {
+    const value = @import("antfly_platform").env.getenvSlice(variable) orelse return null;
+    for (std.enums.values(envelope.WalCipher)) |suite| {
+        if (std.mem.eql(u8, value, suite.name())) return suite;
+    }
     return error.InvalidLsmWalCipher;
+}
+
+fn requiredCipher(managed: envelope.Managed) !?envelope.WalCipher {
+    const process = try environmentCipher("ANTFLY_LSM_REQUIRED_WAL_CIPHER") orelse return managed.required_wal_cipher;
+    if (managed.required_wal_cipher) |configured| if (configured != process) return error.LsmDirectoryWriteCipherMismatch;
+    return process;
+}
+
+pub fn createMaterial(managed: envelope.Managed, inherited: ?envelope.WalCipher) !envelope.Material {
+    const required = try requiredCipher(managed) orelse inherited;
+    var material = try envelope.Material.create(managed.io);
+    material.index_format = managed.index_format;
+    material.required_wal_cipher = required;
+    return material;
+}
+
+fn configuredCipher(managed: envelope.Managed) !?envelope.WalCipher {
+    return managed.wal_cipher orelse try environmentCipher("ANTFLY_LSM_WAL_CIPHER");
+}
+
+pub fn writeSuite(managed: envelope.Managed, pinned: ?envelope.WalCipher) !envelope.WalCipher {
+    if (try requiredCipher(managed)) |required| {
+        if (pinned != required) return error.LsmDirectoryWriteCipherMismatch;
+    }
+    const configured = try configuredCipher(managed);
+    if (pinned) |suite| {
+        if (configured) |requested| if (requested != suite) return error.LsmDirectoryWriteCipherMismatch;
+        return suite;
+    }
+    return configured orelse .xchacha20_poly1305;
 }
 
 pub fn mount(backend: anytype) !void {
@@ -81,7 +111,6 @@ pub fn mount(backend: anytype) !void {
         }
     };
     if (backend.options.wal_protection != null) return error.LsmProtectionModeMismatch;
-    const write_suite = try configuredWalCipher(managed);
     if (!storage.vtable.direct_immutable_mapping or storage.vtable.map_fresh_immutable_artifact == null)
         return error.MappedArtifactUnsupported;
 
@@ -94,12 +123,14 @@ pub fn mount(backend: anytype) !void {
         if (backend.options.backend.read_only or !backend.options.backend.create_if_missing) return error.LsmDirectoryKeyMissing;
         std.debug.assert(backend.root_writer_registered);
         try requireFreshRoot(storage, a, root);
-        var created = try envelope.Material.create(managed.io);
-        created.index_format = managed.index_format;
-        break :blk created;
+        break :blk try createMaterial(managed, null);
     };
     defer material.deinit();
 
+    const write_suite = if (backend.options.backend.read_only)
+        material.required_wal_cipher orelse try configuredCipher(managed) orelse .xchacha20_poly1305
+    else
+        try writeSuite(managed, material.required_wal_cipher);
     const scope = try a.create(Protection);
     errdefer a.destroy(scope);
     scope.* = .initForManaged(managed.io, &material);

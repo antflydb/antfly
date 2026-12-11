@@ -117,7 +117,7 @@ fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const m
 pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: keys.Managed, output: Dir, destination_key: keys.Managed, cancellation: Cancellation) !void {
     try cancellation.check();
     if (std.mem.eql(u8, source_key.owner, destination_key.owner)) return error.LsmSplitRequiresDistinctStore;
-    const suite = try @import("../lsm_backend/managed_directory.zig").configuredWalCipher(destination_key);
+    const managed_directory = @import("../lsm_backend/managed_directory.zig");
     var entries = output.iterate();
     if (try entries.next(io) != null) return error.InvalidNativeCheckpointDestination;
     try checkSourceLayout(io, source);
@@ -134,9 +134,9 @@ pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: keys.
     }
     if (parsed.obsolete_paths.len != 0 or parsed.next_run_id == 0) return error.InvalidNativeCheckpoint;
 
-    var next = try keys.Material.create(destination_key.io);
+    var next = try managed_directory.createMaterial(destination_key, current.required_wal_cipher);
     defer next.deinit();
-    next.index_format = destination_key.index_format;
+    const suite = try managed_directory.writeSuite(destination_key, next.required_wal_cipher);
     if (std.crypto.timing_safe.eql([32]u8, next.key, current.key) or std.mem.eql(u8, &next.store_id, &current.store_id)) return error.InvalidNativeCheckpointDestination;
     const wrapped = try next.wrap(a, destination_key.io, destination_key);
     defer a.free(wrapped);

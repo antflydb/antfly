@@ -105460,7 +105460,7 @@ test "db republish managed primary preserves pending intents versions and opaque
     defer a.free(new_path);
     var old_ring = Keyring{ .alloc = a, .io = io, .path = old_path };
     var new_ring = Keyring{ .alloc = a, .io = io, .path = new_path };
-    const old: lsm_backend_mod.DirectoryKey = .{ .io = io, .owner = "shard-A", .provider = old_ring.provider() };
+    const old: lsm_backend_mod.DirectoryKey = .{ .io = io, .owner = "shard-A", .provider = old_ring.provider(), .required_wal_cipher = .aes256_gcm };
     const new: lsm_backend_mod.DirectoryKey = .{ .io = io, .owner = "shard-B", .provider = new_ring.provider() };
     var options = OpenOptions{ .start_optional_runtimes = false, .start_index_workers = false };
     options.primary_backend.lsm.directory_key = old;
@@ -105503,6 +105503,10 @@ test "db republish managed primary preserves pending intents versions and opaque
         try std.testing.expectError(error.InvalidNativeCheckpoint, native_backup.republishManagedPrimary(a, io, root, old, failed, new, .none));
     }
     try std.testing.expectError(error.LsmSplitRequiresDistinctStore, native_backup.republishManagedPrimary(a, io, sealed, old, failed, old, .none));
+    var conflicting = new;
+    conflicting.wal_cipher = .xchacha20_poly1305;
+    try std.testing.expectError(error.LsmDirectoryWriteCipherMismatch, native_backup.republishManagedPrimary(a, io, sealed, old, failed, conflicting, .none));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "failed", .{}));
     try native_backup.republishManagedPrimary(a, io, sealed, old, dest, new, .none);
     try std.testing.expectError(error.PathAlreadyExists, native_backup.republishManagedPrimary(a, io, sealed, old, dest, new, .none));
 
@@ -105558,6 +105562,9 @@ test "db republish managed primary preserves pending intents versions and opaque
     options.primary_backend.lsm.directory_key = new;
     var copy = try DB.open(a, dest, options);
     defer copy.close();
+    const protection = copy.core.primary_store_owner.lsmBackend().?.options.wal_protection.?;
+    try std.testing.expectEqual(.aes256_gcm, protection.required_write_suite.?);
+    try std.testing.expectEqual(.aes_256_gcm, protection.runs.?.write_suite);
     try std.testing.expect(try copy.orderedMutationAlreadyApplied(receipt));
     try std.testing.expectEqual(@as(u64, 97), try copy.replicationAppliedSequence());
     try std.testing.expectEqual(deleted_version, try copy.getTimestamp(a, "gone"));

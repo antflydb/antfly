@@ -15,6 +15,7 @@
 
 //! The AFSE ciphertext contains the 16-byte store ID followed by the
 //! 32-byte directory data key. Indexed owners append a format byte.
+//! A pinned writer appends the format byte and its two-byte cipher suite.
 //! The authenticated owner survives path moves.
 //! A wrapping-key change only requires replacing this small file.
 const std = @import("std");
@@ -24,8 +25,9 @@ const contract = @import("secret_contract.zig");
 pub const basename = "directory.key";
 const scope = "antfly/directory-primary-key/v1";
 const payload_bytes = 16 + @sizeOf(record.DataKey);
+const pinned_payload_bytes = payload_bytes + 1 + @sizeOf(u16);
 pub const max_envelope_bytes = record.header_bytes + scope.len + 2 * contract.max_identity_bytes +
-    record.max_wrapped_key_bytes + payload_bytes + 1 + std.crypto.aead.chacha_poly.XChaCha20Poly1305.tag_length;
+    record.max_wrapped_key_bytes + pinned_payload_bytes + std.crypto.aead.chacha_poly.XChaCha20Poly1305.tag_length;
 
 /// Cumulative formats authenticated in the owner envelope. The primary-only
 /// format omits the byte. Each later value adds one durable index format.
@@ -51,6 +53,13 @@ pub const IndexFormat = enum(u8) {
 pub const WalCipher = enum(u16) {
     xchacha20_poly1305 = 2,
     aes256_gcm = 3,
+
+    pub fn name(self: WalCipher) []const u8 {
+        return switch (self) {
+            .xchacha20_poly1305 => "xchacha20-poly1305",
+            .aes256_gcm => "aes256-gcm",
+        };
+    }
 };
 
 pub const Managed = struct {
@@ -65,6 +74,8 @@ pub const Managed = struct {
     minimum_index_format: IndexFormat = .primary,
     /// Policy for new records. Existing records identify their own suite.
     wal_cipher: ?WalCipher = null,
+    /// Exact suite required on writable mounts and stored in fresh envelopes.
+    required_wal_cipher: ?WalCipher = null,
 
     fn identity(self: Managed) record.Identity {
         return .{ .scope = scope, .key = self.owner, .revision = 1 };
@@ -75,6 +86,7 @@ pub const Material = struct {
     key: record.DataKey,
     store_id: [16]u8,
     index_format: IndexFormat = .primary,
+    required_wal_cipher: ?WalCipher = null,
 
     pub fn create(io: std.Io) !Material {
         var material: Material = .{ .key = undefined, .store_id = undefined };
@@ -90,28 +102,37 @@ pub const Material = struct {
 
     pub fn wrap(self: *const Material, alloc: std.mem.Allocator, io: std.Io, managed: Managed) ![]u8 {
         if (!self.index_format.includes(managed.minimum_index_format)) return error.LsmDirectoryIndexProtectionRequired;
-        var payload: [payload_bytes + 1]u8 = undefined;
+        var payload: [pinned_payload_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &payload);
         @memcpy(payload[0..16], &self.store_id);
         @memcpy(payload[16..payload_bytes], &self.key);
         payload[payload_bytes] = @backingInt(self.index_format);
-        return record.seal(alloc, io, managed.provider, managed.identity(), payload[0 .. payload_bytes + @as(usize, @intFromBool(self.index_format != .primary))]);
+        const len = if (self.required_wal_cipher) |suite| pinned: {
+            std.mem.writeInt(u16, payload[payload_bytes + 1 ..][0..2], @backingInt(suite), .little);
+            break :pinned pinned_payload_bytes;
+        } else payload_bytes + @as(usize, @intFromBool(self.index_format != .primary));
+        return record.seal(alloc, io, managed.provider, managed.identity(), payload[0..len]);
     }
 };
 
 pub fn open(alloc: std.mem.Allocator, managed: Managed, encoded: []const u8) !Material {
     if (encoded.len > max_envelope_bytes) return error.CorruptInput;
     const view = try record.decode(encoded);
-    if (view.ciphertext.len != payload_bytes and view.ciphertext.len != payload_bytes + 1) return error.CorruptInput;
+    if (view.ciphertext.len != payload_bytes and view.ciphertext.len != payload_bytes + 1 and
+        view.ciphertext.len != pinned_payload_bytes) return error.CorruptInput;
     var payload = try record.open(alloc, managed.provider, managed.identity(), encoded);
     defer payload.deinit(alloc);
     const format: IndexFormat = if (payload.bytes.len == payload_bytes) .primary else blk: {
         const encoded_format = std.enums.fromInt(IndexFormat, payload.bytes[payload_bytes]) orelse return error.CorruptInput;
-        if (encoded_format == .primary) return error.CorruptInput;
+        if (encoded_format == .primary and payload.bytes.len != pinned_payload_bytes) return error.CorruptInput;
         break :blk encoded_format;
     };
     if (!format.includes(managed.minimum_index_format)) return error.LsmDirectoryIndexProtectionRequired;
-    return .{ .index_format = format, .store_id = payload.bytes[0..16].*, .key = payload.bytes[16..][0..32].* };
+    const required: ?WalCipher = if (payload.bytes.len == pinned_payload_bytes)
+        std.enums.fromInt(WalCipher, std.mem.readInt(u16, payload.bytes[payload_bytes + 1 ..][0..2], .little)) orelse return error.CorruptInput
+    else
+        null;
+    return .{ .index_format = format, .required_wal_cipher = required, .store_id = payload.bytes[0..16].*, .key = payload.bytes[16..][0..32].* };
 }
 
 /// Describe the exact retained envelope after authenticating its material
@@ -129,6 +150,7 @@ pub fn verifyRetainedEnvelopeJson(alloc: std.mem.Allocator, managed: Managed, en
         .store_id = std.fmt.bytesToHex(material.store_id, .lower)[0..],
         .wrapping_key_id = view.key_id,
         .index_format = @tagName(material.index_format),
+        .required_wal_cipher = if (material.required_wal_cipher) |suite| suite.name() else null,
     }, .{});
 }
 
@@ -233,6 +255,15 @@ test "managed directory key binds the owner and preserves store identity across 
     try std.testing.expectEqualSlices(u8, &material.store_id, &restored.store_id);
     try std.testing.expectEqualSlices(u8, &material.key, &restored.key);
     try std.testing.expectError(error.Unavailable, open(alloc, old, rotated));
+    current.required_wal_cipher = .aes256_gcm;
+    const pinned = try current.wrap(alloc, io, new);
+    defer alloc.free(pinned);
+    var reopened = try open(alloc, new, pinned);
+    defer reopened.deinit();
+    try std.testing.expectEqual(IndexFormat.primary, reopened.index_format);
+    try std.testing.expectEqual(WalCipher.aes256_gcm, reopened.required_wal_cipher.?);
+    try std.testing.expectEqual(current.store_id, reopened.store_id);
+    try std.testing.expectEqual(current.key, reopened.key);
     const invalid = try record.seal(alloc, io, old.provider, old.identity(), "short");
     defer alloc.free(invalid);
     try std.testing.expectError(error.CorruptInput, open(alloc, old, invalid));

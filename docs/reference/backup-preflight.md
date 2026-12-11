@@ -239,10 +239,10 @@ each recovered managed table. This option can run on its own or with
 uses a listed cipher. The report includes the matching ciphers even when
 a wrapping key also matches. Older Lite inspectors and managed SDKs that
 omit the cipher return exit 2 in a cipher audit. Directory key envelopes
-also return exit 2. A directory
-can contain WAL records written under different suites after a restart.
-The current writer policy therefore cannot certify the historical contents
-of a retained directory.
+also return exit 2. The envelope verifier reports `required_wal_cipher`
+when the directory enrolled an exact writer suite. A directory can contain
+WAL records written under different suites after a restart. Establish the
+historical contents of a retained directory from its files.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before

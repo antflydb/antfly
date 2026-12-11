@@ -1349,6 +1349,8 @@ pub const Detail = enum(c_int) {
     lite_write_cipher_policy_mismatch = 1257,
     backup_write_cipher_policy_mismatch = 1258,
     remote_unavailable = 1259,
+    invalid_lsm_wal_cipher = 1260,
+    lsm_directory_write_cipher_mismatch = 1261,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2410,6 +2412,8 @@ pub fn statusFromError(err: anyerror) Status {
         error.LiteWriteCipherPolicyMismatch => status(.invalid_argument, .lite_write_cipher_policy_mismatch),
         error.BackupWriteCipherPolicyMismatch => status(.unavailable, .backup_write_cipher_policy_mismatch),
         error.RemoteUnavailable => status(.unavailable, .remote_unavailable),
+        error.InvalidLsmWalCipher => status(.invalid_argument, .invalid_lsm_wal_cipher),
+        error.LsmDirectoryWriteCipherMismatch => status(.invalid_argument, .lsm_directory_write_cipher_mismatch),
         error.RestoreJobCapacityExceeded => status(.unavailable, .restore_job_capacity_exceeded),
         error.RestoreJobRecordTooLarge => status(.invalid_argument, .restore_job_record_too_large),
         error.TooManyRestoreTables => status(.invalid_argument, .too_many_restore_tables),
@@ -3701,6 +3705,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .lite_write_cipher_policy_mismatch => "LiteWriteCipherPolicyMismatch",
         .backup_write_cipher_policy_mismatch => "BackupWriteCipherPolicyMismatch",
         .remote_unavailable => "RemoteUnavailable",
+        .invalid_lsm_wal_cipher => "InvalidLsmWalCipher",
+        .lsm_directory_write_cipher_mismatch => "LsmDirectoryWriteCipherMismatch",
         .restore_job_capacity_exceeded => "RestoreJobCapacityExceeded",
         .restore_job_record_too_large => "RestoreJobRecordTooLarge",
         .too_many_restore_tables => "TooManyRestoreTables",

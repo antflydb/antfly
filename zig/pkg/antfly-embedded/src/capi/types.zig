@@ -447,6 +447,8 @@ fn classifyError(err: anyerror) ErrorCode {
         error.LiteFileKeyRequired,
         error.InvalidLiteWriteCipherPolicy,
         error.LiteWriteCipherPolicyMismatch,
+        error.InvalidLsmWalCipher,
+        error.LsmDirectoryWriteCipherMismatch,
         error.UnexpectedFileKeyring,
         error.InvalidLiteFileCredentials,
         error.InvalidDirectoryCredentials,

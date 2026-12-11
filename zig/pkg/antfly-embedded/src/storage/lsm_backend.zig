@@ -11927,6 +11927,76 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings(marker, try read.get(.{}, "protected-doc"));
         }
 
+        test "managed directory cipher pin survives cold reopen and rejects legacy writer enrollment" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const Keyring = @import("../common/secret_keyring.zig").Keyring;
+            const keys = @import("../common/directory_key.zig");
+            try tmp.dir.writeFile(io, .{ .sub_path = "ring.json", .data =
+                \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+            });
+            const ring_path = try tmp.dir.realPathFileAlloc(io, "ring.json", a);
+            defer a.free(ring_path);
+            var ring = Keyring{ .alloc = a, .io = io, .path = ring_path };
+            try tmp.dir.createDirPath(io, "pinned");
+            try tmp.dir.createDirPath(io, "historical");
+            const pinned = try tmp.dir.realPathFileAlloc(io, "pinned", a);
+            defer a.free(pinned);
+            const historical = try tmp.dir.realPathFileAlloc(io, "historical", a);
+            defer a.free(historical);
+            const managed: keys.Managed = .{ .io = io, .provider = ring.provider(), .owner = "pinned-owner" };
+            var enrollment = managed;
+            enrollment.required_wal_cipher = .aes256_gcm;
+            {
+                var db = try Backend.open(a, pinned, .{ .directory_key = enrollment });
+                defer db.abandonAfterCrash();
+                var txn = try db.beginWrite();
+                defer txn.abort();
+                try txn.put(.{}, "key", "value");
+                try txn.commit();
+            }
+            {
+                var db = try Backend.open(a, pinned, .{ .directory_key = managed });
+                defer db.close();
+                try std.testing.expectEqual(.aes256_gcm, db.options.wal_protection.?.write_suite);
+                try std.testing.expectEqual(.aes_256_gcm, db.options.wal_protection.?.runs.?.write_suite);
+                try db.rewrapDirectoryKey(ring.provider());
+                var material = try keys.open(a, managed, db.directory_key_envelope.?);
+                defer material.deinit();
+                try std.testing.expectEqual(keys.WalCipher.aes256_gcm, material.required_wal_cipher.?);
+            }
+            var conflicting = managed;
+            conflicting.wal_cipher = .xchacha20_poly1305;
+            try std.testing.expectError(error.LsmDirectoryWriteCipherMismatch, Backend.open(a, pinned, .{ .directory_key = conflicting }));
+            {
+                var db = try Backend.open(a, pinned, .{
+                    .directory_key = conflicting,
+                    .backend = .{ .create_if_missing = false, .read_only = true },
+                });
+                defer db.close();
+                var txn = try db.beginRead();
+                defer txn.abort();
+                try std.testing.expectEqualStrings("value", try txn.get(.{}, "key"));
+            }
+            const envelope_path = "pinned/" ++ keys.basename;
+            const sealed = try tmp.dir.readFileAlloc(io, envelope_path, a, .limited(keys.max_envelope_bytes));
+            defer a.free(sealed);
+            var unpinned = try keys.open(a, managed, sealed);
+            defer unpinned.deinit();
+            unpinned.required_wal_cipher = null;
+            const downgraded = try unpinned.wrap(a, io, managed);
+            defer a.free(downgraded);
+            try tmp.dir.writeFile(io, .{ .sub_path = envelope_path, .data = downgraded });
+            try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, pinned, .{ .directory_key = managed }));
+            {
+                var old = try Backend.open(a, historical, .{ .directory_key = managed });
+                old.close();
+            }
+            try std.testing.expectError(error.LsmDirectoryWriteCipherMismatch, Backend.open(a, historical, .{ .directory_key = enrollment }));
+        }
+
         test "managed directory key enrollment reopens after crash and rotates only the envelope" {
             const a = std.testing.allocator;
             const io = std.testing.io;

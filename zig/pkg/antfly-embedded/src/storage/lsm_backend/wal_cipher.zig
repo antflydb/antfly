@@ -32,6 +32,7 @@ pub const Lane = enum(u8) { main, changefeed };
 pub const Protection = struct {
     managed: bool = false,
     write_suite: Suite = .xchacha20_poly1305,
+    required_write_suite: ?Suite = null,
     index_format: @import("../../common/directory_key.zig").IndexFormat = .primary,
     runs: ?@import("run_cipher.zig").Protection = null,
     io: std.Io,
@@ -65,13 +66,15 @@ pub const Protection = struct {
         var scope = initForDirectory(io, &material.key, material.store_id);
         scope.managed = true;
         scope.index_format = material.index_format;
+        scope.required_write_suite = material.required_wal_cipher;
+        if (scope.required_write_suite) |suite| scope.setWriteSuite(suite);
         return scope;
     }
 
     pub fn setWriteSuite(self: *Protection, suite: Suite) void {
-        self.write_suite = suite;
+        self.write_suite = self.required_write_suite orelse suite;
         if (self.runs) |*runs| {
-            runs.write_suite = if (suite == .aes256_gcm) .aes_256_gcm else @import("run_cipher.zig").default_suite;
+            runs.write_suite = if (self.write_suite == .aes256_gcm) .aes_256_gcm else @import("run_cipher.zig").default_suite;
         }
     }
 
@@ -79,6 +82,7 @@ pub const Protection = struct {
         var key = self.controlTag(purpose, name);
         defer std.crypto.secureZero(u8, &key);
         var derived = initForDirectory(self.io, &key, self.scope_id);
+        derived.required_write_suite = self.required_write_suite;
         derived.setWriteSuite(self.write_suite);
         return derived;
     }
@@ -106,6 +110,12 @@ pub const Protection = struct {
     fn directoryMarker(self: *const Protection, comptime label: []const u8, comptime mode: []const u8) [64]u8 {
         var result: [64]u8 = undefined;
         result[0..32].* = self.controlTag(label, mode);
+        if (self.required_write_suite) |suite| {
+            var binding: [34]u8 = undefined;
+            binding[0..32].* = result[0..32].*;
+            std.mem.writeInt(u16, binding[32..34], @backingInt(suite), .little);
+            result[0..32].* = self.controlTag("antfly/directory/required-write-suite/v1", &binding);
+        }
         result[32..].* = self.controlTag("antfly/directory-wal/required-run-key/v1", &self.runs.?.key);
         return result;
     }
