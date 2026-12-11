@@ -161,6 +161,14 @@ def db_wave(path, plan, width, *, warm=False):
     if len(evictions) != 1 or int(evictions[0]) <= 0:
         raise ValueError(f"{path}: missing verified eviction")
 
+    primary = [line for line in lines if line.startswith("passage_primary_eviction ")]
+    primary_pages = None
+    if primary:
+        match = re.fullmatch(r"passage_primary_eviction pages=(\d+)", primary[0])
+        if len(primary) != 1 or not match or not 0 < int(match[1]) <= int(evictions[0]):
+            raise ValueError(f"{path}: invalid primary eviction receipt")
+        primary_pages = int(match[1])
+
     def records(*tags):
         result = []
         for line in lines:
@@ -266,6 +274,7 @@ def db_wave(path, plan, width, *, warm=False):
             physical_reads=reads,
             physical_bytes=size,
             peak_rss_kib=peak,
+            primary_pages_evicted_by_fixture=primary_pages,
             max_dispatch_lateness_s=max_lateness,
         ),
     )
@@ -305,6 +314,7 @@ def compare(
         raise ValueError("need at least two independent cold starts per revision")
     canonical = None
     profile_mix = None
+    fixture_evicts_primary = None
     schedule = None
     groups = []
     for paths in (control, candidate):
@@ -315,10 +325,17 @@ def compare(
             ids, elapsed, metrics = sample(path)
             if canonical is None:
                 canonical = ids
+                fixture_evicts_primary = (
+                    metrics.get("primary_pages_evicted_by_fixture") is not None
+                )
                 profile_mix = metrics.get("profiled_ordinals")
                 schedule = metrics.get("arrival_offsets_s")
             elif ids != canonical:
                 raise ValueError("cold waves used different frozen queries")
+            if (
+                metrics.get("primary_pages_evicted_by_fixture") is not None
+            ) != fixture_evicts_primary:
+                raise ValueError("cold waves used different primary eviction coverage")
             if metrics.get("profiled_ordinals") != profile_mix:
                 raise ValueError("cold waves used different profile mixes")
             if metrics.get("arrival_offsets_s") != schedule:
