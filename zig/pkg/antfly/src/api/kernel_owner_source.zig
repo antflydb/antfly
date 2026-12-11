@@ -402,7 +402,7 @@ test "query joins cold owner recovery and reads its acknowledged document before
         fn pause(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.entered.set(std.testing.io);
-            self.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch self.expired.store(true, .release);
+            self.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } }) catch self.expired.store(true, .release);
         }
     };
     var f: Fixture = .{};
@@ -456,6 +456,16 @@ test "query joins cold owner recovery and reads its acknowledged document before
     try probe.check("", false);
     try std.testing.expect(f.proof_calls >= 6);
     try std.testing.expectEqual(@as(usize, 0), try Fixture.reportedGroups(&cache));
+    // The retained start served the document once before both read modes
+    // failed about five seconds later. Keep dense open paused across that window.
+    const probe_until = platform_time.monotonicNs() + 6 * std.time.ns_per_s;
+    while (platform_time.monotonicNs() < probe_until) {
+        try std.Io.sleep(io, .fromMilliseconds(500), .awake);
+        try probe.check("", false);
+        try probe.check("?consistency=stale", false);
+        try std.testing.expectEqual(@as(usize, 0), try Fixture.reportedGroups(&cache));
+        try std.testing.expect(!f.expired.load(.acquire));
+    }
     f.proof_available = false;
     const previous_calls = f.proof_calls;
     try probe.check("", true);
