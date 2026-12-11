@@ -4135,12 +4135,17 @@ pub const Opened = struct {
     }
 
     fn adviseColdExactReads(self: *const Opened, requests: []const ExactReadRequest) void {
+        const manager = self.resource_manager orelse return;
+        if (manager.dense_exact_mapped) self.adviseMappedFloat32Reads(requests);
+    }
+
+    fn adviseMappedFloat32Reads(self: *const Opened, requests: anytype) void {
         if (comptime builtin.os.tag != .linux) return;
         const page_size = std.heap.pageSize();
         var pending: ?ExactAdviceExtent = null;
         defer if (pending) |extent| extent.submit();
         for (requests) |*request| {
-            if (!self.exactMappedEnabled(request.located)) continue;
+            if (request.located != .block or request.located.block.location.encoding != .float32) continue;
             const block = request.located.block;
             const owner = block.owner orelse self;
             _ = owner.readerForLocated(block.reader_index, block.reader_generation, block.reader_shard_id) catch continue;
@@ -8430,6 +8435,7 @@ test "retained split matrix native lookup benchmark" {
     var source = try Store.openReadOnlyWithBlocks(alloc, disk.storage(), source_path);
     defer source.deinit();
     refs.external_payloads = &source;
+    const prefetch = std.c.getenv("ANTFLY_BENCH_SPLIT_PREFETCH") != null;
     const sparse_payload = std.c.getenv("ANTFLY_BENCH_SPLIT_RANDOM_PAYLOAD") != null;
     const Directory = @import("source_location_directory.zig").Directory;
     const hinted = std.c.getenv("ANTFLY_BENCH_SPLIT_SOURCE_DIRECTORY") != null;
@@ -8459,7 +8465,7 @@ test "retained split matrix native lookup benchmark" {
         std.debug.print("split_membership admission_ns={d} bytes={d}\n", .{ readWindowClock({}) - started, filter.bytes() });
     } else if (membership_mode.len != 0 and !cold_build) return error.InvalidMembershipMode;
     const require_control = std.c.getenv("ANTFLY_BENCH_SPLIT_REQUIRE_SLOW_CONTROL") != null;
-    if (require_control and (hinted or sparse_payload or membership_mode.len != 0)) return error.ExpectedUnoptimizedControl;
+    if (require_control and (prefetch or hinted or sparse_payload or membership_mode.len != 0)) return error.ExpectedUnoptimizedControl;
     var waves: [2]bench.SplitWave = undefined;
     var pages: usize = 0;
     for ([_]*Opened{ &refs, &source }) |opened| {
@@ -8514,7 +8520,11 @@ test "retained split matrix native lookup benchmark" {
                 const loading = readWindowClock({});
                 location_ns += loading - locating;
                 refs.orderPayloadReadsByLocation(Located, reads[0..count]);
-                for (reads[0..count]) |r| {
+                for (reads[0..count], 0..) |r, read_index| {
+                    // Use the same 16-request lookahead as cold exact reranking.
+                    // The matrix path already reads through these pinned mappings.
+                    if (prefetch and read_index % 16 == 0)
+                        refs.adviseMappedFloat32Reads(reads[read_index..][0..@min(16, count - read_index)]);
                     const value = try refs.viewExact(r.located);
                     if (value.dims != 768) return error.InvalidVectorDimensions;
                     const v = try value.decodeExactInto(&matrix[r.slot]);
@@ -8534,7 +8544,7 @@ test "retained split matrix native lookup benchmark" {
             _ = try std.fmt.hexToBytes(&expected, row.sha256);
             try std.testing.expectEqualSlices(u8, &expected, &actual);
         }
-        std.debug.print("retained_split source_directory={} random_payload={} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ hinted, sparse_payload, wave, pages, rows.len, elapsed, location_ns, payload_ns });
+        std.debug.print("retained_split source_directory={} random_payload={} prefetch={} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ hinted, sparse_payload, prefetch, wave, pages, rows.len, elapsed, location_ns, payload_ns });
         if (before) |first| {
             const last = after orelse return error.MissingBenchmarkDevice;
             waves[wave] = .{ .ns = elapsed, .io = .{ .reads = last.reads - first.reads, .bytes = last.bytes - first.bytes } };
