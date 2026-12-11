@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+const std = @import("std");
 const bert_arch = @import("../architectures/bert.zig");
 const gguf_mod = @import("../gguf/root.zig");
 const clap_config = @import("../models/clap.zig");
@@ -46,6 +47,10 @@ pub const ModelConfig = union(enum) {
 pub const WhisperRequest = struct {
     id: u32,
     cache: whisper_arch.DecodeCache,
+    allocator: std.mem.Allocator,
+    /// `DictionaryBias.sequences`, owned; empty for none.
+    dictionary: []const i32 = &.{},
+    dictionary_state: whisper_config.DictionaryBias.State = .{},
 };
 
 pub const Model = struct {
@@ -85,7 +90,10 @@ pub const Runtime = struct {
         if (handle == 0 or handle > max_models) return;
         if (self.models[handle - 1]) |*model| {
             var cb = model.compute.computeBackend();
-            if (model.whisper_request) |*request| request.cache.deinit(&cb);
+            if (model.whisper_request) |*request| {
+                request.cache.deinit(&cb);
+                request.allocator.free(request.dictionary);
+            }
             cb.deinit();
             self.models[handle - 1] = null;
         }

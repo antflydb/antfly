@@ -40,6 +40,8 @@ pub const Options = struct {
     /// Text presented to the decoder as preceding context for every window:
     /// names and terms the recognizer should prefer.
     initial_prompt: ?[]const u8 = null,
+    /// Names to prefer in every window. Applied when the transcriber supports it.
+    dictionary_bias: ?transcription.DictionaryBias = null,
     /// Also condition each window on the text decoded from the previous one,
     /// which keeps casing, punctuation, and phrasing consistent across cuts.
     condition_on_previous: bool = true,
@@ -250,6 +252,7 @@ fn transcribeLongObserved(
     var unresolved = false;
     var output_tokens: usize = 0;
 
+    transcription.applyDictionaryBias(transcriber, options.dictionary_bias);
     const initial_tokens: []i32 = if (options.initial_prompt) |prompt|
         try transcriber.encodePromptText(allocator, prompt)
     else

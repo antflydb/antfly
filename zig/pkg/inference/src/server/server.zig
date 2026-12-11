@@ -26555,10 +26555,6 @@ pub const Node = struct {
 
     fn dictationOptionsResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         return switch (err) {
-            error.DictionaryTooLarge => ctx.status(400).json(.{
-                .@"error" = "INVALID_REQUEST",
-                .message = "dictionary exceeds the maximum number of entries",
-            }),
             error.InvalidDictionaryEntry => ctx.status(400).json(.{
                 .@"error" = "INVALID_REQUEST",
                 .message = "dictionary entries must be single non-empty lines of at most 128 bytes",
@@ -26666,25 +26662,14 @@ pub const Node = struct {
         return std.fmt.allocPrint(allocator, "dictation-cleanup-{x:0>16}", .{hasher.final()});
     }
 
-    /// The recognizer's preceding-context text: an explicit prompt, else the
-    /// dictionary entries joined. Caller frees the result.
-    fn resolveTranscriptPrompt(
-        allocator: std.mem.Allocator,
-        explicit: ?[]const u8,
-        dictionary: ?[]const []const u8,
-    ) !?[]u8 {
-        if (explicit) |prompt| {
-            const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
-            return if (trimmed.len == 0) null else try allocator.dupe(u8, trimmed);
-        }
+    /// The dictionary biases the decoder; a transcript prompt, if any, still conditions it.
+    fn prepareTranscriptDictionary(pipeline: *transcription_mod.TranscriptionPipeline, dictionary: ?[]const []const u8) !?transcription_mod.DictionaryBias {
         const entries = dictionary orelse return null;
-        if (entries.len == 0) return null;
-        const joined = try std.mem.join(allocator, ", ", entries);
-        if (joined.len > max_transcript_prompt_bytes) {
-            defer allocator.free(joined);
-            return try allocator.dupe(u8, joined[0..max_transcript_prompt_bytes]);
-        }
-        return joined;
+        return try pipeline.buildDictionaryBias(entries[0..@min(entries.len, dictation_mod.max_dictionary_entries)]);
+    }
+
+    fn transcriptDictionaryCount(value: ?usize) ?i64 {
+        return if (value) |count| @intCast(count) else null;
     }
 
     pub fn dictate(self: *Node, ctx: *httpx.Context) !httpx.Response {
@@ -26740,8 +26725,6 @@ pub const Node = struct {
         if (body.transcript_prompt) |prompt| if (prompt.len > max_transcript_prompt_bytes) {
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "transcript_prompt exceeds the maximum length" });
         };
-        const transcript_prompt = try resolveTranscriptPrompt(ctx.allocator, body.transcript_prompt, body.dictionary);
-        defer if (transcript_prompt) |prompt| ctx.allocator.free(prompt);
         var vad_config = vad_mod.Config{};
         if (body.vad) |requested| applyVadTuning(&vad_config, requested) catch
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "invalid vad configuration" });
@@ -26826,6 +26809,7 @@ pub const Node = struct {
         };
         defer ctx.allocator.free(pcm);
 
+        var dictionary_entries_used: ?usize = if (body.dictionary != null) 0 else null;
         var transcript: long_transcription.Result = blk: {
             var whisper = WhisperRuntime{ .node = self, .allocator = ctx.allocator };
             defer whisper.deinit();
@@ -26841,12 +26825,20 @@ pub const Node = struct {
             ) catch |err| return whisperRuntimeFailureResponse(ctx, stage, err);
             var pipeline = whisper.pipeline(body.language, audio_admission.max_decode_working_bytes, execution_control, body.timestamps orelse true, audioContextFromRequest(body.audio_context, .full)) catch |err|
                 return whisperRuntimeFailureResponse(ctx, .language, err);
+            const dictionary = try prepareTranscriptDictionary(&pipeline, body.dictionary);
+            defer if (dictionary) |selection| ctx.allocator.free(selection.sequences);
+            if (dictionary) |selection| dictionary_entries_used = selection.entries_used;
             break :blk long_transcription.transcribeLong(
                 ctx.allocator,
                 &pipeline,
                 pcm,
                 audio_mod.WHISPER_SAMPLE_RATE,
-                .{ .initial_prompt = transcript_prompt, .vad = vad_config, .control = execution_control },
+                .{
+                    .initial_prompt = body.transcript_prompt,
+                    .dictionary_bias = dictionary,
+                    .vad = vad_config,
+                    .control = execution_control,
+                },
             ) catch |err| switch (err) {
                 error.UnsupportedAudioFormat => return unsupportedAudioResponse(ctx, "unsupported audio input"),
                 error.OutOfMemory => return err,
@@ -26871,6 +26863,7 @@ pub const Node = struct {
             .text = transcript.text,
             .language = transcript.language,
             .duration_ms = @intCast(transcript.duration_ms),
+            .dictionary_entries_used = transcriptDictionaryCount(if (transcript.silent and dictionary_entries_used != null) 0 else dictionary_entries_used),
             .segments = api_segments.segments,
         };
 
@@ -27205,6 +27198,7 @@ pub const Node = struct {
             .language = snapshot.language,
             .created = snapshot.created,
             .expires_at = snapshot.expires_at,
+            .dictionary_entries_used = transcriptDictionaryCount(snapshot.dictionary_entries_used),
             .buffered_ms = @intCast(snapshot.stats.buffered_ms),
             .total_ms = @intCast(snapshot.stats.total_ms),
             .finals = @intCast(snapshot.stats.finals),
@@ -27256,10 +27250,10 @@ pub const Node = struct {
         if (body.transcript_prompt) |prompt| if (prompt.len > max_transcript_prompt_bytes) {
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "transcript_prompt exceeds the maximum length" });
         };
-        const transcript_prompt = try resolveTranscriptPrompt(ctx.allocator, body.transcript_prompt, body.dictionary);
-        defer if (transcript_prompt) |prompt| ctx.allocator.free(prompt);
         var streaming_with_prompt = streaming_config;
-        streaming_with_prompt.initial_prompt = transcript_prompt;
+        streaming_with_prompt.initial_prompt = body.transcript_prompt;
+        var dictionary: ?transcription_mod.DictionaryBias = null;
+        defer if (dictionary) |selection| ctx.allocator.free(selection.sequences);
 
         const admission_units = self.estimateHttpRequestAdmissionUnits(ctx);
         if (try self.acquireSlotUnits(ctx, admission_units)) |resp| return resp;
@@ -27277,7 +27271,13 @@ pub const Node = struct {
             var stage: WhisperRuntimeStage = .resolve;
             self.acquireWhisperRuntime(&whisper, ctx.io, model_name, null, 0, execution_control, &stage) catch |err|
                 return whisperRuntimeFailureResponse(ctx, stage, err);
-            whisper.validateLanguage(body.language) catch |err| return whisperRuntimeFailureResponse(ctx, .language, err);
+            if (body.dictionary != null) {
+                var pipeline = whisper.pipeline(body.language, std.math.maxInt(usize), execution_control, true, streaming_with_prompt.audio_context) catch |err|
+                    return whisperRuntimeFailureResponse(ctx, .language, err);
+                dictionary = try prepareTranscriptDictionary(&pipeline, body.dictionary);
+                streaming_with_prompt.dictionary_bias = dictionary;
+            } else whisper.validateLanguage(body.language) catch |err|
+                return whisperRuntimeFailureResponse(ctx, .language, err);
         }
 
         var random: [transcription_sessions.id_len / 2]u8 = undefined;
@@ -27287,6 +27287,7 @@ pub const Node = struct {
             .model = model_name,
             .language = body.language,
             .streaming = streaming_with_prompt,
+            .dictionary_entries_used = if (dictionary) |selection| selection.entries_used else null,
             .ttl_seconds = ttl_seconds,
             .now_wall_s = completionCreatedTimestamp(),
             .now_mono_ns = platform.time.monotonicNs(),

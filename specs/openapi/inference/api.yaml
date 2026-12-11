@@ -3457,8 +3457,11 @@ components:
           type: array
           items:
             type: string
-          maxItems: 256
-          description: Preferred spellings for names and terms the recognizer tends to miss.
+          description: |
+            Preferred spellings. The first 1,024 entries are considered; each must be a
+            single nonempty line of at most 128 UTF-8 bytes. While Whisper decodes, a token
+            that starts or continues an entry may win over a slightly better-scoring one.
+            This uses no preceding-context positions and combines with `transcript_prompt`.
         context:
           type: string
           maxLength: 4096
@@ -3469,8 +3472,7 @@ components:
           description: Extra cleanup instructions appended to the built-in rules.
         transcript_prompt:
           type: string
-          maxLength: 1024
-          description: Text the recognizer treats as preceding context, so it prefers these spellings and this style. Defaults to the dictionary entries joined by commas.
+          description: Explicit preceding context, at most 1,024 UTF-8 bytes.
         vad:
           $ref: '#/components/schemas/VadConfig'
         audio_context:
@@ -3531,6 +3533,10 @@ components:
         text:
           type: string
           description: Raw transcript before cleanup.
+        dictionary_entries_used:
+          type: integer
+          minimum: 0
+          description: Number of dictionary entries Whisper was biased toward, not the number recognized in the audio or sent to cleanup. Absent when no Whisper dictionary was supplied.
         language:
           type: string
           description: Detected or forced language.
@@ -3696,12 +3702,10 @@ components:
           type: array
           items:
             type: string
-          maxItems: 256
-          description: Preferred spellings for names and terms; joined into the recognizer's preceding-context prompt.
+          description: Preferred spellings. Same limits and effect as DictateRequest.dictionary.
         transcript_prompt:
           type: string
-          maxLength: 1024
-          description: Explicit preceding-context text for the recognizer. Overrides `dictionary`.
+          description: Explicit preceding context, at most 1,024 UTF-8 bytes.
         ttl_seconds:
           type: integer
           minimum: 1
@@ -3730,6 +3734,10 @@ components:
           type: string
         language:
           type: string
+        dictionary_entries_used:
+          type: integer
+          minimum: 0
+          description: Number of dictionary entries each Whisper decode is biased toward. Absent if no dictionary was supplied.
         created:
           type: integer
           description: Unix timestamp (seconds).

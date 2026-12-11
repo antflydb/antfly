@@ -268,6 +268,17 @@ pub const TranscribeResult = struct {
 
 pub const maxPromptPrefixTokens = whisper_model.maxPromptPrefixTokens;
 pub const max_prompt_text_bytes = whisper_model.max_prompt_text_bytes;
+pub const DictionaryBias = whisper_model.DictionaryBias;
+
+/// Point a transcriber at the names to prefer, or clear them. A transcriber
+/// without `dictionary_sequences` (a test double) ignores the dictionary.
+pub fn applyDictionaryBias(transcriber: anytype, bias: ?DictionaryBias) void {
+    const Transcriber = switch (@typeInfo(@TypeOf(transcriber))) {
+        .pointer => |pointer| pointer.child,
+        else => return,
+    };
+    if (@hasField(Transcriber, "dictionary_sequences")) transcriber.dictionary_sequences = if (bias) |value| value.sequences else &.{};
+}
 
 pub const TranscriptionPipeline = struct {
     /// Explicit cold caller contract, set only at reviewed server factories.
@@ -285,6 +296,8 @@ pub const TranscriptionPipeline = struct {
     tokenizer: tokenizer_mod.Tokenizer,
     config: TranscribeConfig,
     execution_control: ?InferenceExecutionControl = null,
+    /// `DictionaryBias.sequences` for the decodes that follow; empty for none. Borrowed.
+    dictionary_sequences: []const i32 = &.{},
     output_token_budget: @import("transcription_budget.zig").OutputTokenBudget = .{},
 
     pub fn init(
@@ -346,6 +359,11 @@ pub const TranscriptionPipeline = struct {
     /// `<|startofprev|>` marker itself. Caller owns the slice.
     pub fn encodePromptText(self: *TranscriptionPipeline, allocator: std.mem.Allocator, text: []const u8) ![]i32 {
         return whisper_model.encodePromptText(allocator, self.tokenizer, self.config.eos_token_id, text);
+    }
+
+    /// Caller frees the result's `sequences` and points `dictionary_sequences` at them for the decodes they apply to.
+    pub fn buildDictionaryBias(self: *TranscriptionPipeline, entries: []const []const u8) !DictionaryBias {
+        return whisper_model.buildDictionaryBias(self.allocator, self.tokenizer, self.config.eos_token_id, entries);
     }
 
     /// Transcribe PCM audio samples at the given sample rate.
@@ -707,6 +725,7 @@ pub const TranscriptionPipeline = struct {
         const rules_active = self.config.timestamps and rules.timestamp_begin >= 0 and
             @as(usize, @intCast(rules.timestamp_begin)) < self.config.vocab_size;
 
+        var dictionary_state: DictionaryBias.State = .{};
         var decoder_position: usize = 0;
         var completed = false;
         var termination: Termination = .context_limit;
@@ -727,7 +746,8 @@ pub const TranscriptionPipeline = struct {
                 generated_position == offset + 1;
 
             var stats_request: ?whisper_arch.StatsRequest = null;
-            if (decoder_runtime.nativeDecoder() != null and temperature == 0 and !dynamic_language_slot) {
+            // Dictionary biasing reads the whole row, so the device does not choose the token.
+            if (decoder_runtime.nativeDecoder() != null and temperature == 0 and !dynamic_language_slot and self.dictionary_sequences.len == 0) {
                 const free_text = generated_position >= prompt_end;
                 suppress_scratch.clearRetainingCapacity();
                 if (free_text) {
@@ -811,9 +831,16 @@ pub const TranscriptionPipeline = struct {
                 if (generated_position == prompt_end)
                     whisper_timestamps.suppressTokens(scored, self.config.decode.begin_suppress_tokens);
                 if (self.config.timestamps) whisper_timestamps.applyRules(rules, scored, generated.items);
-                const choice = if (temperature > 0) sampleToken(scored, temperature, random) else argmax(scored);
+                const sampling = temperature > 0;
+                const model_choice = if (sampling) sampleToken(scored, temperature, random) else argmax(scored);
+                const choice = if (!sampling and self.dictionary_sequences.len != 0 and self.config.eos_token_id > 0)
+                    dictionary_state.choose(self.dictionary_sequences, scored, @intCast(self.config.eos_token_id))
+                else
+                    model_choice;
                 best_token = @intCast(choice);
-                logprob_sum += tokenLogProbability(scored, choice);
+                // Confidence is the model's own: a dictionary token that trailed must not
+                // make the window look doubtful and send it to a sampled retry without the dictionary.
+                logprob_sum += tokenLogProbability(scored, model_choice);
             } else {
                 best_token = @intCast(argmax(last_logits));
             }

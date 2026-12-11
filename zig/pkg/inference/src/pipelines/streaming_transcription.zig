@@ -53,6 +53,8 @@ pub const Config = struct {
     emit_partials: bool = true,
     /// Text the decoder is told preceded the audio: names and terms to prefer.
     initial_prompt: ?[]const u8 = null,
+    /// Names to prefer in every decode. Applied when the transcriber supports it.
+    dictionary_bias: ?transcription.DictionaryBias = null,
     /// Condition each decode on the text of the previous final segment.
     condition_on_previous: bool = true,
     /// Encoder window policy for every decode this session runs. Partials
@@ -147,6 +149,7 @@ pub const Session = struct {
     /// Conditioning prefix for the next decode: the initial prompt followed
     /// by the previous final's text tokens.
     fn conditioningPrefix(self: *Session, transcriber: anytype) ![]const i32 {
+        transcription.applyDictionaryBias(transcriber, self.config.dictionary_bias);
         if (self.initial_prompt_tokens == null) {
             self.initial_prompt_tokens = if (self.config.initial_prompt) |prompt|
                 try transcriber.encodePromptText(self.allocator, prompt)

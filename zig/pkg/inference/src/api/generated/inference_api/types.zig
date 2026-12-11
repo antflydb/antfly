@@ -1265,13 +1265,13 @@ pub const DictateRequest = struct {
     /// Generator model from models_dir/generators/ that rewrites the transcript. Omit to return the raw transcript.
     cleanup_model: ?[]const u8 = null,
     style: ?DictationStyle = null,
-    /// Preferred spellings for names and terms the recognizer tends to miss.
+    /// Preferred spellings. The first 1,024 entries are considered; each must be a single nonempty line of at most 128 UTF-8 bytes. While Whisper decodes, a token that starts or continues an entry may win over a slightly better-scoring one. This uses no preceding-context positions and combines with `transcript_prompt`.
     dictionary: ?[]const []const u8 = null,
     /// Where the text will be inserted, for example "email to a customer". Steers tone and formatting.
     context: ?[]const u8 = null,
     /// Extra cleanup instructions appended to the built-in rules.
     instructions: ?[]const u8 = null,
-    /// Text the recognizer treats as preceding context, so it prefers these spellings and this style. Defaults to the dictionary entries joined by commas.
+    /// Explicit preceding context, at most 1,024 UTF-8 bytes.
     transcript_prompt: ?[]const u8 = null,
     vad: ?VadConfig = null,
     audio_context: ?AudioContext = null,
@@ -1586,6 +1586,8 @@ pub const DictationStyle = enum {
 pub const DictationTranscript = struct {
     /// Raw transcript before cleanup.
     text: []const u8,
+    /// Number of dictionary entries Whisper was biased toward, not the number recognized in the audio or sent to cleanup. Absent when no Whisper dictionary was supplied.
+    dictionary_entries_used: ?i64 = null,
     /// Detected or forced language.
     language: ?[]const u8 = null,
     /// Decoded clip duration in milliseconds.
@@ -1596,6 +1598,7 @@ pub const DictationTranscript = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "text", "text", false },
+        .{ "dictionary_entries_used", "dictionary_entries_used", true },
         .{ "language", "language", true },
         .{ "duration_ms", "duration_ms", false },
         .{ "segments", "segments", false },
@@ -1613,6 +1616,10 @@ pub const DictationTranscript = struct {
         try jw.beginObject();
         try jw.objectField("text");
         try jw.write(self.text);
+        if (self.dictionary_entries_used) |value| {
+            try jw.objectField("dictionary_entries_used");
+            try jw.write(value);
+        }
         if (self.language) |value| {
             try jw.objectField("language");
             try jw.write(value);
@@ -5580,6 +5587,8 @@ pub const TranscriptionSession = struct {
     id: []const u8,
     model: []const u8,
     language: ?[]const u8 = null,
+    /// Number of dictionary entries each Whisper decode is biased toward. Absent if no dictionary was supplied.
+    dictionary_entries_used: ?i64 = null,
     /// Unix timestamp (seconds).
     created: i64,
     /// Unix timestamp (seconds) after which the session is reclaimed unless audio is appended.
@@ -5597,6 +5606,7 @@ pub const TranscriptionSession = struct {
         .{ "id", "id", false },
         .{ "model", "model", false },
         .{ "language", "language", true },
+        .{ "dictionary_entries_used", "dictionary_entries_used", true },
         .{ "created", "created", false },
         .{ "expires_at", "expires_at", false },
         .{ "buffered_ms", "buffered_ms", false },
@@ -5623,6 +5633,10 @@ pub const TranscriptionSession = struct {
         try jw.write(self.model);
         if (self.language) |value| {
             try jw.objectField("language");
+            try jw.write(value);
+        }
+        if (self.dictionary_entries_used) |value| {
+            try jw.objectField("dictionary_entries_used");
             try jw.write(value);
         }
         try jw.objectField("created");
@@ -5660,9 +5674,9 @@ pub const TranscriptionSessionRequest = struct {
     max_segment_ms: ?i64 = null,
     /// Emit partial hypotheses for the open segment.
     emit_partials: ?bool = null,
-    /// Preferred spellings for names and terms; joined into the recognizer's preceding-context prompt.
+    /// Preferred spellings. Same limits and effect as DictateRequest.dictionary.
     dictionary: ?[]const []const u8 = null,
-    /// Explicit preceding-context text for the recognizer. Overrides `dictionary`.
+    /// Explicit preceding context, at most 1,024 UTF-8 bytes.
     transcript_prompt: ?[]const u8 = null,
     /// Idle time after which the session expires. Default 300.
     ttl_seconds: ?i64 = null,

@@ -111,8 +111,8 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config
     return config;
 }
 
-/// Longest text accepted as a transcription prompt, in bytes. A prompt can
-/// only fill `maxPromptPrefixTokens` decoder positions, so longer text is waste.
+/// Input-byte ceiling for free text and the selected dictionary text. This is
+/// independent of the decoder's token allowance.
 pub const max_prompt_text_bytes: usize = 1024;
 
 /// Longest conditioning prefix Whisper accepts: half the decoder context
@@ -142,6 +142,132 @@ pub fn encodePromptText(allocator: std.mem.Allocator, tokenizer: anytype, eos_to
         kept += 1;
     }
     return allocator.realloc(ids, kept);
+}
+
+/// Names the decoder is nudged toward while it writes a transcript.
+///
+/// Whisper scores every token at each step and takes the best. For a name it
+/// has not seen, the right fragment is often a close second ("ve" after
+/// " Sol", where the model prefers "v"). A token that starts or continues a
+/// dictionary entry may win if it trails the model's own choice by no more
+/// than an allowance. The allowance for a whole entry is shared by its
+/// tokens, so an entry the audio does not support runs out of it.
+///
+/// The cost does not grow with the number of entries the way a prompt does:
+/// a prompt holds about forty names and stops helping well before that.
+pub const DictionaryBias = struct {
+    /// Each entry as `[length, token ids...]`, back to back.
+    sequences: []const i32 = &.{},
+    entries_used: usize = 0,
+
+    /// How far, in logits, an entry's first token may trail the best token.
+    pub const start_allowance: f32 = 4;
+    /// How far all of an entry's tokens together may trail.
+    pub const entry_allowance: f32 = 12;
+    pub const max_entries: usize = 1024;
+    pub const max_entry_bytes: usize = 128;
+    pub const max_entry_tokens: usize = 32;
+    const max_partials = 32;
+
+    /// Entries partly written by the current decode. One per decode attempt.
+    pub const State = struct {
+        partials: [max_partials]Partial = undefined,
+        count: usize = 0,
+
+        const Partial = struct { next: u32, end: u32, debt: f32 };
+
+        /// The token to emit for this step. `logits` already has every
+        /// ineligible token at negative infinity. Ids from `text_limit` up are
+        /// control tokens: when the model wants one, it gets it.
+        pub fn choose(self: *State, sequences: []const i32, logits: []const f32, text_limit: usize) usize {
+            var plain: usize = 0;
+            for (logits, 0..) |value, id| {
+                if (value > logits[plain]) plain = id;
+            }
+            if (sequences.len == 0) return plain;
+            if (plain >= text_limit) {
+                self.count = 0;
+                return plain;
+            }
+            const best = logits[plain];
+            var pick = plain;
+            var spare: f32 = -1;
+            for (self.partials[0..self.count]) |partial| {
+                offer(logits, best, @intCast(sequences[partial.next]), entry_allowance - partial.debt, &pick, &spare);
+            }
+            var at: usize = 0;
+            while (at < sequences.len) : (at += 1 + @as(usize, @intCast(sequences[at]))) {
+                offer(logits, best, @intCast(sequences[at + 1]), @min(start_allowance, entry_allowance), &pick, &spare);
+            }
+
+            const debt = best - logits[pick];
+            var kept: [max_partials]Partial = undefined;
+            var count: usize = 0;
+            var completed = false;
+            for (self.partials[0..self.count]) |partial| {
+                if (sequences[partial.next] != pick) continue;
+                if (partial.next + 1 == partial.end) {
+                    completed = true;
+                } else if (count < max_partials) {
+                    kept[count] = .{ .next = partial.next + 1, .end = partial.end, .debt = partial.debt + debt };
+                    count += 1;
+                }
+            }
+            at = 0;
+            while (at < sequences.len) : (at += 1 + @as(usize, @intCast(sequences[at]))) {
+                if (sequences[at + 1] != pick) continue;
+                const length: usize = @intCast(sequences[at]);
+                if (length == 1) {
+                    completed = true;
+                } else if (count < max_partials) {
+                    kept[count] = .{ .next = @intCast(at + 2), .end = @intCast(at + 1 + length), .debt = debt };
+                    count += 1;
+                }
+            }
+            // A finished entry ends every other partial: they overlapped it.
+            self.count = if (completed) 0 else count;
+            @memcpy(self.partials[0..self.count], kept[0..self.count]);
+            return pick;
+        }
+
+        fn offer(logits: []const f32, best: f32, id: usize, allowance: f32, pick: *usize, spare: *f32) void {
+            if (id >= logits.len) return;
+            const left = allowance - (best - logits[id]);
+            // Prefer the entry with the most allowance left. NaN and -inf compare false.
+            if (left >= 0 and left > spare.*) {
+                pick.* = id;
+                spare.* = left;
+            }
+        }
+    };
+};
+
+/// Tokenize each entry as Whisper writes a word mid-sentence, with a leading
+/// space. An entry that is empty, too long, or contains a control token is
+/// left out; `entries_used` counts the rest. Caller frees `sequences`.
+pub fn buildDictionaryBias(allocator: std.mem.Allocator, tokenizer: anytype, eos_token_id: i32, entries: []const []const u8) !DictionaryBias {
+    var sequences: std.ArrayListUnmanaged(i32) = .empty;
+    errdefer sequences.deinit(allocator);
+    var used: usize = 0;
+    var text: [DictionaryBias.max_entry_bytes + 1]u8 = undefined;
+    text[0] = ' ';
+    for (entries[0..@min(entries.len, DictionaryBias.max_entries)]) |raw| {
+        const entry = std.mem.trim(u8, raw, " \t");
+        if (std.mem.indexOfAny(u8, entry, "\r\n") != null) return error.InvalidDictionaryEntry;
+        if (entry.len == 0 or entry.len > DictionaryBias.max_entry_bytes) continue;
+        @memcpy(text[1..][0..entry.len], entry);
+        const tokens = try tokenizer.encode(allocator, text[0 .. entry.len + 1]);
+        defer allocator.free(tokens);
+        if (tokens.len == 0 or tokens.len > DictionaryBias.max_entry_tokens) continue;
+        const plain_text = for (tokens) |id| {
+            if (id < 0 or id >= eos_token_id) break false;
+        } else true;
+        if (!plain_text) continue;
+        try sequences.append(allocator, @intCast(tokens.len));
+        try sequences.appendSlice(allocator, tokens);
+        used += 1;
+    }
+    return .{ .sequences = try sequences.toOwnedSlice(allocator), .entries_used = used };
 }
 
 pub fn isWhisperModel(model_type: []const u8) bool {
@@ -217,6 +343,62 @@ test "prompt text is trimmed, given a leading space and stripped of control toke
     try std.testing.expectEqual(@as(usize, 0), empty.len);
     try std.testing.expectEqual(@as(usize, 0), unused.len);
     try std.testing.expectEqual(@as(usize, 223), maxPromptPrefixTokens(448));
+}
+
+test "dictionary bias lets a close second finish an entry and stops when the audio disagrees" {
+    const Fake = struct {
+        pub fn encode(_: @This(), allocator: std.mem.Allocator, text: []const u8) ![]i32 {
+            // One token per letter; '!' stands for a control token.
+            const ids = try allocator.alloc(i32, text.len - 1);
+            for (text[1..], ids) |byte, *id| id.* = if (byte == '!') 1000 else byte - 'a';
+            return ids;
+        }
+    };
+    const a = std.testing.allocator;
+    const bias = try buildDictionaryBias(a, Fake{}, 26, &.{ "abc", " ", "a!", "d" });
+    defer a.free(bias.sequences);
+    try std.testing.expectEqual(@as(usize, 2), bias.entries_used);
+    try std.testing.expectEqualSlices(i32, &.{ 3, 0, 1, 2, 1, 3 }, bias.sequences);
+
+    const neg = -std.math.inf(f32);
+    var logits: [30]f32 = @splat(-20);
+    var state: DictionaryBias.State = .{};
+    // "a" is the model's own choice; "b" trails "z" by 5, within the entry's 12; "c" by 6 more.
+    logits[0] = 1;
+    try std.testing.expectEqual(@as(usize, 0), state.choose(bias.sequences, &logits, 26));
+    logits[0] = -20;
+    logits[25] = 5;
+    logits[1] = 0;
+    try std.testing.expectEqual(@as(usize, 1), state.choose(bias.sequences, &logits, 26));
+    logits[1] = -20;
+    logits[2] = -1;
+    try std.testing.expectEqual(@as(usize, 2), state.choose(bias.sequences, &logits, 26));
+    try std.testing.expectEqual(@as(usize, 0), state.count);
+    // A second "abc" whose "c" trails by 8 has spent its allowance (5 + 8 > 12).
+    logits[2] = -20;
+    logits[25] = -20;
+    logits[0] = 1;
+    _ = state.choose(bias.sequences, &logits, 26);
+    logits[0] = -20;
+    logits[25] = 5;
+    logits[1] = 0;
+    _ = state.choose(bias.sequences, &logits, 26);
+    logits[1] = -20;
+    logits[2] = -3;
+    try std.testing.expectEqual(@as(usize, 25), state.choose(bias.sequences, &logits, 26));
+    // A first token may trail by 4, not 5; a suppressed token never wins; a control token is left alone.
+    logits[2] = -20;
+    logits[3] = 1;
+    try std.testing.expectEqual(@as(usize, 3), state.choose(bias.sequences, &logits, 26));
+    logits[3] = -0.5;
+    try std.testing.expectEqual(@as(usize, 25), state.choose(bias.sequences, &logits, 26));
+    logits[3] = neg;
+    try std.testing.expectEqual(@as(usize, 25), state.choose(bias.sequences, &logits, 26));
+    logits[3] = 4.9;
+    logits[28] = 6;
+    try std.testing.expectEqual(@as(usize, 28), state.choose(bias.sequences, &logits, 26));
+    var fresh: DictionaryBias.State = .{};
+    try std.testing.expectEqual(@as(usize, 25), fresh.choose(&.{}, logits[0..26], 26));
 }
 
 test "parse whisper tiny config" {

@@ -474,8 +474,17 @@ export type TranscribeRequest = {
   audio: Blob | ArrayBuffer | Uint8Array;
   max_tokens?: number;
   prompt?: string;
+  /** Names and terms to prefer, up to 1,024 of at most 128 bytes each. While
+   * decoding, a token that starts or continues an entry may win over a
+   * slightly better-scoring one. Unlike `prompt`, this does not use decoder
+   * positions and does not weaken as the list grows. */
+  dictionary?: readonly string[];
 };
-export type TranscribeResponse = { text: string };
+export type TranscribeResponse = {
+  text: string;
+  /** Number of dictionary entries in use: the rest were empty, too long, or held a control token. */
+  dictionary_entries_used?: number;
+};
 export type ModelInspection = {
   family: ModelFamily;
   architecture: RuntimeArchitecture | "embedding";

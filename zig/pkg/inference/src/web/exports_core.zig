@@ -48,7 +48,7 @@ export fn inference_error_kind() u32 {
 }
 
 export fn whisper_abi_version() u32 {
-    return 4;
+    return 6;
 }
 
 export fn init() void {}
@@ -635,6 +635,24 @@ export fn whisper_prompt_prefix(
         web_host.sliceConst(u8, text_ptr, text_len),
         web_host.sliceMut(i64, out_ptr, out_capacity),
     ) catch |err| return fail(u32, err);
+}
+
+export fn whisper_request_set_dictionary(
+    model_handle: u32,
+    request_id: u32,
+    tok_handle: u32,
+    entries_ptr: [*]const u8,
+    entries_len: web_host.HostLen,
+) u32 {
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
+    return web_whisper.setRequestDictionary(ctx.allocator, &ctx.runtime, model, request_id, tok_handle, web_host.sliceConst(u8, entries_ptr, entries_len)) catch |err| return fail(u32, err);
+}
+
+export fn whisper_request_choose(model_handle: u32, request_id: u32, logits_ptr: [*]const f32, logits_len: web_host.HostLen) u32 {
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
+    return web_whisper.chooseRequestToken(model, request_id, web_host.sliceConst(f32, logits_ptr, logits_len)) catch |err| return fail(u32, err);
 }
 
 export fn whisper_request_free(model_handle: u32, request_id: u32) void {

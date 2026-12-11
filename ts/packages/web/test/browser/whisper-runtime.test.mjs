@@ -94,6 +94,15 @@ for (const backend of ["wasm", "webgpu"]) {
           const prompted = await client.transcribe({ audio, prompt: "Glossary: fox, dog." });
           await expectInvalid({ audio, prompt: 5 }, /prompt/i);
           await expectInvalid({ audio, prompt: "fox ".repeat(257) }, /PromptTooLong/);
+          if (backend === "wasm") {
+            const dictionary = ["fox", "a".repeat(1024), "dog"];
+            const biased = await client.transcribe({ audio, dictionary, max_tokens: 1 });
+            if (biased.value.dictionary_entries_used !== 2)
+              throw Error("Dictionary did not leave out only the oversized entry");
+            const both = await client.transcribe({ audio, dictionary, prompt: "Glossary: fox.", max_tokens: 1 });
+            if (both.value.dictionary_entries_used !== 2)
+              throw Error("A prompt switched the dictionary off");
+          }
           // " fox" is one token; with the slot opener it takes two of the positions left after the start tokens.
           let unprompted = 0;
           try { await client.transcribe({ audio, max_tokens: config.max_target_positions }); }

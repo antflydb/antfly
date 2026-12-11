@@ -18,7 +18,7 @@ import { verifyBundlePins } from './bundle-integrity.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-export const WHISPER_ABI_VERSION = 4;
+export const WHISPER_ABI_VERSION = 6;
 
 function checkedElements(...dims) {
   const count = dims.reduce((n, dim) => n * dim, 1);
@@ -66,6 +66,18 @@ export function selectWhisperToken(logits, vocabSize, { suppressed, beginSuppres
   return eos.has(best) ? null : best;
 }
 
+// With a dictionary, the runtime chooses: the same code native Antfly uses. It
+// expects every ineligible token at negative infinity.
+function chooseBiasedToken(abi, model, request, row, logitsPtr, vocabSize, { suppressed, beginSuppressed, eos, timestampStart }, first) {
+  if (row.length !== vocabSize) throw new Error('Whisper decoder returned more than one row of logits');
+  for (const id of suppressed) row[id] = -Infinity;
+  if (first) for (const id of beginSuppressed) row[id] = -Infinity;
+  for (let id = timestampStart; id < vocabSize; id++) if (!eos.has(id)) row[id] = -Infinity;
+  const token = abi.invoke('whisper_request_choose', [model, request, logitsPtr, abi.size(vocabSize)]);
+  if (row[token] === -Infinity) throw new Error('Whisper decoder returned no eligible token');
+  return eos.has(token) ? null : token;
+}
+
 // Instantiated only on the thread that owns the model and linear memory.
 export class WhisperSession {
   constructor(abi) {
@@ -76,7 +88,7 @@ export class WhisperSession {
   async loadModel(source, config) {
     const abi = this.abi;
     if (abi.exports.whisper_abi_version?.() !== WHISPER_ABI_VERSION ||
-        !['whisper_request_create', 'whisper_request_step', 'whisper_request_free', 'whisper_prompt_prefix'].every(name => typeof abi.exports[name] === 'function')) {
+        !['whisper_request_create', 'whisper_request_step', 'whisper_request_free', 'whisper_prompt_prefix', 'whisper_request_set_dictionary', 'whisper_request_choose'].every(name => typeof abi.exports[name] === 'function')) {
       throw Object.assign(new Error('Whisper WASM ABI mismatch; rebuild browser assets'), { code: 'RUNTIME_INCOMPATIBLE' });
     }
     const configBytes = encoder.encode(typeof config === 'string' ? config : JSON.stringify(config));
@@ -201,12 +213,14 @@ export class WhisperSession {
     });
   }
 
-  transcribe({ samples, sampleRate, channels }, maxTokens, prompt) {
+  transcribe({ samples, sampleRate, channels }, maxTokens, prompt, dictionary) {
     const abi = this.abi;
     if (!this.bundle) throw new Error('Load a Whisper bundle before transcribing');
     const { model, tok, controls, config } = this.bundle;
     const start = performance.now();
+    // A prompt conditions the decoder; a dictionary biases its token choice. They combine.
     const initial = [...this.#promptIds(prompt), ...controls.prefix];
+    let dictionaryUsed = dictionary === undefined ? undefined : 0;
     const available = config.max_target_positions - initial.length;
     const budget = maxTokens === undefined ? Math.min(96, available) : maxTokens;
     if (!Number.isInteger(budget) || budget <= 0 || budget > available) {
@@ -226,13 +240,21 @@ export class WhisperSession {
           }
           return abi.invoke('whisper_request_create', [model, mel, abi.size(melCount), frames]);
         });
+        if (dictionary?.length) {
+          const bytes = encoder.encode(JSON.stringify(dictionary));
+          dictionaryUsed = withBuffers(abi, temp => abi.invoke('whisper_request_set_dictionary',
+            [model, request, tok, temp(bytes.length, Uint8Array, bytes), abi.size(bytes.length)]));
+        }
         const tokens = alloc(initial.length * 8, BigInt64Array, int64(initial));
         const logits = alloc(checkedElements(config.vocab_size) * 4);
         const outputIds = [];
         for (let step = 0; step < budget; step++) {
           const rows = step === 0 ? initial.length : 1;
           const written = abi.invoke('whisper_request_step', [model, request, tokens, abi.size(rows), logits, abi.size(config.vocab_size)]);
-          const token = selectWhisperToken(abi.view(Float32Array, logits, written), config.vocab_size, controls, step === 0);
+          const row = abi.view(Float32Array, logits, written);
+          const token = dictionaryUsed
+            ? chooseBiasedToken(abi, model, request, row, logits, config.vocab_size, controls, step === 0)
+            : selectWhisperToken(row, config.vocab_size, controls, step === 0);
           if (token === null) break;
           outputIds.push(token);
           if (step + 1 < budget) abi.view(BigInt64Array, tokens, 1)[0] = BigInt(token);
@@ -248,6 +270,8 @@ export class WhisperSession {
         if (request && !abi.invalidated) abi.invoke('whisper_request_free', [model, request]);
       }
     });
-    return { value: { text }, elapsedMs: performance.now() - start, wasmBytes: abi.exports.memory.buffer.byteLength };
+    const value = { text };
+    if (dictionaryUsed !== undefined) value.dictionary_entries_used = dictionaryUsed;
+    return { value, elapsedMs: performance.now() - start, wasmBytes: abi.exports.memory.buffer.byteLength };
   }
 }

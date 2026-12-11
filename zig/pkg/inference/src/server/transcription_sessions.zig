@@ -46,6 +46,7 @@ pub const CreateParams = struct {
     now_mono_ns: u64,
     /// Io used to wake event streams of entries retired during the sweep.
     io: std.Io,
+    dictionary_entries_used: ?usize = null,
 };
 
 /// Owned copy of an entry's public state, safe to use after the registry
@@ -57,6 +58,7 @@ pub const Snapshot = struct {
     created: i64,
     expires_at: i64,
     stats: streaming.Stats,
+    dictionary_entries_used: ?usize,
 
     pub fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
         allocator.free(self.model);
@@ -79,6 +81,7 @@ pub const Entry = struct {
     published_stats: streaming.Stats = .{ .buffered_ms = 0, .total_ms = 0, .decodes = 0, .finals = 0, .partials = 0 },
     /// Owned copy of the conditioning prompt the session config points at.
     prompt: ?[]u8 = null,
+    dictionary_entries_used: ?usize = null,
     /// Events not yet delivered to the events stream, oldest first.
     pending: std.ArrayListUnmanaged(streaming.Event) = .empty,
     /// Set when `pending` grows or the entry closes; event streams wait on it.
@@ -109,10 +112,12 @@ pub const Entry = struct {
             .created = self.created_wall_s,
             .expires_at = self.expiresAt(),
             .stats = self.published_stats,
+            .dictionary_entries_used = self.dictionary_entries_used,
         };
     }
 
     fn destroy(self: *Entry, allocator: std.mem.Allocator) void {
+        if (self.session.config.dictionary_bias) |dictionary| allocator.free(dictionary.sequences);
         self.session.deinit();
         for (self.pending.items) |*event| event.deinit(allocator);
         self.pending.deinit(allocator);
@@ -172,11 +177,16 @@ pub const Registry = struct {
         const prompt = if (params.streaming.initial_prompt) |p| try self.allocator.dupe(u8, p) else null;
         errdefer if (prompt) |p| self.allocator.free(p);
         session.config.initial_prompt = prompt;
+        if (params.streaming.dictionary_bias) |dictionary| {
+            session.config.dictionary_bias.?.sequences = try self.allocator.dupe(i32, dictionary.sequences);
+        }
+        errdefer if (session.config.dictionary_bias) |dictionary| self.allocator.free(dictionary.sequences);
         entry.* = .{
             .id = params.id,
             .model = model,
             .language = language,
             .prompt = prompt,
+            .dictionary_entries_used = params.dictionary_entries_used,
             .session = session,
             .ttl_ns = @as(u64, params.ttl_seconds) * ns_per_s,
             .created_wall_s = params.now_wall_s,

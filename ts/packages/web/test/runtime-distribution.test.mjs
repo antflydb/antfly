@@ -9,7 +9,7 @@ import { RUNTIME_COMPATIBILITY } from "../dist/index.js";
 import { prepareRuntime } from "../scripts/prepare-runtime.mjs";
 import { digest, sourceFingerprint, verifyWasm } from "../scripts/runtime-support.mjs";
 const assets = fileURLToPath(new URL("../dist/runtime-assets/", import.meta.url));
-function abiWasm(version = 2, whisperVersion = 4) {
+function abiWasm(version = 2, whisperVersion = 6) {
   const exports = [2];
   for (const [index, api] of ["extraction_abi_version", "whisper_abi_version"].entries()) {
     const name = Buffer.from(api);

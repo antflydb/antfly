@@ -216,7 +216,7 @@ pub fn createRequest(
     const cache = try whisper_arch.DecodeCache.init(&cb, allocator, config, encoded, enc_seq);
     const id = runtime.next_whisper_request;
     runtime.next_whisper_request +%= 1;
-    model.whisper_request = .{ .id = id, .cache = cache };
+    model.whisper_request = .{ .id = id, .cache = cache, .allocator = allocator };
     return id;
 }
 
@@ -281,11 +281,45 @@ pub fn promptPrefix(
     return @intCast(kept.len + 1);
 }
 
+/// Give a request the names to prefer (a JSON array of strings), replacing
+/// any earlier ones. Returns how many entries are in use.
+pub fn setRequestDictionary(
+    allocator: std.mem.Allocator,
+    runtime: *web_runtime.Runtime,
+    model: *web_runtime.Model,
+    request_id: u32,
+    tok_handle: u32,
+    serialized: []const u8,
+) !u32 {
+    const request = if (model.whisper_request) |*value| value else return error.InvalidWhisperRequest;
+    if (request.id != request_id) return error.InvalidWhisperRequest;
+    const parsed = try std.json.parseFromSlice([]const []const u8, allocator, serialized, .{});
+    defer parsed.deinit();
+    const tok = try runtime.getTokenizer(tok_handle);
+    const bias = try whisper_config.buildDictionaryBias(allocator, tok.tokenizer(), model.config.whisper.eos_token_id, parsed.value);
+    allocator.free(request.dictionary);
+    request.dictionary = bias.sequences;
+    request.dictionary_state = .{};
+    return @intCast(bias.entries_used);
+}
+
+/// Choose the next token from a row of logits in which the caller has set
+/// every ineligible token to negative infinity. Native Antfly makes the same
+/// choice with the same code.
+pub fn chooseRequestToken(model: *web_runtime.Model, request_id: u32, logits: []const f32) !u32 {
+    const request = if (model.whisper_request) |*value| value else return error.InvalidWhisperRequest;
+    if (request.id != request_id) return error.InvalidWhisperRequest;
+    const config = model.config.whisper;
+    if (logits.len != config.vocab_size or config.eos_token_id <= 0) return error.InvalidInputShape;
+    return @intCast(request.dictionary_state.choose(request.dictionary, logits, @intCast(config.eos_token_id)));
+}
+
 pub fn freeRequest(model: *web_runtime.Model, request_id: u32) void {
     if (model.whisper_request) |*request| {
         if (request.id != request_id) return;
         const cb = model.compute.computeBackend();
         request.cache.deinit(&cb);
+        request.allocator.free(request.dictionary);
         model.whisper_request = null;
     }
 }

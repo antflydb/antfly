@@ -52,7 +52,8 @@ pub const Options = struct {
     language: ?[]const u8 = null,
 };
 
-pub const max_dictionary_entries: usize = 256;
+// Dictionaries larger than this are accepted; consumers use a leading slice.
+pub const max_dictionary_entries: usize = 1024;
 pub const max_dictionary_entry_bytes: usize = 128;
 pub const max_context_bytes: usize = 4096;
 pub const max_instructions_bytes: usize = 4096;
@@ -61,9 +62,12 @@ pub fn needsCleanup(options: Options) bool {
     return options.style != .verbatim;
 }
 
+fn usedDictionary(options: Options) []const []const u8 {
+    return options.dictionary[0..@min(options.dictionary.len, max_dictionary_entries)];
+}
+
 pub fn validate(options: Options) !void {
-    if (options.dictionary.len > max_dictionary_entries) return error.DictionaryTooLarge;
-    for (options.dictionary) |entry| {
+    for (usedDictionary(options)) |entry| {
         if (entry.len == 0 or entry.len > max_dictionary_entry_bytes) return error.InvalidDictionaryEntry;
         if (std.mem.indexOfAny(u8, entry, "\r\n") != null) return error.InvalidDictionaryEntry;
     }
@@ -100,7 +104,7 @@ pub fn buildSystemPrompt(allocator: std.mem.Allocator, options: Options) ![]u8 {
     }
     if (options.dictionary.len > 0) {
         try out.appendSlice(allocator, "\n\nPreferred spellings. When the transcript contains a word that sounds like one of these, use this exact spelling:");
-        for (options.dictionary) |entry| {
+        for (usedDictionary(options)) |entry| {
             try out.appendSlice(allocator, "\n- ");
             try out.appendSlice(allocator, std.mem.trim(u8, entry, " \t"));
         }
