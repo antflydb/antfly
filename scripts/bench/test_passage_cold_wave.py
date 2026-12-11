@@ -48,6 +48,25 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
                     path.write_text(receipt.replace(old, new))
                     with self.assertRaises(ValueError):
                         db_wave(path, plan, 1)
+            self.assertIsNone(stats["primary_pages_evicted_by_fixture"])
+            primary = "passage_primary_eviction pages=55\n"
+            path.write_text(primary + receipt)
+            self.assertEqual(
+                db_wave(path, plan, 1)[2]["primary_pages_evicted_by_fixture"], 55
+            )
+            for invalid in (
+                primary * 2,
+                primary.replace("55", "0"),
+                primary.replace("55", "101"),
+            ):
+                path.write_text(invalid + receipt)
+                with self.assertRaisesRegex(ValueError, "primary eviction"):
+                    db_wave(path, plan, 1)
+            paths = [Path(temp) / f"run-{i}.log" for i in range(4)]
+            for i, sample in enumerate(paths):
+                sample.write_text((primary if i == 3 else "") + receipt)
+            with self.assertRaisesRegex(ValueError, "different primary eviction"):
+                compare(paths[:2], paths[2:], width=1, db_plan=plan)
             scheduled = [dict(plan[0], arrival_offset_ns=10)]
             event = (
                 "passage_arrival ordinal=288 planned_ns=10 actual_ns=15 warm=false\n"
