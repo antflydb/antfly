@@ -271,6 +271,14 @@ an earlier encryption-capable CLI in `ANTFLY_PREVIOUS_ENCRYPTED_LITE_BIN` and
 the pre-encryption CLI in `ANTFLY_PRE_ENCRYPTION_LITE_BIN`.
 [CLI upgrade tests](e2e/antfly/test_encrypted_volume_recovery.py)
 
+The mixed-build test also exchanged encrypted portable backups between
+the macOS arm64 packages with SHA-256 prefixes `1bec30d3dbc3` and
+`8c66f9f8754f`. Each reader restored the other build's archive into a
+Lite file with an independent key and recovered every row. Restore
+without the matching archive key left the target unpublished. Both
+archives and restored files passed the plaintext marker check, and
+the restore scratch directory was empty afterward.
+
 The contention benchmark accepts `--previous-library PATH` with at least two
 workers. The older build seeds the file, alternating workers load each build
 and both builds verify the last acknowledged value for every written key

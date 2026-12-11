@@ -550,11 +550,11 @@ def test_encrypted_lite_mixed_version_cold_handoff(tmp_path):
         lite_cli(binary, tmp_path, "batch", db, "--file", batch, key=key)
         rows.update(values)
 
-    def read(binary, database, expected):
-        lite_cli(binary, tmp_path, "check", database, key=key)
+    def read(binary, database, expected, *, file_key=key):
+        lite_cli(binary, tmp_path, "check", database, key=file_key)
         for ident, value in expected.items():
             result = lite_cli(
-                binary, tmp_path, "lookup", database, "--key", ident, key=key
+                binary, tmp_path, "lookup", database, "--key", ident, key=file_key
             )
             assert json.loads(result.stdout)["_source"] == value
 
@@ -574,6 +574,54 @@ def test_encrypted_lite_mixed_version_cold_handoff(tmp_path):
         read(binary, db, rows)
         read(binary, snapshot, before)
     assert large[:64].encode() not in db.read_bytes()
+
+    archive_key = keyring(tmp_path / "archive.json", "archive")
+    destination_key = keyring(tmp_path / "destination.json", "destination")
+    staging = tmp_path / "restore-scratch"
+    staging.mkdir()
+    for label, writer, reader in (
+        ("upgrade", previous, current),
+        ("rollback", current, previous),
+    ):
+        archive = tmp_path / f"{label}.afe"
+        restored = tmp_path / f"{label}.aflite"
+        lite_cli(
+            writer,
+            tmp_path,
+            "backup",
+            db,
+            "--out",
+            archive,
+            "--keyring",
+            archive_key,
+            key=key,
+        )
+        restore_args = ("restore", archive, "--out", restored, "--staging-dir", staging)
+        assert lite_cli(
+            reader,
+            tmp_path,
+            *restore_args,
+            "--keyring",
+            wrong,
+            key=destination_key,
+            check=False,
+        ).returncode
+        assert not restored.exists()
+        lite_cli(
+            reader,
+            tmp_path,
+            *restore_args,
+            "--keyring",
+            archive_key,
+            key=destination_key,
+        )
+        read(reader, restored, rows, file_key=destination_key)
+        assert lite_cli(
+            reader, tmp_path, "status", restored, key=key, check=False
+        ).returncode
+        for artifact in (archive, restored):
+            assert large[:64].encode() not in artifact.read_bytes()
+        assert list(staging.iterdir()) == []
 
 
 @pytest.mark.e2e_resource("antfly_process")
