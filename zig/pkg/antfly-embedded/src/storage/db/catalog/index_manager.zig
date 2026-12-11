@@ -2686,7 +2686,7 @@ pub const IndexManager = struct {
         pub fn deinit(self: *@This()) void {
             if (benchMetricsEnabled() and (self.matrix_generation_attempts != 0 or self.matrix_captured_vectors != 0)) {
                 const batch = self.source_batch_reads;
-                std.log.info("antfly_bench_dense_matrix_load index={s} generation_attempts={d} generation_rejections={d} generation_vectors={d} fallback_vectors={d} source_batches={d} source_vectors={d} source_bytes={d} source_lock_wait_ns={d} source_locked_ns={d} scratch_fallbacks={d} primary_lookup_ns={d} payload_consume_ns={d} positional_batches={d} positional_bytes={d} lease_fallbacks={d} captured_vectors={d} native_location_ns={d} native_payload_ns={d}", .{
+                logDenseBenchmark("antfly_bench_dense_matrix_load index={s} generation_attempts={d} generation_rejections={d} generation_vectors={d} fallback_vectors={d} source_batches={d} source_vectors={d} source_bytes={d} source_lock_wait_ns={d} source_locked_ns={d} scratch_fallbacks={d} primary_lookup_ns={d} payload_consume_ns={d} positional_batches={d} positional_bytes={d} lease_fallbacks={d} captured_vectors={d} native_location_ns={d} native_payload_ns={d}", .{
                     self.context.index_name,        self.matrix_generation_attempts, self.matrix_generation_rejections,
                     self.matrix_generation_vectors, self.matrix_fallback_vectors,    batch.batches,
                     batch.vectors,                  batch.bytes,                     batch.lock_wait_ns,
@@ -30959,7 +30959,7 @@ pub const IndexManager = struct {
         }
 
         if (timed) {
-            std.log.info("antfly_bench_dense_prepare writes={d} new={d} existing={d} setup_ns={d} preload_ns={d} mapping_keys_ns={d} ordinal_ns={d} mapping_ns={d} recovery_ns={d} presence_ns={d} assemble_ns={d}", .{
+            logDenseBenchmark("antfly_bench_dense_prepare writes={d} new={d} existing={d} setup_ns={d} preload_ns={d} mapping_keys_ns={d} ordinal_ns={d} mapping_ns={d} recovery_ns={d} presence_ns={d} assemble_ns={d}", .{
                 writes.len,                       new_items.items.len,                         existing_items.items.len,
                 preload_start -| prepare_started, preload_end -| preload_start,                ordinal_start -| preload_end,
                 mapping_start -| ordinal_start,   mapping_end -| mapping_start,                presence_start -| mapping_end,
@@ -31657,6 +31657,16 @@ pub const IndexManager = struct {
         return enabled;
     }
 
+    // The standalone test runner suppresses info logs. Its explicitly enabled
+    // benchmark records must survive ReleaseFast's compile-time log filtering.
+    fn logDenseBenchmark(comptime format: []const u8, args: anytype) void {
+        if (builtin.is_test) {
+            std.debug.print(format ++ "\n", args);
+        } else {
+            std.log.info(format, args);
+        }
+    }
+
     fn benchMetricsEnabled() bool {
         const cached = bench_hbc_metrics_cache.load(.monotonic);
         if (cached != 0) return cached == 2;
@@ -32005,7 +32015,7 @@ pub const IndexManager = struct {
         const after_lsm_stats = entry.index.snapshotLsmWriteStats();
         const after_lsm_maintenance = entry.index.snapshotLsmMaintenanceStats();
         const hbc_options = denseHbcBatchOptions(batch_options, all_vector_ids_new, entry.index.hasExternalVectorLoader());
-        std.log.info(
+        logDenseBenchmark(
             "antfly_bench_hbc_write phase={s} index={s} items={d} mode={s} all_new={any} assume_absent={any} coalesce={any} defer_quantized={any} wall_ms={d} active_before={d} active_after={d} nodes_before={d} nodes_after={d}",
             .{
                 phase,
@@ -32023,7 +32033,7 @@ pub const IndexManager = struct {
                 after_stats.node_count,
             },
         );
-        std.log.info(
+        logDenseBenchmark(
             "antfly_bench_hbc_write_counts phase={s} index={s} insert_calls={d} noop_existing_skips={d} grouped_items={d} grouped_fallback_items={d} grouped_leaf_groups={d} grouped_split_candidates={d} grouped_recursive_splits={d} grouped_leaf_range_writes={d} grouped_ancestor_refreshes={d} grouped_ancestor_nodes={d} grouped_node_body_writes={d} grouped_vec_leaf_writes={d} save_node_calls={d} update_parent_calls={d} split_leaf_calls={d} split_internal_calls={d} range_put_calls={d} range_delete_calls={d} vecs_put={d} vecs_append={d} nodes_put={d} nodes_append={d} quant_put={d} quant_append={d}",
             .{
                 phase,
@@ -32054,7 +32064,7 @@ pub const IndexManager = struct {
                 deltaU64(after_profile.ns_quant_append_calls, before_profile.ns_quant_append_calls),
             },
         );
-        std.log.info(
+        logDenseBenchmark(
             "antfly_bench_hbc_write_route phase={s} index={s} batch_route_calls={d} batch_route_internal_nodes={d} batch_route_leaf_groups={d} batch_route_items={d} batch_route_quantized_nodes={d} batch_route_quantized_handle_loads={d} batch_route_child_handle_loads={d} batch_route_exact_child_scores={d} batch_route_fallback_nodes={d}",
             .{
                 phase,
@@ -32070,7 +32080,7 @@ pub const IndexManager = struct {
                 deltaU64(after_profile.batch_route_fallback_nodes, before_profile.batch_route_fallback_nodes),
             },
         );
-        std.log.info(
+        logDenseBenchmark(
             "antfly_bench_hbc_write_timing phase={s} index={s} transform_ms={d} find_leaf_ms={d} store_vector_ms={d} mutate_leaf_ms={d} refresh_quantized_ms={d} quantized_vector_load_ms={d} quantized_leaf_vector_load_ms={d} quantized_internal_child_load_ms={d} matrix_metadata_lookup_ms={d} matrix_external_load_ms={d} quantized_compute_ms={d} quantized_store_ms={d} quantized_encode_ms={d} quantized_put_ms={d} save_node_ms={d} save_split_range_ms={d} update_parent_ms={d} split_leaf_ms={d} split_internal_ms={d} commit_ms={d} flush_metadata_ms={d} bulk_build_store_ms={d} bulk_build_tree_ms={d}",
             .{
                 phase,
