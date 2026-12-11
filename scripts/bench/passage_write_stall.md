@@ -1164,3 +1164,27 @@ Each range spans four cold waves per arm. Every immediate warm repeat issued zer
 For the retained DB comparison, set `ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS=1` on the filtered-passage executable. The Linux experiment plans hints from the selected flat frontier on its pinned immutable base. It skips singleton deltas, already verified leaves, and entries with independent projection checksums. As each planned posting is visited, it can reserve a bounded hint for adjacent selected base entries. Queries retain their original probe order, cancellation checks and integrity checks. The per-request profile reports issued hints and charged bytes as `hbc_native_adjacent_leaf_hints` and `hbc_native_adjacent_leaf_hint_bytes`. These counters measure accepted advice. The cgroup read counters measure device operations. The default policy stays in use unless the experiment is enabled.
 
 Use `--qualification-opening` on the eight-caller Zig comparison when checking the historical public opening. Supply the frozen manifest, its input receipt and the independent scoped oracle. This requires the staggered opening ordinals, verified primary eviction, only ordinal zero profiled, and a successful request lasting at least 40 s in each control. Inspect that request's phase evidence separately. Solo and isolated component runs remain diagnostic controls.
+
+### Same supplied writes on the bounded HTTP and standalone DB paths
+
+On the matched VM, a bounded HTTP run on 768aec55f6 and two standalone
+DB controls built from fd08ec95cd used the same frozen 32 batches of 32
+supplied vectors and stable marker. Times below start at the final write
+acknowledgement and end at the first successful observation.
+
+| Path | Targeted hit | Applied sequence caught up | Broad rank one |
+|---|---:|---:|---:|
+| Standalone, one initial row | 0.710 s | 0.762 s | 0.763 s |
+| Standalone, 8,192 extra seed rows | 0.294 s | 0.215 s | 0.300 s |
+| Public endpoint, retained replacement shard | 8.168 s | 8.294 s | 8.166 s |
+
+These are single observations with different initial storage and runtime
+paths. Both small controls passed the two-second targeted-visibility gate.
+Neither reproduced the public miss. The public run verified 31 scheduled
+active reads with zero skips and 153 ms maximum rounded up. Its last dense
+worker batch applied 64 documents in 931 ms, including 904 ms loading
+vectors for a leaf split. Seven replacement maintenance attempts reported
+other owner leases during the interval. Those observations do not establish
+who held a lease or whether it blocked the normal worker. For attribution,
+time the interval from the last acknowledgement to entry into the final
+apply callback separately from callback execution and probe completion.
