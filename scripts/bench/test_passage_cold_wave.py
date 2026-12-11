@@ -119,6 +119,42 @@ PASSAGE_PAGE callers=1 hits=100 wave_ns=102 warm=false
         with self.assertRaisesRegex(ValueError, "oracle"):
             build(questions, observations, oracle)
 
+    def test_historical_arrivals_join_on_ordinal_and_ordered_projection(self):
+        from passage_serving_plan import add_arrival_schedule
+
+        plan = [dict(ordinal=i, expected_digest=str(i)) for i in range(8)]
+        records = [
+            dict(
+                ordinal=i,
+                ordered=str(i),
+                status=200,
+                count=100,
+                scope_errors=0,
+                start=1000 + i * 0.5,
+            )
+            for i in range(8)
+        ]
+        scheduled = add_arrival_schedule(plan, list(reversed(records)))
+        self.assertEqual(
+            [r["arrival_offset_ns"] for r in scheduled],
+            [i * 500_000_000 for i in range(8)],
+        )
+        self.assertNotIn("arrival_offset_ns", plan[0])
+        for changes in (
+            dict(ordered="wrong"),
+            dict(status=503),
+            dict(start=999),
+            dict(start=2000),
+            dict(start=float("nan")),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                add_arrival_schedule(
+                    plan, records[:-1] + [dict(records[-1], **changes)]
+                )
+        for bad in (records[1:], records + records[:1]):
+            with self.assertRaises(ValueError):
+                add_arrival_schedule(plan, bad)
+
     def test_single_reader_oracle_and_width(self):
         from passage_cold_wave import wave
 

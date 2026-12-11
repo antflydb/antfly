@@ -81,10 +81,44 @@ def build(questions, observations, oracle):
     return [rows[i] for i in sorted(rows)]
 
 
+def add_arrival_schedule(plan, historical):
+    """Attach monotonic offsets reconstructed from the qualification dispatch receipts."""
+    expected = {row["ordinal"]: row for row in plan}
+    starts = {}
+    for row in historical:
+        ordinal = row["ordinal"]
+        if ordinal not in expected:
+            continue
+        if (
+            ordinal in starts
+            or row.get("status") != 200
+            or row.get("scope_errors") != 0
+            or row.get("count") != 100
+            or row.get("ordered") != expected[ordinal]["expected_digest"]
+        ):
+            raise ValueError("qualification request disagrees with the frozen plan")
+        start = row.get("start")
+        if type(start) not in (int, float) or not math.isfinite(start):
+            raise ValueError("invalid qualification dispatch clock")
+        starts[ordinal] = start
+    if set(starts) != set(expected) or not plan:
+        raise ValueError("incomplete qualification arrival schedule")
+    origin = starts[plan[0]["ordinal"]]
+    offsets = [round((starts[row["ordinal"]] - origin) * 1e9) for row in plan]
+    if offsets != sorted(offsets) or offsets[-1] > 60_000_000_000:
+        raise ValueError("qualification offsets exceed the standalone wave contract")
+    return [dict(row, arrival_offset_ns=offset) for row, offset in zip(plan, offsets)]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("questions", "receipt", "oracle", "output"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument(
+        "--arrival-receipt",
+        type=Path,
+        help="completed qualification requests with original start times and ordered digests",
+    )
     args = parser.parse_args()
     with args.receipt.open() as events:
         plan = build(
@@ -92,5 +126,8 @@ if __name__ == "__main__":
             map(json.loads, events),
             json.loads(args.oracle.read_text()),
         )
+    if args.arrival_receipt:
+        with args.arrival_receipt.open() as events:
+            plan = add_arrival_schedule(plan, map(json.loads, events))
     with args.output.open("x") as output:
         json.dump(plan, output, separators=(",", ":"), allow_nan=False)
