@@ -121595,7 +121595,8 @@ test "db removing one repair pin preserves pressure gate for another index" {
 }
 
 test "passage replacement times final acknowledgement through autonomous dense catch-up" {
-    const a = std.testing.allocator;
+    const timing = benchMetricsEnabled() or platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null;
+    const a = if (timing) platform.allocator.processAllocator(std.heap.page_allocator) else std.testing.allocator;
     var active_dir = try TestDirectory.init("passage-active");
     defer active_dir.cleanup();
     var replacement_dir = try TestDirectory.init("passage-replacement");
@@ -121627,7 +121628,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         fn lookup(db: *DB, key: []const u8, targeted: bool) !bool {
             var vector: [dimensions]f32 = @splat(0);
             vector[dimensions - 1] = 1;
-            var result = try db.search(std.testing.allocator, .{
+            var result = try db.search(db.alloc, .{
                 .index_name = "vec",
                 .limit = 1,
                 .dense = .{ .vector = &vector, .k = 1 },
@@ -121637,7 +121638,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
             });
             defer result.deinit();
             if (result.hits.len == 0 or !std.mem.eql(u8, key, result.hits[0].id)) return false;
-            const json = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result.hits[0].stored_data orelse return error.MissingPageProjection, .{});
+            const json = try std.json.parseFromSlice(std.json.Value, db.alloc, result.hits[0].stored_data orelse return error.MissingPageProjection, .{});
             defer json.deinit();
             const page = json.value.object.get("page") orelse return error.MissingPageProjection;
             try std.testing.expectEqualStrings(key, page.string);
@@ -121755,7 +121756,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
         const targeted = probes[0].first_ns;
         const caught_up = probes[1].first_ns;
         const broad = probes[2].first_ns;
-        std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
+        std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 process_allocator={} extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ timing, seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
         try std.testing.expect(targeted != null and caught_up != null and broad != null);
         if (platform.env.getenv("ANTFLY_BENCH_REQUIRE_FRESHNESS") != null) {
             if (targeted.? > 2 * std.time.ns_per_s) return error.TargetedVisibilityExceededTwoSeconds;
