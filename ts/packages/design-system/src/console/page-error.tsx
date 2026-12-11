@@ -16,10 +16,16 @@ export interface PageErrorProps {
   message?: string;
   /**
    * What the server answered, shown as data in a code block under the alert.
-   * For a request the person wrote as JSON, where the answer says what to fix.
+   * For a request the person wrote as JSON or as a statement, where the answer
+   * says what to fix.
    */
   data?: { label: string; value: string };
   onRetry: () => void;
+  /**
+   * Leaves the retry out. Only for a failed request that may have been
+   * applied: asking again could apply it twice.
+   */
+  noRetry?: boolean;
   retrying?: boolean;
   /** A way out when retrying cannot help. */
   back?: { label: string; href: string };
@@ -31,6 +37,7 @@ export function PageError({
   message,
   data,
   onRetry,
+  noRetry = false,
   retrying = false,
   back,
 }: PageErrorProps): React.JSX.Element {
@@ -45,25 +52,29 @@ export function PageError({
         {message ? <AlertDescription>{message}</AlertDescription> : null}
       </Alert>
       {data ? <CodeValue value={data.value} label={data.label} /> : null}
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="button"
-          variant="outline"
-          onClick={onRetry}
-          disabled={retrying}
-          aria-describedby={titleId}
-        >
-          {retrying ? <Spinner aria-hidden="true" /> : null}
-          Retry
-        </Button>
-        {back ? (
-          <Button asChild variant="outline">
-            <Link href={back.href}>
-              <BackLabel>{back.label}</BackLabel>
-            </Link>
-          </Button>
-        ) : null}
-      </div>
+      {noRetry && !back ? null : (
+        <div className="flex flex-wrap gap-2">
+          {noRetry ? null : (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={onRetry}
+              disabled={retrying}
+              aria-describedby={titleId}
+            >
+              {retrying ? <Spinner aria-hidden="true" /> : null}
+              Retry
+            </Button>
+          )}
+          {back ? (
+            <Button asChild variant="outline">
+              <Link href={back.href}>
+                <BackLabel>{back.label}</BackLabel>
+              </Link>
+            </Button>
+          ) : null}
+        </div>
+      )}
     </div>
   );
 }

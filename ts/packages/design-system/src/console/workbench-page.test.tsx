@@ -435,6 +435,26 @@ describe("WorkbenchPage", () => {
     expect(within(result).getByRole("button", { name: "Copy server message" })).toBeVisible();
   });
 
+  it("leaves the retry out of a failure that may have been applied", () => {
+    const onRun = vi.fn();
+    render(
+      page(
+        { onRun },
+        {
+          error: {
+            title: "The statement was not confirmed",
+            message: "It is not known whether it was applied.",
+            unconfirmed: true,
+          },
+        }
+      )
+    );
+    const result = screen.getByRole("region", { name: "Result" });
+    expect(within(result).getByRole("alert")).toHaveTextContent("not known whether");
+    expect(within(result).queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
   it("shows one sentence and the fix in place of the request when something is missing", () => {
     const action: PageAction = { label: "Create index", href: "/tables/orders/indexes/new" };
     render(page({ missing: { sentence: "This table has no index to search.", action } }));

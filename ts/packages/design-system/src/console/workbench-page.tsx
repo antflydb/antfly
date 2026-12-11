@@ -107,9 +107,16 @@ export interface WorkbenchResultProps {
     message?: string;
     /**
      * The server's own message for a refused request, shown as data in a code
-     * block under the alert. Given only when the request was written as JSON.
+     * block under the alert. Given only when the request was written as JSON
+     * or as a statement.
      */
     data?: { label: string; value: string };
+    /**
+     * True when it is not known whether the failed request was applied, as
+     * for a statement whose answer did not arrive. The alert then has no
+     * retry, since asking again could apply the request twice.
+     */
+    unconfirmed?: boolean;
   } | null;
   /** The shape of the result, shown while the request runs. Defaults to table rows. */
   skeleton?: ReactNode;
@@ -191,6 +198,7 @@ export function WorkbenchResult({
         message={error.message}
         data={error.data}
         onRetry={onRetry}
+        noRetry={error.unconfirmed}
       />
     );
   } else if (!empty && !hasResult) {
