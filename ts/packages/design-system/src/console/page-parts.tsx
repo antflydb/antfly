@@ -280,7 +280,9 @@ export type SectionName =
   | "settings-section"
   | "catalog"
   | "catalog-group"
-  | "catalog-entry";
+  | "catalog-entry"
+  | "workbench-request"
+  | "workbench-result";
 
 export interface SectionElement {
   name: SectionName;

@@ -2,7 +2,7 @@
  * Console templates.
  *
  * Every page is one of ListPage, DetailPage, CreatePage, SettingsPage,
- * CatalogPage or EntryPage, built from the template for its
+ * CatalogPage, EntryPage or WorkbenchPage, built from the template for its
  * type. The templates own the layout and accept only their own sections, so a
  * page cannot compose a layout DESIGN.md does not have. DESIGN.md is the
  * grammar, and it ships at the root of this package.
@@ -138,6 +138,7 @@ export {
   PageSkeleton,
   SettingsPageSkeleton,
   TableSkeleton,
+  WorkbenchPageSkeleton,
 } from "./skeletons";
 export {
   type ListSort,
@@ -165,3 +166,12 @@ export {
   type RecordsTableProps,
 } from "./tables";
 export { Unavailable, type UnavailableProps } from "./unavailable";
+export {
+  WorkbenchPage,
+  type WorkbenchPageProps,
+  WorkbenchRequest,
+  type WorkbenchRequestProps,
+  WorkbenchResult,
+  type WorkbenchResultProps,
+  type WorkbenchViews,
+} from "./workbench-page";

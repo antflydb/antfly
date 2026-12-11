@@ -131,3 +131,20 @@ export function SettingsPageSkeleton(): React.JSX.Element {
     </PageColumn>
   );
 }
+
+export function WorkbenchPageSkeleton(): React.JSX.Element {
+  return (
+    <PageColumn>
+      <HeaderSkeleton action={false} />
+      <div className="flex flex-col gap-4" role="status" aria-label="Loading">
+        <Skeleton className="h-9 w-full max-w-md" />
+        <Skeleton className="h-24 w-full max-w-2xl" />
+        <Skeleton className="h-9 w-28" />
+      </div>
+      <div className="flex flex-col gap-3">
+        <Skeleton className="h-5 w-24" />
+        <Skeleton className="h-4 w-full max-w-md" />
+      </div>
+    </PageColumn>
+  );
+}
