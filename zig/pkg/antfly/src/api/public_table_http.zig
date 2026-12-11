@@ -269,6 +269,7 @@ pub const TableApi = struct {
         UnsupportedMultiRangeTable,
         NativeBackupUnavailable,
         NativeBackupManifestSigningRequired,
+        NativeBackupManifestPolicyChanged,
         NativeBackupRequiresPortableFormat,
         InternalFailure,
     };
@@ -2492,6 +2493,7 @@ pub fn handleTableBackupExpectedFence(
         error.UnsupportedMultiRangeTable => return .{ .status = 400, .body = try alloc.dupe(u8, "backup does not support multi-range tables") },
         error.NativeBackupUnavailable => return .{ .status = 503, .body = try alloc.dupe(u8, "encrypted backup unavailable") },
         error.NativeBackupManifestSigningRequired => return .{ .status = 503, .body = try alloc.dupe(u8, "encrypted backup requires configured manifest signers") },
+        error.NativeBackupManifestPolicyChanged => return .{ .status = 503, .body = try alloc.dupe(u8, "encrypted backup signer policy does not match the required policy") },
         error.NativeBackupRequiresPortableFormat => return .{ .status = 400, .body = try alloc.dupe(u8, "encrypted table backup requires portable format") },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "backup failed") },
     };

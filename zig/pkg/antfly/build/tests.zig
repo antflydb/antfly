@@ -1929,6 +1929,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "backup recovery requires exact retained verifier enrollment",
             "backup signer endpoint rejects redirection, malformed credentials and invalid response lengths",
             "backup signer configuration validates the launch requirement and configuration path",
+            "backup signer requires the independently pinned repository generation and both keys",
             "backup signer requires a live deadline before opening its credential",
             "repository epoch fences GC and active publication leases retain candidates",
             "repository reachability fails closed while an active lease manifest is missing",

@@ -197,6 +197,8 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 }
             )
         )
+        required_policy = tmp_path / "required-writer-policy.json"
+        required_policy.write_bytes(policy.read_bytes())
         config = tmp_path / "signers.json"
         config.write_text(
             json.dumps(
@@ -211,6 +213,9 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
         )
         monkeypatch.setenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", str(config))
         monkeypatch.setenv("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING", "1")
+        monkeypatch.setenv(
+            "ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY", str(required_policy)
+        )
         monkeypatch.setenv("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY", str(policy))
         monkeypatch.setenv("ANTFLY_NATIVE_RESTORE_MANIFEST_OPENSSL_LIBRARY", library)
         cluster = ManagedEnrollmentCluster(
@@ -407,14 +412,27 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 "value": 7
             }, cluster.debug_logs()
 
+            def restart_coordinator():
+                nonlocal endpoint
+                if coordinator == "metadata":
+                    cluster.cold_restart_metadata_voters()
+                    leader = cluster.current_metadata_leader()
+                    endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                else:
+                    cluster.data_procs[0].kill()
+                    cluster.data_procs[0].wait(timeout=10)
+                    cluster.restart_crashed_node(metadata=False, index=0)
+                assert wait_until(read, timeout_s=30) == {"value": 7}, (
+                    cluster.debug_logs()
+                )
+
             # Lose the signer configuration while retaining the trusted
             # launch requirement. Reads and completed backups remain usable.
             monkeypatch.delenv("ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG")
             if coordinator == "metadata":
                 monkeypatch.delenv("ANTFLY_NATIVE_RESTORE_MANIFEST_POLICY")
-                cluster.cold_restart_metadata_voters()
-                leader = cluster.current_metadata_leader()
-                endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+            restart_coordinator()
+            if coordinator == "metadata":
                 denied_destination = destination_name + "-without-verifier"
                 denied_dest_key = secrets.token_hex(16)
                 _write_keyring(cluster.primary_keyrings / f"{denied_dest_key}.json")
@@ -452,17 +470,28 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                 assert wait_until(lambda: read(destination), timeout_s=30) == {
                     "value": 7
                 }
-            else:
-                cluster.data_procs[0].kill()
-                cluster.data_procs[0].wait(timeout=10)
-                cluster.restart_crashed_node(metadata=False, index=0)
-            assert wait_until(read, timeout_s=30) == {"value": 7}, cluster.debug_logs()
             denied = publish("missing-signer-config")
             assert denied.status_code == 503, (denied.text, cluster.debug_logs())
             assert (
                 "encrypted backup requires configured manifest signers" in denied.text
             )
             assert not (repository / "refs" / "missing-signer-config").exists()
+
+            newer = json.loads(required_policy.read_text())
+            newer["generation"] += 1
+            required_policy.write_text(json.dumps(newer))
+            monkeypatch.setenv(
+                "ANTFLY_NATIVE_BACKUP_MANIFEST_SIGNER_CONFIG", str(config)
+            )
+            monkeypatch.delenv("ANTFLY_REQUIRE_NATIVE_BACKUP_MANIFEST_SIGNING")
+            restart_coordinator()
+            denied = publish("stale-signer-config")
+            assert denied.status_code == 503, (denied.text, cluster.debug_logs())
+            assert (
+                "encrypted backup signer policy does not match the required policy"
+                in denied.text
+            )
+            assert not (repository / "refs" / "stale-signer-config").exists()
             failed = False
         finally:
             cluster.stop(test_failed=failed)

@@ -692,6 +692,20 @@ is omitted at startup, the server can still serve other requests, but a
 native backup returns `503` before collecting shard data or publishing
 a ref. Use the same launch policy when replacing a coordinator.
 
+To fence a restored signer configuration during rotation, set
+`ANTFLY_NATIVE_BACKUP_MANIFEST_REQUIRED_POLICY` to the absolute path to
+the active verifier policy on each coordinator. Provision this file
+independently of the signer configuration. The setting requires signing
+and binds fresh native backups to the exact repository ID, policy
+generation and both verifier fingerprints. A coordinator with a stale
+configuration serves ordinary reads and rejects a new backup before
+contacting shard owners or either signer. During rotation, qualify the
+successor signer configuration against the new required policy on every
+backup coordinator. Withdraw repository write access from older
+coordinators before activating the new policy. Recovery can continue
+using an independently authorized historical policy for an existing
+backup.
+
 ```json
 {
   "version": 1,

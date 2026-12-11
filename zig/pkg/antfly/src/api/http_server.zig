@@ -1975,6 +1975,7 @@ pub const ApiHttpServerConfig = struct {
     native_backup_manifest_signing: ?@import("native_backup_repository.zig").ManifestSigning = null,
     native_backup_manifest_signer_endpoints: ?*@import("native_backup_repository.zig").HostedSignerConfiguration = null,
     require_native_backup_manifest_signing: bool = false,
+    required_native_backup_manifest_policy: ?@import("../storage/backup_manifest_attestation.zig").PolicyPin = null,
     /// Trusted recovery configuration. Its owner outlives the API server.
     native_restore_manifest_verifier: ?*@import("../storage/backup_manifest_attestation.zig").RecoveryPolicy = null,
     native_restore_keyring_file: ?[]const u8 = null,
@@ -6075,18 +6076,23 @@ pub const ApiHttpServer = struct {
 
     /// Internal repository coordinator for a catalog-authorized native table.
     pub fn publishNativeBackupToRepository(self: *ApiHttpServer, table: []const u8, backup_id: []const u8, location: *backups_api.BackupLocation, keyring_path: []const u8, request: api_operation.RequestContext) ![64]u8 {
-        if (self.cfg.require_native_backup_manifest_signing and self.cfg.native_backup_manifest_signing == null and self.cfg.native_backup_manifest_signer_endpoints == null)
-            return error.NativeBackupManifestSigningRequired;
+        const inline_signing = self.cfg.native_backup_manifest_signing;
+        const signer_endpoints = self.cfg.native_backup_manifest_signer_endpoints;
+        if (inline_signing != null and signer_endpoints != null) return error.InvalidBackupSignerConfiguration;
+        try @import("../storage/native_backup_signers.zig").requireSigning(
+            self.cfg.require_native_backup_manifest_signing,
+            self.cfg.required_native_backup_manifest_policy,
+            if (signer_endpoints) |configured| &configured.policy else if (inline_signing) |configured| configured.authentication.policy else null,
+        );
         const io = self.sharedApiFilesystemIo() orelse return error.BackupStorageUnavailable;
         const repository_io = self.backupLocationIo(location) orelse return error.BackupStorageUnavailable;
         var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location };
         const native_repository = @import("native_backup_repository.zig");
         var endpoint_signers: native_repository.HostedSigners = undefined;
-        const signing = if (self.cfg.native_backup_manifest_signer_endpoints) |configured| endpoints: {
-            if (self.cfg.native_backup_manifest_signing != null) return error.InvalidBackupSignerConfiguration;
+        const signing = if (signer_endpoints) |configured| endpoints: {
             endpoint_signers = .init(configured, self.alloc, self.sharedApiNetworkIo() orelse return error.HttpExecutorUnavailable);
             break :endpoints endpoint_signers.signing(configured);
-        } else self.cfg.native_backup_manifest_signing;
+        } else inline_signing;
         var backend = adapter.backend();
         if (signing) |configured| backend.attestation = configured.authentication;
         const publisher: native_repository.Coordinator = .{
@@ -20381,6 +20387,7 @@ pub const ApiHttpServer = struct {
             error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
             error.BackupManifestTooLarge, error.CatalogCommandTooLarge => error.BackupManifestTooLarge,
             error.NativeBackupManifestSigningRequired => error.NativeBackupManifestSigningRequired,
+            error.NativeBackupManifestPolicyChanged => error.NativeBackupManifestPolicyChanged,
             error.BackupStorageUnavailable, error.BackupStagingUnavailable, error.HttpExecutorUnavailable, error.SettingAuthorityUnavailable, error.BackupAttestationSignerUnavailable, error.InvalidBackupSignerCredential, error.StorageOwnerAdmissionPending, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged, error.ReadUnavailable => error.NativeBackupUnavailable,
             else => if (metadata_authority.isRetryableError(err)) error.NotLeader else blk: {
                 std.log.warn("encrypted table backup failed class={s}", .{@errorName(err)});
@@ -73135,6 +73142,16 @@ test "native backup repository publishes only complete current encrypted capture
             .slhdsa = .{ .ptr = &signers, .sign = Signers.slhdsa },
         },
     };
+    var required_policy = policy.pin();
+    required_policy.generation += 1;
+    server.cfg.required_native_backup_manifest_policy = required_policy;
+    try std.testing.expectEqual(@as(u16, 503), try Fixture.publicBackup(&server, public_url, public_body));
+    try std.testing.expectEqual(@as(usize, 0), fixture.streams);
+    try std.testing.expectEqual(@as(usize, 0), signers.mldsa_calls);
+    try std.testing.expectEqual(@as(usize, 0), signers.slhdsa_calls);
+    try std.testing.expect(!try backend.contains(backend.context, "refs/public"));
+
+    server.cfg.required_native_backup_manifest_policy = policy.pin();
     try std.testing.expectEqual(@as(u16, 503), try Fixture.publicBackup(&server, public_url, public_body));
     try std.testing.expect(!try backend.contains(backend.context, "refs/public"));
     signers.available = true;
