@@ -135440,6 +135440,135 @@ test "db removing one repair pin preserves pressure gate for another index" {
     try std.testing.expect(!db.async_context.index_repair_replay_pinned.load(.acquire));
 }
 
+test "passage replacement times final acknowledgement through autonomous dense catch-up" {
+    const a = std.testing.allocator;
+    var active_dir = try TestDirectory.init("passage-active");
+    defer active_dir.cleanup();
+    var replacement_dir = try TestDirectory.init("passage-replacement");
+    defer replacement_dir.cleanup();
+    const options: OpenOptions = .{
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    var active = try DB.open(a, active_dir.path(), options);
+    defer active.close();
+    var replacement = try DB.open(a, replacement_dir.path(), options);
+    defer replacement.close();
+    const dimensions = 768;
+    const Fixture = struct {
+        fn writeRow(arena: Allocator, id: usize, marker: bool) !types.BatchWrite {
+            var values: [dimensions]u16 = @splat(0);
+            // Reserve the last axis for the tracked row, so its exact cosine
+            // rank is unique independently of insertion order.
+            if (marker) {
+                values[dimensions - 1] = 1;
+            } else {
+                values[id % (dimensions - 2)] = 1;
+                values[dimensions - 2] = @intCast(1 + id % 7);
+            }
+            const key = try std.fmt.allocPrint(arena, "row-{d}", .{id});
+            const value = try std.json.Stringify.valueAlloc(arena, .{ .page = key, ._embeddings = .{ .vec = &values } }, .{});
+            return .{ .key = key, .value = value };
+        }
+        fn lookup(db: *DB, key: []const u8, targeted: bool) !bool {
+            var vector: [dimensions]f32 = @splat(0);
+            vector[dimensions - 1] = 1;
+            var result = try db.search(std.testing.allocator, .{
+                .index_name = "vec",
+                .limit = 1,
+                .dense = .{ .vector = &vector, .k = 1 },
+                .filter_doc_ids = if (targeted) &.{key} else &.{},
+                .fields = &.{"page"},
+                .include_all_fields = false,
+            });
+            defer result.deinit();
+            if (result.hits.len == 0 or !std.mem.eql(u8, key, result.hits[0].id)) return false;
+            const json = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, result.hits[0].stored_data orelse return error.MissingPageProjection, .{});
+            defer json.deinit();
+            const page = json.value.object.get("page") orelse return error.MissingPageProjection;
+            try std.testing.expectEqualStrings(key, page.string);
+            return true;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for ([_]*DB{ &active, &replacement }) |db| {
+        try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"cosine\",\"external\":true}" });
+        const seed = try Fixture.writeRow(arena.allocator(), 0, db == &active);
+        try db.batch(.{ .writes = &.{seed}, .sync_level = .full_index });
+    }
+    const Reader = struct {
+        db: *DB,
+        stop: std.atomic.Value(bool) = .init(false),
+        successes: std.atomic.Value(usize) = .init(0),
+        ready: std.Io.Event = .unset,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            defer self.ready.set(std.testing.io);
+            while (!self.stop.load(.acquire)) {
+                const match = Fixture.lookup(self.db, "row-0", true) catch |err| {
+                    self.err = err;
+                    return;
+                };
+                if (!match) {
+                    self.err = error.MissingActivePassage;
+                    return;
+                }
+                _ = self.successes.fetchAdd(1, .release);
+                self.ready.set(std.testing.io);
+                sleepNs(10 * std.time.ns_per_ms);
+            }
+        }
+    };
+    const seed_rows = readEnvUsize("ANTFLY_BENCH_REPLACEMENT_SEED_ROWS", 0);
+    var seed_start: usize = 0;
+    while (seed_start < seed_rows) {
+        _ = arena.reset(.retain_capacity);
+        var seed_batch: [128]types.BatchWrite = undefined;
+        const count = @min(seed_rows - seed_start, seed_batch.len);
+        for (seed_batch[0..count], 0..) |*row, i| row.* = try Fixture.writeRow(arena.allocator(), 1025 + seed_start + i, false);
+        try replacement.batch(.{ .writes = seed_batch[0..count], .sync_level = .full_index });
+        seed_start += count;
+    }
+    try std.testing.expect(!try Fixture.lookup(&replacement, "row-1024", true));
+    const writes = try arena.allocator().alloc(types.BatchWrite, 1024);
+    for (writes, 1..) |*write, id| write.* = try Fixture.writeRow(arena.allocator(), id, id == writes.len);
+    const before = replacement.executor.appliedSequence("vec") orelse 0;
+    var reader: Reader = .{ .db = &active };
+    const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
+    {
+        defer {
+            reader.stop.store(true, .release);
+            thread.join();
+        }
+        reader.ready.waitUncancelable(std.testing.io);
+        const initial_reads = reader.successes.load(.acquire);
+        try std.testing.expect(initial_reads > 0);
+        const started = monotonicTimeNs();
+        for (0..32) |batch| {
+            try replacement.batch(.{ .writes = writes[batch * 32 ..][0..32], .sync_level = .write });
+        }
+        const ack = monotonicTimeNs();
+        const overlapping = reader.successes.load(.acquire) - initial_reads;
+        try std.testing.expect(overlapping != 0);
+        const target = replacement.core.nextDerivedSequence();
+        try std.testing.expect(target > before);
+        var targeted: ?u64 = null;
+        var caught_up: ?u64 = null;
+        var broad: ?u64 = null;
+        while (monotonicTimeNs() - ack < 90 * std.time.ns_per_s) {
+            if (targeted == null and try Fixture.lookup(&replacement, "row-1024", true)) targeted = monotonicTimeNs() - ack;
+            if (caught_up == null and (replacement.executor.appliedSequence("vec") orelse 0) >= target) caught_up = monotonicTimeNs() - ack;
+            if (broad == null and try Fixture.lookup(&replacement, "row-1024", false)) broad = monotonicTimeNs() - ack;
+            if (targeted != null and caught_up != null and broad != null) break;
+            sleepNs(10 * std.time.ns_per_ms);
+        }
+        std.debug.print("PASSAGE_REPLACEMENT batches=32 rows=1024 dims=768 extra_seed_rows={d} writes_ns={d} overlapping_reads={d} target={d} targeted_ns={?d} catch_up_ns={?d} broad_rank_one_ns={?d}\n", .{ seed_rows, ack - started, overlapping, target, targeted, caught_up, broad });
+        try std.testing.expect(targeted != null and caught_up != null and broad != null);
+    }
+    if (reader.err) |err| return err;
+}
+
 test "dense replacement publishes a vector acknowledged after its build snapshot" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("dense-activation-replay");

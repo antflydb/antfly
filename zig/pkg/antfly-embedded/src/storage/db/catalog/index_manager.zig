@@ -55735,7 +55735,12 @@ test "replay matrix reads exact native base across five qualification-sized leaf
     var manager = try IndexManager.initWithOptions(alloc, path, .{ .vector_block_storage = native.storage() });
     defer manager.deinit();
     manager.primary_store = &store;
-    try manager.addAllNoBackfill(&store, &.{.{ .name = "v", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"l2_squared\",\"external\":true}" }});
+    const cosine = getenv("ANTFLY_BENCH_SPLIT_COSINE") != null;
+    const config = if (cosine)
+        "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"cosine\",\"external\":true}"
+    else
+        "{\"field\":\"embedding\",\"dims\":768,\"metric\":\"l2_squared\",\"external\":true}";
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "v", .kind = .dense_vector, .config_json = config }});
     const entry = manager.denseIndex("v").?;
 
     const count = 834;
@@ -55848,12 +55853,6 @@ test "replay matrix reads exact native base across five qualification-sized leaf
     entry.index.enableExperimentalExactVectorCapture(true);
     try entry.index.beginExperimentalPostingMutationCapture();
     defer entry.index.cancelExperimentalPostingMutationCapture();
-    const Transform = struct {
-        fn copy(_: *hbc_mod.HBCIndex, input: []const f32, output: []f32) []const f32 {
-            @memcpy(output, input);
-            return output;
-        }
-    };
     const ctx = entry.vector_loader_context.?;
     const benchmark_io = @import("../../benchmark_device_io.zig");
     const cold = getenv("ANTFLY_BENCH_SPLIT_COLD") != null;
@@ -55892,7 +55891,7 @@ test "replay matrix reads exact native base across five qualification-sized leaf
         for ([_]usize{ 166, 167, 167, 167, 167 }) |members| {
             const end = offset + members;
             const leaf_start_ns = platform_time.monotonicNs();
-            try IndexManager.loadDenseVectorsForHbcBatchIntoTransformedMatrixWithReplay(ctx, ids[offset..end], metadata[offset..end], positions[offset..end], matrix, &scratch, 768, entry.index, Transform.copy, true);
+            try IndexManager.loadDenseVectorsForHbcBatchIntoTransformedMatrixWithReplay(ctx, ids[offset..end], metadata[offset..end], positions[offset..end], matrix, &scratch, 768, entry.index, hbc_mod.HBCIndex.transformVector, true);
             slowest_ns = @max(slowest_ns, platform_time.monotonicNs() -| leaf_start_ns);
             offset = end;
         }
@@ -55903,13 +55902,15 @@ test "replay matrix reads exact native base across five qualification-sized leaf
             std.debug.print("split_matrix_io wave={d} reads={d} bytes={d}\n", .{ wave, after.reads - before.reads, after.bytes - before.bytes });
         }
         if (cold) std.debug.print("split_matrix_residency wave={d} initially_evicted_pages={d}\n", .{ wave, evicted_pages });
-        if (getenv("ANTFLY_BENCH_METRICS") != null) std.debug.print("split_matrix direct={} members={d} dims=768 leaves=5 elapsed_ns={d} slowest_leaf_ns={d} batch_reads={d} scalar_reads={d}\n", .{ direct, count, elapsed_ns, slowest_ns, session.raw_batch_reads, session.raw_scalar_reads });
+        if (getenv("ANTFLY_BENCH_METRICS") != null) std.debug.print("split_matrix direct={} cosine={} members={d} dims=768 leaves=5 elapsed_ns={d} slowest_leaf_ns={d} batch_reads={d} scalar_reads={d}\n", .{ direct, cosine, count, elapsed_ns, slowest_ns, session.raw_batch_reads, session.raw_scalar_reads });
         try std.testing.expectEqual(@as(usize, count), offset);
         for (ids, positions) |id, position| {
             const row = matrix[position * 768 ..][0..768];
-            try std.testing.expectEqual(@as(f32, @floatFromInt(id - 1)), row[0]);
+            const first: f32 = @floatFromInt(id - 1);
+            const scale: f32 = if (cosine) 1 / @sqrt(first * first + 1) else 1;
+            try std.testing.expectApproxEqAbs(first * scale, row[0], 0.000001);
             try std.testing.expect(std.mem.allEqual(f32, row[1..767], 0));
-            try std.testing.expectEqual(@as(f32, 1), row[767]);
+            try std.testing.expectApproxEqAbs(scale, row[767], 0.000001);
         }
         try std.testing.expectEqual(@as(u64, 5), session.matrix_generation_attempts);
         try std.testing.expectEqual(@as(u64, 0), session.matrix_generation_rejections);
