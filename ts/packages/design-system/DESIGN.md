@@ -328,6 +328,8 @@ breadcrumb shows the current page alone.
   menu, and the copy control beside a value.
 - **Loading** is a skeleton in the shape of the content. **Errors** are an alert with a
   retry, in place of the content that failed.
+- **When the noun a page shows is turned off on the instance**, the page shows one notice
+  in place of its content, saying what is off.
 - **Limits are stated at the control**, before the person hits them.
 - **A secret or a password is hidden as it is typed.** A labelled checkbox under the field
   shows it ("Show value", "Show password").
