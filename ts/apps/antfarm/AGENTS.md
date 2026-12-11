@@ -80,7 +80,13 @@ is in `ANTFARM.md`; workspace conventions are in `ts/AGENTS.md`.
 - Where Antfarm handles sign-in, `apiRequest` sends none of the browser's own credentials,
   so a refusal comes back to the page as a 401 and the browser does not ask for a password
   in a prompt of its own. The shared client of `@antfly/sdk` is made with
-  `sessionFetchFor(apiUrl)` as its `fetch`, so its requests do the same. A request sent any other way must too.
+  `sessionFetchFor(apiUrl)` as its `fetch`, so its requests do the same. A request sent
+  any other way must too.
+- The signed-in person's credentials belong to the server of the data API. Every place
+  that attaches an `Authorization` header asks `credentialsMayGoTo(target, apiUrl)` in
+  `src/lib/api-request.ts` first, so they never go to another server, such as an
+  inference address set to somewhere else. `sessionFetchFor(apiUrl)` applies the same
+  rule to the SDK client.
 - Signing in is in `src/lib/sign-in.ts` and `src/components/auth-provider.tsx`. The
   session is kept in memory and is gone when the page is loaded again. The client the
   screens share (`useApi`) carries it.
