@@ -3775,13 +3775,15 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=F
         "scope": scope,
         "snapshots": [{"path": path, "cut": cut} for path in snapshot_members],
     }
+    directory_keys = cluster.primary_keyrings / f"{policy}.json"
+    transfer_keys = cluster.snapshot_keyrings / f"{policy}.json"
     command = [
         cluster.binary,
         "storage",
         "verify-raft-ordinary-state",
         retained,
-        cluster.primary_keyrings / f"{policy}.json",
-        cluster.snapshot_keyrings / f"{policy}.json",
+        directory_keys,
+        transfer_keys,
     ]
 
     def verify(expected):
@@ -3796,11 +3798,12 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=F
     assert report.returncode == 0, report.stderr.decode(errors="replace")
     observed = json.loads(report.stdout)
     assert observed["descriptor"] == descriptor
-    assert (observed["files"], observed["sha256"]) == _retained_tree_pin(
+    pinned_files, pinned_digest = _retained_tree_pin(
         retained,
         retained.rglob("*"),
         b"antfly/raft/retained-ordinary-state/v1",
     )
+    assert (observed["files"], observed["sha256"]) == (pinned_files, pinned_digest)
     snapshot_wrappers = {
         (wrapper["path"], wrapper["role"]): wrapper["wrapping_key_id"]
         for wrapper in observed["wrappers"]
@@ -3811,6 +3814,63 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=F
         for path in snapshot_members
         for role in ("snapshot", "manifest", "projection", "primary")
     }
+    if retain_copy:
+        inventory = cluster.root / "ordinary-checkpoint-key-audit.json"
+        inventory.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "copies": [
+                        dict(
+                            ref="ordinary-state",
+                            format="raft_ordinary_state",
+                            path=retained.name,
+                            sha256=pinned_digest,
+                            descriptor=descriptor,
+                        )
+                    ],
+                }
+            )
+        )
+
+        def audit_retirement(option, value, exit_code):
+            scripts = Path(__file__).resolve().parents[3] / "scripts"
+            audit = subprocess.run(
+                [
+                    sys.executable,
+                    scripts / "verify_retained_backup_keys.py",
+                    inventory,
+                    "--antfly",
+                    cluster.binary,
+                    "--directory-keyring",
+                    directory_keys,
+                    "--snapshot-transfer-keyring",
+                    transfer_keys,
+                    "--timeout",
+                    "30",
+                    option,
+                    value,
+                ],
+                capture_output=True,
+                timeout=45,
+            )
+            assert audit.returncode == exit_code and audit.stdout, (
+                audit.stdout,
+                audit.stderr,
+            )
+            (result,) = json.loads(audit.stdout)["copies"]
+            return result
+
+        blocked = audit_retirement("--retiring-key", "test", 1)
+        assert blocked["status"] == "requires_key"
+        assert blocked["wrappers"] == observed["wrappers"]
+        clear = audit_retirement("--retiring-key", "unrelated-key", 0)
+        assert clear["status"] == "verified_other_key"
+        cipher = audit_retirement("--retiring-archive-cipher", "aes256-gcm", 2)
+        assert (cipher["status"], cipher["reason"]) == (
+            "unverified",
+            "archive_cipher_unverified",
+        )
     omitted = descriptor["snapshots"][:-1]
     incomplete = {**descriptor, "snapshots": omitted}
     if not omitted:
@@ -3824,6 +3884,9 @@ def _audit_ordinary_checkpoint(cluster, route, artifact, donor, *, retain_copy=F
         handle.write(bytes([byte[0] ^ 1]))
     damaged = verify(descriptor)
     assert damaged.returncode != 0 and not damaged.stdout
+    if retain_copy:
+        damaged_audit = audit_retirement("--retiring-key", "unrelated-key", 2)
+        assert damaged_audit["status"] == "unverified"
 
 
 def _audit_retained_rotation(cluster, replica, group, target, policy):

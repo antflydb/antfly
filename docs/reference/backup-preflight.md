@@ -492,9 +492,17 @@ snapshots, supply the trusted transfer `scope` and `cohort` identity.
 Use `-` in place of the transfer keyring if the snapshot list is empty.
 The digest uses the generation file framing above and the domain
 `antfly/raft/retained-ordinary-state/v1`. It covers `raft-log/`,
-`managed-apply/`, and `snapshots/`. The original primary, selection
-records, captured transfers, and installed cohort generations each
-require their own inventory entries.
+`managed-apply/`, and `snapshots/`. Include each retained snapshot path
+even when its contents match another snapshot. The wrapping-key audit
+reports the snapshot, manifest, projection and primary wrappers for
+each path. Exit status 1 means a verified copy still uses a retiring
+wrapping key. Exit status 2 means the inventory is incomplete or a copy
+could not be verified. A cipher-retirement audit containing an ordinary
+Raft state entry returns exit status 2 until per-frame cipher verification
+is available for that format.
+
+The original primary, selection records, captured transfers, and
+installed cohort generations each require their own inventory entries.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Before
