@@ -378,6 +378,35 @@ pub const Node = struct {
         return encoded;
     }
 
+    fn fencedRotationTicket(self: Node, a: std.mem.Allocator, io: std.Io, ticket: managed_file.Ticket, catalog: ManagedFileCatalog, context: RequestContext, sequence: u64) !std.json.Parsed(managed_file.Ticket) {
+        const encoded = try self.fetchManagedFileRotation(a, io, ticket, catalog, context, .{ .sequence = sequence, .recovery = true });
+        defer a.free(encoded);
+        const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+        errdefer parsed.deinit();
+        try parsed.value.validate(a);
+        if (parsed.value.reporter != ticket.reporter or !std.meta.eql(parsed.value.entry.plan, ticket.entry.plan))
+            return error.StoreRootEnrollmentChanged;
+        return parsed;
+    }
+
+    fn submitFencedRotation(self: Node, a: std.mem.Allocator, io: std.Io, authorized: managed_file.Ticket, rotation: managed_file.Rotation, catalog: ManagedFileCatalog, context: RequestContext) !void {
+        try context.ensureActive();
+        const signing = local.storage_db_root_signing_identity;
+        var root = try self.matchingRoot(a, io, authorized);
+        defer std.crypto.secureZero(u8, &root.seed);
+        const intent: managed_file.RotationCommand = .{ .plan = authorized.entry.plan, .rotation = rotation };
+        const proof = if (authorized.rotation_pq_key_id) |id| proof: {
+            var pq = (try signing.loadPqIdentity(a, io, self.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            if (!std.crypto.timing_safe.eql([32]u8, pq.key_id, id)) return error.StoreRootEnrollmentChanged;
+            const installed = authorized.entry.installed orelse return error.StoreRootEnrollmentChanged;
+            break :proof try managed_file.RotationCutover.signHybrid(a, intent, authorized.reporter, installed.root.root_generation, root, &pq);
+        } else try managed_file.RotationCutover.sign(a, intent, authorized.reporter, root);
+        try context.ensureActive();
+        const response = try catalog.call(catalog.ptr, a, context, .{ .managed_table_file = .{ .commit_rotation = .{ .intent = intent, .proof = proof } } });
+        a.free(response);
+    }
+
     pub fn managedRaftBootstrapRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64) !managed_file.TicketRequest {
         return self.ticketRequest(a, io, authority, group, reporter, .bootstrap, null);
     }
@@ -2925,13 +2954,9 @@ pub const Replica = struct {
         const fence = record.rotation_fence orelse return;
         const selection = record.selection();
         const pin = selection.rotation.?;
-        const encoded = try node.fetchManagedFileRotation(a, io, ticket.file, catalog, context, .{ .sequence = pin.sequence, .recovery = true });
-        defer a.free(encoded);
-        const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{ .duplicate_field_behavior = .@"error" });
+        const parsed = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
         defer parsed.deinit();
         const authorized = parsed.value;
-        try authorized.validate(a);
-        if (authorized.reporter != ticket.file.reporter or !std.meta.eql(authorized.entry.plan, plan)) return error.StoreRootEnrollmentChanged;
         const decision = try authorized.entry.rotationDecision(a, pin.sequence);
         if (decision == .superseded) {
             try context.ensureActive();
@@ -2948,9 +2973,16 @@ pub const Replica = struct {
             try context.ensureActive();
             return node.finishCohortRotationFence(a, io, plan, record, .cancel);
         }
-        if (decision == .pending) return error.ReadUnavailable;
+        if (decision == .pending and !rotation.resume_cutover) return error.ReadUnavailable;
         var opened = try openCheckpointBootstrap(a, io, node, ticket, request, secret, fields, grant_secret, selection, fence.recipient_state);
         defer opened.deinit();
+        if (decision == .pending) {
+            try node.submitFencedRotation(a, io, authorized, rotation, catalog, context);
+            const confirmed = try node.fencedRotationTicket(a, io, ticket.file, catalog, context, pin.sequence);
+            defer confirmed.deinit();
+            const outcome = try confirmed.value.entry.rotationDecision(a, pin.sequence);
+            if (outcome != .committed or !std.meta.eql(outcome.committed, rotation)) return error.MetadataMutationOutcomeUnknown;
+        }
         try context.ensureActive();
         try node.finishCohortRotationFence(a, io, plan, record, .commit);
     }

@@ -488,7 +488,9 @@ pub const managed_file_rotation_version: u16 = 307;
 pub const managed_file_rotation_cutover_version: u16 = 308;
 /// Cutover decisions can carry an enrolled ML-DSA-87 countersignature.
 pub const managed_file_rotation_cutover_pq_version: u16 = 309;
-pub const current_version: u16 = managed_file_rotation_cutover_pq_version;
+/// A fenced rotation can submit its decision after restarting the same root.
+pub const managed_file_rotation_resumable_version: u16 = 310;
+pub const current_version: u16 = managed_file_rotation_resumable_version;
 
 pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:topology_activation_v1:{d}", .{group_id});

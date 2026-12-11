@@ -3252,8 +3252,13 @@ also confirm cancellation and restore the exact predecessor selection. If
 the predecessor used the original local owner, recovery clears the
 selection record. A newer reservation proves cancellation of an older
 sequence because a committed cutover cannot advance to a new sequence in
-this journal. An outstanding decision keeps the fence in place. The live
-worker still needs to submit the decision. Later checkpoint receivers
+this journal. Decoder 310 gives a rotation reservation a `resume_cutover`
+option to authorize startup submission of a fenced cutover. The recovering owner reopens the candidate
+at the recorded Raft cut before signing. It uses the current reporter on
+the same enrolled physical root and the enrolled ML-DSA verifier when
+present. Startup reads metadata again before selecting the candidate. If
+the submit result is uncertain, the fence stays in place until that read
+confirms a decision. Later checkpoint receivers
 carry forward the selected rotation sequence and wrapping digest. The
 storage owner reads the wrapping IDs from the authenticated local
 primary and uses them explicitly when staging the replacement. Both a
@@ -3322,6 +3327,13 @@ from the old owner, rechecked a retained candidate on retry, and recovered
 the later cut and primary receipt with the same rotation sequence and
 wrapping digest. The exported kernel verifier checked that digest on a
 checkpoint opened through the linked storage owner.
+
+The macOS arm64 Raft recovery runner at SHA-256 prefix `dc0e869e1c7a`
+reopened a pending fence from the same physical root under a new reporter
+and submitted the enrolled ML-DSA-87 proof. The test dropped the response
+after metadata committed, observed that the local fence was still in
+place, and retried startup. The committed decision selected the exact
+candidate without a second submission.
 
 A named protected table in an embedded directory can replace its file and field
 data keys together. The operator records a random operation ID and the current

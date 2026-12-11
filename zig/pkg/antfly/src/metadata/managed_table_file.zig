@@ -425,6 +425,12 @@ pub const Ticket = struct {
     authority: birth.RangeAuthority,
     entry: Entry,
     reporter: u64,
+    rotation_pq_key_id: ?[32]u8 = null,
+
+    pub fn jsonStringify(self: Ticket, stream: anytype) @TypeOf(stream.*).Error!void {
+        if (self.rotation_pq_key_id) |id| return stream.write(.{ .authority = self.authority, .entry = self.entry, .reporter = self.reporter, .rotation_pq_key_id = id });
+        return stream.write(.{ .authority = self.authority, .entry = self.entry, .reporter = self.reporter });
+    }
 
     pub fn validate(self: Ticket, a: std.mem.Allocator) !void {
         const plan = self.entry.plan;
@@ -514,6 +520,15 @@ pub const Rotation = struct {
     cut_index: u64,
     manifest_sha256: [32]u8,
     wrapping_sha256: [32]u8,
+    resume_cutover: bool = false,
+
+    pub fn nativeJsonSkipField(self: Rotation, comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "resume_cutover") and !self.resume_cutover;
+    }
+
+    pub fn jsonStringify(self: Rotation, stream: anytype) @TypeOf(stream.*).Error!void {
+        try enrollment.writeFields(self, stream);
+    }
 
     fn validate(self: Rotation, plan: Plan) !void {
         if (plan.cohort_digest == null or self.sequence == 0 or self.cut_term == 0 or self.cut_index == 0 or
@@ -630,8 +645,13 @@ pub const Command = union(enum) {
     pub fn rotationProtocolVersion(self: Command) ?u16 {
         const protocol = @import("topology_protocol.zig");
         return switch (self) {
-            .authorize_rotation, .cancel_rotation => protocol.managed_file_rotation_version,
-            .commit_rotation => |commit| if (commit.proof.hybrid != null)
+            .authorize_rotation, .cancel_rotation => |intent| if (intent.rotation.resume_cutover)
+                protocol.managed_file_rotation_resumable_version
+            else
+                protocol.managed_file_rotation_version,
+            .commit_rotation => |commit| if (commit.intent.rotation.resume_cutover)
+                protocol.managed_file_rotation_resumable_version
+            else if (commit.proof.hybrid != null)
                 protocol.managed_file_rotation_cutover_pq_version
             else
                 protocol.managed_file_rotation_cutover_version,
@@ -644,7 +664,7 @@ pub const Command = union(enum) {
     }
 
     pub fn requiresLiveInstallation(self: Command) bool {
-        return self == .authorize_rotation or self == .commit_rotation;
+        return self == .authorize_rotation or (self == .commit_rotation and !self.commit_rotation.intent.rotation.resume_cutover);
     }
 
     pub fn plan(self: Command) Plan {
@@ -697,7 +717,8 @@ pub const Entry = struct {
         if (!rotation.cancelled and !std.crypto.timing_safe.eql([32]u8, rotation.request.predecessor_sha256, installed.rotationPredecessorDigest())) return error.StoreRootEnrollmentChanged;
         if (rotation.cutover) |proof| {
             if (rotation.cancelled) return error.StoreRootEnrollmentChanged;
-            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, installed.root.reporter_incarnation, installed.root.root_generation, null);
+            const reporter = if (rotation.request.resume_cutover) proof.reporter else installed.root.reporter_incarnation;
+            try proof.verify(a, .{ .plan = self.plan, .rotation = rotation.request }, reporter, installed.root.root_generation, null);
         }
     }
 
@@ -731,11 +752,23 @@ pub const Entry = struct {
         return proof.hybrid != null;
     }
 
+    pub fn rotationProtocolVersion(self: Entry) ?u16 {
+        const state = self.rotation orelse return null;
+        const protocol = @import("topology_protocol.zig");
+        if (state.request.resume_cutover) return protocol.managed_file_rotation_resumable_version;
+        if (state.cutover) |proof| return if (proof.hybrid != null)
+            protocol.managed_file_rotation_cutover_pq_version
+        else
+            protocol.managed_file_rotation_cutover_version;
+        return protocol.managed_file_rotation_version;
+    }
+
     pub fn verifyHybridRotationCutover(self: Entry, a: std.mem.Allocator, public: *const signing.PqPublicKey) !void {
         const state = self.rotation orelse return error.Forbidden;
         const proof = state.cutover orelse return error.Forbidden;
         const installed = self.installed orelse return error.StoreRootEnrollmentChanged;
-        try proof.verifyHybrid(a, .{ .plan = self.plan, .rotation = state.request }, installed.root.reporter_incarnation, installed.root.root_generation, public);
+        const reporter = if (state.request.resume_cutover) proof.reporter else installed.root.reporter_incarnation;
+        try proof.verifyHybrid(a, .{ .plan = self.plan, .rotation = state.request }, reporter, installed.root.root_generation, public);
     }
 
     /// Only a pending reservation can be cancelled or committed to cutover.
@@ -832,6 +865,9 @@ pub fn apply(a: std.mem.Allocator, txn: anytype, command: Command, current: Plac
                 _ = try installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
             const state = command.rotationState().?;
             if (std.meta.eql(next.rotation, @as(?RotationState, state))) return;
+            if (state.cutover) |proof| {
+                if (proof.reporter != current.reporter_incarnation) return error.StoreRootEnrollmentChanged;
+            }
             next.rotation = state;
             try next.validateRotation(a);
             try next.requireRotationTransition(previous.?.value);
