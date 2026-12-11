@@ -60,8 +60,12 @@ pub fn add(
         owner_imports.boundary_profile = if (index == 2) .enrichment else .owner;
         if (index == 2)
             owner_imports.configureEnrichment(b, module, true)
-        else
-            owner_imports.configureStorage(b, module, true);
+        else if (index == 1) {
+            // This suite drives the public API-key document route against a
+            // paused storage owner. Reuse the combined API/storage contracts.
+            owner_imports.configureStorageBenchmark(b, module);
+            module.addImport("antfly_lite_options", owner_imports.lite_options);
+        } else owner_imports.configureStorage(b, module, true);
         owner_imports.storage_boundary.configureProfile(module, true, true, owner_imports.boundary_profile);
         if (comptime index < 3) {
             const tests = @import("linked_tests.zig").add(b, .{

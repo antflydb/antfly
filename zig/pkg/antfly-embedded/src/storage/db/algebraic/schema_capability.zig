@@ -637,6 +637,14 @@ fn boundedScalarForTemplateType(field_type: []const u8) ?[]const u8 {
     return null;
 }
 
+pub fn schemaFingerprintAlloc(alloc: Allocator, schema_json: []const u8) ![]u8 {
+    var parsed = try schema_mod.parseValidatedTableSchema(alloc, schema_json);
+    defer parsed.deinit(alloc);
+    var plan = try compilePlanAlloc(alloc, parsed);
+    defer plan.deinit(alloc);
+    return capabilityFingerprintAlloc(alloc, plan);
+}
+
 pub fn configJsonFromSchemaJsonAlloc(alloc: Allocator, table_name: []const u8, schema_json: []const u8) ![]u8 {
     var parsed = try schema_mod.parseValidatedTableSchema(alloc, schema_json);
     defer parsed.deinit(alloc);

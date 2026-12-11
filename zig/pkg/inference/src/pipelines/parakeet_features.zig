@@ -27,6 +27,7 @@
 //! identical rows without it.
 
 const std = @import("std");
+const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const generic = @import("inference_audio");
 const parakeet = @import("../models/parakeet.zig");
 
@@ -77,14 +78,18 @@ pub const LogMelConfig = struct {
 };
 
 pub fn compute(allocator: std.mem.Allocator, config: parakeet.Config, samples: []const f32) !Features {
-    return computeLogMel(allocator, .{
+    return computeWithControl(allocator, config, samples, null);
+}
+
+pub fn computeWithControl(allocator: std.mem.Allocator, config: parakeet.Config, samples: []const f32, control: ?Control) !Features {
+    return computeLogMelWithControl(allocator, .{
         .sampling_rate = config.sampling_rate,
         .n_fft = config.n_fft,
         .win_length = config.win_length,
         .hop_length = config.hop_length,
         .num_mel_bins = config.num_mel_bins,
         .preemphasis = config.preemphasis,
-    }, samples);
+    }, samples, control);
 }
 
 /// Window, filterbank and FFT plan shared by every frame of one front end.
@@ -170,6 +175,12 @@ pub const LogMelPlan = struct {
     /// from `pcm_start` on and must cover `firstSample(first)` through
     /// `endSample(first + count - 1)` (clipped to the recording). Caller frees.
     pub fn rangeAlloc(self: *LogMelPlan, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize) ![]f32 {
+        return self.rangeAllocWithControl(allocator, pcm, pcm_start, total, first, count, null);
+    }
+
+    /// `rangeAlloc` that checks `control` every 32 frames.
+    pub fn rangeAllocWithControl(self: *LogMelPlan, allocator: std.mem.Allocator, pcm: []const f32, pcm_start: u64, total: u64, first: u64, count: usize, control: ?Control) ![]f32 {
+        if (control) |active| try active.check();
         const n_fft: usize = self.config.n_fft;
         const hop: u64 = self.config.hop_length;
         const n_mels: usize = self.config.num_mel_bins;
@@ -182,6 +193,7 @@ pub const LogMelPlan = struct {
         errdefer allocator.free(out);
         const pre = self.config.preemphasis;
         for (0..count) |i| {
+            if (i % 32 == 0 and i != 0) if (control) |active| try active.check();
             const center = (first + i) * hop;
             for (self.segment, 0..) |*value, k| {
                 const position = @as(i128, center) + @as(i128, k) - @as(i128, n_fft / 2);
@@ -200,13 +212,17 @@ pub const LogMelPlan = struct {
 };
 
 pub fn computeLogMel(allocator: std.mem.Allocator, config: LogMelConfig, samples: []const f32) !Features {
+    return computeLogMelWithControl(allocator, config, samples, null);
+}
+
+pub fn computeLogMelWithControl(allocator: std.mem.Allocator, config: LogMelConfig, samples: []const f32, control: ?Control) !Features {
     const hop: usize = config.hop_length;
     const n_mels: usize = config.num_mel_bins;
     const frames = samples.len / hop;
     if (frames < 2) return error.AudioTooShort;
     var plan = try LogMelPlan.init(allocator, config);
     defer plan.deinit();
-    const out = try plan.rangeAlloc(allocator, samples, 0, samples.len, 0, frames);
+    const out = try plan.rangeAllocWithControl(allocator, samples, 0, samples.len, 0, frames, control);
     errdefer allocator.free(out);
 
     if (!config.normalize) return .{ .data = out, .frames = frames, .n_mels = n_mels };
@@ -278,4 +294,20 @@ test "chunks split long audio into equal pieces" {
     // 70 s with a 30 s limit is three 23.3 s chunks.
     try std.testing.expectEqual(@as(usize, (16000 * 70 + 2) / 3), chunkLength(config, 16000 * 70, 30));
     try std.testing.expectEqual(@as(usize, 16000), chunkLength(config, 16000 * 3, 0));
+}
+
+test "Parakeet feature extraction checks cancellation during frame processing" {
+    const Check = struct {
+        fn run(raw: ?*anyopaque) !void {
+            const count: *usize = @ptrCast(@alignCast(raw.?));
+            count.* += 1;
+            if (count.* == 3) return error.Cancelled;
+        }
+    };
+    var checks: usize = 0;
+    const samples: [8000]f32 = @splat(0);
+    try std.testing.expectError(error.Cancelled, computeWithControl(std.testing.allocator, .{}, &samples, .{
+        .ptr = &checks,
+        .check_fn = Check.run,
+    }));
 }

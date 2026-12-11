@@ -17692,6 +17692,53 @@ test "httpx production path sheds 128 abandoned queries and preserves control re
     try std.testing.expectEqual(@as(u16, 200), recovered.status.code);
 }
 
+/// Exercise the public lookup against the test's paused group-local owner.
+pub fn expectRecoveryDocumentIsolation(reads: table_reads.TableReadSource) !void {
+    const alloc = std.testing.allocator;
+    var auth = try initTestAuthManager(alloc);
+    try bindTestAuthManager(alloc, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var permission = try usermgr.Permission.initOwned(alloc, .table, "docs", .read);
+    defer permission.deinit(alloc);
+    var status = LookupStatusSource{};
+    var server = ApiHttpServer.init(alloc, .{ .auth_enabled = true, .deployment_mode = .standalone, .user_manager = &auth.manager }, status.iface(), reads, null);
+    defer server.deinit();
+    var handler = AntflyApiHandler{ .api_server = &server };
+    for ([_][]const u8{ "east", "west" }, [_][]const u8{ "last", "other" }) |tenant, own| {
+        var user = try auth.manager.createUser(tenant, tenant, &.{permission});
+        defer user.deinit(alloc);
+        const restriction = try std.fmt.allocPrint(alloc, "{{\"term\":{{\"tenant\":\"{s}\"}}}}", .{tenant});
+        defer alloc.free(restriction);
+        try auth.manager.setRowFilter(tenant, "docs", restriction);
+        var key = try auth.manager.createApiKey(tenant, "recovery", &.{permission}, &.{}, null);
+        defer key.deinit(alloc);
+        const header = try std.fmt.allocPrint(alloc, "ApiKey {s}", .{key.encoded});
+        defer alloc.free(header);
+        for ([_][]const u8{ "last", "other", "absent" }) |id| {
+            const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1/db/v1/tables/docs/documents/{s}?consistency=stale", .{id});
+            defer alloc.free(url);
+            var request = try httpx.Request.init(alloc, .GET, url);
+            defer request.deinit();
+            try request.headers.append("authorization", header);
+            var ctx = httpx.Context.init(alloc, undefined, &request);
+            defer ctx.deinit();
+            var result = try handler.lookupKey(&ctx, "docs", id, .{});
+            defer result.deinit();
+            if (std.mem.eql(u8, own, id)) {
+                try std.testing.expectEqual(@as(u16, 200), result.status.code);
+                var row = try std.json.parseFromSlice(struct { tenant: []const u8 }, alloc, result.body.?, .{ .ignore_unknown_fields = true });
+                defer row.deinit();
+                try std.testing.expectEqualStrings(tenant, row.value.tenant);
+            } else {
+                try std.testing.expectEqual(@as(u16, 404), result.status.code);
+                try std.testing.expectEqualStrings("not found", result.body.?);
+            }
+        }
+    }
+}
+
 test "httpx antfly routes require auth and enforce admin middleware" {
     const alloc = std.testing.allocator;
 

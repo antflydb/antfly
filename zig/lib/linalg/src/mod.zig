@@ -788,6 +788,7 @@ pub const crossAttentionHost = attention.crossAttentionHost;
 pub const crossAttentionHostInto = attention.crossAttentionHostInto;
 pub const debertaDisentangledAttentionHost = attention.debertaDisentangledAttentionHost;
 pub const relativeShiftAttentionHost = attention.relativeShiftAttentionHost;
+pub const relativeShiftAttentionScratchBytes = attention.relativeShiftAttentionScratchBytes;
 pub const WindowPack = layout.WindowPack;
 pub const padTokensToWindows = layout.padTokensToWindows;
 pub const unpadWindowTokens = layout.unpadWindowTokens;

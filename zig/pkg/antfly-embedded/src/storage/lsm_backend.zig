@@ -6107,6 +6107,7 @@ pub const Backend = struct {
         @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_lock");
         var wal_lock = try self.acquireWalOperationLock(.exclusive);
         defer wal_lock.release();
+        @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_locked");
         if (self.wal_unrepaired_tail) |torn| {
             // Nothing may be appended after bytes an earlier failure left.
             try wal_mod.repairSegmentTail(self.storage.?, self.allocator, self.root_dir.?, torn.segment, torn.valid_bytes);

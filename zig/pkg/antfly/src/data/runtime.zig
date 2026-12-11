@@ -17988,6 +17988,10 @@ pub const DataServer = struct {
     }
 
     fn baseRequiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
+        // Establish the apply contract before a new split narrows its source.
+        // Finalize must also fence attempts started by an older proposer.
+        if (req.split_transition) |transition| if (transition.kind == .prepare or transition.kind == .finalize)
+            return @import("../common/data_raft_protocol.zig").batch_split_finalize_ack_protocol_version;
         if (req.context_dependency != null) return @import("../common/data_raft_protocol.zig").batch_context_dependency_protocol_version;
         if (req.merge_checkpoint) |checkpoint| if (checkpoint.kind == .qualify_cutover)
             return @import("../common/data_raft_protocol.zig").batch_merge_cutover_receipt_protocol_version;
@@ -22782,6 +22786,10 @@ pub const DataServer = struct {
             return;
         }
 
+        if (kind == .finalize) {
+            const ack = observation.acknowledgement orelse return error.TransitionOperationBusy;
+            if (ack.delta_sequence != observation.delta_sequence) return error.TransitionOperationBusy;
+        }
         if (kind == .prepare and try transitionHasCoordinatedConstraints(self.alloc, table_contract)) {
             _ = try self.ensureRelationalSplitFence(source_group_id, destination_group_id, transition_id, attempt_epoch, .split_source, table_contract);
         }
@@ -23137,7 +23145,10 @@ pub const DataServer = struct {
             var lane = self.replicated_transition_action_lanes.tryAcquire(op.source_group_id) orelse
                 return error.TransitionOperationBusy;
             defer lane.deinit();
-            try self.replicateSplitSourceTransition(op.transition_id, op.attempt_epoch, op.source_group_id, op.destination_group_id, .finalize, "", op.table_contract);
+            self.replicateSplitSourceTransition(op.transition_id, op.attempt_epoch, op.source_group_id, op.destination_group_id, .finalize, "", op.table_contract) catch |err| switch (err) {
+                error.IntegrityTopologyBusy => return error.TransitionOperationBusy,
+                else => return err,
+            };
         } else if (self.local_transition_runtime) |runtime| {
             try runtime.shardOperationAdapter().execute(.{ .finalize_split_source = op });
         } else {

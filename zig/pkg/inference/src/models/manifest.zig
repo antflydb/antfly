@@ -249,6 +249,7 @@ pub const Sparse3DOutputLayout = enum {
 pub const NativeArchHint = enum {
     none,
     whisper,
+    parakeet,
     clip,
     clap,
     florence,
@@ -2384,7 +2385,7 @@ fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const
         return;
     }
 
-    if (manifest.native_arch_hint == .whisper) {
+    if (manifest.native_arch_hint == .whisper or manifest.native_arch_hint == .parakeet) {
         manifest.model_type = .transcriber;
         manifest.model_type_origin = .config;
         return;
@@ -3242,6 +3243,8 @@ fn parseConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator, json_
                 manifest.bert_model_type = .distilbert;
             } else if (std.mem.eql(u8, s, "whisper")) {
                 manifest.native_arch_hint = .whisper;
+            } else if (@import("parakeet.zig").isParakeetModel(s)) {
+                manifest.native_arch_hint = .parakeet;
             } else if (std.mem.eql(u8, s, "florence2") or
                 std.mem.eql(u8, s, "florence-2") or
                 std.mem.startsWith(u8, s, "florence"))
@@ -3412,6 +3415,8 @@ fn parseListingConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator
             manifest.model_type_origin = .config;
             if (std.mem.eql(u8, s, "whisper")) {
                 manifest.native_arch_hint = .whisper;
+            } else if (@import("parakeet.zig").isParakeetModel(s)) {
+                manifest.native_arch_hint = .parakeet;
             } else if (std.mem.eql(u8, s, "florence2") or
                 std.mem.eql(u8, s, "florence-2") or
                 std.mem.startsWith(u8, s, "florence"))
