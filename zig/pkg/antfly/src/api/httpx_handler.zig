@@ -17739,6 +17739,15 @@ pub const RecoveryDocumentProbe = struct {
     }
 
     pub fn check(self: *@This(), query: []const u8, expect_unavailable: bool) !void {
+        return self.checkPolicy(query, expect_unavailable, true);
+    }
+
+    pub fn setEastVisible(self: *@This(), visible: bool) !void {
+        const policy = if (visible) "{\"term\":{\"tenant\":\"east\"}}" else "{\"term\":{\"tenant\":\"unassigned\"}}";
+        try self.auth.manager.setRowFilter("east", "docs", policy);
+    }
+
+    pub fn checkPolicy(self: *@This(), query: []const u8, expect_unavailable: bool, east_visible: bool) !void {
         const alloc = std.testing.allocator;
         var handler = AntflyApiHandler{ .api_server = &self.server };
         for (tenants, [_][]const u8{ "last", "other" }, 0..) |tenant, own, i| {
@@ -17757,7 +17766,7 @@ pub const RecoveryDocumentProbe = struct {
                     try std.testing.expectEqualStrings("group leader unavailable", result.body.?);
                     continue;
                 }
-                if (std.mem.eql(u8, own, id)) {
+                if (std.mem.eql(u8, own, id) and (i != 0 or east_visible)) {
                     try std.testing.expectEqual(@as(u16, 200), result.status.code);
                     var row = try std.json.parseFromSlice(struct { tenant: []const u8, title: ?[]const u8 = null }, alloc, result.body.?, .{ .ignore_unknown_fields = true });
                     defer row.deinit();
