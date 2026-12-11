@@ -100,6 +100,8 @@ pub fn fromStorage(profile: db_query_search.DenseSearchProfile) query_api.QueryR
         .hbc_leaf_payload_stale = profile.hbc_leaf_payload_stale,
         .hbc_leaf_payload_missing = profile.hbc_leaf_payload_missing,
         .hbc_native_leaf_scan_hits = profile.hbc_native_leaf_scan_hits,
+        .hbc_native_adjacent_leaf_hints = profile.hbc_native_adjacent_leaf_hints,
+        .hbc_native_adjacent_leaf_hint_bytes = profile.hbc_native_adjacent_leaf_hint_bytes,
         .hbc_subgroup_leaves_scored = profile.hbc_subgroup_leaves_scored,
         .hbc_subgroup_vectors_skipped = profile.hbc_subgroup_vectors_skipped,
         .hbc_subgroup_compact_groups_scored = profile.hbc_subgroup_compact_groups_scored,

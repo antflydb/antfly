@@ -183,41 +183,19 @@ const Caller = struct {
     }
     fn consumeSlots(self: *const Caller, q: *vi.quantized_directory.VerifiedReader, slots: []const u16) !void {
         if (self.adjacent_on_access and slots.len > 1) {
-            var remaining: [leaves]bool = @splat(false);
-            for (slots) |slot| {
-                if (slot < leaves) remaining[slot] = true;
-            }
-            const base = @intFromPtr(q.encodedBytes().ptr);
+            var remaining = try std.DynamicBitSetUnmanaged.initEmpty(a, leaves);
+            defer remaining.deinit(a);
+            for (slots) |slot| if (slot < leaves and q.canGroupColdEntry(slot)) {
+                remaining.set(slot);
+            };
             for (slots) |slot| {
                 if (slot >= leaves) {
                     try checkPosting(&self.singletons[slot - leaves], @as(usize, slot) + 1);
                     continue;
                 }
-                if (remaining[slot] and q.needsVerificationAt(slot)) {
-                    var first: usize = slot;
-                    var last: usize = slot;
-                    const entry = q.entryLocation(first + 1) orelse return error.MissingPosting;
-                    var start = base + entry.offset;
-                    var end = start + entry.len;
-                    while (first > 0 and remaining[first - 1]) {
-                        const prev = q.entryLocation(first) orelse return error.MissingPosting;
-                        const prev_start = base + prev.offset;
-                        if (prev_start + prev.len != start or end - std.mem.alignBackward(usize, prev_start, std.heap.pageSize()) > 128 * 1024) break;
-                        start = prev_start;
-                        first -= 1;
-                    }
-                    const aligned = std.mem.alignBackward(usize, start, std.heap.pageSize());
-                    while (last + 1 < leaves and remaining[last + 1]) {
-                        const next = q.entryLocation(last + 2) orelse return error.MissingPosting;
-                        const next_start = base + next.offset;
-                        if (next_start != end or next_start + next.len - aligned > 128 * 1024) break;
-                        end += next.len;
-                        last += 1;
-                    }
-                    if (first != last) try std.posix.madvise(@ptrFromInt(aligned), end - aligned, std.posix.MADV.WILLNEED);
-                    @memset(remaining[first .. last + 1], false);
-                }
-                remaining[slot] = false;
+                const span = q.planAdjacentSpan(&remaining, slot);
+                var hint = q.adviseAdjacent(slot, span);
+                defer hint.release();
                 try checkPosting(q, @as(usize, slot) + 1);
             }
             return;

@@ -19562,6 +19562,8 @@ fn searchDenseInternal(
             profile.hbc_leaf_payload_stale = profiled.profile.leaf_payload_stale;
             profile.hbc_leaf_payload_missing = profiled.profile.leaf_payload_missing;
             profile.hbc_native_leaf_scan_hits = profiled.profile.native_leaf_scan_hits;
+            profile.hbc_native_adjacent_leaf_hints = profiled.profile.native_adjacent_leaf_hints;
+            profile.hbc_native_adjacent_leaf_hint_bytes = profiled.profile.native_adjacent_leaf_hint_bytes;
             profile.hbc_native_leaf_scan_fallbacks = profiled.profile.native_leaf_scan_fallbacks;
             profile.hbc_fallback_leaf_score_ns = profiled.profile.fallback_leaf_score_ns;
             profile.hbc_subgroup_leaves_scored = profiled.profile.subgroup_leaves_scored;

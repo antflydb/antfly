@@ -15,6 +15,11 @@
 
 const std = @import("std");
 
+pub const AdjacentSpan = struct {
+    before: u8 = 0,
+    after: u8 = 0,
+};
+
 pub const max_advice_bytes = 256 * 1024;
 
 // Bound mapped pages hinted by concurrent checksum operations. Admission

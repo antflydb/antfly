@@ -63,6 +63,7 @@ pub const FlatCentroidProbe = struct {
     /// Resolved using authenticated metadata before scan admission. The
     /// transaction's immutable generation lease owns these opaque pointers.
     native_scan_resolved: bool = false,
+    adjacent_span: @import("mapped_checksum_read.zig").AdjacentSpan = .{},
     native_scan_handle: ?NativeLeafScanHandle = null,
 };
 
@@ -338,6 +339,8 @@ pub const SearchProfile = struct {
     leaf_payload_stale: u64 = 0,
     leaf_payload_missing: u64 = 0,
     native_leaf_scan_hits: u64 = 0,
+    native_adjacent_leaf_hints: u64 = 0,
+    native_adjacent_leaf_hint_bytes: u64 = 0,
     native_leaf_scan_fallbacks: u64 = 0,
     native_leaf_misses: NativeLeafMissCounts = .initFill(0),
     fallback_leaf_score_ns: u64 = 0,

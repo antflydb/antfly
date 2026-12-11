@@ -26,6 +26,8 @@ const proto = @import("antfly_vector").proto;
 const hbc_runtime = @import("hbc_runtime.zig");
 const subgroups = @import("posting_subgroups.zig");
 
+pub const ReadHint = @import("mapped_checksum_read.zig").Hint;
+
 const Allocator = std.mem.Allocator;
 const magic: [4]u8 = "AFQD".*;
 // V3 preserves omission of the unused L2 centroid-dot protobuf column. Search
@@ -1375,6 +1377,51 @@ pub const VerifiedReader = struct {
         return index < self.verification.len and self.verification[index].load(.acquire) == unknown;
     }
 
+    pub fn canGroupColdEntry(self: *const VerifiedReader, index: usize) bool {
+        return self.mapped_checksum_reads and self.needsVerificationAt(index) and self.reader.projectionRange(index).len == 0;
+    }
+
+    const Span = @import("mapped_checksum_read.zig").AdjacentSpan;
+
+    /// Only group adjacent selected entries. An independently checksummed
+    /// projection plane must never become speculative I/O for a base scan.
+    pub fn planAdjacentSpan(self: *const VerifiedReader, selected: *std.DynamicBitSetUnmanaged, index: usize) Span {
+        if (index >= selected.bit_length or !selected.isSet(index)) return .{};
+        const cap = 128 * 1024;
+        const entry = self.reader.entryBytes(index) catch return .{};
+        var start = @intFromPtr(entry.ptr);
+        var end = start + entry.len;
+        var first = index;
+        var last = index;
+        while (first > 0 and index - first < 255 and selected.isSet(first - 1)) {
+            const prev = self.reader.entryBytes(first - 1) catch break;
+            const addr = @intFromPtr(prev.ptr);
+            if (addr + prev.len != start or end - std.mem.alignBackward(usize, addr, std.heap.pageSize()) > cap) break;
+            start = addr;
+            first -= 1;
+        }
+        const aligned = std.mem.alignBackward(usize, start, std.heap.pageSize());
+        while (last + 1 < selected.bit_length and last - index < 255 and selected.isSet(last + 1)) {
+            const next = self.reader.entryBytes(last + 1) catch break;
+            if (@intFromPtr(next.ptr) != end or end + next.len - aligned > cap) break;
+            end += next.len;
+            last += 1;
+        }
+        for (first..last + 1) |i| selected.unset(i);
+        return .{ .before = @intCast(index - first), .after = @intCast(last - index) };
+    }
+
+    pub fn adviseAdjacent(self: *const VerifiedReader, index: usize, span: Span) @import("mapped_checksum_read.zig").Hint {
+        if ((span.before == 0 and span.after == 0) or !self.canGroupColdEntry(index) or span.before > index or
+            span.after >= self.reader.posting_count - index) return .{};
+        const first = self.reader.entryBytes(index - span.before) catch return .{};
+        const last = self.reader.entryBytes(index + span.after) catch return .{};
+        const start = @intFromPtr(first.ptr) - @intFromPtr(self.reader.data.ptr);
+        const end = @intFromPtr(last.ptr) - @intFromPtr(self.reader.data.ptr) + last.len;
+        if (start >= end or end - start > 128 * 1024) return .{};
+        return @import("mapped_checksum_read.zig").advise(self.reader.data[start..end]);
+    }
+
     pub fn getAt(self: *VerifiedReader, index: usize, posting_id: u64) !View {
         if (index >= self.reader.posting_count or self.reader.indexId(index) != posting_id) return error.InvalidQuantizedDirectory;
         const state = self.verification[index].load(.acquire);
@@ -1685,6 +1732,10 @@ test "quantized directory co-locates bounded float16 leaf projections" {
 
     var reader = try VerifiedReader.init(alloc, encoded);
     defer reader.deinit();
+    reader.mapped_checksum_reads = true;
+    try std.testing.expect(reader.needsVerificationAt(0));
+    try std.testing.expect(!reader.canGroupColdEntry(0));
+    reader.mapped_checksum_reads = false;
     const view = (try reader.get(7)).?;
     const plane = view.projections orelse return error.TestExpectedProjectionPlane;
     try std.testing.expect(plane.validFor(2, 3));
@@ -1810,6 +1861,50 @@ test "quantized directory authenticates its compact index eagerly" {
     defer alloc.free(encoded);
     encoded[encoded.len - index_entry_size] ^= 1;
     try std.testing.expectError(error.QuantizedDirectoryIndexChecksumMismatch, Reader.init(encoded));
+}
+
+test "adjacent posting hints preserve holes, verified rows, and checksum failures" {
+    const alloc = std.testing.allocator;
+    var writer = try Writer.init(alloc, 1, 0);
+    defer writer.deinit();
+    const set = proto.RaBitQuantizedVectorSet{
+        .centroid = @constCast(&[_]f32{1}),
+        .codes = .{ .count = 1, .width = 1, .data = @constCast(&[_]u64{1}) },
+        .code_counts = @constCast(&[_]u32{1}),
+        .centroid_distances = @constCast(&[_]f32{1}),
+        .quantized_dot_products = @constCast(&[_]f32{1}),
+        .centroid_dot_products = @constCast(&[_]f32{1}),
+    };
+    for (1..7) |id| try writer.append(id, &set);
+    const encoded = try writer.build();
+    defer alloc.free(encoded);
+    var reader = try VerifiedReader.init(alloc, encoded);
+    defer reader.deinit();
+    try std.testing.expect(!reader.canGroupColdEntry(0));
+    reader.mapped_checksum_reads = true;
+    var selected = try std.DynamicBitSetUnmanaged.initEmpty(alloc, 6);
+    defer selected.deinit(alloc);
+    for ([_]usize{ 0, 1, 2, 4, 5 }) |i| {
+        try std.testing.expect(reader.canGroupColdEntry(i));
+        selected.set(i);
+    }
+    const group = reader.planAdjacentSpan(&selected, 1);
+    try std.testing.expectEqual(@as(u8, 1), group.before);
+    try std.testing.expectEqual(@as(u8, 1), group.after);
+    try std.testing.expectEqual(@as(usize, 2), selected.count());
+    const last = reader.planAdjacentSpan(&selected, 4);
+    try std.testing.expectEqual(@as(u8, 0), last.before);
+    try std.testing.expectEqual(@as(u8, 1), last.after);
+    try std.testing.expectEqual(@as(usize, 0), selected.count());
+    // This test uses an owned buffer. Only the Linux mmap fixture issues advice.
+    reader.mapped_checksum_reads = false;
+    _ = try reader.getAt(1, 2);
+    reader.mapped_checksum_reads = true;
+    try std.testing.expect(!reader.canGroupColdEntry(1));
+    try std.testing.expect(reader.canGroupColdEntry(0));
+    reader.mapped_checksum_reads = false;
+    encoded[entry_alignment + entry_header_size] ^= 0x80;
+    try std.testing.expectError(error.QuantizedDirectoryChecksumMismatch, reader.getAt(0, 1));
 }
 
 test "quantized directory verifies posting payload lazily" {
