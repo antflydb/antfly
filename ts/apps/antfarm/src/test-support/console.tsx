@@ -59,25 +59,32 @@ export interface FakeAnswer {
 
 /**
  * Replaces `fetch` with a function that answers from `respond`, and records
- * every request. A request `respond` returns nothing for gets a 404.
+ * every request. A request `respond` returns nothing for gets a 404. A request
+ * sent by `apiRequest` is recorded with the address it was given, and one sent
+ * by the client of `@antfly/sdk` with the path and query of its address.
  */
 export function stubApi(
   respond: (request: { method: string; path: string; body: unknown }) => FakeAnswer | undefined
 ) {
   const requests: Array<{ method: string; path: string; body: unknown }> = [];
-  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
-    const request = {
-      method: init?.method ?? "GET",
-      path: url,
-      body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
-    };
+  const fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    let method = init?.method ?? "GET";
+    let path = String(input);
+    let text = typeof init?.body === "string" ? init.body : "";
+    if (typeof input === "object" && "method" in input) {
+      const url = new URL(input.url);
+      method = input.method;
+      path = `${url.pathname}${url.search}`;
+      text = await input.clone().text();
+    }
+    const request = { method, path, body: text ? JSON.parse(text) : undefined };
     requests.push(request);
     const answer = respond(request) ?? { status: 404, body: { error: "not found" } };
-    return {
-      ok: answer.status >= 200 && answer.status < 300,
+    const empty = answer.body === undefined || answer.status === 204;
+    return new Response(empty ? null : JSON.stringify(answer.body), {
       status: answer.status,
-      text: async () => (answer.body === undefined ? "" : JSON.stringify(answer.body)),
-    };
+      headers: empty ? undefined : { "Content-Type": "application/json" },
+    });
   });
   vi.stubGlobal("fetch", fetch);
   return { fetch, requests };
