@@ -76330,14 +76330,26 @@ fn takeAsyncDenseCatchUpSession(ctx: *AsyncContext, index_name: []const u8, toke
 fn beginDensePostingCaptureAndStreamingReplaySessionForAsyncCatchUp(
     ctx: *AsyncContext,
     index_ref: index_manager_mod.ManagedIndexRef,
+    session_started: ?u64,
 ) !derived_executor_mod.CatchUpSessionToken {
     // Acquire before any derived mutation and transfer the lease into the
     // opaque catch-up token. Each batch explicitly retains that token's lease,
     // closing the apply/finish gap without ambient thread ownership.
+    const capture_started = if (session_started != null) monotonicTimeNs() else 0;
+    var snapshot_ready: u64 = 0;
+    var apply_ready: u64 = 0;
+    var sidecar_ready: u64 = 0;
+    var streaming_ready: u64 = 0;
+    // Emit after the apply guard has released, including incomplete sessions.
+    defer if (session_started) |start| index_manager_mod.IndexManager.logDenseBenchmark("antfly_bench_dense_session index={s} start_ns={d} capture_start_ns={d} snapshot_ready_ns={d} apply_guard_ready_ns={d} sidecar_ready_ns={d} streaming_ready_ns={d} end_ns={d}", .{
+        index_ref.name, start, capture_started, snapshot_ready, apply_ready, sidecar_ready, streaming_ready, monotonicTimeNs(),
+    });
     var snapshot_replay = try acquireSnapshotReplayAsyncContext(ctx);
     defer if (snapshot_replay) |*lease| lease.release();
+    if (session_started != null) snapshot_ready = monotonicTimeNs();
     var index_apply_guard = try ctx.index_manager.lockManagedIndexApply(index_ref);
     defer index_apply_guard.unlock();
+    if (session_started != null) apply_ready = monotonicTimeNs();
     const capture = try ctx.index_manager.beginDensePostingSidecarCaptureLeaseByNameWithOptions(index_ref.name, .{});
     const index_incarnation = if (capture) |lease|
         lease.index_incarnation
@@ -76346,8 +76358,10 @@ fn beginDensePostingCaptureAndStreamingReplaySessionForAsyncCatchUp(
     var capture_transferred = false;
     errdefer if (!capture_transferred) if (capture) |lease| if (lease.ownsLifecycle())
         ctx.index_manager.cancelDensePostingSidecarCaptureLeaseByName(index_ref.name, lease) catch {};
+    if (session_started != null) sidecar_ready = monotonicTimeNs();
     try ctx.index_manager.beginDenseStreamingReplaySessionByName(index_ref.name);
     errdefer ctx.index_manager.abortDenseStreamingReplaySessionByName(index_ref.name);
+    if (session_started != null) streaming_ready = monotonicTimeNs();
     const token = try installAsyncDenseCatchUpSession(
         ctx,
         index_ref.name,
@@ -76377,6 +76391,8 @@ fn beginDerivedCatchUpSessionAsync(
     if (index_ref.kind != .dense_vector) return .{};
     const ctx: *AsyncContext = @ptrCast(@alignCast(ctx_ptr));
 
+    const session_started: ?u64 = if (benchMetricsEnabled()) monotonicTimeNs() else null;
+
     // Register the process-local lease under a stable catalog generation. Once
     // visible, portable publication's final emptiness check rejects the swap;
     // the lock is not held across index startup or any blocking replay work.
@@ -76386,7 +76402,7 @@ fn beginDerivedCatchUpSessionAsync(
         try beginDenseCatchUpSessionTracked(ctx, index_ref.name);
     }
     errdefer finishDenseCatchUpSessionTrackedBestEffort(ctx, index_ref.name);
-    const token = try beginDensePostingCaptureAndStreamingReplaySessionForAsyncCatchUp(ctx, index_ref);
+    const token = try beginDensePostingCaptureAndStreamingReplaySessionForAsyncCatchUp(ctx, index_ref, session_started);
     _ = ctx.stats.dense_catch_up.begin_calls.fetchAdd(1, .monotonic);
     return token;
 }

@@ -33465,7 +33465,7 @@ pub const IndexManager = struct {
 
     // The standalone test runner suppresses info logs. Its explicitly enabled
     // benchmark records must survive ReleaseFast's compile-time log filtering.
-    fn logDenseBenchmark(comptime format: []const u8, args: anytype) void {
+    pub fn logDenseBenchmark(comptime format: []const u8, args: anytype) void {
         if (builtin.is_test) {
             std.debug.print(format ++ "\n", args);
         } else {
