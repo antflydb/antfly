@@ -16,6 +16,7 @@
 test {
     _ = @import("metadata/storage/raft_apply_store.zig");
     _ = @import("metadata/service.zig");
+    _ = @import("metadata/managed_table_birth.zig");
     _ = @import("api/sql/catalog/managed_create.zig");
     _ = @import("api/httpx_handler.zig");
     _ = @import("api/managed_point_client.zig");

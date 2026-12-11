@@ -3956,6 +3956,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "ordinary Raft checkpoint round trips",
             "resolves snapshot policy for only the selected group",
             "linked metadata owner resolves a Raft snapshot format",
+            "managed table birth binds hidden owner",
             "managed hidden table staging rolls back",
             "HTTP managed public document lookup",
             "HTTP public native encrypted lookup and batch follow the admitted voters",
