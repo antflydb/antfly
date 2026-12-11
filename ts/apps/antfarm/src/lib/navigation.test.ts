@@ -163,16 +163,18 @@ describe("the crumbs the sidebar knows", () => {
   });
 
   it("names Tables and the table before a table's page", () => {
-    expect(navCrumbs("/tables/docs/ask")).toEqual([
+    expect(navCrumbs("/tables/docs/evals")).toEqual([
       { label: "Tables", href: "/" },
       { label: "docs", href: "/tables/docs" },
-      { label: "Ask", href: "/tables/docs/ask" },
+      { label: "Eval sets", href: "/tables/docs/evals" },
     ]);
   });
 
   it("names Tables alone before a page that names the table and itself", () => {
     const tables = [{ label: "Tables", href: "/" }];
     expect(navCrumbs("/tables/docs")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/ask")).toEqual(tables);
+    expect(navCrumbs("/tables/docs/ask/pipeline")).toEqual(tables);
     expect(navCrumbs("/tables/docs/settings")).toEqual(tables);
     expect(navCrumbs("/tables/docs/indexes")).toEqual(tables);
     expect(navCrumbs("/tables/docs/indexes/new")).toEqual(tables);

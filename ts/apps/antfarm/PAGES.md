@@ -513,19 +513,38 @@ them.
 
 ### Ask (`T/ask`, Workbench, conversation)
 
-- **Request:** the question. Options: generator, result limit, pipeline steps
-  (classification, follow-up questions, confidence, agentic mode and its tools), system
-  prompt, agent knowledge.
-- **Run:** "Ask question".
-- **Result:** each turn is appended: the question, then the answer with citations and
-  follow-up questions. "Clear conversation" empties it.
+- **Request:** the question. Options: Index, Generator, Result limit, Pipeline steps
+  (classification and its reasoning, follow-up questions and how many, confidence),
+  Agentic mode (most tool rounds and the tools), System prompt, Agent knowledge,
+  Generation context.
+- **Index:** a vector index of the table, which the question is searched in by meaning,
+  or none, and then the model plans full-text searches. A table with no vector index has
+  the second choice alone.
+- **Generator:** the default generator of Preferences, or one chosen on the page. The run
+  button is held until one of the two names a generator.
+- **Run:** "Ask question". The answer is shown as it arrives.
+- **Address:** the index (`index`, or `retrieval=planned` for none) and a generator chosen
+  on the page (`provider`, `model`). A question is never run from the address.
+- **Result:** each turn is appended: the question, then the answer with its sources, the
+  steps the model took, its confidence and its follow-up questions. A follow-up question,
+  and an answer to a question the model asks back, is asked when it is chosen. "Clear
+  conversation" empties it. A canceled turn keeps what arrived. Choosing another index or
+  generator starts a new conversation.
+- **Header:** "Reset request" empties the question and puts the options back.
+- A refused question shows one sentence chosen by its status, and the question stays in
+  the form.
 
 ### Answer pipeline (`T/ask/pipeline`, Workbench)
 
 - **Request:** one question, with the same options as Ask.
 - **Run:** "Run pipeline".
-- **Result:** the trace of every step that answered the question. Views: Steps (a table),
-  Diagram.
+- **Address:** the index and the generator, as Ask keeps them, and the view (`view`).
+- **Result:** the trace of every step that answered the question, shown as it arrives.
+  Views: Steps (a table of each step with its status, its time and what it produced,
+  then what each step produced in full), Diagram (the steps in order, each opening what
+  it produced). A follow-up question is put in the request when it is chosen.
+- Changing an option stops a running request and takes the trace away, so a trace is
+  always of the options on the page. "Reset request" does the same and empties the form.
 
 ### Time series (`T/time-series`, Workbench)
 
@@ -835,8 +854,9 @@ All of it is kept in this browser. It is reached from the account menu.
   signed-in person's `Authorization` header and none of the browser's own credentials. A
   server with sign-in on answers a refusal with a Basic challenge, and without this the
   browser would ask for a password in a prompt of its own. The client the screens share
-  carries the session too. A screen that sends a request of its own without the session
-  can still raise that prompt until its slice rebuilds it.
+  carries the session too, and the streamed requests of Ask and Answer pipeline are sent
+  by it. A screen that sends a request of its own without the session can still raise
+  that prompt until its slice rebuilds it.
 - **Runtime configuration.** `window.__ANTFARM_CONFIG__` gains two optional fields, the
   instance name and the address of the instance in Antfly Cloud (section 2).
 - **Committed build.** `make generate` rebuilds the bundle in `zig/pkg/antfly/antfarm/`.

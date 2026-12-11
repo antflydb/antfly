@@ -83,7 +83,8 @@ export function TableProvider({ children }: { children: ReactNode }) {
         setEmbeddingIndexes([]);
         setGraphIndexes([]);
         setChatIndexes([]);
-        setSelectedIndex("");
+        // The address belongs to the page: an `index` it holds is the page's own.
+        setSelectedIndexState("");
         return;
       }
       setEmbeddingIndexes([]);

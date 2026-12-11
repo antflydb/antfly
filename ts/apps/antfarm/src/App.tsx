@@ -45,7 +45,8 @@ import AntflyRerankingPlaygroundPage from "./pages/AntflyRerankingPlaygroundPage
 import { ArtifactPage } from "./pages/artifacts/ArtifactPage";
 import { ArtifactsPage } from "./pages/artifacts/ArtifactsPage";
 import { ReprocessTablePage } from "./pages/artifacts/ReprocessTablePage";
-import ChatPlaygroundPage from "./pages/ChatPlaygroundPage";
+import { AnswerPipelinePage } from "./pages/ask/AnswerPipelinePage";
+import { AskPage } from "./pages/ask/AskPage";
 import ChunkingPlaygroundPage from "./pages/ChunkingPlaygroundPage";
 import ClusterPage from "./pages/ClusterPage";
 import ConnectionsPage from "./pages/ConnectionsPage";
@@ -65,7 +66,6 @@ import { PreferencesPage } from "./pages/PreferencesPage";
 import { PrivacyFindingsPage } from "./pages/privacy/PrivacyFindingsPage";
 import { PrivacyPage } from "./pages/privacy/PrivacyPage";
 import { PrivacySettingsPage } from "./pages/privacy/PrivacySettingsPage";
-import RagPlaygroundPage from "./pages/RagPlaygroundPage";
 import ReaderPlaygroundPage from "./pages/ReaderPlaygroundPage";
 import RerankingPlaygroundPage from "./pages/RerankingPlaygroundPage";
 import { SignInPage } from "./pages/SignInPage";
@@ -111,8 +111,6 @@ const TABLE_SECTIONS: Record<string, "time-series" | "graph"> = {
 
 /** The pages of a table that have a screen of their own. */
 const TABLE_SCREENS: Record<string, () => ReactNode> = {
-  [TABLE_PAGES.ask]: () => <ChatPlaygroundPage />,
-  [TABLE_PAGES.answerPipeline]: () => <RagPlaygroundPage />,
   [TABLE_PAGES.evals]: () => <EvalsPlaygroundPage />,
   [TABLE_PAGES.exploreEmbeddings]: () => <AntflyEmbeddingPlaygroundPage />,
   [TABLE_PAGES.exploreReranking]: () => <AntflyRerankingPlaygroundPage />,
@@ -247,6 +245,11 @@ function AppContent() {
                       <Route
                         path={`/tables/:tableName/${TABLE_PAGES.searchComponent}`}
                         element={<SearchComponentPage />}
+                      />
+                      <Route path={`/tables/:tableName/${TABLE_PAGES.ask}`} element={<AskPage />} />
+                      <Route
+                        path={`/tables/:tableName/${TABLE_PAGES.answerPipeline}`}
+                        element={<AnswerPipelinePage />}
                       />
                       <Route
                         path="/tables/:tableName/*"

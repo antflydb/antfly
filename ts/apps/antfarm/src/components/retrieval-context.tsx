@@ -8,11 +8,8 @@ import {
   SelectValue,
 } from "@antfly/design-system";
 import { useEffect } from "react";
-import { Link, useLocation } from "react-router-dom";
 import { AIWorkflowContextBar } from "@/components/ai-workflow";
 import { useTable } from "@/hooks/use-table";
-import { parseTableRoute, tablePagePath } from "@/lib/routes";
-import { cn } from "@/lib/utils";
 
 export function RetrievalContextBar({ searchable = false }: { searchable?: boolean }) {
   const {
@@ -86,30 +83,5 @@ export function RetrievalContextBar({ searchable = false }: { searchable?: boole
         </p>
       ) : null}
     </AIWorkflowContextBar>
-  );
-}
-
-export function AskModeNavigation() {
-  const { pathname, search } = useLocation();
-  const table = parseTableRoute(pathname)?.table ?? "";
-  return (
-    <nav aria-label="Ask mode" className="flex gap-1 border-b border-border">
-      {[
-        ["Conversation", tablePagePath(table, "ask")],
-        ["Pipeline", tablePagePath(table, "answerPipeline")],
-      ].map(([label, path]) => (
-        <Link
-          key={path}
-          to={`${path}${search}`}
-          aria-current={pathname === path ? "page" : undefined}
-          className={cn(
-            "border-b-2 border-transparent px-4 py-2 font-mono text-xs transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring",
-            pathname === path && "border-primary text-foreground"
-          )}
-        >
-          {label}
-        </Link>
-      ))}
-    </nav>
   );
 }

@@ -53,7 +53,7 @@ function Consumer() {
 function setup() {
   tables.list = [{ name: "docs" }, { name: "other" }];
   return render(
-    <MemoryRouter initialEntries={["/tables/docs/ask?index=second"]}>
+    <MemoryRouter initialEntries={["/tables/docs/evals?index=second"]}>
       <TableProvider>
         <Consumer />
       </TableProvider>
@@ -110,6 +110,21 @@ describe("table request context", () => {
     expect(api.indexes.list).not.toHaveBeenCalled();
   });
 
+  it("leaves an index in the address of a page built from a template to that page", async () => {
+    api.indexes.list.mockResolvedValue([index("first")]);
+    tables.list = [{ name: "docs" }];
+    render(
+      <MemoryRouter initialEntries={["/tables/docs/ask?index=titles"]}>
+        <TableProvider>
+          <Consumer />
+        </TableProvider>
+      </MemoryRouter>
+    );
+    await waitFor(() => expect(state().loading).toBe(false));
+    expect(state()).toMatchObject({ pathname: "/tables/docs/ask", search: "?index=titles" });
+    expect(api.indexes.list).not.toHaveBeenCalled();
+  });
+
   it("selects no table and leaves the address alone outside a table", async () => {
     api.indexes.list.mockResolvedValue([]);
     tables.list = [{ name: "docs" }];
@@ -140,7 +155,7 @@ describe("table request context", () => {
     await waitFor(() => expect(state().index).toBe("other-embedding"));
     await act(async () => resolveOld([index("stale")]));
     expect(state().indexes).toEqual(["other-embedding"]);
-    expect(state().pathname).toBe("/tables/other/ask");
+    expect(state().pathname).toBe("/tables/other/evals");
     expect(state().search).toContain("index=other-embedding");
     expect(api.indexes.list).toHaveBeenCalledTimes(2);
   });

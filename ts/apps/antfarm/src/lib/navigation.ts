@@ -295,6 +295,7 @@ const SELF_NAMED_TABLE_PAGES: TablePage[] = [
   "reprocess",
   "privacy",
   "search",
+  "ask",
 ];
 
 /** True for a page of a table that is built from a template and names itself in the breadcrumb. */

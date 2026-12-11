@@ -1,8 +1,8 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useState } from "react";
 import { expect, fn, userEvent, within } from "storybook/test";
+import type { PipelineStep } from "@/lib/ask";
 import { PipelineGraph } from "../components/rag/PipelineGraph";
-import type { PipelineStepState } from "../components/rag/pipeline-types";
 
 const meta: Meta<typeof PipelineGraph> = {
   title: "RAG Pipeline/PipelineGraph",
@@ -24,70 +24,68 @@ const meta: Meta<typeof PipelineGraph> = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-const now = Date.now();
-
-const allCompleteSteps: PipelineStepState[] = [
+const allCompleteSteps: PipelineStep[] = [
   {
     id: "classification",
     label: "Classification",
     status: "complete",
-    startTime: now - 3000,
-    endTime: now - 2880,
+    duration: 120,
+    outcome: "",
   },
   {
     id: "search",
     label: "Search",
     status: "complete",
-    startTime: now - 2880,
-    endTime: now - 2795,
+    duration: 85,
+    outcome: "",
   },
   {
     id: "generation",
     label: "Generation",
     status: "complete",
-    startTime: now - 2795,
-    endTime: now - 1500,
+    duration: 1295,
+    outcome: "",
   },
   {
     id: "confidence",
     label: "Confidence",
     status: "complete",
-    startTime: now - 1500,
-    endTime: now - 1455,
+    duration: 45,
+    outcome: "",
   },
   {
     id: "followup",
     label: "Follow-up",
     status: "complete",
-    startTime: now - 1455,
-    endTime: now - 1425,
+    duration: 30,
+    outcome: "",
   },
 ];
 
-const midRunSteps: PipelineStepState[] = [
+const midRunSteps: PipelineStep[] = [
   {
     id: "classification",
     label: "Classification",
     status: "complete",
-    startTime: now - 1200,
-    endTime: now - 1080,
+    duration: 120,
+    outcome: "",
   },
-  { id: "search", label: "Search", status: "complete", startTime: now - 1080, endTime: now - 995 },
-  { id: "generation", label: "Generation", status: "running", startTime: now - 995 },
-  { id: "confidence", label: "Confidence", status: "pending" },
-  { id: "followup", label: "Follow-up", status: "pending" },
+  { id: "search", label: "Search", status: "complete", duration: 85, outcome: "" },
+  { id: "generation", label: "Generation", status: "running", duration: null, outcome: "" },
+  { id: "confidence", label: "Confidence", status: "pending", duration: null, outcome: "" },
+  { id: "followup", label: "Follow-up", status: "pending", duration: null, outcome: "" },
 ];
 
-const errorSteps: PipelineStepState[] = [
+const errorSteps: PipelineStep[] = [
   {
     id: "classification",
     label: "Classification",
     status: "complete",
-    startTime: now - 500,
-    endTime: now - 380,
+    duration: 120,
+    outcome: "",
   },
-  { id: "search", label: "Search", status: "error", startTime: now - 380, endTime: now - 200 },
-  { id: "generation", label: "Generation", status: "pending" },
+  { id: "search", label: "Search", status: "error", duration: 180, outcome: "" },
+  { id: "generation", label: "Generation", status: "pending", duration: null, outcome: "" },
 ];
 
 export const FiveNodesComplete: Story = {

@@ -32,7 +32,7 @@ const routes = [
   ["/tools/embed", "Embedding Playground"],
   ["/tools/read", "Reader Playground"],
   ["/tools/transcribe", "Transcribe Playground"],
-  ["/tables/docs/ask", "Ask your data"],
+  ["/tables/docs/ask", "Ask"],
   ["/tables/docs/ask/pipeline", "Answer pipeline"],
   ["/tables/docs/evals", "Evaluate answers"],
   ["/tables/docs/explore/embeddings", "Embedding Explorer"],
@@ -172,6 +172,10 @@ async function installApiMocks(page: Page) {
       await route.fulfill({ json: { accounts: [] } });
     } else if (url.pathname === "/db/v1/tables") {
       await route.fulfill({ json: [{ name: "docs" }, { name: "archive" }] });
+    } else if (/^\/db\/v1\/tables\/[^/]+$/.test(url.pathname)) {
+      await route.fulfill({
+        json: { name: decodeURIComponent(url.pathname.split("/").pop() ?? "") },
+      });
     } else if (/\/db\/v1\/tables\/[^/]+\/indexes$/.test(url.pathname)) {
       await route.fulfill({
         json: [
@@ -246,10 +250,15 @@ test.describe("AI workflow routes", () => {
       expect(await visibleStandaloneSemicolons(page), `${path} rendered stray semicolons`).toEqual(
         []
       );
-      const reset = page.getByRole("button", { name: "Reset", exact: true });
+      // A page built on the workbench template names what it resets, and has a run button.
+      const reset = page.getByRole("button", { name: /^Reset( request)?$/ });
       if (await reset.count())
         await reset.first().evaluate((button: HTMLButtonElement) => button.click());
-      await expect(page.locator(".af-ai-workflow")).toBeVisible();
+      await expect(
+        page
+          .locator(".af-ai-workflow")
+          .or(page.getByRole("button", { name: /^(Ask question|Run pipeline)$/ }))
+      ).toBeVisible();
     });
   }
 
@@ -843,54 +852,50 @@ test.describe("AI workflow routes", () => {
   test("chat keeps partial streamed text when stopped", async ({ page }) => {
     await installOpenRetrievalStream(page, "partial chat answer");
     await page.goto("/tables/docs/ask?index=semantic");
-    await page.getByPlaceholder("Ask a question...").fill("What happened?");
-    await page.getByRole("button", { name: "Submit" }).click();
+    await page.getByLabel("Question", { exact: true }).fill("What happened?");
+    await page.getByRole("button", { name: "Ask question" }).click();
     await expect(page.getByText("partial chat answer")).toBeVisible();
-    await page.getByRole("button", { name: "Stop" }).click();
+    await page.getByRole("button", { name: "Cancel request" }).click();
     await expect(page.getByText("partial chat answer")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Submit" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Ask question" })).toBeVisible();
   });
 
   test("RAG keeps partial streamed text when stopped", async ({ page }) => {
     await installOpenRetrievalStream(page, "partial RAG answer");
     await page.goto("/tables/docs/ask/pipeline?index=semantic");
-    await page.getByPlaceholder("Enter your question...").fill("What happened?");
-    await page.getByRole("button", { name: "Run Query" }).click();
+    await page.getByLabel("Question", { exact: true }).fill("What happened?");
+    await page.getByRole("button", { name: "Run pipeline" }).click();
     await expect(page.getByText("partial RAG answer")).toBeVisible();
-    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await page.getByRole("button", { name: "Cancel request" }).click();
     await expect(page.getByText("partial RAG answer")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Run Query" })).toBeEnabled();
+    await expect(page.getByRole("button", { name: "Run pipeline" })).toBeEnabled();
   });
 
   for (const setting of ["result limit", "system prompt"] as const) {
     test(`RAG ${setting} changes cancel the stream and reset the pipeline`, async ({ page }) => {
       await installOpenRetrievalStream(page, "partial old settings answer");
       await page.goto("/tables/docs/ask/pipeline?index=semantic");
-      await page.getByPlaceholder("Enter your question...").fill("What happened?");
-      await page.getByRole("button", { name: "Run Query", exact: true }).click();
+      await page.getByLabel("Question", { exact: true }).fill("What happened?");
+      await page.getByRole("button", { name: "Run pipeline", exact: true }).click();
       await expect(page.getByText("partial old settings answer")).toBeVisible();
-      await page
-        .getByRole("button", { name: "Settings", exact: true })
-        .and(page.locator('[data-slot="collapsible-trigger"]'))
-        .click();
+      await page.locator("summary", { hasText: "Options" }).click();
       if (setting === "result limit") {
-        await page
-          .getByText("Result Limit", { exact: true })
-          .locator("..")
-          .getByRole("spinbutton")
-          .fill("20");
+        await page.getByLabel("Result limit", { exact: true }).fill("20");
       } else {
-        await page.getByPlaceholder("Custom instructions for the generator...").fill("Be concise.");
+        await page.getByLabel("System prompt", { exact: true }).fill("Be concise.");
       }
       await expect(page.getByText("partial old settings answer")).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "Run Query", exact: true })).toBeEnabled();
-      await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
-      await page.getByRole("tab", { name: "Pipeline", exact: true }).click();
-      await expect(page.getByText("Run a query to see the pipeline trace")).toBeVisible();
-      await page.getByRole("tab", { name: "Response", exact: true }).click();
-      await page.getByRole("button", { name: "Run Query", exact: true }).click();
+      await expect(page.getByRole("button", { name: "Run pipeline", exact: true })).toBeEnabled();
+      await expect(page.getByRole("button", { name: "Cancel request", exact: true })).toHaveCount(
+        0
+      );
+      await expect(
+        page.getByText("Run the pipeline to see the steps that answer the question.")
+      ).toBeVisible();
+      await expect(page.getByRole("table", { name: "Pipeline steps" })).toHaveCount(0);
+      await page.getByRole("button", { name: "Run pipeline", exact: true }).click();
       await expect(page.getByText("partial old settings answer")).toBeVisible();
-      await page.getByRole("button", { name: "Stop", exact: true }).click();
+      await page.getByRole("button", { name: "Cancel request", exact: true }).click();
       await expect(page.getByText("partial old settings answer")).toBeVisible();
     });
   }
