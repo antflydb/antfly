@@ -4340,6 +4340,49 @@ fn runPositionalReadBatch(
 // OS pages per candidate. All bounds and checksums are rechecked by viewExact.
 // Coalesce only pages already requested within the dispatched 16-vector
 // wave. In particular, never bridge a sparse gap or a mapping boundary.
+/// Time bounded groups of already located exact payload reads. Keep a warm
+/// wave inline and issue advice only after a slow group with useful work left.
+/// Construct a new window after sorting each wave, excluding location and sort.
+pub const MappedPayloadWindow = struct {
+    last_start_ns: u64 = 0,
+    last_count: usize = 0,
+    advised_windows: usize = 0,
+
+    pub fn end(self: *@This(), opened: *const Opened, requests: anytype, start: usize) usize {
+        if (comptime builtin.os.tag != .linux) return requests.len;
+        if (opened.resource_manager) |manager| if (!manager.dense_read_cold_advice) return requests.len;
+        const remaining = requests.len - start;
+        if (remaining <= 2) return requests.len;
+        const next = self.plan(remaining, readWindowClock({}));
+        if (next.advise) opened.adviseMappedFloat32Reads(requests[start..][0..next.count]);
+        return start + next.count;
+    }
+
+    fn plan(self: *@This(), remaining: usize, now: u64) struct { count: usize, advise: bool } {
+        const cold = self.advised_windows > 0 or (self.last_count != 0 and
+            adaptiveReadWorkers(remaining, (now -| self.last_start_ns) / self.last_count) > 1);
+        const count = @min(remaining, if (self.last_count == 0) @as(usize, 2) else 16);
+        if (cold) self.advised_windows += 1;
+        self.last_start_ns = now;
+        self.last_count = count;
+        return .{ .count = count, .advise = cold };
+    }
+};
+
+test "retained split matrix native lookup benchmark activates advice after a warm prefix" {
+    var state: MappedPayloadWindow = .{};
+    const probe = state.plan(64, 100);
+    try std.testing.expectEqual(@as(usize, 2), probe.count);
+    try std.testing.expect(!probe.advise);
+    try std.testing.expect(!state.plan(62, 2_100).advise);
+    const cold = state.plan(46, 162_100);
+    try std.testing.expect(cold.advise);
+    try std.testing.expectEqual(@as(usize, 16), cold.count);
+    try std.testing.expect(state.plan(30, 163_100).advise);
+    try std.testing.expectEqual(@as(usize, 14), state.plan(14, 164_100).count);
+    try std.testing.expectEqual(@as(usize, 3), state.advised_windows);
+}
+
 const ExactAdviceExtent = struct {
     base: [*]const u8,
     start: usize,
@@ -8435,7 +8478,10 @@ test "retained split matrix native lookup benchmark" {
     var source = try Store.openReadOnlyWithBlocks(alloc, disk.storage(), source_path);
     defer source.deinit();
     refs.external_payloads = &source;
-    const prefetch = std.c.getenv("ANTFLY_BENCH_SPLIT_PREFETCH") != null;
+    const prefetch_mode = if (std.c.getenv("ANTFLY_BENCH_SPLIT_PREFETCH")) |raw| std.mem.span(raw) else "";
+    const adaptive = std.mem.eql(u8, prefetch_mode, "adaptive");
+    const prefetch = std.mem.eql(u8, prefetch_mode, "1");
+    if (prefetch_mode.len != 0 and !adaptive and !prefetch) return error.InvalidPrefetchMode;
     const sparse_payload = std.c.getenv("ANTFLY_BENCH_SPLIT_RANDOM_PAYLOAD") != null;
     const Directory = @import("source_location_directory.zig").Directory;
     const hinted = std.c.getenv("ANTFLY_BENCH_SPLIT_SOURCE_DIRECTORY") != null;
@@ -8465,7 +8511,7 @@ test "retained split matrix native lookup benchmark" {
         std.debug.print("split_membership admission_ns={d} bytes={d}\n", .{ readWindowClock({}) - started, filter.bytes() });
     } else if (membership_mode.len != 0 and !cold_build) return error.InvalidMembershipMode;
     const require_control = std.c.getenv("ANTFLY_BENCH_SPLIT_REQUIRE_SLOW_CONTROL") != null;
-    if (require_control and (prefetch or hinted or sparse_payload or membership_mode.len != 0)) return error.ExpectedUnoptimizedControl;
+    if (require_control and (adaptive or prefetch or hinted or sparse_payload or membership_mode.len != 0)) return error.ExpectedUnoptimizedControl;
     var waves: [2]bench.SplitWave = undefined;
     var pages: usize = 0;
     for ([_]*Opened{ &refs, &source }) |opened| {
@@ -8493,6 +8539,7 @@ test "retained split matrix native lookup benchmark" {
         }
     };
     for (0..2) |wave| {
+        var advised_windows: usize = 0;
         var location_ns: u64 = 0;
         var payload_ns: u64 = 0;
         var pos: usize = 0;
@@ -8520,16 +8567,20 @@ test "retained split matrix native lookup benchmark" {
                 const loading = readWindowClock({});
                 location_ns += loading - locating;
                 refs.orderPayloadReadsByLocation(Located, reads[0..count]);
-                for (reads[0..count], 0..) |r, read_index| {
-                    // Use the same 16-request lookahead as cold exact reranking.
-                    // The matrix path already reads through these pinned mappings.
-                    if (prefetch and read_index % 16 == 0)
-                        refs.adviseMappedFloat32Reads(reads[read_index..][0..@min(16, count - read_index)]);
-                    const value = try refs.viewExact(r.located);
-                    if (value.dims != 768) return error.InvalidVectorDimensions;
-                    const v = try value.decodeExactInto(&matrix[r.slot]);
-                    if (v.ptr != matrix[r.slot][0..].ptr) @memcpy(&matrix[r.slot], v);
+                var window: MappedPayloadWindow = .{};
+                var start_read: usize = 0;
+                while (start_read < count) {
+                    const end_read = if (adaptive) window.end(&refs, reads[0..count], start_read) else @min(count, start_read + 16);
+                    if (prefetch) refs.adviseMappedFloat32Reads(reads[start_read..end_read]);
+                    for (reads[start_read..end_read]) |r| {
+                        const value = try refs.viewExact(r.located);
+                        if (value.dims != 768) return error.InvalidVectorDimensions;
+                        const v = try value.decodeExactInto(&matrix[r.slot]);
+                        if (v.ptr != matrix[r.slot][0..].ptr) @memcpy(&matrix[r.slot], v);
+                    }
+                    start_read = end_read;
                 }
+                advised_windows += window.advised_windows;
                 payload_ns += readWindowClock({}) - loading;
                 begin += count;
             }
@@ -8544,7 +8595,7 @@ test "retained split matrix native lookup benchmark" {
             _ = try std.fmt.hexToBytes(&expected, row.sha256);
             try std.testing.expectEqualSlices(u8, &expected, &actual);
         }
-        std.debug.print("retained_split source_directory={} random_payload={} prefetch={} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ hinted, sparse_payload, prefetch, wave, pages, rows.len, elapsed, location_ns, payload_ns });
+        std.debug.print("retained_split source_directory={} random_payload={} prefetch={} adaptive={} adaptive_windows={d} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ hinted, sparse_payload, prefetch, adaptive, advised_windows, wave, pages, rows.len, elapsed, location_ns, payload_ns });
         if (before) |first| {
             const last = after orelse return error.MissingBenchmarkDevice;
             waves[wave] = .{ .ns = elapsed, .io = .{ .reads = last.reads - first.reads, .bytes = last.bytes - first.bytes } };
