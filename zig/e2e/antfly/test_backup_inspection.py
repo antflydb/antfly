@@ -546,9 +546,51 @@ def test_offline_repository_manifest_signatures(tmp_path):
 
     assert cli(*verify, "--mldsa-signature", mldsa_signature, check=False).returncode
     raw = signature_set.read_bytes()
+    repository = tmp_path / "repository"
+    for name in ("refs", "manifests", "seals"):
+        (repository / name).mkdir(parents=True, exist_ok=True)
+    (repository / "manifests" / manifest_digest).write_bytes(manifest.read_bytes())
+    (repository / "refs" / "retained").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "backup_id": "retained",
+                "manifest_sha256": manifest_digest,
+                "generation": 1,
+                "updated_at_unix_ns": 42,
+            },
+            separators=(",", ":"),
+        )
+    )
+    install = (
+        *verify,
+        "--signature-set",
+        signature_set,
+        "--install-repository",
+        repository,
+    )
+    installed = repository / "attestations" / "v1" / "2a" / manifest_digest
+    assert cli(*install, check=False).returncode
+    assert not installed.exists()
+    (repository / "seals" / manifest_digest).write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "manifest_sha256": manifest_digest,
+                "blob_count": 1,
+                "representation": "portable",
+            },
+            separators=(",", ":"),
+        )
+    )
+
     signature_set.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
-    assert cli(*verify, "--signature-set", signature_set, check=False).returncode
+    assert cli(*install, check=False).returncode
+    assert not installed.exists()
     signature_set.write_bytes(raw)
+    assert cli(*install).stdout == result.stdout
+    assert installed.read_bytes() == raw
+    assert cli(*install).stdout == result.stdout
 
     trusted_policy.write_text(json.dumps({**policy, "generation": 43}))
     assert cli(*verify, "--signature-set", signature_set, check=False).returncode

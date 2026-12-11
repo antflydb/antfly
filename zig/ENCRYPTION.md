@@ -644,9 +644,13 @@ signing host. Run this command separately for each signer.
 
 Verify both signatures and optionally produce the detached signature
 set. To verify a previously assembled set, pass `--signature-set
-manifest.sigset` in place of the two signature arguments. The command
-checks the signed inventory. The restore reader must also verify the
-actual archive objects against that inventory.
+manifest.sigset` in place of the two signature arguments. To install
+the signatures directly in a local repository, use
+`--install-repository DIR` in place of `--out`. The repository must
+already publish that exact manifest under its backup ID. Installation
+checks the completion seal and verifies both signatures before
+writing the immutable signature set. The restore reader must also
+verify the actual archive objects against the signed inventory.
 
 ```sh
 antfly backup verify-manifest --manifest manifest.json \

@@ -579,6 +579,40 @@ fn acquireRemoteRepositoryCoordinator(
     return .{ .alloc = alloc, .store = store, .owner = owner, .etag = etag };
 }
 
+/// The offline recovery CLI only needs access to the local manifest namespace.
+pub const LocalManifestRepository = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+
+    pub fn access(self: *LocalManifestRepository) backup_repository.ManifestAccess {
+        return .{ .context = self, .read_alloc = read, .put_immutable = put };
+    }
+
+    fn read(context: *anyopaque, alloc: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
+        const self: *LocalManifestRepository = @ptrCast(@alignCast(context));
+        var root = try openBackupRootNoFollow(self.io, self.root);
+        defer root.close(self.io);
+        return readFileFromBackupRootAlloc(alloc, self.io, root, path, limit);
+    }
+
+    fn put(context: *anyopaque, path: []const u8, bytes: []const u8) !void {
+        const self: *LocalManifestRepository = @ptrCast(@alignCast(context));
+        return putLocalRepositoryImmutable(self.alloc, self.io, self.root, path, bytes);
+    }
+};
+
+fn putLocalRepositoryImmutable(alloc: std.mem.Allocator, io: std.Io, backup_root: []const u8, path: []const u8, bytes: []const u8) !void {
+    try validateArtifactRelativePath(path);
+    var root = try openOrCreateBackupRootNoFollow(io, backup_root);
+    defer root.close(io);
+    try ensureBackupRelativeParentNoFollow(io, root, path);
+    if (try writeFileToBackupRootIfAbsentLocked(alloc, io, root, path, bytes)) return;
+    const existing = try readFileFromBackupRootAlloc(alloc, io, root, path, bytes.len +| 1);
+    defer alloc.free(existing);
+    if (!std.mem.eql(u8, existing, bytes)) return error.BackupPublicationConflict;
+}
+
 pub const RepositoryLocationBackend = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -612,21 +646,7 @@ pub const RepositoryLocationBackend = struct {
         const self = fromContext(context);
         try validateArtifactRelativePath(path);
         switch (self.location.*) {
-            .file => |backup_root| {
-                var root = try openOrCreateBackupRootNoFollow(self.io, backup_root);
-                defer root.close(self.io);
-                try ensureBackupRelativeParentNoFollow(self.io, root, path);
-                if (try writeFileToBackupRootIfAbsentLocked(self.alloc, self.io, root, path, bytes)) return;
-                const existing = try readFileFromBackupRootAlloc(
-                    self.alloc,
-                    self.io,
-                    root,
-                    path,
-                    bytes.len +| 1,
-                );
-                defer self.alloc.free(existing);
-                if (!std.mem.eql(u8, existing, bytes)) return error.BackupPublicationConflict;
-            },
+            .file => |backup_root| return putLocalRepositoryImmutable(self.alloc, self.io, backup_root, path, bytes),
             .remote => |*store| {
                 store.writeBytesIfAbsent(self.alloc, path, bytes, "application/json") catch |err| switch (err) {
                     error.BackupAlreadyExists => {

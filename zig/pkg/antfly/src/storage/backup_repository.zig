@@ -299,6 +299,15 @@ pub const Backend = struct {
         logical_size_bytes: u64,
         sha256: []const u8,
     ) anyerror!void,
+
+    pub fn manifestAccess(self: Backend) ManifestAccess {
+        return .{
+            .context = self.context,
+            .attestation = self.attestation,
+            .read_alloc = self.read_alloc,
+            .put_immutable = self.put_immutable,
+        };
+    }
 };
 
 pub fn refPathAlloc(alloc: std.mem.Allocator, backup_id: []const u8) ![]u8 {
@@ -331,6 +340,14 @@ pub const ManifestAuthentication = struct {
     verifier: manifest_attestation.SlhDsaSha2_256sVerifier,
 };
 
+/// Repository operations that only open or install manifests and attestations.
+pub const ManifestAccess = struct {
+    context: *anyopaque,
+    attestation: ?ManifestAuthentication = null,
+    read_alloc: *const fn (*anyopaque, std.mem.Allocator, []const u8, usize) anyerror![]u8,
+    put_immutable: *const fn (*anyopaque, []const u8, []const u8) anyerror!void,
+};
+
 fn manifestAttestationPathAlloc(alloc: std.mem.Allocator, digest: []const u8, generation: u64) ![]u8 {
     try bundle.validateSha256(digest);
     if (generation == 0) return error.InvalidBackupAttestationPolicy;
@@ -341,7 +358,7 @@ fn manifestAttestationPathAlloc(alloc: std.mem.Allocator, digest: []const u8, ge
 /// publication. The supplied trust policy must be configured locally.
 pub fn installManifestAttestation(
     alloc: std.mem.Allocator,
-    backend: Backend,
+    backend: ManifestAccess,
     canonical: []const u8,
     signature_set: []const u8,
 ) !void {
@@ -363,7 +380,7 @@ pub fn installManifestAttestation(
 
 fn requireManifestAttestation(
     alloc: std.mem.Allocator,
-    backend: Backend,
+    backend: ManifestAccess,
     canonical: []const u8,
     digest: []const u8,
 ) !void {
@@ -490,6 +507,14 @@ pub fn resolveSnapshot(
     backend: Backend,
     backup_id: []const u8,
 ) !ResolvedSnapshot {
+    return resolveSnapshotWithManifestAccess(alloc, backend.manifestAccess(), backup_id);
+}
+
+pub fn resolveSnapshotWithManifestAccess(
+    alloc: std.mem.Allocator,
+    backend: ManifestAccess,
+    backup_id: []const u8,
+) !ResolvedSnapshot {
     const ref_path = try refPathAlloc(alloc, backup_id);
     defer alloc.free(ref_path);
     const encoded_ref = try backend.read_alloc(backend.context, alloc, ref_path, 64 * 1024);
@@ -497,7 +522,31 @@ pub fn resolveSnapshot(
     var parsed_ref = try parseRefCanonical(alloc, encoded_ref);
     errdefer parsed_ref.deinit();
     if (!std.mem.eql(u8, parsed_ref.value.backup_id, backup_id)) return error.InvalidBackupRef;
-    const manifest_path = try manifestPathAlloc(alloc, parsed_ref.value.manifest_sha256);
+    return .{
+        .ref = parsed_ref,
+        .manifest = try resolvePinnedManifestWithAccess(alloc, backend, backup_id, parsed_ref.value.manifest_sha256),
+    };
+}
+
+/// Reopens the exact committed manifest without consulting the current ref.
+/// Recovery supplies a digest retained independently of repository refs.
+pub fn resolvePinnedManifest(
+    alloc: std.mem.Allocator,
+    backend: Backend,
+    backup_id: []const u8,
+    manifest_sha256: []const u8,
+) !ParsedManifest {
+    return resolvePinnedManifestWithAccess(alloc, backend.manifestAccess(), backup_id, manifest_sha256);
+}
+
+fn resolvePinnedManifestWithAccess(
+    alloc: std.mem.Allocator,
+    backend: ManifestAccess,
+    backup_id: []const u8,
+    manifest_sha256: []const u8,
+) !ParsedManifest {
+    try validateBackupId(backup_id);
+    const manifest_path = try manifestPathAlloc(alloc, manifest_sha256);
     defer alloc.free(manifest_path);
     const encoded_manifest = try backend.read_alloc(
         backend.context,
@@ -506,26 +555,24 @@ pub fn resolveSnapshot(
         max_manifest_bytes,
     );
     defer alloc.free(encoded_manifest);
-    const actual_digest = try manifestDigestHexAlloc(alloc, encoded_manifest);
-    defer alloc.free(actual_digest);
-    if (!std.mem.eql(u8, actual_digest, parsed_ref.value.manifest_sha256))
+    if (!std.mem.eql(u8, &manifestDigestHex(encoded_manifest), manifest_sha256))
         return error.BackupArtifactIntegrityMismatch;
-    try requireManifestAttestation(alloc, backend, encoded_manifest, actual_digest);
+    try requireManifestAttestation(alloc, backend, encoded_manifest, manifest_sha256);
     var parsed_manifest = try parseManifestCanonical(alloc, encoded_manifest);
     errdefer parsed_manifest.deinit();
     if (!std.mem.eql(u8, parsed_manifest.value.backup_id, backup_id))
         return error.InvalidBackupRef;
-    const seal_path = try completionSealPathAlloc(alloc, parsed_ref.value.manifest_sha256);
+    const seal_path = try completionSealPathAlloc(alloc, manifest_sha256);
     defer alloc.free(seal_path);
     const encoded_seal = try backend.read_alloc(backend.context, alloc, seal_path, 64 * 1024);
     defer alloc.free(encoded_seal);
     var seal = try parseCompletionSealCanonical(alloc, encoded_seal);
     defer seal.deinit();
-    if (!std.mem.eql(u8, seal.value.manifest_sha256, parsed_ref.value.manifest_sha256) or
+    if (!std.mem.eql(u8, seal.value.manifest_sha256, manifest_sha256) or
         seal.value.blob_count != parsed_manifest.value.blobs.len or
         seal.value.representation != parsed_manifest.value.representation)
         return error.BackupArtifactIntegrityMismatch;
-    return .{ .ref = parsed_ref, .manifest = parsed_manifest };
+    return parsed_manifest;
 }
 
 fn validateManifestEncodedSize(encoded_len: usize) !void {
@@ -657,7 +704,7 @@ pub fn finishPublication(
             return error.BackupArtifactIntegrityMismatch;
     }
 
-    try requireManifestAttestation(alloc, backend, encoded_manifest, digest);
+    try requireManifestAttestation(alloc, backend.manifestAccess(), encoded_manifest, digest);
 
     const seal: CompletionSeal = .{
         .manifest_sha256 = digest,
@@ -795,7 +842,7 @@ fn verifyCommittedBaseStored(
     const expected = try encodeManifestCanonicalAlloc(alloc, base.manifest);
     defer alloc.free(expected);
     if (!std.mem.eql(u8, stored, expected)) return error.BackupBaseMismatch;
-    try requireManifestAttestation(alloc, backend, stored, base.manifest_sha256);
+    try requireManifestAttestation(alloc, backend.manifestAccess(), stored, base.manifest_sha256);
     const seal_path = try completionSealPathAlloc(alloc, base.manifest_sha256);
     defer alloc.free(seal_path);
     const stored_seal = backend.read_alloc(
@@ -2275,15 +2322,15 @@ test "repository publishes resolves and materializes one complete deduplicated s
     var signature_set = manifest_attestation.encodeSignatureSet(&mldsa_signature.toBytes(), &slhdsa_signature);
     try std.testing.expectError(
         error.InvalidBackupAttestation,
-        installManifestAttestation(alloc, strict_backend, canonical, &signature_set),
+        installManifestAttestation(alloc, strict_backend.manifestAccess(), canonical, &signature_set),
     );
     slhdsa_signature[0] = 7;
     signature_set = manifest_attestation.encodeSignatureSet(&mldsa_signature.toBytes(), &slhdsa_signature);
-    try installManifestAttestation(alloc, strict_backend, canonical, &signature_set);
+    try installManifestAttestation(alloc, strict_backend.manifestAccess(), canonical, &signature_set);
     const retry_signature = try pair.signWithContext(&statement, @splat(8), manifest_attestation.signature_context);
     try std.testing.expect(!std.mem.eql(u8, &retry_signature.toBytes(), &mldsa_signature.toBytes()));
     const retry_set = manifest_attestation.encodeSignatureSet(&retry_signature.toBytes(), &slhdsa_signature);
-    try installManifestAttestation(alloc, strict_backend, canonical, &retry_set);
+    try installManifestAttestation(alloc, strict_backend.manifestAccess(), canonical, &retry_set);
 
     const contains_before_finalize = filesystem.contains_calls;
     const publication_epoch = try finishPublication(alloc, strict_backend, plan, session, receipts, publication, 2);
@@ -2298,9 +2345,21 @@ test "repository publishes resolves and materializes one complete deduplicated s
     var resolved = try resolveSnapshot(alloc, strict_backend, "daily");
     defer resolved.deinit();
     try std.testing.expectEqualStrings(session.manifest_sha256, resolved.ref.value.manifest_sha256);
+    const absolute_ref_path = try filesystem.pathAlloc(ref_path);
+    defer alloc.free(absolute_ref_path);
+    try std.Io.Dir.cwd().deleteFile(io, absolute_ref_path);
+    try std.testing.expectError(error.FileNotFound, resolveSnapshot(alloc, strict_backend, "daily"));
+    const pinned = try resolvePinnedManifest(alloc, strict_backend, "daily", session.manifest_sha256);
+    defer pinned.deinit();
+    try std.testing.expectEqualStrings("daily", pinned.value.backup_id);
+    try std.testing.expectError(error.InvalidBackupRef, resolvePinnedManifest(alloc, strict_backend, "different", session.manifest_sha256));
+    attestation_policy.generation += 1;
+    try std.testing.expectError(error.BackupAttestationRequired, resolvePinnedManifest(alloc, strict_backend, "daily", session.manifest_sha256));
+    attestation_policy.generation -= 1;
+
     const restore_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/restore", .{tmp.sub_path});
     defer alloc.free(restore_root);
-    try materializeSnapshotToStagingDirectory(alloc, io, backend, resolved.manifest.value, restore_root);
+    try materializeSnapshotToStagingDirectory(alloc, io, strict_backend, pinned.value, restore_root);
     try std.testing.expectEqual(@as(usize, 1), filesystem.materialize_blob_calls);
     for (manifest.objects) |object| {
         const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ restore_root, object.logical_path });

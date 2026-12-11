@@ -206,11 +206,12 @@ pub fn runManifestCommand(command: ManifestCommand, alloc: std.mem.Allocator, io
     var mldsa_path: ?[]const u8 = null;
     var slhdsa_path: ?[]const u8 = null;
     var output_path: ?[]const u8 = null;
+    var install_root: ?[]const u8 = null;
     while (args.next()) |arg| {
         if (cli.isHelpArg(arg)) {
             switch (command) {
                 .statement => cli.output.notice("usage: antfly backup manifest-statement --manifest FILE --policy FILE --manifest-sha256 HEX --out FILE\n", .{}),
-                .verify => cli.output.notice("usage: antfly backup verify-manifest --manifest FILE --policy FILE --manifest-sha256 HEX --openssl-library PATH (--signature-set FILE | --mldsa-signature FILE --slhdsa-signature FILE) [--out FILE]\n", .{}),
+                .verify => cli.output.notice("usage: antfly backup verify-manifest --manifest FILE --policy FILE --manifest-sha256 HEX --openssl-library PATH (--signature-set FILE | --mldsa-signature FILE --slhdsa-signature FILE) [--out FILE | --install-repository DIR]\n", .{}),
             }
             return;
         }
@@ -222,6 +223,8 @@ pub fn runManifestCommand(command: ManifestCommand, alloc: std.mem.Allocator, io
             &digest
         else if (std.mem.eql(u8, arg, "--out"))
             &output_path
+        else if (command == .verify and std.mem.eql(u8, arg, "--install-repository"))
+            &install_root
         else if (command == .verify and std.mem.eql(u8, arg, "--openssl-library"))
             &provider_path
         else if (command == .verify and std.mem.eql(u8, arg, "--signature-set"))
@@ -267,8 +270,16 @@ pub fn runManifestCommand(command: ManifestCommand, alloc: std.mem.Allocator, io
             }
             var provider = try attestation.OpenSslVerifier.open(provider_path orelse return error.MissingArgument);
             defer provider.close();
-            try attestation.verify(&policy, manifest, &encoded, provider.verifier());
-            if (output_path) |path| try writeManifestArtifact(io, path, &encoded);
+            if (install_root) |root| {
+                if (output_path != null) return error.ConflictingArguments;
+                try installRepositorySignatures(alloc, io, root, parsed.value.backup_id, actual_digest, manifest, &encoded, .{
+                    .policy = &policy,
+                    .verifier = provider.verifier(),
+                });
+            } else {
+                try attestation.verify(&policy, manifest, &encoded, provider.verifier());
+                if (output_path) |path| try writeManifestArtifact(io, path, &encoded);
+            }
             const json = try std.json.Stringify.valueAlloc(alloc, .{
                 .manifest_sha256 = actual_digest,
                 .backup_id = parsed.value.backup_id,
@@ -278,6 +289,35 @@ pub fn runManifestCommand(command: ManifestCommand, alloc: std.mem.Allocator, io
             try cli.output.writeJsonArtifact(alloc, io, json);
         },
     }
+}
+
+fn installRepositorySignatures(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    backup_id: []const u8,
+    manifest_sha256: []const u8,
+    manifest: []const u8,
+    signatures: []const u8,
+    authentication: antfly.backup_repository.ManifestAuthentication,
+) !void {
+    const repository = antfly.backup_repository;
+    var adapter: backups_api.LocalManifestRepository = .{ .alloc = alloc, .io = io, .root = root };
+    var backend = adapter.access();
+    {
+        var before = try repository.resolveSnapshotWithManifestAccess(alloc, backend, backup_id);
+        defer before.deinit();
+        if (!std.mem.eql(u8, before.ref.value.manifest_sha256, manifest_sha256))
+            return error.BackupRefConflict;
+    }
+    backend.attestation = authentication;
+    try repository.installManifestAttestation(alloc, backend, manifest, signatures);
+    // A concurrent ref replacement must never make this report success for a
+    // different generation. The installed object is immutable and digest-keyed.
+    var after = try repository.resolveSnapshotWithManifestAccess(alloc, backend, backup_id);
+    defer after.deinit();
+    if (!std.mem.eql(u8, after.ref.value.manifest_sha256, manifest_sha256))
+        return error.BackupRefConflict;
 }
 
 fn readManifestSignature(alloc: std.mem.Allocator, io: std.Io, path: []const u8, destination: []u8) !void {
