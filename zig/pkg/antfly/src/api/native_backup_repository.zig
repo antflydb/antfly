@@ -307,21 +307,13 @@ pub const Coordinator = struct {
     }
 
     fn download(self: Coordinator, a: Allocator, endpoint: []const u8, request: transfer.Request, path: []const u8, required_cipher: ?local.storage_encrypted_backup.Cipher, context: Context) !birth.BackupReceipt {
-        const file = try std.Io.Dir.createFileAbsolute(self.io, path, .{ .read = required_cipher != null, .exclusive = true });
+        const file = try std.Io.Dir.createFileAbsolute(self.io, path, .{ .exclusive = true });
         errdefer std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
         defer file.close(self.io);
         var buffer: [64 * 1024]u8 = undefined;
         var writer = file.writer(self.io, &buffer);
-        const receipt = try self.transfer_client.fetch(a, endpoint, request, max_shard_bytes, &writer.interface, context);
+        const receipt = try self.transfer_client.fetch(a, endpoint, request, max_shard_bytes, &writer.interface, required_cipher, context);
         try writer.end();
-        if (required_cipher) |required| {
-            // The transfer validates the ciphertext receipt. Repository upload
-            // independently checks that same digest before publication.
-            const codec = local.storage_encrypted_backup;
-            var prefix: [codec.cipher_prefix_bytes]u8 = undefined;
-            if (try file.readPositionalAll(self.io, &prefix, 0) != prefix.len) return error.BackupIntegrityFailure;
-            if (try codec.declaredCipher(&prefix) != required) return error.BackupWriteCipherPolicyMismatch;
-        }
         return receipt;
     }
 

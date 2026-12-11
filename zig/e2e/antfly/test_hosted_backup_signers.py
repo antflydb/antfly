@@ -286,40 +286,45 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     timeout=50,
                 )
 
-            with ThreadPoolExecutor(max_workers=1) as callers:
-                request = callers.submit(publish, "signed")
-                first = mldsa.serve()
-                second = slhdsa.serve()
-                result = request.result(timeout=50)
-            assert first == second
-            assert result.status_code == 201, (result.text, cluster.debug_logs())
-            ref = json.loads((repository / "refs" / "signed").read_bytes())
-            digest = ref["manifest_sha256"]
-            manifest = repository / "manifests" / digest
-            assert hashlib.sha256(manifest.read_bytes()).hexdigest() == digest
-            assert hashlib.sha512(manifest.read_bytes()).digest() == first[-64:]
-            signatures = repository / "attestations" / "v1" / "1" / digest
-            reply = subprocess.run(
-                [
-                    binary,
-                    "backup",
-                    "verify-manifest",
-                    "--manifest",
-                    str(manifest),
-                    "--policy",
-                    str(policy),
-                    "--manifest-sha256",
-                    digest,
-                    "--openssl-library",
-                    library,
-                    "--signature-set",
-                    str(signatures),
-                ],
-                check=True,
-                capture_output=True,
-                timeout=20,
-            )
-            assert json.loads(reply.stdout)["backup_id"] == "signed"
+            def publish_signed(backup_id):
+                with ThreadPoolExecutor(max_workers=1) as callers:
+                    request = callers.submit(publish, backup_id)
+                    first = mldsa.serve()
+                    second = slhdsa.serve()
+                    result = request.result(timeout=50)
+                assert first == second
+                assert result.status_code == 201, (result.text, cluster.debug_logs())
+                ref = json.loads((repository / "refs" / backup_id).read_bytes())
+                digest = ref["manifest_sha256"]
+                manifest = repository / "manifests" / digest
+                encoded = manifest.read_bytes()
+                assert hashlib.sha256(encoded).hexdigest() == digest
+                assert hashlib.sha512(encoded).digest() == first[-64:]
+                signatures = repository / "attestations" / "v1" / "1" / digest
+                reply = subprocess.run(
+                    [
+                        binary,
+                        "backup",
+                        "verify-manifest",
+                        "--manifest",
+                        str(manifest),
+                        "--policy",
+                        str(policy),
+                        "--manifest-sha256",
+                        digest,
+                        "--openssl-library",
+                        library,
+                        "--signature-set",
+                        str(signatures),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=20,
+                )
+                assert json.loads(reply.stdout)["backup_id"] == backup_id
+                return ref, json.loads(encoded)
+
+            ref, _ = publish_signed("signed")
 
             if coordinator == "metadata":
                 monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", "aes256-gcm")
@@ -336,10 +341,37 @@ def test_hosted_native_backup_round_trips_with_two_signatures(
                     in stale_shards.text
                 )
                 assert not (repository / "refs" / "withdrawn-shard-cipher").exists()
-                monkeypatch.delenv("ANTFLY_BACKUP_WRITE_CIPHER")
-                cluster.cold_restart_metadata_voters()
+                cluster.cold_restart_data_voters()
+                assert wait_until(read, timeout_s=45) == {"value": 7}, (
+                    cluster.debug_logs()
+                )
                 leader = cluster.current_metadata_leader()
                 endpoint = cluster.metadata_public_urls[leader - 1] + table_path
+                _, upgraded = publish_signed("signed-aes")
+                keyrings = {
+                    "catalog": cluster.backup_catalog_keyring,
+                    "encrypted_shard": cluster.backup_shard_keyring,
+                }
+                assert {entry["role"] for entry in upgraded["objects"]} == set(keyrings)
+                for entry in upgraded["objects"]:
+                    path = repository / "blobs" / "sha256" / entry["content_sha256"]
+                    report = subprocess.run(
+                        [
+                            binary,
+                            "backup",
+                            "verify",
+                            "--input",
+                            path,
+                            "--keyring",
+                            keyrings[entry["role"]],
+                        ],
+                        check=True,
+                        capture_output=True,
+                        timeout=20,
+                    )
+                    verified = json.loads(report.stdout)
+                    assert verified["sha256"] == entry["content_sha256"]
+                    assert verified["cipher"] == "aes256-gcm"
 
             # Neither signer can publish a new ref alone. The retained backup
             # must then restore with both signer processes stopped.

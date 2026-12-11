@@ -3947,6 +3947,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "native Raft link authenticates the committed range plan",
             "native primary startup sweep mounts only a locally prepared admitted range",
             "native backup repository publishes only complete current encrypted captures",
+            "native backup transfer checks a split cipher prefix before accepting the body",
             "three voter encrypted Raft quorum",
             "managed replica WAL authenticates consensus entries",
             "wal replica state commit-only Ready avoids sync",

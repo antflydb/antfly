@@ -20,6 +20,7 @@ const auth = @import("internal_service_auth.zig");
 const time = @import("antfly_platform").time;
 const local = @import("antfly_local_sources");
 const Context = local.api_operation.RequestContext;
+const codec = local.storage_encrypted_backup;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const path = @import("../internal/routes.zig").native_primary_backup;
@@ -119,7 +120,7 @@ pub const Client = struct {
 
     /// The caller owns a fresh uncommitted sink. Publish it only after this
     /// returns the size- and digest-verified receipt.
-    pub fn fetch(self: Client, a: std.mem.Allocator, endpoint: []const u8, request: Request, max_bytes: usize, sink: *std.Io.Writer, context: Context) !birth.BackupReceipt {
+    pub fn fetch(self: Client, a: std.mem.Allocator, endpoint: []const u8, request: Request, max_bytes: usize, sink: *std.Io.Writer, required_cipher: ?codec.Cipher, context: Context) !birth.BackupReceipt {
         try request.validate();
         try context.ensureActive();
         if (!@import("../metadata/managed_replica_cohort.zig").Candidate.validUrl(endpoint) or max_bytes == 0)
@@ -138,8 +139,8 @@ pub const Client = struct {
             a.free(token);
         }
         const cancellation = http.RequestCancellation.fromToken(context.cancellation);
-        var receiver: Receiver = .{ .request = wire, .context = context, .sink = sink, .max_bytes = max_bytes };
-        const consumed = try self.executor.executeStream(a, .{
+        var receiver: Receiver = .{ .request = wire, .context = context, .sink = sink, .max_bytes = max_bytes, .required_cipher = required_cipher };
+        const streamed = self.executor.executeStream(a, .{
             .method = .POST,
             .uri = uri,
             .content_type = "application/json",
@@ -149,6 +150,8 @@ pub const Client = struct {
             .max_response_bytes = max_bytes,
             .cancellation = &cancellation,
         }, .{ .ptr = &receiver, .vtable = &.{ .start = Receiver.start, .write_all = Receiver.write, .flush = Receiver.flush } });
+        if (receiver.mismatched_cipher) return error.BackupWriteCipherPolicyMismatch;
+        const consumed = try streamed;
         if (consumed != true) return error.UnsupportedOperation;
         const receipt = receiver.receipt orelse return error.BackupIntegrityFailure;
         if (receiver.bytes != receipt.artifact_size_bytes or !std.mem.eql(u8, &receiver.hasher.finalResult(), &receipt.artifact_sha256))
@@ -159,11 +162,48 @@ pub const Client = struct {
     }
 };
 
+test "native backup transfer checks a split cipher prefix before accepting the body" {
+    var archive: [codec.cipher_prefix_bytes + 4]u8 = undefined;
+    @memcpy(archive[0..codec.magic.len], codec.magic);
+    @memcpy(archive[codec.cipher_prefix_bytes..], "body");
+    for (std.enums.values(codec.Cipher)) |cipher| {
+        std.mem.writeInt(u16, archive[codec.magic.len..][0..2], @backingInt(cipher), .little);
+        var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer output.deinit();
+        var receipt: birth.BackupReceipt = undefined;
+        receipt.artifact_size_bytes = archive.len;
+        var receiver: Receiver = .{
+            .request = undefined,
+            .context = .{},
+            .sink = &output.writer,
+            .max_bytes = archive.len,
+            .required_cipher = .aes256_gcm,
+            .receipt = receipt,
+        };
+        const split = codec.cipher_prefix_bytes - 1;
+        try Receiver.write(&receiver, archive[0..split]);
+        if (cipher == .aes256_gcm) {
+            try Receiver.write(&receiver, archive[split..]);
+            try std.testing.expectEqualSlices(u8, &archive, output.written());
+            var expected: [32]u8 = undefined;
+            Sha256.hash(&archive, &expected, .{});
+            try std.testing.expectEqual(expected, receiver.hasher.finalResult());
+        } else {
+            try std.testing.expectError(error.BackupWriteCipherPolicyMismatch, Receiver.write(&receiver, archive[split..]));
+            try std.testing.expect(receiver.mismatched_cipher);
+            try std.testing.expectEqualSlices(u8, archive[0..split], output.written());
+        }
+    }
+}
+
 const Receiver = struct {
     request: Request,
     context: Context,
     sink: *std.Io.Writer,
     max_bytes: usize,
+    required_cipher: ?codec.Cipher,
+    cipher_prefix: [codec.cipher_prefix_bytes]u8 = undefined,
+    mismatched_cipher: bool = false,
     receipt: ?birth.BackupReceipt = null,
     bytes: u64 = 0,
     hasher: Sha256 = .init(.{}),
@@ -191,6 +231,7 @@ const Receiver = struct {
         defer parsed.deinit();
         try validateReceipt(self.request, parsed.value);
         if (parsed.value.artifact_size_bytes > self.max_bytes) return error.BackupExpansionLimitExceeded;
+        if (self.required_cipher != null and parsed.value.artifact_size_bytes < self.cipher_prefix.len) return error.BackupIntegrityFailure;
         self.receipt = parsed.value;
     }
 
@@ -199,6 +240,15 @@ const Receiver = struct {
         try self.context.ensureActive();
         const receipt = self.receipt orelse return error.BackupIntegrityFailure;
         if (bytes.len > receipt.artifact_size_bytes - self.bytes) return error.BackupIntegrityFailure;
+        if (self.required_cipher) |required| if (self.bytes < self.cipher_prefix.len) {
+            const offset: usize = @intCast(self.bytes);
+            const len = @min(bytes.len, self.cipher_prefix.len - offset);
+            @memcpy(self.cipher_prefix[offset..][0..len], bytes[0..len]);
+            if (offset + len == self.cipher_prefix.len and try codec.declaredCipher(&self.cipher_prefix) != required) {
+                self.mismatched_cipher = true;
+                return error.BackupWriteCipherPolicyMismatch;
+            }
+        };
         try self.sink.writeAll(bytes);
         self.hasher.update(bytes);
         self.bytes += bytes.len;
