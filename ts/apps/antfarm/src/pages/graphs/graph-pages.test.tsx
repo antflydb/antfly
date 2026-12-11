@@ -193,6 +193,17 @@ describe("Graphs", () => {
 });
 
 describe("Create graph", () => {
+  it("shows one notice in place of the form to a person who may not read graphs", async () => {
+    const denied = fakeTablesServer({});
+    denied.override(({ path }) =>
+      path.endsWith("/db/v1/graphs") ? { status: 403, body: { error: "denied" } } : undefined
+    );
+    renderConsole(ROUTES, "/graphs/new");
+    expect(await screen.findByText(/may not read this instance's graphs/)).toBeTruthy();
+    expect(screen.queryByLabelText("Graph name")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Create graph" })).toBeNull();
+  });
+
   it("creates a graph from the form and lands on its page", async () => {
     const { fake, graphs } = server({});
     renderConsole(ROUTES, "/graphs/new");

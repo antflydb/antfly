@@ -2,10 +2,11 @@ import { Input, Label, toast } from "@antfly/design-system";
 import { CreatePage, Step } from "@antfly/design-system/console";
 import { useId, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useCreateGraph } from "@/hooks/use-graphs";
+import { useCreateGraph, useGraphs } from "@/hooks/use-graphs";
 import {
   GRAPH_NAME_RULE,
   GRAPHS_PATH,
+  GRAPHS_READ_NOTICE,
   graphErrorMessage,
   graphNameError,
   graphPath,
@@ -19,6 +20,8 @@ const DESCRIPTION =
 export function CreateGraphPage() {
   const navigate = useNavigate();
   const createGraph = useCreateGraph();
+  // A person who may not read graphs sees the notice the other graph pages show.
+  const { denied } = useGraphs();
   const editor = useGraphEditor(null);
   const nameId = useId();
   const nameHelpId = useId();
@@ -49,6 +52,7 @@ export function CreateGraphPage() {
       title="Create graph"
       description={DESCRIPTION}
       cancelHref={GRAPHS_PATH}
+      notice={denied ? GRAPHS_READ_NOTICE : undefined}
       submit={{ label: "Create graph", pending: createGraph.isPending, needs }}
       onSubmit={() => void submit()}
       onIncomplete={() => setShowErrors(true)}
