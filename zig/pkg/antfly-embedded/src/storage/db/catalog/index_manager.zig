@@ -42496,6 +42496,56 @@ fn readDenseVectorOrdinalMisses(alloc: Allocator, txn: anytype, index_name: []co
     }
 }
 
+test "cold reverse ordinal misses resolve a ranked page against the LSM read transaction" {
+    const a = std.testing.allocator;
+    var storage = lsm_backend_mod.MemoryStorage.init(a);
+    defer storage.deinit();
+    const count = 100;
+    const root = "/reverse-ordinal-ranked-page";
+    const opts: lsm_backend_mod.Options = .{ .storage = storage.storage(), .flush_threshold = count + 1, .table_block_compression = .snappy_adaptive, .local_block_cache_enabled = false };
+    {
+        var backend = try lsm_backend_mod.Backend.open(a, root, opts);
+        defer backend.close();
+        var write = try backend.beginWrite();
+        for (0..count) |id| {
+            const key = try denseVectorOrdinalMappingKey(a, "vec", id);
+            defer a.free(key);
+            var value: [4]u8 = undefined;
+            std.mem.writeInt(u32, &value, @intCast(1000 + id), .little);
+            try write.put(.{ .name = "docs" }, key, &value);
+        }
+        try write.commit();
+        try backend.sync(true);
+    }
+    var ids: [count]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = (i * 37) % count;
+    var loads: [2]u64 = undefined;
+    for ([_]bool{ false, true }, &loads) |batch, *blocks| {
+        var backend = try lsm_backend_mod.Backend.open(a, root, opts);
+        defer backend.close();
+        var runtime = try backend.runtimeStore(a, .{ .name = "docs" });
+        defer runtime.deinit();
+        var read = try runtime.beginRead();
+        defer read.abort();
+        var out: [count]?doc_identity.DocOrdinal = @splat(null);
+        const before = backend.snapshotReadStats().table_block_loads;
+        if (batch) {
+            try readDenseVectorOrdinalMisses(a, &read, "vec", &ids, &out);
+        } else {
+            for (ids, &out) |id, *slot| {
+                const key = try denseVectorOrdinalMappingKey(a, "vec", id);
+                defer a.free(key);
+                const raw = try read.get(key);
+                slot.* = std.mem.readInt(u32, raw[0..4], .little);
+            }
+        }
+        blocks.* = backend.snapshotReadStats().table_block_loads - before;
+        for (ids, out) |id, slot| try std.testing.expectEqual(@as(?u32, @intCast(1000 + id)), slot);
+    }
+    std.debug.print("reverse_ordinal_ranked_page hits={d} scalar_block_loads={d} batched_block_loads={d}\n", .{ count, loads[0], loads[1] });
+    try std.testing.expect(loads[1] > 0 and loads[1] < loads[0]);
+}
+
 test "cold reverse ordinal misses batch sorted current and legacy keys" {
     const alloc = std.testing.allocator;
     const Probe = struct {
