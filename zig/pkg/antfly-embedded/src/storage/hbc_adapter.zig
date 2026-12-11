@@ -2640,6 +2640,7 @@ const ExperimentalPostingSequentialReclaimer = struct {
 };
 
 const ExperimentalPostingReadState = struct {
+    const DeltaMembership = @import("vector_segment_membership.zig").Membership;
     const CompactSubgroups = @import("antfly_vectorindex").compact_subgroups;
     const DeltaScanBlock = struct {
         segment_index: usize,
@@ -2652,6 +2653,7 @@ const ExperimentalPostingReadState = struct {
     /// Readers search deltas newest-first and then the mmap-friendly base.
     retained_segments: []posting_segment_store_mod.RetainedSegment,
     segments: []vectorindex_posting_segment.VerifiedReader,
+    delta_metadata_membership: ?DeltaMembership = null,
     vector_directory: ?vectorindex_hbc_vector_directory.Reader = null,
     quantized_directory: ?vectorindex_quantized_directory.VerifiedReader = null,
     delta_scan_blocks: std.AutoHashMapUnmanaged(u64, DeltaScanBlock) = .empty,
@@ -2696,6 +2698,7 @@ const ExperimentalPostingReadState = struct {
             budget.deinit();
         }
         if (self.patch_cache_manager) |manager| manager.unregisterReclaimer(self.patch_cache_reclaimer);
+        if (self.delta_metadata_membership) |*m| m.deinit(self.alloc);
         self.deinitMaterialized();
         self.leaf_scan_bytes.deinit(self.alloc);
         self.row_debts.deinit(self.alloc);
@@ -3045,6 +3048,18 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn loadDeltaScanBlocks(self: *ExperimentalPostingReadState, dims: usize, metric: u8) !void {
+        if (self.delta_metadata_membership) |*m| m.deinit(self.alloc);
+        self.delta_metadata_membership = null;
+        var filters: ?DeltaMembership = null;
+        defer if (filters) |*m| m.deinit(self.alloc);
+        if (builtin.is_test and platform.env.getenvBool("ANTFLY_BENCH_DELTA_METADATA_FILTER") and self.segments.len > 1) {
+            const deltas = self.segments[1..];
+            var sizes: [managedPostingMaxDeltaSegments]struct { count: usize } = undefined;
+            if (deltas.len <= sizes.len) {
+                for (deltas, sizes[0..deltas.len]) |seg, *size| size.count = seg.reader.entry_count;
+                filters = DeltaMembership.initEmpty(self.alloc, sizes[0..deltas.len], 1024 * 1024) catch null;
+            }
+        }
         self.leaf_scan_shadows_ready = false;
         self.latest_leaf_delta.clearRetainingCapacity();
         var old_blocks = self.delta_scan_blocks.valueIterator();
@@ -3069,6 +3084,10 @@ const ExperimentalPostingReadState = struct {
                 var mutation: ?u64 = null;
                 while (next) |key| {
                     if (key.id != first.id) break;
+                    if (filters) |m| switch (key.kind) {
+                        .vector_metadata, .vector_metadata_tombstone => m.add(index - 1, DeltaMembership.hashMemberId(key.id)),
+                        else => {},
+                    };
                     switch (key.kind) {
                         .base,
                         .base_patch,
@@ -3114,6 +3133,9 @@ const ExperimentalPostingReadState = struct {
         var segment_bytes: u64 = 0;
         for (self.retained_segments) |segment| segment_bytes +|= segment.bytes().len;
         self.compact_obsolete_scans = shouldCompactObsoletePostingScans(segment_bytes, self.obsolete_delta_scan_bytes);
+        self.delta_metadata_membership = filters;
+        filters = null;
+        if (self.delta_metadata_membership) |m| std.debug.print("passage_delta_metadata_filter layers={d} bytes={d}\n", .{ self.segments.len - 1, m.bytes() });
         self.leaf_scan_shadows_ready = true;
     }
 
@@ -18859,7 +18881,12 @@ pub const HBCIndex = struct {
                         }
                     }
                     if (state.vector_directory) |directory| {
-                        try vectorindex_posting_segment.resolveMetadataDeltas(state.segments[@min(1, state.segments.len)..], ids, values, resolved[0..ids.len]);
+                        const deltas = state.segments[@min(1, state.segments.len)..];
+                        if (state.delta_metadata_membership) |m| {
+                            var hashes: [256]u64 = undefined;
+                            for (ids, 0..) |id, i| hashes[i] = ExperimentalPostingReadState.DeltaMembership.hashMemberId(id);
+                            try vectorindex_posting_segment.resolveMetadataDeltasFiltered(deltas, ids, values, resolved[0..ids.len], hashes[0..ids.len], m);
+                        } else try vectorindex_posting_segment.resolveMetadataDeltas(deltas, ids, values, resolved[0..ids.len]);
                         var missing_ids: [256]u64 = undefined;
                         var positions: [256]usize = undefined;
                         var output: [256]?[]const u8 = undefined;

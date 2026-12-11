@@ -28,12 +28,6 @@ const Plane = enum { original, posting, centroid, together };
 const Presence = enum { scalar, batched, resident_filter, resident_layer_filters };
 const Membership = @import("vector_segment_membership.zig").Membership;
 
-fn memberHash(id: u64) u64 {
-    var key: [8]u8 = undefined;
-    std.mem.writeInt(u64, &key, id, .little);
-    return std.hash.Wyhash.hash(0, &key);
-}
-
 const BuildHashes = struct {
     hashes: []const u64,
     count: usize,
@@ -66,7 +60,7 @@ fn buildSegment(include_centroids: bool, singleton_count: usize, absent_probes: 
             std.mem.writeInt(u64, metadata[0..8], member, .little);
             const member_id = if (absent_probes) 2 * member - 1 else member;
             try v.appendRow(member_id, "leaf-001", &metadata);
-            if (filter_hashes) |hashes| try hashes.append(a, memberHash(member_id));
+            if (filter_hashes) |hashes| try hashes.append(a, Membership.hashMemberId(member_id));
         }
     }
     var segment = vi.posting_segment.Writer.init(a);
@@ -107,6 +101,7 @@ const Caller = struct {
     metadata_only: bool,
     presence: ?Presence = null,
     membership: ?*const Membership = null,
+    mixed_presence: bool = false,
     base_probes: usize = 0,
     delta_membership: ?*const Membership = null,
 
@@ -114,7 +109,7 @@ const Caller = struct {
     segment: *vi.posting_segment.VerifiedReader,
     deltas: []vi.posting_segment.VerifiedReader,
 
-    fn checkAbsent(self: *Caller, v: *vi.hbc_vector_directory.Reader, policy: Presence) !void {
+    fn checkPresence(self: *Caller, v: *vi.hbc_vector_directory.Reader, policy: Presence) !void {
         // Interleave gaps throughout the directory. Half the probes represent
         // sequential legacy ordinals and half represent dispersed hashed IDs.
         var ids: [2048]u64 = undefined;
@@ -122,49 +117,63 @@ const Caller = struct {
             ids[i] = 2 * (i + 1);
             ids[1024 + i] = 2 * (1025 + ((i * 65537) % (rows * leaves - 1025)));
         }
+        if (self.mixed_presence) {
+            for (0..512) |i| {
+                const pair = (i * 65537) % (rows * leaves / 16);
+                ids[i * 4 ..][0..4].* = .{ pair * 32 + 1, pair * 32 + 15, pair * 32 + 31, pair * 32 + 2 };
+            }
+        }
         std.mem.sort(u64, &ids, {}, std.sort.asc(u64));
         for (0..8) |i| {
             const window = ids[i * 256 ..][0..256];
+            var found: [256]?[]const u8 = @splat(null);
             if (policy == .scalar) {
                 self.base_probes += window.len;
-                for (window) |id| {
+                for (window, 0..) |id, slot| {
                     var k = self.deltas.len;
                     while (k != 0) {
                         k -= 1;
-                        if (try self.deltas[k].getValue(id, .vector_metadata) != null or
-                            try self.deltas[k].getValue(id, .vector_metadata_tombstone) != null) return error.UnexpectedPresence;
-                    }
-                    if (try v.get(.metadata, id) != null) return error.UnexpectedPresence;
+                        if (try self.deltas[k].getValue(id, .vector_metadata)) |value| {
+                            found[slot] = value;
+                            break;
+                        }
+                        if (try self.deltas[k].getValue(id, .vector_metadata_tombstone) != null) break;
+                    } else found[slot] = try v.get(.metadata, id);
                 }
             } else {
                 var values: [256]?[]const u8 = @splat(null);
                 var resolved: [256]bool = @splat(false);
-                var delta_ids: [256]u64 = undefined;
-                const to_resolve = if (self.delta_membership) |m| blk: {
-                    var count: usize = 0;
-                    for (window) |id| {
-                        const hash = memberHash(id);
-                        for (0..self.deltas.len) |layer| {
-                            if (!m.mayContain(layer, hash)) continue;
-                            delta_ids[count] = id;
-                            count += 1;
-                            break;
-                        }
-                    }
-                    break :blk delta_ids[0..count];
-                } else window;
-                if (to_resolve.len != 0) try vi.posting_segment.resolveMetadataDeltas(self.deltas, to_resolve, values[0..to_resolve.len], resolved[0..to_resolve.len]);
-                if (std.mem.indexOfScalar(bool, &resolved, true) != null) return error.UnexpectedPresence;
+                if (self.delta_membership) |m| {
+                    var hashes: [256]u64 = undefined;
+                    for (window, &hashes) |id, *hash| hash.* = Membership.hashMemberId(id);
+                    try vi.posting_segment.resolveMetadataDeltasFiltered(self.deltas, window, &found, &resolved, &hashes, m);
+                } else try vi.posting_segment.resolveMetadataDeltas(self.deltas, window, &found, &resolved);
+                var positions: [256]usize = undefined;
                 var possible: [256]u64 = undefined;
                 var n: usize = 0;
-                for (window) |id| {
-                    if (self.membership) |m| if (!m.mayContain(0, memberHash(id))) continue;
+                for (window, 0..) |id, slot| {
+                    if (resolved[slot]) continue;
+                    if (self.membership) |m| if (!m.mayContain(0, Membership.hashMemberId(id))) continue;
                     possible[n] = id;
+                    positions[n] = slot;
                     n += 1;
                 }
                 self.base_probes += n;
                 try v.getManySorted(.metadata, possible[0..n], values[0..n]);
-                for (values[0..n]) |value| if (value != null) return error.UnexpectedPresence;
+                for (positions[0..n], values[0..n]) |slot, value| found[slot] = value;
+            }
+            for (window, found) |id, value| {
+                if (id % 2 == 0) {
+                    if (value != null) return error.UnexpectedPresence;
+                } else if (self.deltas.len != 0 and id % 16 == 15) {
+                    if (((id + 1) / 16 + self.deltas.len) % 2 == 0) {
+                        if (value != null) return error.StaleDeletedMetadata;
+                    } else if (!std.mem.eql(u8, value orelse return error.MissingMetadata, &.{@intCast(self.deltas.len)})) return error.WrongDelta;
+                } else {
+                    var expected: [52]u8 = @splat('x');
+                    std.mem.writeInt(u64, expected[0..8], (id + 1) / 2, .little);
+                    if (!std.mem.eql(u8, value orelse return error.MissingMetadata, &expected)) return error.WrongMetadata;
+                }
             }
         }
     }
@@ -192,7 +201,7 @@ const Caller = struct {
             if (best != leaves) return error.WrongRanking;
             if (self.plane == .centroid) return;
         }
-        if (self.presence) |policy| return self.checkAbsent(v, policy);
+        if (self.presence) |policy| return self.checkPresence(v, policy);
         if (self.metadata_only) {
             var remaining: usize = 521;
             while (remaining != 0) {
@@ -350,6 +359,8 @@ test "cold posting directory traversal benchmark" {
     else
         null;
     if (presence != null and (width != 1 or plane != .original)) return error.InvalidPresenceWorkload;
+    const mixed_presence = std.c.getenv("ANTFLY_BENCH_POSTING_MIXED_PRESENCE") != null;
+    if (mixed_presence and presence == null) return error.InvalidPresenceWorkload;
     const metadata_only = presence != null or std.c.getenv("ANTFLY_BENCH_POSTING_METADATA_ONLY") != null;
     if (metadata_only and (mixed or sparse)) return error.ConflictingBenchShapes;
     if (width != 8 and (width != 1 or (verification == null and presence == null))) return error.InvalidCallerCount;
@@ -394,7 +405,7 @@ test "cold posting directory traversal benchmark" {
         for (1..rows * leaves / 8 + 1) |k| {
             const deleted = (k + i + 1) % 2 == 0;
             const id = if (presence != null) 16 * k - 1 else 8 * k;
-            if (presence == .resident_layer_filters) try layer_hashes[i].append(a, memberHash(id));
+            if (presence == .resident_layer_filters) try layer_hashes[i].append(a, Membership.hashMemberId(id));
             try writer.appendValueBorrowedAt(id, if (deleted) .vector_metadata_tombstone else .vector_metadata, i + 1, &value);
         }
         const bytes = try writer.build();
@@ -515,7 +526,7 @@ test "cold posting directory traversal benchmark" {
                     for (threads[0..started]) |thread| thread.join();
                 }
                 for (callers[0..width], 0..) |*caller, id| {
-                    caller.* = .{ .id = id, .opening_effort = opening_effort, .adjacent_on_access = verification == .adjacent, .opening_plan = opening_plan, .singletons = singletons, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .presence = presence, .delta_membership = if (delta_membership) |*m| m else null, .membership = if (membership) |*m| m else null, .sparse = sparse or (mixed and id % 2 == 1) };
+                    caller.* = .{ .id = id, .opening_effort = opening_effort, .adjacent_on_access = verification == .adjacent, .opening_plan = opening_plan, .singletons = singletons, .plane = plane, .segment = &segment, .deltas = readers[0..depth], .metadata_only = metadata_only, .presence = presence, .mixed_presence = mixed_presence, .delta_membership = if (delta_membership) |*m| m else null, .membership = if (membership) |*m| m else null, .sparse = sparse or (mixed and id % 2 == 1) };
                     threads[id] = try std.Thread.spawn(.{}, Caller.run, .{ caller, &q, &v, &gate, &ready });
                     started += 1;
                 }
@@ -535,7 +546,7 @@ test "cold posting directory traversal benchmark" {
             }
             std.debug.print("POSTING_WAVE plane={s} advice={s} warm={} elapsed_ns={d} slowest_ns={d}\n", .{ @tagName(plane), @tagName(mode), warm, wave_ns, slowest });
             if (presence) |policy| {
-                std.debug.print("POSTING_PRESENCE policy={s} warm={} callers=1 absent=2048 deltas={d} elapsed_ns={d}\n", .{ @tagName(policy), warm, depth, slowest });
+                std.debug.print("POSTING_PRESENCE policy={s} warm={} callers=1 {s}=2048 deltas={d} elapsed_ns={d}\n", .{ @tagName(policy), warm, if (mixed_presence) "mixed" else "absent", depth, slowest });
                 std.debug.print("POSTING_BASE_PROBES warm={} count={d}\n", .{ warm, callers[0].base_probes });
             } else if (metadata_only) std.debug.print("POSTING_METADATA advice={s} warm={} callers=8 ids_per_caller=521 deltas={d} slowest_ns={d}\n", .{ @tagName(mode), warm, depth, slowest });
             if (mixed) std.debug.print("POSTING_MIXED advice={s} warm={} broad_clients=4 sparse_clients=4 broad_max_ns={d} sparse_max_ns={d}\n", .{ @tagName(mode), warm, slowest_broad, slowest_sparse });

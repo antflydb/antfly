@@ -1467,3 +1467,22 @@ zig test -OReleaseFast -target aarch64-linux-musl -lc --test-no-exec \
   -Mantfly_hash=lib/hash/src/mod.zig -Mantfly_platform=lib/platform/src/root.zig \
   -femit-bin=/tmp/posting-reads -fstrip
 ```
+
+Set `ANTFLY_BENCH_POSTING_MIXED_PRESENCE=1` for a control containing 512
+base values, 512 replacements, 512 deletions and 512 misses at four layers.
+It verifies each metadata value or absence at its original input position.
+With the same local 300-IOPS limit the base-filter control took 4.49–4.51 s
+and issued 1,356 reads / 8,810,496 bytes. The per-delta resolver used by
+the retained benchmark took 2.09–2.10 s and issued 630 reads / 5,836,800
+bytes across four cold samples. All warm samples used zero device reads.
+The single-delta scalar and base-only controls also passed the value checks.
+
+For the retained standalone DB comparison, set
+`ANTFLY_BENCH_DELTA_METADATA_FILTER=1`. During its existing authenticated
+delta-index scan the test executable records metadata updates and deletions
+in generation-owned filters, subject to a 1 MiB total budget per root.
+It publishes the filters only after a complete scan. A missing filter falls
+back to the ordinary lookup. The lookup resolves mutable writes first and
+processes immutable generations newest first. Check the
+`passage_delta_metadata_filter` receipt to establish the filter was active,
+and include DB-open time when comparing total latency.
