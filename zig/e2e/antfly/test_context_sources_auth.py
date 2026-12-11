@@ -281,8 +281,8 @@ def test_context_asset_point_projection_requires_source_access(
         assert evidence.status_code == 200, evidence.text
         if f"srv:{source_id}" in evidence.json():
             return True
-        # A publication can first advance the shard through protocol 80.
-        # Exercise a new output until this fixture sees protocol 81 evidence.
+        # Output binding and audience recording have separate Raft barriers.
+        # Publish again until the owner records the source audience.
         publication += 1
         api.batch_write(
             "proof_sources",

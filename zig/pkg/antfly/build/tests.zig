@@ -3481,7 +3481,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-inference-gateway-test", "Run named inference gateway contract tests").dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, gateway_tests, gateway_filters).step);
-    const artifact_http_filters = &.{ "artifact repair body", "artifact repair query params", "document artifact routes declare", "artifact operations apply source document" };
+    const artifact_http_filters = &.{
+        "artifact repair body",
+        "artifact repair query params",
+        "document artifact routes declare",
+        "artifact operations apply source document",
+        "API catalog adapter preserves compact routing for artifact reads",
+    };
     const artifact_http_tests = b.addTest(.{
         .name = "artifact-http-tests",
         .root_module = api_http_runtime_test_mod,

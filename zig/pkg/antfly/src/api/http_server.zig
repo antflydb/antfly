@@ -10236,6 +10236,7 @@ pub const ApiHttpServer = struct {
                 .routing_snapshot = apiHttpServerCatalogRoutingSnapshot,
                 .linearizable_routing_snapshot = apiHttpServerCatalogLinearizableRoutingSnapshot,
                 .free_routing_snapshot = apiHttpServerCatalogFreeRoutingSnapshot,
+                .resolve_route = apiHttpServerCatalogResolveRoute,
                 .wait_for_routing_change = apiHttpServerCatalogWaitForRoutingChange,
                 .await_route = apiHttpServerCatalogAwaitRoute,
             },
@@ -14559,6 +14560,15 @@ pub const ApiHttpServer = struct {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         const routing = self.source.routingSource() orelse unreachable;
         routing.projection.free_snapshot(routing.projection.ptr, snapshot);
+    }
+
+    fn apiHttpServerCatalogResolveRoute(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: table_catalog.RouteQuery, deadline_ns: ?u64) !table_catalog.RouteResult {
+        const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
+        const routing = self.source.routingSource() orelse return error.CatalogRoutingUnavailable;
+        // Keep the provider's compact generation lookup and translate the
+        // adapter's native monotonic deadline into the provider's clock.
+        const budget: table_catalog.RoutingBudget = .{ .io = routing.io };
+        return table_catalog.resolveRoute(alloc, routing, table_name, query, budget.deadlineFrom(.init(deadline_ns)));
     }
 
     fn apiHttpServerCatalogWaitForRoutingChange(ptr: *anyopaque, observed_token: metadata_api.CatalogRoutingChangeToken, deadline_ns: u64, probe_interval_ns: u64) !table_catalog.CatalogChangeWaitResult {
@@ -57354,6 +57364,62 @@ test "status source rejects every partial routing capability" {
         .free_routing_snapshot = FakeSource.release,
     } };
     try std.testing.expect(complete.routingSource() != null);
+}
+
+test "API catalog adapter preserves compact routing for artifact reads" {
+    const Fixture = struct {
+        generation: *table_catalog.RoutingGeneration,
+        acquisitions: usize = 0,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn snapshot(_: *anyopaque, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            return error.UnexpectedFullSnapshot;
+        }
+
+        fn release(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {
+            unreachable;
+        }
+
+        fn acquire(ptr: *anyopaque, budget: table_catalog.RoutingBudget, authoritative: bool) !*table_catalog.RoutingGeneration {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try budget.checkpoint();
+            try std.testing.expect(!authoritative);
+            self.acquisitions += 1;
+            self.generation.retain();
+            return self.generation;
+        }
+    };
+    const a = std.testing.allocator;
+    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs" }};
+    var ranges = [_]metadata_table_manager.RangeRecord{.{ .table_id = 7, .group_id = 32, .range_id = 32, .start_key = "" }};
+    const generation = try table_catalog.RoutingGeneration.create(a, .{
+        .catalog_revision = 7,
+        .tables = &tables,
+        .ranges = &ranges,
+    }, .{});
+    defer generation.release();
+    var fixture: Fixture = .{ .generation = generation };
+    var server = ApiHttpServer.init(a, .{}, .{
+        .ptr = &fixture,
+        .vtable = &.{ .status = Fixture.status },
+        .routing = .{
+            .acquire_generation = Fixture.acquire,
+            .projection = .{ .ptr = &fixture, .snapshot = Fixture.snapshot, .free_snapshot = Fixture.release },
+            .authority = .{ .ptr = &fixture, .linearizable_snapshot = Fixture.snapshot },
+        },
+    }, null, null);
+    defer server.deinit();
+
+    const catalog = server.catalogSource();
+    const point = try table_catalog.routedGroupSnapshot(a, catalog, "docs", "out:1");
+    try std.testing.expectEqual(@as(u64, 32), point.route.?.group_id);
+    var span = try table_catalog.routedSpanSnapshot(a, catalog, "docs", "", "");
+    defer span.deinit(a);
+    try std.testing.expectEqualSlices(u64, &.{32}, span.group_ids);
+    try std.testing.expectEqual(@as(usize, 2), fixture.acquisitions);
 }
 
 test "status source prefers authoritative schema generation result" {
