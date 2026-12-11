@@ -162,7 +162,7 @@ pub fn main(init: std.process.Init) !void {
     const packed_layout = std.mem.eql(u8, args[2], "posting");
     if (!packed_layout and !std.mem.eql(u8, args[2], "native")) return error.BadLayout;
     const data = try std.Io.Dir.cwd().readFileAlloc(io, args[1], alloc, .limited(16 * 1024 * 1024));
-    const plan = try std.json.parseFromSliceLeaky(Plan, alloc, data, .{});
+    const plan = try std.json.parseFromSliceLeaky(Plan, alloc, data, .{ .ignore_unknown_fields = true });
     if (plan.queries.len != 8) return error.BadPlan;
     const files = try alloc.alloc(std.Io.File, plan.paths.len);
     if (plan.paths.len == 0) return error.BadPlan;

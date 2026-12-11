@@ -139,9 +139,57 @@ def share_opening_payloads(queries, rows, native, packed):
     ]
 
 
+def write_packed_generation(path, rows, source, population, rng):
+    """Place sampled payloads in a generation-sized file without using query order."""
+    if population <= 0:
+        raise ValueError("packed generation size must be positive")
+    members = {}
+    unique = {}
+    with source.open("rb") as original:
+        for row in rows:
+            original.seek(row["packed_offset"])
+            raw = original.read(VECTOR.size)
+            if len(raw) != VECTOR.size:
+                raise ValueError("short reference payload")
+            members[row["id"]] = unique.setdefault(raw, len(unique))
+    if population < len(unique):
+        raise ValueError("packed generation cannot hold all distinct payloads")
+    slots = rng.sample(range(population), len(unique))
+    selected = dict(zip(slots, unique, strict=True))
+    # The other slots represent unsampled finite float32 vectors. Materialize
+    # them so sparse-file holes cannot make the physical I/O trial cheaper.
+    finite = bytes(x & 0xBF for x in range(256))
+    with path.open("xb") as output:
+        for slot in range(population):
+            raw = selected.get(slot)
+            if raw is None:
+                raw = bytearray(rng.randbytes(VECTOR.size))
+                raw[3::4] = raw[3::4].translate(finite)
+                struct.pack_into("<f", raw, 0, float(slot + 2))
+            output.write(raw)
+        output.flush()
+        os.fsync(output.fileno())
+    return {
+        member: slots[representative] * VECTOR.size
+        for member, representative in members.items()
+    }
+
+
 def generate(
-    path, seed, *, packed_copy=False, wave="mixed", opening_payload_sharing=False
+    path,
+    seed,
+    *,
+    packed_copy=False,
+    wave="mixed",
+    opening_payload_sharing=False,
+    packed_generation_payloads=None,
 ):
+    if packed_generation_payloads is not None and not (
+        packed_copy and opening_payload_sharing
+    ):
+        raise ValueError(
+            "packed generation requires a separate oracle and the opening sharing fixture"
+        )
     if opening_payload_sharing and wave != "opening":
         raise ValueError("payload sharing requires the opening wave")
     rng = random.Random(seed)
@@ -199,13 +247,42 @@ def generate(
         layouts.append(
             ("shared-", share_opening_payloads(queries, rows, native, packed))
         )
+    generation = path / "generation.f32"
+    if packed_generation_payloads is not None:
+        offsets = write_packed_generation(
+            generation, rows, packed, packed_generation_payloads, rng
+        )
+        layouts.append(
+            (
+                "packed-",
+                [
+                    dict(
+                        q,
+                        rows=[
+                            dict(
+                                row, file=0, offset=0, packed_offset=offsets[row["id"]]
+                            )
+                            for row in q["rows"]
+                        ],
+                    )
+                    for q in queries
+                ],
+            )
+        )
     for prefix, wave_queries in layouts:
         for name, sample in (
             ("broad", wave_queries),
             ("sparse", [dict(q, rows=q["rows"][:1]) for q in wave_queries]),
         ):
             (path / (prefix + name + ".json")).write_text(
-                json.dumps({"paths": paths, "queries": sample})
+                json.dumps(
+                    {
+                        "paths": [str(generation.resolve())]
+                        if prefix == "packed-"
+                        else paths,
+                        "queries": sample,
+                    }
+                )
             )
 
 
@@ -224,6 +301,11 @@ if __name__ == "__main__":
         action="store_true",
         help="reproduce byte-identical members and also emit shared-location controls",
     )
+    parser.add_argument(
+        "--packed-generation-payloads",
+        type=int,
+        help="materialize this many distinct vectors for a packed-layout control",
+    )
     args = parser.parse_args()
     generate(
         args.output,
@@ -231,4 +313,5 @@ if __name__ == "__main__":
         packed_copy=args.packed_copy,
         wave=args.wave,
         opening_payload_sharing=args.opening_payload_sharing,
+        packed_generation_payloads=args.packed_generation_payloads,
     )

@@ -44,18 +44,27 @@ class OpeningWaveTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             h = Path(tmp) / "fixture"
             generate(
-                h, 2067, packed_copy=True, wave="opening", opening_payload_sharing=True
+                h,
+                2067,
+                packed_copy=True,
+                wave="opening",
+                opening_payload_sharing=True,
+                packed_generation_payloads=3000,
             )
             native = json.loads((h / "broad.json").read_text())["queries"]
             shared = json.loads((h / "shared-broad.json").read_text())["queries"]
+            candidate = json.loads((h / "packed-broad.json").read_text())["queries"]
+            self.assertEqual((h / "generation.f32").stat().st_size, 3000 * VECTOR.size)
             addresses = {}
+            by_payload = {}
             with (
+                (h / "generation.f32").open("rb") as generation,
                 (h / "vectors.f32").open("rb") as f,
                 (h / "packed.f32").open("rb") as packed,
             ):
-                for n, s in zip(native, shared, strict=True):
+                for n, s, c in zip(native, shared, candidate, strict=True):
                     self.assertEqual(n["vector"], s["vector"])
-                    for x, y in zip(n["rows"], s["rows"], strict=True):
+                    for x, y, z in zip(n["rows"], s["rows"], c["rows"], strict=True):
                         self.assertEqual(x["id"], y["id"])
                         self.assertEqual(x["packed_offset"], y["packed_offset"])
                         f.seek(x["offset"])
@@ -64,6 +73,14 @@ class OpeningWaveTest(unittest.TestCase):
                         self.assertEqual(original, f.read(VECTOR.size))
                         packed.seek(y["packed_offset"])
                         self.assertEqual(original, packed.read(VECTOR.size))
+                        self.assertEqual(z["id"], x["id"])
+                        generation.seek(z["packed_offset"])
+                        self.assertEqual(generation.read(VECTOR.size), original)
+                        self.assertEqual(
+                            by_payload.setdefault(original, z["packed_offset"]),
+                            z["packed_offset"],
+                        )
                         addresses[x["id"]] = (x["offset"], y["offset"])
+            self.assertEqual(len(set(by_payload.values())), 2987)
             self.assertEqual(len({x for x, y in addresses.values()}), 5020)
             self.assertEqual(len({y for x, y in addresses.values()}), 2987)
